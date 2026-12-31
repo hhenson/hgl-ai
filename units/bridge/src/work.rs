@@ -596,7 +596,7 @@ async fn withdraw(bus: &Bus, doc: &mut Record, id: &str) -> Result<()> {
             return Ok(None);
         }
         let mut next = value.clone();
-        next.as_object_mut().unwrap().remove("turn");
+        give_back::take(&mut next)?;
         Ok(Some(next))
     })
     .await?;
@@ -637,7 +637,6 @@ pub(super) async fn begin(
         return Ok(Begun::Not);
     }
     let mut note = None;
-    let mut overrides = Value::Null;
     let mut found = None;
     let mut given_up = Vec::new();
     if let Some(msg) = msg {
@@ -671,8 +670,8 @@ pub(super) async fn begin(
                 return Ok(Begun::Not);
             }
             value = old.value.clone();
-            overrides = value["overrides"].clone();
         }
+        job.undo.note(&msg.env.id, &value);
         value["end"] = json!({"kind":"turn","turn":job.id,"at":job.turn["started_at"]});
         ways::settle(&mut value, "done");
         note = Some((key, value, old.map(|d| d.revision)));
@@ -707,7 +706,6 @@ pub(super) async fn begin(
     }
     if msg.is_some() {
         job.undo.asks = dispatch::taken_asks(&doc.value, &next["turn"]["answers"]);
-        job.undo.note = Some(overrides);
     }
     // A wait can have ended since the job was made.
     job.asks(&doc.value, &given_up, found.as_ref());
@@ -817,108 +815,33 @@ async fn settle_answers(bus: &Bus, doc: &mut Record, id: &str) -> Result<bool> {
     Ok(doc.value["turn"]["id"] == id)
 }
 
-/// Give back the turn `id`, whose command never ran as the bridge stopped: its asks wait
-/// again, its note is open, and nothing is stated of it. What a crash leaves half done is
-/// decided by the note's end, as at any restart ([`cut`]). False: a bind decided its end.
+/// Give back the turn `id`, whose command never ran ([`give_back`]). `job`: the command's turn.
+/// False: a bind decided its end.
 async fn put_back(
     bus: &Bus,
     doc: &mut Record,
-    id: &str,
-    undo: &role_service::Undo,
+    (id, job): (&str, &str),
+    undo: &give_back::Undo,
 ) -> Result<bool> {
     // The run alone of a turn that a restart cut short: that turn owes it still.
-    if doc.value["turn"].get("first").is_some() {
-        return doc
-            .amend(bus, &|value: &Value| {
-                let mut next = value.clone();
-                let turn = next.get_mut("turn").filter(|turn| turn["id"] == id);
-                let turn = turn.and_then(Value::as_object_mut);
-                Ok(turn.and_then(|turn| turn.remove("first")).map(|_| next))
-            })
-            .await;
-    }
-    let Some(overrides) = &undo.note else {
-        withdraw(bus, doc, id).await?;
+    if job != id {
+        doc.amend(bus, &|value: &Value| {
+            if value["turn"]["id"] != id || value["turn"]["first"]["id"] != job {
+                return Ok(None);
+            }
+            let mut next = value.clone();
+            let turn = next["turn"].as_object_mut().context("no turn")?;
+            Ok(turn.remove("first").map(|_| next))
+        })
+        .await?;
         return Ok(true);
-    };
-    let note = doc.value["turn"]["notes"][0]
-        .as_str()
-        .context("no note")?
-        .to_owned();
-    let asks = |value: &Value| {
-        let mut next = value.clone();
-        dispatch::wait_again(&mut next, &undo.asks);
-        next
-    };
-    doc.amend(bus, &|value: &Value| {
-        let next = asks(value);
-        Ok((value["turn"]["id"] == id && next != *value).then_some(next))
-    })
-    .await?;
-    if doc.value["turn"]["id"] != id {
-        return Ok(false);
     }
-    let end = reopen_note(bus, &note, id, overrides).await?;
-    // A bind that found the note's end before that has decided the turn's: the note is over.
-    doc.amend(bus, &|value: &Value| {
-        if value["turn"]["id"] != id {
-            return Ok(None);
-        }
-        let mut next = asks(value);
-        next.as_object_mut().context("no document")?.remove("turn");
-        Ok(Some(next))
-    })
-    .await?;
-    let decided = list(&doc.value, "turns")
-        .iter()
-        .any(|end| end["body"]["id"] == id);
-    if decided && let Some(end) = end {
-        close_note(bus, &note, &end).await?;
+    if !give_back::decide(bus, doc, id, undo).await? {
+        return give_back::over(bus, &json!(id), undo).await;
     }
-    Ok(!decided)
-}
-
-/// Take the end by the turn `id` out of the note's document, and give it. An override that
-/// let the note start stands again. None: the document has no such end.
-async fn reopen_note(bus: &Bus, note: &str, id: &str, overrides: &Value) -> Result<Option<Value>> {
-    let key = dispatch::note_key(note);
-    loop {
-        let Some(old) = bus.hub.doc_get(&key).await? else {
-            return Ok(None);
-        };
-        let mut value = old.value;
-        if value["end"]["kind"] != "turn" || value["end"]["turn"] != id {
-            return Ok(None);
-        }
-        let end = value.as_object_mut().and_then(|note| note.remove("end"));
-        if overrides.is_array() {
-            value["overrides"] = overrides.clone();
-        }
-        match bus.put(&key, value, Some(old.revision)).await {
-            Err(kit::HubError::Conflict { .. }) => continue,
-            other => other?,
-        };
-        return Ok(end);
-    }
-}
-
-/// Write the end that [`reopen_note`] took, where the note has none since.
-async fn close_note(bus: &Bus, note: &str, end: &Value) -> Result<()> {
-    let key = dispatch::note_key(note);
-    while let Some(old) = bus.hub.doc_get(&key).await? {
-        if old.value.get("end").is_some() {
-            break;
-        }
-        let mut value = old.value;
-        value["end"] = end.clone();
-        ways::settle(&mut value, "done");
-        match bus.put(&key, value, Some(old.revision)).await {
-            Err(kit::HubError::Conflict { .. }) => continue,
-            other => other?,
-        };
-        break;
-    }
-    Ok(())
+    give_back::reopen(bus, &json!(id), undo).await?;
+    withdraw(bus, doc, id).await?;
+    Ok(true)
 }
 
 /// Run the command of a turn that has begun. `name` is whose loop gets its end.
@@ -1115,6 +1038,11 @@ pub(super) async fn cut(
     let Some(turn) = value.get("turn") else {
         return Ok(None);
     };
+    // It never ran, whatever its note says yet.
+    if let Some(undo) = give_back::marked(value)? {
+        give_back::reopen(bus, &turn["id"], &undo).await?;
+        return Ok(Some(Cut::Not));
+    }
     if !admitted(bus, value).await? {
         return Ok(Some(Cut::Not));
     }
@@ -1197,7 +1125,7 @@ pub(super) async fn recover(bus: &Bus, doc: &Document, rules: &Value) -> Result<
     settle_answers(bus, &mut record, id).await?;
     drop(record);
     if turn["round"] != true {
-        finish(bus, doc, id, &TurnOut::failed("restart"), true).await?;
+        finish(bus, doc, (id, id), &TurnOut::failed("restart"), true).await?;
     }
     Ok(())
 }
@@ -1285,7 +1213,8 @@ pub(super) async fn first(
 pub(super) async fn finish(
     bus: &Bus,
     doc: &Document,
-    id: &str,
+    // The document's turn, and the command's.
+    (id, job): (&str, &str),
     out: &TurnOut,
     waits: bool,
 ) -> Result<bool> {
@@ -1293,11 +1222,11 @@ pub(super) async fn finish(
     // Only a document that can be read says whose the turn is. Nothing is written on
     // another, here or at a later try.
     seat::read(bus, &mut doc).await?;
+    if let Some(undo) = &out.unstarted {
+        return put_back(bus, &mut doc, (id, job), undo).await;
+    }
     if doc.value["turn"]["id"] != id {
         return Ok(false);
-    }
-    if let Some(undo) = &out.unstarted {
-        return put_back(bus, &mut doc, id, undo).await;
     }
     let key = handoff_doc(seat::name_of(&doc.name));
     let now = bus.hub.clock().now();
@@ -2659,7 +2588,7 @@ mod tests {
             // Drop the finish future after the first durable write.
             tokio::select! {
                 () = held.reached() => {}
-                done = finish(&bus, &doc, T1, &result, false) => {
+                done = finish(&bus, &doc, (T1, T1), &result, false) => {
                     panic!("finished before the second part: {done:?}");
                 }
             }
@@ -2680,7 +2609,7 @@ mod tests {
             if conflict {
                 bus.hub.doc_create(second, part.clone()).await.unwrap();
             }
-            assert!(finish(&bus, &doc, T1, &result, false).await.unwrap());
+            assert!(finish(&bus, &doc, (T1, T1), &result, false).await.unwrap());
             let end = bus.hub.fetch("t1-end").await.unwrap().unwrap();
             assert_eq!(end.body["summary"], "preview");
             assert_eq!(end.body["summary_truncated"], true);
@@ -3033,7 +2962,11 @@ mod tests {
             value: stored,
             writing: None,
         }));
-        assert!(finish(&bus, &doc, &job.id, &clean, false).await.unwrap());
+        assert!(
+            finish(&bus, &doc, (&job.id, &job.id), &clean, false)
+                .await
+                .unwrap()
+        );
         let started = bus.hub.fetch(&job.id).await.unwrap().unwrap();
         assert_eq!(started.env.about.as_ref(), Some(&expected));
         let end_id = job.turn["end_id"].as_str().unwrap();

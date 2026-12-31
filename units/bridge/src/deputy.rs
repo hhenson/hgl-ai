@@ -561,9 +561,6 @@ async fn coordinated(bus: &Bus) -> Result<Value> {
     Ok(read.map_or(Value::Null, |doc| doc.value))
 }
 
-/// In a row of `again`: the turn that it is of never ran, as the bridge stopped first.
-const UNSTARTED: &str = "unstarted";
-
 /// Whether a row of `again` is of the note. That of a turn on workers' lines has a list
 /// ([`gather::died`]).
 fn is_of(row: &Value, note: &str) -> bool {
@@ -596,39 +593,12 @@ pub(super) fn pay(next: &mut Value, note: &str) -> bool {
     had
 }
 
-/// The turn that wrote the ends of the notes of `turn`: itself, or the one that it runs again.
-pub(super) fn first(turn: &Value) -> &Value {
-    let again = &turn["again"]["turn"];
-    if again.is_string() {
-        again
-    } else {
-        &turn["id"]
-    }
-}
-
-/// Whether `turn` runs again after one that died. One that never ran takes no try.
-pub(super) fn second(turn: &Value) -> bool {
-    let again = turn.get("again");
-    again.is_some_and(|row| !unstarted(row))
-}
-
-/// Whether the turn of the row of `again` never ran.
-pub(super) fn unstarted(row: &Value) -> bool {
-    row[UNSTARTED] == true
-}
-
-/// Give back in the document's next value a control seat's turn whose command never ran: the
-/// seat waits for its `asks` again, and its notes run again. They keep their ends.
-pub(super) fn give_back(next: &mut Value, turn: &Value, asks: &[Value]) {
-    dispatch::wait_again(next, asks);
-    let mut row = json!({"turn":first(turn)});
-    if gather::on_lines(turn) {
-        row["notes"] = turn["notes"].clone();
-    } else {
-        row["note"] = turn["notes"][0].clone();
-    }
-    if !second(turn) {
-        row[UNSTARTED] = json!(true);
+/// Put back the row of a turn that was given back ([`give_back`]), in place of one for the
+/// notes that this turn had no room for.
+pub(super) fn owe_again(next: &mut Value, row: Value) {
+    let notes = list(&row, "notes").iter().chain(row.get("note"));
+    for note in notes.filter_map(Value::as_str) {
+        pay(next, note);
     }
     owe(next, row);
 }
@@ -682,8 +652,7 @@ pub(super) fn resolve(next: &mut Value) -> Vec<String> {
     for row in list(next, "undecided").to_vec() {
         let events = list(&row, "events");
         if events.is_empty() {
-            let first = row.get("first").unwrap_or(&row["turn"]);
-            owe(next, json!({"note":row["note"],"turn":first}));
+            owe(next, json!({"note":row["note"],"turn":row["turn"]}));
         } else if events.iter().all(|id| drafted(next, id)) {
             left.push(row);
         } else {
@@ -781,9 +750,9 @@ pub(super) fn died(value: &Value, turn: &Value, out: &TurnOut) -> Result<Option<
     }
     let said = list(turn, "spoke");
     let spoke = said.iter().any(|id| !drafted(value, id));
-    let second = second(turn);
+    let second = turn.get("again").is_some();
     if said.is_empty() && !second {
-        let row = json!({"note":turn["notes"][0],"turn":first(turn)});
+        let row = json!({"note":turn["notes"][0],"turn":turn["id"]});
         return Ok(Some(Died::Again(row)));
     }
     let mut notice = completion::ended_notice(turn)?.context("no notice")?;
@@ -794,11 +763,8 @@ pub(super) fn died(value: &Value, turn: &Value, out: &TurnOut) -> Result<Option<
         "its turn died twice, so it does not run again: ask again"
     });
     if unsure {
-        let mut row = json!({"note":turn["notes"][0],"turn":turn["id"],"events":said,
+        let row = json!({"note":turn["notes"][0],"turn":turn["id"],"events":said,
             "notice":notice});
-        if first(turn) != &turn["id"] {
-            row["first"] = first(turn).clone();
-        }
         return Ok(Some(Died::Unsure(row)));
     }
     Ok(Some(Died::Over(notice)))

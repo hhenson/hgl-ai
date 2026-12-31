@@ -25,19 +25,8 @@ pub(super) struct Job {
     pub read: Option<kit::About>,
     /// The lock of the task's tree, for as long as the command runs.
     pub tree: Option<Arc<SeatLock>>,
-    pub undo: Undo,
-}
-
-/// What the admission of a turn took, for the turn to be given back whole where its command
-/// never ran (hgl-ai#7576).
-#[derive(Debug, Default, PartialEq)]
-pub(super) struct Undo {
-    /// The asks that its note ended, as the seat's document had them.
-    pub asks: Vec<Value>,
-    /// The same of the control seat of a topic.
-    pub parent: Vec<Value>,
-    /// The overrides of the note's document from before the claim. None: no note was claimed.
-    pub note: Option<Value>,
+    /// For the turn to be given back, where its command never runs.
+    pub undo: give_back::Undo,
 }
 
 impl Job {
@@ -62,9 +51,9 @@ pub(super) struct TurnOut {
     /// The command result, with display text kept separately. Null where it gave none.
     pub result: Value,
     pub said: note_send::Said,
-    /// The bridge stopped before the command ran: the turn is given back by this, and
-    /// counts as no failure.
-    pub unstarted: Option<Undo>,
+    /// The bridge stopped before the command ran: the turn has no end, and is given back by
+    /// this ([`give_back`]).
+    pub unstarted: Option<give_back::Undo>,
 }
 
 impl TurnOut {
@@ -93,7 +82,7 @@ impl TurnOut {
 
     /// The end of a turn that ended before its command ran. At a stop that is no end of its
     /// work: the next bridge has it again.
-    fn ended_first(why: &EndedFirst, undo: Undo) -> Self {
+    fn ended_first(why: &EndedFirst, undo: give_back::Undo) -> Self {
         match why {
             EndedFirst::Asked(reason) => {
                 let mut out = Self::failed("controller-ended");
@@ -105,11 +94,11 @@ impl TurnOut {
     }
 
     /// The bridge stopped before the command of the turn ran.
-    pub fn unstarted(undo: Undo) -> Self {
-        let mut out = Self::failed("restart");
-        (out.outcome, out.ending) = ("shutdown".into(), None);
-        out.unstarted = Some(undo);
-        out
+    pub fn unstarted(undo: give_back::Undo) -> Self {
+        Self {
+            unstarted: Some(undo),
+            ..Self::failed("restart")
+        }
     }
 }
 
@@ -326,7 +315,15 @@ async fn run_turn(
     let launched = loop {
         match launch(&program, job).await {
             Ok(launched) => break launched,
-            Err(why) => starts.again(why).await?,
+            Err(why) => {
+                if let Err(error) = starts.again(why).await {
+                    // Only a turn that is given back has no end, and so no start.
+                    if error.downcast_ref() != Some(&EndedFirst::Stop) {
+                        state_start(job, &handler).await?;
+                    }
+                    return Err(error);
+                }
+            }
         }
     };
     let Launched {
@@ -334,6 +331,7 @@ async fn run_turn(
         child,
         _request,
     } = launched;
+    state_start(job, &handler).await?;
     let (stop, stopped) = watch::channel(false);
     let run = async {
         let result = run_command(child, job, &handler, starts).await;
@@ -345,6 +343,14 @@ async fn run_turn(
     let mut out = finish_result(job, &handler, result).await?;
     out.last_message = last_message.map(tokio::sync::Mutex::new);
     Ok(out)
+}
+
+/// State the start of a control seat's own turn. That of another waits until it is prepared.
+async fn state_start(job: &Job, handler: &Handler) -> Result<()> {
+    match &handler.starts {
+        Some(bus) => job.publish(bus).await,
+        None => Ok(()),
+    }
 }
 
 /// Apply the command's result and deliver its messages through `handler`.
@@ -875,29 +881,20 @@ mod tests {
                 "seat":{"kind":"worker","role":"review","repo":"demo","issue":12},
                 "task":{"repo":"demo","issue":12},"binding":1,"family":null,"can_write":false,
                 "started_at":"20261231T183000Z","notes":[{"id":"note-1","seq":1}]}});
-        let undo = || Undo {
+        let undo = || give_back::Undo {
             asks: vec![json!({"id":"ask-a"})],
             ..Default::default()
         };
-        for (why, phase, outcome, ending) in [
-            (
-                asked,
-                "failed",
-                "failed",
-                Some(json!({"kind":"controller-ended","reason":"the seat moved"})),
-            ),
-            (stop, "ended", "shutdown", None),
-        ] {
-            let out = TurnOut::ended_first(why.downcast_ref().unwrap(), undo());
-            // Only a stop gives the turn back.
-            assert_eq!(out.unstarted, ending.is_none().then(undo));
+        // Only a stop gives the turn back.
+        let out = TurnOut::ended_first(stop.downcast_ref().unwrap(), undo());
+        assert_eq!(out.unstarted, Some(undo()));
+        {
+            let out = TurnOut::ended_first(asked.downcast_ref().unwrap(), undo());
+            assert!(out.unstarted.is_none());
             let end = out.end_event(&turn, bus.hub.clock().now()).unwrap();
             bus.check("evt.bridge.turn.v3", &end).unwrap();
-            assert_eq!(
-                (&end["phase"], &end["outcome"]),
-                (&json!(phase), &json!(outcome))
-            );
-            assert_eq!(end.get("ending"), ending.as_ref());
+            let ending = json!({"kind":"controller-ended","reason":"the seat moved"});
+            assert_eq!(end["ending"], ending);
             // No reason that a reader could count as the same one again.
             assert!(end.get("error").is_none());
         }

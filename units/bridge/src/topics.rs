@@ -146,7 +146,7 @@ fn follow(
                 next = work::ended(&next, &TurnOut::failed("restart"), None, true, now)?;
             }
             work::Cut::Not => {
-                next.as_object_mut().unwrap().remove("turn");
+                give_back::take(&mut next)?;
             }
         }
     }
@@ -320,6 +320,57 @@ pub(super) fn hold(held: &mut BTreeMap<String, seat::Unread>, error: anyhow::Err
     Ok(())
 }
 
+/// Finish a claim on a wait of the seat's own, from before its topics:
+/// the note is proven, the topic keeps the snapshot, and then the seat's
+/// row goes. Each write is made again after a restart until both are in.
+async fn settle_claim(bus: &Bus, own: &Document, doc: &Document) -> Result<()> {
+    let mut parent = bus.record(own).await?;
+    let mut topic = doc.lock().await;
+    seat::read(bus, &mut topic).await?;
+    // A turn that is given back ended nothing here: the seat waits for that again, before
+    // the note is open.
+    if let Some(undo) = give_back::marked(&topic.value)? {
+        let mut next = parent.value.clone();
+        give_back::wait_again(&mut next, &undo.parent);
+        if next != parent.value {
+            parent.save(bus, next).await?;
+        }
+        return Ok(());
+    }
+    let claim = topic.value["turn"]["claim"].clone();
+    if claim["source"] != parent.name.as_str() || !work::admitted(bus, &topic.value).await? {
+        return Ok(());
+    }
+    let name = topic.name.clone();
+    let id = topic.value["turn"]["id"].clone();
+    topic
+        .amend(bus, &|value: &Value| {
+            if value["turn"]["id"] != id {
+                return Ok(None);
+            }
+            let mut next = value.clone();
+            replies::commit(&name, &mut next);
+            Ok((next != *value).then_some(next))
+        })
+        .await?;
+    let mut next = parent.value.clone();
+    dispatch::clear(&mut next, &json!([claim["match"]["id"]]));
+    if next != parent.value {
+        parent.save(bus, next).await?;
+    }
+    topic
+        .amend(bus, &|value: &Value| {
+            if value["turn"]["id"] != id {
+                return Ok(None);
+            }
+            let mut next = value.clone();
+            let turn = next["turn"].as_object_mut().context("no turn")?;
+            Ok(turn.remove("claim").map(|_| next))
+        })
+        .await?;
+    Ok(())
+}
+
 impl SeatRt {
     /// Open the topics that the seat's document lists, and settle what the
     /// bridge before this one left in them.
@@ -371,7 +422,7 @@ impl SeatRt {
             // Its clearing goes on here, by the binding's host or by the lease.
         } else if here {
             let rules = rules_doc(bus, rules).await?;
-            self.settle_claim(bus, &doc).await?;
+            settle_claim(bus, &self.doc, &doc).await?;
             work::recover(bus, &doc, &rules.value).await?;
         } else if value.get("turn").is_some()
             || value.get("events").is_some()
@@ -464,47 +515,6 @@ impl SeatRt {
         Ok(Some(doc.value.clone()))
     }
 
-    /// Finish a claim on a wait of the seat's own, from before its topics:
-    /// the note is proven, the topic keeps the snapshot, and then the seat's
-    /// row goes. Each write is made again after a restart until both are in.
-    async fn settle_claim(&mut self, bus: &Bus, doc: &Document) -> Result<()> {
-        let mut parent = bus.record(&self.doc).await?;
-        let mut topic = doc.lock().await;
-        seat::read(bus, &mut topic).await?;
-        let claim = topic.value["turn"]["claim"].clone();
-        if claim["source"] != parent.name.as_str() || !work::admitted(bus, &topic.value).await? {
-            return Ok(());
-        }
-        let name = topic.name.clone();
-        let id = topic.value["turn"]["id"].clone();
-        topic
-            .amend(bus, &|value: &Value| {
-                if value["turn"]["id"] != id {
-                    return Ok(None);
-                }
-                let mut next = value.clone();
-                replies::commit(&name, &mut next);
-                Ok((next != *value).then_some(next))
-            })
-            .await?;
-        let mut next = parent.value.clone();
-        dispatch::clear(&mut next, &json!([claim["match"]["id"]]));
-        if next != parent.value {
-            parent.save(bus, next).await?;
-        }
-        topic
-            .amend(bus, &|value: &Value| {
-                if value["turn"]["id"] != id {
-                    return Ok(None);
-                }
-                let mut next = value.clone();
-                let turn = next["turn"].as_object_mut().context("no turn")?;
-                Ok(turn.remove("claim").map(|_| next))
-            })
-            .await?;
-        Ok(())
-    }
-
     async fn follow(
         &mut self,
         bus: &Bus,
@@ -513,7 +523,7 @@ impl SeatRt {
         rules: &Doc,
         life: Option<u64>,
     ) -> Result<()> {
-        self.settle_claim(bus, doc).await?;
+        settle_claim(bus, &self.doc, doc).await?;
         let now = bus.hub.clock().now();
         let cfg = self.cfg.clone();
         loop {
@@ -874,7 +884,7 @@ impl SeatRt {
         let begun = work::begin(bus, &doc, &mut job, Some(&msg), basis, asked, &admission).await?;
         let waits = parent.value.clone();
         drop((held, parent));
-        self.settle_claim(bus, &doc).await?;
+        settle_claim(bus, &self.doc, &doc).await?;
         if job.turn["claim"]["source"] == seat::document(&self.cfg.name) {
             let id = &job.turn["claim"]["match"]["id"];
             job.undo.parent = dispatch::taken_asks(&waits, &json!([id]));
@@ -1026,42 +1036,33 @@ impl SeatRt {
         };
         self.desk.running = None;
         let doc = run.topic.clone().context("no topic")?;
-        // The wait that the note ended is back before the note is open.
-        if let Some(undo) = out
-            .unstarted
-            .as_ref()
-            .filter(|undo| !undo.parent.is_empty())
-        {
-            let mut parent = bus.record(&self.doc).await?;
-            let mut next = parent.value.clone();
-            dispatch::wait_again(&mut next, &undo.parent);
-            if next != parent.value {
-                parent.save(bus, next).await?;
+        let ended = async {
+            if let Some(undo) = &out.unstarted {
+                give_back::decide(bus, &mut *doc.lock().await, &run.id, undo).await?;
+                settle_claim(bus, &self.doc, &doc).await?;
             }
-        }
-        let ended = match work::finish(bus, &doc, &run.id, out, true).await {
-            // The end that the document has instead is out before the note goes.
-            Ok(false) if held => {
+            let decided = work::finish(bus, &doc, (&run.id, &run.job), out, true).await?;
+            if !decided && held {
+                // The end that the document has instead is out before the note goes.
                 let mut doc = doc.lock().await;
-                work::publish_ends(bus, &mut doc).await
-            }
-            Ok(decided) => {
+                work::publish_ends(bus, &mut doc).await?;
+            } else {
                 ensure!(decided, "lost turn");
-                Ok(())
             }
-            Err(error) => Err(error),
+            Ok(decided && out.unstarted.is_some())
         };
-        if let Err(error) = ended {
-            return self.hold_topic(error);
-        }
-        let Some((run, out)) = self.ends.remove(name) else {
+        let back = match ended.await {
+            Ok(back) => back,
+            Err(error) => return self.hold_topic(error),
+        };
+        let Some((run, _)) = self.ends.remove(name) else {
             return Ok(());
         };
         // A close run again has no delivery of its own. A send of the seat's
         // own ask that admission found publishing settles before the note goes.
         if let Some(delivery) = run.delivery {
             match &delivery.message {
-                Ok(_) if out.unstarted.is_some() => held::queue(&mut self.pending, delivery),
+                Ok(_) if back => held::queue(&mut self.pending, delivery),
                 Ok(msg) if !self.answered(bus, msg).await? => {
                     held::queue(&mut self.pending, delivery);
                 }
@@ -1142,5 +1143,58 @@ mod tests {
         over["ended"] = json!({"seq":20,"ended_at":"20261224T000000Z"});
         assert!(!opens(&over, LIFE, 21));
         assert!(opens(&over, LIFE + 1, 21));
+    }
+
+    /// hgl-ai#7576: the control seat waits again only for what a turn that is given back ended.
+    /// Of one that a bind took first, its topic has no turn, and so the reply stands.
+    #[tokio::test(start_paused = true)]
+    async fn a_seat_waits_again_only_once_its_topics_turn_is_given_back() {
+        let p = kit::testing::player::Player::new(&["../../contracts".into()]).unwrap();
+        let bus = Bus {
+            hub: p.connect("bridge.one"),
+            contracts: Arc::new(Mutex::new(p.contracts)),
+            publications: Default::default(),
+            bound: Default::default(),
+            senders: Default::default(),
+            link: None,
+        };
+        let (desk, name) = ("doc.bridge.seat.control.desk", "topic.desk.demo.12");
+        let (ask, id) = (
+            json!({"id":"ask-a","kind":"question"}),
+            "20261224T000000Z-one-desk-1",
+        );
+        let own = json!({"seat":{"kind":"control","name":"desk"},"serving":"one","asks":[]});
+        let revision = bus.hub.doc_create(desk, own.clone()).await.unwrap();
+        let own: Document = Arc::new(tokio::sync::Mutex::new(Record {
+            name: desk.into(),
+            revision: Some(revision),
+            value: own,
+            writing: None,
+        }));
+        let card = json!({"seat":topic(),"repo":"demo","issue":12,"asks":[],
+            "bindings":[{"number":1,"host":"one","account":"login","model":"model-a"}]});
+        let key = seat::document(name);
+        let revision = bus.hub.doc_create(&key, card.clone()).await.unwrap();
+        let doc = Arc::new(tokio::sync::Mutex::new(Record::unknown(name)));
+        let undo = give_back::Undo {
+            parent: vec![ask.clone()],
+            ..Default::default()
+        };
+        for there in [false, true] {
+            if there {
+                let mut runs = card.clone();
+                runs["turn"] = json!({"id":id,"started_at":"20261224T000000Z","notes":["one"],
+                    "binding":1,"end_id":"end"});
+                bus.hub.doc_update(&key, runs, revision).await.unwrap();
+            }
+            let decided = give_back::decide(&bus, &mut *doc.lock().await, id, &undo).await;
+            assert_eq!(decided.unwrap(), there);
+            for _ in 0..2 {
+                settle_claim(&bus, &own, &doc).await.unwrap();
+                let expected = if there { json!([ask]) } else { json!([]) };
+                let live = bus.hub.doc_get(desk).await.unwrap().unwrap().value;
+                assert_eq!(live["asks"], expected);
+            }
+        }
     }
 }

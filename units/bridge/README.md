@@ -34,9 +34,10 @@ Every program that the bridge starts keeps the limit that the bridge was given.
 Where the host has no open file or process left (`EMFILE`, `ENFILE`, `EAGAIN`), a turn whose command cannot start waits and makes the whole start again every 10 s, in every kind of seat.
 Meanwhile it keeps its notes and its tree and no open file of the failed start, and nothing counts as a failure of the task.
 `bridge end turn` ends such a turn too.
-A stop gives it back at once, and it does not count as a failure (`work::put_back`, `deputy::give_back`): the seat waits again for the replies that its notes ended, and the next bridge runs the notes, a release pass as the Ready that it was.
-A worker's or a topic's turn leaves no start and no end.
-A control seat's own turn had stated its start, so it ends as `shutdown`, and its notes have a row in `again` in the seat's document.
+A stop gives it back at once, and it does not count as a failure (`src/give_back.rs`): the seat waits again for the replies that its notes ended, and the next bridge runs the notes, a release pass as the Ready that it was.
+Such a turn leaves no start and no end on the hub, and a `deliver` that let its note start stands again.
+For that a control seat's own turn states its start once its command runs.
+The first write is the decision, as `given_back` in the document's turn: a later try, the next bridge or a bind that finds it there carries it through.
 The health check `starts` warns while a turn waits so.
 Any other cause ends the turn as `failed`, with the reason in `error`.
 

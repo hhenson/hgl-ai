@@ -2907,20 +2907,63 @@ mod tests {
             let bus = &rig.bus;
             bus.hub.doc_create(&key, card.clone()).await.unwrap();
             let admission = WorkerAdmission::new(&rig, bus, name).await;
-            // The bridge stops before the command runs: the wait and its pass are as before,
-            // and the next admission makes the same turn of them (hgl-ai#7576).
-            let (begun, job) = admission.begin(&msg, current).await;
-            assert!(matches!(begun, work::Begun::Started));
-            let out = TurnOut::unstarted(job.undo);
-            let back = work::finish(bus, &admission.doc, &job.id, &out, false).await;
-            assert!(back.unwrap());
+            // The bridge stops before the command runs, and its hub goes at any write of what
+            // follows: the wait and its pass are as before (hgl-ai#7576).
+            let of_note = dispatch::note_key(&msg.env.id);
+            let note = async || bus.hub.doc_get(&of_note).await.unwrap().unwrap().value;
+            for (cut, writes) in [(&key, 0), (&of_note, 0), (&key, 1)] {
+                let (begun, job) = admission.begin(&msg, current).await;
+                assert!(matches!(begun, work::Begun::Started));
+                let id = (job.id.as_str(), job.id.as_str());
+                let out = TurnOut::unstarted(job.undo);
+                rig.memory.cut(cut, writes);
+                let finish = async || work::finish(bus, &admission.doc, id, &out, false).await;
+                assert!(finish().await.is_err(), "{cut} {writes}");
+                // The last one comes with the turn gone, as where only the answer was lost.
+                for _ in 0..2 {
+                    assert!(finish().await.unwrap(), "{cut} {writes}");
+                    let left = bus.hub.doc_get(&key).await.unwrap().unwrap().value;
+                    assert_eq!(left, card, "{cut} {writes}");
+                    assert!(note().await.get("end").is_none(), "{cut} {writes}");
+                }
+            }
+            // The next bridge finds it decided, and goes on with it.
+            let (_, job) = admission.begin(&msg, current).await;
+            let mut doc = Record::unknown(name);
+            seat::read(bus, &mut doc).await.unwrap();
+            let decided = give_back::decide(bus, &mut doc, &job.id, &job.undo).await;
+            assert!(decided.unwrap());
+            work::recover(bus, &admission.doc, &json!({}))
+                .await
+                .unwrap();
             let left = bus.hub.doc_get(&key).await.unwrap().unwrap().value;
             assert_eq!(left, card);
-            let note = bus.hub.doc_get(&dispatch::note_key(&msg.env.id)).await;
-            assert!(note.unwrap().unwrap().value.get("end").is_none());
             let kinds = rig.memory.stored().into_iter();
             let mut kinds = kinds.map(|stored| stored.subject);
             assert!(kinds.all(|kind| kind != "evt.bridge.turn"));
+
+            // A bind takes the turn first: its note is over, and nothing waits for it again.
+            let (_, job) = admission.begin(&msg, current).await;
+            let id = (job.id.as_str(), job.id.as_str());
+            let live = bus.hub.doc_get(&key).await.unwrap().unwrap();
+            let taken = changed(&live.value, |v| {
+                v.as_object_mut().unwrap().remove("turn");
+            });
+            let at = bus.hub.doc_update(&key, taken.clone(), live.revision).await;
+            let out = TurnOut::unstarted(job.undo);
+            let back = work::finish(bus, &admission.doc, id, &out, false).await;
+            assert!(!back.unwrap());
+            assert_eq!(bus.hub.doc_get(&key).await.unwrap().unwrap().value, taken);
+            assert_eq!(note().await["end"]["turn"], id.0);
+            bus.hub.doc_update(&key, card, at.unwrap()).await.unwrap();
+            let live = bus.hub.doc_get(&of_note).await.unwrap().unwrap();
+            let open = changed(&live.value, |v| {
+                v.as_object_mut().unwrap().remove("end");
+            });
+            bus.hub
+                .doc_update(&of_note, open, live.revision)
+                .await
+                .unwrap();
 
             let (begun, job) = admission.begin(&msg, current).await;
             assert!(matches!(begun, work::Begun::Started));

@@ -484,7 +484,8 @@ fn processes(most: libc::rlim_t) -> libc::rlim_t {
 }
 
 /// hgl-ai#7576: the bridge stops while a turn waits for a process. The next one runs its note,
-/// whatever seat it is for, and no turn of it failed.
+/// whatever seat it is for, and nothing says that there was a turn before. One that a `deliver`
+/// let past a hold needs no other.
 #[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_stop_while_a_turn_waits_to_start_loses_no_note() {
@@ -492,31 +493,40 @@ async fn a_stop_while_a_turn_waits_to_start_loses_no_note() {
     if !crate::alone(module_path!(), name).await {
         return;
     }
-    for case in ["worker", "topic", "control"] {
+    for case in ["worker", "topic", "control", "delivered"] {
         let w = W::new().await;
         let hub = || std::sync::Arc::new(w.h.p.hub.connect(&format!("bridge.{PLAYED_HOST}")));
         let (stop, first) = w.h.serve_on(hub());
         w.h.ups(1).await;
         w.bind("impl", 1).await;
         w.h.state("idle", None).await;
+        if case == "delivered" {
+            let mut rules = worker_rules();
+            rules["dispatch_hold"]["holds"] = json!([hold()]);
+            w.h.change(rules).await;
+            let held = |m: &Message| m.body["state"] == "held";
+            let held = |hub: &MemoryHub| messages(hub, "evt.bridge.seat").iter().any(held);
+            w.h.p.hub.until(held).await;
+        }
         let most = processes(0);
         let place = match case {
             "worker" => w.assign("long").await,
             "topic" => w.h.send_task("long").await,
             _ => w.h.send("long").await,
         };
-        let taken = |m: &Message| m.body["note"] == "long" && m.body["state"] == "ended";
-        w.h.p
-            .hub
-            .until(|hub| messages(hub, "evt.bridge.note").iter().any(taken))
-            .await;
+        if case == "delivered" {
+            let item = ways::at("long", "none");
+            ways::done(&w.h, "r1", ways::override_of("deliver", item)).await;
+        }
+        let key = "doc.bridge.note.long";
+        let taken =
+            |w: &hgl_ai_kit::hub::memory::Write| w.name == key && w.value["end"]["kind"] == "turn";
+        w.h.p.hub.until(|hub| hub.writes().iter().any(taken)).await;
         stop.send(()).unwrap();
         first.await.unwrap().unwrap();
         let note = w.h.doc("doc.bridge.note.long").await;
-        let control = case == "control";
-        assert_eq!(note.get("end").is_some(), control, "{case}: {note}");
-        let again = &w.h.doc(SEAT).await["again"];
-        assert_eq!(again[0]["note"] == "long", control, "{case}: {again}");
+        assert!(note.get("end").is_none(), "{case}: {note}");
+        assert!(w.h.events("evt.bridge.turn").is_empty(), "{case}");
         let returned = |e: &Ev| matches!(e, Ev::Nak(_));
         assert!(w.h.p.hub.events(&place).iter().any(returned), "{case}");
         assert!(!w.h.p.hub.events(&place).contains(&Ev::Ack), "{case}");
@@ -530,16 +540,10 @@ async fn a_stop_while_a_turn_waits_to_start_loses_no_note() {
             .until(|hub| hub.events(&place).contains(&Ev::Ack))
             .await;
         assert_eq!(w.roles.runs().len(), 1, "{case}");
-        let mut turns = w.h.events("evt.bridge.turn");
-        turns.retain(|m| m.body["phase"] != "started");
-        let ends: Vec<_> = turns.iter().map(|m| &m.body["outcome"]).collect();
-        let expected = if control {
-            vec!["shutdown", "clean"]
-        } else {
-            vec!["clean"]
-        };
-        assert_eq!(ends, expected, "{case}");
-        assert!(turns.iter().all(|m| m.body["phase"] == "ended"), "{case}");
+        let turns = w.h.events("evt.bridge.turn");
+        let phases: Vec<_> = turns.iter().map(|m| &m.body["phase"]).collect();
+        assert_eq!(phases, ["started", "ended"], "{case}");
+        assert_eq!(turns[1].body["outcome"], "clean", "{case}");
         assert!(w.h.doc(SEAT).await.get("again").is_none(), "{case}");
         stop.send(()).unwrap();
         second.await.unwrap().unwrap();
