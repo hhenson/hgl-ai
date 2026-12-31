@@ -1000,3 +1000,65 @@ async fn health_names_the_unfinished_event_that_keeps_the_picture_unsaved() {
     assert!(told.iter().all(|c| c.name != "saved picture"));
     assert!(get(&c, HEAD).await["entries"].is_u64());
 }
+
+#[tokio::test]
+async fn regression_stop_before_ack_reads_only_the_committed_tail() {
+    let (bus, c) = context();
+    let mut first = start_with(c.hub.clone(), Projector::saving_every(1))
+        .await
+        .unwrap();
+    let prefix = give(&bus, &mut first, issue(1), 1).await;
+    first.stop().await.unwrap();
+    let v = issue(2);
+    let place = bus.inject("evt.forge.issue", serde_json::to_vec(&v).unwrap());
+    let message = c
+        .hub
+        .fetch(v["env"]["id"].as_str().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        Projector::default().handle(&c, &message).await,
+        Handled::Done
+    );
+    let counted = rejection::RejectOnce::new(c.hub.clone());
+    let mut service = start_with(counted.clone(), Projector::default())
+        .await
+        .unwrap();
+    service
+        .wait(|s| s.handled.iter().any(|(p, _, _)| p == &place))
+        .await;
+    service.stop().await.unwrap();
+    let read = entries(&counted);
+    assert!(!read.contains(&prefix), "{read:?}");
+    assert_eq!(
+        read.iter().filter(|&&seq| seq == place.seq).count(),
+        2,
+        "{read:?}"
+    );
+}
+
+#[tokio::test]
+async fn regression_corrupt_part_is_replaced_on_first_restart() {
+    let (_, c) = context();
+    apply(&Projector::saving_every(1), &c, issue(101), 1).await;
+    let head = get(&c, HEAD).await;
+    let section = head["sections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "threads/demo/2")
+        .unwrap();
+    let key = format!("picture.{}", section["parts"][0].as_str().unwrap());
+    overwrite(&c, &key, json!({"text":"wrong"})).await;
+    let counted = rejection::RejectOnce::new(c.hub.clone());
+    for first in [true, false] {
+        start_with(counted.clone(), Projector::default())
+            .await
+            .unwrap()
+            .stop()
+            .await
+            .unwrap();
+        assert_eq!(entries(&counted).contains(&1), first);
+    }
+}

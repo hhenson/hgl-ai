@@ -41,6 +41,7 @@ impl Turn<'_> {
             Err(TryLockError::Poisoned(held)) => return held.into_inner(),
             Err(TryLockError::WouldBlock) => waits(),
         }
+        let _idle = crate::service::suspend_budget();
         one.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
