@@ -197,7 +197,7 @@ struct Ingress {
     order: [Mutex<()>; 64],
     docs: risk::Documents,
     deferred: read::Deferred,
-    anchors: read::Deferred,
+    anchors: record::anchors::Queue,
     kept: resend::Kept,
     pulls: pulls::Pulls,
     tiers: tiers::Tiers,

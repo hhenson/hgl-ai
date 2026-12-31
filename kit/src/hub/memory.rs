@@ -550,6 +550,8 @@ impl MemoryHub {
     /// The write of the document, subject, reply kind or `ack:<place>` after `after`
     /// more of them fails, as
     /// the hub's going away would: where a test stops a unit between two of its writes.
+    /// A subject is that of an event, a note (`note.<seat>`) or a request, which is
+    /// `req.<unit>.<name>` also where it goes to one host.
     /// `ack:<place>` is of a delivery given back (`nak`) too.
     /// `reader:EVT/state~state` fails a read of that durable's state.
     /// `stream:<stream>` is a read of [`Hub::stream_state`], as `stream:KV_doc_rules`, and
@@ -1404,6 +1406,7 @@ impl MemoryClient {
         if !self.hub.lock().may_write(&self.identity, &subject) {
             return Err(State::denied(&self.identity, &subject));
         }
+        self.hub.take_cut(&subject)?;
         self.put_once(&subject, NOTES, &mut msg, None)
     }
 
@@ -1777,6 +1780,7 @@ impl Hub for MemoryClient {
                 return Err(HubError::NoRoute(subject));
             }
         }
+        self.hub.take_cut(&subject)?;
         // The deadline as the envelope carries it, a whole second: where this wait ends,
         // the unit reads the request as late.
         let until = whole_second_up(until);
@@ -2595,6 +2599,48 @@ mod tests {
         assert_eq!(m.place.cmp(&place), std::cmp::Ordering::Equal);
         assert!(std::collections::HashSet::from([place]).contains(&m.place));
         d.ack().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_cut_of_a_note_fails_the_next_send_to_that_seat_alone() {
+        let (hub, _) = MemoryHub::scripted();
+        hub.grant("sender", "note.>");
+        let sender = hub.connect("sender");
+        let note = |id: &str| Draft::new("note.note", json!({})).id(id);
+        let seat = Seat::from_key("worker.impl.demo.7").unwrap();
+
+        hub.cut("note.desk", 1);
+        hub.cut("note.worker.impl.demo.7", 0);
+        sender.send_note("desk", note("a")).await.unwrap();
+        sender.send_note("other", note("b")).await.unwrap();
+        let cut = sender.send_note("desk", note("c")).await;
+        assert!(matches!(cut, Err(HubError::Unreachable { .. })), "{cut:?}");
+        let cut = sender.send_note_to(&seat, note("d")).await;
+        assert!(matches!(cut, Err(HubError::Unreachable { .. })), "{cut:?}");
+        let sent = || {
+            let sent = hub.stored().into_iter().map(|s| s.subject);
+            sent.collect::<Vec<_>>()
+        };
+        assert_eq!(sent(), ["note.desk", "note.other"]);
+
+        // Each cut is of one send: the same note goes out at the next try.
+        sender.send_note("desk", note("c")).await.unwrap();
+        sender.send_note_to(&seat, note("d")).await.unwrap();
+        assert_eq!(sent()[2..], ["note.desk", "note.worker.impl.demo.7"]);
+    }
+
+    #[tokio::test]
+    async fn a_cut_of_a_request_fails_the_next_ask_and_stores_nothing() {
+        let (hub, clock) = MemoryHub::scripted();
+        hub.only("req.a.x", &["asker"]);
+        let asker = hub.connect("asker");
+        let ask = || asker.request(Draft::new("req.a.x", json!({})).id("r"), clock.now());
+        hub.cut("req.a.x", 0);
+        let cut = ask().await;
+        assert!(matches!(cut, Err(HubError::Unreachable { .. })), "{cut:?}");
+        assert!(hub.stored().is_empty());
+        assert!(matches!(ask().await, Ok(Answer::NoAnswer { .. })));
+        assert_eq!(hub.stored().len(), 1);
     }
 
     async fn note_for_desk() -> (MemoryHub, MemoryClient, Deliveries, Place) {

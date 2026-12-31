@@ -92,17 +92,19 @@ async fn legacy_head(
 }
 
 pub(super) fn progress(cursor: &Value) -> Outcome<sync::Progress> {
-    match cursor.get("progress") {
-        Some(saved) => serde_json::from_value(saved.clone()).map_err(|_| BAD),
-        None => Ok(sync::Progress {
-            anchor: cursor
-                .get("anchor")
-                .map(|v| serde_json::from_value(v.clone()))
-                .transpose()
-                .map_err(|_| BAD)?,
-            ..Default::default()
-        }),
+    let mut saved = cursor
+        .get("progress")
+        .cloned()
+        .unwrap_or_else(|| json!({"through": 0, "moves": [], "anchor": cursor["anchor"]}));
+    // ID-only positions can skip a push written at a second boundary.
+    // Rebuild these hints without losing the published push or pending moves.
+    if saved["anchor"].is_object() && saved["anchor"].get("created").is_none() {
+        saved["anchor"] = Value::Null;
     }
+    if saved["reopen_action"][1].is_u64() {
+        saved["reopen_action"] = Value::Null;
+    }
+    serde_json::from_value(saved).map_err(|_| BAD)
 }
 
 // A closure can be published before the preceding reopen. Fold the

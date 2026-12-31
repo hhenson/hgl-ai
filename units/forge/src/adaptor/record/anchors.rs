@@ -2,9 +2,76 @@
 //! the cursor while the feed is being read wins over this observation.
 use super::{ForgejoForge, Outcome, lookup_error, order, put, state_key, sync};
 use crate::adaptor::Ingress;
+use axum::http::StatusCode;
 use hgl_ai_kit::About;
 use serde_json::json;
-use std::sync::Arc;
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, Mutex};
+use tokio::sync::Notify;
+
+type Target = (String, u64);
+
+// One worker keeps the current PR at the front until it finishes.
+// Catch-up passes and retries join behind every PR already waiting.
+#[derive(Default)]
+pub(in crate::adaptor) struct Queue {
+    state: Mutex<State>,
+    wake: Notify,
+}
+
+#[derive(Default)]
+struct State {
+    pending: VecDeque<Target>,
+    failed: BTreeMap<Target, StatusCode>,
+}
+
+impl Queue {
+    pub(in crate::adaptor) fn put(&self, target: Target) {
+        let mut state = self.state.lock().unwrap();
+        if !state.pending.contains(&target) {
+            state.pending.push_back(target);
+            self.wake.notify_one();
+        }
+    }
+
+    async fn next(&self) -> Target {
+        loop {
+            if let Some(target) = self.state.lock().unwrap().pending.front().cloned() {
+                return target;
+            }
+            self.wake.notified().await;
+        }
+    }
+
+    fn finish(&self, result: Outcome<bool>) {
+        let mut state = self.state.lock().unwrap();
+        let target = state.pending.pop_front().expect("current history read");
+        state.failed.remove(&target);
+        match result {
+            Ok(true) => state.pending.push_back(target),
+            Ok(false) => (),
+            Err(status) => {
+                tracing::warn!(repo=%target.0, pr=target.1, %status, "could not refresh branch history");
+                state.failed.insert(target, status);
+            }
+        }
+    }
+
+    // A failed read is retried by the worker. Report its cause to Ready
+    // while keeping the normal refusal deadline for unproved histories.
+    pub(in crate::adaptor) fn waiting(&self, target: Target) -> Result<bool, StatusCode> {
+        let mut state = self.state.lock().unwrap();
+        let pending = state.pending.contains(&target);
+        if let Some(&status) = state.failed.get(&target) {
+            if !pending {
+                state.pending.push_back(target);
+                self.wake.notify_one();
+            }
+            return Err(status);
+        }
+        Ok(pending)
+    }
+}
 
 pub(in crate::adaptor) async fn work(ingress: Arc<Ingress>) {
     loop {
@@ -15,17 +82,11 @@ pub(in crate::adaptor) async fn work(ingress: Arc<Ingress>) {
 pub(in crate::adaptor) async fn once(ingress: &Ingress) {
     let target = ingress.anchors.next().await;
     let (name, pr) = &target;
-    let Some(repo) = ingress.repos.values().find(|repo| repo.repo == *name) else {
-        ingress.anchors.items().remove(&target);
-        return;
+    let result = match ingress.repos.values().find(|repo| repo.repo == *name) {
+        Some(repo) => refresh(ingress, repo, *pr).await,
+        None => Ok(false),
     };
-    let result = refresh(ingress, repo, *pr).await;
-    ingress.anchors.items().remove(&target);
-    match result {
-        Ok(true) => ingress.anchors.put(target, ()),
-        Ok(false) => (),
-        Err(status) => tracing::warn!(repo=%name, pr, %status, "could not refresh branch history"),
-    }
+    ingress.anchors.finish(result);
 }
 
 // Revisit a changed cursor, and catch up with rows that arrived during
@@ -88,4 +149,25 @@ async fn refresh(ingress: &Ingress, repo: &ForgejoForge, pr: u64) -> Outcome<boo
     }
     put(hub, &key, doc.value, Some(doc.revision)).await?;
     Ok(cold)
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn waiting_reads_precede_catch_up_periodic_and_failed_retries() {
+    let queue = Queue::default();
+    let key = |pr| ("repo".to_owned(), pr);
+    for pr in 1..=3 {
+        queue.put(key(pr));
+    }
+    assert_eq!(queue.next().await, key(1));
+    queue.finish(Ok(true));
+    assert_eq!(queue.next().await, key(2));
+    queue.finish(Err(StatusCode::BAD_GATEWAY));
+    assert_eq!(queue.waiting(key(2)), Err(StatusCode::BAD_GATEWAY));
+    queue.put(key(1));
+    assert_eq!(queue.next().await, key(3));
+    queue.finish(Ok(false));
+    assert_eq!(queue.next().await, key(1));
+    queue.finish(Ok(false));
+    assert_eq!(queue.next().await, key(2));
 }

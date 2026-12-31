@@ -835,6 +835,7 @@ async fn expired_legacy_opening_is_not_a_post_opening_move() {
     let b = at(&restarted, &state, NEXT);
     histories(&state, 82);
     delivery(&restarted, sync_hook(&state)).await.unwrap();
+    record::anchors::once(&restarted).await;
     assert_eq!(apply(&restarted, &b).await, Handled::Done);
     let events = snapshots(&bus);
     assert_eq!(events.iter().filter(|e| e.body["push"] == 82).count(), 1);

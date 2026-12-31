@@ -256,14 +256,26 @@ async fn a_scan_warms_a_moving_feed_before_ready_even_across_restart() {
     );
     let hub = ingress.hub.as_ref();
     let mut doc = hub.doc_get(&key).await.unwrap().unwrap();
-    doc.value["progress"]
+    // A cursor from before the upgrade has only the activity ID.
+    doc.value["progress"]["anchor"]
         .as_object_mut()
         .unwrap()
-        .remove("anchor");
+        .remove("created");
     hub.doc_update(&key, doc.value, doc.revision).await.unwrap();
     state.lock().unwrap().growing = Some(30_000);
     let scan = start(&bus, &state);
     assert!(scan.reconcile().await.unwrap().is_empty());
+    assert_eq!(state.lock().unwrap().growing, Some(30_000));
+    // Ready reaches this PR before the worker has taken its turn.
+    let ready = ready_note(&scan);
+    assert!(
+        matches!(apply(&scan, &ready).await, Handled::Stuck(why) if why.contains("history is pending"))
+    );
+    assert_eq!(state.lock().unwrap().growing, Some(30_000));
+    state.lock().unwrap().activity_unavailable = true;
+    record::anchors::once(&scan).await;
+    state.lock().unwrap().activity_unavailable = false;
+    assert!(matches!(apply(&scan, &ready).await, Handled::Stuck(_)));
     assert_eq!(state.lock().unwrap().growing, Some(30_000));
     record::anchors::once(&scan).await;
     assert!(state.lock().unwrap().growing.unwrap() > 30_600);

@@ -1596,11 +1596,20 @@ async fn publish(
     }
     // Where the save failed, the next attempt at the evidence asks the hub.
     binding.saved();
-    if progress.anchor.is_none() && ingress.anchors.active(&(name.clone(), number)) {
-        return Err(retry("the first read of the branch history is in progress"));
+    let waiting =
+        if progress.anchor.is_none() && !moved && !progress.has_gap() && !progress.needs_sync {
+            ingress.anchors.waiting((name.clone(), number))
+        } else {
+            Ok(false)
+        };
+    if waiting == Ok(true) {
+        return Err(retry("the first read of the branch history is pending"));
     }
     *proving = true;
-    let found = sync::current_position(repo, number, &pull, &progress, moved, None).await;
+    let found = match waiting {
+        Ok(_) => sync::current_position(repo, number, &pull, &progress, moved, None).await,
+        Err(status) => Err(status.into()),
+    };
     let sync::Position {
         push: position,
         updates,

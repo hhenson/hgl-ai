@@ -175,13 +175,20 @@ pub(super) async fn observe(
     .map_err(StatusCode::from)
 }
 
+/// Forgejo orders activities by whole creation second, then by ID.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+pub(super) struct Activity {
+    created: Option<i64>,
+    activity: u64,
+}
+
 /// A verified place in the repository's activity feed. A later read stops
 /// here, so its cost depends on what has happened since and not on the age
 /// of the PR.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub(crate) struct Anchor {
-    /// Every row of the branch up to this activity ID is accounted for.
-    activity: u64,
+    #[serde(flatten)]
+    place: Activity,
     /// The branch tip, the number of its updates since the opening and the
     /// last timeline push that they explain, all at that place.
     head: String,
@@ -243,7 +250,7 @@ pub(super) struct Progress {
     /// Timeline comment and matching reopen action in the activity feed.
     /// Legacy reopen_boundary stored an unproved tip and is ignored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reopen_action: Option<(u64, u64)>,
+    pub reopen_action: Option<(u64, Activity)>,
     /// Feed length at the last live read, possibly ahead of that head.
     #[serde(default)]
     pub activity_length: u64,

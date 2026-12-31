@@ -347,13 +347,15 @@ sides of it (#4545). It does not if a later row is a push to that commit, since
 the rows can be out of order. The pending batch
 saves both the timeline position and the branch update count.
 
-Each verified position also saves its place in the activity feed. A
-later read stops there, so its cost does not grow with the age of the
-PR. The rows of the newest page are read again, since a row can appear
+Each verified position saves the creation second and activity ID, in
+that order. The adaptor rebuilds older ID-only positions. A later read
+stops at the saved pair and requires the timeline to confirm any unpublished
+push. The rows of the newest page are read again, since a row can appear
 late. If the read limit comes before the saved place, the timeline must
 show no closure since then and no push that the feed rows do not explain.
 Scans and deliveries queue a background read for each open local PR.
-Periodic reads refresh it. The first walk catches up with a second pass
+Periodic reads refresh it. Ready waits for a queued first read. Retries
+join the back of the queue. The first walk catches up with a second pass
 and saves its place only if the PR cursor is unchanged. This spends no
 push receipt. Pending visits still need proof at publication.
 When a page moves, the reader finds the last row it took and continues
