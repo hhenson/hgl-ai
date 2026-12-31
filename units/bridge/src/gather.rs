@@ -37,7 +37,7 @@ pub(super) fn is(msg: &Message) -> bool {
 }
 
 /// Whether the document's `turn` is a control seat's own on such notes.
-fn on_lines(turn: &Value) -> bool {
+pub(super) fn on_lines(turn: &Value) -> bool {
     let start = &turn["start"];
     start["notes"][0]["kind"] == NOTE.trim_start_matches("note.")
         && start["role"] != deputy::ROLE
@@ -466,16 +466,21 @@ impl SeatRt {
     /// settled once the first turn is its end.
     pub(super) async fn reassemble(&mut self, bus: &Bus) -> Result<()> {
         let mut doc = bus.record(&self.doc).await?;
-        let of_lines = |row: &&Value| row["notes"].is_array();
         let mut gone = Vec::new();
-        let rows = list(&doc.value, "again").iter().filter(of_lines);
-        let wanted: Vec<String> = rows.flat_map(ids).collect();
-        for id in wanted {
+        let mut wanted = Vec::new();
+        for row in list(&doc.value, "again") {
+            wanted.extend(ids(row).into_iter().map(|id| (id, true)));
+            // The turn on one note never ran ([`deputy::give_back`]).
+            let one = row["note"].as_str().filter(|_| deputy::unstarted(row));
+            wanted.extend(one.map(|id| (id.to_owned(), false)));
+        }
+        for (id, of_lines) in wanted {
             let here = |d: &Delivery| d.message.as_ref().is_ok_and(|msg| msg.env.id == id);
             if self.pending.iter().any(here) {
                 continue;
             }
-            match bus.hub.fetch(&id).await?.filter(is) {
+            let msg = bus.hub.fetch(&id).await?;
+            match msg.filter(|msg| !of_lines || is(msg)) {
                 // Its own delivery takes the place of this one where it still comes.
                 Some(msg) => held::queue(&mut self.pending, Delivery::detached(msg)),
                 None => gone.push(id),
@@ -492,7 +497,9 @@ impl SeatRt {
             notes.retain(|id| !gone.contains(id));
             row["notes"] = json!(notes);
         }
-        rows.retain(|row| row["notes"] != json!([]));
+        rows.retain(|row| {
+            row["notes"] != json!([]) && !gone.iter().any(|id| row["note"] == id.as_str())
+        });
         if !rows.is_empty() {
             next["again"] = json!(rows);
         } else if let Some(fields) = next.as_object_mut() {
@@ -756,7 +763,11 @@ pub(super) fn left(pending: &VecDeque<Delivery>, row: &Value) -> Option<Value> {
     let waits: Vec<_> = waits.map(|msg| msg.env.id.as_str()).collect();
     let mut notes = ids(row);
     notes.retain(|id| waits.contains(&id.as_str()));
-    (!notes.is_empty()).then(|| json!({"notes":notes,"turn":row["turn"]}))
+    (!notes.is_empty()).then(|| {
+        let mut left = row.clone();
+        left["notes"] = json!(notes);
+        left
+    })
 }
 
 /// Put back the notes of a turn that did not start.
@@ -942,12 +953,12 @@ pub(super) fn died(turn: &Value, out: &TurnOut) -> Option<Value> {
     if !on_lines(turn) || out.outcome == "clean" || ended {
         return None;
     }
-    if turn.get("again").is_some() || !list(turn, "spoke").is_empty() {
+    if deputy::second(turn) || !list(turn, "spoke").is_empty() {
         let (id, notes) = (&turn["id"], ids(turn).join(", "));
         tracing::warn!("turn {id} died, and its notes do not run again: {notes}");
         return None;
     }
-    Some(json!({"notes":turn["notes"],"turn":turn["id"]}))
+    Some(json!({"notes":turn["notes"],"turn":deputy::first(turn)}))
 }
 
 /// Whether the turn runs again on notes that keep the end by the first one. That was stated
@@ -1413,6 +1424,26 @@ mod tests {
             assert_eq!(done, kept.then_some(kit::State::Done));
             assert!(kept);
         }
+    }
+
+    /// A `moved` note can have brought the one whose turn never ran, and the inbox does not
+    /// give it again. One that the hub holds no longer has no turn.
+    #[tokio::test(start_paused = true)]
+    async fn a_note_whose_turn_never_ran_is_here_again_without_the_inbox() {
+        let row = |id: &str| json!({"note":id,"turn":"t","unstarted":true});
+        let died = json!({"note":"died","turn":"t"});
+        let mut rig = Rig::new(json!({"again":[row("one"), row("gone"), died]})).await;
+        let note = Draft::new("note.assign", json!({"text":"work"})).id("one");
+        let sender = rig.hub.connect("coordinator");
+        sender.send_note("architect", note).await.unwrap();
+        for _ in 0..2 {
+            rig.seat.reassemble(&rig.bus).await.unwrap();
+            let here = rig.seat.pending.iter();
+            let here: Vec<_> = here.map(|d| &d.message.as_ref().unwrap().env.id).collect();
+            assert_eq!(here, ["one"]);
+        }
+        let again = &rig.seat.doc.lock().await.value["again"];
+        assert_eq!(*again, json!([row("one"), died]));
     }
 
     /// A note had no room, and has it since the ways are shorter. The ticks come faster than

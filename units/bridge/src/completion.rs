@@ -49,6 +49,7 @@ impl Job {
             ready: false,
             read: None,
             tree: None,
+            undo: Default::default(),
         }
     }
 
@@ -637,6 +638,7 @@ pub(super) fn displaced(turn: &Value, now: Time) -> Result<Value> {
         last_message: None,
         result: Value::Null,
         said: Default::default(),
+        unstarted: None,
     };
     let mut body = out.end_event(turn, now)?;
     // A writing start ends writing, at the same head and binding. What the
@@ -669,10 +671,16 @@ pub(super) fn decided(bus: &Bus, mut next: Value, out: &TurnOut) -> Result<Value
     if let Some(about) = turn.get("about") {
         end["about"] = about.clone();
     }
-    if let Some(row) = gather::died(&turn, out) {
-        deputy::owe(&mut next, row);
-    }
-    match deputy::died(&next, &turn, out)? {
+    let died = if let Some(undo) = &out.unstarted {
+        deputy::give_back(&mut next, &turn, &undo.asks);
+        None
+    } else {
+        if let Some(row) = gather::died(&turn, out) {
+            deputy::owe(&mut next, row);
+        }
+        deputy::died(&next, &turn, out)?
+    };
+    match died {
         Some(deputy::Died::Again(row)) => deputy::owe(&mut next, row),
         Some(deputy::Died::Unsure(row)) => {
             bus.check("evt.bridge.note.v1", &row["notice"])?;

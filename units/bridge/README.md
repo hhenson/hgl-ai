@@ -28,12 +28,15 @@ writes for an older bridge, is accepted and not read.
 
 At its start the bridge raises its own soft limit on open files to what the host allows (`src/nofile.rs`, hgl-ai#7576), since it holds a lock file for each worker in hand.
 Its first line on standard error names the limit in force, and says so where the raise failed; the service goes on.
+On macOS that is the kernel's own ceiling where the soft limit is higher.
 Every program that the bridge starts keeps the limit that the bridge was given.
 
 Where the host has no open file or process left (`EMFILE`, `ENFILE`, `EAGAIN`), a turn whose command cannot start waits and makes the whole start again every 10 s, in every kind of seat.
 Meanwhile it keeps its notes and its tree and no open file of the failed start, and nothing counts as a failure of the task.
 `bridge end turn` ends such a turn too.
-A stop ends it at once as a `restart`, as one that a restart cuts short, and what follows is the same.
+A stop gives it back at once, and it does not count as a failure (`work::put_back`, `deputy::give_back`): the seat waits again for the replies that its notes ended, and the next bridge runs the notes, a release pass as the Ready that it was.
+A worker's or a topic's turn leaves no start and no end.
+A control seat's own turn had stated its start, so it ends as `shutdown`, and its notes have a row in `again` in the seat's document.
 The health check `starts` warns while a turn waits so.
 Any other cause ends the turn as `failed`, with the reason in `error`.
 

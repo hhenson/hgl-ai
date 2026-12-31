@@ -159,6 +159,12 @@ fn expected(unit: &str, path: &str) -> bool {
     }
 }
 
+/// Nobody has the file. Any other error of `landed_file` says nothing about that.
+pub(crate) fn absent(e: &anyhow::Error) -> bool {
+    let kind = |e: &std::io::Error| e.kind() == ErrorKind::NotFound;
+    e.chain().any(|e| e.downcast_ref().is_some_and(kind))
+}
+
 impl Proof<'_> {
     /// The text of a unit's file at the landing of this version.
     pub(crate) async fn landed_file(

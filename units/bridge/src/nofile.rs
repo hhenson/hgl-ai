@@ -4,8 +4,9 @@
 //!
 //! A hard limit is not always one that the kernel takes as a soft one: launchd states an
 //! infinite one, and macOS refuses more than its own ceiling. So the kernel is asked by
-//! trying ([`climb`]), on each platform alike. The programs that the bridge starts keep the
-//! soft limit that the bridge was given ([`keep`]).
+//! trying ([`climb`]), on each platform alike. A limit that it takes need not be the one that
+//! it goes by, so the start line has what is in force ([`in_force`]). The programs that the
+//! bridge starts keep the soft limit that the bridge was given ([`keep`]).
 use std::{io, sync::OnceLock};
 
 /// The limits that this process was given, once [`raise`] was to change them.
@@ -79,17 +80,35 @@ fn raise() -> io::Result<()> {
     climb(given, set).map(|_| ())
 }
 
+/// The limit that the kernel goes by. macOS can keep a soft limit over its own ceiling, also an
+/// infinite one, and goes by the lower of the two: `getdtablesize` gives that. Elsewhere it is
+/// the soft limit.
+pub(super) fn in_force() -> io::Result<libc::rlim_t> {
+    let soft = limits()?.soft;
+    // SAFETY: the call takes nothing and only reads this process's limit.
+    let table = unsafe { libc::getdtablesize() };
+    Ok(lower(soft, table))
+}
+
+/// `table` has no more than its type holds, and is no answer where it is not positive.
+fn lower(soft: libc::rlim_t, table: libc::c_int) -> libc::rlim_t {
+    match libc::rlim_t::try_from(table) {
+        Ok(table) if table > 0 => soft.min(table),
+        _ => soft,
+    }
+}
+
 /// Raise the limit, and give the start line of the log with the one then in force. A
 /// failure is said there and ends nothing.
 pub(super) fn start() -> String {
     let raised = raise();
-    line(raised, limits().map(|now| now.soft))
+    line(raised, in_force())
 }
 
-fn line(raised: io::Result<()>, soft: io::Result<libc::rlim_t>) -> String {
-    let mut line = match soft {
+fn line(raised: io::Result<()>, limit: io::Result<libc::rlim_t>) -> String {
+    let mut line = match limit {
         Ok(libc::RLIM_INFINITY) => "bridge: starting, with no limit on open files".to_owned(),
-        Ok(soft) => format!("bridge: starting, with a limit of {soft} open files"),
+        Ok(limit) => format!("bridge: starting, with a limit of {limit} open files"),
         Err(error) => format!("bridge: starting, with an unknown limit on open files ({error})"),
     };
     if let Err(error) = raised {
@@ -145,6 +164,18 @@ mod tests {
         };
         let refused = climb(given, |_| Err(io::Error::from_raw_os_error(libc::EPERM)));
         assert_eq!(refused.unwrap_err().raw_os_error(), Some(libc::EPERM));
+    }
+
+    /// macOS takes a soft limit over its ceiling, and goes by the ceiling.
+    #[test]
+    fn the_limit_in_force_is_the_lower_of_the_soft_one_and_the_kernels() {
+        assert_eq!(lower(libc::RLIM_INFINITY, 245_760), 245_760);
+        assert_eq!(lower(1_048_576, 245_760), 245_760);
+        assert_eq!(lower(1024, 1024), 1024);
+        assert_eq!(lower(1024, 245_760), 1024);
+        for none in [0, -1] {
+            assert_eq!(lower(1024, none), 1024);
+        }
     }
 
     #[test]

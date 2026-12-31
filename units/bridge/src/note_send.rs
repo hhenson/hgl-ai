@@ -2619,6 +2619,7 @@ mod relay_tests {
             ready: false,
             read: None,
             tree: None,
+            undo: Default::default(),
         }
     }
 

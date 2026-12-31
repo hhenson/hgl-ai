@@ -2740,6 +2740,7 @@ mod tests {
                 ready: false,
                 read: None,
                 tree: None,
+                undo: Default::default(),
             };
             if let Some(flow) = flow {
                 job.turn["flow"] = flow.clone();
@@ -2904,8 +2905,23 @@ mod tests {
             let card = json!({"seat":worker,"repo":"demo","issue":12,"asks":[ask],
                 "bindings":[{"number":1,"host":"one","account":"login","model":"model-a"}]});
             let bus = &rig.bus;
-            bus.hub.doc_create(&key, card).await.unwrap();
+            bus.hub.doc_create(&key, card.clone()).await.unwrap();
             let admission = WorkerAdmission::new(&rig, bus, name).await;
+            // The bridge stops before the command runs: the wait and its pass are as before,
+            // and the next admission makes the same turn of them (hgl-ai#7576).
+            let (begun, job) = admission.begin(&msg, current).await;
+            assert!(matches!(begun, work::Begun::Started));
+            let out = TurnOut::unstarted(job.undo);
+            let back = work::finish(bus, &admission.doc, &job.id, &out, false).await;
+            assert!(back.unwrap());
+            let left = bus.hub.doc_get(&key).await.unwrap().unwrap().value;
+            assert_eq!(left, card);
+            let note = bus.hub.doc_get(&dispatch::note_key(&msg.env.id)).await;
+            assert!(note.unwrap().unwrap().value.get("end").is_none());
+            let kinds = rig.memory.stored().into_iter();
+            let mut kinds = kinds.map(|stored| stored.subject);
+            assert!(kinds.all(|kind| kind != "evt.bridge.turn"));
+
             let (begun, job) = admission.begin(&msg, current).await;
             assert!(matches!(begun, work::Begun::Started));
             let saved = bus.hub.doc_get(&key).await.unwrap().unwrap().value;

@@ -413,6 +413,26 @@ pub(super) fn replies_to(by: &Senders, value: &Value, msg: &Message) -> bool {
         .any(|a| waiting(a) && replies::candidate(by, value, a, msg))
 }
 
+/// The asks of `before` that an admission with the answers `ids` ended.
+pub(super) fn taken_asks(before: &Value, ids: &Value) -> Vec<Value> {
+    let ids = ids.as_array().map_or(&[][..], Vec::as_slice);
+    let asks = bindings::list(before, "asks").iter();
+    asks.filter(|ask| ids.contains(&ask["id"]))
+        .cloned()
+        .collect()
+}
+
+/// Have the seat wait again for the asks `rows`, before those that it has since.
+pub(super) fn wait_again(value: &mut Value, rows: &[Value]) {
+    let asks = bindings::list(value, "asks");
+    let has = |row: &&Value| asks.iter().any(|ask| ask["id"] == row["id"]);
+    let mut all: Vec<_> = rows.iter().filter(|row| !has(row)).cloned().collect();
+    if !all.is_empty() {
+        all.extend(asks.iter().cloned());
+        value["asks"] = json!(all);
+    }
+}
+
 /// End the asks named in `ids`. None are where a turn saved none.
 pub(super) fn clear(value: &mut Value, ids: &Value) {
     let ids = ids.as_array().map_or(&[][..], Vec::as_slice);
@@ -1036,8 +1056,17 @@ impl SeatRt {
                 }
             }
         }
+        // Its first turn never ran, as the bridge stopped ([`deputy::give_back`]).
+        if !deputy
+            && !gather::is(msg)
+            && let Some(row) = deputy::owed(&before, &msg.env.id)
+        {
+            job.turn["again"] = row.clone();
+            again = deputy::pay(&mut next, &msg.env.id);
+        }
         next["turn"] = job.turn.clone();
         next["turn"]["answers"] = replies::ends(&doc.name, &scoped, msg, found.as_ref());
+        job.undo.asks = taken_asks(&before, &next["turn"]["answers"]);
         if let Some(found) = &found {
             replies::claim(&doc.name, &mut next, &msg.env.id, old, found)?;
         }

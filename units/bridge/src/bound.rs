@@ -1091,13 +1091,19 @@ impl Bound {
             }
         }
         let run = self.running.take().unwrap();
-        self.done = None;
+        let undo = self.done.take().and_then(|out| out.unstarted);
+        let open = matches!(decided, Ok(true)) && undo.is_some_and(|undo| undo.note.is_some());
         self.activity.turn_ended(bus.hub.clock().now());
         // The note's end is durable, so a copy that comes again is only acked,
         // once the end is out: a bind's displacement may not be yet. It is
         // held before the read, which can fail.
+        // One that was given back has no end: it goes back to the hub as this bridge leaves.
         if let Some(d) = run.delivery {
-            self.settling.push((Some(json!(run.id)), d));
+            if open {
+                held::queue(&mut self.pending, d);
+            } else {
+                self.settling.push((Some(json!(run.id)), d));
+            }
         }
         self.look(bus).await?;
         if let Err(error) = self.ack_settled(bus).await {

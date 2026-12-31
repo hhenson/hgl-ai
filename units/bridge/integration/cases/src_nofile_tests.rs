@@ -15,12 +15,18 @@ async fn a_started_program_keeps_the_limit_from_before_the_raise() {
     let raised = limits().unwrap();
     assert!(raised.soft > given.soft && raised.hard == hard, "{said}");
     assert!(!said.contains("could not"), "{said}");
-    // It is the highest that the kernel takes.
-    let more = Limits {
-        soft: raised.soft.saturating_add(1),
-        hard,
-    };
-    assert!(raised.soft == hard || set(more).is_err(), "{said}");
+    // The line has what the kernel goes by, also where it keeps a higher soft limit.
+    // SAFETY: the call takes nothing and only reads this process's limit.
+    let table = unsafe { libc::getdtablesize() };
+    let table = libc::rlim_t::try_from(table).unwrap();
+    assert!(
+        table > given.soft && table <= raised.soft,
+        "{table}: {said}"
+    );
+    assert!(
+        said.ends_with(&format!("a limit of {table} open files")),
+        "{said}"
+    );
 
     let mut command = tokio::process::Command::new("sh");
     command.args(["-c", "ulimit -Sn"]);

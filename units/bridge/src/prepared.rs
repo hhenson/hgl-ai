@@ -886,6 +886,7 @@ mod tests {
             ready: false,
             read: None,
             tree: None,
+            undo: Default::default(),
         }
     }
 

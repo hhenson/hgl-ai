@@ -25,6 +25,19 @@ pub(super) struct Job {
     pub read: Option<kit::About>,
     /// The lock of the task's tree, for as long as the command runs.
     pub tree: Option<Arc<SeatLock>>,
+    pub undo: Undo,
+}
+
+/// What the admission of a turn took, for the turn to be given back whole where its command
+/// never ran (hgl-ai#7576).
+#[derive(Debug, Default, PartialEq)]
+pub(super) struct Undo {
+    /// The asks that its note ended, as the seat's document had them.
+    pub asks: Vec<Value>,
+    /// The same of the control seat of a topic.
+    pub parent: Vec<Value>,
+    /// The overrides of the note's document from before the claim. None: no note was claimed.
+    pub note: Option<Value>,
 }
 
 impl Job {
@@ -49,6 +62,9 @@ pub(super) struct TurnOut {
     /// The command result, with display text kept separately. Null where it gave none.
     pub result: Value,
     pub said: note_send::Said,
+    /// The bridge stopped before the command ran: the turn is given back by this, and
+    /// counts as no failure.
+    pub unstarted: Option<Undo>,
 }
 
 impl TurnOut {
@@ -61,6 +77,7 @@ impl TurnOut {
             result: Value::Null,
             last_message: None,
             said: Default::default(),
+            unstarted: None,
         }
     }
 
@@ -74,17 +91,25 @@ impl TurnOut {
         out
     }
 
-    /// The end of a turn that ended before its command ran. A stop ends it as a restart
-    /// does one that runs, so what follows a restart is what follows here.
-    fn ended_first(why: &EndedFirst) -> Self {
+    /// The end of a turn that ended before its command ran. At a stop that is no end of its
+    /// work: the next bridge has it again.
+    fn ended_first(why: &EndedFirst, undo: Undo) -> Self {
         match why {
             EndedFirst::Asked(reason) => {
                 let mut out = Self::failed("controller-ended");
                 out.ending = Some(json!({"kind":"controller-ended","reason":reason}));
                 out
             }
-            EndedFirst::Stop => Self::failed("restart"),
+            EndedFirst::Stop => Self::unstarted(undo),
         }
+    }
+
+    /// The bridge stopped before the command of the turn ran.
+    pub fn unstarted(undo: Undo) -> Self {
+        let mut out = Self::failed("restart");
+        (out.outcome, out.ending) = ("shutdown".into(), None);
+        out.unstarted = Some(undo);
+        out
     }
 }
 
@@ -286,7 +311,7 @@ pub(super) async fn turn(
     if let Err(error) = &ended
         && let Some(why) = error.downcast_ref()
     {
-        return Ok(TurnOut::ended_first(why));
+        return Ok(TurnOut::ended_first(why, job.undo));
     }
     ended
 }
@@ -493,6 +518,7 @@ impl Job {
             result: result.clone(),
             last_message: None,
             said: Default::default(),
+            unstarted: None,
             ending: result.get("failure").map(|f| f["ending"].clone()),
         };
         ensure!(
@@ -849,17 +875,29 @@ mod tests {
                 "seat":{"kind":"worker","role":"review","repo":"demo","issue":12},
                 "task":{"repo":"demo","issue":12},"binding":1,"family":null,"can_write":false,
                 "started_at":"20261231T183000Z","notes":[{"id":"note-1","seq":1}]}});
-        for (why, ending) in [
+        let undo = || Undo {
+            asks: vec![json!({"id":"ask-a"})],
+            ..Default::default()
+        };
+        for (why, phase, outcome, ending) in [
             (
                 asked,
-                json!({"kind":"controller-ended","reason":"the seat moved"}),
+                "failed",
+                "failed",
+                Some(json!({"kind":"controller-ended","reason":"the seat moved"})),
             ),
-            (stop, json!({"kind":"restart"})),
+            (stop, "ended", "shutdown", None),
         ] {
-            let end = TurnOut::ended_first(why.downcast_ref().unwrap());
-            let end = end.end_event(&turn, bus.hub.clock().now()).unwrap();
+            let out = TurnOut::ended_first(why.downcast_ref().unwrap(), undo());
+            // Only a stop gives the turn back.
+            assert_eq!(out.unstarted, ending.is_none().then(undo));
+            let end = out.end_event(&turn, bus.hub.clock().now()).unwrap();
             bus.check("evt.bridge.turn.v3", &end).unwrap();
-            assert_eq!(end["ending"], ending);
+            assert_eq!(
+                (&end["phase"], &end["outcome"]),
+                (&json!(phase), &json!(outcome))
+            );
+            assert_eq!(end.get("ending"), ending.as_ref());
             // No reason that a reader could count as the same one again.
             assert!(end.get("error").is_none());
         }

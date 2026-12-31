@@ -15,6 +15,7 @@ async fn a_start_that_finds_no_file_left_holds_none() {
         ready: false,
         read: None,
         tree: None,
+        undo: Default::default(),
     };
     let given = nofile::limits().unwrap();
     nofile::set(nofile::Limits { soft: 64, ..given }).unwrap();

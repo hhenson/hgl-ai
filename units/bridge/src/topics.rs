@@ -872,8 +872,13 @@ impl SeatRt {
         let asked = Some((parent.name.as_str(), &parent.value));
         let basis = state.basis(&self.cfg.name);
         let begun = work::begin(bus, &doc, &mut job, Some(&msg), basis, asked, &admission).await?;
+        let waits = parent.value.clone();
         drop((held, parent));
         self.settle_claim(bus, &doc).await?;
+        if job.turn["claim"]["source"] == seat::document(&self.cfg.name) {
+            let id = &job.turn["claim"]["match"]["id"];
+            job.undo.parent = dispatch::taken_asks(&waits, &json!([id]));
+        }
         match begun {
             work::Begun::Not | work::Begun::Unproven => Ok(Taken::Waits),
             // The seat's own wait that the note answers is over before the note is.
@@ -1021,6 +1026,19 @@ impl SeatRt {
         };
         self.desk.running = None;
         let doc = run.topic.clone().context("no topic")?;
+        // The wait that the note ended is back before the note is open.
+        if let Some(undo) = out
+            .unstarted
+            .as_ref()
+            .filter(|undo| !undo.parent.is_empty())
+        {
+            let mut parent = bus.record(&self.doc).await?;
+            let mut next = parent.value.clone();
+            dispatch::wait_again(&mut next, &undo.parent);
+            if next != parent.value {
+                parent.save(bus, next).await?;
+            }
+        }
         let ended = match work::finish(bus, &doc, &run.id, out, true).await {
             // The end that the document has instead is out before the note goes.
             Ok(false) if held => {
@@ -1036,13 +1054,14 @@ impl SeatRt {
         if let Err(error) = ended {
             return self.hold_topic(error);
         }
-        let Some((run, _)) = self.ends.remove(name) else {
+        let Some((run, out)) = self.ends.remove(name) else {
             return Ok(());
         };
         // A close run again has no delivery of its own. A send of the seat's
         // own ask that admission found publishing settles before the note goes.
         if let Some(delivery) = run.delivery {
             match &delivery.message {
+                Ok(_) if out.unstarted.is_some() => held::queue(&mut self.pending, delivery),
                 Ok(msg) if !self.answered(bus, msg).await? => {
                     held::queue(&mut self.pending, delivery);
                 }
