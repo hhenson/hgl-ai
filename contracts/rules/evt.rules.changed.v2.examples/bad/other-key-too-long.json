@@ -1,15 +1,15 @@
 {
   "env": {
-    "id": "rules-rev-61",
+    "id": "rules-rev-65",
     "kind": "evt.rules.changed",
-    "v": 1,
+    "v": 2,
     "time": "20261231T190000Z",
     "sender": "rules"
   },
   "body": {
-    "revision": 61,
+    "revision": 65,
     "keys": [
-      "roles.author_cargo.build-host-aaaaaaaaaaaaaaaaaaaaaa.demo.lib_rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr"
+      "fleet.open_prs.rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr"
     ],
     "stamp": "20261231T190000Z",
     "reason": "full host and repository names"

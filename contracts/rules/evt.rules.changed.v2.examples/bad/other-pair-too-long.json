@@ -2,7 +2,7 @@
   "env": {
     "id": "rules-rev-66",
     "kind": "evt.rules.changed",
-    "v": 1,
+    "v": 2,
     "time": "20261231T190000Z",
     "sender": "rules"
   },

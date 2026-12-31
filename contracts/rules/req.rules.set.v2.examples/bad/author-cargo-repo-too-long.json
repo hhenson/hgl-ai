@@ -2,7 +2,7 @@
   "env": {
     "id": "rs-author-cargo-repo-too-long",
     "kind": "req.rules.set",
-    "v": 1,
+    "v": 2,
     "time": "20261231T190000Z",
     "sender": "operator",
     "until": "20261231T190500Z",
