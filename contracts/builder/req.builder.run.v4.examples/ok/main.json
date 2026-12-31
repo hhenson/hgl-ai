@@ -1,0 +1,21 @@
+{
+  "env": {
+    "kind": "req.builder.run",
+    "v": 4,
+    "sender": "operator",
+    "id": "ask-main-linux",
+    "time": "20261231T192000Z",
+    "reply": "_INBOX.operator.main",
+    "until": "20261231T192500Z"
+  },
+  "body": {
+    "purpose": "main",
+    "batch": "main-20261231-01",
+    "repo": "demo",
+    "head": "1111111111111111111111111111111111111111",
+    "unit": "cli",
+    "platform": "linux",
+    "arch": "x86_64",
+    "id": "20261231-192000-aa0001"
+  }
+}

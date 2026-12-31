@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Level: the task's. Envelope of a main-run message. Main work has repository and head scope without a seat or task.",
+  "type": "object",
+  "$ref": "../common/envelope.v1.schema.json",
+  "properties": {
+    "about": {
+      "type": "object",
+      "properties": {
+        "issue": {
+          "enum": []
+        },
+        "pr": {
+          "enum": []
+        }
+      }
+    },
+    "seat": {
+      "enum": []
+    },
+    "seat_parts": {
+      "enum": []
+    },
+    "role": {
+      "enum": []
+    }
+  }
+}

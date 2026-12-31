@@ -1,0 +1,18 @@
+{
+  "purpose": "main",
+  "batch": "main-20261231-01",
+  "repo": "demo",
+  "head": "1111111111111111111111111111111111111111",
+  "unit": "cli",
+  "platform": "linux",
+  "arch": "x86_64",
+  "id": "20261231-193000-bb0001",
+  "kind": "release",
+  "build": "20261231-192000-aa0001",
+  "builder": "build-a",
+  "host": "test-a",
+  "ask": "ask-main-linux",
+  "tree": "2222222222222222222222222222222222222222",
+  "steps": [],
+  "status": "queued"
+}

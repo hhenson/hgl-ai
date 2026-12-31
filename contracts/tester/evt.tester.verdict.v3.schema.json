@@ -1,0 +1,93 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Level: the task's. Terminal main test verdict, scoped to the fixed head, recipe platform and reserved run.",
+  "$ref": "main-test.v1.schema.json",
+  "oneOf": [
+    {
+      "properties": {
+        "status": {
+          "const": "pass"
+        },
+        "steps": {
+          "$ref": "../builder/evt.builder.built.v5.schema.json#/oneOf/0/properties/steps",
+          "items": {
+            "properties": {
+              "tests": {
+                "properties": {
+                  "failed": {
+                    "const": 0
+                  }
+                }
+              }
+            }
+          }
+        },
+        "tests": {
+          "properties": {
+            "failed": {
+              "const": 0
+            }
+          }
+        }
+      },
+      "required": [
+        "status",
+        "recipe_rev",
+        "tests"
+      ]
+    },
+    {
+      "properties": {
+        "status": {
+          "const": "fail"
+        },
+        "steps": {
+          "$ref": "../builder/evt.builder.built.v5.schema.json#/oneOf/1/properties/steps"
+        }
+      },
+      "required": [
+        "status",
+        "recipe_rev",
+        "reason",
+        "tests"
+      ]
+    },
+    {
+      "properties": {
+        "status": {
+          "const": "skipped"
+        },
+        "steps": {
+          "items": {
+            "properties": {
+              "status": {
+                "const": "skipped"
+              }
+            }
+          }
+        },
+        "tests": {
+          "properties": {
+            "passed": {
+              "const": 0
+            },
+            "failed": {
+              "const": 0
+            },
+            "skipped": {
+              "const": 0
+            },
+            "unreported_steps": {
+              "const": 0
+            }
+          }
+        }
+      },
+      "required": [
+        "status",
+        "reason",
+        "tests"
+      ]
+    }
+  ]
+}
