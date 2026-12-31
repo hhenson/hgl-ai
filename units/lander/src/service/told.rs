@@ -43,17 +43,17 @@ impl Lander {
         s: &Settings,
         ask: &LandAsk,
         body: Value,
-    ) -> Result<Next> {
+    ) -> Result<bool> {
         let mut slot = r.slot.lock().await;
         let journal = self.journal(&mut slot, &ask.repo, &s.figures).await?;
         if !journal.queue().asks().contains(ask) {
-            return Ok(Next::Again);
+            return Ok(false);
         }
         if let Err(e) = journal.refuse(ask, body).await {
             self.let_go(&ask.repo, &mut slot).await;
             return Err(e);
         }
-        Ok(Next::Again)
+        Ok(true)
     }
 
     /// Say why the attempt did not land. The ask waits, and the next attempt needs a proof

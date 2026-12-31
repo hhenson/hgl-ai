@@ -25,6 +25,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// What is kept from message to message.
 #[derive(Clone, Default)]
 pub struct Kept {
+    pub(super) statuses: Arc<tokio::sync::Mutex<super::status::Statuses>>,
     rows: Arc<Mutex<Rows>>,
     /// The documents of the other units.
     pub(super) sets: Arc<Sets>,
@@ -327,6 +328,18 @@ impl Reading {
         let mut state = lock(&self.state);
         state.step += 1;
         Ok(state.step)
+    }
+
+    /// Reservations for a read-only decision from the rows in hand.
+    pub(super) async fn reservations(&self, hub: &dyn Hub) -> Result<Option<Journal>> {
+        let doc = hub.doc_get(KEY).await?.context("missing task pool")?;
+        if lock(&self.state).pool != Some(doc.revision) {
+            // Let Journal::load refresh the reading and the rows together.
+            return Ok(None);
+        }
+        let mut journal: Journal = crate::evidence::decode(hub, doc.value).await?;
+        journal.reading = self.clone();
+        Ok(Some(journal))
     }
 
     /// This message saved the pool.
