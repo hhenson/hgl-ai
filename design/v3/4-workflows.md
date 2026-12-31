@@ -634,7 +634,8 @@ sequenceDiagram
 - The way back acts only when a new version fails its health check.
   It does not catch two units that misunderstand each other while both look healthy.
   That shows in live work, and a person rolls back with one command, `hgl-ai deploy rollback UNIT`.
-  Such a fault means that a contract lacks an example: the fix adds the example, then fixes the unit.
+  The fix is in the unit that is wrong.
+  Where the contract's examples did not cover the case, the missing example is added first.
 - A change to the rules document is not a deploy.
 
 ### Rights before the version that needs them

@@ -287,7 +287,8 @@ line, and a change to `proto` alone selects 47 of the 74 gate steps on Linux.
 2. **The compiler no longer catches a mismatch between units.** Contract tests
    do, as far as the examples go.
    A mismatch that they miss, and that leaves both units healthy, shows in live work.
-   A person then rolls back with one command, and the fix adds the missing example.
+   A person then rolls back with one command.
+   Where the contract's examples did not cover the case, the fix adds the missing one.
 3. **Some types are written twice.** Each unit keeps its own types for the messages it
    uses, instead of sharing `proto`.
 4. **Third-party packages are held level by a check,** not by one lock file.
