@@ -447,12 +447,18 @@ pub struct Host {
     record_limit: usize,
     /// The commands of this run that `limits.command_seconds` ended.
     pub expired: RefCell<Vec<String>>,
+    /// Asks for the login that runs this. A unit test, which starts no process, has its own.
+    pub(crate) user: fn() -> Result<String>,
 }
 
 pub(crate) fn identity(tool: &str, arg: &str) -> Result<String> {
     let o = RealSystem.run(&Cmd::new(tool).arg(arg).bounded_output(1024))?;
     ensure!(o.ok() && !o.stdout_invalid, "cannot verify local identity");
     Ok(o.stdout.trim().to_owned())
+}
+
+pub(crate) fn login() -> Result<String> {
+    identity("id", "-un")
 }
 
 pub fn digest(bytes: &[u8]) -> String {
@@ -805,6 +811,7 @@ impl Host {
             tables,
             record_limit: crate::managed::READ_LIMIT,
             expired: RefCell::default(),
+            user: login,
         })
     }
 
@@ -840,7 +847,7 @@ impl Host {
             .try_into()
             .map_err(|_| anyhow::anyhow!("invalid install settings"))?;
         ensure!(
-            settings.user == identity("id", "-un")? && is_host(&settings.host),
+            settings.user == (self.user)()? && is_host(&settings.host),
             "wrong service login"
         );
         Ok(settings)
@@ -864,7 +871,7 @@ impl Host {
             .context("apply the hub first")?;
         Ok(Settings::bootstrap(
             host,
-            &identity("id", "-un")?,
+            &(self.user)()?,
             &crate::hub::endpoint(&conf)?,
         ))
     }
@@ -1269,9 +1276,7 @@ impl Host {
     ) -> Result<()> {
         self.role.inputs(&s)?;
         ensure!(
-            is_host(&s.host)
-                && s.machine == identity("uname", "-n")?
-                && s.user == identity("id", "-un")?,
+            is_host(&s.host) && s.machine == identity("uname", "-n")? && s.user == (self.user)()?,
             "host or user mismatch"
         );
         s.check_endpoint()?;
@@ -1415,6 +1420,9 @@ impl Host {
                 !unit.job.is_empty() && unit.platforms.iter().any(|p| p == platform()),
                 "unsupported program"
             );
+            if self.role == Role::Hub {
+                program::keeps_place(self, &settings, name, &input.sha256)?;
+            }
             if input.seat_command(self.role, role, name)? {
                 let group = if name == "builder" { "build" } else { "test" };
                 ensure!(

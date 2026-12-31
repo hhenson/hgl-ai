@@ -223,6 +223,8 @@ the command line.
    `[tree]` cannot be replaced this way. The owner replaces the policy, see
    "Other landing rules".
 
+   A command that runs from its place is not replaced either, see "A unit without a service".
+
    No application is enabled. Retry interruptions with the same inputs.
    Stage and doctor check the host generation, file digests and Linux
    application definitions after setup. Keep the original bootstrap stub
@@ -2180,9 +2182,42 @@ pair`, which also takes its own two, the last ones, from there. Doctor shows the
 | `wait_seconds` | 120 | How long `install pair` waits for the slot that it starts. |
 | `unready_seconds` | 3600 | How long a slot that did not get ready may take to end its work. Then `install pair` kills it. |
 
-Two things stay as they were staged: the commands that a unit has in `.local/bin/v3`, and
+Two things stay as they were staged: the commands that a service has in `.local/bin/v3`, and
 the agent's `reboot` helper. On a Mac root's step places it, see "The deploy agent of a Mac"; on
 Linux nothing here supplies one, see below.
+
+### A unit without a service
+
+`roles`, `tree`, `cap`, `checks`, `cli`, `seat-claude`, `seat-codex` and `seat-agy` go live by a
+roll too (#7287). Their program starts anew for each turn or call, so there is no pair, no slot
+and nothing to stop. The steps are those above, with these differences:
+
+- Root's FILE names the unit in the same way, without `hands_over`. Its directory has no manager,
+  and the login gets the words that it has for deploy's helper.
+- `install pair UNIT` starts and stops nothing. Each file of the login that held the program
+  becomes a launcher of `/opt/hgl-v3/units/UNIT/bin/UNIT`: in `.local/bin/v3`, and in `bin` or
+  `services/bin` of the base. A roll changes only the program there. What runs goes on with the
+  old one, and the next call has the new one.
+- A program that is not the one that root installed goes there first, with
+  `--release COMMIT.BUILD`. If the command is cut off, repeat it as it was. Meanwhile each file
+  starts the staged program or the one in the place, and these are the same version. A stage that
+  was cut off is no move: repeat it first.
+- `install pair UNIT --back` puts the program that the place has now into those files. Take the
+  unit out of the agent's settings first, as for a pair.
+- `install deploy-setup --units` takes such a unit too, with `service = false`, once all its
+  launchers start the program in its directory, see "One more unit for deploy".
+- `stage` refuses another program for such a unit. For a new `unit.toml`, such as one with
+  another command group, or for the account of `seat-agy`, name the launcher as the program. The
+  refusal gives its path. A roll leaves `unit.toml` as it was staged.
+- Neither direction changes a seat adaptor while a sign-in with it is pending. A roll does not
+  look for one.
+
+It checks two things before it changes a launcher, and a refusal leaves the login as it was:
+
+| Check | Why | Refused today |
+| --- | --- | --- |
+| The program in its place answers `--json health` without a failure and in less than 128 KiB, with the agent's host file | The agent asks just that after a roll, and else puts the version back | `cli`, which has no `health` yet (#7334). `tree`, if the agent was staged before #7287: its file lacks `[tree]`. Run `install deploy-setup` and stage its table |
+| The staged cap lets a confined run start the program, with the profiles `seat` and `build` | A turn and a step start these commands inside the sandbox | All of them, until a cap with #7333 is staged |
 
 ### Deploy on the hub's host
 
@@ -2246,9 +2281,12 @@ systemctl --user restart hgl-v3-deploy-agent-a.service
 $install install pair notifier --back
 ```
 
-- A unit in both lists is refused, and so is one in `--units` that is no pair yet.
-- For an observed unit the table has the program that really runs: that of its pair, else the
-  one that stage put here. After an `install pair` of an observed unit, name `--observe` again.
+- A unit in both lists is refused, and so is one in `--units` that is no pair yet or does not
+  run from its place. One that was observed leaves `observed` once `--units` has it, also
+  without `--observe`.
+- For an observed unit the table has the program that really runs: that of its pair or in its
+  place, else the one that stage put here. After an `install pair` of an observed unit, name
+  `--observe` again.
 - `stage` replaces no program while the agent runs since before its settings changed, as it can
   still roll a unit that was taken out. Restart it first.
 - `stage` refuses an observed path that is not absolute or has no program that the login can run,

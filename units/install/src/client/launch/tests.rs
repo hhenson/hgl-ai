@@ -212,24 +212,22 @@ fn a_program_waits_for_an_agent_that_has_not_read_its_settings() {
         })
     };
     let (before, after) = (
-        "Thu 2026-12-31 08:00:00.000000 UTC",
-        "Thu 2026-12-31 10:00:00.000000 UTC",
+        "Sat 2000-01-01 00:00:00.000000 UTC",
+        "Fri 2100-01-01 00:00:00.000000 UTC",
     );
     // No agent is staged.
     asked("active", before).unwrap();
     let path = host.base.join("services/deploy-agent.toml");
     host.managed.write(&path, "", None).unwrap();
-    let changed: std::time::SystemTime = hgl_ai_kit::clock::parse_stamp("20261231T090000Z")
-        .unwrap()
-        .into();
-    File::options()
-        .write(true)
-        .open(&path)
-        .unwrap()
-        .set_modified(changed)
-        .unwrap();
     asked("inactive", before).unwrap();
     asked("active", after).unwrap();
+    // Its text is from before the agent's start, and it got its name after that: the agent read
+    // the file that was there then.
+    let written: std::time::SystemTime = hgl_ai_kit::clock::parse_stamp("19990101T000000Z")
+        .unwrap()
+        .into();
+    let file = File::options().write(true).open(&path).unwrap();
+    file.set_modified(written).unwrap();
     let why = asked("active", before).unwrap_err().to_string();
     assert!(
         why.contains("systemctl --user restart hgl-v3-deploy-agent"),

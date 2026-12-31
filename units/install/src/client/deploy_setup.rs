@@ -190,8 +190,24 @@ fn place(name: &str, dir: &Path) -> Result<toml::Table> {
             "artifact".to_owned(),
             format!("artifacts/pack/bin/hgl-ai-{name}").into(),
         ),
-        ("service".to_owned(), (name != pair::ALONE).into()),
+        ("service".to_owned(), pair::slotted(name).into()),
     ]))
+}
+
+/// Whether deploy can roll the unit from here on.
+fn ready(host: &Host, settings: &Settings, name: &str, dir: &Path) -> Result<bool> {
+    if pair::COMMANDS.contains(&name) {
+        return pair::in_place(host, settings, name, &dir.join("bin").join(name));
+    }
+    Ok(paired(host, settings, name))
+}
+
+fn not_ready(name: &str) -> &'static str {
+    if pair::COMMANDS.contains(&name) {
+        "does not run from its place"
+    } else {
+        "is no pair"
+    }
 }
 
 /// Whether every service of the unit is staged and runs as its pair, and no move is open. Of
@@ -202,8 +218,27 @@ fn paired(host: &Host, settings: &Settings, name: &str) -> bool {
     apps.all(|app| settings.program.contains_key(app) && pair::moved(&host.home, app))
 }
 
-/// The program of `name` that really runs here: that of its pair, or the single one.
-fn runs(host: &Host, settings: &Settings, name: &str) -> Result<PathBuf> {
+/// The program of `name` that really runs here: that of its pair or in its place, or the one
+/// that stage put here.
+fn runs(
+    host: &Host,
+    settings: &Settings,
+    places: &BTreeMap<String, PathBuf>,
+    name: &str,
+) -> Result<PathBuf> {
+    // A launcher stays the same file over a roll, and the agent would not look again.
+    if let Some(file) = pair::launcher(host, settings, name)? {
+        if let Some(dir) = places.get(name)
+            && ready(host, settings, name, dir)?
+        {
+            return Ok(dir.join("bin").join(name));
+        }
+        anyhow::bail!(
+            "{} does not start the program in the directory of {name} that this run was given, or \
+             its move is not over. First: install pair {name}",
+            file.display()
+        );
+    }
     let mut apps = APPLICATIONS.iter().filter(|app| pair::unit_of(app) == name);
     if let Some(app) = apps.find(|app| pair::in_use(&host.home, app)) {
         ensure!(
@@ -283,6 +318,15 @@ fn take_units(agent: &mut toml::Table) -> Result<(toml::Table, toml::Table)> {
     };
     let rolled = part(&mut local, "units")?;
     Ok((local, rolled))
+}
+
+/// Put the units back into the host's part. One that the agent rolls is no longer one that it
+/// only observes, or its health fails.
+fn put_units(local: &mut toml::Table, rolled: toml::Table) {
+    if let Some(toml::Value::Table(observed)) = local.get_mut("observed") {
+        observed.retain(|name, _| !rolled.contains_key(name));
+    }
+    local.insert("units".into(), rolled.into());
 }
 
 /// A file of deploy in the unpacked release.
@@ -412,7 +456,7 @@ fn render_mac(host: &Host, settings: &Settings, machine: &str, given: &Given) ->
     if !handed_over && !rolled.contains_key(DEPLOY) {
         rolled.insert(DEPLOY.into(), place(DEPLOY, &units.join(DEPLOY))?.into());
     }
-    local.insert("units".into(), rolled.into());
+    put_units(&mut local, rolled);
     for (key, value) in [
         ("platform", platform().into()),
         ("lock", plain(&host.base.join(LOCK))?),
@@ -507,9 +551,10 @@ fn render_hub(host: &Host, settings: &Settings, machine: &str, given: &Given) ->
                     ""
                 };
                 ensure!(
-                    paired(host, settings, &name),
-                    "{name} is no pair yet, so the agent must not have it. First: \
-                     {first}install pair {name}"
+                    ready(host, settings, &name, dir)?,
+                    "{name} {} yet, so the agent must not have it. First: \
+                     {first}install pair {name}",
+                    not_ready(&name)
                 );
                 place(&name, dir)?.into()
             }
@@ -527,44 +572,48 @@ fn render_hub(host: &Host, settings: &Settings, machine: &str, given: &Given) ->
     match &given.observe {
         Some(names) => {
             for name in names {
-                let binary = plain(&runs(host, settings, name)?)?;
+                let binary = plain(&runs(host, settings, &places, name)?)?;
                 let program = toml::Table::from_iter([("binary".to_owned(), binary)]);
                 observed.insert(name.clone(), program.into());
             }
         }
         None => observed = watched,
     }
-    if let Some(name) = observed.keys().find(|name| rolled.contains_key(*name)) {
+    // One that `--units` alone names is taken out of what the agent observes.
+    if given.observe.is_some()
+        && let Some(name) = observed.keys().find(|name| rolled.contains_key(*name))
+    {
         anyhow::bail!(
             "{name} would be rolled and observed. Name both lists, with it in one alone: \
              --units A,B --observe C,D"
         );
     }
-    for name in places.keys() {
+    for (name, dir) in &places {
         if rolled.contains_key(name) || observed.contains_key(name) {
             continue;
         }
         let mut all: Vec<_> = rolled.keys().cloned().collect();
         all.push(name.clone());
         let all = shown(all.iter());
-        notes += &if paired(host, settings, name) {
-            format!("# Left out: {name} is a pair. To have it rolled: --units {all}\n")
+        notes += &if ready(host, settings, name, dir)? {
+            format!("# Left out: {name} is ready for deploy. To have it rolled: --units {all}\n")
         } else {
+            let first = if name == DEPLOY && old.iter().any(Option::is_none) {
+                "stage this table, then "
+            } else {
+                ""
+            };
             format!(
-                "# Left out: {name} is no pair yet. For it: {}install pair {name}, and then \
-                 --units {all}\n",
-                if name == DEPLOY && old.iter().any(Option::is_none) {
-                    "stage this table, then "
-                } else {
-                    ""
-                }
+                "# Left out: {name} {} yet. For it: {first}install pair {name}, and then --units {all}\n",
+                not_ready(name)
             )
         };
     }
-    local.insert("units".into(), rolled.into());
+    observed.retain(|name, _| !rolled.contains_key(name));
     if !observed.is_empty() {
         local.insert("observed".into(), observed.into());
     }
+    put_units(&mut local, rolled);
     for (key, value) in [
         ("platform", platform().into()),
         ("lock", plain(&host.base.join(LOCK))?),
@@ -844,11 +893,131 @@ mod tests {
         fs::remove_file(p.wants("hgl-v3-rules.service")).unwrap();
         p.choose("lander", "none");
         let text = p.print().unwrap();
-        let note = "# Left out: rules is a pair. To have it rolled: --units lander,rules";
+        let note = "# Left out: rules is ready for deploy. To have it rolled: --units lander,rules";
         assert!(text.contains(note), "{text}");
         p.choose("rules,lander", "none");
         let after = self::units(&parsed(&p.print().unwrap()));
         assert_eq!(after.keys().collect::<Vec<_>>(), ["lander", "rules"]);
+    }
+
+    /// hgl-ai#7287
+    #[test]
+    fn a_unit_without_a_service_is_the_agents_once_it_runs_from_its_place() {
+        let mut p = Place::new(&["deploy", "tree"]);
+        write(
+            &p.host.base.join("nats/nats.conf"),
+            "http: \"127.0.0.1:1\"\n",
+            0o600,
+        );
+        p.host.user = || Ok("svc".into());
+        let settings = Settings::bootstrap("one", "svc", "nats://127.0.0.1:4222");
+        p.host.save(&settings).unwrap();
+        let staged = p.host.home.join("tree");
+        write(&staged, "program", 0o700);
+        p.host.stage_command("tree", &staged).unwrap();
+        let left_out = |p: &mut Place, why: &str| {
+            p.settings = p.host.settings().unwrap();
+            let text = p.print().unwrap();
+            assert!(units(&parsed(&text)).is_empty(), "{why}: {text}");
+            let note =
+                "# Left out: tree does not run from its place yet. For it: install pair tree,";
+            assert!(text.contains(note), "{why}: {text}");
+            p.choose("tree", "none");
+            let refused = p.print().unwrap_err().to_string();
+            let part = "tree does not run from its place yet, so the agent must not";
+            assert!(refused.contains(part), "{why}: {refused}");
+            (p.given.units, p.given.observe) = (None, None);
+        };
+        left_out(&mut p, "a program");
+
+        let copies = p.settings.copies(&p.host, "tree");
+        assert!(copies.len() > 1);
+        let root = p.given.places.clone().unwrap();
+        let launcher = |root: &Path| {
+            let program = root.join("tree/bin/tree");
+            let program = crate::sys::shell_quote(program.to_str().unwrap());
+            format!("#!/bin/sh\n# Written by hgl-ai install pair\nset -eu\nexec {program} \"$@\"\n")
+        };
+        let head = "#!/bin/sh\n# Written by hgl-ai install pair\n";
+        p.host.put_launchers(&copies, head).unwrap();
+        left_out(&mut p, "a launcher of nothing");
+        // The agent would roll these places, and each call would start the one in others.
+        let other = launcher(Path::new(pair::ROOT));
+        p.host.put_launchers(&copies, &other).unwrap();
+        left_out(&mut p, "a launcher of another place");
+        p.choose("none", "tree");
+        let why = p.print().unwrap_err().to_string();
+        assert!(
+            why.contains("does not start the program in the directory of tree"),
+            "{why}"
+        );
+        (p.given.units, p.given.observe) = (None, None);
+        p.host
+            .put_launchers(&copies[..1], &launcher(&root))
+            .unwrap();
+        left_out(&mut p, "one of its launchers");
+        p.host.put_launchers(&copies, &launcher(&root)).unwrap();
+        p.settings = p.host.settings().unwrap();
+        // Its program is the one to look at, and no launcher.
+        p.choose("none", "tree");
+        let program = observed(&parsed(&p.print().unwrap()))["tree"].clone();
+        assert_eq!(program, root.join("tree/bin/tree"));
+        p.choose("tree", "none");
+        let tree = units(&parsed(&p.print().unwrap()))["tree"].clone();
+        assert_eq!(tree["service"].as_bool(), Some(false));
+        assert_eq!(
+            tree["artifact"].as_str(),
+            Some("artifacts/pack/bin/hgl-ai-tree")
+        );
+    }
+
+    /// Deploy's health fails with a unit in both tables.
+    #[test]
+    fn a_unit_that_the_agent_gets_is_no_longer_one_that_it_observes() {
+        let mut p = Place::new(&["deploy", "lander", "rules"]);
+        let first = parsed(&p.print().unwrap());
+        let mut agent = first.program[AGENT].settings.clone();
+        let observed = "[lander]\nbinary = '/x/lander'\n[rules]\nbinary = '/x/rules'\n";
+        let observed: toml::Table = observed.parse().unwrap();
+        let local = agent["agent"].as_table_mut().unwrap();
+        local.insert("observed".into(), observed.clone().into());
+        p.staged(DEPLOY, &first.program[DEPLOY].settings);
+        p.staged(AGENT, &agent);
+        let now = |p: &Place| {
+            let stage = parsed(&p.print().unwrap());
+            let agent = &stage.program[AGENT].settings["agent"];
+            (units(&stage), agent["observed"].as_table().unwrap().clone())
+        };
+        assert_eq!(now(&p), (toml::Table::new(), observed.clone()));
+        p.enable("hgl-v3-lander-a.service");
+        // Only once it is named.
+        assert_eq!(now(&p), (toml::Table::new(), observed.clone()));
+        p.given.units = Some(vec!["lander".into()]);
+        let (rolled, left) = now(&p);
+        assert_eq!(rolled.keys().collect::<Vec<_>>(), ["lander"]);
+        assert_eq!(left.keys().collect::<Vec<_>>(), ["rules"]);
+        assert_eq!(left["rules"], observed["rules"]);
+    }
+
+    /// The agent asks tree for its health with its own file (hgl-ai#7287).
+    #[test]
+    fn the_agents_file_has_the_table_of_tree() {
+        let mut p = Place::new(&["deploy"]);
+        let stage = parsed(&p.print().unwrap());
+        let tree = toml::Table::from_iter([("host".to_owned(), "one".into())]);
+        p.host.tables.insert("tree".into(), tree.clone().into());
+        for app in [DEPLOY, AGENT] {
+            let mut bundle = launch::Bundle::default();
+            let program = &stage.program[app];
+            let settings = &mut p.settings;
+            let staged = bundle.service(&p.host, &stage, app, DEPLOY, program, settings);
+            staged.unwrap();
+            let ready = bundle.check(&p.host, settings).unwrap();
+            ready.publish(&p.host).unwrap();
+            let file = launch::reader_settings(&p.host, app).unwrap();
+            let has = file.get("tree").and_then(|t| t.as_table());
+            assert_eq!(has, (app == AGENT).then_some(&tree), "{app}");
+        }
     }
 
     #[test]
@@ -1013,8 +1182,15 @@ mod tests {
             ["roles", "rules"]
         );
 
-        // In neither list twice, also where one list is not given.
+        // In neither list twice. Without `--observe` it leaves what is observed.
         p.given.units = Some(vec!["lander".into(), "rules".into()]);
+        let moved = parsed(&p.print().unwrap());
+        assert_eq!(
+            units(&moved).keys().collect::<Vec<_>>(),
+            ["lander", "rules"]
+        );
+        assert_eq!(observed(&moved).keys().collect::<Vec<_>>(), ["roles"]);
+        p.choose("lander,rules", "roles,rules");
         let why = p.print().unwrap_err().to_string();
         assert!(why.contains("rules would be rolled and observed"), "{why}");
         p.choose("lander,rules", "roles");

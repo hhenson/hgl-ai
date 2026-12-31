@@ -632,6 +632,11 @@ export PATH="$bin:${{gitdir:+$gitdir:}}{SYSTEM_PATH}":{local}:{toolchain}:{cargo
         self.add(dest, Input::Program(from.into(), sha256.into()))
     }
 
+    /// The launcher of a unit whose program is in its place.
+    pub(super) fn launcher(&mut self, dest: PathBuf, text: &str) -> Result<()> {
+        self.add(dest, Input::Script(text.into()))
+    }
+
     pub(super) fn cli(&mut self, host: &Host, program: &Program) -> Result<String> {
         let cli = host.commands().join("bin/hgl-ai");
         self.program(cli.clone(), program)?;
@@ -920,6 +925,14 @@ esac
             }
         }
         cfg.insert(name.into(), table.into());
+        // The agent asks a unit without a service for its health with this file, and tree's
+        // wants its table. No other of them does.
+        if agent
+            && host.role == Role::Hub
+            && let Some(tree) = host.tables.get("tree")
+        {
+            cfg.insert("tree".into(), tree.clone());
+        }
         self.add(config.clone(), Input::Text(toml::to_string(&cfg)?))?;
         self.program(exe.clone(), p)?;
         let path = if host.role.builds() && crate::requests::WORKERS.contains(&name) {
@@ -1214,6 +1227,15 @@ pub(super) fn settle(host: &Host, settings: &mut Settings) -> Result<Vec<PathBuf
         }
     }
     Ok(open)
+}
+
+/// Whether a replacement of the file at `path` is open that began or ends with `sha`.
+pub(super) fn replaces(host: &Host, settings: &Settings, path: &Path, sha: &str) -> bool {
+    let of = |(key, pin): (&String, &Pin)| {
+        let next = pin.next.as_deref();
+        host.home.join(key) == path && next.is_some_and(|next| next == sha || pin.sha == sha)
+    };
+    settings.files.iter().any(of)
 }
 
 /// Whether one of the `known` changes, a file with its digest before and after, was cut
