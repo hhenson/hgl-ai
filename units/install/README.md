@@ -108,7 +108,10 @@ the command line.
    volumes = [{ name = "system", path = "/" }, { name = "builds", path = "/srv/builds" }]
    ```
 
-   At most 8. A name is 1 to 32 of `a-z`, `0-9` and `-`, a path is absolute or
+   At most as many as `load_volumes` of `[bridge.tuning]` in this host's file says:
+   8 where it is not set, else 1 to 64. With any other figure there a stage of
+   `[load]` is refused. The plan for a new Mac goes by 8.
+   A name is 1 to 32 of `a-z`, `0-9` and `-`, a path is absolute or
    starts with `~/`. It can be staged alone, replaces the whole list and needs no
    restart: the bridge reads it at each sample, and its health row `load` shows
    the list in force. A stage without the table keeps the list, `volumes = []`
