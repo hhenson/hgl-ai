@@ -149,6 +149,7 @@ pub async fn run(f: &dyn Fixture) {
     Box::pin(holds_what_was_written_before_it_was_asked(f)).await;
     Box::pin(holds_a_bucket_made_again(f)).await;
     deletes_only_the_current_revision(f).await;
+    purges_only_earlier_revisions_of_one_key(f).await;
     refuses_what_the_names_do_not_grant(f).await;
     refuses_what_no_reader_reads(f).await;
     keeps_a_deadline_in_whole_seconds(f).await;
@@ -3023,6 +3024,30 @@ pub async fn holds_a_bucket_made_again(f: &dyn Fixture) {
         assert_eq!(docs.len(), 1, "{past}: {docs:?}");
         assert_eq!((docs[0].0.as_str(), docs[0].2), (new, at), "{past}");
     }
+}
+
+async fn purges_only_earlier_revisions_of_one_key(f: &dyn Fixture) {
+    let hub = f.connect("docs").await;
+    let name = "doc.docs.history.one";
+    let other = "doc.docs.history.two";
+    let old = hub.doc_create(name, json!(1)).await.unwrap();
+    let neighbor = hub.doc_create(other, json!(2)).await.unwrap();
+    let past = hub.doc_update(name, json!(3), old).await.unwrap();
+    let newer = hub.doc_update(name, json!(4), past).await.unwrap();
+    hub.doc_purge_before(name, neighbor).await.unwrap();
+    assert!(hub.doc_get_at(name, old).await.unwrap().is_some());
+    hub.doc_purge_before(name, past).await.unwrap();
+    assert!(hub.doc_get_at(name, old).await.unwrap().is_none());
+    assert_eq!(
+        hub.doc_get_at(other, neighbor)
+            .await
+            .unwrap()
+            .unwrap()
+            .value,
+        2
+    );
+    assert_eq!(hub.doc_get_at(name, past).await.unwrap().unwrap().value, 3);
+    assert_eq!(hub.doc_get(name).await.unwrap().unwrap().revision, newer);
 }
 
 pub async fn deletes_only_the_current_revision(f: &dyn Fixture) {

@@ -690,6 +690,10 @@ struct Held {
     /// The `skip` that set it aside.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     skip: Option<String>,
+    /// Renewed by the kit while it is handing the event back to the unit.
+    /// Older holds and retries owned by a unit's own queue lack this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retry_until: Option<crate::Time>,
 }
 
 /// How the unit has a delivery, by its stuck document as [`Runner::begin`] read it.
@@ -707,7 +711,8 @@ enum Had {
 enum Begin {
     /// The unit has it.
     Hand(Had),
-    Ack,
+    Retry(Revision, Held),
+    Ack(Revision),
     /// Terminated; then, at the revision where it is still aside, termed.
     Term(Option<(Revision, Held)>),
 }
@@ -918,6 +923,7 @@ impl<U: Unit> Runner<U> {
             })
             .collect();
         let returns = tokio::sync::Semaphore::new(MAX_RETURNS);
+        let mut saturated = std::collections::HashSet::new();
         let mut reads =
             futures::stream::FuturesUnordered::<futures::future::BoxFuture<'_, Result<()>>>::new();
         let mut result = Ok(());
@@ -972,22 +978,38 @@ impl<U: Unit> Runner<U> {
             let Work::Request(mut d) = work else {
                 unreachable!()
             };
-            let Ok(permit) = slots.try_acquire() else {
+            let msg = d.message.as_ref().expect("read request");
+            let (permit, expired) = if let Ok(permit) = slots.try_acquire() {
+                saturated.remove(&msg.env.kind);
+                (permit, false)
+            } else {
                 // Only this loop takes permits, and it checked before pulling.
                 let permit = returns.try_acquire().expect("room to return a read");
-                let id = d.message.as_ref().expect("read request").env.id.clone();
-                self.note(|s| s.deferred.push(id));
-                // An immediate return can put this same request first forever.
-                let delay = self
-                    .retry
-                    .to_std()
-                    .unwrap_or_default()
-                    .max(std::time::Duration::from_secs(1));
-                reads.push(Box::pin(async move {
-                    let _unit = (guard, permit);
-                    d.nak(delay).await
-                }));
-                continue;
+                if saturated.insert(msg.env.kind.clone()) {
+                    tracing::warn!(unit = %self.ctx.unit, kind = %msg.env.kind, "all read slots occupied");
+                }
+                if msg
+                    .env
+                    .until
+                    .is_some_and(|t| t <= self.ctx.hub.clock().now())
+                {
+                    // Use bounded return capacity for routing and a late answer only.
+                    (permit, true)
+                } else {
+                    let id = msg.env.id.clone();
+                    self.note(|s| s.deferred.push(id));
+                    // An immediate return can put this same request first forever.
+                    let delay = self
+                        .retry
+                        .to_std()
+                        .unwrap_or_default()
+                        .max(std::time::Duration::from_secs(1));
+                    reads.push(Box::pin(async move {
+                        let _unit = (guard, permit);
+                        d.nak(delay).await
+                    }));
+                    continue;
+                }
             };
             // A read has its own delivery identity and never handles a stuck event.
             let mut reader = Runner {
@@ -1012,7 +1034,7 @@ impl<U: Unit> Runner<U> {
             }
             reads.push(Box::pin(async move {
                 let _unit = (guard, permit);
-                reader.request(d).await
+                reader.request(d, expired).await
             }));
         }
         // Only a clean stream end drains reads. On failure the active serial
@@ -1053,7 +1075,7 @@ impl<U: Unit> Runner<U> {
                     .instance
                     .take()
                     .map(|hub| std::mem::replace(&mut self.ctx.hub, hub));
-                let result = self.request(d).await;
+                let result = self.request(d, false).await;
                 if let Some(hub) = original {
                     self.ctx.hub = hub;
                 }
@@ -1097,8 +1119,9 @@ impl<U: Unit> Runner<U> {
     /// delivery goes by it: one past is acknowledged, one set aside is terminated, and one
     /// stuck is taken to try, so that no `skip` takes it meanwhile.
     async fn handle(&mut self, d: Delivery, m: Message) -> Result<()> {
-        let at = match self.begin(&m).await? {
-            Begin::Hand(at) => at,
+        let (at, handled) = match self.begin(&m).await? {
+            Begin::Hand(at) => (at, self.unit.handle(&self.ctx, &m).await),
+            Begin::Retry(revision, held) => self.try_again(&m, revision, held).await,
             settled => {
                 let handled = match settled {
                     Begin::Term(aside) => {
@@ -1113,10 +1136,12 @@ impl<U: Unit> Runner<U> {
                         }
                         Handled::Refused("set aside".into())
                     }
-                    _ => {
+                    Begin::Ack(past) => {
                         d.ack().await?;
+                        self.trim_past(&m.env.id, past).await;
                         Handled::Done
                     }
+                    Begin::Hand(_) | Begin::Retry(..) => unreachable!(),
                 };
                 self.note(|s| {
                     s.stuck = None;
@@ -1125,11 +1150,11 @@ impl<U: Unit> Runner<U> {
                 return Ok(());
             }
         };
-        let handled = self.unit.handle(&self.ctx, &m).await;
         if let Handled::Stuck(why) = &handled {
+            let why = short_refusal(why);
             tracing::warn!(unit = %self.ctx.unit, id = %m.env.id, %why, "cannot get past a message");
             d.in_progress().await?;
-            if !self.mark(&m, at, Hold::Stuck, why).await? {
+            if self.mark(&m, at, Hold::Stuck, &why).await?.is_none() {
                 // Another instance took it, given again: it comes again, and is not held.
                 return self.lost(d).await;
             }
@@ -1138,7 +1163,7 @@ impl<U: Unit> Runner<U> {
             self.stuck = Some(Stuck {
                 delivery: d,
                 message: m,
-                why: why.clone(),
+                why,
                 again: self.ctx.hub.clock().now() + self.retry,
             });
             return Ok(());
@@ -1147,20 +1172,44 @@ impl<U: Unit> Runner<U> {
             tracing::warn!(unit = %self.ctx.unit, id = %m.env.id, %why, "refused");
         }
         // Past before it is acknowledged: given again, it is acknowledged, not handed again.
-        let taken = matches!(at, Had::Taken(_));
-        if taken && !self.mark(&m, at, Hold::Past, "got past it").await? {
-            // Another instance took it: acknowledged only where it is past.
-            let held = self.read::<Held>(&self.held_name(&m.env.id)).await?;
-            if !held.is_some_and(|h| h.place == m.place && h.hold == Hold::Past) {
-                return self.lost(d).await;
+        let mut past = None;
+        if matches!(at, Had::Taken(_)) {
+            past = self.mark(&m, at, Hold::Past, "got past it").await?;
+            if past.is_none() {
+                let held = self.read_at::<Held>(&self.held_name(&m.env.id)).await?;
+                let Some((h, revision)) = held else {
+                    return self.lost(d).await;
+                };
+                if h.place != m.place
+                    || h.hold != Hold::Past
+                    || h.consumer != self.ctx.hub.identity()
+                {
+                    return self.lost(d).await;
+                }
+                past = Some(revision);
             }
         }
         d.ack().await?;
+        if let Some(revision) = past {
+            self.trim_past(&m.env.id, revision).await;
+        }
         self.note(|s| {
             s.stuck = None;
             s.handled.push((m.place, m.env.id.clone(), handled));
         });
         Ok(())
+    }
+
+    // Only after confirmed settlement. Cleanup failure cannot undo the ack.
+    async fn trim_past(&self, id: &str, past: Revision) {
+        if let Err(error) = self
+            .ctx
+            .hub
+            .doc_purge_before(&self.held_name(id), past)
+            .await
+        {
+            tracing::warn!(%id, %past, %error, "could not purge old stuck revisions");
+        }
     }
 
     /// A delivery whose stuck document another instance moved on: left to come again.
@@ -1195,30 +1244,72 @@ impl<U: Unit> Runner<U> {
                 });
             }
             match held.hold {
-                Hold::Past => return Ok(Begin::Ack),
+                Hold::Past => return Ok(Begin::Ack(doc.revision)),
                 Hold::Termed => return Ok(Begin::Term(None)),
                 Hold::Aside => return Ok(Begin::Term(Some((doc.revision, held)))),
                 Hold::Stuck | Hold::Trying => {}
             }
-            let value = to_value(&Held {
+            let trying = Held {
                 hold: Hold::Trying,
+                why: short_refusal(&held.why),
+                retry_until: Some(hub.clock().now() + self.retry_window()),
                 ..held
-            });
-            match hub.doc_update(&name, value, doc.revision).await {
-                Ok(r) => return Ok(Begin::Hand(Had::Taken(r))),
+            };
+            match hub.doc_update(&name, to_value(&trying), doc.revision).await {
+                Ok(r) => return Ok(Begin::Retry(r, trying)),
                 Err(HubError::Conflict { .. }) => continue,
                 Err(e) => return Err(e),
             }
         }
     }
 
+    fn retry_window(&self) -> chrono::Duration {
+        // Even a service set to retry immediately must not renew in a busy loop.
+        (self.retry * 2).max(chrono::Duration::from_std(hub::nats::ACK_WAIT).expect("ack wait"))
+    }
+
+    /// Keep a long retry distinguishable from a crash even if the event ages out.
+    /// Finish any renewal before marking the result at its new revision.
+    async fn try_again(
+        &self,
+        m: &Message,
+        mut revision: Revision,
+        mut trying: Held,
+    ) -> (Had, Handled) {
+        let clock = self.ctx.hub.clock();
+        let name = self.held_name(&m.env.id);
+        let window = self.retry_window();
+        let work = self.unit.handle(&self.ctx, m);
+        tokio::pin!(work);
+        loop {
+            let renew = trying.retry_until.expect("kit retry") - window / 2;
+            tokio::select! {
+                biased;
+                done = &mut work => return (Had::Taken(revision), done),
+                () = clock.until(renew) => {}
+            }
+            trying.retry_until = Some(clock.now() + window);
+            match self.put_at(&name, &trying, revision).await {
+                Ok(Some(r)) => revision = r,
+                // A later mark still compares revisions. Never cancel the unit's
+                // work because another instance took the delivery.
+                Ok(None) => break,
+                Err(error) => {
+                    tracing::warn!(%name, %error, "could not renew retry");
+                    break;
+                }
+            }
+        }
+        (Had::Taken(revision), work.await)
+    }
+
     /// Write where the message stands: at the revision that this instance took it at,
     /// or, first stuck, over a document of another place or that another consumer is
     /// past, at the revision that [`Self::begin`] read. A revision that moved on is
     /// another instance's or delivery's, which took the message given again or held it
-    /// since, and one that another consumer holds is its own: `false`, this one leaves its
+    /// since, and one that another consumer holds is its own: `None`, this one leaves its
     /// delivery unsettled.
-    async fn mark(&self, m: &Message, at: Had, hold: Hold, why: &str) -> Result<bool> {
+    async fn mark(&self, m: &Message, at: Had, hold: Hold, why: &str) -> Result<Option<Revision>> {
         let held = to_value(&Held {
             message: m.to_json(),
             place: m.place.clone(),
@@ -1227,6 +1318,7 @@ impl<U: Unit> Runner<U> {
             hold,
             consumer: self.ctx.hub.identity().to_owned(),
             skip: None,
+            retry_until: None,
         });
         let (name, hub) = (self.held_name(&m.env.id), &self.ctx.hub);
         let theirs = |doc: &Doc| {
@@ -1236,15 +1328,15 @@ impl<U: Unit> Runner<U> {
         };
         let written = match (at, hub.doc_get(&name).await?) {
             (Had::Taken(r), _) => hub.doc_update(&name, held, r).await,
-            (Had::Read(_), Some(doc)) if theirs(&doc) => return Ok(false),
+            (Had::Read(_), Some(doc)) if theirs(&doc) => return Ok(None),
             // A hold written since begin read the document: another delivery's.
-            (Had::Read(seen), Some(doc)) if seen != Some(doc.revision) => return Ok(false),
+            (Had::Read(seen), Some(doc)) if seen != Some(doc.revision) => return Ok(None),
             (Had::Read(_), Some(doc)) => hub.doc_update(&name, held, doc.revision).await,
             (Had::Read(_), None) => hub.doc_create(&name, held).await,
         };
         match written {
-            Ok(_) => Ok(true),
-            Err(HubError::Conflict { .. }) => Ok(false),
+            Ok(r) => Ok(Some(r)),
+            Err(HubError::Conflict { .. }) => Ok(None),
             Err(e) => Err(e),
         }
     }
@@ -1462,7 +1554,7 @@ impl<U: Unit> Runner<U> {
         }
     }
 
-    async fn request(&mut self, d: Delivery) -> Result<()> {
+    async fn request(&mut self, d: Delivery, expired: bool) -> Result<()> {
         let m = match d.message.clone() {
             Ok(m) => m,
             Err(bad) => {
@@ -1530,7 +1622,7 @@ impl<U: Unit> Runner<U> {
         }
         // Its `until` is a whole second, as the envelope carries it and its sender waits
         // to it: late once the clock is there, where the sender's wait ends.
-        let late = m.env.until.is_some_and(|t| t <= self.ctx.hub.clock().now());
+        let late = expired || m.env.until.is_some_and(|t| t <= self.ctx.hub.clock().now());
         // The kit's own by their exact subject and major version.
         // An override is read at each version the unit provides; health at the kit's own.
         let reads: &[u32] = match name {
@@ -2147,8 +2239,31 @@ impl<U: Unit> Runner<U> {
             match held.hold {
                 Hold::Aside | Hold::Termed if held.skip.as_deref() == Some(request) => break held,
                 Hold::Aside | Hold::Termed => return refused(format!("{id} is set aside")),
-                // Tried again now: asked again once that try is over.
-                Hold::Trying => return Ok(Way::Later),
+                Hold::Trying => {
+                    let until = held
+                        .retry_until
+                        .unwrap_or_else(|| doc.created + self.retry_window());
+                    if held.place.stream != hub::EVENTS
+                        || held.message["env"]["id"] != id
+                        || held.consumer != hub.identity()
+                        || hub.clock().now() < until
+                        || hub.read_at(&held.place).await?.is_some()
+                        // A unit can take over a settled delivery in its own queue.
+                        || (held.retry_until.is_none()
+                            && hub.settled(&held.consumer, &self.ctx.unit, &held.place).await?)
+                    {
+                        return Ok(Way::Later);
+                    }
+                    // A concurrent renewal or completion invalidates this observation.
+                    if hub
+                        .doc_get(&name)
+                        .await?
+                        .is_none_or(|now| now.revision != doc.revision)
+                    {
+                        continue;
+                    }
+                    return refused(format!("{id}: interrupted retry, source event is gone"));
+                }
                 Hold::Past => return refused(not_stuck),
                 Hold::Stuck => {
                     if !self.act(at).await? {
@@ -2626,6 +2741,11 @@ impl Hub for Fence {
     async fn doc_delete(&self, name: &str, revision: Revision) -> Result<()> {
         self.open(name)?;
         self.hub.doc_delete(name, revision).await
+    }
+
+    async fn doc_purge_before(&self, name: &str, keep: Revision) -> Result<()> {
+        self.open(name)?;
+        self.hub.doc_purge_before(name, keep).await
     }
 
     async fn doc_watch(&self, name: &str) -> Result<Revisions> {

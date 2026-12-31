@@ -374,7 +374,19 @@ pub fn run_parsed(
     match printed {
         // By the final write the command has already succeeded or failed.
         Err(e) if e.kind() == io::ErrorKind::BrokenPipe => code,
-        Err(_) => EXIT_FAIL,
+        Err(e) => {
+            let outcome = if code == EXIT_OK {
+                "succeeded"
+            } else {
+                "failed"
+            };
+            drop(writeln!(
+                err,
+                "{}: command {outcome}, writing its result failed: {e}",
+                cmd.unit()
+            ));
+            EXIT_FAIL
+        }
         Ok(()) => code,
     }
 }

@@ -173,6 +173,10 @@ where
                 }
                 r.played.push(format!("req.{name}.{what}"));
                 let reply = reply_to(&player, &id);
+                if reply.is_none() {
+                    r.findings.push(format!("req.{name}.{what}: no answer"));
+                    continue;
+                }
                 if reply.as_ref().map(|r| r.state == State::Refused) != Some(refused) {
                     r.findings
                         .push(format!("req.{name}.{what}: the reply {reply:?}"));
@@ -445,6 +449,11 @@ async fn give_to_inboxes(
             if answer.await.is_none() {
                 return given;
             }
+            if reply_to(player, &id).is_none() {
+                r.findings.push(format!(
+                    "req.{name}.health: no answer while checking inboxes"
+                ));
+            }
             answered = true;
         }
     }
@@ -493,8 +502,8 @@ async fn wait(
     }
 }
 
-fn finished(status: &Status, id: &str, _place: &Place) -> bool {
-    status.answered.iter().any(|answer| answer == id)
+fn finished(status: &Status, id: &str, place: &Place) -> bool {
+    status.settled.contains(place) || status.deferred.iter().any(|request| request == id)
 }
 
 fn reply_to(player: &Player, id: &str) -> Option<Reply> {

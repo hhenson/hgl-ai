@@ -1316,6 +1316,14 @@ pub trait Hub: Send + Sync {
         Err(HubError::Invalid("document deletion is unsupported".into()))
     }
 
+    /// Discard only revisions of this key strictly before a known live revision.
+    /// A missing boundary leaves the key alone, including any newer writes.
+    async fn doc_purge_before(&self, _name: &str, _keep: Revision) -> Result<()> {
+        Err(HubError::Invalid(
+            "document history purge is unsupported".into(),
+        ))
+    }
+
     /// The current value, if any, then subsequent writes and deletions. A deletion
     /// gives [Doc::is_deleted] (revision zero, value null) and the watch stays open.
     /// A purge may discard unread revisions. A bucket that is deleted and made again

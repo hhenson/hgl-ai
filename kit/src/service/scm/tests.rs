@@ -5,6 +5,16 @@ use futures::FutureExt;
 use std::sync::Mutex;
 
 #[test]
+fn worker_diagnostics_redact_before_reporting() {
+    let failure = anyhow::anyhow!("password=pretend-value\nfailed");
+    assert!(!worker_success(Err(failure), |line| {
+        assert!(!line.contains("pretend-value"));
+        assert!(!line.contains('\n'));
+    }));
+    assert!(worker_success(Ok(()), |_| panic!("successful worker")));
+}
+
+#[test]
 fn a_worker_failure_reports_its_chain_once_before_stopped() {
     let (tx, rx) = std::sync::mpsc::channel();
     let status = tx.clone();

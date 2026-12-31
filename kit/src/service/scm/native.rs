@@ -3,6 +3,9 @@ use std::ffi::c_void;
 use std::ptr;
 use std::sync::{Mutex, PoisonError};
 use windows_sys::Win32::Foundation::ERROR_SERVICE_NOT_ACTIVE;
+use windows_sys::Win32::System::EventLog::{
+    DeregisterEventSource, EVENTLOG_ERROR_TYPE, RegisterEventSourceW, ReportEventW,
+};
 
 type Run = fn(Stop) -> anyhow::Result<()>;
 
@@ -82,7 +85,29 @@ unsafe extern "system" fn main(argc: u32, argv: *mut *mut u16) {
         std::process::exit(1);
     }
     let result = RUN.get().expect("dispatcher registered")(stop);
-    let success = worker_success(result, |_| {});
+    let success = worker_success(result, |line| {
+        let message: Vec<u16> = line.encode_utf16().chain([0]).collect();
+        let strings = [message.as_ptr()];
+        // SAFETY: SCM keeps argv[0] valid through this callback. The terminated
+        // message and pointer array live through the synchronous report.
+        unsafe {
+            let source = RegisterEventSourceW(ptr::null(), *argv);
+            if !source.is_null() {
+                ReportEventW(
+                    source,
+                    EVENTLOG_ERROR_TYPE,
+                    0,
+                    0,
+                    ptr::null_mut(),
+                    1,
+                    0,
+                    strings.as_ptr(),
+                    ptr::null(),
+                );
+                DeregisterEventSource(source);
+            }
+        }
+    });
     if host
         .lock()
         .unwrap_or_else(PoisonError::into_inner)

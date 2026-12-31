@@ -40,8 +40,13 @@ impl Stop {
 
 type Report = Box<dyn Fn(&SERVICE_STATUS) -> io::Result<()> + Send>;
 
-fn worker_success(result: anyhow::Result<()>, _record: impl FnOnce(&str)) -> bool {
-    result.is_ok()
+fn worker_success(result: anyhow::Result<()>, record: impl FnOnce(&str)) -> bool {
+    if let Err(error) = result {
+        let line = crate::redact::escape(&crate::redact::redact(&format!("{error:#}")));
+        record(&crate::way::short_refusal(&line));
+        return false;
+    }
+    true
 }
 
 pub(super) struct Host {

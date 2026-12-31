@@ -2346,6 +2346,29 @@ impl Hub for NatsHub {
         self.write(name, DocWrite::Delete(revision)).await.map(drop)
     }
 
+    async fn doc_purge_before(&self, name: &str, keep: Revision) -> Result<()> {
+        let (unit, key) = check_doc(name)?;
+        if self.doc_get_at(name, keep).await?.is_none() {
+            return Ok(());
+        }
+        let bucket = bucket(unit);
+        let stream = format!("KV_{bucket}");
+        let subject = format!("{API_PREFIX}.STREAM.PURGE.{stream}");
+        let store = self.store(&bucket).await?;
+        self.conn
+            .guarded(&subject, async {
+                store
+                    .stream
+                    .purge()
+                    .sequence(keep.0)
+                    .filter(format!("$KV.{bucket}.{key}"))
+                    .await
+                    .map(drop)
+                    .map_err(|e| self.conn.failed(&format!("purging history of {name}"), e))
+            })
+            .await
+    }
+
     /// On a reader from the current revision: a watch's push consumer cannot deliver to
     /// another account.
     async fn doc_watch(&self, name: &str) -> Result<Revisions> {
