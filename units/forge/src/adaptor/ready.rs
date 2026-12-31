@@ -22,6 +22,7 @@ mod queue;
 mod refusals;
 mod refused;
 mod rows;
+mod unproved;
 mod worker;
 pub(super) use claims::Claims;
 pub(super) use queue::{Held, Queues, checks, handle, held_key, leased, workers};
@@ -898,10 +899,14 @@ async fn apply(
     attempt: Attempt,
     held: Option<&mut queue::Held<'_>>,
 ) -> Result<()> {
+    let mut proving = false;
     let outcome = match refused::earlier(hub, &work.id, attempt).await {
-        Ok(()) => publish(ingress, hub, work, attempt, held).await,
+        Ok(()) => publish(ingress, hub, work, attempt, held, &mut proving).await,
         refused => refused,
     };
+    if matches!(outcome, Err(Stop::Stuck(_))) && !proving {
+        unproved::away(hub, work).await;
+    }
     if let Err(stop) = outcome {
         let task = Some((work.repo.as_str(), work.issue));
         unless_published(ingress, hub, task, &work.id, stop, attempt).await?;
@@ -986,6 +991,8 @@ async fn publish(
     work: &Work,
     attempt: Attempt,
     mut held: Option<&mut queue::Held<'_>>,
+    // Whether it comes as far as the proof of the head.
+    proving: &mut bool,
 ) -> Result<()> {
     let name = &work.repo;
     let issue = work.issue;
@@ -1510,10 +1517,13 @@ async fn publish(
         pr: number,
         verified_open: true,
     };
-    if ready.live(Some(tracking), &files).await?.base != base
-        || pull["base"]["sha"] != base
-        || indexed != head
-    {
+    let live = ready.live(Some(tracking), &files).await?.base;
+    // The branch itself is at the head: `live` refuses a Ready of another one.
+    if indexed != head && live == base {
+        *proving = true;
+        return Err(unproved::behind(ingress, hub, work, number, indexed).await?);
+    }
+    if live != base || pull["base"]["sha"] != base || indexed != head {
         return Err(retry(
             "main, the branch and the pull request are not at one state yet",
         ));
@@ -1586,20 +1596,13 @@ async fn publish(
     }
     // Where the save failed, the next attempt at the evidence asks the hub.
     binding.saved();
+    *proving = true;
+    let found = sync::current_position(repo, number, &pull, &progress, moved, None).await;
     let sync::Position {
         push: position,
         updates,
         anchor,
-    } = sync::current_position(repo, number, &pull, &progress, moved, None)
-        .await
-        .map_err(|e| match e {
-            sync::Unplaced::Hole(hole) => holed(&hole, &work.branch),
-            sync::Unplaced::Status(status) => failed(
-                status,
-                "the branch's history in the timeline and the activity feed",
-                &work.branch,
-            ),
-        })?;
+    } = unproved::place(ingress, hub, work, found).await?;
     let fact = if moved {
         ForgeFact::PullRequestSynchronized {
             push: position.ok_or_else(|| retry("the timeline has no push to the new head yet"))?,

@@ -49,6 +49,7 @@ mod receipts;
 pub use ready::{Figures as RefusedFigures, Row as ReadyRow};
 pub use receipts::Figures as ReceiptFigures;
 mod record;
+mod resend;
 mod risk;
 pub use risk::Figures;
 pub(crate) use risk::watched;
@@ -59,6 +60,7 @@ mod sync;
 pub(crate) use sync::Anchor;
 mod threads;
 mod tiers;
+mod turns;
 use normalize::Delivery;
 pub use tiers::Figures as TierFigures;
 mod write;
@@ -190,6 +192,7 @@ struct Ingress {
     order: [Mutex<()>; 64],
     docs: risk::Documents,
     deferred: read::Deferred,
+    kept: resend::Kept,
     pulls: pulls::Pulls,
     tiers: tiers::Tiers,
     landings: landings::Landings,
@@ -346,6 +349,7 @@ impl Receiver {
                 hub,
                 stats: Arc::default(),
                 deferred: Default::default(),
+                kept: Default::default(),
                 order: std::array::from_fn(|_| Mutex::new(())),
             }),
         })
@@ -374,6 +378,7 @@ impl Receiver {
             workers.spawn(landings::work(ingress.clone()));
             workers.spawn(decisions::work(ingress.clone()));
             workers.spawn(receipts::work(ingress.clone()));
+            workers.spawn(resend::work(ingress.clone()));
             workers.spawn(later::work(ingress.clone()));
             workers.spawn(find_work(ingress.clone()));
             let hub = Arc::new(later::LaterHub::new(ingress.clone()));
@@ -584,7 +589,11 @@ async fn delivery(ingress: &Ingress, request: Request) -> std::result::Result<()
         return Ok(());
     }
     let number = delivery.number(&payload)?;
+    let notice = matches!(delivery, Delivery::Sync).then(|| payload.clone());
     let result = record_delivery(ingress, repo, number, delivery, payload).await;
+    if let Some(notice) = notice {
+        ingress.tried(repo, number, notice, result);
+    }
     // Forgejo need not send this delivery again. Read the item itself
     // once the unskip that holds its cursor has finished.
     if result == Err(StatusCode::LOCKED) {
