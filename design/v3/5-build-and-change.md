@@ -14,7 +14,6 @@ units/<unit>/recipe.toml                   how it is built; any platform left ou
 units/<unit>/tests.toml                    its release tests, which the tester runs
 units/<unit>/...                           its manifest, lock file, source and tests
 units/release/release.toml                 what the release publishes
-units/deploy/rehearsal.toml                the rehearsal's recipe
 ```
 
 `unit.toml` is the unit's own statement of its boundary. The unit writes it, in its own
@@ -278,16 +277,17 @@ line, and a change to `proto` alone selects 47 of the 74 gate steps on Linux.
 | The task's tree | One for a task on a host, for work, for review and for the role's builds, taken in turn and clean at a pushed head between turns. A tree apart for a debug, for a test that changes code and for a gate's merge. |
 | Tests | No test of one unit starts another unit. Fakes come from the contract examples, not from another unit's code. |
 | Review | A reviewer reads one unit's diff against its contracts. |
-| Deploy | Rolls one unit. Keeps the version before. Runs the rehearsal first. Knows what each installed and kept version consumes. |
-| The rehearsal | Runs the release set together, with fake seats, before each roll and every night (V11). Each is a run of its own: a pass is never restated from an earlier night or roll. It is the only cross-unit test. |
+| Deploy | Rolls one unit. Needs its release tests passed, and no test of the units together (V11). Keeps the version before, and puts it back when the new one fails its health check. Knows what each installed and kept version consumes. |
 
 ## What it costs
 
 1. **More changes for one feature.** Today's average change touches 3.1 crates. In v3 that
    is three or four changes. Each is smaller, gated in minutes and reviewed alone. A
    contract change is mechanical and could land by rule.
-2. **The compiler no longer catches a mismatch between units.** Contract tests and the
-   rehearsal do. A mismatch that reaches the rehearsal is a missing example.
+2. **The compiler no longer catches a mismatch between units.** Contract tests
+   do, as far as the examples go.
+   A mismatch that they miss, and that leaves both units healthy, shows in live work.
+   A person then rolls back with one command, and the fix adds the missing example.
 3. **Some types are written twice.** Each unit keeps its own types for the messages it
    uses, instead of sharing `proto`.
 4. **Third-party packages are held level by a check,** not by one lock file.

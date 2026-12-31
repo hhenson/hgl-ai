@@ -36,7 +36,7 @@ Every other page follows from these. Each is short enough to check by looking.
 | **V8. A unit deploys alone.** | Its version is rolled out and only it restarts. |
 | **V9. Fleet rules are data.** | What the owner adjusts lives in one rules document on the hub and changes by one command. No unit keeps a fleet rule in its code or in a host file. |
 | **V10. Every unit is operated the same way.** | One way to start, stop, see the health and the version of any unit. The owner and the operator use one command, `hgl-ai`, and one status table. |
-| **V11. The whole is proven at the rehearsal.** | The units run together, at the versions about to be deployed, before a deploy and every night. Not on every change. |
+| **V11. A roll has release tests and an automatic way back.** | A version is rolled once it has passed its release tests. No test of the units together comes before it. A version that fails its health check is replaced by the one before, with no person in it. The way back does not catch two units that misunderstand each other while both look healthy. That shows in live work, and a person rolls back with one command. |
 | **V12. A unit that can stall work offers a way out.** | A unit that owns a record or a control which can hold work back offers one step past it: for one named item, by the operator under the owner's direction, on the record. All of them have one shape. |
 
 ## The system
@@ -670,7 +670,7 @@ the shapes that the way out has for every unit.
 | tester needs the builder's artifacts. | A test runs what was built. It does not need the source. |
 | bridge runs roles, roles runs a seat adaptor, the adaptor runs a vendor CLI. | A turn is three jobs: deliver, do the role's work, run the model. Each is a command contract, so each can change alone. The account and the model come with each run, so an adaptor keeps nothing of a seat. |
 | roles reads the context layers from git: the wrapper, the task's repository and the place of the role's layer. | A session starts from text that is the same for every account, model and runtime. |
-| deploy needs the builder's artifact and the tester's verdicts on it and on the rehearsal. | Only a version that built, passed its release tests and was rehearsed is installed. Deploy's way out is the stated exception. |
+| deploy needs the builder's artifact and the tester's verdict on it. | Only a version that built and passed its release tests is installed. Deploy's way out is the stated exception. |
 
 A unit that is down holds back only what reads its contracts. The hub keeps its messages
 until it is back.
