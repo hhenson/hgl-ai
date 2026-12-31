@@ -265,6 +265,7 @@ impl Started {
             link,
             stops,
             task: _task,
+            documents,
             ended,
         } = self;
         // Where no turn runs, a hub that does not answer is not waited for any more: the
@@ -295,7 +296,15 @@ impl Started {
         tokio::pin!(leaves);
         tokio::select! {
             biased;
-            done = &mut leaves => return done,
+            done = &mut leaves => {
+                // The successor may already serve other trees. Keep the
+                // runtime alive for commands and cleanup on this boot.
+                tokio::select! {
+                    () = documents.sessions.finish() => {}
+                    () = asked(&mut signals) => tracing::warn!("forced stop during follow cleanup"),
+                }
+                return done;
+            }
             () = asked(&mut signals) => {}
         }
         tracing::info!("asked to stop again: the running turns are cut short");
@@ -329,6 +338,7 @@ pub(super) fn of_kit(hub: Arc<dyn Hub>, boot: &Boot, host: &str) -> Service {
 /// The service and its seat loop.
 pub(super) struct Started {
     pub running: kit::Running,
+    documents: Arc<bound::Documents>,
     /// Tells when and why the loop ended.
     link: outage::Link,
     stops: mpsc::Sender<Stop>,
@@ -481,6 +491,7 @@ pub(super) async fn start(
     });
     let task = Arc::new(SeatTask(ended.abort_handle()));
     // The service ends with the seat loop, in its error: joining it joins both.
+    let documents = bus.bound.clone();
     let running = of_kit(Arc::new(link.beside()), &boot, &host)
         .ways(&ways::WAYS)
         .override_versions(&[1, 2])
@@ -503,6 +514,7 @@ pub(super) async fn start(
         .await?;
     let _ = go.send(());
     Ok(Started {
+        documents,
         running,
         link,
         stops,
@@ -1415,6 +1427,50 @@ pub(super) mod tests {
             chores: Default::default(),
             turns: Turns::new(),
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn graceful_stop_waits_for_follow_cleanup_between_retries() -> Result<()> {
+        let (mut successor, player) = maintenance().await;
+        let data = tempfile::tempdir()?;
+        successor.opts.data_dir = data.path().into();
+        let hub = player.connect(&player.identity("bridge"));
+        let started = start(
+            hub.clone(),
+            successor.opts.clone(),
+            Boot::new(hub.clock().now(), None),
+        )
+        .await?;
+        let task = json!({"repo":"demo","issue":40});
+        let tree = seat::task_tree(&task, &successor.opts.host).unwrap();
+        let admission = successor.trees().await.admission(&task, &[]);
+        let reservation = Arc::new(lock::alone(data.path(), &tree)?.unwrap());
+        let active = started.documents.sessions.register()?;
+        let mut closing = active.clone();
+        let (first, expired) = oneshot::channel();
+        let clock = hub.clock();
+        let until = clock.now() + tuning::beat();
+        tokio::spawn(chores::keep_reserved(
+            (reservation, active),
+            first,
+            async { anyhow::bail!("cleanup expired") },
+            async move { clock.until(until).await },
+        ));
+        assert!(expired.await?.is_err());
+        let mut locks = Locks::default();
+        let stop = started.leave(&mut locks, futures::stream::pending());
+        tokio::pin!(stop);
+        tokio::select! {
+            result = &mut stop => panic!("left during cleanup: {result:?}"),
+            signal = closing.changed() => signal?,
+        }
+        drop(closing);
+        assert!(futures::poll!(&mut stop).is_pending());
+        assert!(admission.hold(&successor.bus).await.is_none());
+        player.clock.advance(tuning::beat());
+        stop.await?;
+        assert!(admission.hold(&successor.bus).await.unwrap().tree.is_some());
+        Ok(())
     }
 
     #[tokio::test(start_paused = true)]

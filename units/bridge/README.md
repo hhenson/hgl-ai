@@ -137,7 +137,7 @@ seat's.
 4. keeps the lease and the lock of each seat with a turn. It answers the host's mailbox for
    these seats alone, follows their documents and serves the commands of their turns. It
    lets each go once the turn's end is published, and the next bridge takes it at its beat;
-5. ends after the last turn and the last chore.
+5. waits for the last turn, the last chore and any follow command or cleanup still running.
 
 - No time limit of its own ends a turn that hangs: cap ends the model's run, and
   `bridge end turn` the rest. The request goes to the new bridge, which passes it on.
@@ -611,7 +611,11 @@ by revision, as can a first call that failed to spawn. A matching settled
 journal lets the new host finish delivery even if the old host stopped
 before removing its attempt.
 Both follow commands have `tree_limit_s`. On expiry the bridge kills the
-command group and reaps the child before releasing the tree.
+processes in the command's private session, verifies that it is empty
+and reaps the child before releasing the tree. If verification is
+inconclusive, cleanup keeps the tree lock and retries even after the PR
+closes. A graceful stop waits through these retries. A second signal
+can force exit before verification finishes.
 An armed attempt always goes to `roles follow-check` first, even if the
 offer still stands. A failed or inconclusive check keeps the attempt and
 shows the PR in live health. A closed or landed PR retires its attempt.

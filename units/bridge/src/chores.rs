@@ -168,22 +168,42 @@ fn session(program: PathBuf) -> Command {
     command
 }
 
-// A process that disappeared during verification could have left a child
-// behind the listing cursor. Only an already dead identity is conclusive.
+// A process can fork after enumeration and then leave the session.
+// Skip an outsider or zombie only if already settled before the last list.
 #[cfg(any(test, target_os = "macos"))]
 #[derive(Default)]
 struct Departures(BTreeMap<u32, (u64, u64)>);
 
 #[cfg(any(test, target_os = "macos"))]
+#[derive(Debug, PartialEq)]
+enum Scan {
+    Signal,
+    Skip,
+    Retry,
+}
+
+#[cfg(any(test, target_os = "macos"))]
 impl Departures {
-    fn uncertain(&mut self, pid: u32, birth: Option<(u64, u64)>, verifying: bool) -> bool {
-        if !verifying {
-            if let Some(at) = birth {
-                self.0.insert(pid, at);
-            }
-            return false;
+    fn inspect(
+        &mut self,
+        pid: u32,
+        birth: Option<(u64, u64)>,
+        member: Option<bool>,
+        zombie: bool,
+        verifying: bool,
+    ) -> Scan {
+        if member == Some(true) && !zombie {
+            return Scan::Signal;
         }
-        birth.is_none_or(|at| self.0.get(&pid) != Some(&at))
+        let settled = birth.filter(|_| zombie || member == Some(false));
+        if verifying {
+            if settled.is_none_or(|at| self.0.get(&pid) != Some(&at)) {
+                return Scan::Retry;
+            }
+        } else if let Some(at) = settled {
+            self.0.insert(pid, at);
+        }
+        Scan::Skip
     }
 }
 
@@ -192,7 +212,7 @@ impl Departures {
 #[cfg(target_os = "macos")]
 fn orphaned_session(leader: u32) -> std::io::Result<bool> {
     use kit::session::{Process, bsd, pids};
-    let mut dead = Departures::default();
+    let mut census = Departures::default();
     for verifying in [false, true] {
         let listed = pids()?;
         if !listed.contains(&leader) {
@@ -203,6 +223,15 @@ fn orphaned_session(leader: u32) -> std::io::Result<bool> {
             if pid <= 1 || pid == leader {
                 continue;
             }
+            // Take identity before the SID so that a replacement cannot
+            // inherit the previous occupant's outside observation.
+            let state = bsd(pid);
+            let birth = state
+                .as_ref()
+                .ok()
+                .map(|b| (b.pbi_start_tvsec, b.pbi_start_tvusec))
+                .filter(|&(sec, usec)| sec > 0 && i64::try_from(sec).is_ok() && usec < 1_000_000);
+            let zombie = state.as_ref().is_ok_and(|b| b.pbi_status == libc::SZOMB);
             // SAFETY: getsid takes a process number. The pinned handle
             // below rechecks membership before sending a signal.
             let sid = unsafe { libc::getsid(pid as i32) };
@@ -211,19 +240,16 @@ fn orphaned_session(leader: u32) -> std::io::Result<bool> {
                 if error.raw_os_error() != Some(libc::ESRCH) {
                     return Err(error);
                 }
-            } else if sid != leader as i32 {
-                continue;
             }
-            let state = bsd(pid);
-            if sid < 0 || state.as_ref().is_ok_and(|b| b.pbi_status == libc::SZOMB) {
-                let birth = state
-                    .ok()
-                    .filter(|b| b.pbi_status == libc::SZOMB)
-                    .map(|b| (b.pbi_start_tvsec, b.pbi_start_tvusec));
-                retry |= dead.uncertain(pid, birth, verifying);
-                continue;
+            let membership = (sid >= 0).then_some(sid == leader as i32);
+            match census.inspect(pid, birth, membership, zombie, verifying) {
+                Scan::Skip => continue,
+                Scan::Retry => {
+                    retry = true;
+                    continue;
+                }
+                Scan::Signal => {}
             }
-            state?;
             let member = Process::open(pid)?;
             if member.session()? == leader {
                 member.signal(libc::SIGKILL)?;
@@ -312,17 +338,48 @@ async fn scan_session(leader: HeldLeader, budget: std::time::Duration) -> std::i
 
 /// Keep the unreaped leader across cleanup deadlines. A follow-check
 /// must finish the push's cleanup before it can inspect its claim.
-#[derive(Default)]
-pub(super) struct Sessions(Mutex<BTreeMap<String, HeldLeader>>);
+pub(super) struct Sessions {
+    leaders: Mutex<BTreeMap<String, HeldLeader>>,
+    follows: Mutex<Option<tokio::sync::watch::Sender<()>>>,
+}
+
+impl Default for Sessions {
+    fn default() -> Self {
+        Self {
+            leaders: Mutex::default(),
+            follows: Mutex::new(Some(tokio::sync::watch::Sender::new(()))),
+        }
+    }
+}
 
 impl Sessions {
+    // Register before spawn. Shutdown seals registration under the same
+    // mutex, including for scans still being cancelled by the seat loop.
+    pub(super) fn register(&self) -> Result<tokio::sync::watch::Receiver<()>> {
+        self.follows
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|tx| tx.subscribe())
+            .context("bridge stopping")
+            .context(NotStarted)
+    }
+
+    pub(super) async fn finish(&self) {
+        let follows = self.follows.lock().unwrap().take();
+        if let Some(follows) = follows {
+            follows.send_replace(());
+            follows.closed().await;
+        }
+    }
+
     async fn retry(
         &self,
         key: &str,
         clock: &dyn kit::Clock,
         limit: chrono::Duration,
     ) -> Result<()> {
-        let pending = self.0.lock().unwrap().get(key).cloned();
+        let pending = self.leaders.lock().unwrap().get(key).cloned();
         let Some(leader) = pending else { return Ok(()) };
         let budget = limit.min(tuning::beat());
         cleanup_until(clock, clock.now() + budget, async {
@@ -332,7 +389,7 @@ impl Sessions {
             Ok(())
         })
         .await?;
-        let mut sessions = self.0.lock().unwrap();
+        let mut sessions = self.leaders.lock().unwrap();
         if sessions
             .get(key)
             .is_some_and(|old| Arc::ptr_eq(old, &leader))
@@ -356,7 +413,10 @@ impl Sessions {
             child: slot.take().unwrap(),
             verified: false,
         }));
-        self.0.lock().unwrap().insert(key.to_owned(), held.clone());
+        self.leaders
+            .lock()
+            .unwrap()
+            .insert(key.to_owned(), held.clone());
         self.retry(key, clock, limit).await?;
         *slot = Arc::into_inner(held).map(|leader| leader.into_inner().child);
         Ok(())
@@ -366,7 +426,7 @@ impl Sessions {
 // The caller can retire its journal when a PR closes. Only the cleanup
 // task can release its share of the admission lock.
 pub(super) async fn keep_reserved(
-    tree: Arc<FileLock>,
+    reservation: (Arc<FileLock>, tokio::sync::watch::Receiver<()>),
     first: tokio::sync::oneshot::Sender<Result<()>>,
     stop: impl Future<Output = Result<()>>,
     retry: impl Future<Output = ()>,
@@ -377,7 +437,7 @@ pub(super) async fn keep_reserved(
     if unresolved {
         retry.await;
     }
-    drop(tree);
+    drop(reservation);
 }
 
 /// Run a single JSON request. The file remains alive until the child exits.
@@ -404,7 +464,7 @@ pub(super) async fn request_json(
     let until = clock.now() + limit;
     let mut command = session(program);
     nofile::keep(&mut command);
-    let child = command
+    command
         .args(args)
         .arg("--request")
         .arg(file.path())
@@ -412,58 +472,74 @@ pub(super) async fn request_json(
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .stdout(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .context(NotStarted)?;
-    let mut child = Some(child);
-    bounded_request(
-        &*clock,
-        until,
-        failure,
-        &mut child,
-        async |child| {
-            use tokio::io::AsyncReadExt;
-            let mut bytes = Vec::new();
-            let mut stdout = child
-                .as_mut()
-                .unwrap()
-                .stdout
-                .take()
-                .context("missing request stdout")?;
-            stdout.read_to_end(&mut bytes).await?;
-            ensure!(child.as_mut().unwrap().wait().await?.success(), "{failure}");
-            Ok(serde_json::from_slice(&bytes)?)
-        },
-        async |child| {
-            let Some(tree) = tree else {
-                return documents
-                    .sessions
-                    .terminate(&key, child, &*clock, limit)
-                    .await;
-            };
-            let clock = clock.clone();
-            let mut slot = child.take();
-            let (first, result) = tokio::sync::oneshot::channel();
-            tokio::spawn(async move {
-                let sessions = &documents.sessions;
-                let stop = sessions.terminate(&key, &mut slot, &*clock, limit);
-                let retry = async {
-                    loop {
-                        clock.until(clock.now() + tuning::beat()).await;
-                        match sessions.retry(&key, &*clock, limit).await {
-                            Ok(()) => break,
-                            Err(error) => {
-                                tracing::warn!("follow cleanup still pending for {key}: {error:#}")
+        .kill_on_drop(true);
+    let reserved = tree.is_some();
+    let reservation = tree
+        .map(|lock| documents.sessions.register().map(|active| (lock, active)))
+        .transpose()?;
+    let failure = failure.to_owned();
+    let run = async move {
+        let _file = file;
+        let failure = failure.as_str();
+        let mut child = Some(command.spawn().context(NotStarted)?);
+        bounded_request(
+            &*clock,
+            until,
+            failure,
+            &mut child,
+            async |child| {
+                use tokio::io::AsyncReadExt;
+                let mut bytes = Vec::new();
+                let mut stdout = child
+                    .as_mut()
+                    .unwrap()
+                    .stdout
+                    .take()
+                    .context("missing request stdout")?;
+                stdout.read_to_end(&mut bytes).await?;
+                ensure!(child.as_mut().unwrap().wait().await?.success(), "{failure}");
+                Ok(serde_json::from_slice(&bytes)?)
+            },
+            async |child| {
+                let Some(reservation) = reservation else {
+                    return documents
+                        .sessions
+                        .terminate(&key, child, &*clock, limit)
+                        .await;
+                };
+                let clock = clock.clone();
+                let mut slot = child.take();
+                let (first, result) = tokio::sync::oneshot::channel();
+                tokio::spawn(async move {
+                    let sessions = &documents.sessions;
+                    let stop = sessions.terminate(&key, &mut slot, &*clock, limit);
+                    let retry = async {
+                        loop {
+                            clock.until(clock.now() + tuning::beat()).await;
+                            match sessions.retry(&key, &*clock, limit).await {
+                                Ok(()) => break,
+                                Err(error) => {
+                                    tracing::warn!(
+                                        "follow cleanup still pending for {key}: {error:#}"
+                                    )
+                                }
                             }
                         }
-                    }
-                };
-                keep_reserved(tree, first, stop, retry).await;
-            });
-            result.await?
-        },
-    )
-    .await
+                    };
+                    keep_reserved(reservation, first, stop, retry).await;
+                });
+                result.await?
+            },
+        )
+        .await
+    };
+    // Dropping the follow watch cancels its caller, never the owner of
+    // the running child or its cleanup registration.
+    if reserved {
+        tokio::spawn(run).await?
+    } else {
+        run.await
+    }
 }
 
 /// Have the adaptor of `runtime` forget the session that `request` names.
@@ -638,14 +714,38 @@ mod deadline_tests {
     crate::integration_items!("src_chores_tests.rs");
 
     #[test]
-    fn an_exit_during_verification_requires_another_listing() {
-        let mut dead = Departures::default();
-        assert!(!dead.uncertain(10, None, false));
-        assert!(!dead.uncertain(11, Some((1, 2)), false));
-        assert!(dead.uncertain(12, None, true));
-        assert!(dead.uncertain(12, Some((2, 3)), true));
-        assert!(dead.uncertain(11, Some((3, 4)), true));
-        assert!(!dead.uncertain(11, Some((1, 2)), true));
+    fn verification_requires_evidence_before_skipping_an_outside_session() {
+        let mut census = Departures::default();
+        let known = Some((1, 2));
+        assert_eq!(census.inspect(10, None, None, false, false), Scan::Skip);
+        assert_eq!(
+            census.inspect(11, known, Some(false), false, false),
+            Scan::Skip
+        );
+        assert_eq!(census.inspect(12, known, None, true, false), Scan::Skip);
+        // A child unseen in pass one forked and called setsid after listing.
+        assert_eq!(
+            census.inspect(13, known, Some(false), false, true),
+            Scan::Retry
+        );
+        assert_eq!(
+            census.inspect(11, Some((3, 4)), Some(false), false, true),
+            Scan::Retry
+        );
+        assert_eq!(
+            census.inspect(11, known, Some(false), false, true),
+            Scan::Skip
+        );
+        assert_eq!(census.inspect(12, known, None, true, true), Scan::Skip);
+        assert_eq!(census.inspect(10, None, None, false, true), Scan::Retry);
+        assert_eq!(
+            census.inspect(10, known, Some(true), true, true),
+            Scan::Retry
+        );
+        assert_eq!(
+            census.inspect(10, known, Some(true), false, true),
+            Scan::Signal
+        );
     }
 
     #[tokio::test(start_paused = true)]

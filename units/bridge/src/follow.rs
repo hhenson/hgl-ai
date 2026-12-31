@@ -1255,7 +1255,7 @@ mod tests {
         let (release, wait) = tokio::sync::oneshot::channel();
         let (first, expired) = tokio::sync::oneshot::channel();
         let cleanup = tokio::spawn(chores::keep_reserved(
-            reservation,
+            (reservation, bus.bound.sessions.register()?),
             first,
             async { anyhow::bail!("cleanup expired") },
             async {
