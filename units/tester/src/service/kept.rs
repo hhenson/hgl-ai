@@ -62,29 +62,6 @@ impl Worker {
         Ok(())
     }
 
-    pub(super) async fn watch_kept(&self, h: &Bus) {
-        self.watch_until_quiet(h, "kept builds", || self.kept_once(h.as_ref()))
-            .await;
-    }
-
-    async fn kept_once(&self, h: &dyn Hub) -> Result<()> {
-        // Prefix watches replay current values at open, including after a gap.
-        let mut builds = h.doc_watch_all(lane::BUILDS).await?;
-        while let Some(next) = builds.next().await {
-            let doc = next?;
-            if doc.is_deleted() || !doc.value["gate"].is_object() {
-                continue;
-            }
-            if let Err(e) = self.take_kept(h, &doc).await {
-                if unreachable(&e) {
-                    return Err(e);
-                }
-                tracing::warn!(build=%doc.name,%e,"invalid kept gate");
-            }
-        }
-        bail!("build watch ended")
-    }
-
     pub(super) async fn take_kept(&self, h: &dyn Hub, d: &Doc) -> Result<()> {
         let b = &d.value;
         if !self.claims(h, b) {
