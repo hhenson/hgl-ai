@@ -9,14 +9,9 @@
           "const": "pass"
         },
         "steps": {
+          "$ref": "../builder/evt.builder.built.v5.schema.json#/oneOf/0/properties/steps",
           "items": {
             "properties": {
-              "status": {
-                "enum": [
-                  "pass",
-                  "skipped"
-                ]
-              },
               "tests": {
                 "properties": {
                   "failed": {
@@ -66,12 +61,7 @@
           "items": {
             "properties": {
               "status": {
-                "enum": [
-                  "skipped"
-                ]
-              },
-              "tests": {
-                "enum": []
+                "const": "skipped"
               }
             }
           }

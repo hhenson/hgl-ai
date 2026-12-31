@@ -58,7 +58,17 @@
           "tests": {
             "$ref": "evt.tester.verdict.v1.schema.json#/properties/steps/items/properties/tests"
           }
-        }
+        },
+        "oneOf": [
+          {},
+          {
+            "description": "Reject case counts on a step that never executed.",
+            "properties": {
+              "status": {"enum": ["skipped", "not-run"]}
+            },
+            "required": ["status", "tests"]
+          }
+        ]
       }
     },
     "reason": {
