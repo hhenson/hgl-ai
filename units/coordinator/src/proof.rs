@@ -134,15 +134,12 @@ impl Withheld {
         );
         if hub.doc_get(&key).await?.is_none() {
             match crate::evidence::save(hub, &key, None, json!({"text": text})).await {
-                Ok(_) => (),
+                Ok(_) => {}
                 Err(err)
                     if matches!(
                         err.downcast_ref(),
                         Some(hgl_ai_kit::HubError::Conflict { .. })
-                    ) =>
-                {
-                    ()
-                }
+                    ) => {}
                 Err(err) => return Err(err),
             }
         }
