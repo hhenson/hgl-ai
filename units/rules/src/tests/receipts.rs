@@ -190,9 +190,14 @@ async fn startup_finishes_a_pending_change_after_a_burst_of_unrelated_events() {
     clock.advance(chrono::Duration::seconds(1));
     let service = startup.await.unwrap();
     assert!(Rules.request(&ctx, &edit).await.repeated);
-    let events = bus.stored();
-    assert_eq!(events.len(), ATTEMPTS + 1);
-    assert_eq!(events.last().unwrap().subject, "evt.rules.changed");
+    // Finish the pending change exactly once before announcing startup.
+    let after_burst: Vec<_> = bus
+        .stored()
+        .into_iter()
+        .skip(ATTEMPTS)
+        .map(|event| event.subject)
+        .collect();
+    assert_eq!(after_burst, ["evt.rules.changed", "evt.rules.up"]);
     service.stop().await.unwrap();
 }
 
