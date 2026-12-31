@@ -152,12 +152,20 @@ impl Bridge {
                 // Before its lock goes, which it has until it is dropped.
                 seat.replays.shutdown().await;
                 return_notes(seat.give_up(), after).await;
+                bound::retire_reader(
+                    &self.bus,
+                    &seat.cfg.name,
+                    &format!("control-{}", seat.cfg.name),
+                    true,
+                )
+                .await;
             }
         }
         let idle = self.bound.iter().filter(|(_, bound)| !bound.stays());
         for name in idle.map(|(name, _)| name.clone()).collect::<Vec<_>>() {
             if let Some(mut bound) = self.bound.remove(&name) {
                 return_notes(bound.release().await, after).await;
+                bound.retire_reader(&self.bus, true).await;
             }
         }
     }

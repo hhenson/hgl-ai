@@ -428,7 +428,9 @@ pub(super) async fn request_json(
     let documents = bus.bound.clone();
     documents.sessions.retry(&key, &*clock, limit).await?;
     let until = clock.now() + limit;
-    let child = session(program)
+    let mut command = session(program);
+    nofile::keep(&mut command);
+    let child = command
         .args(args)
         .arg("--request")
         .arg(file.path())

@@ -34,6 +34,21 @@ pub(super) async fn wait_beat(clock: &dyn kit::Clock, at: Time, after_beat: bool
     clock.until(at).await;
 }
 
+/// How many readers one minute of the background sweep may inspect.
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(super) struct Sweep {
+    pub per_minute: std::num::NonZeroUsize,
+}
+
+impl Default for Sweep {
+    fn default() -> Self {
+        Self {
+            per_minute: std::num::NonZeroUsize::new(50).unwrap(),
+        }
+    }
+}
+
 /// Of `[bridge]` the figures alone, for the kit's reader.
 #[derive(Deserialize)]
 pub(super) struct Table {

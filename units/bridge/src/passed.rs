@@ -387,6 +387,7 @@ pub(super) struct Waiting(
     Arc<Mutex<Runs>>,
     /// Held by the seat loop while it starts turns, until it has listed them.
     Arc<tokio::sync::Mutex<()>>,
+    Arc<std::sync::atomic::AtomicUsize>,
 );
 
 /// The seats whose turns run: a topic by its record, any other by its name.
@@ -416,6 +417,10 @@ impl Waiting {
         runs.names.contains(name) || runs.topics.iter().any(|run| Arc::ptr_eq(run, &doc))
     }
 
+    pub fn seat_count(&self) -> usize {
+        self.4.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub fn check_seats(&self, host: &str) -> Check {
         seat::health(&self.1.lock().unwrap(), host)
     }
@@ -437,6 +442,15 @@ impl Waiting {
 impl Bridge {
     /// Look at the notes that are kept back, for health.
     pub(super) async fn list_waiting(&mut self) {
+        let seats = self
+            .bound
+            .values()
+            .filter(|seat| seat.worker_here(&self.opts.host))
+            .count();
+        self.waiting.4.store(
+            self.seats.len() + self.desks_elsewhere().len() + seats,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         let docs: Vec<_> = (self.seats.values())
             .map(|seat| (seat.cfg.clone(), seat.doc.clone()))
             .collect();

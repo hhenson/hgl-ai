@@ -413,6 +413,15 @@ pub(super) fn replies_to(by: &Senders, value: &Value, msg: &Message) -> bool {
         .any(|a| waiting(a) && replies::candidate(by, value, a, msg))
 }
 
+/// The asks of `before` that an admission with the answers `ids` ended.
+pub(super) fn taken_asks(before: &Value, ids: &Value) -> Vec<Value> {
+    let ids = ids.as_array().map_or(&[][..], Vec::as_slice);
+    let asks = bindings::list(before, "asks").iter();
+    asks.filter(|ask| ids.contains(&ask["id"]))
+        .cloned()
+        .collect()
+}
+
 /// End the asks named in `ids`. None are where a turn saved none.
 pub(super) fn clear(value: &mut Value, ids: &Value) {
     let ids = ids.as_array().map_or(&[][..], Vec::as_slice);
@@ -570,7 +579,11 @@ impl SeatRt {
         }
         let inbox = bus
             .hub
-            .control_inbox(&format!("control-{}", cfg.name), &cfg.name)
+            .expiring_control_inbox(
+                &format!("control-{}", cfg.name),
+                &cfg.name,
+                opts.tuning.note_reader_idle(),
+            )
             .await?;
         let owed = held::Owed::open(&inbox, bus.hub.clock().now());
         let gather = gather::Gather::open(bus.hub.clock().now(), inbox.opened_through);
@@ -758,6 +771,7 @@ impl SeatRt {
                 turn.remove("more");
                 turn.remove(gather::ABOUTS);
                 turn.remove(gather::ENDED_BY);
+                give_back::hide(turn);
                 // Private to the bridge, for evt.roles.run (hgl-ai#5247).
                 turn.remove(accounts::TURN_ACCOUNT);
             }
@@ -1055,6 +1069,10 @@ impl SeatRt {
         }
         next["turn"] = job.turn.clone();
         next["turn"]["answers"] = replies::ends(&doc.name, &scoped, msg, found.as_ref());
+        job.undo.asks = taken_asks(&before, &next["turn"]["answers"]);
+        job.undo.again = deputy::owed(&before, &msg.env.id)
+            .filter(|_| again)
+            .cloned();
         if let Some(found) = &found {
             replies::claim(&doc.name, &mut next, &msg.env.id, old, found)?;
         }
@@ -1081,6 +1099,9 @@ impl SeatRt {
         let first = gather::Claim { key, note, at: old };
         let (mut ours, mut lost) = (Vec::new(), Vec::new());
         for (d, claim) in std::iter::once((d, first)).chain(more) {
+            if !again && let Ok(msg) = &d.message {
+                job.undo.note(&msg.env.id, &claim.note);
+            }
             // A note that runs again keeps the end that its first turn wrote.
             if again || claim.write(bus, &job.turn).await? {
                 ours.push(d);
@@ -1108,7 +1129,6 @@ impl SeatRt {
         }
         replies::matched(&mut job, &doc.value["turn"]);
         drop(doc);
-        job.publish(bus).await?;
         let (decision, rx) = mpsc::channel(4);
         let warning = Arc::new(Mutex::new(None));
         let mut relay = crate::note_send::Handler::new(
@@ -1119,6 +1139,9 @@ impl SeatRt {
             warning.clone(),
         );
         relay.thread = thread;
+        // Its start is stated once its command runs: a turn that waits for that, and is given
+        // back at a stop, says nothing.
+        relay.starts = Some(bus.clone());
         self.running = Some(RunningTurn {
             id: job.id.clone(),
             job: job.id.clone(),

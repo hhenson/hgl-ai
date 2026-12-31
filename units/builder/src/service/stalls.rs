@@ -67,6 +67,7 @@ impl Worker {
             tokio::task::spawn_blocking(move || lane.exec.set_aside(&id))
                 .await?
                 .map_err(|e| anyhow::anyhow!(e.into_reason()))?;
+            self.reclaim_stages(None).await?;
             self.free_kept(h, None).await;
             // The end of a task may wait for its place.
             self.retry_landing.notify_one();

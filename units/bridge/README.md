@@ -26,6 +26,22 @@ contracts in the program"), so an old and a new bridge on one host each read the
 own. It reads no contracts directory. The key `contracts`, which install still
 writes for an older bridge, is accepted and not read.
 
+At its start the bridge raises its own soft limit on open files to what the host allows (`src/nofile.rs`, hgl-ai#7576), since it holds a lock file for each worker in hand.
+Its first line on standard error names the limit in force, and says so where the raise failed; the service goes on.
+On macOS that is the kernel's own ceiling where the soft limit is higher.
+Every program that the bridge starts keeps the limit that the bridge was given.
+
+Where the host has no open file or process left (`EMFILE`, `ENFILE`, `EAGAIN`), a turn whose command cannot start waits and makes the whole start again every 10 s, in every kind of seat.
+Meanwhile it keeps its notes and its tree and no open file of the failed start, and nothing counts as a failure of the task.
+`bridge end turn` ends such a turn too.
+A stop gives it back at once, and it does not count as a failure (`src/give_back.rs`): the seat waits again for the replies that its notes ended, and the next bridge runs the notes, a release pass as the Ready that it was.
+Such a turn leaves no start and no end on the hub, and a `deliver` that let its note start stands again.
+For that a control seat's own turn states its start once its command runs.
+The first write is the decision, as `given_back` in the document's turn: a later try, the next bridge or a bind that finds it there carries it through.
+The seat waits again from that write on, and a note is open only once every seat waits again for what it answers, since a move of an open note ends such a wait.
+The health check `starts` warns while a turn waits so.
+Any other cause ends the turn as `failed`, with the reason in `error`.
+
 One bridge serves from a data directory: it holds `bridge.lock` there. One that
 starts while another has the lock is a standby (`src/standby.rs`, hgl-ai#4952): it
 sends its `up`, tells the service manager that it is ready and answers `health`, whose
@@ -53,9 +69,17 @@ the hub cannot be reached (exit 10).
 `hgl-ai-bridge health` checks what a start needs without the hub: `settings`,
 `credential`, `contracts` and `programs`. A running bridge answers
 `req.bridge.health` with `seats`, `settings`, `programs`, `load`, `host`, `repositories`
-(below), `notes` (the notes that are kept back), `seat-documents` (the seats that their documents hold),
+(below), `notes` (the notes that are kept back), `note-readers` (this host's seat and reader counts), `seat-documents` (the seats that their documents hold),
 one check for each login and, after a start that wrote the drain record again, `drains`. A missing `roles`
 fails; a missing adaptor is a warning, since only its runtime is out.
+
+The bridge asks JetStream to retire a seat's NOTE reader after the seat drains, and retires empty readers when the seat moves or the bridge shuts down.
+At startup and daily, a background sweep checks its own seat readers under the seat locks.
+The sweep preserves readers with waiting notes until the worker has drained.
+Set `per_minute` in `[bridge_note_readers]` to change how many readers the sweep checks each minute.
+The default is 50, and the bridge reads the setting again between batches.
+A seat that returns before retirement takes effect restores the normal inactivity limit and keeps its reader.
+A recreated reader starts with retained notes, and durable note records determine which still need delivery.
 
 `repositories` (`src/repositories.rs`, hgl-ai#6418) warns, here and so in `doctor`, where the
 host file has a `clone_url` in neither `[roles]` nor `[tree]`. It also names each repository
@@ -361,6 +385,7 @@ No host file can set `played`, which answers a test's readings of a login in pla
 of that program, `played_tree`, which answers for `hgl-ai tree`, or `tree`, a test's contracts directory in place of the built-in ones.
 `[bridge.tuning]` sets these figures, none of them 0:
 `close_again_s` (30), `debt_retry_s` (3600), `quiet_beats` (10), `state_beats` (20),
+`note_reader_idle_s` (1209600, at least 14 days),
 `late_note_s` (30), `return_after_s` (1, at most 300, the hub's acknowledgement wait), `hub_retry_s` (2, at most 30),
 `seat_lease_s` (120, at least that: how long another host's control seat is left alone after
 its last write), `usage_every_s` (900),
