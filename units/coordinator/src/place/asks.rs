@@ -190,10 +190,7 @@ async fn take(
                 return Ok(Err(no_place(&spots, &ask.seat, account, model)));
             };
             // The write below is for the document that does not have this request.
-            let at = match found {
-                Some(at) => at,
-                None => current(hub, &facts, row).await?,
-            };
+            let at = current(hub, &facts, row, found).await?;
             facts.judge(&at.0)?;
             let at = tell(hub, &facts.rules, at).await?;
             let stamp = utc_stamp(now.at);
@@ -377,10 +374,7 @@ async fn serve_at(
         return Ok(Err(format!("it is near its stop: {}", there.figures())));
     }
     // The write below is for the document as it was read before the answer.
-    let at = match found {
-        Some(at) => at,
-        None => current(hub, &facts, row).await?,
-    };
+    let at = current(hub, &facts, row, found).await?;
     facts.judge(&at.0)?;
     // A pin to a place that the row no longer has is over.
     let pin = at.0.pin.as_ref();

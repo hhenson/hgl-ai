@@ -126,9 +126,15 @@ async fn load_key(hub: &dyn Hub, key: &str) -> Result<Option<At>> {
     Ok(Some((record, doc.revision)))
 }
 
-/// The document of the role, made if there is none.
-pub(super) async fn current(hub: &dyn Hub, facts: &Facts, row: &Row) -> Result<At> {
-    match load(hub, &row.name).await? {
+/// The document of the role as it was `found`, made if there was none. It is not read
+/// again: one that came since is a conflict, and may have what the caller looked for.
+pub(super) async fn current(
+    hub: &dyn Hub,
+    facts: &Facts,
+    row: &Row,
+    found: Option<At>,
+) -> Result<At> {
+    match found {
         Some(at) => Ok(at),
         None => {
             let spots = facts.spots(row);
@@ -207,7 +213,8 @@ async fn note(hub: &dyn Hub, to: &Seat, seat: &str, event: &str, text: String) -
 
 /// Bring one role to where the rule has it.
 async fn settle(hub: &dyn Hub, facts: &mut Facts, row: &Row) -> Result<()> {
-    let mut at = current(hub, facts, row).await?;
+    let found = load(hub, &row.name).await?;
+    let mut at = current(hub, facts, row, found).await?;
     for _ in 0..WRITES {
         // At once, also where what follows fails: the next role counts it there.
         facts.serves(&at.0);

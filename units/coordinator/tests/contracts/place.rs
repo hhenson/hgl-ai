@@ -1204,6 +1204,57 @@ async fn a_pin_given_again_while_another_replaces_it_moves_nothing() {
     rig.clean();
 }
 
+/// Two deliveries of one request meet at a role that has no place on record yet.
+#[tokio::test]
+async fn a_request_that_finds_no_place_yet_is_taken_once() {
+    const NEW: &str = "doc.coordinator.place.designer";
+    for pins in [true, false] {
+        let mut rig = Rig::new().await;
+        rig.stop();
+        rig.rules(|r| {
+            let mut row = r["seat"][0].clone();
+            row["name"] = json!("designer");
+            row["role"] = json!("designer");
+            r["seat"].as_array_mut().unwrap().push(row);
+        })
+        .await;
+        let gate = rig.p.hub.gate(&format!("get:{NEW}"));
+        let of = |mut m: Message| {
+            m.body["item"]["id"] = json!("designer");
+            m
+        };
+        let first = of(pin("ov-1", C.0, GPT));
+        let newer = of(pin("ov-2", B.0, OPUS));
+        if pins {
+            let (late, changed) = tokio::join!(rig.way(&first), async {
+                gate.reached().await;
+                let changed = done(rig.way(&first).await);
+                done(rig.way(&newer).await);
+                gate.open();
+                changed
+            });
+            assert_eq!(done(late), changed);
+            let doc = rig.doc(NEW).await;
+            assert_eq!(doc["pin"]["request"], "ov-2");
+            let taken = doc["taken"].as_array().unwrap();
+            let ids: Vec<_> = taken.iter().map(|t| t["request"].clone()).collect();
+            assert_eq!(ids, ["ov-1", "ov-2"]);
+        } else {
+            let mut m = ask("move-1", C.0, GPT);
+            m.body["seat"] = json!("designer");
+            let (late, ()) = tokio::join!(rig.asked(&m), async {
+                gate.reached().await;
+                assert_eq!(rig.asked(&m).await.value, Some(json!({"number":2})));
+                done(rig.way(&newer).await);
+                gate.open();
+            });
+            assert_eq!(late.value, Some(json!({"number":2})));
+        }
+        assert_eq!(rig.at(NEW).await, is(B.0, 3, "pin"));
+        rig.clean();
+    }
+}
+
 #[tokio::test]
 async fn a_saved_answer_needs_no_place_that_can_be_read() {
     let mut rig = Rig::new().await;
