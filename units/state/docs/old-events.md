@@ -56,7 +56,7 @@ What it shows:
 Limits: nothing was measured on the live hub, so that its stall of 11:07 had this cause is
 likely and not proved. The block files here hold up to 32 KB and the live ones about 220 KB.
 The 19.4 GB of the hub's memory are not explained: the test hub took 1.2 GB at most. The
-script is `scratch-prototypes/state-index/bench.py`.
+script is in hgl-ai#7359.
 
 ## Who asks for `STREAM.INFO` of this bucket
 
@@ -119,7 +119,7 @@ once the mark counts it. An event too large for that has a part of its own.
 **The mark.** `doc.state.event.moved`: a version number, the last place moved, how many
 entries, how many parts, and a digest over the parts in order. It is beside the events on
 purpose. Today's code reads each name there but `writer` as a number, so an older version
-fails at its start and writes nothing.
+fails at its start. It has claimed the writer by then, and has written no other document.
 
 **One rule for reading:** the history is what the parts hold and what the index holds, by
 place. Where both have a place, the index is right. It follows that
@@ -183,7 +183,7 @@ Each is one change of one unit. 1 and 2 do not depend on the rest of this page.
 | 3 | install | The new right reaches the hub that runs | 2 |
 | 4 | state | One reader for index and parts, and the mark. It moves nothing | the architect's yes to this page |
 | 5 | state | The move, with its three settings, off. The saving of compressed parts, measured | 3, 4 |
-| 6 | state | Replaced picture parts are purged, and so are the old markers | 3, hgl-ai#7282 |
+| 6 | state | Replaced picture parts are purged, and so are the old markers | 3 |
 
 **Tests of 4 and 5,** on the memory hub and with no real time: a full read gives the same
 documents before, during and after a move. A move that is broken off at each write and purge

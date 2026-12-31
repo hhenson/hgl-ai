@@ -9,6 +9,7 @@ use crate::{
     past::AskedOn,
     plan::Told,
     queue::{self, Accepted, LandAsk, Newest, NotNow, Past, Queue, Spent, Withdrawal, in_part},
+    redact::redact,
     review_judge::{Judgement, Outcome},
     review_policy::{MAX_STAGES, is_id},
     risk::Proof,
@@ -17,6 +18,7 @@ use crate::{
     unread::{self, Mended},
 };
 use anyhow::{Context, Result, ensure};
+use futures::StreamExt;
 use hgl_ai_kit::{
     Doc, Draft, Hub, HubError, Lease, LeaseError, LockRecord, Message, Revision, Time,
     fenced_write, hub, lock_acquire, lock_get, lock_take_over,
@@ -1198,6 +1200,30 @@ impl Journal {
         Ok(lock_get(hub, &name).await?.map(|r| r.until))
     }
 
+    /// Ends once no holder has the lease, as after a release. Where the document cannot be
+    /// watched it never ends: the caller also waits for the lease's own end.
+    pub(crate) async fn given_back(hub: &dyn Hub, repo: &str) {
+        let watched = async {
+            let name = format!("doc.lander.dispatch.{}", queue::token(repo)?);
+            // The document as it is now comes first, so no release is missed.
+            let mut writes = hub.doc_watch(&name).await?;
+            while let Some(doc) = writes.next().await {
+                doc?;
+                // Read again: a later write can have the lease once more.
+                if lock_get(hub, &name).await?.is_none() {
+                    return Ok(());
+                }
+            }
+            anyhow::bail!("the watch of {name} ended")
+        };
+        let watched: Result<()> = watched.await;
+        if let Err(e) = watched {
+            let why = redact(&format!("{e:#}"));
+            tracing::warn!(repo, %why, "a release of the lease is not seen");
+            std::future::pending().await
+        }
+    }
+
     /// The revision that the last write was sent at, also of one that failed.
     pub fn revision(&self) -> Revision {
         self.lease.revision()
@@ -1377,8 +1403,8 @@ impl Journal {
     pub fn until(&self) -> Time {
         self.lease.record().until
     }
-    /// Which lease this is. A save can give up the lease and take another one
-    /// ([Self::save_if]), and a holder can have come between.
+    /// Which lease this is. A save can replace the lease by a new one
+    /// ([Self::save_if]), and where it ran out before that, a holder can have come between.
     pub(crate) fn lease_token(&self) -> &str {
         &self.lease.record().token
     }
@@ -1573,7 +1599,8 @@ impl Journal {
     /// [Self::save], where `allowed` is asked last before the journal is written. The kit's
     /// fenced write confirms the lease by a read of the hub, and the settings can change
     /// during that. So the lease is confirmed here, before `allowed`. Then one write at its
-    /// revision saves and gives up the lease, which is taken again after it. What the hub's
+    /// revision saves, and a new lease is taken over from this one. The document names a holder
+    /// all along, so a lander that waits for a release sees none (hgl-ai#7299). What the hub's
     /// own update reads first, and the way of the write, still come after `allowed`.
     async fn save_if(&mut self, mut kept: Kept, allowed: &Allowed<'_>) -> Result<()> {
         let value = self.document(&mut kept).await?;
@@ -1592,9 +1619,12 @@ impl Journal {
             return Err(lost().into());
         }
         allowed()?;
-        self.hub.doc_update(&name, value.clone(), token).await?;
+        let mut saved = value.clone();
+        saved["_lease"] = json!(record);
+        self.hub.doc_update(&name, saved, token).await?;
         // After an error here it is saved, and the next request finds its answer.
-        self.lease = lock_acquire(self.hub.clone(), &name, &record.holder, self.ttl).await?;
+        let hub = self.hub.clone();
+        self.lease = lock_take_over(hub, &name, &record.holder, self.ttl, &record).await?;
         if self.lease.value() != &value {
             // Another holder came between.
             return Err(lost().into());

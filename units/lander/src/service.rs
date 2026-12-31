@@ -42,7 +42,7 @@ use serde_json::{Value, json};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::sync::{Mutex, MutexGuard, Notify, mpsc, watch};
 
 mod gates;
@@ -66,6 +66,11 @@ mod cancel;
 mod merge;
 mod train;
 use batch::Batch;
+
+/// Seconds that a stop waits for the writes in work, after the `[kit] stop_for` of the message
+/// in hand. The service manager has to give a stop at least the sum of both: 80 with the default
+/// `stop_for` of 60, within the 90 of systemd's default `TimeoutStopSec`.
+const STOP_WAIT: u32 = 20;
 
 /// The two Git ends of a repository. The test tier plays the forge. On any
 /// forge a landing needs the receiver's answer (#2962).
@@ -123,8 +128,32 @@ impl Slot {
     }
 }
 
-struct Repo {
+/// The slot of one repository. Once the lander stops, nothing that waits for it begins.
+struct SlotLock {
     slot: Mutex<Slot>,
+    stopping: Arc<AtomicBool>,
+}
+
+impl SlotLock {
+    /// It never comes once the lander stops: work that is queued ahead of
+    /// [Self::last] would else start a write or a push with the lease that is to go.
+    async fn lock(&self) -> MutexGuard<'_, Slot> {
+        let slot = self.slot.lock().await;
+        if self.stopping.load(Ordering::Relaxed) {
+            drop(slot);
+            return std::future::pending().await;
+        }
+        slot
+    }
+
+    /// For the stop itself, after the use that is under way.
+    async fn last(&self) -> MutexGuard<'_, Slot> {
+        self.slot.lock().await
+    }
+}
+
+struct Repo {
+    slot: SlotLock,
     news: watch::Sender<u64>,
     /// The facts delivered during an attempt. `None`: there is none.
     heard: std::sync::Mutex<Option<Vec<Message>>>,
@@ -623,9 +652,15 @@ pub struct Lander {
     jobs: mpsc::UnboundedSender<merge::Job>,
     merging: Mutex<mpsc::UnboundedReceiver<merge::Job>>,
     late: std::sync::Mutex<merge::Late>,
+    /// The leases are given back: see [SlotLock].
+    stopping: Arc<AtomicBool>,
 }
 
 struct Front(Arc<Lander>);
+
+fn held_elsewhere(e: &anyhow::Error) -> bool {
+    matches!(e.downcast_ref(), Some(LeaseError::Held { .. }))
+}
 
 fn lease_lost(e: &anyhow::Error) -> bool {
     e.is::<LeaseError>() || e.is::<HubError>()
@@ -769,6 +804,7 @@ impl Lander {
             waiting: Default::default(),
             counted: Default::default(),
             gate_delays: Default::default(),
+            stopping: Default::default(),
         }))
     }
 
@@ -786,9 +822,54 @@ impl Lander {
         let running = self
             .start(Service::new("lander", version, self.hub.clone()))
             .await?;
+        self.work_until(self.work(), running.join()).await
+    }
+
+    /// `work` until the service has `ended`. Then each lease is given back, so that the next
+    /// lander need not wait for its end (hgl-ai#7299).
+    async fn work_until(
+        &self,
+        work: impl Future<Output = Result<()>>,
+        ended: impl Future<Output = hub::Result<()>>,
+    ) -> Result<()> {
+        let mut work = std::pin::pin!(work);
         tokio::select! {
-            ended = running.join() => Ok(ended?),
-            failed = self.work() => failed,
+            biased;
+            ended = ended => ended?,
+            failed = &mut work => return failed,
+        }
+        // Before the work is polled again: what waits for a slot must not begin.
+        self.stopping.store(true, Ordering::Relaxed);
+        let mut given = std::pin::pin!(self.give_back());
+        // The loops go on meanwhile: one of them can be in the middle of a write. They come
+        // first, so that a failure is told also where the leases are given back at once.
+        tokio::select! {
+            biased;
+            failed = &mut work => {
+                given.await;
+                failed
+            }
+            () = &mut given => Ok(()),
+        }
+    }
+
+    /// Release every lease, each once the use of its journal that is under way is over. One
+    /// that is still in use after [STOP_WAIT] is left to its time.
+    async fn give_back(&self) {
+        self.stopping.store(true, Ordering::Relaxed);
+        let repos = self.repos.lock().expect("repositories").clone();
+        let each = repos.iter().map(|(name, r)| async move {
+            let mut slot = r.slot.last().await;
+            self.let_go(name, &mut slot).await;
+        });
+        let clock = self.hub.clock();
+        let end = clock.now() + seconds(STOP_WAIT);
+        tokio::select! {
+            biased;
+            _ = join_all(each) => {}
+            () = clock.until(end) => {
+                tracing::warn!("a write is not done in {STOP_WAIT} s: its lease is left to its time");
+            }
         }
     }
 
@@ -800,7 +881,10 @@ impl Lander {
         let mut repos = self.repos.lock().expect("repositories");
         let repo = repos.entry(name.to_owned()).or_insert_with(|| {
             Arc::new(Repo {
-                slot: Default::default(),
+                slot: SlotLock {
+                    slot: Default::default(),
+                    stopping: self.stopping.clone(),
+                },
                 news: watch::Sender::new(0),
                 heard: Default::default(),
             })
@@ -833,8 +917,9 @@ impl Lander {
         }
     }
 
-    /// The slot with its journal. A lander that stopped without letting go is
-    /// waited for once, to the end of its lease. The slot is free meanwhile.
+    /// The slot with its journal. The lease of another lander is waited for once: until that
+    /// one gives it back, or else to the end that it has now. If it was refreshed by then, the
+    /// loop goes on waiting ([Self::pause]). The slot is free meanwhile.
     async fn open_slot<'a>(
         &self,
         r: &'a Repo,
@@ -842,12 +927,17 @@ impl Lander {
         figures: &Figures,
     ) -> Result<MutexGuard<'a, Slot>> {
         match self.free_slot(r, repo, figures).await {
-            Err(e) if matches!(e.downcast_ref(), Some(LeaseError::Held { .. })) => {}
+            Err(e) if held_elsewhere(&e) => {}
             done => return done,
         }
-        if let Some(until) = Journal::held_until(self.hub.as_ref(), repo).await? {
+        let hub = self.hub.as_ref();
+        if let Some(until) = Journal::held_until(hub, repo).await? {
             tracing::info!(repo, "waiting for the previous lease");
-            self.hub.clock().until(until).await;
+            let clock = hub.clock();
+            tokio::select! {
+                () = clock.until(until) => {}
+                () = Journal::given_back(hub, repo) => {}
+            }
         }
         self.free_slot(r, repo, figures).await
     }
