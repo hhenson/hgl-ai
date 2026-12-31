@@ -839,6 +839,36 @@ async fn a_rule_that_the_other_heard_of_is_taken_back() {
     assert!(card.value["since"]["undone"].is_string(), "{}", card.value);
 }
 
+/// The first ends before its question whether a rule needed the tap goes out, and the change is made.
+/// The second asks it of later rules, where the same change needs one. That says nothing of the first.
+#[tokio::test]
+async fn an_answer_of_later_rules_is_not_taken() {
+    let mut gate = Gate::ruled("tap").await;
+    let account = |host: &str, workers: u64| json!({ "host": host, "workers": workers });
+    gate.changes("accounts", json!({ "a": account("host-a", 1) }))
+        .await;
+    gate.rules();
+    gate.proposes(set("p-1", "accounts.a", account("host-a", 2)))
+        .await;
+    let (pair, second) = two(&mut gate, Tuning::default()).await;
+    let held = pair.steps.hold(nth("ask req.rules.set", 0));
+    gate.taps_on("t-1", "p-1", account("host-a", 1)).await;
+    assert_eq!(held.reached().await, 0);
+    gate.becomes("p-1", "done").await;
+    gate.changes("accounts.a", account("host-b", 2)).await;
+    pair.only(1);
+    gate.up.stop_unless(ready(())).await;
+    gate.fleet.clock.advance(Duration::seconds(60));
+    quiet(&gate.fleet).await;
+    second.stop().await.unwrap();
+
+    let refused = |(_, reply): &(String, Message)| reply.body["value"]["needs"] == "tap";
+    assert!(gate.fleet.bus.replies().iter().any(refused));
+    let name = format!("doc.owner.proposed.{}.p-1", gate.thread);
+    let card = gate.fleet.owner().doc_get(&name).await.unwrap().unwrap();
+    assert!(card.value["since"]["free"].is_null(), "{}", card.value);
+}
+
 /// What the first wrote down of a roll is known to the second, which hears that it was taken back.
 #[tokio::test]
 async fn a_roll_that_the_other_heard_of_is_taken_back() {

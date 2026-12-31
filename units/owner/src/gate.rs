@@ -2429,20 +2429,26 @@ async fn send(hub: &dyn Hub, thread: &str, id: &str, live: &Live) -> Result<Sent
     }
     // Only the cards are counted by it, so the act waits for no part of it.
     let question = async {
-        if s.since.free.is_none() {
-            needs_a_tap(hub, thread, id, &doing, body, until).await;
+        match s.since.free {
+            None => needs_a_tap(hub, thread, id, &doing, body, until).await,
+            Some(_) => None,
         }
     };
     tokio::pin!(act, question);
-    let (sent, asked) = tokio::select! {
+    let (sent, refused) = tokio::select! {
         // The question goes first: after the change it has no answer.
         biased;
-        () = &mut question => (act.await?, true),
-        sent = &mut act => (sent?, false),
+        refused = &mut question => (act.await?, Some(refused)),
+        sent = &mut act => (sent?, None),
     };
     if matches!(sent, Sent::Ended) {
-        if !asked {
-            question.await;
+        let refused = match refused {
+            Some(refused) => refused,
+            None => question.await,
+        };
+        if let Some(at) = refused {
+            // The record has the change by now.
+            refused_before(hub, thread, id, &doing, body, at).await;
         }
         forget(hub, &name).await?;
     }
@@ -2462,8 +2468,8 @@ fn was_taken(now: ProposalState) -> bool {
 
 /// Delete the document of an act that has its end, `now`. Where a stop came before it was written
 /// down whether a rule needed its tap, that is asked again first, until `until`. It is the same
-/// request, so the hub gives the reply from before the change; one that never went out before the
-/// change says nothing now ([`without_a_tap`]).
+/// request, so the hub gives the reply from before the change. One that goes out only now is answered
+/// by later rules, and says nothing ([`needs_a_tap`]).
 async fn clear_up(
     hub: &dyn Hub,
     thread: &str,
@@ -2561,7 +2567,9 @@ async fn asks(
 }
 
 /// Ask whether the change `body` of `doing` needs the owner's tap, and write that down. Where that
-/// fails it is not known, and nothing else comes of it.
+/// fails it is not known, and nothing else comes of it. `Some`: when the hub took a refusal of which
+/// it is not shown yet that it is of the rules that the change was made for. The end of the act can
+/// show it.
 async fn needs_a_tap(
     hub: &dyn Hub,
     thread: &str,
@@ -2569,14 +2577,76 @@ async fn needs_a_tap(
     doing: &Doing,
     body: &Value,
     until: Time,
-) {
+) -> Option<Time> {
     match without_a_tap(hub, doing, body, until).await {
-        Ok(Some(free)) => judged(hub, thread, id, doing, free).await,
-        Ok(None) => {}
+        Ok(Said::Free) => judged(hub, thread, id, doing, true).await,
+        Ok(Said::Needs(at)) => {
+            if !refused_before(hub, thread, id, doing, body, at).await {
+                return Some(at);
+            }
+        }
+        Ok(Said::Nothing) => {}
+        Err(e) => not_known(thread, id, &e),
+    }
+    None
+}
+
+fn not_known(thread: &str, id: &str, e: &Error) {
+    tracing::warn!(thread, proposal = id, %e, "whether a rule needs a tap is not known");
+}
+
+/// Write down that the change of `doing` needs the tap, where the refusal that the hub took at `at`
+/// is shown to be of the rules that it was made for; whether it is.
+async fn refused_before(
+    hub: &dyn Hub,
+    thread: &str,
+    id: &str,
+    doing: &Doing,
+    body: &Value,
+    at: Time,
+) -> bool {
+    match before_a_change(hub, thread, doing, body, at).await {
+        Ok(true) => judged(hub, thread, id, doing, false).await,
+        Ok(false) => return false,
         Err(e) => {
-            tracing::warn!(thread, proposal = id, %e, "whether a rule needs a tap is not known");
+            not_known(thread, id, &e);
+            return false;
         }
     }
+    true
+}
+
+/// Whether the reply that the hub took at `at` is of the rules at the revision that `body` names. A
+/// refusal does not say of which it is. It is of those where they are the rules of now still, or
+/// where the change of `doing`, which only they could take, came after it.
+async fn before_a_change(
+    hub: &dyn Hub,
+    thread: &str,
+    doing: &Doing,
+    body: &Value,
+    at: Time,
+) -> Result<bool> {
+    let (_, now) = rules(hub).await?;
+    if body["if_revision"].as_u64() == Some(now) {
+        return Ok(true);
+    }
+    let Some((t, _)) = thread_doc(hub, thread).await? else {
+        return Ok(false);
+    };
+    let change = t.changes.iter().find(|c| c.id == doing.id);
+    let Some(revision) = change.and_then(|c| c.revision) else {
+        return Ok(false);
+    };
+    let made = hub.doc_get_at(RULES, Revision(revision)).await?;
+    Ok(made.is_some_and(|made| at <= made.created))
+}
+
+/// What unit rules says of a change without the owner's tap.
+enum Said {
+    Free,
+    /// It needs one. When the hub took that reply.
+    Needs(Time),
+    Nothing,
 }
 
 /// Write down whether unit rules takes the change of `doing` without a tap, unless its card was
@@ -2590,19 +2660,14 @@ async fn judged(hub: &dyn Hub, thread: &str, id: &str, doing: &Doing, free: bool
     mark_for_the_count(hub, thread, id, set).await;
 }
 
-/// Whether unit rules would take the change `body` without the owner's tap; `None` where it does
-/// not say. It alone knows, and says so only of a request without one. So it is asked for the
-/// same change without the tap, on a revision that is over: it looks at the rights first, and
-/// then changes no rule, as the revision is stale.
-async fn without_a_tap(
-    hub: &dyn Hub,
-    doing: &Doing,
-    body: &Value,
-    until: Time,
-) -> Result<Option<bool>> {
+/// Whether unit rules would take the change `body` without the owner's tap. It alone knows, and says
+/// so only of a request without one. So it is asked for the same change without the tap, on a
+/// revision that is over: it looks at the rights first, and then changes no rule, as the revision is
+/// stale.
+async fn without_a_tap(hub: &dyn Hub, doing: &Doing, body: &Value, until: Time) -> Result<Said> {
     let read = body["if_revision"].as_u64();
     let Some(over) = read.and_then(|n| n.checked_sub(1)) else {
-        return Ok(None);
+        return Ok(Said::Nothing);
     };
     let mut body = body.clone();
     body["if_revision"] = json!(over);
@@ -2612,23 +2677,25 @@ async fn without_a_tap(
     let id = format!("{}{UNTAPPED}", doing.request());
     let draft = Draft::new(SET, body).v(SET_V).id(id);
     let Answer::Reply(m) = hub.request(draft, until).await? else {
-        return Ok(None);
+        return Ok(Said::Nothing);
     };
     let Some((_, reply)) = Reply::of(&m.body) else {
-        return Ok(None);
+        return Ok(Said::Nothing);
     };
     let value = reply.value.unwrap_or_default();
     Ok(match reply.state {
-        State::Refused if value["needs"] == "tap" => Some(false),
+        State::Refused if value["needs"] == "tap" => {
+            m.accepted_at().map_or(Said::Nothing, Said::Needs)
+        }
         // Of the rules that the change was made for, and no later ones.
         State::Done if value["state"] == "stale" && value["stale"]["current"].as_u64() == read => {
-            Some(true)
+            Said::Free
         }
         // The key had the value already. At a later revision it can be from the change itself.
         State::Done if value["state"] == "unchanged" && value["revision"].as_u64() == read => {
-            Some(true)
+            Said::Free
         }
-        _ => None,
+        _ => Said::Nothing,
     })
 }
 

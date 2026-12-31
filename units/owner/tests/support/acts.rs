@@ -513,14 +513,32 @@ async fn the_question_of_the_tap_holds_up_no_change() {
 }
 
 /// The unit is stopped with the rule set, before it has written down whether that needed the tap.
-/// The next start asks the same again, and the answer from before the change stands.
+/// The next start asks the same again, and the answer from before the change stands, also where the
+/// rules of then would give another.
 #[tokio::test]
 async fn a_stop_does_not_lose_whether_a_rule_needed_its_tap() {
-    for (key, now, then, free) in [
-        ("tasks_in_hand", json!(6), json!(8), true),
-        ("review", Value::Null, json!({ "rows": [] }), false),
+    let account = |host: &str, workers: u64| json!({ "host": host, "workers": workers });
+    for (key, now, then, later, free) in [
+        ("tasks_in_hand", json!(6), json!(8), json!(7), true),
+        // To set `then` again needs no tap at `later`, and in the next one it does.
+        (
+            "accounts.a",
+            account("host-a", 1),
+            account("host-b", 1),
+            account("host-b", 2),
+            false,
+        ),
+        (
+            "accounts.a",
+            account("host-a", 1),
+            account("host-a", 2),
+            account("host-b", 2),
+            true,
+        ),
     ] {
         let mut gate = Gate::ruled("tap").await;
+        gate.changes("accounts", json!({ "a": account("host-a", 1) }))
+            .await;
         gate.proposes(set("p-1", key, then)).await;
         gate.taps_on("t-1", "p-1", now).await;
         // As above: the rules wait until the answer is at its write.
@@ -531,9 +549,11 @@ async fn a_stop_does_not_lose_whether_a_rule_needed_its_tap() {
         gate.rules();
         answer.reached().await;
         change.reached().await;
+        gate.fleet.clock.advance(Duration::seconds(1));
         change.open();
         gate.becomes("p-1", "done").await;
         assert!(gate.since("p-1").await["free"].is_null(), "{key}");
+        gate.changes(key, later).await;
         gate.up.stop().await.unwrap();
         assert_eq!(leftovers(&gate.fleet).await.len(), 1, "{key}");
 
