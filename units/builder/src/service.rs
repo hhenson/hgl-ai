@@ -69,6 +69,7 @@ mod handover;
 mod ids;
 mod inventory;
 mod landing;
+pub(crate) mod left;
 pub(crate) use landing::{CLAIMS, claim_doc};
 mod owner;
 pub(crate) use crate::waits::follow_waits;
@@ -87,6 +88,7 @@ pub(crate) use routing::check_identity;
 mod stalls;
 pub(crate) mod standby;
 pub(crate) use stalls::note_written;
+mod superseded;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -188,6 +190,7 @@ impl Unit for Builder {
             if ctx.hub.host().is_some() {
                 checks.push(self.jobs.claims_check());
             }
+            checks.extend(self.jobs.left_check());
             checks
         }
     }
@@ -294,6 +297,7 @@ pub struct Worker {
     admin: Arc<dyn Admin>,
     history: Arc<tokio::sync::OnceCell<hgl_ai_kit::Held>>,
     artifact_claims: Arc<tokio::sync::OnceCell<hgl_ai_kit::Held>>,
+    salvages: Arc<tokio::sync::OnceCell<hgl_ai_kit::Held>>,
     active: Arc<Mutex<HashMap<String, Cancel>>>,
     slots: queue::Places,
     /// From taking the checkout through its verified release, even across
@@ -307,6 +311,9 @@ pub struct Worker {
     unsubmitted: Arc<Mutex<BTreeSet<String>>>,
     /// What the last look at the ages of the claims found.
     claims_seen: Arc<tokio::sync::watch::Sender<Option<hgl_ai_kit::Check>>>,
+    /// What the last look at the left places found, and what asks for the next one.
+    left_seen: Arc<tokio::sync::watch::Sender<Option<hgl_ai_kit::Check>>>,
+    left_look: Arc<tokio::sync::Notify>,
     landing_saved: Arc<tokio::sync::Notify>,
     saved_landings: Arc<Mutex<BTreeSet<String>>>,
     retry_landing: Arc<tokio::sync::Notify>,
@@ -388,6 +395,9 @@ impl Worker {
             packs: Default::default(),
             unsubmitted: Default::default(),
             claims_seen: Default::default(),
+            left_seen: Default::default(),
+            salvages: Default::default(),
+            left_look: Default::default(),
             landing_saved: Default::default(),
             saved_landings: Default::default(),
             retry_landing: Default::default(),
@@ -499,7 +509,7 @@ impl Worker {
         }
         match existing {
             None => match r["status"] == "queued" {
-                true => self.start_queued(h, id).await?,
+                true => self.start_queued(h.clone(), id).await?,
                 false => publish(h.as_ref(), &r, &self.lane).await?,
             },
             Some(old) => {
@@ -509,13 +519,14 @@ impl Worker {
                 if old.value["host"] != self.lane.cfg.host {
                     // A peer has it since. It was accepted all the same.
                 } else if old.value["status"] == "queued" {
-                    self.start_queued(h, id).await?;
+                    self.start_queued(h.clone(), id).await?;
                 } else if old.value["status"] == "not-run" {
                     publish(h.as_ref(), &old.value, &self.lane).await?;
                 }
                 reply.repeated = true;
             }
         }
+        self.end_older(h.as_ref(), &r).await;
         Ok(reply)
     }
     async fn end(&self, h: &dyn Hub, id: &str) -> Result<Doc> {
@@ -606,6 +617,7 @@ impl Worker {
                 }
                 self.check_deadline(h.as_ref(), &r)?;
                 self.stamp(h.as_ref(), &mut r).await?;
+                self.note_order(h.as_ref(), m, &mut r).await?;
                 if h.host().is_some() {
                     self.admit_request(h.as_ref(), m, &mut r).await?;
                     if !pending(&r) {

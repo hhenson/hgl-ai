@@ -31,7 +31,7 @@ impl Request {
         let target = match (b.get("notify"), parts) {
             (None, None) => None,
             (Some(Value::String(name)), None) => Some(Seat::Control { name: name.clone() }),
-            (None, Some(parts)) if e.kind != "evt.builder.built" || env.v == 2 => {
+            (None, Some(parts)) if e.kind != "evt.builder.built" || env.v >= 2 => {
                 let seat = serde_json::from_value::<Seat>(parts.clone()).map_err(|_| ())?;
                 if matches!(seat, Seat::Control { .. }) {
                     return Err(());
@@ -61,7 +61,11 @@ impl Request {
                 Err(())
             };
         };
-        let seat = target.ok_or(())?.key().map_err(|_| ())?;
+        // The operator can ask for a build with no seat: none waits for it.
+        let Some(target) = target else {
+            return Ok(None);
+        };
+        let seat = target.key().map_err(|_| ())?;
         Ok(Some(Self {
             seat,
             task: e.task(),

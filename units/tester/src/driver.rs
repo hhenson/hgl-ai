@@ -149,6 +149,8 @@ pub struct Options {
     pub env: Vec<(String, String)>,
     /// What the files that each step leaves may take.
     pub artifact_limit: crate::exec::ArtifactLimit,
+    /// The run, for the command that shows a whole log.
+    pub run: String,
     /// What a failed step shows of its output.
     pub failed: crate::config::Failed,
     /// Where the step logs and artifacts go (a local directory).

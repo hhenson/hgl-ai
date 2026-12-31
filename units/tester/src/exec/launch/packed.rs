@@ -3,7 +3,10 @@
 use std::{
     collections::BTreeMap,
     io,
-    os::{fd::AsFd, unix::process::ExitStatusExt},
+    os::{
+        fd::AsFd,
+        unix::{ffi::OsStrExt, process::ExitStatusExt},
+    },
     path::{Path, PathBuf},
     process::{Command, ExitCode, ExitStatus, Stdio},
 };
@@ -194,25 +197,101 @@ impl Boundary {
     /// entry about to be unpacked, and one just unpacked would redirect a
     /// later use. A dangling link counts by where its target would be.
     fn check_links(&self) -> io::Result<()> {
+        self.walk_links(|_| {})
+    }
+
+    fn walk_links(&self, mut before_open: impl FnMut(&Path)) -> io::Result<()> {
+        use rustix::fs::FileType;
+
         let mut dirs = vec![self.0.clone()];
         let mut ends = Ends::new();
         while let Some(dir) = dirs.pop() {
-            for entry in std::fs::read_dir(&dir)? {
-                let entry = entry?;
-                let kind = entry.file_type()?;
-                if kind.is_dir() {
-                    dirs.push(entry.path());
-                } else if kind.is_symlink() {
-                    match self.resolve(&entry.path()) {
-                        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                            self.check_dangling(&entry.path(), &mut ends)?;
-                        }
-                        other => drop(other?),
+            before_open(&dir);
+            let Some(entries) = self
+                .open_dir(&dir, &mut ends)
+                .map_err(|e| self.at(&dir, e))?
+            else {
+                continue;
+            };
+            for entry in entries {
+                let entry = entry.map_err(|e| self.at(&dir, e.into()))?;
+                let name = entry.file_name();
+                if name == c"." || name == c".." {
+                    continue;
+                }
+                let path = dir.join(std::ffi::OsStr::from_bytes(name.to_bytes()));
+                match entry.file_type() {
+                    FileType::Directory => dirs.push(path),
+                    FileType::Symlink => self
+                        .check_link(&path, &mut ends)
+                        .map_err(|e| self.at(&path, e))?,
+                    FileType::Unknown
+                        if self
+                            .still_dir(&path, &mut ends)
+                            .map_err(|e| self.at(&path, e))? =>
+                    {
+                        dirs.push(path);
                     }
+                    _ => {}
                 }
             }
         }
         Ok(())
+    }
+
+    fn at(&self, path: &Path, error: io::Error) -> io::Error {
+        let relative = path.strip_prefix(&self.0).unwrap();
+        let name = if relative.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            relative
+        };
+        io::Error::new(error.kind(), format!("{}: {error}", name.display()))
+    }
+
+    fn open_dir(&self, dir: &Path, ends: &mut Ends) -> io::Result<Option<rustix::fs::Dir>> {
+        use rustix::{
+            fs::{Dir, Mode, OFlags, open},
+            io::Errno,
+        };
+
+        let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        match open(dir, flags, Mode::empty()) {
+            Ok(fd) => Ok(Some(Dir::new(fd)?)),
+            // A replaced child can give ELOOP or ENOTDIR for a link.
+            Err(e @ (Errno::NOENT | Errno::NOTDIR | Errno::LOOP)) if dir != self.0 => {
+                if self.still_dir(dir, ends)? {
+                    return Err(e.into());
+                }
+                Ok(None)
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn still_dir(&self, path: &Path, ends: &mut Ends) -> io::Result<bool> {
+        let metadata = match std::fs::symlink_metadata(path) {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(false);
+            }
+            other => other?,
+        };
+        if metadata.is_symlink() {
+            self.check_link(path, ends)?;
+        }
+        Ok(metadata.is_dir())
+    }
+
+    fn check_link(&self, path: &Path, ends: &mut Ends) -> io::Result<()> {
+        match self.resolve(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => self.check_dangling(path, ends),
+            other => other.map(drop),
+        }
     }
 
     /// Follow `link` by hand. A name that does not exist yet stands for a
@@ -437,6 +516,69 @@ pub fn run() -> ExitCode {
             ExitCode::from(125)
         }
     }
+}
+
+#[test]
+fn walk_rechecks_a_listed_directory_before_opening_it() {
+    use std::{fs, os::unix::fs::symlink};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("pack");
+    let boundary = {
+        fs::create_dir_all(root.join("parent")).unwrap();
+        Boundary::new(&root).unwrap()
+    };
+    let dir = boundary.0.join("parent/work");
+    for replacement in [None, Some("file"), Some(".."), Some("../../..")] {
+        fs::create_dir(&dir).unwrap();
+        let result = boundary.walk_links(|path| {
+            if path == dir {
+                fs::remove_dir(path).unwrap();
+                match replacement {
+                    None => {}
+                    Some("file") => fs::write(path, []).unwrap(),
+                    Some(target) => symlink(target, path).unwrap(),
+                }
+            }
+        });
+        match replacement {
+            None => result.unwrap(),
+            Some("../../..") => {
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    "parent/work: path leaves the test workspace"
+                );
+                fs::remove_file(&dir).unwrap();
+            }
+            Some(_) => {
+                result.unwrap();
+                fs::remove_file(&dir).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn walk_requires_a_workspace_directory() {
+    use std::{fs, os::unix::fs::symlink};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("pack");
+    fs::create_dir(&root).unwrap();
+    let boundary = Boundary::new(&root).unwrap();
+    fs::remove_dir(&root).unwrap();
+    fs::write(&root, []).unwrap();
+    let error = boundary.check_links().unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::NotADirectory);
+    assert!(error.to_string().starts_with(".: "));
+    fs::remove_file(&root).unwrap();
+    assert_eq!(
+        boundary.check_links().unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+    symlink(tmp.path(), &root).unwrap();
+    let error = boundary.check_links().unwrap_err();
+    assert!(error.to_string().starts_with(".: "));
 }
 
 #[test]

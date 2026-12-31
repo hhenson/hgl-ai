@@ -21,6 +21,15 @@ fn exited(code: i32) -> StepRun {
     }
 }
 
+/// The line that closes the output of a test that gives no reason.
+fn closing(before: usize, part: std::ops::Range<usize>) -> String {
+    format!(
+        "[no reason found; lines before these {before}; left out: warnings 0; \
+         output: `hgl-ai test log RUN --step suite --bytes {}-{}`]",
+        part.start, part.end
+    )
+}
+
 type Counts = (u64, u64, u64);
 
 /// The counts, and each failed test's name with what is shown of it.
@@ -57,7 +66,12 @@ fn a_failed_step_names_its_tests_whatever_tool_wrote_the_log() {
     assert!(
         tests[0]
             .1
-            .ends_with("\nassertions: 4 | 3 passed | 1 failed")
+            .contains("/test_std_operators.cpp:5358: FAILED:\nexplicitly with message:\n")
+    );
+    assert!(
+        tests[0]
+            .1
+            .contains("\nassertions: 4 | 3 passed | 1 failed\n[reasons 1, shown 1;")
     );
 
     let pytest = include_bytes!("../../../tests/fixtures/pytest.txt");
@@ -65,8 +79,21 @@ fn a_failed_step_names_its_tests_whatever_tool_wrote_the_log() {
     let (counts, tests) = told(&s);
     assert_eq!((counts, tests.len()), ((1, 3, 1), 3));
     assert_eq!(tests[0].0, "test_demo.py::test_sums");
-    assert!(tests[0].1.starts_with("assert [1, 2] == [1, 3]\n_____"));
-    assert!(tests[0].1.ends_with("\na printed line"));
+    assert!(
+        tests[0]
+            .1
+            .starts_with("assert [1, 2] == [1, 3]\nE       assert")
+    );
+    assert!(
+        tests[0]
+            .1
+            .contains("\na printed line\n[reasons 1, shown 1;")
+    );
+    assert!(
+        tests[0]
+            .1
+            .contains("; output: `hgl-ai test log RUN --step suite --bytes ")
+    );
     assert_eq!(s.steps[0].exit, Some(101));
 }
 
@@ -79,7 +106,7 @@ fn a_step_of_unknown_output_shows_its_last_lines_and_counts_as_a_failure() {
     let log = b"one\ntwo\n\x1b[31mthree\x1b[0m\r\nfour \"4\"\n\n";
     let s = result(log, two);
     let why = "exit 101; its output names no failed test";
-    let shown = format!("{why}\n[2 lines before these]\nthree\nfour \"4\"");
+    let shown = format!("{why}\nthree\nfour \"4\"\n{}", closing(2, 0..log.len()));
     assert_eq!(told(&s), ((0, 1, 0), vec![("suite", shown.as_str())]));
     let f = &s.tests.failures[0];
     assert_eq!((f.start, f.end), (0, log.len() as u64));
@@ -87,7 +114,7 @@ fn a_step_of_unknown_output_shows_its_last_lines_and_counts_as_a_failure() {
     // Without any output too, and where every named test passed.
     assert_eq!(told(&result(b"", two)), ((0, 1, 0), vec![("suite", why)]));
     let s = result(b"test a ... ok\nkilled\n", two);
-    let shown = format!("{why}\ntest a ... ok\nkilled");
+    let shown = format!("{why}\ntest a ... ok\nkilled\n{}", closing(0, 0..21));
     assert_eq!(told(&s), ((0, 1, 0), vec![("suite", shown.as_str())]));
 }
 
@@ -112,9 +139,12 @@ fn the_settings_bound_the_tests_the_lines_and_their_length() {
     let (counts, tests) = told(&s);
     assert_eq!(counts, (0, 3, 0));
     let cut = format!("{}…", "é".repeat(18));
-    let shown = format!("first\n[2 lines before these]\nsecond\n{cut}");
+    let shown = |n: usize| {
+        let part = s.tests.failures[n].start as usize..s.tests.failures[n].end as usize;
+        format!("first\nsecond\n{cut}\n{}", closing(2, part))
+    };
     // The third is named, and has no output.
-    let want = [("t1", shown.as_str()), ("t2", &shown), ("t3", "first")];
+    let want = [("t1", &*shown(0)), ("t2", &shown(1)), ("t3", "first")];
     assert_eq!(tests, want);
 }
 
@@ -133,7 +163,7 @@ fn what_a_failed_test_printed_is_masked_as_a_log_reply_is() {
         };
         let s = result(log.as_bytes(), limits);
         let shown = &s.tests.failures[0].message;
-        assert!(shown.ends_with("\nlast") && shown.contains("[redacted]"));
+        assert!(shown.contains("\nlast\n[no reason") && shown.contains("[redacted]"));
         assert!(!shown.contains("secret") && !shown.contains("hunter2"));
         let shared = crate::summary::bounded(&s);
         assert_eq!(shared.tests.failures[0].message, *shown);
@@ -191,7 +221,11 @@ fn every_repetition_and_every_failed_step_has_its_failures() {
             let mut offset = 0;
             for (i, f) in s.tests.failures.iter().enumerate() {
                 assert_eq!(f.name, names[i]);
-                assert!(f.message.ends_with(tails[i]), "{}", f.message);
+                assert!(
+                    f.message.contains(&format!("{}\n[no reason", tails[i])),
+                    "{}",
+                    f.message
+                );
                 let expected = if tails[i].starts_with("test ") {
                     tails[i]
                 } else {
