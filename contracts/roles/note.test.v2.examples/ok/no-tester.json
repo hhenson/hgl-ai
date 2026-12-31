@@ -1,0 +1,48 @@
+{
+  "env": {
+    "id": "test-20261221-091000-cd7301",
+    "kind": "note.test",
+    "v": 2,
+    "time": "20261221T091002Z",
+    "sender": "tester",
+    "about": {
+      "repo": "demo",
+      "issue": 7,
+      "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+      "ask": "ask-iterate-no-tester"
+    },
+    "to_parts": {
+      "kind": "worker",
+      "role": "impl",
+      "repo": "demo",
+      "issue": 7
+    }
+  },
+  "body": {
+    "v": 1,
+    "id": "20261221-091000-cd7301",
+    "repo": "demo",
+    "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+    "host": "test-a",
+    "platform": "linux",
+    "arch": "x86_64",
+    "executor": "local",
+    "started_at": "20261221T091000Z",
+    "ended_at": "20261221T091001Z",
+    "log_dir": "",
+    "status": "not-run",
+    "steps": [],
+    "build": "20261221-090900-ab7305",
+    "kind": "custom",
+    "purpose": "iterate",
+    "unit": "demo",
+    "notify_parts": {
+      "kind": "worker",
+      "role": "impl",
+      "repo": "demo",
+      "issue": 7
+    },
+    "not_run_cause": "no-tester",
+    "reason": "no tester on linux x86_64 has nats-server"
+  }
+}

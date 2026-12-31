@@ -31,6 +31,7 @@ fn fixture(hub: Arc<dyn Hub>, repo: ForgejoForge) -> Arc<Ingress> {
         find,
         later: Default::default(),
         writes: write::Writes::new(WriteFigures::default(), crate::http::TIMEOUT_S, None),
+        standby: figures::Source::new(StandbyFigures::default(), None, |cfg| cfg.standby.valid()),
         rows: ready::Rows::new(Default::default(), None),
         refusals: ready::Refusals::new(RefusedFigures::default(), None),
         comparison: Comparison::new(ComparisonFigures::default(), None),
