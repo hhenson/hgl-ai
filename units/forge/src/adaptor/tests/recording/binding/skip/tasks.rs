@@ -512,8 +512,7 @@ async fn a_repeated_ready_waits_no_second_time_for_an_unproved_head() {
     let first = [both("waits"), both("repeats")].concat();
     assert_eq!(told(&bus), first);
 
-    // Who asks after the answer begins anew. The coordinator gives the same cause at the
-    // same head to the controller, so that one has no event of its own.
+    // Who asks after the answer begins anew, and both are told again.
     send_at(&bus, "later", NEXT).await;
     running.wait(|s| s.handled.len() == 4).await;
     assert_eq!(told(&bus), first);
@@ -521,8 +520,8 @@ async fn a_repeated_ready_waits_no_second_time_for_an_unproved_head() {
     while wait.next().await.unwrap().unwrap().value["ready"] != "later" {}
     clock.advance(chrono::Duration::seconds(300));
     past(&ingress.hub, "later").await;
-    let later = (json!("later"), json!("worker"));
-    assert_eq!(told(&bus), [first, vec![later]].concat());
+    let later = both("later").to_vec();
+    assert_eq!(told(&bus), [first, later].concat());
     running.stop().await.unwrap();
     drop(workers);
 }
@@ -536,29 +535,34 @@ async fn waits(hub: &Arc<dyn Hub>) -> hgl_ai_kit::Revisions {
     hub.doc_watch(key).await.unwrap()
 }
 
-// The controller has its answer, and the worker's is lost on the way.
+// The controller has its answer, and the worker's is lost on the way. It follows whatever
+// the settings say by then.
 #[tokio::test(start_paused = true)]
 async fn an_unskip_passes_no_refusal_of_which_one_event_went_out() {
-    let (bus, clock, (state, ingress), running) = unproved("blocked").await;
-    bus.cut("evt.forge.refused", 1);
-    clock.advance(chrono::Duration::seconds(300));
-    let mut held = ingress
-        .hub
-        .doc_watch("doc.forge.stuck.blocked")
-        .await
-        .unwrap();
-    let workers = ready::workers(&ingress);
-    while held.next().await.unwrap().unwrap().value["hold"] != "trying" {}
-    while held.next().await.unwrap().unwrap().value["hold"] != "stuck" {}
-    assert_eq!(told(&bus), both("blocked")[..1]);
-    assert_eq!(ask(&bus, "skip").await["state"], "done");
-    // The forge has the push by now.
-    state.lock().unwrap().first_push();
-    for _ in 0..2 {
-        assert_eq!(ask(&bus, "unskip").await["state"], "refused");
-        assert_eq!(told(&bus), both("blocked"));
+    for change in ["unchanged", "retired", "other writer"] {
+        let (bus, clock, (state, ingress), running) = unproved("blocked").await;
+        bus.cut("evt.forge.refused", 1);
+        clock.advance(chrono::Duration::seconds(300));
+        let held = ingress.hub.doc_watch("doc.forge.stuck.blocked").await;
+        let mut held = held.unwrap();
+        let workers = ready::workers(&ingress);
+        while held.next().await.unwrap().unwrap().value["hold"] != "trying" {}
+        while held.next().await.unwrap().unwrap().value["hold"] != "stuck" {}
+        assert_eq!(told(&bus), both("blocked")[..1]);
+        assert_eq!(ask(&bus, "skip").await["state"], "done");
+        running.stop().await.unwrap();
+        drop(workers);
+
+        // The forge has the push by now.
+        state.lock().unwrap().first_push();
+        let mut restarted = start(&bus, &state);
+        reconfigure(&mut restarted, change);
+        let running = serve(&restarted).await;
+        for _ in 0..2 {
+            assert_eq!(ask(&bus, "unskip").await["state"], "refused", "{change}");
+            assert_eq!(told(&bus), both("blocked"), "{change}");
+        }
+        assert_eq!(bound(&bus), 1);
+        running.stop().await.unwrap();
     }
-    assert_eq!(bound(&bus), 1);
-    running.stop().await.unwrap();
-    drop(workers);
 }

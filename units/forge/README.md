@@ -183,7 +183,7 @@ as one that cannot be read.
 Each refused Ready is published as `evt.forge.refused.v1` before it is settled, from the direct path and from the queue.
 `to` is `worker` for the causes `outside` and `moved`, for an empty `comparison` and for closing-line refusals, and `operator` for the rest.
 A refusal has one event, but for a head that stays unproved it has two: first `operator`, then `worker`.
-Where that was told of the head before this Ready was sent, it has the `worker` one alone: the coordinator gives a cause that a worker has had at that head to the controller.
+Each goes out for each such Ready. The coordinator gives the `worker` one to the controller too if no worker is bound or the worker has had that cause at that head, so the controller can then have two notes (hgl-ai#7358).
 The refusal is saved first, in `doc.forge.refused.<id>`: the Ready stays refused after a stop, also if what was wrong is right by then, and no event is published twice.
 So the way on is a new Ready.
 If the hub does not take each event, the Ready is tried again, and only what is missing is published.
@@ -196,7 +196,7 @@ These are in the log and in health only:
   first refusal, each unskip gets the same answer, and only a new Ready helps. An
   unskip asks the hub for it if the adaptor has not saved that it is there. Until
   then an unskip is checked afresh.
-  Where the hub has only the first of two events, the unskip publishes the other.
+  Where the hub has only the first of two events, the unskip publishes the other, also if the settings have changed since.
 
 **A task that was opened again** starts its claim anew at the first create of the later
 life, on a new branch or the same one, with a new marker. The claim goes by the `life` of

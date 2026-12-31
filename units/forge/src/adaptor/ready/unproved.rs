@@ -22,8 +22,6 @@ struct Wait {
     away: Option<Time>,
     /// It has waited too long, and is refused.
     over: bool,
-    /// The refusal of an earlier Ready of this head was told before this one was sent.
-    told: bool,
 }
 
 fn key(work: &Work) -> String {
@@ -45,15 +43,13 @@ impl Wait {
     /// has waited as long. Who asks after that has the answer, and begins anew.
     async fn of(hub: &dyn Hub, work: &Work, old: Option<&Self>, now: Time) -> Result<Self> {
         let old = old.filter(|old| old.head == work.head);
-        let mut told = false;
         if let Some(old) = old {
             let mut same = old.ready == work.id;
             if !same && old.over {
                 let event = hub.fetch(&event_id(&old.ready)).await;
                 let event = event.map_err(|_| hub_away())?;
-                let place = event.zip(work.place).map(|(e, own)| own < e.place.seq);
-                same = place == Some(true);
-                told = place == Some(false);
+                let place = event.zip(work.place);
+                same = place.is_some_and(|(event, own)| own < event.place.seq);
             }
             if same {
                 return Ok(Self {
@@ -68,7 +64,6 @@ impl Wait {
             since: now,
             away: None,
             over: false,
-            told,
         })
     }
 }
@@ -104,14 +99,10 @@ async fn wait(
         why.why(),
         work.head
     );
-    let refusal = Refusal::new(Cause::Comparison, line);
-    // The coordinator gives a worker the same cause at the same head once. It gives the
-    // next one to the controller, who needs no event beside that.
-    Ok(Stop::Refused(if wait.told {
-        refusal.to(super::refused::To::Worker)
-    } else {
-        refusal.for_both()
-    }))
+    // Only the coordinator knows who had a note of an earlier refusal, so none is left out.
+    Ok(Stop::Refused(
+        Refusal::new(Cause::Comparison, line).for_both(),
+    ))
 }
 
 /// An attempt of the Ready ended before it came as far as the proof: the forge or the hub

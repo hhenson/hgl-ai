@@ -148,17 +148,17 @@ pub(super) async fn earlier(hub: &dyn Hub, id: &str, attempt: Attempt) -> Result
     Err(Stop::Refused(saved.refusal.redacted()))
 }
 
-/// Where only the operator's event of two went out, the worker's follows. The refusal
-/// that an unskip gives has none of its own.
-pub(super) async fn complete(hub: &dyn Hub, id: &str, about: About) -> Result<()> {
+/// The refusal of which only the operator's event of two may have gone out: the worker's
+/// follows. The refusal that an unskip gives has no event of its own.
+pub(super) async fn complete(hub: &dyn Hub, id: &str, about: About) -> Result<Option<Refusal>> {
     let Some(doc) = read_doc(hub, &key(id), Attempt::Unskip).await? else {
-        return Ok(());
+        return Ok(None);
     };
     let saved: Saved = serde_json::from_value(doc.value).map_err(|_| hub_away())?;
     if !saved.sent && saved.refusal.both && is_told(hub, &operators_id(id)).await? {
-        publish(hub, id, about, saved.refusal).await?;
+        return publish(hub, id, about, saved.refusal).await.map(Some);
     }
-    Ok(())
+    Ok(None)
 }
 
 /// The refusal that holds, once the hub has its event.

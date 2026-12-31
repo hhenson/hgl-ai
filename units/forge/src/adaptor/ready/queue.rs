@@ -213,21 +213,27 @@ async fn unskip(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Result<()> {
     if resume_unskip(ingress, hub, msg).await? {
         return Ok(());
     }
+    let saved = lookup(hub, &source(&msg.env.id)).await?;
+    // An answer that is out in part holds, whatever the settings say now.
+    let came = |doc: &hgl_ai_kit::Doc| {
+        doc.value["message"] == msg.to_json() && doc.value["place"] == json!(msg.place)
+    };
+    if saved.as_ref().is_some_and(came)
+        && let Some(about) = about_of(msg)
+        && let Some(refusal) = refused::complete(hub, &msg.env.id, about).await?
+    {
+        return Err(Stop::Refused(refusal));
+    }
     let work = checked(ingress, hub, msg, Attempt::Unskip).await?;
     // The kit can skip before deferral. Its aside alone cannot
     // prove which branch and writer the original delivery came for.
-    let saved = lookup(hub, &source(&work.id)).await?;
     let unproved = || reject("the Ready was skipped before it was saved: send a new Ready");
     if saved.ok_or_else(unproved)?.value != original(&work, msg) {
         return Err(reject(
             "the writer, the branch or the forge changed after the Ready came: send a new Ready",
         ));
     }
-    let outcome = apply(ingress, hub, &work, Attempt::Unskip, None).await;
-    if matches!(outcome, Err(Stop::Refused(_))) {
-        refused::complete(hub, &work.id, work.about()).await?;
-    }
-    outcome
+    apply(ingress, hub, &work, Attempt::Unskip, None).await
 }
 
 async fn receive(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Result<()> {

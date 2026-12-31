@@ -602,7 +602,7 @@ async fn a_renewal_goes_on_in_the_next_lander_wherever_the_last_one_was() -> Res
         tokio::pin!(ask);
         held_at(&hub, ask.as_mut(), point, when).await;
         assert_eq!(fleet.on(MARK).await? != mark, n > 1, "{n}");
-        let (_lander, mut running) = restarted(&fleet, &hub, lander, running).await?;
+        let (lander, mut running) = restarted(&fleet, &hub, lander, running).await?;
         // A drop that comes after the plan is no matter of this landing.
         let later = cut == LANDED;
         if later {
@@ -618,6 +618,16 @@ async fn a_renewal_goes_on_in_the_next_lander_wherever_the_last_one_was() -> Res
         assert_eq!(landed.len(), 1, "{n}");
         assert_eq!(landed[0].body["merge"]["merge_commit"], main);
         assert_eq!(fleet.on(MAIN).await?, main);
+        if n == 6 {
+            // Its save kept the lease (hgl-ai#7299). Once that has ended, the loop of the
+            // next lander takes it and writes the public view.
+            assert_ne!(fleet.asks().await?, json!([]));
+            fleet.clock.advance(seconds(600));
+            tokio::select! {
+                ended = lander.work() => panic!("the loop ended: {ended:?}"),
+                () = hub.until(|hub| last_of(hub, QUEUE)["asks"] == json!([])) => {}
+            }
+        }
         assert_eq!(fleet.asks().await?, json!([]), "{n}");
         // One that the landing ended stays, and says so.
         let fence = own.doc_get(&fence_key).await?.unwrap();
