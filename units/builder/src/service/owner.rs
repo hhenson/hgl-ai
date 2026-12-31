@@ -629,6 +629,7 @@ impl Worker {
             // Until here the removal of a place that another process still builds in was left
             // to its retry: a wait for that process would have held up every build.
             self.follows_from_now();
+            self.left_changed();
         }
         false
     }
@@ -804,6 +805,7 @@ impl Worker {
                 result = worker.follow_beside(&h, beside) => result,
                 () = waits => unreachable!("the waits are read for ever"),
                 () = worker.look_at_claims(&h) => unreachable!("the claims are looked at for ever"),
+                () = worker.follow_left(h.as_ref()) => unreachable!("the left places are looked at for ever"),
                 () = worker.watch_claims(&h) => unreachable!("their ages are watched for ever"),
                 () = kept => unreachable!("the kept checkouts are retried for ever"),
                 () = worker.tell_faults(h.as_ref()) => unreachable!("faults are told for ever"),

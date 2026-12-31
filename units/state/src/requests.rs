@@ -31,7 +31,7 @@ impl Request {
         let target = match (b.get("notify"), parts) {
             (None, None) => None,
             (Some(Value::String(name)), None) => Some(Seat::Control { name: name.clone() }),
-            (None, Some(parts)) if e.kind != "evt.builder.built" || env.v == 2 => {
+            (None, Some(parts)) if e.kind != "evt.builder.built" || env.v >= 2 => {
                 let seat = serde_json::from_value::<Seat>(parts.clone()).map_err(|_| ())?;
                 if matches!(seat, Seat::Control { .. }) {
                     return Err(());
