@@ -145,8 +145,45 @@ fn healthy(name: &str, out: &Output) -> Result<()> {
     Ok(())
 }
 
-/// The program in its place does what a roll and a turn will ask of it.
-fn works(unit: &Unit, host: &Host, io: &impl Io) -> Result<()> {
+/// Whether the host file still lacks `cap.unit_places`, by which cap lets a confined run start
+/// what is in the places. One that names another directory than that of `unit` is refused.
+fn lacks_places(unit: &Unit, host: &Host) -> Result<bool> {
+    let root = unit.dir.parent().context("unit directory")?;
+    let Some(cap) = host.tables.get("cap") else {
+        return Ok(true);
+    };
+    let file = host.file.display();
+    let cap = cap.as_table();
+    let cap = cap.with_context(|| format!("[cap] in {file} is no table"))?;
+    let Some(set) = cap.get("unit_places") else {
+        return Ok(true);
+    };
+    ensure!(
+        set.as_str().is_some_and(|set| Path::new(set) == root),
+        "cap.unit_places in {file} is {set}, and the places are in {}. {} stays as it is",
+        root.display(),
+        unit.name
+    );
+    Ok(false)
+}
+
+/// Write `cap.unit_places` for the directory of `unit`, and keep the rest of the host file.
+fn set_places(unit: &Unit, host: &mut Host) -> Result<()> {
+    let root = unit.dir.parent().and_then(Path::to_str);
+    let root = root.context("unit directory")?;
+    let settings = host.settings()?;
+    let cap = host.tables.entry("cap");
+    let cap = cap.or_insert_with(|| toml::Table::new().into());
+    let cap = cap.as_table_mut().context("invalid cap settings")?;
+    cap.insert("unit_places".into(), root.into());
+    host.save(&settings)?;
+    report!("cap.unit_places is {root} in {}", host.file.display());
+    Ok(())
+}
+
+/// The program in its place does what a roll and a turn will ask of it. The staged cap is
+/// asked with the places in its host file. A refusal leaves that file as it was.
+fn works(unit: &Unit, host: &mut Host, io: &impl Io) -> Result<()> {
     let name = &unit.name;
     ready(unit, io, |_| String::new())?;
     let said = io.health(host, &unit.program);
@@ -158,13 +195,27 @@ fn works(unit: &Unit, host: &Host, io: &impl Io) -> Result<()> {
             host_file(host).display()
         )
     })?;
-    ensure!(
-        io.confined(host, &unit.program)?,
-        "the staged cap does not let a confined turn or step start {}, so {name} stays where it \
-         is. Stage a cap that does first",
-        unit.program.display()
-    );
-    Ok(())
+    let before = lacks_places(unit, host)?.then(|| host.tables.clone());
+    if before.is_some() {
+        set_places(unit, host)?;
+    }
+    let confined = io.confined(host, &unit.program).and_then(|starts| {
+        ensure!(
+            starts,
+            "the staged cap does not let a confined turn or step start {}, so {name} stays where \
+             it is. Stage a cap that does first",
+            unit.program.display()
+        );
+        Ok(())
+    });
+    if let (Err(why), Some(before)) = (&confined, before) {
+        let settings = host.settings()?;
+        host.tables = before;
+        host.save(&settings)
+            .with_context(|| format!("{why:#}. cap.unit_places stays in the host file"))?;
+        report!("cap.unit_places is taken out again");
+    }
+    confined
 }
 
 /// A pending sign-in has asked the adaptor that is there now what it can do.
@@ -185,6 +236,7 @@ pub(super) fn switch(
     let name = &unit.name;
     let text = text(host, name, &unit.program)?;
     let settings = host.settings()?;
+    let lacks = lacks_places(unit, host)?;
     let mut launched = 0;
     let mut same = true;
     for file in &unit.copies {
@@ -200,7 +252,12 @@ pub(super) fn switch(
             "{name} runs from its place already, with {now}. Deploy rolls its program"
         );
         report!("{name} runs from its place already");
-        return ready(unit, io, |_| String::new());
+        ready(unit, io, |_| String::new())?;
+        // Such as one that moved while no cap was staged.
+        if lacks {
+            set_places(unit, host)?;
+        }
+        return Ok(());
     }
     ensure!(
         whole || launched > 0 || host.is_moving(&settings, &unit.copies, &text),

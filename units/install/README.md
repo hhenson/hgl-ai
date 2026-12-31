@@ -2207,6 +2207,11 @@ and nothing to stop. The steps are those above, with these differences:
 - Neither direction changes a seat adaptor while a sign-in with it is pending. A roll does not
   look for one.
 
+- `install pair UNIT` also writes `unit_places` into `[cap]` of `bridge/host.toml`, the directory
+  of the places, if it is not there (#7341). By it cap lets a confined run start what is in them.
+  The other keys stay, and so does this one after `--back`. A value that names another directory
+  is refused before anything changes.
+
 It checks two things before it changes a launcher, and a refusal leaves the login as it was:
 
 | Check | Why | Refused today |

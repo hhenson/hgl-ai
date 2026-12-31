@@ -72,6 +72,9 @@ impl Io for Played {
     fn confined(&self, host: &Host, program: &Path) -> Result<bool> {
         assert_eq!(program, self.protected());
         assert_eq!(command::staged_cap(host)?.is_some(), self.name == "cap");
+        // Cap reads the host file itself.
+        let file: toml::Table = toml::from_str(&fs::read_to_string(&host.file)?)?;
+        assert_eq!(file["cap"]["unit_places"].as_str(), self.root().to_str());
         Ok(self.confined.get())
     }
 }
@@ -362,6 +365,77 @@ fn a_program_that_a_roll_or_a_turn_could_not_use_stays_where_it_is() {
     put(&file, &format!("{agent}[deploy.agent.units.tree]\n"));
     let why = host.back().unwrap_err().to_string();
     assert!(why.contains("Take tree out of its settings first"), "{why}");
+}
+
+/// Cap grants a confined run what is in the places by this setting alone (hgl-ai#7341).
+#[test]
+fn the_first_place_is_written_into_the_host_file_once() {
+    let cap = |host: &Played| host.open().tables.get("cap").cloned();
+    let set = |host: &Played, table: &str| {
+        let mut open = host.open();
+        let table = table.parse::<toml::Table>().unwrap();
+        open.tables.insert("cap".into(), table.into());
+        let settings = open.settings().unwrap();
+        open.save(&settings).unwrap();
+    };
+    let host = Played::new("tree", false);
+    assert_eq!(cap(&host), None);
+    host.go(None).unwrap();
+    let wanted = |host: &Played, rest: &str| {
+        let table = format!("unit_places = {:?}\n{rest}", host.root());
+        Some(table.parse::<toml::Table>().unwrap().into())
+    };
+    assert_eq!(cap(&host), wanted(&host, ""));
+    // The next move finds it, and it outlasts the way back.
+    host.back().unwrap();
+    assert_eq!(cap(&host), wanted(&host, ""));
+    host.go(None).unwrap();
+    assert_eq!(cap(&host), wanted(&host, ""));
+
+    // The other keys stay, also where a refusal takes this one out again.
+    let own = "total_gib = 64\nrecheck = \"5s\"\n";
+    let host = Played::new("tree", false);
+    set(&host, own);
+    let others = |host: &Played| {
+        let mut tables = host.open().tables.clone();
+        tables.retain(|name, _| !matches!(name, "cap" | "install"));
+        tables
+    };
+    let (before, rest) = (host.files(), others(&host));
+    host.confined.set(false);
+    host.go(None).unwrap_err();
+    assert!(host.files() == before);
+    host.confined.set(true);
+    host.go(None).unwrap();
+    assert_eq!(cap(&host), wanted(&host, own));
+    assert_eq!(others(&host), rest);
+
+    // A unit that is in its place already gets the setting too.
+    set(&host, own);
+    let copies = host.launchers();
+    host.go(None).unwrap();
+    assert_eq!(cap(&host), wanted(&host, own));
+    assert_eq!(host.launchers(), copies);
+}
+
+#[test]
+fn another_directory_of_places_is_refused_before_anything_changes() {
+    for bad in ["\"/elsewhere\"", "5"] {
+        let host = Played::new("tree", false);
+        host.stage("two").unwrap();
+        let mut open = host.open();
+        let table = format!("unit_places = {bad}\n").parse::<toml::Table>();
+        open.tables.insert("cap".into(), table.unwrap().into());
+        let settings = open.settings().unwrap();
+        open.save(&settings).unwrap();
+        drop(open);
+        let before = host.files();
+        let why = host.go(Some(NEW)).unwrap_err().to_string();
+        assert!(why.contains(&format!("is {bad}, and")), "{why}");
+        assert!(why.contains(host.root().to_str().unwrap()), "{why}");
+        assert!(host.files() == before, "{bad}");
+        assert_eq!(fs::read_to_string(host.protected()).unwrap(), "one");
+    }
 }
 
 #[test]
