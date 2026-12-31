@@ -1,0 +1,4 @@
+{
+  "args": ["--tests", "unit", "--json", "--host-file"],
+  "exit": 2
+}

@@ -1,0 +1,10 @@
+{
+  "args": ["--tests", "drain", "--times", "5", "--custom", "--json"],
+  "exit": 0,
+  "result": {
+    "tests": ["drain"],
+    "times": 5,
+    "custom": true,
+    "deferred": true
+  }
+}
