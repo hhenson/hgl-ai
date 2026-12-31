@@ -118,6 +118,8 @@ const TASK_EVENTS: [&str; 17] = [
     "evt.lander.landed",
 ];
 
+const DECISION_USED: &str = "review decision id already used";
+
 /// An event with its task, as far as one is proved.
 struct Found {
     fact: Fact,
@@ -168,6 +170,7 @@ impl Notes for Inbox {
 
 pub struct Dispatch {
     pub notes: std::sync::Arc<dyn Notes>,
+    /// As read at the start. What `tuning` has read since goes before it.
     pub landing: crate::LandingSettings,
     pub bind_seconds: u32,
     pub tuning: crate::Live,
@@ -179,6 +182,8 @@ pub struct Dispatch {
 /// The dispatch of one message, with what that message has read.
 struct Handling<'a> {
     dispatch: &'a Dispatch,
+    // One reading for the whole message. It hides the field of `dispatch`.
+    landing: crate::LandingSettings,
     reading: Reading,
     // The message itself, once it is known which copy counts.
     given: Mutex<Option<Message>>,
@@ -192,6 +197,7 @@ impl<'a> Handling<'a> {
     fn new(dispatch: &'a Dispatch) -> Self {
         Self {
             dispatch,
+            landing: dispatch.landing_now(),
             reading: Reading::new(&dispatch.kept, dispatch.tuning.get()),
             given: Mutex::new(None),
             folded: AtomicBool::new(false),
@@ -1378,6 +1384,27 @@ async fn unmoved(hub: &dyn Hub, read: Revision) -> Result<()> {
 }
 
 impl Dispatch {
+    /// The landing settings in force. The lander reads the file at each check,
+    /// so a tier by older ones can be below the one that it asks for (#7249).
+    fn landing_now(&self) -> crate::LandingSettings {
+        self.tuning
+            .landing()
+            .unwrap_or_else(|| self.landing.clone())
+    }
+
+    fn check_followed(&self) -> Check {
+        self.tuning.refresh();
+        let shown = self.landing_now().shown();
+        if self.tuning.landing_unread() {
+            return Check::warn(
+                "followed",
+                format!("{shown}; the landing settings cannot be read, so the last good ones hold"),
+                "correct the file that coordinator.landing names in the host file",
+            );
+        }
+        Check::ok("followed", shown)
+    }
+
     /// The review inputs of every task. Routing fences the bind separately.
     pub async fn review_inputs(&self, hub: &dyn Hub) -> Result<Vec<crate::ReviewDecision>> {
         Handling::new(self).review_inputs(hub).await
@@ -1447,24 +1474,60 @@ impl Handling<'_> {
         Ok(out)
     }
 
-    async fn publish_review(hub: &dyn Hub, row: &Row) -> Result<()> {
-        let Some(step) = &row.review.step else {
-            return Ok(());
-        };
-        let event = step.decision_event();
-        if let Some(m) = hub.fetch(&step.id()).await? {
-            ensure!(
-                m.env.sender == hub.identity()
-                    && m.env.kind == event.kind
-                    && m.env.v == event.v
-                    && m.env.about == event.about
-                    && m.body == event.body,
-                "review decision id already used"
-            );
-        } else {
-            hub.publish(event).await?;
+    /// Publish the step that a stop can have kept off the record. The forge never
+    /// lowers a label, so a tier that the settings have withdrawn since does not go
+    /// out: the lower one takes its place. One on record stays as it is.
+    ///
+    /// Another handler can still hold the row with the old tier, and publish it at
+    /// any time. Both use one ID, so the hub keeps the first. If that is the old one,
+    /// the lower tier follows it.
+    async fn publish_owed(
+        &self,
+        hub: &dyn Hub,
+        j: &mut Journal,
+        rev: &mut Option<Revision>,
+    ) -> Result<()> {
+        if let Some(now) = j.row.review.lowered(&self.landing)
+            && let Some(step) = &j.row.review.step
+            && hub.fetch(&step.id()).await?.is_none()
+        {
+            j.row.review.recall(now);
+            *rev = Some(j.save(hub, *rev).await?);
         }
+        if Self::on_record(hub, &j.row).await? {
+            return Ok(());
+        }
+        ensure!(j.row.review.outrun(), DECISION_USED);
+        *rev = Some(j.save(hub, *rev).await?);
+        Self::publish_review(hub, &j.row).await
+    }
+
+    async fn publish_review(hub: &dyn Hub, row: &Row) -> Result<()> {
+        ensure!(Self::on_record(hub, row).await?, DECISION_USED);
         Ok(())
+    }
+
+    /// Publish the step, if nothing has its ID. False: the hub has another decision
+    /// under it.
+    async fn on_record(hub: &dyn Hub, row: &Row) -> Result<bool> {
+        let Some(step) = &row.review.step else {
+            return Ok(true);
+        };
+        let id = step.id();
+        let event = step.decision_event();
+        let mut found = hub.fetch(&id).await?;
+        if found.is_none() {
+            if !hub.publish(step.decision_event()).await?.duplicate {
+                return Ok(true);
+            }
+            found = hub.fetch(&id).await?;
+        }
+        let m = found.context("a review decision is not on record yet")?;
+        Ok(m.env.sender == hub.identity()
+            && m.env.kind == event.kind
+            && m.env.v == event.v
+            && m.env.about == event.about
+            && m.body == event.body)
     }
 
     /// With `offer`, the step is for the room that this event made. Its refusal
@@ -3220,7 +3283,7 @@ impl Handling<'_> {
         }
         // A skipped delivery may still owe its publication. A later step
         // must never supersede an ID that the hub hasn't recorded.
-        Self::publish_review(hub, &journal.row).await?;
+        boxed(|| self.publish_owed(hub, &mut journal, &mut revision)).await?;
         // A skipped bind, or one with no answer, still reserves room. Only
         // its own redelivery or `bind_again` retries it, so unrelated tasks
         // and completions can proceed.
@@ -3725,7 +3788,7 @@ impl Unit for Dispatch {
             check,
             Check::ok("writer-family", writers),
             Check::ok("start-labels", starts),
-            Check::ok("followed", self.landing.shown()),
+            self.check_followed(),
             self.tuning.check(),
             crate::wake::check(ctx.hub.as_ref()).await,
             crate::again::check(&crate::again::LAND, ctx.hub.as_ref()).await,

@@ -1334,22 +1334,69 @@ impl Handling<'_> {
         if !j.row.followed {
             return Ok(());
         }
-        let row = &mut *j.row;
-        if !row.work.ended && row.closing.replay.is_none() && row.review.active() {
-            let scope = Some(format!("served-{}", crate::review::scope(&row.task)));
-            // A cut one can be out already, under the same ID.
-            let step = row.review.step.as_ref();
-            if !step.is_some_and(|s| s.trigger == trigger && s.scope == scope) {
-                let rules = rules(hub).await?;
-                row.review
-                    .refresh(&row.task, trigger, scope, &rules, &self.landing);
-                *rev = j.save(hub, Some(*rev)).await?;
-            }
-            Self::publish_review(hub, &j.row).await?;
-        }
+        self.judge_anew(hub, j, rev, trigger, "served", true)
+            .await?;
         j.row.followed = false;
         *rev = j.save(hub, Some(*rev)).await?;
         Ok(())
+    }
+
+    /// The landing settings can raise the tier of a change that is Ready already.
+    /// The forge sets its label by the decision alone, so that goes out anew.
+    async fn tell_tier(
+        &self,
+        hub: &dyn Hub,
+        j: &mut Journal,
+        rev: &mut Revision,
+        trigger: u64,
+    ) -> Result<()> {
+        self.judge_anew(hub, j, rev, trigger, "tier", false).await
+    }
+
+    /// Judge the change by the settings of now where they give it another tier, and
+    /// publish that. With `moved`, judge it once for this trigger in any case. `why`
+    /// names the reason in the step's scope.
+    async fn judge_anew(
+        &self,
+        hub: &dyn Hub,
+        j: &mut Journal,
+        rev: &mut Revision,
+        trigger: u64,
+        why: &str,
+        moved: bool,
+    ) -> Result<()> {
+        let row = &*j.row;
+        if row.work.ended || row.closing.replay.is_some() || !row.review.active() {
+            return Ok(());
+        }
+        let scope = Some(format!("{why}-{}", crate::review::scope(&row.task)));
+        let step = row.review.step.as_ref();
+        let saved = step.is_some_and(|s| s.scope == scope);
+        let made = saved && step.is_some_and(|s| s.trigger == trigger);
+        // A stop can have come between the save and the publication. What is owed
+        // goes out by any trigger, before the rules are read.
+        let mut at = Some(*rev);
+        if saved {
+            self.publish_owed(hub, j, &mut at).await?;
+        }
+        let rules = rules(hub).await?;
+        let row = &*j.row;
+        let retiered = row.review.retiered(&row.task, &rules, &self.landing);
+        if !retiered && (!moved || made) {
+            *rev = at.unwrap_or(*rev);
+            return Ok(());
+        }
+        // The new step names the one that it supersedes, so that has to be out too.
+        if !saved {
+            self.publish_owed(hub, j, &mut at).await?;
+        }
+        // Each refresh that changes the step gives it an ID of its own, also for the
+        // same trigger.
+        let row = &mut *j.row;
+        row.review
+            .refresh(&row.task, trigger, scope, &rules, &self.landing);
+        *rev = j.save(hub, at).await?;
+        Self::publish_review(hub, &j.row).await
     }
 
     pub(super) async fn route(&self, hub: &dyn Hub, task: &Task, trigger: u64) -> Result<()> {
@@ -1425,16 +1472,19 @@ impl Handling<'_> {
         let (mut j, rev) =
             Journal::load(hub, &self.reading, task, None, tuning.history_reads).await?;
         let mut rev = rev.context("missing task pool")?;
-        if let Some(aside) = &mut j.row.review.writer_aside
+        if let Some(aside) = &j.row.review.writer_aside
             && !aside.published
         {
             let decision = aside.decision(task);
             if published(hub, &decision, None).await?.is_none() {
                 hub.publish(decision).await?;
             }
-            aside.published = true;
-            boxed(|| Self::publish_review(hub, &j.row)).await?;
-            rev = j.save(hub, Some(rev)).await?;
+            let mut saved = Some(rev);
+            boxed(|| self.publish_owed(hub, &mut j, &mut saved)).await?;
+            if let Some(aside) = &mut j.row.review.writer_aside {
+                aside.published = true;
+            }
+            rev = j.save(hub, saved).await?;
         }
         j.row.forge_conflicts = tuning.forge_conflicts == 1;
         boxed(|| self.judge_kept(hub, &mut j, &mut rev)).await?;
@@ -1504,6 +1554,7 @@ impl Handling<'_> {
             return Ok(ControlFlow::Break(None));
         }
         boxed(|| self.resume_served(hub, &mut j, &mut rev, trigger)).await?;
+        boxed(|| self.tell_tier(hub, &mut j, &mut rev, trigger)).await?;
         // A Ready that can dispute the send-back is kept until its change is
         // judged below. Any other waits for a new head. Say so once for each,
         // so that none vanishes.

@@ -63,9 +63,11 @@ async fn missing(hub: &dyn Hub, text: &str) -> Vec<String> {
         .map(|issue| format!("{}.{issue}", part(&seat["repo"])));
     let mut keys = vec![format!("host.{}", part(&body["host"]))];
     keys.extend(task.iter().map(|task| format!("task.{task}")));
-    // A seat is written once all that its contract requires is known.
+    // A seat is written once all that its contract requires is known. A broken
+    // turn can have none.
     let has = |field: &&str| body[*field].is_string();
-    if ["runtime", "family", "model"].iter().all(has)
+    if seat.is_object()
+        && ["runtime", "family", "model"].iter().all(has)
         && (seat["kind"] != "worker" || has(&"account"))
     {
         let named = [&seat["kind"], &seat["role"], &seat["name"]];
