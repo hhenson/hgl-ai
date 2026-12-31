@@ -207,7 +207,7 @@ async fn ask(hub: &dyn Hub, row: &Row, body: &Value, wait: Duration) -> Result<E
 
 /// What the unit would do with one row: the import itself, over a hub that keeps its writes.
 async fn look(dry: &Dry<'_>, index: &Arc<Index>, body: &Value, limits: &Limits) -> Result<End> {
-    let hub = &Noted { hub: dry, index };
+    let hub = &Noted::over(dry, index);
     index.catch_up(hub).await?;
     let has = |id: &str| index.held().decided_in(id);
     match take(hub, body, has, limits).await {
