@@ -442,12 +442,23 @@ impl TrainFailure {
         if context.len() + required <= standing::LINE {
             why.push_str(context);
         }
-        let mut spare = standing::LINE - required - why.len();
-        for (i, step) in steps.iter().enumerate() {
+        let room = standing::LINE - required - why.len();
+        // A short diagnostic later in the line can leave enough space for
+        // every reason. Only divide the room when the full set won't fit.
+        let mut details: Vec<_> = steps.iter().map(|step| step.detail(room)).collect();
+        if details.iter().map(String::len).sum::<usize>() > room {
+            let mut spare = room;
+            for (i, (step, detail)) in steps.iter().zip(&mut details).enumerate() {
+                let share = spare / (steps.len() - i);
+                if detail.len() > share {
+                    *detail = step.detail(share);
+                }
+                spare -= detail.len();
+            }
+        }
+        for (step, detail) in steps.iter().zip(details) {
             why.push_str(&step.head);
             why.push_str(&step.name);
-            let detail = step.detail(spare / (steps.len() - i));
-            spare -= detail.len();
             why.push_str(&detail);
             why.push_str(&step.command);
         }
