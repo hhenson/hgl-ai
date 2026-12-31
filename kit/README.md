@@ -60,6 +60,8 @@ test `MemoryHub::remake_stream` does that, and `cut("stream:<stream>", n)` fails
 again, or put back from an older copy, its revisions start again, so the watch ends with
 an error and never goes on in the new one: open another and read the document again. Only
 its consumer lost, a watch goes on after the last revision that it gave.
+On reconnect the watch ends with an error because restored files can reuse both
+the creation time and revision. A fetch rebuilds its index on the new connection.
 `Hub::doc_watch_all("doc.state.task.")` does the same for every document under a prefix,
 with one reader on the hub: the current value of each, then each write and deletion.
 
@@ -109,7 +111,7 @@ account and model. `Envelope::recipient` and `Envelope::from_seat` read either f
 
 For a bridge waiting on a later note, use `Hub::note_inbox(durable, &seat)`
 with the same durable and one reader per seat. JetStream uses strict creation
-on open and reopen. Only removing a pre-existing cap requires an update.
+on open and reopen. Only a pre-existing cap or another inactivity limit requires an update.
 Keep the durable in place during this upgrade. Both hubs refuse a durable
 with different note subjects. Order is immaterial.
 Changing filters in place would retain old pending deliveries and could skip
@@ -126,6 +128,17 @@ A control seat reads its own notes and those of its topics through one durable:
 `Hub::control_inbox(durable, name)` is that inbox on `note.control.<name>`,
 `note.<name>` and `note.topic.<name>.*.*`, so a topic first named after the open
 is read too. Everything else is as for `note_inbox`.
+
+`expiring_note_inbox` and `expiring_control_inbox` take a time after which the hub removes
+a durable that nothing pulls from. Each open sets it in place, and an open without one
+takes it away. `note_readers()` lists the identity's own durables on NOTE with their
+filters. `retire_note_reader(durable, after, empty_only)` sets the time to a short one, so
+the hub removes the durable a little later; an open before then keeps it. A delivery with no
+answer puts that off by up to twice the hub's acknowledgement wait. With `empty_only`
+one that has a note waiting or unanswered is left alone, and the answer is `false`. The
+caller holds the seat's lock, since two bridges of one host are one identity. A durable made
+again gives each note that the stream still has, also one settled before: its reader has to know
+those by its own record.
 
 JetStream pulls one note on demand with no cap on outstanding acknowledgements.
 Index held notes by place and id. Keep `Delivery::into_acker()` to release the
@@ -199,6 +212,10 @@ relay (`cmd.bridge.relay.v2`), with the token of `HGL_AI_NOTE_TOKEN`: `settings`
 called and no credential is read. Without it `settings` gives the hub, as in every turn of
 v2. A relay that is named and cannot be used is an error. A service connects by itself and
 never calls this.
+
+Each relay document read or list has 30 seconds to connect and get an answer.
+Set `HGL_AI_RELAY_READ_WAIT_S` to a positive whole number of seconds to change
+that limit. Expiry gives `Unreachable`. Requests keep their own deadlines.
 
 | Through the relay | |
 | --- | --- |
@@ -404,8 +421,9 @@ stop_for = "60s"   # the default; from 1s to 3600s
   `stop_in_time` at the signal: the same stop, with `stop_for` (hgl-ai#5062). `stop` has no
   limit, and `stop_unless` has the program's own. To begin a stop without a limit and
   start `stop_for` if SIGTERM arrives during it, pass the signal future to
-  `stop_in_time_on`. Only `join` installs a listener. One that only
-  awaits `Running::wait` is ended by the signal at once.
+  `stop_in_time_on`. To drain with `stop_for` and still end at once where a lease
+  is lost, pass the loss to `stop_in_time_unless`: `None` says that it ended so. Only `join`
+  installs a listener. One that only awaits `Running::wait` is ended by the signal at once.
 - Where a former process still holds a message, as where it was killed, or the hub gave one
   to its last pull after its end, the check `messages` of health warns: `waits for a message
   that the former process holds, until TIME`. That is for what the service consumes, once a

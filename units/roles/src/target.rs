@@ -273,7 +273,7 @@ impl Choice {
         let mut body = self.build(units, read, local)?;
         // Those are for a Ready alone.
         body.as_object_mut().unwrap().remove("ready_alternatives");
-        let unit = body["unit"].as_str().unwrap_or_default();
+        let unit = self.unit(units)?;
         let compiles = tests.is_empty();
         let name = if compiles {
             "recipe.toml"
@@ -295,6 +295,18 @@ impl Choice {
         }
         let text = text.with_context(|| format!("there is no {path} with the steps to name"))?;
         let all = steps(&text, &path)?;
+        // The tester would skip them, and could pass the run on the others (hgl-ai#7437).
+        let left_out: Vec<_> = all
+            .iter()
+            .filter(|step| tests.contains(&step.name))
+            .filter_map(|step| step.left_out(unit))
+            .collect();
+        ensure!(
+            left_out.is_empty(),
+            "a run of named tests has only steps of {path} without `on` or with `main` in it, so \
+             it leaves out {}. Nothing was asked for: name the other tests alone",
+            left_out.join("; ")
+        );
         let asked = |step: &&Step| compiles || tests.contains(&step.name);
         // The builder places the rest of the repository by its recipe. Where the steps differ
         // by platform or processor, they are named for one that has to be named with them.
@@ -335,7 +347,15 @@ impl Choice {
             on => format!(" for {on}"),
         };
         if let Some(test) = tests.iter().find(|t| !fit.contains(&t.as_str())) {
-            bail!("{path} has no step {test}{on}, only: {}", fit.join(", "));
+            // No name that the next ask would be refused for.
+            let known = all.iter().filter(|s| s.runs_on(os, arch));
+            let known = known.filter(|step| step.left_out(unit).is_none());
+            let known: Vec<_> = known.map(|step| step.name.as_str()).collect();
+            ensure!(
+                !known.is_empty(),
+                "{path} has no step {test}{on}, and none there that --tests can name"
+            );
+            bail!("{path} has no step {test}{on}, only: {}", known.join(", "));
         }
         ensure!(!fit.is_empty(), "{path} has no step{on}");
         if compiles {
@@ -345,16 +365,51 @@ impl Choice {
     }
 }
 
-/// What a build or test recipe says of where a step runs. The rest is the builder's.
+/// What a build or test recipe says of where and when a step runs. The rest is the builder's.
 #[derive(serde::Deserialize)]
 struct Step {
     name: String,
     run: toml::Value,
     platforms: Option<Vec<String>>,
     arch: Option<Vec<String>>,
+    on: Option<Vec<String>>,
 }
 
 impl Step {
+    /// The step, its `on` and what runs it, where a run of named tests leaves it out. That run
+    /// has the tester's trigger `full`, which selects what has no `on` or has `main` in it.
+    fn left_out(&self, unit: &str) -> Option<String> {
+        let on = self.on.as_ref()?;
+        let has = |name: &str| on.iter().any(|t| t == name);
+        if has("main") {
+            return None;
+        }
+        // The test plan of a repository has the steps for pull requests, and the whole tests of
+        // a unit those for a release too. A Ready leaves each step with `train` and without
+        // `pull-request` for the landing, whatever else it lists (the tester's `ready_omission`).
+        let ready = has("pull-request")
+            || (unit != REPOSITORY && !has("train") && on.iter().any(|t| t != "nightly"));
+        let by = if ready {
+            "a Ready runs it"
+        } else if has("train") {
+            "the landing runs it"
+        } else {
+            "if the change needs it, ask the operator"
+        };
+        // The plan of a repository also goes by path, and that of a release cut by the night.
+        let limit = match unit {
+            _ if !ready && !has("train") => "",
+            REPOSITORY => " where its platform and paths fit, unless the change cuts a release",
+            _ if self.is_limited() => " on its own platform",
+            _ => "",
+        };
+        Some(format!(
+            "{} (on: {}; {by}{limit})",
+            self.name,
+            on.join(", ")
+        ))
+    }
+
     fn is_limited(&self) -> bool {
         self.platforms.is_some() || self.arch.is_some() || self.run.is_table()
     }
@@ -422,14 +477,46 @@ fn checkout_has_units(checkout: &Path) -> Result<bool> {
 
 /// The units that `head` has.
 fn units_at(trees: &Trees, head: &str) -> Result<Vec<String>> {
-    let args = ["ls-tree", "-r", "-z", "--name-only", head, "--", "units"];
-    let files = trees.git.run(&trees.checkout, args)?;
-    Ok(files
-        .split('\0')
-        .filter_map(|path| path.strip_prefix("units/")?.strip_suffix("/unit.toml"))
-        .filter(|unit| is_unit(unit))
-        .map(Into::into)
-        .collect())
+    // Only a full commit ID is immutable. Keep just the last one for this turn.
+    let cacheable = crate::check_head(head).is_ok();
+    if cacheable
+        && let Some((id, units)) = &*trees.units.lock().unwrap()
+        && id == head
+    {
+        return Ok(units.clone());
+    }
+    let dirs = trees.git.run(
+        &trees.checkout,
+        ["ls-tree", "-d", "-z", "--name-only", head, "--", "units/"],
+    )?;
+    let paths: Vec<_> = dirs
+        .split_terminator('\0')
+        .filter(|path| path.strip_prefix("units/").is_some_and(is_unit))
+        .map(|path| format!("{path}/unit.toml"))
+        .collect();
+    let mut units = vec![];
+    for paths in paths.chunks(crate::work::PATH_BATCH) {
+        let args = ["--literal-pathspecs", "ls-tree", "-z", head, "--"];
+        let files = trees.git.run(
+            &trees.checkout,
+            args.into_iter().chain(paths.iter().map(String::as_str)),
+        )?;
+        for entry in files.split_terminator('\0') {
+            let (meta, path) = entry.split_once('\t').context("invalid unit entry")?;
+            if !meta.starts_with("040000 ")
+                && let Some(unit) = path
+                    .strip_prefix("units/")
+                    .and_then(|p| p.strip_suffix("/unit.toml"))
+                && is_unit(unit)
+            {
+                units.push(unit.to_owned());
+            }
+        }
+    }
+    if cacheable {
+        *trees.units.lock().unwrap() = Some((head.to_owned(), units.clone()));
+    }
+    Ok(units)
 }
 
 /// The model can write the checkout: never follow a link or wait on a FIFO.
@@ -833,6 +920,72 @@ mod tests {
     }
 
     #[test]
+    fn a_trial_refuses_each_named_test_that_its_trigger_leaves_out() {
+        const TESTS: &str = "[[step]]\nname = 'unit'\nrun = 'a'\n\
+            [[step]]\nname = 'main'\nrun = 'a'\non = ['main', 'nightly']\n\
+            [[step]]\nname = 'pull'\nrun = 'a'\non = ['pull-request', 'nightly']\n\
+            [[step]]\nname = 'train'\nrun = 'a'\non = ['train']\n\
+            [[step]]\nname = 'mixed'\nrun = 'a'\non = ['release', 'train']\n\
+            [[step]]\nname = 'mac'\nrun = 'a'\non = ['pull-request']\nplatforms = ['macos']\n\
+            [[step]]\nname = 'tag'\nrun = 'a'\non = ['release']\n\
+            [[step]]\nname = 'night'\nrun = 'a'\non = ['nightly']\nplatforms = ['macos']\n";
+        const ASK: &str = "if the change needs it, ask the operator";
+        const READY: &str = "a Ready runs it";
+        const LANDING: &str = "the landing runs it";
+        const NIGHT: &str = "[[step]]\nname = 'night'\nrun = 'a'\non = ['nightly']\n";
+        let trial_in = |text: &str, unit: &str, tests: &[&str]| {
+            let choice = Choice::new(Some(unit.into()), None).unwrap();
+            let tests: Vec<_> = tests.iter().map(|t| (*t).to_owned()).collect();
+            let local = Platform::parse("linux-x86_64").unwrap();
+            let listed = |_: &str| Ok(Some(BOTH.to_owned()));
+            let file = |_: &str| Ok(Some(text.to_owned()));
+            choice
+                .trial_of(true, listed, file, &local, ("demo", &tests))
+                .map_err(|e| e.to_string())
+        };
+        let trial = |unit: &str, tests: &[&str]| trial_in(TESTS, unit, tests);
+        let fits = " where its platform and paths fit, unless the change cuts a release";
+        let own = " on its own platform";
+        for (unit, tag, limit, mac) in [
+            ("demo", READY, "", own),
+            ("kit", READY, "", own),
+            (REPOSITORY, ASK, fits, fits),
+        ] {
+            assert!(trial(unit, &["unit", "main"]).is_ok(), "{unit}");
+            for (test, on, by, limit) in [
+                ("pull", "pull-request, nightly", READY, limit),
+                ("train", "train", LANDING, limit),
+                // A Ready leaves it for the train, though it is for a release too.
+                ("mixed", "release, train", LANDING, limit),
+                // Told before their platform: there they would be refused as well.
+                ("mac", "pull-request", READY, mac),
+                ("night", "nightly", ASK, ""),
+                ("tag", "release", tag, ""),
+            ] {
+                let why = trial(unit, &[test]).unwrap_err();
+                let row = format!("leaves out {test} (on: {on}; {by}{limit}). Nothing");
+                assert!(why.contains(&row), "{unit}: {why}");
+            }
+        }
+        // One that would run does not carry the others, and each of those is named.
+        let why = trial("demo", &["unit", "pull", "train"]).unwrap_err();
+        assert!(
+            why.contains("out pull (on: ") && why.contains("; train (on: "),
+            "{why}"
+        );
+        // A wrong name is answered with those that can be asked for.
+        let why = trial("demo", &["other"]).unwrap_err();
+        assert!(why.ends_with("only: unit, main"), "{why}");
+        let why = trial_in(NIGHT, "demo", &["other"]).unwrap_err();
+        assert!(
+            why.ends_with("no step other for linux/x86_64, and none there that --tests can name"),
+            "{why}"
+        );
+        // Without tests the steps are the builder's.
+        assert!(trial("demo", &[]).is_ok());
+    }
+
+    #[test]
     fn ready_pairs_preserve_the_default_and_only_offer_other_listed_pairs_once() {
         let text = "platforms = ['linux-x86_64','macos-arm64','macos-arm64','linux-x86_64']";
         let made = |os| build(Some(text), Some("demo"), os, "linux-x86_64");
@@ -1107,4 +1260,26 @@ mod tests {
     }
 
     crate::integration_items!("src_target_tests.rs");
+
+    #[test]
+    fn only_immediate_unit_manifests_are_listed_once_per_commit() {
+        let f = crate::scripted::fixture();
+        let head = "a".repeat(40);
+        f.script.expect(&[
+            (
+                "ls-tree -d -z --name-only",
+                0,
+                "units/a\0units/b\0units/Bad\0",
+            ),
+            (
+                "-- units/a/unit.toml units/b/unit.toml",
+                0,
+                "100644 blob id\tunits/a/unit.toml\x00040000 tree id\tunits/b/unit.toml\0",
+            ),
+        ]);
+        for _ in 0..2 {
+            assert_eq!(units_at(&f.trees, &head).unwrap(), ["a"]);
+        }
+        f.script.done();
+    }
 }

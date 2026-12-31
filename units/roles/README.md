@@ -87,6 +87,8 @@ in the same way.
 | --- | --- | --- | --- |
 | `run_grace` | `15s` | 11 s to 5 min | between TERM and KILL for a run that outlived its role (cap needs up to 10 s) |
 | `run_kill_wait` | `5s` | 1 s to 60 s | for that run to be gone after KILL |
+| `prepare_answer` | `10m` | 1 s to 1 h | for each `tree make` and seat `where`. After an interrupted make the role asks tree to free the possible claim |
+| `state_sweep` | `24h` | 1 min to 168 h | between sweeps of layer records and settled closes older than 30 days. The first sweep moves old records into `expiring`. Locks and follow records stay in place |
 | `forge_answer` | `10m` | 10 s to 1 h | for one Git command that waits on the forge, but for those of `hgl-ai record` |
 | `child_grace` | `5s` | 1 s to 60 s | between TERM and KILL for a command that is ended, so that Git removes its lock files |
 | `child_kill_wait` | `5s` | 1 s to 60 s | for that command's process group to be gone after KILL |
@@ -123,6 +125,10 @@ last pushed head in the handoff. If the commit itself is blocked, the role
 checkpoints the earlier writer's eligible changes before launching a repair.
 If that checkpoint fails, the role keeps the earlier writer's journal and
 refuses to launch the replacement.
+The handoff also names the task's branch and the host of its tree. A turn on another
+host asks tree for that branch (#7381). On the same host tree's own record is in force.
+A handoff from before this names neither, and tree then names a new place's branch from
+the title: see "Ways out".
 `owed.writer` names the turn that owes the round end, by its turn ID (#2976).
 It stands where the journal has lost its writer or has the end's ID in its
 place. Another writer in the journal is a conflict: the turn ends
@@ -357,6 +363,7 @@ It is no Ready: no Ready follows from its result, and `note.build` or `note.test
 
 - `--unit` and `--platform` choose as for a Ready. Of the platforms one is asked for, without alternatives.
 - `--tests` names steps of the unit's `tests.toml`. A name that is not there, or whose step does not run on the platform and processor asked for, is refused, as the tester would give no result for it.
+- A named step whose `on` lacks `main` is refused too, also beside others that would run: the run of named tests would skip it, and could still pass (#7437). The refusal names each such step, its `on` and whether a Ready or the landing runs it, for the unit `repository` with the limits of its test plan: platform, paths and a release cut.
 - Without `--tests` the request names each step of the unit's `recipe.toml` that runs on the platform: the builder refuses an author's `iterate` build that names nothing. Both files of `kit`, `contracts` and a unit that has none yet are those of its plan, `units/builder/plans/REPO/UNIT/`, as the checkout has it.
 - For the unit `repository` the builder chooses the host. The request names this host's platform where it names build steps or the steps differ by platform, and a processor where they differ by that: the one that alone runs all that is asked for on that platform. Where both do, the builder chooses. A recipe with steps for each processor gets this host's. For another platform it is refused then, as nothing here says which processor a builder there has.
 - The command looks in the checkout, so that a wrong name can be corrected, and the round end again at the pushed commit, which decides.
@@ -831,6 +838,7 @@ place once and then says KEY and REPO#N. `anew` stands for this, with KEY as
 | The same, and `reopen` says `not-removed`: the turn is of an earlier life of the task | `hgl-ai bridge override drop NOTE --at REVISION` where the note still waits. For what the task needs now: `hgl-ai coordinator override step REPO#N assign`, or `review` as below at the head of now. For a sign-off or a contract read `hgl-ai coordinator why REPO#N` shows it; the old head is not landed |
 | A submodule has edits, or commits that its forge lacks, so that no removal goes | In the checkout on the host: push them to the submodule's forge, or drop them. Then `tree remove` again |
 | The tree is at another branch than the request's | `anew`: the new place is made at the request's branch. Only where the clean checkout is on that branch already, and the forge has it, does `hgl-ai bridge override tree set-branch KEY BRANCH` do |
+| A task moved to another host with a handoff that names no branch, and its new place is on a branch named from the title | In the checkout on the new host, between turns: `git push origin HEAD:BRANCH` with the task's branch, then `git switch -c BRANCH`. Then `hgl-ai bridge override tree set-branch KEY BRANCH --reason TEXT`. The next round end records the branch, and later moves keep it |
 | A closing turn cannot remove the place, or its round end is owed | `hgl-ai bridge override tree remove KEY`, or `anew` for the debt |
 | A merge of `main` was spoiled | The worker's own `hgl-ai roles merge-again` |
 | Another Git process, a held lock, or a tree in use | None is needed: it is tried again |
@@ -1454,7 +1462,7 @@ payload:
 
 | Check | What it verifies |
 | --- | --- |
-| `git` | `git --version` runs with bounded stdout/stderr and reports a recognizable Git version |
+| `git` | `git --version` runs within `help_answer` with bounded stdout/stderr and reports a recognizable Git version |
 | `settings` | `[roles]` in the host file (or defaults when no default host file exists) parses cleanly and reports effective tuning values |
 | `tools` | `PATH` `hgl-ai` install root (and `HGL_AI_ROOT` when set) has valid `unit.toml` group registrations and executable `tree` and `cap` binaries. Warns with the names of the groups `build`, `test` and `issues` that are missing |
 

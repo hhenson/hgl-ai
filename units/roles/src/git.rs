@@ -230,7 +230,7 @@ impl Git {
         env: &[(&str, &OsStr)],
         stop: &Stop,
         limit: Option<&Wait>,
-        prefix: Option<Prefix>,
+        prefix: Option<Prefix<'_>>,
     ) -> Result<std::process::Output> {
         #[cfg(test)]
         if let Some(script) = &self.script {
@@ -431,7 +431,7 @@ impl TreeGit {
         cwd: &Path,
         args: I,
         wait: Option<&Wait>,
-        prefix: Option<Prefix>,
+        prefix: Option<Prefix<'_>>,
     ) -> Result<std::process::Output>
     where
         I: IntoIterator<Item = S>,

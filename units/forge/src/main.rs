@@ -1,4 +1,3 @@
-use hgl_ai_forge::program::Program;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
@@ -6,7 +5,7 @@ fn main() -> ExitCode {
     if let Some(code) = receive() {
         return code;
     }
-    hgl_ai_kit::command::main(&Program::here())
+    hgl_ai_forge::program::main()
 }
 
 /// Git runs this program as a hook of the forge's repositories. It has a hub identity of its
