@@ -1,7 +1,7 @@
 //! The programs of units that stand in protected places (hgl-ai#7333). `unit_places` in
 //! `[cap]` of the host file names the directory of the places, `PLACES/UNIT`. Of each, a
 //! run may read and execute `bin` and nothing beside it.
-use rustix::fs::{Dir, Mode, OFlags};
+use rustix::fs::{CWD, Dir, Mode, OFlags, ResolveFlags};
 use std::fs::File;
 use std::io;
 use std::os::fd::AsFd;
@@ -13,10 +13,13 @@ use std::path::Path;
 /// written by another account is left out, as is a place that install is still making
 /// (`.new-UNIT`). An error is that `places` itself cannot be used.
 pub(super) fn programs(places: &Path) -> io::Result<Vec<File>> {
-    let dir = File::from(rustix::fs::open(
+    // No link anywhere in the path: NOFOLLOW alone passes a linked parent and `LINK/`.
+    let dir = File::from(rustix::fs::openat2(
+        CWD,
         places,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
         Mode::empty(),
+        ResolveFlags::NO_SYMLINKS,
     )?);
     if !trusted(&dir)? {
         return Err(io::Error::other(
@@ -87,7 +90,7 @@ mod tests {
     #[test]
     fn only_the_bin_of_each_finished_place_is_found() {
         let tmp = tempfile::tempdir().unwrap();
-        let places = tmp.path().join("units");
+        let places = tmp.path().canonicalize().unwrap().join("units");
         make(&places, 0o755);
         for unit in ["tree", "roles", ".new-cap", "open-bin", "open-place"] {
             make(&places.join(unit), 0o755);
@@ -113,15 +116,19 @@ mod tests {
     #[test]
     fn places_that_are_a_link_open_to_others_or_absent_are_refused() {
         let tmp = tempfile::tempdir().unwrap();
-        let at = |name: &str| -> PathBuf { tmp.path().join(name) };
+        let root = tmp.path().canonicalize().unwrap();
+        let at = |name: &str| -> PathBuf { root.join(name) };
         make(&at("units/tree/bin"), 0o755);
         make(&at("units/tree"), 0o755);
         make(&at("units"), 0o777);
         assert!(programs(&at("units")).is_err());
         make(&at("units"), 0o755);
         assert_eq!(programs(&at("units")).unwrap().len(), 1);
+        assert_eq!(programs(&at("units/")).unwrap().len(), 1);
         symlink("units", at("link")).unwrap();
-        assert!(programs(&at("link")).is_err());
-        assert!(programs(&at("absent")).is_err());
+        symlink(&root, at("parent")).unwrap();
+        for refused in ["link", "link/", "parent/units", "parent/units/", "absent"] {
+            assert!(programs(&at(refused)).is_err(), "{refused}");
+        }
     }
 }

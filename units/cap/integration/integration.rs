@@ -1519,7 +1519,10 @@ fn a_run_starts_a_program_from_its_protected_place_and_reads_nothing_beside_it()
     let runs = r#"test "$("$1" now)" = "ran now" || exit 11
 if (echo x >> "$2/tree/bin/tree") 2>/dev/null; then exit 12; fi
 if (echo x > "$2/tree/bin/new") 2>/dev/null; then exit 13; fi"#;
-    let refused = r#"if "$1" now >/dev/null 2>&1; then exit 14; fi"#;
+    // Named directly: fetch and source cannot read the launcher either.
+    let refused = r#"if "$2/tree/bin/tree" now >/dev/null 2>&1; then exit 14; fi
+if cat "$2/tree/bin/tree" >/dev/null 2>&1; then exit 18; fi
+if ls "$2/tree/bin" >/dev/null 2>&1; then exit 19; fi"#;
     let hidden = r#"
 for path in tree/stage/tree tree/private/tree tree/profile .new-roles/bin/tree; do
     if cat "$2/$path" >/dev/null 2>&1; then exit 15; fi

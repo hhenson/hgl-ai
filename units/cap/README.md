@@ -145,8 +145,9 @@ directory is writable wherever it stands. Neither flag accepts a link.
 Directories are compared by identity, not by name. Linux grants the ones it
 compared, even if a parent is replaced meanwhile.
 
-`unit_places` in `[cap]` of the host file is the absolute path of the directory with the
-units' protected places, where root and deploy's helper alone write (hgl-ai#7333). On
+`unit_places` in `[cap]` of the host file is the absolute path, with no link in it, of the
+directory with the units' protected places, where root and deploy's helper alone write
+(hgl-ai#7333). On
 Linux a run of every profile but `fetch` and `source` can then read and start what is in
 `PLACES/UNIT/bin`. It gets nothing else there, neither `stage` nor `private` nor a list of
 the units. Cap reads the setting and the places at each start. It leaves out names that
