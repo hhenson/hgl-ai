@@ -123,9 +123,9 @@ One loop for each repository of the landing settings, beside the kit's service:
    the lease begins. The next lander watches the lease and takes it at once, also where it was
    waiting before the stop. What is not done 20 s later is left, and its lease ends by itself,
    as after a kill (#7299). The service manager has a part in this:
-   - It has to leave the lander `stop_for` and 20 s more. systemd's default of 90 s fits the
-     default `stop_for` of 60 s. A longer one needs a longer `TimeoutStopSec`, or the lander
-     is killed with its leases.
+   - It has to give a stop at least `stop_for` and 20 s, with systemd by `TimeoutStopSec`.
+     That is 80 s with the default `stop_for` of 60 s, within systemd's default of 90 s. With
+     less the lander can be killed before it has released its leases.
    - It has to send the signal to the lander alone, with systemd by `KillMode=mixed`. By
      default the running `git push` gets it too and can be cut. The attempt is then settled
      from Git, as after a restart, and the ask lands with a later one. `hgl-ai install pair`

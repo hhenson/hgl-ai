@@ -408,7 +408,7 @@ async fn an_orderly_stop_ends_its_write_and_the_next_lander_has_the_lease_at_onc
     let mut queued = std::pin::pin!(used.slot.lock());
     assert!(futures::poll!(&mut queued).is_pending());
 
-    let mut stopped = std::pin::pin!(roll.old.work_until(async { Ok(()) }));
+    let mut stopped = std::pin::pin!(roll.old.work_until(roll.old.work(), async { Ok(()) }));
     assert!(futures::poll!(&mut stopped).is_pending());
     assert!(roll.old.stopping.load(Ordering::Relaxed));
     assert_eq!(
@@ -472,7 +472,7 @@ async fn a_stop_leaves_the_lease_of_a_write_that_does_not_end() -> Result<()> {
     let end = roll.until().await?;
     let used = roll.old.repo("demo");
     let slot = used.slot.lock().await;
-    let mut stopped = std::pin::pin!(roll.old.work_until(async { Ok(()) }));
+    let mut stopped = std::pin::pin!(roll.old.work_until(roll.old.work(), async { Ok(()) }));
     assert!(futures::poll!(&mut stopped).is_pending());
     roll.clock.advance(seconds(STOP_WAIT));
     stopped.await?;
@@ -547,7 +547,7 @@ async fn a_failure_during_the_stop_is_told_after_the_release() -> Result<()> {
     let roll = Roll::begin().await?;
     let used = roll.old.repo("demo");
     let slot = used.slot.lock().await;
-    let mut stopped = std::pin::pin!(roll.old.work_until(async { Ok(()) }));
+    let mut stopped = std::pin::pin!(roll.old.work_until(roll.old.work(), async { Ok(()) }));
     assert!(futures::poll!(&mut stopped).is_pending());
     roll.memory.remake_stream("EVT");
     roll.old.remade.notify_one();
@@ -555,6 +555,43 @@ async fn a_failure_during_the_stop_is_told_after_the_release() -> Result<()> {
     assert!(roll.until().await?.is_some());
     drop(slot);
     assert!(stopped.await.is_err_and(|e| e.is::<Remade>()));
+    assert_eq!(roll.until().await?, None);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn work_that_gets_the_slot_as_the_service_ends_does_not_begin() -> Result<()> {
+    let roll = Roll::begin().await?;
+    let used = roll.old.repo("demo");
+    let slot = used.slot.lock().await;
+    let began = Cell::new(false);
+    let work = async {
+        drop(used.slot.lock().await);
+        began.set(true);
+        std::future::pending().await
+    };
+    let (end, ended) = tokio::sync::oneshot::channel();
+    let ended = async {
+        ended.await.expect("an end");
+        Ok(())
+    };
+    let mut stopped = std::pin::pin!(roll.old.work_until(work, ended));
+    assert!(futures::poll!(&mut stopped).is_pending());
+    // The work is next in line, and is woken together with the end.
+    drop(slot);
+    end.send(()).expect("a lander that waits");
+    stopped.await?;
+    assert!(!began.get());
+    assert_eq!(roll.until().await?, None);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failure_is_told_also_where_the_release_is_ready_with_it() -> Result<()> {
+    let roll = Roll::begin().await?;
+    let work = async { anyhow::bail!("failed at the end") };
+    let stopped = roll.old.work_until(work, async { Ok(()) }).await;
+    assert_eq!(stopped.unwrap_err().to_string(), "failed at the end");
     assert_eq!(roll.until().await?, None);
     Ok(())
 }

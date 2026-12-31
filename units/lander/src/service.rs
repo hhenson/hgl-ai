@@ -68,8 +68,8 @@ mod train;
 use batch::Batch;
 
 /// Seconds that a stop waits for the writes in work, after the `[kit] stop_for` of the message
-/// in hand. With the default of that, 60, both stay within the 90 that systemd gives a stop by
-/// default. A longer `stop_for` needs a longer `TimeoutStopSec`.
+/// in hand. The service manager has to give a stop at least the sum of both: 80 with the default
+/// `stop_for` of 60, within the 90 of systemd's default `TimeoutStopSec`.
 const STOP_WAIT: u32 = 20;
 
 /// The two Git ends of a repository. The test tier plays the forge. On any
@@ -822,25 +822,34 @@ impl Lander {
         let running = self
             .start(Service::new("lander", version, self.hub.clone()))
             .await?;
-        self.work_until(running.join()).await
+        self.work_until(self.work(), running.join()).await
     }
 
-    /// [Self::work] until the service has `ended`. Then each lease is given back, so that the
-    /// next lander need not wait for its end (hgl-ai#7299).
-    async fn work_until(&self, ended: impl Future<Output = hub::Result<()>>) -> Result<()> {
-        let mut work = std::pin::pin!(self.work());
+    /// `work` until the service has `ended`. Then each lease is given back, so that the next
+    /// lander need not wait for its end (hgl-ai#7299).
+    async fn work_until(
+        &self,
+        work: impl Future<Output = Result<()>>,
+        ended: impl Future<Output = hub::Result<()>>,
+    ) -> Result<()> {
+        let mut work = std::pin::pin!(work);
         tokio::select! {
+            biased;
             ended = ended => ended?,
             failed = &mut work => return failed,
         }
+        // Before the work is polled again: what waits for a slot must not begin.
+        self.stopping.store(true, Ordering::Relaxed);
         let mut given = std::pin::pin!(self.give_back());
-        // The loops go on meanwhile: one of them can be in the middle of a write.
+        // The loops go on meanwhile: one of them can be in the middle of a write. They come
+        // first, so that a failure is told also where the leases are given back at once.
         tokio::select! {
-            () = &mut given => Ok(()),
+            biased;
             failed = &mut work => {
                 given.await;
                 failed
             }
+            () = &mut given => Ok(()),
         }
     }
 
