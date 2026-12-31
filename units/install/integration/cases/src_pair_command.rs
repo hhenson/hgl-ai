@@ -26,14 +26,21 @@ mod fixtures {
         let dir = OwnedDir::new("repo#1 it's a place")?;
         let top = dir.path().canonicalize()?;
         let home = top.join("svc");
-        let base = home.join(".local/share/hgl-v3");
-        for sub in ["bin", "logins", "bridge", "nats"] {
-            fs::create_dir_all(base.join(sub))?;
+        fs::set_permissions(&top, fs::Permissions::from_mode(0o700))?;
+        for sub in [
+            "",
+            ".local",
+            ".local/share",
+            ".local/share/hgl-v3",
+            ".local/share/hgl-v3/bin",
+            ".local/share/hgl-v3/logins",
+            ".local/share/hgl-v3/bridge",
+            ".local/share/hgl-v3/nats",
+        ] {
+            let path = home.join(sub);
+            fs::create_dir(&path)?;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
         }
-        for sub in ["", "bin", "logins", "bridge", "nats"] {
-            fs::set_permissions(base.join(sub), fs::Permissions::from_mode(0o700))?;
-        }
-        fs::set_permissions(&home, fs::Permissions::from_mode(0o700))?;
         let host = Host::open_at(home, false)?;
         for name in ["tree", "cli"] {
             let program = top.join(name);

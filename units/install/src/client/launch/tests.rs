@@ -4,15 +4,19 @@ use hgl_ai_kit::testing::hub_process::OwnedDir;
 
 fn hub(dir: &OwnedDir) -> Host {
     let home = dir.path().canonicalize().unwrap();
-    for name in ["bin", "logins", "bridge", "nats", "services"] {
-        let dir = home.join(".local/share/hgl-v3").join(name);
-        fs::create_dir_all(&dir).unwrap();
-    }
-    for dir in [".local", ".local/share", ".local/share/hgl-v3"] {
-        fs::set_permissions(home.join(dir), fs::Permissions::from_mode(0o700)).unwrap();
-    }
-    for name in ["bin", "logins", "bridge", "nats", "services"] {
-        let dir = home.join(".local/share/hgl-v3").join(name);
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+    for sub in [
+        ".local",
+        ".local/share",
+        ".local/share/hgl-v3",
+        ".local/share/hgl-v3/bin",
+        ".local/share/hgl-v3/logins",
+        ".local/share/hgl-v3/bridge",
+        ".local/share/hgl-v3/nats",
+        ".local/share/hgl-v3/services",
+    ] {
+        let dir = home.join(sub);
+        fs::create_dir(&dir).unwrap();
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
     }
     Host::open_at(home, false).unwrap()
@@ -118,9 +122,15 @@ fn the_agent_of_a_pair_is_asked_and_not_its_staged_copy() {
     assert_eq!(asked, staged);
 
     let services = host.home.join(".config/systemd/user");
-    fs::create_dir_all(services.join("default.target.wants")).unwrap();
-    for dir in [".config", ".config/systemd", ".config/systemd/user"] {
-        fs::set_permissions(host.home.join(dir), fs::Permissions::from_mode(0o700)).unwrap();
+    for dir in [
+        ".config",
+        ".config/systemd",
+        ".config/systemd/user",
+        ".config/systemd/user/default.target.wants",
+    ] {
+        let path = host.home.join(dir);
+        fs::create_dir(&path).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
     }
     let slot = "hgl-v3-deploy-agent-a.service";
     let text = "[Service]\nExecStart=/units/deploy/bin/deploy agent\n";

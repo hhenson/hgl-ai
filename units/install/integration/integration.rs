@@ -1075,8 +1075,20 @@ cat "$root/$VERSION/tree/unit.toml"
             profile(&f, app);
         }
         let top = f.home.join("by-root");
+        for sub in [
+            "",
+            "units",
+            "units/deploy",
+            "units/deploy/bin",
+            "release",
+            "release/units",
+            "release/units/deploy",
+        ] {
+            let dir = top.join(sub);
+            fs::create_dir(&dir).unwrap();
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+        }
         let put = |path: PathBuf, text: &str, mode: u32| {
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
             write(&path, text);
             fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
         };
@@ -1119,6 +1131,14 @@ cat "$root/$VERSION/tree/unit.toml"
         // As `install pair deploy` leaves it.
         let wants = f.home.join(".config/systemd/user/default.target.wants");
         fs::create_dir_all(&wants).unwrap();
+        for dir in [
+            ".config",
+            ".config/systemd",
+            ".config/systemd/user",
+            ".config/systemd/user/default.target.wants",
+        ] {
+            fs::set_permissions(f.home.join(dir), fs::Permissions::from_mode(0o700)).unwrap();
+        }
         for app in ["deploy", "deploy-agent"] {
             symlink("x", wants.join(format!("hgl-v3-{app}-a.service"))).unwrap();
         }
