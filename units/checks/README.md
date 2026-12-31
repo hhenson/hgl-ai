@@ -184,7 +184,7 @@ Add new rows in the unit's own `settings.tsv` (or `kit/settings.tsv`) to
 keep the change within one area.
 
 The check follows typed `settings::load_from` calls with a local record and
-literal table, named wait, count and switch descriptors, and literal keys in
+literal table, named wait, count and switch descriptors, and literal or constant keys in
 `Every::new` and `Count::new`. [Service readers](service-readers.tsv) lists
 entry points independently of the settings rows. Register indirect readers
 and ambiguous imports there or in the unit's own `service-readers.tsv`.
@@ -200,8 +200,9 @@ Adjacent tags include the content key in the path. Children inherit the
 variant suffix on the reader.
 
 Each use of a record contributes its full paths, including nested records
-in maps and lists. Resolution follows local declarations, imports, qualified
-paths and unique type names in the unit. All platform declarations count.
+in maps and lists. The check looks in each scope from the inside out.
+Local declarations and explicit imports take precedence over glob imports.
+Each platform's reader needs rows, even when imports share a name.
 Test-only modules are excluded. Rename colliding function-local readers
 if two blocks use the same name. Review type aliases, dynamic keys,
 effective defaults, refresh behavior and reasons separately.

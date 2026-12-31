@@ -162,7 +162,9 @@ document), or unresolved failure, rollback, or signed-order stall requiring
 operator action (dropping settled and healthy in-progress rolls; combining
 `--waiting` and `--stalled` behaves the same as `--stalled`, since every
 stalled item is also waiting). `restarts` in deploy status has the `hgl-ai hold clear` for each
-restart that is not done, also of a host without a report. The `hgl-ai restart` that waits
+restart that is not done, also of a host without a report. If the rules read
+fails, status shows unknown restart holds and the error. JSON has `restarts`
+set to null and the reason in `restarts_error`. The `hgl-ai restart` that waits
 for a hold which is cleared goes on waiting where the bridge of the host has answered, as the restart then
 still comes. Else it ends with an error, and `restarts` of the host shows whether one came. Restart waits for the agent's decision, which
 waits for a roll under way on that host but not for a broken unit. The operator
@@ -482,7 +484,13 @@ its default.
 Nothing is dropped while a host report is unreadable, as its versions are
 unknown. To retire a host, stop its agent, let its order finish and delete its
 `doc.deploy.host.HOST`. If its order cannot finish, delete the report and end
-the flight. Its versions and health conditions then go too.
+the flight. Its versions and health conditions then go too. Finish any restart
+before retirement. A stopped bridge can still require one after its hold clears.
+The set keeps service start evidence until outstanding orders and restarts
+settle, including stopped bridge answers set aside by `skip`. Those answers
+remain due if the report returns before `unskip`. Retirement records a sequence
+boundary that includes the host's skipped starts, even those beyond the
+saved cursor. Only later events can supply new evidence for that host.
 
 ## Host boundary
 
@@ -642,6 +650,11 @@ cannot hold them:
 
 `a/new/digests` has the `sha256sum` line of `profile`, then `HASH  BINARY`.
 `stage` is the one directory of the deploy login: mode 0700, its parents root's.
+The agent reserves `program.next`, `commit.next` and `proved.next` there.
+The Linux helper reserves `BINARY.deploy-next` beside the executable.
+Each writer removes its interrupted copy under its lock before writing again.
+Linux and Mac helpers read the last transaction of older journals and publish
+only the current transaction on install and rollback.
 
 Both services must be `Type=notify`, start `binary` itself in `ExecStart`, and
 be loaded in that manager. Slot `a` is enabled and runs, `b` is disabled and

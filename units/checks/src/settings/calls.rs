@@ -1,15 +1,23 @@
 //! Settings accessed through calls and named descriptors.
 use super::records::{Records, join};
 use super::{Readers, literal, test_only};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use syn::{Expr, visit::Visit};
+
+pub(super) struct KeyUse {
+    scope: String,
+    reader: String,
+    path: syn::Path,
+    receiver: String,
+}
 
 // Manual tables use key constants and literal lookups instead of serde.
 pub(super) struct Calls<'a> {
     pub matched: &'a mut BTreeSet<String>,
     pub scope: String,
     pub manual: &'a Readers,
-    pub constants: BTreeMap<String, String>,
+    pub pending: Vec<KeyUse>,
+    pub block: Option<usize>,
     pub records: &'a mut Records,
     pub actual: &'a mut Readers,
     pub roots: &'a mut Vec<(String, syn::Type, String)>,
@@ -21,6 +29,9 @@ impl Calls<'_> {
     }
 
     fn constant(&mut self, id: &syn::Ident, ty: &syn::Type, expr: &Expr) {
+        if let Some(key) = literal(expr) {
+            self.records.constant(&self.scope, id, key);
+        }
         if let Some(name) = setting_name(expr)
             && (descriptor(ty)
                 || (self.manual.contains_key(&format!("{}:@", self.module()))
@@ -58,16 +69,25 @@ impl Calls<'_> {
     }
 
     fn key(&mut self, reader: &str, expr: &Expr, receiver: &str) {
-        let key = match expr {
-            Expr::Path(p) => p
-                .path
-                .get_ident()
-                .and_then(|id| self.constants.get(&id.to_string()))
-                .cloned(),
-            _ => literal(expr),
-        };
-        if let Some(key) = key {
+        if let Expr::Path(p) = expr {
+            self.pending.push(KeyUse {
+                scope: self.scope.clone(),
+                reader: reader.into(),
+                path: p.path.clone(),
+                receiver: receiver.into(),
+            });
+        } else if let Some(key) = literal(expr) {
             self.record(reader, &key, receiver);
+        }
+    }
+
+    // Imports and constants can follow their uses, even in a different file.
+    pub fn finish(mut self) {
+        for usage in std::mem::take(&mut self.pending) {
+            self.scope = usage.scope;
+            for key in self.records.keys(&self.scope, &usage.path) {
+                self.record(&usage.reader, &key, &usage.receiver);
+            }
         }
     }
 
@@ -95,12 +115,36 @@ impl Calls<'_> {
         let len = self.scope.len();
         self.scope.push(sep);
         self.scope.push_str(&name.to_string());
+        let outer = self.block.take();
         visit(self);
+        self.block = outer;
         self.scope.truncate(len);
     }
 }
 
 impl<'ast> Visit<'ast> for Calls<'_> {
+    fn visit_block(&mut self, block: &'ast syn::Block) {
+        // The function body already has a scope. Keep nested imports and
+        // constant shadows from affecting calls in sibling blocks.
+        let len = self.scope.len();
+        let body = self.block.is_none();
+        let number = self.block.get_or_insert(0);
+        if !body
+            && block
+                .stmts
+                .iter()
+                .any(|s| matches!(s, syn::Stmt::Item(syn::Item::Use(_) | syn::Item::Const(_))))
+        {
+            *number += 1;
+            self.scope.push_str(&format!("#block{number}"));
+        }
+        syn::visit::visit_block(self, block);
+        self.scope.truncate(len);
+        if body {
+            self.block = None;
+        }
+    }
+
     fn visit_local(&mut self, local: &'ast syn::Local) {
         if let syn::Pat::Type(pat) = &local.pat
             && let Some(init) = &local.init
@@ -136,11 +180,7 @@ impl<'ast> Visit<'ast> for Calls<'_> {
             Item::Enum(e) if !test_only(&e.attrs) => self.records.add(&self.scope, &e.ident, item),
             Item::Use(u) if !test_only(&u.attrs) => self.records.import(&self.scope, &u.tree),
             Item::Mod(m) if !test_only(&m.attrs) => {
-                if let Some((_, items)) = &m.content {
-                    let outer = std::mem::replace(&mut self.constants, constants(items));
-                    self.enter('/', &m.ident, |v| syn::visit::visit_item_mod(v, m));
-                    self.constants = outer;
-                }
+                self.enter('/', &m.ident, |v| syn::visit::visit_item_mod(v, m));
             }
             Item::Fn(f) if !test_only(&f.attrs) => {
                 self.enter('#', &f.sig.ident, |v| syn::visit::visit_item_fn(v, f))
@@ -266,19 +306,4 @@ fn descriptor(ty: &syn::Type) -> bool {
     ["Wait", "Count", "Switch"]
         .iter()
         .any(|name| t.path.is_ident(*name))
-}
-
-pub(super) fn constants(items: &[syn::Item]) -> BTreeMap<String, String> {
-    items
-        .iter()
-        .filter_map(|item| {
-            if let syn::Item::Const(c) = item
-                && !test_only(&c.attrs)
-            {
-                Some((c.ident.to_string(), literal(&c.expr)?))
-            } else {
-                None
-            }
-        })
-        .collect()
 }

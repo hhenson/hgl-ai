@@ -2137,6 +2137,8 @@ seat-codex	keep_transcripts	14d	service	file	move: service policy #7635	seat-cod
 seat-codex	login_timeout	900s	service	file	move: service policy #7635	seat-codex/codex/mod:Settings
 seat-codex	logins	account configuration directory	service	file	keys: login or signing material	seat-codex/codex/mod:Settings
 seat-codex	max_line	16777216	service	file	move: service policy #7635	seat-codex/codex/mod:Settings
+seat-codex	max_prompt	16777216 bytes	service	file	move: prompt byte limit #7635	seat-codex/codex/mod:Settings
+seat-codex	max_prompt_chars	1048576 Unicode scalar values	service	file	move: prompt character limit #7635	seat-codex/codex/mod:Settings
 seat-codex	program	codex on PATH	service	file	rights: trusted code or destination	seat-codex/codex/mod:Settings
 seat-codex	usage_timeout	120s	service	file	move: service policy #7635	seat-codex/codex/mod:Settings
 slack	answer_seconds	15	service	no	move: service policy #7627	slack/settings:Slack
@@ -2398,6 +2400,7 @@ tree	retire.TOLD_BYTES	64 << 10	constant	no	move: operating limit #7630	tree/ret
 tree	slug.SLUG_MAX	40	constant	no	move: operating limit #7630	tree/slug:SLUG_MAX
 tree	stale_after	3d	service	file	move: service policy #7630	tree/command:Settings
 tree	work_root	required	service	file	rights: local account or filesystem access	tree/command:Settings
+usage	done_cache_bytes	900000 (0 disables caching)	service	no	move: cache budget #7631	usage/program:Settings
 usage	hub	required	service	no	hub: bootstrap address and credential	usage/program:Settings
 usage	program.MAX_SEAT_DAYS	366	constant	no	rights: input or resource ceiling	usage/program:MAX_SEAT_DAYS
 usage	record.MAX_UNPARSED	20	constant	no	move: operating limit #7631	usage/record:MAX_UNPARSED
@@ -2409,6 +2412,7 @@ usage	rollup.MAX_PUBLIC_BYTES	900_000	constant	no	rights: input or resource ceil
 usage	rollup.MAX_ROLE_LEN	32	constant	no	rights: input or resource ceiling	usage/rollup:MAX_ROLE_LEN
 usage	seat.MODEL_CHARS	128	constant	no	move: operating limit #7631	usage/seat:MODEL_CHARS
 usage	seat_days	92	service	no	move: service policy #7631	usage/program:Settings
+usage	spent_retry_s	30	service	no	move: delivery and watch retry interval #7631	usage/program:Settings
 usage	way.WAIT	Duration::minutes(5)	constant	no	move: operating limit #7631	usage/way:WAIT
 watcher	disk.LARGEST	5	constant	no	move: operating limit #7632	watcher/disk:LARGEST
 watcher	heartbeat.REOPEN_AFTER	TimeDelta::seconds(30)	constant	no	move: operating limit #7632	watcher/heartbeat:REOPEN_AFTER

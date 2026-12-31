@@ -96,6 +96,16 @@ fn discover(head: &dyn Source, paths: &[String], out: &mut Report) -> Result<Rea
     }
     // Follow out-of-line test modules even when their files sort before the parent.
     let tests = crate::test_code::test_only_modules(&files);
+    let mut calls = Calls {
+        matched: &mut matched,
+        scope: String::new(),
+        manual: &manual,
+        pending: Vec::new(),
+        block: None,
+        records: &mut records,
+        actual: &mut actual,
+        roots: &mut roots,
+    };
     for (path, text) in files {
         if tests.contains(&path) {
             continue;
@@ -105,7 +115,7 @@ fn discover(head: &dyn Source, paths: &[String], out: &mut Report) -> Result<Rea
             .unwrap_or(&path)
             .trim_end_matches(".rs")
             .replacen("/src/", "/", 1);
-        if !crate::rust_source::re!(r"\b(struct|enum|Every|Count|Switch|Wait|load_from)\b")
+        if !crate::rust_source::re!(r"\b(struct|enum|Every|Count|Switch|Wait|load_from|const)\b")
             .is_match(&text)
             && !manual.keys().any(|r| {
                 r.starts_with(&format!("{module}:@")) || r.starts_with(&format!("{module}/"))
@@ -127,17 +137,10 @@ fn discover(head: &dyn Source, paths: &[String], out: &mut Report) -> Result<Rea
         if test_only(&file.attrs) {
             continue;
         }
-        Calls {
-            matched: &mut matched,
-            scope: module,
-            manual: &manual,
-            constants: calls::constants(&file.items),
-            records: &mut records,
-            actual: &mut actual,
-            roots: &mut roots,
-        }
-        .visit_file(&file);
+        calls.scope = module;
+        calls.visit_file(&file);
     }
+    calls.finish();
     let mut resolved = BTreeSet::new();
     for (path, line, reader, prefix) in explicit {
         if reader.contains(":@") {
@@ -151,8 +154,8 @@ fn discover(head: &dyn Source, paths: &[String], out: &mut Report) -> Result<Rea
         out.push(Finding::new(RULE, path, format!("unresolved service reader {reader}")).at(line));
     }
     for (scope, ty, mut prefix) in roots {
-        if let Some(id) = records.resolve(&scope, &ty, &mut prefix) {
-            resolved.insert((id, prefix));
+        for id in records.resolve(&scope, &ty, &mut prefix) {
+            resolved.insert((id, prefix.clone()));
         }
     }
     for (reader, prefix) in resolved {
@@ -828,5 +831,126 @@ mod tests {
         );
         assert_eq!(result.len(), 1);
         assert!(result[0].message.contains("Input field visible"));
+    }
+
+    #[test]
+    fn local_module_precedes_glob_and_inner_import_precedes_outer_record() {
+        let result = registered(
+            "demo/main/service:Root\t-",
+            r#"
+            mod worker { pub struct Worker { parent: bool } }
+            mod wire { pub struct Settings { imported: bool } }
+            mod service {
+                use super::*;
+                mod worker { pub struct Worker { child: bool } }
+                struct Root { #[serde(flatten)] worker: worker::Worker }
+                struct Settings { outer: u32 }
+                fn load() {
+                    use crate::wire::Settings;
+                    settings::load_from::<Settings>(file,"demo");
+                }
+            }
+        "#,
+            "",
+        );
+        assert_eq!(result.len(), 2);
+        for key in ["child", "imported"] {
+            assert!(
+                result
+                    .iter()
+                    .any(|f| f.message.contains(&format!("field {key} "))),
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn platform_imports_require_both_readers() {
+        let source = r#"
+            mod unix { pub struct Config { socket: String } }
+            mod windows { pub struct Config { pipe: String } }
+            #[cfg(unix)] use crate::unix::Config;
+            #[cfg(windows)] use crate::windows::Config;
+            struct Settings { #[serde(flatten)] config: Config }
+        "#;
+        let socket = ROW
+            .replace("poll_ms", "socket")
+            .replace("main:Settings", "main/unix:Config");
+        let pipe = ROW
+            .replace("poll_ms", "pipe")
+            .replace("main:Settings", "main/windows:Config");
+        let result = findings(source, &socket);
+        assert_eq!(result.len(), 1);
+        assert!(
+            result[0]
+                .message
+                .contains("main/windows:Config field pipe ")
+        );
+        let complete = format!("{socket}\n{pipe}");
+        assert!(findings(source, &complete).is_empty());
+        let roots = "demo/main:Settings\t-\ndemo/main/unix:Config\t-\ndemo/main/windows:Config\t-";
+        assert!(registered(roots, source, &complete).is_empty());
+    }
+
+    #[test]
+    fn key_imports_can_refer_to_a_later_file() {
+        let head = Mem::new([
+            (
+                "units/demo/src/main.rs",
+                r#"
+                mod names;
+                use crate::names::INTERVAL as KEY;
+                fn load() { Every::new(file, KEY, 1, 5); }
+            "#,
+            ),
+            (
+                "units/demo/src/names.rs",
+                r#"pub const INTERVAL: &str = "refresh";"#,
+            ),
+        ]);
+        let mut out = Report::new("units");
+        check(&head, &head.paths().unwrap(), &mut out).unwrap();
+        assert_eq!(out.findings().len(), 1);
+        assert!(
+            out.findings()[0]
+                .message
+                .contains("main:Every field refresh ")
+        );
+    }
+
+    #[test]
+    fn inline_key_imports_and_local_shadows_follow_scope() {
+        let result = registered(
+            "",
+            r#"
+            mod inner {
+                use super::KEY;
+                fn load() {
+                    { const KEY: &str = "nested"; Count::new(file,KEY,1,5); }
+                    Every::new(file,KEY,1,5);
+                }
+                fn local() { const KEY:&str="local"; Count::new(file,KEY,1,5); }
+            }
+            mod own {
+                use super::*;
+                const KEY:&str="own";
+                fn load() { Every::new(file,KEY,1,5); }
+            }
+            const KEY:&str="retry";
+        "#,
+            "",
+        );
+        for expected in [
+            "inner:Every field retry ",
+            "inner:Count field local ",
+            "inner:Count field nested ",
+            "own:Every field own ",
+        ] {
+            assert!(
+                result.iter().any(|f| f.message.contains(expected)),
+                "{expected}"
+            );
+        }
+        assert_eq!(result.len(), 4);
     }
 }

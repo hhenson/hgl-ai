@@ -24,7 +24,7 @@ fn exited(code: i32) -> StepRun {
 /// The line that closes the output of a test that gives no reason.
 fn closing(before: usize, part: std::ops::Range<usize>) -> String {
     format!(
-        "[no reason found; lines before these {before}; left out: warnings 0; \
+        "[no reason found; lines before these {before}; parser 1; left out: warnings 0; \
          output: `hgl-ai test log RUN --step suite --bytes {}-{}`]",
         part.start, part.end
     )
