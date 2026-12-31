@@ -183,11 +183,19 @@ impl Io for Played {
         })
     }
 
+    fn times(&self, _: &Path) -> Result<[SystemTime; 2]> {
+        let at = |said| started(said).unwrap();
+        Ok([
+            at("Fri 2026-12-18 07:00:00.000000 UTC"),
+            at("Fri 2026-12-18 07:00:01.000000 UTC"),
+        ])
+    }
+
     fn health(&self, _: &Host, _: &Path) -> Result<Output> {
         panic!("a service answers over the hub")
     }
 
-    fn confined(&self, _: &Host, _: &Path) -> Result<bool> {
+    fn confined(&self, _: &Host, _: &Path, _: &[PathBuf]) -> Result<bool> {
         panic!("no turn starts a service")
     }
 
@@ -660,6 +668,7 @@ fn a_release_is_repeated_only_to_end_its_own_move() {
     host.go(Side::Slot, Some(NEW)).unwrap();
     let again = |release| host.go(Side::Slot, Some(release)).unwrap_err().to_string();
     assert!(again(NEW).contains("runs as a pair already"));
+    assert!(again(NEW).contains("override roll"));
     host.control(&["enable", &single("lander")], None).unwrap();
     let why = again(OLD);
     let ends = format!("is not over, and it has {NEW}, not {OLD}");

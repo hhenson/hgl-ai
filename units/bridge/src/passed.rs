@@ -353,6 +353,9 @@ pub(super) fn held_back(
     if state.invalid {
         return Some(UNREAD.into());
     }
+    if let Some(why) = state.places.bars(&cfg.name) {
+        return Some(why);
+    }
     if let Some(hold) = state.holding(cfg, task) {
         return Some(format!("held by hold {} ({})", hold.id, hold.reason));
     }
@@ -442,7 +445,8 @@ impl Bridge {
                     return seat.desk.why(&msg.env.id);
                 }
                 let task = dispatch::task(msg);
-                held_back(state, &seat.cfg, &task, now).or_else(|| {
+                let own = held_back(state, &seat.cfg, &task, now);
+                own.or_else(|| seat.barred(state)).or_else(|| {
                     // A hold can cover the note's topic alone. Its binding is the seat's.
                     let topic = topics::name(name, msg).ok()??;
                     let cfg = SeatConfig {

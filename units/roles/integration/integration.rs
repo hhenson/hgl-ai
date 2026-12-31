@@ -14,6 +14,8 @@ use std::{
 hgl_ai_kit::command_player_test!();
 #[path = "ask/mod.rs"]
 mod ask;
+#[path = "author_build/mod.rs"]
+mod author_build;
 #[path = "busy/mod.rs"]
 mod busy;
 #[path = "close/mod.rs"]

@@ -107,6 +107,12 @@ fn outlived(value: &Value, seq: u64) -> Option<u64> {
         .flatten()
 }
 
+/// Whether the topic's binding in force is of the place that `row` binds the seat to.
+fn bound_as(value: &Value, row: &Value) -> bool {
+    let bound = bindings::in_force(value);
+    bound.is_some_and(|bound| place::same(bound, row))
+}
+
 /// Bind the topic as the control seat's row has it now. None: it is so already.
 /// `life`: the task's, where it is known. A cleared topic starts a later one anew.
 /// `cut`: what became of the turn that the document shows, whose bridge is gone.
@@ -122,13 +128,7 @@ fn follow(
     let row = &cfg.binding;
     let later = life.filter(|life| Some(*life) > value["life"].as_u64());
     let again = later.is_some() && value["cleared"] == true;
-    if later.is_none()
-        && let Some(bound) = bindings::in_force(value)
-        && ["host", "account", "model"]
-            .iter()
-            .all(|k| bound[*k] == row[*k])
-        && value.get("turn").is_none()
-    {
+    if later.is_none() && bound_as(value, row) && value.get("turn").is_none() {
         return Ok(None);
     }
     let mut next = if value.is_null() {
@@ -158,11 +158,7 @@ fn follow(
         next["before"] = json!({"seq":value["ended"]["seq"],
             "revision":value["cleared_by"]["revision"]});
         bindings::reopen(&mut next)?;
-    } else if let Some(bound) = bindings::in_force(&next)
-        && ["host", "account", "model"]
-            .iter()
-            .all(|k| bound[*k] == row[*k])
-    {
+    } else if bound_as(&next, row) {
         return Ok(Some(next));
     }
     let mut binding = json!({"number":bindings::next_number(&next),"host":row["host"],
@@ -392,13 +388,14 @@ impl SeatRt {
     }
 
     /// Write the ends that are kept, and open again, as at the start, the topics whose
-    /// documents could not be read. An end is tried whatever became of its topic since.
+    /// documents could not be read. An end is tried whatever became of its topic since, and
+    /// also where the seat is to be let go: that waits for it.
     pub(super) async fn reopen_topics(&mut self, bus: &Bus) -> Result<()> {
-        if self.retiring {
-            return Ok(());
-        }
         for name in self.ends.keys().cloned().collect::<Vec<_>>() {
             self.end_topic(bus, &name, true).await?;
+        }
+        if self.retiring {
+            return Ok(());
         }
         let mut rules = None;
         for name in self.unread.keys().cloned().collect::<Vec<_>>() {
@@ -873,8 +870,8 @@ impl SeatRt {
         };
         job.tree = held.tree.clone();
         let asked = Some((parent.name.as_str(), &parent.value));
-        let rules = state.revision;
-        let begun = work::begin(bus, &doc, &mut job, Some(&msg), rules, asked, &admission).await?;
+        let basis = state.basis(&self.cfg.name);
+        let begun = work::begin(bus, &doc, &mut job, Some(&msg), basis, asked, &admission).await?;
         drop((held, parent));
         self.settle_claim(bus, &doc).await?;
         match begun {
@@ -890,6 +887,7 @@ impl SeatRt {
                 run.topic = Some(doc);
                 run.claims = claims;
                 self.running = Some(run);
+                self.desk.started(&self.cfg.binding);
                 Ok(Taken::Started)
             }
         }
@@ -914,20 +912,31 @@ impl SeatRt {
             if self.unread.contains_key(&name) {
                 continue;
             }
-            let Some(value) = self.read_topic(bus, &name, &doc).await? else {
+            let due = |value: &Value| {
+                let closing = value.get("closing");
+                closing.is_some_and(|c| work::close_due(c, now, state.tuning.close_again()))
+                    && value.get("turn").is_none()
+                    && value.get("ended").is_none()
+                    && value["cleared"] != true
+            };
+            let Some(mut value) = self.read_topic(bus, &name, &doc).await? else {
                 continue;
             };
-            let Some(closing) = value.get("closing") else {
-                continue;
-            };
-            if value.get("turn").is_some()
-                || value.get("ended").is_some()
-                || value["cleared"] == true
-                || !work::close_due(closing, now, state.tuning.close_again())
-            {
+            if !due(&value) {
                 continue;
             }
             let topic = seat::parts(&name)?;
+            // The seat has moved since, and no other note takes the topic along: those
+            // wait for this close.
+            if !bound_as(&value, &self.cfg.binding) {
+                let rules = bus.hub.doc_get(RULES).await?.context("no rules")?;
+                self.follow(bus, &doc, &topic, &rules, None).await?;
+                match self.read_topic(bus, &name, &doc).await? {
+                    Some(followed) if due(&followed) => value = followed,
+                    _ => continue,
+                }
+            }
+            let closing = &value["closing"];
             let cfg = match work::config(&name, &value, &state.rules, Some(&self.cfg)) {
                 Ok(cfg) => cfg,
                 Err(error) => {
@@ -968,7 +977,7 @@ impl SeatRt {
                     &doc,
                     &mut job,
                     None,
-                    state.revision,
+                    state.basis(&self.cfg.name),
                     None,
                     &Default::default()
                 )
@@ -981,6 +990,7 @@ impl SeatRt {
                 run.topic = Some(doc);
                 run.claims = seat::task_tree(&task, &opts.host);
                 self.running = Some(run);
+                self.desk.started(&self.cfg.binding);
                 return Ok(true);
             }
         }
@@ -994,6 +1004,7 @@ impl SeatRt {
         out: TurnOut,
     ) -> Result<()> {
         self.activity.turn_ended(bus.hub.clock().now());
+        self.desk.running = None;
         let doc = run.topic.clone().context("no topic")?;
         let name = seat::name_of(&doc.lock().await.name).to_owned();
         self.ends.insert(name.clone(), (run, out));
@@ -1008,6 +1019,7 @@ impl SeatRt {
         let Some((run, out)) = self.ends.get(name) else {
             return Ok(());
         };
+        self.desk.running = None;
         let doc = run.topic.clone().context("no topic")?;
         let ended = match work::finish(bus, &doc, &run.id, out, true).await {
             // The end that the document has instead is out before the note goes.
