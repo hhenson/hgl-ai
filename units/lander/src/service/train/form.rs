@@ -986,7 +986,7 @@ impl Lander {
                 .iter()
                 .find(|a| a.request == member.request)
                 .context("failed member left")?;
-            let why = format!("{failure}: {}", failure.told(&record));
+            let why = plan::TrainFailure::told(&[(&failure, record)], ask, "");
             let (through, _) = self.train_tail(contributing, through).await?;
             ensure!(
                 contributing.iter().all(|c| c.view.through <= through),
