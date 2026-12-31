@@ -2234,7 +2234,7 @@
         "stale_after": {
           "type": "string",
           "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
-          "description": "v2's [limits] stale_after (crates/config/src/lib.rs, Limits): a task tree unused this long is stale. v2's value: 3d."
+          "description": "Retired. Accepted for older documents. Use tree.stale_after by host."
         },
         "turn_timeout": {
           "type": "string",
@@ -3867,7 +3867,7 @@
     },
     "lander": {
       "type": "object",
-      "description": "Added (hgl-ai#6694): figures of the lander by repository, that replace those of its host's file. One is set by `lander.<figure>.<repo>`. Only the owner's channel, after a tap, and the operator set it.",
+      "description": "Operating settings that override the host file. The figures object applies to the whole service. Set a repository override with lander.<field>.<repo>, such as lander.batch.demo. Only the owner's channel, after a tap, and the operator set it.",
       "properties": {
         "review_wait": {
           "type": "object",
@@ -3885,52 +3885,47 @@
         },
         "figures": {
           "type": "object",
-          "description": "By repository. Use the existing batch and review_wait maps for those figures.",
-          "additionalProperties": {
-            "type": "object",
-            "properties": {
-              "lease_seconds": {"type": "integer", "minimum": 1, "maximum": 4294967295},
-              "lease_refreshes": {"type": "integer", "minimum": 2, "maximum": 4294967295},
-              "lease_retries": {"type": "integer", "minimum": 0, "maximum": 4294967295},
-              "refusal_retry_seconds": {"type": "integer", "minimum": 1, "maximum": 4294967295},
-              "retry_seconds": {"type": "integer", "minimum": 1, "maximum": 4294967295},
-              "recheck_seconds": {"type": "integer", "minimum": 1, "maximum": 4294967295},
-              "ask_seconds": {"type": "integer", "minimum": 1, "maximum": 4294967295},
-              "gates_ahead": {"type": "integer", "minimum": 1, "maximum": 4294967295},
-              "trains": {"type": "integer", "minimum": 0, "maximum": 4294967295},
-              "recipe_min_others": {"type": "integer", "minimum": 0, "maximum": 4294967295},
-              "recipe_max_trains": {"type": "integer", "minimum": 0, "maximum": 4294967295},
-              "train_recheck_seconds": {"type": "integer", "minimum": 0, "maximum": 4294967295},
-              "red_builds": {"type": "integer", "minimum": 0, "maximum": 4294967295},
-              "stack_ahead": {"type": "integer", "minimum": 0, "maximum": 4294967295},
-              "risk_seconds": {"type": "integer", "minimum": 1, "maximum": 4294967295},
-              "git_seconds": {"type": "integer", "minimum": 1, "maximum": 4294967295},
-              "override_wait_seconds": {"type": "integer", "minimum": 1, "maximum": 299},
-              "override_judge_seconds": {"type": "integer", "minimum": 1, "maximum": 4294967295},
-              "override_late_seconds": {"type": "integer", "minimum": 60, "maximum": 4294967295},
-              "override_merge_tries": {"type": "integer", "minimum": 1, "maximum": 4294967295},
-              "page_bytes": {"type": "integer", "minimum": 1, "maximum": 1114112},
-              "decision_recovery_tries": {"type": "integer", "minimum": 1, "maximum": 4294967295},
-              "evidence_head_pages": {"type": "integer", "minimum": 1, "maximum": 4294967295},
-              "evidence_page_cache": {"type": "integer", "minimum": 0, "maximum": 4294967295},
-              "evidence_index_rows": {"type": "integer", "minimum": 2, "maximum": 2048},
-              "evidence_index_cache": {"type": "integer", "minimum": 0, "maximum": 4294967295},
-              "evidence_missing_ranges": {"type": "integer", "minimum": 1, "maximum": 4294967295},
-              "dispatch_compact_batch": {"type": "integer", "minimum": 1, "maximum": 4294967295},
-              "renew_listed_bytes": {"type": "integer", "minimum": 1, "maximum": 4294967295},
-              "renew_listed_line_chars": {"type": "integer", "minimum": 256, "maximum": 4294967295},
-              "receiver_error_chars": {"type": "integer", "minimum": 1, "maximum": 4294967295},
-              "attempts_counted": {"type": "integer", "minimum": 0, "maximum": 4294967295},
-              "attempts_reason_chars": {"type": "integer", "minimum": 0, "maximum": 4294967295},
-              "attempts_hub_percent": {"type": "integer", "minimum": 0, "maximum": 100},
-              "overdue_seconds": {"type": "integer", "minimum": 1, "maximum": 4294967295},
-              "override_request_seconds": {"type": "integer", "minimum": 1, "maximum": 4294967295},
-              "review_search_limit": {"type": "integer", "minimum": 1, "maximum": 10000000},
-              "review_value_bytes": {"type": "integer", "minimum": 16, "maximum": 16384},
-              "review_reason_bytes": {"type": "integer", "minimum": 16, "maximum": 16384},
-              "policy_id_bytes": {"type": "integer", "minimum": 16, "maximum": 16384},
-              "policy_error_bytes": {"type": "integer", "minimum": 16, "maximum": 16384}
-            }
+          "description": "One set for the whole service, including the shared train roster, evidence pages and caches, dispatch lease and override loop. Use batch, review_wait and recipe_wait for repository overrides.",
+          "properties": {
+            "lease_seconds": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+            "lease_refreshes": {"type": "integer", "minimum": 2, "maximum": 4294967295},
+            "lease_retries": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+            "refusal_retry_seconds": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+            "retry_seconds": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+            "recheck_seconds": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+            "ask_seconds": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+            "gates_ahead": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+            "trains": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+            "train_recheck_seconds": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+            "red_builds": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+            "stack_ahead": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+            "risk_seconds": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+            "git_seconds": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+            "override_wait_seconds": {"type": "integer", "minimum": 1, "maximum": 299},
+            "override_judge_seconds": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+            "override_late_seconds": {"type": "integer", "minimum": 60, "maximum": 4294967295},
+            "override_merge_tries": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+            "page_bytes": {"type": "integer", "minimum": 1, "maximum": 1114112},
+            "decision_recovery_tries": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+            "evidence_head_pages": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+            "evidence_page_cache": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+            "evidence_index_rows": {"type": "integer", "minimum": 2, "maximum": 2048},
+            "evidence_index_cache": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+            "evidence_missing_ranges": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+            "dispatch_compact_batch": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+            "renew_listed_bytes": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+            "renew_listed_line_chars": {"type": "integer", "minimum": 256, "maximum": 4294967295},
+            "receiver_error_chars": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+            "attempts_counted": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+            "attempts_reason_chars": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+            "attempts_hub_percent": {"type": "integer", "minimum": 0, "maximum": 100},
+            "overdue_seconds": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+            "override_request_seconds": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+            "review_search_limit": {"description": "Must equal the effective coordinator.review_search_limit so both judges can prove the same reviews.", "type": "integer", "minimum": 1, "maximum": 10000000},
+            "review_value_bytes": {"type": "integer", "minimum": 16, "maximum": 16384},
+            "review_reason_bytes": {"type": "integer", "minimum": 16, "maximum": 16384},
+            "policy_id_bytes": {"type": "integer", "minimum": 16, "maximum": 16384},
+            "policy_error_bytes": {"type": "integer", "minimum": 16, "maximum": 16384}
           }
         },
         "wide": {
@@ -3940,13 +3935,13 @@
             "type": "object",
             "properties": {
               "at_once": {"type": "integer", "minimum": 0, "maximum": 4294967295},
-              "hours": {"type": "string", "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]-(([01][0-9]|2[0-3]):[0-5][0-9]|24:00)$"}
+              "hours": {"description": "The start and end must differ. The interval may cross midnight.", "type": "string", "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]-(([01][0-9]|2[0-3]):[0-5][0-9]|24:00)$"}
             }
           }
         },
         "recipe_wait": {
           "type": "object",
-          "description": "By repository.",
+          "description": "By repository. Unset fields inherit the local recipe_wait entry, then the service defaults recipe_min_others and recipe_max_trains.",
           "additionalProperties": {
             "type": "object",
             "properties": {
@@ -3956,7 +3951,11 @@
           }
         },
         "gate": {"type": "object", "additionalProperties": {"type": "object", "properties": {"stop_on_failure": {"type": "boolean"}}}},
-        "hold_labels": {"type": "object", "additionalProperties": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 100}}},
+        "hold_labels": {
+          "type": "object",
+          "description": "By repository. No blank labels. An empty list is allowed only when the effective write_v5 is true. It cannot prove no-hold.",
+          "additionalProperties": {"type": "array", "items": {"type": "string", "pattern": "\\S", "minLength": 1, "maxLength": 100}}
+        },
         "write_v5": {
           "type": "object",
           "description": "Only where already authorized by the receiver.",
@@ -4029,7 +4028,7 @@
       "description": "Dispatch tuning. document_reads defaults to 64 concurrent reads. bind_seconds still needs a local value. Search and output limits never relax review requirements.",
       "properties": {
         "history_reads": {"type": "integer", "minimum": 1, "maximum": 1024},
-        "review_search_limit": {"type": "integer", "minimum": 1, "maximum": 10000000},
+        "review_search_limit": {"description": "Must equal the effective lander.figures.review_search_limit so both judges can prove the same reviews.", "type": "integer", "minimum": 1, "maximum": 10000000},
         "round_evidence_bytes": {"type": "integer", "minimum": 64, "maximum": 1200},
         "escalation_bytes": {"type": "integer", "minimum": 64, "maximum": 16384},
         "review_value_bytes": {"type": "integer", "minimum": 16, "maximum": 16384},
@@ -4045,13 +4044,11 @@
         "step_tries": {"type": "integer", "minimum": 1, "maximum": 100},
         "step_retry_seconds": {"type": "integer", "minimum": 1, "maximum": 86400},
         "step_reason_bytes": {"type": "integer", "minimum": 64, "maximum": 65536},
-        "not_run_tries": {"type": "integer", "minimum": 0, "maximum": 20},
         "failed_turn_tries": {"type": "integer", "minimum": 0, "maximum": 20},
         "accounts_look_seconds": {"type": "integer", "minimum": 1, "maximum": 3600},
         "forge_conflicts": {"type": "integer", "minimum": 0, "maximum": 1},
         "seat_repeat_s": {"type": "integer", "minimum": 0, "maximum": 86400},
         "document_reads": {"type": "integer", "minimum": 1, "maximum": 1024},
-        "not_run_wait_seconds": {"type": "integer", "minimum": 1, "maximum": 86400},
         "worker_stop_reminder_seconds": {"type": "integer", "minimum": 1, "maximum": 86400},
         "override_request_seconds": {"type": "integer", "minimum": 1, "maximum": 86400},
         "again_request_seconds": {"type": "integer", "minimum": 1, "maximum": 3600},
@@ -4155,16 +4152,15 @@
         "wake_most_minutes": {"type": "integer", "minimum": 1, "maximum": 10080},
         "wake_row_bytes": {"type": "integer", "minimum": 512, "maximum": 16384},
         "gate_speed": {
-          "type": "object",
-          "description": "Include the repository in gate speed reports.",
-          "additionalProperties": {"type": "boolean"}
+          "type": "array",
+          "description": "Ordered repositories for gate speed reports. The first is the release repository named on the freeze-lift page. Absence inherits the file list. An empty list disables reporting.",
+          "items": {"type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$"}
         },
         "gate_speed_hours": {"type": "integer", "minimum": 1, "maximum": 8760},
         "target_ms": {"type": "integer", "minimum": 1, "maximum": 4294967295},
         "digest": {
           "type": "object",
           "properties": {
-            "chars": {"type": "integer", "minimum": 1, "maximum": 4294967295},
             "questions": {"type": "integer", "minimum": 1, "maximum": 4294967295},
             "listed": {"type": "integer", "minimum": 1, "maximum": 4294967295}
           }
@@ -4172,8 +4168,6 @@
         "release": {
           "type": "object",
           "properties": {
-            "chars": {"type": "integer", "minimum": 1, "maximum": 4294967295},
-            "headlines": {"type": "integer", "minimum": 1, "maximum": 4294967295},
             "listed": {"type": "integer", "minimum": 1, "maximum": 4294967295}
           }
         }
@@ -4181,7 +4175,7 @@
     },
     "bridge": {
       "type": "object",
-      "description": "By host. Load samples must cover the history cadence and rows must fit the history. Store warning precedes failure.",
+      "description": "By host. Load samples must cover the history cadence and rows must fit the history. Read the host's store thresholds from install.client.",
       "properties": {
         "close_again_s": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 4294967295}},
         "debt_retry_s": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 4294967295}},
@@ -4224,17 +4218,7 @@
         "document_reads": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 1024}},
         "repositories_at_once": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 1024}},
         "max_in_flight": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 1024}},
-        "ready_attempts": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 1024}},
-        "hub_store": {
-          "type": "object",
-          "additionalProperties": {
-            "type": "object",
-            "properties": {
-              "warn_percent": {"type": "integer", "minimum": 1, "maximum": 99},
-              "fail_percent": {"type": "integer", "minimum": 2, "maximum": 100}
-            }
-          }
-        }
+        "ready_attempts": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 1024}}
       }
     },
     "deploy": {
@@ -4261,18 +4245,18 @@
             "missing_round_seconds": {"type": "integer", "minimum": 1, "maximum": 86400},
             "fetch_save_seconds": {"type": "integer", "minimum": 1, "maximum": 4294967295},
             "fetch_tries": {"type": "integer", "minimum": 1, "maximum": 4294967295},
-            "helper_seconds": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+            "helper_seconds": {"type": "integer", "minimum": 1, "maximum": 86400},
             "inspect_seconds": {"type": "integer", "minimum": 1, "maximum": 4294967295},
             "inspect_every_seconds": {"type": "integer", "minimum": 1, "maximum": 4294967295},
             "inspect_once_seconds": {"type": "integer", "minimum": 1, "maximum": 4294967295},
-            "ready_seconds": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+            "ready_seconds": {"type": "integer", "minimum": 1, "maximum": 86400},
             "ask_seconds": {"type": "integer", "minimum": 1, "maximum": 4294967295},
             "command_health_seconds": {"type": "integer", "minimum": 1, "maximum": 4294967295},
             "reboot_seconds": {"type": "integer", "minimum": 1, "maximum": 4294967295},
             "rights_seconds": {"type": "integer", "minimum": 1, "maximum": 4294967295},
-            "behind_seconds": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+            "behind_seconds": {"type": "integer", "minimum": 1, "maximum": 86400},
             "binary_every_seconds": {"type": "integer", "minimum": 1, "maximum": 4294967295},
-            "exit_poll_milliseconds": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+            "exit_poll_milliseconds": {"type": "integer", "minimum": 1, "maximum": 1000},
             "warn": {"type": "number", "minimum": 0, "maximum": 1},
             "pressure": {"type": "number", "minimum": 0, "maximum": 1},
             "rest": {"type": "number", "minimum": 0, "maximum": 1},
@@ -4312,7 +4296,7 @@
         },
         "client": {
           "type": "object",
-          "description": "By host. Warning precedes failure. The adaptor budget covers the installed adaptors.",
+          "description": "By host. The bridge also reads store_warn_percent and store_fail_percent here. Warning must precede failure. The adaptor budget covers the installed adaptors.",
           "additionalProperties": {
             "type": "object",
             "properties": {
@@ -4555,13 +4539,12 @@
     },
     "scheduler": {
       "type": "object",
-      "description": "Whole seconds except slot_cap (backlog count) and search_days. Refresh before expiry and send heartbeats before staleness.",
+      "description": "Whole seconds except slot_cap (backlog count) and search_days. Refresh before expiry. hb_every must be less than the effective stall_limits.scheduler_stale when set.",
       "properties": {
         "min_period": {"type": "integer", "minimum": 1, "maximum": 4294967295},
         "default_grace": {"type": "integer", "minimum": 1, "maximum": 4294967295},
         "default_not_after": {"type": "integer", "minimum": 1, "maximum": 4294967295},
         "hb_every": {"type": "integer", "minimum": 1, "maximum": 4294967295},
-        "hb_stale": {"type": "integer", "minimum": 1, "maximum": 4294967295},
         "trigger_max_age": {"type": "integer", "minimum": 1, "maximum": 4294967295},
         "lease_ttl": {"type": "integer", "minimum": 1, "maximum": 4294967295},
         "lease_refresh_every": {"type": "integer", "minimum": 1, "maximum": 4294967295},
@@ -4680,8 +4663,11 @@
         "cleanup_timeout": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 4294967295}},
         "drain_timeout": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 4294967295}},
         "keep_transcripts": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0, "maximum": 4294967295}},
-        "usage_every": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 4294967295}},
-        "renew_before": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 14400}}
+        "renew_before": {
+          "type": "object",
+          "description": "The adaptor uses the effective bridge.usage_every_s of its host. Require at least that interval plus the effective usage_timeout plus 300 seconds, and at most four hours.",
+          "additionalProperties": {"type": "integer", "minimum": 302, "maximum": 14400}
+        }
       }
     },
     "seat_codex": {

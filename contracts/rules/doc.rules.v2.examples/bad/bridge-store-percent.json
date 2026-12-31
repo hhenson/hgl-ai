@@ -1,9 +1,0 @@
-{
-  "bridge": {
-    "hub_store": {
-      "build-a": {
-        "fail_percent": 101
-      }
-    }
-  }
-}

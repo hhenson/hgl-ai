@@ -41,15 +41,14 @@
       "demo": true
     },
     "figures": {
-      "demo": {
-        "review_search_limit": 100000
-      }
+      "review_search_limit": 100000
     }
   },
   "notifier": {
-    "gate_speed": {
-      "demo": true
-    },
+    "gate_speed": [
+      "demo",
+      "tools"
+    ],
     "keep_days": 30
   },
   "owner": {
@@ -59,6 +58,11 @@
     "prepare": {
       "demo": {
         "every_days": 30
+      }
+    },
+    "intake": {
+      "demo": {
+        "from": "2026-12-25T00:00:00Z"
       }
     }
   },

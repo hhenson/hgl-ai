@@ -64,12 +64,6 @@
   "bridge": {
     "load_every_s": {
       "build-a": 1
-    },
-    "hub_store": {
-      "build-a": {
-        "warn_percent": 60,
-        "fail_percent": 85
-      }
     }
   },
   "tree": {
@@ -110,7 +104,9 @@
       "build-a": {
         "pair": {
           "wait_seconds": 120
-        }
+        },
+        "store_warn_percent": 60,
+        "store_fail_percent": 85
       }
     }
   }
