@@ -25,6 +25,7 @@ impl Lane {
         let task = task_of(place);
         let mut fenced = self.fences.held.lock().unwrap();
         while !fenced.insert(task.clone()) {
+            let _idle = crate::service::suspend_budget();
             fenced = self.fences.released.wait(fenced).unwrap();
         }
         Fence {
