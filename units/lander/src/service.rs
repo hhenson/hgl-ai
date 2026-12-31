@@ -168,6 +168,8 @@ struct Lane {
     asked: plan::Asked,
     /// The last status of each ask.
     told: BTreeMap<String, Value>,
+    /// Unchanged stale evidence and when it first blocked each ask.
+    stale: BTreeMap<String, (String, Time)>,
     /// Loaded again after an error.
     visits: Option<Visits>,
     /// Why the last attempt of an ask had no proof of the risk.
@@ -240,6 +242,7 @@ impl Lane {
             mark: None,
             asked: BTreeMap::new(),
             told: BTreeMap::new(),
+            stale: BTreeMap::new(),
             visits: None,
             unproven: BTreeMap::new(),
             stuck: None,

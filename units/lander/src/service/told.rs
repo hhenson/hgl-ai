@@ -147,3 +147,80 @@ pub(super) fn rebuilt(lines: &[String]) -> Check {
          it again, or merge",
     )
 }
+
+impl Lane {
+    /// A repeat of the same evidence cannot cure a rejected request or
+    /// receipt. Ordinary waits for a turn, gate or train have no deadline here.
+    pub(super) fn stale_evidence(&mut self, now: Time, limit: u32) -> Option<String> {
+        self.stale.retain(|id, _| self.told.contains_key(id));
+        let mut alarm = None;
+        for (id, body) in &self.told {
+            let reason = body["lines"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|line| line["status"] == "missing")
+                .filter_map(|line| line["record"].as_str())
+                .find(|why| {
+                    why.contains("present visit")
+                        || why.contains("this visit is proved only")
+                        || why.contains("not asked for after the designer's read")
+                        || why.contains("hub storage time unavailable")
+                        || why.contains("the rules name no single designer")
+                        || why.contains("the designer by the rules of now")
+                });
+            let ("not_ready", Some(why)) = (body["outcome"].as_str().unwrap_or_default(), reason)
+            else {
+                self.stale.remove(id);
+                continue;
+            };
+            let row = self
+                .stale
+                .entry(id.clone())
+                .or_insert_with(|| (why.into(), now));
+            if row.0 != why {
+                *row = (why.into(), now);
+            }
+            if now - row.1 >= seconds(limit) {
+                alarm.get_or_insert_with(|| {
+                    format!(
+                        "{}#{} not_ready for at least {limit}s: {why}",
+                        self.repo, body["pr"]
+                    )
+                });
+            }
+        }
+        alarm
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_evidence_warns_only_while_the_same_reason_persists() {
+        let mut lane = Lane::new("demo".into());
+        let at = |s| Time::from_timestamp(s, 0).unwrap();
+        let status = |reason: &str| {
+            json!({"pr":12,"outcome":"not_ready",
+            "lines":[{"status":"missing","record":reason}]})
+        };
+        let stale = status(&crate::evidence::earlier(17));
+        lane.told.insert("ask".into(), stale.clone());
+        assert_eq!(lane.stale_evidence(at(0), 30), None);
+        assert_eq!(lane.stale_evidence(at(29), 30), None);
+        let warning = lane.stale_evidence(at(30), 30).unwrap();
+        assert!(warning.contains("demo#12") && warning.contains("EVT 17"));
+        lane.told
+            .insert("ask".into(), status(&crate::evidence::earlier(22)));
+        assert_eq!(lane.stale_evidence(at(31), 30), None);
+        lane.told.insert("ask".into(), status("waiting for gate"));
+        assert_eq!(lane.stale_evidence(at(100), 30), None);
+        lane.told.insert("ask".into(), stale);
+        assert_eq!(lane.stale_evidence(at(200), 30), None);
+        lane.told.clear();
+        assert_eq!(lane.stale_evidence(at(300), 30), None);
+        assert!(lane.stale.is_empty());
+    }
+}
