@@ -462,11 +462,17 @@ pub(super) async fn sweep_readers(
     bus: &Bus,
     data: &std::path::Path,
     file: Option<&std::path::Path>,
+    mut stop: tokio::sync::watch::Receiver<()>,
 ) {
     let clock = bus.hub.clock();
     let mut limit = tuning::Sweep::default().per_minute;
     loop {
-        match bus.hub.note_readers().await {
+        let listed = tokio::select! {
+            biased;
+            _ = stop.changed() => return,
+            listed = bus.hub.note_readers() => listed,
+        };
+        match listed {
             Ok(readers) => {
                 let mut readers = readers.into_iter().peekable();
                 while readers.peek().is_some() {
@@ -479,17 +485,23 @@ pub(super) async fn sweep_readers(
                             }
                         }
                     }
-                    sweep_batch(bus, data, readers.by_ref().take(limit.get())).await;
+                    sweep_batch(bus, data, readers.by_ref().take(limit.get()), &stop).await;
                     if readers.peek().is_some() {
-                        clock
-                            .until(clock.now() + chrono::Duration::minutes(1))
-                            .await;
+                        tokio::select! {
+                            biased;
+                            _ = stop.changed() => return,
+                            () = clock.until(clock.now() + chrono::Duration::minutes(1)) => {}
+                        }
                     }
                 }
             }
             Err(error) => tracing::warn!(%error, "could not list note readers for the sweep"),
         }
-        clock.until(clock.now() + chrono::Duration::days(1)).await;
+        tokio::select! {
+            biased;
+            _ = stop.changed() => return,
+            () = clock.until(clock.now() + chrono::Duration::days(1)) => {}
+        }
     }
 }
 
@@ -497,8 +509,12 @@ async fn sweep_batch(
     bus: &Bus,
     data: &std::path::Path,
     readers: impl IntoIterator<Item = (String, Vec<String>)>,
+    stop: &tokio::sync::watch::Receiver<()>,
 ) {
     for (reader, filters) in readers {
+        if stop.has_changed().is_err() {
+            break;
+        }
         let Some(parts) = reader_seat(&reader, &filters) else {
             continue;
         };
@@ -514,20 +530,22 @@ async fn sweep_reader(bus: &Bus, data: &std::path::Path, parts: &Seat, reader: &
     let Some(_lock) = lock::alone(data, &seat::lock(parts)?)? else {
         return Ok(());
     };
+    let mut empty_only = true;
     if let Some(doc) = bus.hub.doc_get(&seat::document(&name)).await? {
         seat::check(bus, &name, Some(doc.revision), &doc.value)?;
-        let kept = if seat::is_bound(&name) {
-            bindings::host(&doc.value) == Some(host) && !drained(&doc.value)
-        } else {
-            doc.value["serving"] == host
-        };
-        if kept {
+        if seat::is_bound(&name) {
+            let assigned = bindings::host(&doc.value);
+            if assigned == Some(host) && !drained(&doc.value) {
+                return Ok(());
+            }
+            empty_only = !(drained(&doc.value) || assigned.is_some_and(|owner| owner != host));
+        } else if doc.value["serving"] == host {
             return Ok(());
         }
     }
     if bus
         .hub
-        .retire_note_reader(reader, RETIRE_AFTER, false)
+        .retire_note_reader(reader, RETIRE_AFTER, empty_only)
         .await?
     {
         tracing::info!(seat = name, reader, "retired a note reader");
@@ -2488,6 +2506,19 @@ mod tests {
                 .await
                 .unwrap(),
         );
+        drop(
+            bus.hub
+                .control_inbox("control-missing", "missing")
+                .await
+                .unwrap(),
+        );
+        sender
+            .send_note(
+                "missing",
+                Draft::new("note.assign", json!({"text":"wait"})).id("control-wait"),
+            )
+            .await
+            .unwrap();
         let seat = seat::parts(&names[0]).unwrap();
         sender
             .send_note_to(
@@ -2499,7 +2530,14 @@ mod tests {
         clock.advance(chrono::Duration::days(3));
         let lock_name = seat::lock(&seat::parts(&names[3]).unwrap()).unwrap();
         let sibling = lock::alone(data.path(), &lock_name).unwrap().unwrap();
-        sweep_batch(&bus, data.path(), bus.hub.note_readers().await.unwrap()).await;
+        let (_stop, stopped) = tokio::sync::watch::channel(());
+        sweep_batch(
+            &bus,
+            data.path(),
+            bus.hub.note_readers().await.unwrap(),
+            &stopped,
+        )
+        .await;
         clock.advance(chrono::Duration::from_std(RETIRE_AFTER).unwrap());
         let present = |readers: Vec<(String, Vec<String>)>| {
             readers
@@ -2512,7 +2550,8 @@ mod tests {
             [
                 durable(&names[0]),
                 durable(&names[3]),
-                "another-reader".into()
+                "another-reader".into(),
+                "control-missing".into()
             ]
             .into_iter()
             .collect()
@@ -2535,13 +2574,23 @@ mod tests {
         clock.advance(chrono::Duration::from_std(RETIRE_AFTER).unwrap());
         assert!(present(bus.hub.note_readers().await.unwrap()).contains(&durable(resumed)));
         drop(sibling);
-        sweep_batch(&bus, data.path(), bus.hub.note_readers().await.unwrap()).await;
+        sweep_batch(
+            &bus,
+            data.path(),
+            bus.hub.note_readers().await.unwrap(),
+            &stopped,
+        )
+        .await;
         clock.advance(chrono::Duration::from_std(RETIRE_AFTER).unwrap());
         assert_eq!(
             present(bus.hub.note_readers().await.unwrap()),
-            [durable(&names[0]), "another-reader".into()]
-                .into_iter()
-                .collect()
+            [
+                durable(&names[0]),
+                "another-reader".into(),
+                "control-missing".into()
+            ]
+            .into_iter()
+            .collect()
         );
         let mut inbox = bus
             .hub
@@ -2612,7 +2661,8 @@ mod tests {
             let parts = seat::parts(&name).unwrap();
             drop(bus.hub.note_inbox(&durable(&name), &parts).await.unwrap());
         }
-        let sweep = sweep_readers(&bus, dir.path(), Some(&file));
+        let (_stop, stopped) = tokio::sync::watch::channel(());
+        let sweep = sweep_readers(&bus, dir.path(), Some(&file), stopped);
         tokio::pin!(sweep);
         assert!(futures::poll!(&mut sweep).is_pending());
         clock.advance(chrono::Duration::seconds(59));
@@ -2623,6 +2673,57 @@ mod tests {
         assert!(futures::poll!(&mut sweep).is_pending());
         clock.advance(chrono::Duration::from_std(RETIRE_AFTER).unwrap());
         assert!(bus.hub.note_readers().await.unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_worker_retires_its_reader_when_it_drains_or_moves() {
+        let p = kit::testing::player::Player::new(&["../../contracts".into()]).unwrap();
+        let clock = p.clock.clone();
+        let bus = bus_of(p);
+        let dir = tempfile::tempdir().unwrap();
+        let opts: Options = serde_json::from_value(json!({
+            "host":"one","roles":"roles","data_dir":dir.path()
+        }))
+        .unwrap();
+        let rules = json!({"models":{"model-a":{"family":"gpt"}},
+            "accounts":{"login":{"host":"one","runtime":"codex"}}});
+        for (issue, clears) in [(12, true), (13, false)] {
+            let name = format!("worker.impl.demo.{issue}");
+            let key = seat::document(&name);
+            let parts = seat::parts(&name).unwrap();
+            let mut record = json!({"seat":parts,"repo":"demo","issue":issue,
+                "bindings":[{"number":1,"host":"one","account":"login","model":"model-a"}]});
+            let rev = bus.hub.doc_create(&key, record.clone()).await.unwrap();
+            let mut worker = Bound::open(&bus, &name, record.clone(), rev);
+            worker.take(&bus, &opts, &rules).await.unwrap();
+            assert!(worker.serves("one"));
+            if clears {
+                record["cleared_by"] = json!({"revision":rev.0});
+                bus.hub.doc_update(&key, record, rev).await.unwrap();
+                worker.look(&bus).await.unwrap();
+                worker.close_drained(&bus, 1).await.unwrap();
+                assert!(drained(
+                    &bus.hub.doc_get(&key).await.unwrap().unwrap().value
+                ));
+            } else {
+                record["bindings"].as_array_mut().unwrap().push(
+                    json!({"number":2,"host":"another-host","account":"login","model":"model-a"}),
+                );
+                bus.hub.doc_update(&key, record, rev).await.unwrap();
+                let changed = bus.hub.doc_get(&key).await.unwrap().unwrap();
+                worker.changed(&bus, "one", changed).await.unwrap();
+            }
+            assert!(worker.inbox.is_none());
+            clock.advance(chrono::Duration::from_std(RETIRE_AFTER).unwrap());
+            assert!(
+                !bus.hub
+                    .note_readers()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|(reader, _)| *reader == durable(&name))
+            );
+        }
     }
 
     fn note(id: &str) -> Message {

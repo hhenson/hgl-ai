@@ -583,6 +583,7 @@ impl SeatRt {
             cfg,
             _lock: lock,
             activity,
+            said: None,
             doc: Arc::new(tokio::sync::Mutex::new(record)),
             topics: BTreeMap::new(),
             unread: BTreeMap::new(),
@@ -735,6 +736,8 @@ impl SeatRt {
         Ok(())
     }
 
+    /// State what the seat does now, if that changed or was last stated `seat_alive_s`
+    /// ago. This runs at each pass of the loop, which any seat's work causes.
     pub async fn beat(&mut self, bus: &Bus, state: &RunState) -> Result<()> {
         let record = bus.record(&self.doc).await?;
         let mut body = json!({"seat":self.cfg.seat(),"role":self.cfg.role,
@@ -803,7 +806,23 @@ impl SeatRt {
         };
         body["state"] = json!(status);
         drop(record);
+        // Of a turn, what its readers take: the rest of its row changes as it runs.
+        let mut news = body.clone();
+        if let Some(turn) = body.get("turn") {
+            news["turn"] = bound::turn_event(turn);
+        }
+        let now = bus.hub.clock().now();
+        // A clock that was set back gives an age under 0. The seat is stated then, and its
+        // time counts from there.
+        let recent = |at: Time| at <= now && now - at < state.seat_alive();
+        if let Some((said, at)) = &self.said
+            && *said == news
+            && recent(*at)
+        {
+            return Ok(());
+        }
         bus.hub.publish(Draft::new("evt.bridge.seat", body)).await?;
+        self.said = Some((news, now));
         Ok(())
     }
 
@@ -1163,6 +1182,7 @@ mod tests {
             file: None,
             played: None,
             played_tree: None,
+            seat_alive_s: None,
         };
         let p = kit::testing::player::Player::new(&["../../contracts".into()]).unwrap();
         let old = p.connect("bridge.first");

@@ -349,6 +349,7 @@ pub(super) async fn start(
         retiring_docs: hub.doc_keys(dispatch::CONTROL).await?,
         stopped: drain.stopped,
         tuning: opts.tuning,
+        seat_alive_s: opts.seat_alive_s,
         ..Default::default()
     };
     let programs = program::Programs::of(&opts);
@@ -409,12 +410,26 @@ pub(super) async fn start(
         let sweep_bus = bridge.bus.clone();
         let sweep_data = bridge.opts.data_dir.clone();
         let sweep_file = bridge.opts.file.clone();
-        let sweep = bound::sweep_readers(&sweep_bus, &sweep_data, sweep_file.as_deref());
+        let (stop_sweep, sweep_stopped) = tokio::sync::watch::channel(());
+        // Dropping the sender stops the sweep between readers, even if this task is
+        // aborted. The sweep still holds the seat lock through an active update.
+        let sweep = tokio::spawn(async move {
+            bound::sweep_readers(
+                &sweep_bus,
+                &sweep_data,
+                sweep_file.as_deref(),
+                sweep_stopped,
+            )
+            .await;
+        });
         let served = tokio::select! {
-            _ = sweep => unreachable!("the note reader sweep runs until the bridge stops"),
             served = bridge.serve_inbox(rules, rx, stopped) => served,
             replayed = requests::serve_replays(replay_bus) => replayed.map(|()| None),
         };
+        drop(stop_sweep);
+        if let Err(error) = sweep.await {
+            tracing::warn!(%error, "note reader sweep stopped");
+        }
         // The next bridge answers the replays from here on.
         let result = match served {
             Ok(Some(leaving)) => leaving.run().await,
@@ -1334,6 +1349,7 @@ mod tests {
             file: None,
             played: None,
             played_tree: None,
+            seat_alive_s: None,
         };
         let p = Player::new(&["../../contracts".into()]).unwrap();
         let hub = p.connect(&p.identity("bridge"));
@@ -1433,6 +1449,7 @@ mod tests {
             file: None,
             played: None,
             played_tree: None,
+            seat_alive_s: None,
         };
         let p = Player::new(&["../../contracts".into()]).unwrap();
         let bus = Bus {
@@ -1651,6 +1668,7 @@ mod tests {
             file: None,
             played: None,
             played_tree: None,
+            seat_alive_s: None,
         };
         let p = Player::new(&["../../contracts".into()]).unwrap();
         let bus = Bus {
@@ -1905,8 +1923,10 @@ mod tests {
             file: None,
             played: None,
             played_tree: None,
+            seat_alive_s: None,
         };
         let p = Player::new(&["../../contracts".into()]).unwrap();
+        let clock = p.clock.clone();
         let hub = p.connect(&p.identity("bridge"));
         let tester = p.connect(&p.identity("tester"));
         let coordinator = p.connect("coordinator");
@@ -2035,6 +2055,53 @@ mod tests {
         assert!(worker.serves(PLAYED_HOST) && worker.asks_here(PLAYED_HOST, now).is_none());
         let later = now + kit::hub::nats::ACK_WAIT;
         assert!(worker.asks_here(PLAYED_HOST, later).is_some());
+        let handover = cfg("handover");
+        let returning = cfg("returning");
+        bridge
+            .take_seats(vec![handover.clone(), returning.clone()])
+            .await
+            .unwrap();
+        coordinator
+            .send_note(
+                "handover",
+                Draft::new("note.assign", json!({"text":"work"})).id("handover-note"),
+            )
+            .await
+            .unwrap();
+        let (_send, mut requests) = mpsc::channel(1);
+        bridge.step_down(&mut requests).await;
+        let sibling = Bus {
+            bound: Default::default(),
+            ..bridge.bus.clone()
+        };
+        let _returning = SeatRt::take_seat(&bridge.opts, &sibling, returning)
+            .await
+            .unwrap()
+            .unwrap();
+        clock.advance(chrono::Duration::seconds(11));
+        let readers = hub.note_readers().await.unwrap();
+        assert!(
+            readers
+                .iter()
+                .any(|(reader, _)| reader == "control-returning")
+        );
+        assert!(
+            readers
+                .iter()
+                .any(|(reader, _)| reader == "control-handover")
+        );
+        assert!(
+            !readers
+                .iter()
+                .any(|(reader, filters)| reader.starts_with("seat-")
+                    && filters == &["note.worker.impl.demo.12"])
+        );
+        let mut successor = SeatRt::take_seat(&bridge.opts, &sibling, handover)
+            .await
+            .unwrap()
+            .unwrap();
+        let note = successor.inbox.next().await.unwrap().unwrap();
+        assert_eq!(note.message.as_ref().unwrap().env.id, "handover-note");
     }
 
     #[tokio::test(start_paused = true)]

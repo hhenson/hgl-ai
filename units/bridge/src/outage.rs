@@ -204,6 +204,20 @@ impl Link {
         }
     }
 
+    async fn held_inbox<F: Future<Output = Result<NoteInbox>>>(
+        &self,
+        durable: &str,
+        mut open: impl FnMut() -> F,
+    ) -> Result<NoteInbox> {
+        let mut inbox = self.wait(durable, |_| open()).await?;
+        let link = self.clone();
+        inbox.deliveries = inbox
+            .deliveries
+            .map(move |d| d.map(|d| link.held(d)))
+            .boxed();
+        Ok(inbox)
+    }
+
     /// Make `call` until the hub answers it. `call` is told whether an earlier
     /// try may have been done though its answer was lost.
     async fn wait<T, F>(&self, what: &str, mut call: impl FnMut(bool) -> F) -> Result<T>
@@ -367,15 +381,8 @@ impl Hub for Link {
     }
 
     async fn control_inbox(&self, durable: &str, name: &str) -> Result<NoteInbox> {
-        let mut inbox = self
-            .wait(durable, |_| self.hub.control_inbox(durable, name))
-            .await?;
-        let link = self.clone();
-        inbox.deliveries = inbox
-            .deliveries
-            .map(move |d| d.map(|d| link.held(d)))
-            .boxed();
-        Ok(inbox)
+        self.held_inbox(durable, || self.hub.control_inbox(durable, name))
+            .await
     }
 
     async fn events_tail(&self) -> Result<Place> {
@@ -390,17 +397,10 @@ impl Hub for Link {
         name: &str,
         idle: std::time::Duration,
     ) -> Result<NoteInbox> {
-        let mut inbox = self
-            .wait(durable, |_| {
-                self.hub.expiring_control_inbox(durable, name, idle)
-            })
-            .await?;
-        let link = self.clone();
-        inbox.deliveries = inbox
-            .deliveries
-            .map(move |d| d.map(|d| link.held(d)))
-            .boxed();
-        Ok(inbox)
+        self.held_inbox(durable, || {
+            self.hub.expiring_control_inbox(durable, name, idle)
+        })
+        .await
     }
 
     async fn settled(&self, identity: &str, durable: &str, place: &Place) -> Result<bool> {
