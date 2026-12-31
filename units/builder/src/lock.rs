@@ -158,6 +158,19 @@ impl FileLock {
         Self::lock_open(open(path)?)
     }
 
+    /// Hold the wait guard only if the first attempt found contention.
+    pub(crate) fn lock_waiting<G>(
+        path: &Path,
+        waiting: impl FnOnce() -> G,
+    ) -> std::io::Result<FileLock> {
+        let f = open(path)?;
+        if try_flock(&f)? {
+            return Ok(FileLock(f));
+        }
+        let _wait = waiting();
+        Self::lock_open(f)
+    }
+
     /// Wait for the lock on a file that the caller opened.
     pub(crate) fn lock_open(f: std::fs::File) -> std::io::Result<FileLock> {
         loop {

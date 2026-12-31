@@ -231,6 +231,25 @@ pub(crate) fn parse_git_version(
 }
 
 fn probe_git(env_path: Option<&OsStr>, limits: &Limits) -> std::result::Result<String, String> {
+    // Called by synchronous health, including from programs with their own runtime.
+    std::thread::scope(|scope| {
+        scope
+            .spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| format!("starting git probe: {e}"))?;
+                runtime.block_on(git_version(env_path, limits))
+            })
+            .join()
+            .unwrap_or_else(|_| Err("git probe failed".into()))
+    })
+}
+
+async fn git_version(
+    env_path: Option<&OsStr>,
+    limits: &Limits,
+) -> std::result::Result<String, String> {
     let mut cmd = std::process::Command::new("git");
     cmd.arg("--version")
         .current_dir(Path::new("/"))
@@ -247,30 +266,18 @@ fn probe_git(env_path: Option<&OsStr>, limits: &Limits) -> std::result::Result<S
     if let Some(path) = env_path {
         cmd.env("PATH", path);
     }
-    // Called by synchronous health, including from programs with their own runtime.
-    std::thread::scope(|scope| {
-        scope
-            .spawn(move || {
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .map_err(|e| format!("starting git probe: {e}"))?;
-                let out = runtime
-                    .block_on(crate::child::first_with_limits(
-                        &mut cmd.into(),
-                        &crate::child::Stop::new(&Env::new()),
-                        Some(&limits::HELP_ANSWER),
-                        crate::child::Prefix::Bytes(GIT_OUTPUT_LIMIT),
-                        Some(limits),
-                    ))
-                    .map_err(|e| format!("cannot run git: {e}"))?
-                    .map_err(|why| format!("git --version: {why}"))?;
-                let stderr = &out.stderr[..out.stderr.len().min(GIT_OUTPUT_LIMIT as usize)];
-                parse_git_version(out.status.success(), out.status.code(), &out.stdout, stderr)
-            })
-            .join()
-            .unwrap_or_else(|_| Err("git probe failed".into()))
-    })
+    let out = crate::child::first_with_limits(
+        &mut cmd.into(),
+        &crate::child::Stop::new(&Env::new()),
+        Some(&limits::HELP_ANSWER),
+        crate::child::Prefix::Bytes(GIT_OUTPUT_LIMIT),
+        Some(limits),
+    )
+    .await
+    .map_err(|e| format!("cannot run git: {e}"))?
+    .map_err(|why| format!("git --version: {why}"))?;
+    let stderr = &out.stderr[..out.stderr.len().min(GIT_OUTPUT_LIMIT as usize)];
+    parse_git_version(out.status.success(), out.status.code(), &out.stdout, stderr)
 }
 
 fn check_git(
@@ -638,6 +645,8 @@ mod tests {
     use serde_json::{Value, json};
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt as _;
+
+    crate::integration_items!("src_health.rs");
 
     struct StubRoles {
         env: Env,

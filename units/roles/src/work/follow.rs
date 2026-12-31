@@ -499,6 +499,7 @@ impl Trees {
             "--diff-merges=first-parent",
             "--raw",
             "--no-renames",
+            "--no-show-signature",
             "--ignore-submodules=none",
             "--format=%H",
             "--no-color",
@@ -889,7 +890,7 @@ mod tests {
                 ("--find-renames", 0, "R100\0base\0ours\0"),
                 ("--find-renames", 0, "R100\0base\0theirs\0"),
                 (
-                    "log --first-parent --diff-merges=first-parent --raw --no-renames",
+                    "log --first-parent --diff-merges=first-parent --raw --no-renames --no-show-signature",
                     0,
                     &history,
                 ),

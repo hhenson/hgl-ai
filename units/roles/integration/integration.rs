@@ -2534,35 +2534,3 @@ exec run/program "$@""#,
         unformatted
     );
 }
-
-#[test]
-fn health_finishes_the_other_checks_when_a_git_descendant_keeps_the_pipes() {
-    let f = Fixture::new();
-    f.host_file("[roles]\nhelp_answer = \"1s\"\n");
-    f.fifo("silent");
-    script(
-        &f.root.join("bin/git"),
-        &format!(
-            "cd '{}'\nhead -n 1 <>silent & echo $! >descendant",
-            f.root.display()
-        ),
-    );
-    let env = [(
-        "PATH".into(),
-        format!(
-            "{}:{}",
-            f.root.join("bin").display(),
-            std::env::var("PATH").unwrap()
-        )
-        .into(),
-    )]
-    .into();
-    let checks = hgl_ai_roles::health::checks(&env, Some(&f.root.join("config/hgl-ai/host.toml")));
-    assert!(checks[0].detail.contains("help_answer"), "{checks:?}");
-    assert_eq!(checks[1].name, "settings");
-    assert_eq!(checks[2].name, "tools");
-    let pid = fs::read_to_string(f.root.join("descendant")).unwrap();
-    assert!(!hgl_ai_kit::adaptor::proc::alive(
-        pid.trim().parse().unwrap()
-    ));
-}

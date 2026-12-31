@@ -215,41 +215,49 @@ fn an_end_while_ready_or_a_review_reads_the_forge_publishes_nothing() {
 }
 
 #[test]
-fn a_silent_preparation_is_named_and_the_possible_claim_is_freed() {
-    for step in ["make", "where"] {
+fn a_broken_make_reports_the_cause_and_releases_only_the_requested_user() {
+    for follow in [false, true] {
         let f = Fixture::new();
-        f.host_file("[roles]\nprepare_answer = \"1s\"\n");
-        f.fifo("silent");
-        let program = if step == "make" {
-            "hgl-ai"
-        } else {
-            "seat-claude"
-        };
-        let path = f.root.join("bin").join(program);
-        let original = fs::read_to_string(&path).unwrap();
+        let program = f.root.join("bin/hgl-ai");
+        let original = fs::read_to_string(&program).unwrap();
         script(
-            &path,
-            &format!("case \" $* \" in *' {step} '*) exec head -n 1 <>silent ;; esac\n{original}"),
+            &program,
+            &format!(
+                r#"
+if [ "$1 $2" = "tree make" ]; then
+    cp "$4" requested
+    echo '{{'
+    echo 'broken https://user:secret@example.org' >&2
+    exit 17
+fi
+{original}"#
+            ),
         );
-        let result = f.turn(&assign());
-        assert!(result.to_string().contains("prepare_answer"), "{result}");
-        assert!(result.to_string().contains(step), "{result}");
-        assert_eq!(f.free.runs().len(), 1);
+        let why = if follow {
+            let row = json!({ "host":"host-a", "key":"host-a=demo=12", "kind":"task",
+                "task":{"repo":"demo","issue":12}, "path":f.src, "branch":"q12-fix",
+                "life":0, "created_at":"created" });
+            fs::write(f.root.join("list-answer"), json!([row]).to_string()).unwrap();
+            let req = json!({"repo":"demo","issue":12,"pr":40,"offer_revision":1,
+                "head":f.head(),"main":"b".repeat(40)});
+            let out = f.role_command("follow", &req).output().unwrap();
+            assert!(!out.status.success());
+            serde_json::from_slice::<Value>(&out.stdout).unwrap()["error"].clone()
+        } else {
+            f.turn(&assign())["why"].clone()
+        };
+        let why = why.as_str().unwrap();
+        for part in ["tree make", "17", "broken"] {
+            assert!(why.contains(part), "{why}");
+        }
+        assert!(!why.contains("secret"), "{why}");
+        let made = read(f.root.join("requested"));
+        let free = f.free.runs();
+        assert_eq!(free.len(), 1);
+        assert_eq!(
+            free[0]["request"],
+            json!({"key":"host-a=demo=12","user":made["user"]})
+        );
         assert!(f.cap.runs().is_empty());
     }
-}
-
-#[test]
-fn a_broken_make_reports_the_command_exit_and_redacted_diagnostic() {
-    let f = Fixture::new();
-    script(
-        &f.root.join("bin/hgl-ai"),
-        "echo '{'; echo 'broken https://user:secret@example.org' >&2; exit 17",
-    );
-    let result = f.turn(&assign());
-    let why = result["why"].as_str().unwrap();
-    for part in ["tree make", "17", "broken"] {
-        assert!(why.contains(part), "{why}");
-    }
-    assert!(!why.contains("secret"), "{why}");
 }

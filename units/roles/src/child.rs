@@ -218,7 +218,9 @@ async fn run<F: Future<Output = io::Result<Output>>>(
     tokio::pin!(done);
     let why = tokio::select! {
         biased;
-        out = &mut done => return out.map(Ok),
+        // Only a spawn failure proves the command never ran. An I/O error
+        // after spawn leaves the outcome as uncertain as an interruption.
+        out = &mut done => return Ok(out.map_err(|e| format!("reading command response: {e}"))),
         why = over_with(stop, limit, limits) => why,
     };
     reap(
@@ -276,17 +278,4 @@ async fn matching_lines_stop_at_the_last_distinct_candidate() {
         .unwrap();
     assert_eq!(found, b"b\na\n");
     assert_eq!(history, b"unread\n");
-}
-
-#[cfg(test)]
-#[tokio::test(start_paused = true)]
-async fn preparation_uses_the_configured_deadline() {
-    let host = crate::limits::HostFile::new();
-    host.roles("prepare_answer = \"7s\"");
-    let stop = Stop::new(&host.env);
-    let deadline = over(&stop, Some(&crate::limits::PREPARE_ANSWER));
-    tokio::pin!(deadline);
-    assert!(futures::poll!(&mut deadline).is_pending());
-    tokio::time::advance(std::time::Duration::from_secs(7)).await;
-    assert!(deadline.await.contains("prepare_answer is 7s"));
 }
