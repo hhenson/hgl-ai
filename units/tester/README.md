@@ -352,8 +352,16 @@ So `tests.failed` is never 0 in a run that failed by a step; for such a step it 
 least that failed. A result names up to 20 tests of each step. `start` and `end` say where
 the whole output is, for `hgl-ai test log`. A result too large for a hub message gives up
 these lines first: the reasons after the others, then the closing line, and the names last.
-The closing line then says `shown at most`, as it is known how many lines are left and not
-which of them begin a block.
+
+For readers of saved messages (hgl-ai#7237), the final line begins, for example,
+`[reasons 5, shown 2; parser 1; block lines 3,1; left out:`. Skip the first line if
+`parser 1` (a separate parser message), none if `parser 0`. The next three lines form
+the first block and the next one the second. The counts describe the masked lines
+still present after each reduction, including a partial last block. `shown 0` gives
+`block lines -`. Any remaining lines before the footer are the last output with its
+marker. A `[no reason found; lines before these N; parser P; left out:` footer has
+the same parser flag and only last output, without a marker. A message reduced to
+its first line alone carries no block information.
 
 The first permit starts cap. Its inner launcher reports readiness and
 waits for a second permit before starting a test. Cancellation before
