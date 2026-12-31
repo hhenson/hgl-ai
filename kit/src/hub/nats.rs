@@ -978,11 +978,15 @@ impl NatsHub {
     ) -> Result<bool> {
         let info = reader.cached_info();
         let mut batches = Batches::new(info.num_pending);
+        let mut through = match info.config.deliver_policy {
+            DeliverPolicy::ByStartSequence { start_sequence } => start_sequence.saturating_sub(1),
+            _ => 0,
+        };
         let subject = format!("{API_PREFIX}.CONSUMER.MSG.NEXT.{stream}.{}", info.name);
         let conn = &self.conn;
         let read = async {
             while let Some(count) = batches.next() {
-                let mut through = 0;
+                let after = through;
                 let batch = async {
                     let batch = reader.fetch().max_messages(count).messages();
                     let mut batch = batch.await.map_err(|e| conn.failed(what, e))?;
@@ -1005,7 +1009,9 @@ impl NatsHub {
                         .await
                         .map_err(late)?
                 };
-                let found = backoff.attempt(&conn.url, what, batch).await?;
+                let found = backoff
+                    .scan_attempt(&conn.url, what, after, Box::pin(batch))
+                    .await?;
                 backoff.progressed(what, through);
                 if found {
                     return Ok(true);
@@ -2688,9 +2694,10 @@ impl Hub for NatsHub {
         let mut incomplete = 0;
         while incomplete <= REOPENS {
             let reader = backoff
-                .attempt(
+                .scan_attempt(
                     &self.conn.url,
                     &what,
+                    0,
                     self.conn.open(&stream, config.clone()),
                 )
                 .await?;

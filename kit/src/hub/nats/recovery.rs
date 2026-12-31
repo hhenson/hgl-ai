@@ -119,7 +119,27 @@ impl Backoff {
             .map_err(|_| self.expired(url, what))?
     }
 
-    // Reopening a scan may replay its entire successful prefix.
+    // A reopened reader may have to repeat every batch before the failed
+    // one. Bound each replay independently and charge only failed replays
+    // to the outstanding outage. Keep the pause and time already spent.
+    pub async fn scan_attempt<T>(
+        &mut self,
+        url: &str,
+        what: &str,
+        after: u64,
+        call: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        if !self.retried || after >= self.through {
+            return self.attempt(url, what, call).await;
+        }
+        let started = Instant::now();
+        let result = self.settings.begin().attempt(url, what, call).await;
+        if result.is_ok() {
+            self.start += started.elapsed();
+        }
+        result
+    }
+
     pub fn progressed(&mut self, what: &str, through: u64) {
         if through > self.through {
             self.answered(what);
@@ -476,16 +496,55 @@ serial_progress = "8s"
         let mut scan = policy.begin();
         let start = Instant::now();
         for elapsed in [0, 1, 3] {
-            scan.attempt("hub", "listing", ready(Ok(()))).await.unwrap();
+            scan.scan_attempt("hub", "listing", 0, ready(Ok(())))
+                .await
+                .unwrap();
             scan.progressed("listing", 256);
             assert_eq!(start.elapsed().as_secs(), elapsed);
             let error = scan
-                .attempt("hub", "listing", ready(Err::<(), _>(unanswered())))
+                .scan_attempt("hub", "listing", 256, ready(Err::<(), _>(unanswered())))
                 .await
                 .unwrap_err();
             assert_eq!(scan.wait("listing", error).await.is_err(), elapsed == 3);
         }
         assert_eq!(start.elapsed(), policy.limit);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_successful_replay_leaves_time_to_retry_the_missing_batch() {
+        let mut scan = Recovery {
+            limit: Duration::from_secs(7),
+            ..Recovery::read(None)
+        }
+        .begin();
+        let batch = || async {
+            advance(Duration::from_millis(600)).await;
+            Ok(())
+        };
+        for replay in [false, true] {
+            for after in [0, 256] {
+                scan.scan_attempt("hub", "listing", after, batch())
+                    .await
+                    .unwrap();
+                scan.progressed("listing", after + 256);
+            }
+            if !replay {
+                let error = scan
+                    .scan_attempt("hub", "listing", 512, async {
+                        advance(Duration::from_secs(5)).await;
+                        Err::<(), _>(unanswered())
+                    })
+                    .await
+                    .unwrap_err();
+                scan.wait("listing", error).await.unwrap();
+            }
+        }
+        assert_eq!(scan.deadline() - Instant::now(), Duration::from_secs(1));
+        scan.scan_attempt("hub", "listing", 512, batch())
+            .await
+            .unwrap();
+        scan.progressed("listing", 768);
+        assert!(!scan.retried);
     }
 
     #[tokio::test(start_paused = true)]

@@ -368,7 +368,9 @@ is spent the call returns `Unreachable` (exit 10 if propagated). Other traffic
 cannot reset its budget. Permission, validation and revision errors return
 immediately. Initial connection failure still goes to the caller.
 The budget includes the first call. A batch starts a fresh budget only when it
-advances past the previous scan position. A pull asks for at most a third of the limit so an idle reader can
+advances past the previous scan position. Replaying earlier batches successfully
+preserves the remaining budget and retry pause for the missing batch.
+A pull asks for at most a third of the limit so an idle reader can
 receive normal expiry replies. A request deadline covers publishing and
 waiting for a reply. An immediate deadline still sends once without retry.
 
