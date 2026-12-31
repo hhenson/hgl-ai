@@ -15,7 +15,8 @@
         "tree",
         "recipe_rev",
         "handoff"
-      ]
+      ],
+      "$ref": "packing.v1.schema.json"
     },
     {
       "properties": {
@@ -32,7 +33,8 @@
         "tree",
         "recipe_rev",
         "reason"
-      ]
+      ],
+      "$ref": "packing.v1.schema.json"
     }
   ]
 }

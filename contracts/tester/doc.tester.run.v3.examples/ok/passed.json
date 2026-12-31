@@ -1,0 +1,87 @@
+{
+  "purpose": "main",
+  "batch": "main-20261231-01",
+  "repo": "demo",
+  "head": "1111111111111111111111111111111111111111",
+  "unit": "cli",
+  "platform": "linux",
+  "arch": "x86_64",
+  "id": "20261231-193000-bb0001",
+  "kind": "main",
+  "build": "20261231-192000-aa0001",
+  "builder": "build-a",
+  "host": "test-a",
+  "ask": "ask-main-linux",
+  "tree": "2222222222222222222222222222222222222222",
+  "steps": [
+    {
+      "name": "unit",
+      "status": "pass"
+    },
+    {
+      "name": "nightly",
+      "status": "skipped",
+      "reason": "requires nightly trigger"
+    }
+  ],
+  "status": "pass",
+  "recipe_rev": 3,
+  "tests": {
+    "passed": 1,
+    "failed": 0,
+    "skipped": 0
+  },
+  "asked": {
+    "event": {
+      "env": {
+        "kind": "evt.builder.built",
+        "v": 5,
+        "sender": "builder.build-a",
+        "id": "built-main-linux",
+        "time": "20261231T192000Z"
+      },
+      "body": {
+        "purpose": "main",
+        "batch": "main-20261231-01",
+        "repo": "demo",
+        "head": "1111111111111111111111111111111111111111",
+        "unit": "cli",
+        "platform": "linux",
+        "arch": "x86_64",
+        "id": "20261231-192000-aa0001",
+        "host": "build-a",
+        "ask": "ask-main-linux",
+        "main_head": "1111111111111111111111111111111111111111",
+        "steps": [
+          {
+            "name": "compile",
+            "status": "pass"
+          },
+          {
+            "name": "pr-check",
+            "status": "skipped",
+            "reason": "requires pull-request trigger"
+          }
+        ],
+        "status": "pass",
+        "checkout_sha": "1111111111111111111111111111111111111111",
+        "tree": "2222222222222222222222222222222222222222",
+        "recipe_rev": 4,
+        "handoff": {
+          "run": "20261231-193000-bb0001",
+          "test_plan": [
+            {
+              "name": "unit",
+              "status": "planned"
+            },
+            {
+              "name": "nightly",
+              "status": "skipped",
+              "reason": "requires nightly trigger"
+            }
+          ]
+        }
+      }
+    }
+  }
+}

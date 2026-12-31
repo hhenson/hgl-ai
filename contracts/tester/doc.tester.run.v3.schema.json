@@ -20,29 +20,9 @@
                 },
                 "sender": {
                   "pattern": "^builder\\.[a-z0-9-]+$"
-                },
-                "about": {
-                  "type": "object",
-                  "properties": {
-                    "issue": {
-                      "enum": []
-                    },
-                    "pr": {
-                      "enum": []
-                    }
-                  }
-                },
-                "seat": {
-                  "enum": []
-                },
-                "seat_parts": {
-                  "enum": []
-                },
-                "role": {
-                  "enum": []
                 }
               },
-              "$ref": "../common/envelope.v1.schema.json"
+              "$ref": "../builder/main-envelope.v1.schema.json"
             },
             "body": {
               "type": "object",
@@ -68,9 +48,9 @@
   "required": [
     "asked"
   ],
-  "$ref": "main-test.v1.schema.json",
   "oneOf": [
     {
+      "$ref": "main-test.v1.schema.json",
       "properties": {
         "status": {
           "enum": [
@@ -85,52 +65,10 @@
       ]
     },
     {
-      "properties": {
-        "status": {
-          "const": "pass"
-        }
-      },
-      "required": [
-        "status",
-        "recipe_rev"
-      ]
+      "$ref": "evt.tester.verdict.v3.schema.json"
     },
     {
-      "properties": {
-        "status": {
-          "const": "fail"
-        }
-      },
-      "required": [
-        "status",
-        "recipe_rev",
-        "reason"
-      ]
-    },
-    {
-      "properties": {
-        "status": {
-          "enum": [
-            "not-run",
-            "stopped"
-          ]
-        }
-      },
-      "required": [
-        "status",
-        "reason"
-      ]
-    },
-    {
-      "properties": {
-        "status": {
-          "const": "skipped"
-        }
-      },
-      "required": [
-        "status",
-        "reason"
-      ]
+      "$ref": "evt.tester.not_run.v2.schema.json"
     }
   ]
 }

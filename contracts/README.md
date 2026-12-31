@@ -798,7 +798,8 @@ The builder persists `doc.builder.build.v5`, publishes `evt.builder.built.v5`
 after pass or fail and uses `evt.builder.not_run.v2` for work that cannot run
 or is stopped. On pass it reserves one tester run ID, records the full test
 plan, and keeps the matching artifact pack available through the test run.
-Fail and not-run give no tester handoff. The tester validates the event sender,
+Fail and not-run give no tester handoff. A pass or fail of the release unit
+names its packed inputs under `packing.v1`. The tester validates the event sender,
 build ID, fixed head, tree and pair against the persisted build and uses the
 reserved ID to deduplicate event delivery. Its `doc.tester.run.v3` retains the
 passing event. It emits `evt.tester.run.v2` for lifecycle, `evt.tester.verdict.v3`

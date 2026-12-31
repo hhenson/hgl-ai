@@ -892,9 +892,14 @@ async fn a_build_that_a_damaged_reply_denies_counts_when_it_was_not_run() -> Res
 #[tokio::test]
 async fn without_units_a_new_ready_at_the_same_head_is_one_more_try() -> Result<()> {
     let red: Rule = |prs, _| prs.contains(&35);
-    let play = whole_stack_of(&FILES[..3], Work::TestsFail, 24, red).await?;
-    let mut play = play.lands(&[34, 36]).await?;
+    let start = || Box::pin(whole_stack_of(&FILES[..3], Work::TestsFail, 24, red));
+    let play = start().await?;
+    let play = play.lands(&[34, 36]).await?;
     play.is_refused_again(35, "land-35-b").await?;
+    retry_after_ready(play).await
+}
+
+async fn retry_after_ready(mut play: Play) -> Result<()> {
     let asked = requests(&play.run).len();
 
     play = play.restarted().await?;

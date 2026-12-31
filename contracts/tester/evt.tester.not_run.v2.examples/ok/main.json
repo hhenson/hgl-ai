@@ -23,6 +23,7 @@
     "tree": "2222222222222222222222222222222222222222",
     "steps": [],
     "status": "not-run",
-    "reason": "no tester for the platform"
+    "reason": "no tester for the platform",
+    "not_run_cause": "no-tester"
   }
 }

@@ -20,29 +20,9 @@
                 },
                 "sender": {
                   "const": "operator"
-                },
-                "about": {
-                  "type": "object",
-                  "properties": {
-                    "issue": {
-                      "enum": []
-                    },
-                    "pr": {
-                      "enum": []
-                    }
-                  }
-                },
-                "seat": {
-                  "enum": []
-                },
-                "seat_parts": {
-                  "enum": []
-                },
-                "role": {
-                  "enum": []
                 }
               },
-              "$ref": "../common/envelope.v1.schema.json",
+              "$ref": "main-envelope.v1.schema.json",
               "required": [
                 "reply",
                 "until"
@@ -66,9 +46,9 @@
   "required": [
     "asked"
   ],
-  "$ref": "main-build.v1.schema.json",
   "oneOf": [
     {
+      "$ref": "main-build.v1.schema.json",
       "properties": {
         "status": {
           "enum": [
@@ -86,52 +66,10 @@
       ]
     },
     {
-      "properties": {
-        "status": {
-          "const": "pass"
-        }
-      },
-      "required": [
-        "status",
-        "checkout_sha",
-        "tree",
-        "recipe_rev",
-        "handoff"
-      ]
+      "$ref": "evt.builder.built.v5.schema.json"
     },
     {
-      "properties": {
-        "status": {
-          "const": "fail"
-        },
-        "handoff": {
-          "enum": []
-        }
-      },
-      "required": [
-        "status",
-        "checkout_sha",
-        "tree",
-        "recipe_rev",
-        "reason"
-      ]
-    },
-    {
-      "properties": {
-        "status": {
-          "enum": [
-            "not-run",
-            "stopped"
-          ]
-        },
-        "handoff": {
-          "enum": []
-        }
-      },
-      "required": [
-        "status",
-        "reason"
-      ]
+      "$ref": "evt.builder.not_run.v2.schema.json"
     }
   ]
 }

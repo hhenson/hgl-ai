@@ -22,7 +22,11 @@
       "$ref": "../builder/summary.v1.schema.json#/properties/tree"
     },
     "not_run_cause": {
-      "$ref": "../builder/summary.v1.schema.json#/properties/not_run_cause"
+      "enum": [
+        "invalid-request",
+        "no-builder",
+        "ended"
+      ]
     },
     "main_head": {
       "$ref": "../builder/summary.v1.schema.json#/properties/head"
@@ -156,6 +160,9 @@
     },
     "worktree_trigger": {
       "enum": []
+    },
+    "packed": {
+      "$ref": "evt.builder.built.v2.schema.json#/properties/packed"
     }
   },
   "required": [

@@ -13,7 +13,16 @@
       "$ref": "../builder/summary.v1.schema.json#/properties/host"
     },
     "status": {
-      "enum": ["queued", "paused", "running", "pass", "fail", "not-run", "stopped", "skipped"]
+      "enum": [
+        "queued",
+        "paused",
+        "running",
+        "pass",
+        "fail",
+        "not-run",
+        "stopped",
+        "skipped"
+      ]
     },
     "recipe_rev": {
       "$ref": "../builder/summary.v1.schema.json#/properties/recipe_rev"
@@ -51,6 +60,13 @@
     },
     "worktree_trigger": {
       "enum": []
+    },
+    "not_run_cause": {
+      "enum": [
+        "invalid-request",
+        "no-tester",
+        "ended"
+      ]
     }
   },
   "required": [

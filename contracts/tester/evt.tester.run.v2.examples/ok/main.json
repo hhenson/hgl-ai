@@ -18,6 +18,7 @@
     "run": "20261231-193000-bb0001",
     "build": "20261231-192000-aa0001",
     "ask": "ask-main-linux",
-    "event": "started"
+    "event": "started",
+    "by": "operator"
   }
 }

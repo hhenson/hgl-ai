@@ -22,6 +22,7 @@
     "task": {
       "repo": "demo",
       "issue": 12
-    }
+    },
+    "by": "operator"
   }
 }
