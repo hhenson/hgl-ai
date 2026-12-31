@@ -360,7 +360,7 @@ names the seat program of a runtime where it is not `seat-<runtime>`.
 No host file can set `played`, which answers a test's readings of a login in place
 of that program, `played_tree`, which answers for `hgl-ai tree`, or `tree`, a test's contracts directory in place of the built-in ones.
 `[bridge.tuning]` sets these figures, none of them 0:
-`close_again_s` (30), `debt_retry_s` (3600), `quiet_beats` (10), `state_beats` (20),
+`close_again_s` (30), `debt_retry_s` (3600), `quiet_beats` (10), `state_beats` (20), `seat_alive_s` (600),
 `late_note_s` (30), `return_after_s` (1, at most 300, the hub's acknowledgement wait), `hub_retry_s` (2, at most 30),
 `seat_lease_s` (120, at least that: how long another host's control seat is left alone after
 its last write), `usage_every_s` (900),
@@ -379,7 +379,10 @@ and why the file's are not taken.
 A worker that is served here states what it does now at once when that changes, and
 again after `state_beats` beats without a change (hgl-ai#4679). No reader takes the
 repeat for a lease: a binding is in force by `doc.bridge.seat.<seat>`. A control seat
-states its own at each beat, with the turn that it runs in a topic. A topic does not
+states its own, with the turn that it runs in a topic, at its start, at once when it
+changes, and again at the first beat after `seat_alive_s` without a change (hgl-ai#7582).
+The end of a turn is such a change, by `activity.last_turn_ended_at`. The repeat is for
+`bridge status`, which reads the events that the hub still has. A topic does not
 state what it does now, neither at a change nor again.
 Legacy tier rows use `models.<family>.<tier>` pins.
 
