@@ -495,22 +495,21 @@ impl Plan {
         };
         // The last roll keeps its place and the prior version that its own request named,
         // whichever of those for this version ends first.
-        if roll.set_at.is_none() || roll.adopted {
+        if roll.set_at != Some(at) || roll.adopted {
             return;
         }
-        let others = self.asks.values().filter(|r| same(r) && r.set_at.is_some());
-        if let Some(other) = others.max_by_key(|r| r.set_at) {
-            // This one moved no host. Its roll gives way to that of the last one that still
-            // waits, as if it had never been.
-            if roll.set_at == Some(at) {
-                let (before, prior) = (other.set_at, other.prior.clone());
-                let before = before.map(|at| (roll.version.clone(), at));
-                self.set_roll(&roll.unit, before, prior);
-            }
-        } else {
-            let instead = roll.instead_of.zip(roll.instead_at);
-            self.set_roll(&roll.unit, instead, roll.instead_prior);
-        }
+        // This one moved no host. Its roll gives way to the last one before it, as if it had
+        // never been: that of a request that still waits, or the one it found, whose request
+        // can have ended.
+        let others = self.asks.values().filter(|r| same(r));
+        let others = others.filter_map(|r| Some((r.set_at?, &r.version, &r.prior)));
+        let found = roll.instead_of.as_ref().zip(roll.instead_at);
+        let found = found.map(|(version, at)| (at, version, &roll.instead_prior));
+        let before = others.chain(found).max_by_key(|(at, ..)| *at);
+        let (before, prior) = before
+            .map(|(at, version, prior)| ((version.clone(), at), prior.clone()))
+            .unzip();
+        self.set_roll(&roll.unit, before, prior.flatten());
     }
 
     fn end(&mut self, id: &str, reason: &str, at: &str) -> Option<Roll> {

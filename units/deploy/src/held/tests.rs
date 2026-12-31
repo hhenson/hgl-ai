@@ -1206,7 +1206,8 @@ async fn a_request_that_ended_takes_back_only_the_prior_version_that_it_named() 
 async fn requests_that_end_together_leave_the_prior_version_of_the_last_roll() {
     const LIMITS: &str = "limits = { landings = 5 }";
     const THIRD: &str = "doc.deploy.host.third";
-    for left in [4, 2] {
+    // A third request can come once the second one has ended, and move no host.
+    for (left, third) in [(4, false), (2, false), (4, true), (2, true)] {
         let farm = Farm::new(false).await;
         let hold = || farm.set(&format!("held = true\n{LIMITS}"));
         farm.set(LIMITS);
@@ -1239,9 +1240,23 @@ async fn requests_that_end_together_leave_the_prior_version_of_the_last_roll() {
         hold();
         let p = farm.tick().await;
         assert!(p.asks["a"].adopted && p.asks["z"].adopted);
+        let last = p.roll_of("builder").cloned();
+        if third {
+            farm.host(THIRD, &[("builder", 2)]).await;
+            let p = farm.tick().await;
+            assert!(p.asks.keys().eq(["z"]), "the prior version is wrong");
+            farm.host(THIRD, &[("builder", 4)]).await;
+            let body = json!({"unit":"builder","version":version(1),"prior":version(4)});
+            request("b", body).await;
+            let p = farm.tick().await;
+            assert!(p.asks["b"].set_at > last.as_ref().map(|(_, at)| *at));
+            assert!(!p.asks["b"].adopted);
+        }
         farm.clock.advance(chrono::Duration::days(30));
         let p = farm.tick().await;
-        assert!(p.asks.is_empty() && p.closed.len() == 2);
+        assert!(p.asks.is_empty() && p.closed.len() == 2 + usize::from(third));
+        assert_eq!(p.roll_of("builder"), last.as_ref());
+        assert_eq!(p.prior_of("builder"), Some(&version(4)));
 
         farm.host(THIRD, &[("builder", left)]).await;
         farm.set(LIMITS);
