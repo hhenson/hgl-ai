@@ -2346,7 +2346,7 @@ impl Bridge {
         let now = bus.hub.clock().now();
         if now >= beat {
             self.renew_due(Some(leases)).await?;
-            return Ok(self.worker_deadline(now + tuning::beat(), leases.expiry()));
+            return Ok(self.after_refresh(now + tuning::beat(), leases.expiry()));
         }
         Ok(self.after_refresh(beat, leases.expiry()))
     }

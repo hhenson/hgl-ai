@@ -756,6 +756,7 @@ impl Bridge {
         };
         let mut beat = clock.now() + tuning::beat();
         let mut follows = follow::Watch::default();
+        let mut check = service::RulesCheck::default();
         // Each call of a control seat below waits a short outage out, up to
         // `expiry`. A worker's fail alone, and are made again at a beat.
         let bus = self.bus.waiting();
@@ -888,7 +889,7 @@ impl Bridge {
                 }
                 follows.dispatch(&mut self).await;
                 self.bus.bound.kin.pass();
-                self.reconcile_with(Some(&leases)).await?;
+                self.reconcile_with(Some(&leases), &mut check).await?;
                 Ok::<_, anyhow::Error>(Flow::On)
             };
             let flow = tokio::select! {

@@ -1222,6 +1222,43 @@ async fn the_first_control_inbox_settles_a_drop_by_the_destination_alone() {
     h.check();
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_rules_reply_ready_during_renewal_admits_the_waiting_note() {
+    let mut h = H::new(json!([])).await;
+    h.opts.roles = h.opts.data_dir.join("no-roles");
+    let running = h.start().await;
+    let hub = &h.p.hub;
+    hub.until(|hub| messages(hub, "evt.bridge.account").len() == 2)
+        .await;
+    let note = hub.gate("get:doc.bridge.note.slow-rules");
+    h.send("slow-rules").await;
+    note.reached().await;
+    let rules = hub.gate(&format!("get:{RULES}"));
+    h.p.clock.advance(chrono::Duration::seconds(20));
+    note.open();
+    rules.reached().await;
+    let renewal = hub.gate(&format!("put:{SEAT}"));
+    h.p.clock.advance(chrono::Duration::seconds(10));
+    renewal.reached().await;
+    h.p.clock.advance(chrono::Duration::seconds(5));
+    rules.open();
+    let basis = hub.gate(&format!("get:{RULES}"));
+    h.p.clock.advance(chrono::Duration::seconds(15));
+    renewal.open();
+    // The next read must check the written turn, not restart admission.
+    basis.reached().await;
+    assert!(h.record().await["turn"]["id"].is_string());
+    basis.open();
+    hub.until(|hub| {
+        messages(hub, "evt.bridge.note")
+            .iter()
+            .any(|m| m.body["state"] == "ended")
+    })
+    .await;
+    running.stop().await.unwrap();
+    h.check();
+}
+
 async fn start_controls(h: &H, count: usize) -> Running {
     let mut config = rules(json!([]));
     for i in 1..count {

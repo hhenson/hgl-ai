@@ -12,6 +12,39 @@ pub(super) struct RunRequest {
 
 const UNCONFIRMED: &str = "cannot confirm outcome at serving bridge";
 
+/// A read may span several passes. Only the seat loop polls it, and
+/// each reply is consumed once for the revision it was started against.
+#[derive(Default)]
+pub(super) struct RulesCheck {
+    revision: u64,
+    read: Option<futures::future::BoxFuture<'static, Result<bool>>>,
+}
+
+impl RulesCheck {
+    async fn current(&mut self, bus: &Bus, revision: u64, until: Option<Time>) -> Result<bool> {
+        if self.revision != revision {
+            self.read = None;
+            self.revision = revision;
+        }
+        let read = self.read.get_or_insert_with(|| {
+            let bus = bus.clone();
+            Box::pin(async move { dispatch::current(&bus, revision).await })
+        });
+        let result = if let Some(until) = until {
+            let clock = bus.hub.clock();
+            tokio::select! {
+                biased;
+                result = read => result,
+                () = clock.until(until) => return Ok(false),
+            }
+        } else {
+            read.await
+        };
+        self.read = None;
+        result
+    }
+}
+
 /// The lock file that a bridge holds while it ends its last turns beside a new one
 /// (hgl-ai#4089).
 const FINISHING: &str = "bridge.finishing";
@@ -837,10 +870,14 @@ impl Bridge {
     }
 
     pub(super) async fn reconcile(&mut self) -> Result<()> {
-        self.reconcile_with(None).await
+        self.reconcile_with(None, &mut RulesCheck::default()).await
     }
 
-    pub(super) async fn reconcile_with(&mut self, leases: Option<&bound::Leases>) -> Result<()> {
+    pub(super) async fn reconcile_with(
+        &mut self,
+        leases: Option<&bound::Leases>,
+        rules: &mut RulesCheck,
+    ) -> Result<()> {
         let bus = self.bus.waiting();
         let waiting = self.waiting.clone();
         // Renewal can extend the lease, but a stuck pass or rules read
@@ -855,12 +892,7 @@ impl Bridge {
                 () = clock.until(until), if leases.is_some() => return Ok(None),
                 pass = waiting.pass() => pass,
             };
-            let current = valid
-                && tokio::select! {
-                    biased;
-                    () = clock.until(until), if leases.is_some() => false,
-                    result = dispatch::current(&bus, revision) => result?,
-                };
+            let current = valid && rules.current(&bus, revision, leases.map(|_| until)).await?;
             Ok(Some((pass, current)))
         };
         let Some((_pass, current)) = self.with_renewals(leases, check).await? else {
@@ -1358,6 +1390,48 @@ pub(super) mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_rules_read_survives_a_beat_only_for_the_same_revision() {
+        for changed in [false, true] {
+            let (bridge, p) = maintenance().await;
+            let writer = p.connect("rules");
+            let first = writer.doc_create(RULES, json!({})).await.unwrap();
+            let mut check = RulesCheck::default();
+            let gate = p.hub.gate(&format!("get:{RULES}"));
+            let until = p.clock.now() + tuning::beat();
+            {
+                let read = check.current(&bridge.bus, first.0, Some(until));
+                tokio::pin!(read);
+                tokio::select! {
+                    () = gate.reached() => {},
+                    _ = &mut read => panic!("missed rules read"),
+                }
+                p.clock.set(until);
+                assert!(!read.await.unwrap());
+            }
+            let revision = if changed {
+                writer.doc_update(RULES, json!({}), first).await.unwrap()
+            } else {
+                first
+            };
+            gate.open();
+            let repeated = p.hub.gate(&format!("get:{RULES}"));
+            let read = check.current(&bridge.bus, revision.0, Some(until + tuning::beat()));
+            tokio::pin!(read);
+            tokio::select! {
+                () = repeated.reached() => {
+                    assert!(changed);
+                    repeated.open();
+                    assert!(read.await.unwrap());
+                }
+                done = &mut read => {
+                    assert!(!changed);
+                    assert!(done.unwrap());
+                }
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_stalled_rules_read_yields_even_when_the_seat_renews() {
         let (mut bridge, p) = maintenance().await;
         let dir = tempfile::tempdir().unwrap();
@@ -1368,7 +1442,8 @@ pub(super) mod tests {
         let cutoff = bound::Leases::cutoff(beat);
         let leases = bound::Leases::new(beat, cutoff);
         let rules = p.hub.gate(&format!("get:{RULES}"));
-        let pass = bridge.reconcile_with(Some(&leases));
+        let mut check = RulesCheck::default();
+        let pass = bridge.reconcile_with(Some(&leases), &mut check);
         tokio::pin!(pass);
         tokio::select! {
             () = rules.reached() => {},
@@ -1382,47 +1457,64 @@ pub(super) mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_slow_desk_renews_before_giving_workers_a_fresh_pass() {
-        let (mut bridge, p) = maintenance().await;
-        let dir = tempfile::tempdir().unwrap();
-        bridge.opts.data_dir = dir.path().into();
-        let mut seat = control(&bridge, "desk").await;
-        let mut reads = Vec::new();
-        for seq in 1..=5 {
-            let id = format!("held-{seq}");
-            reads.push(p.hub.gate(&format!("get:{}", dispatch::note_key(&id))));
-            let (env, body) = Draft::new("note.assign", json!({"text":"work"}))
-                .id(id)
-                .stamp("coordinator", &p.clock);
-            seat.pending.push_back(Delivery::detached(Message {
-                env,
-                body,
-                place: kit::Place::new("notes", seq),
-            }));
-        }
-        bridge.seats.insert("desk".into(), seat);
-        let bus = bridge.bus.waiting();
-        let beat = p.clock.now() + tuning::beat();
-        let cutoff = bound::Leases::cutoff(beat);
-        let leases = bound::Leases::new(beat, cutoff);
-        let until = {
-            let refresh = bridge.refresh_for_workers(&bus, beat, &leases);
-            tokio::pin!(refresh);
-            for read in reads {
-                tokio::select! {
-                    () = read.reached() => {},
-                    _ = &mut refresh => panic!("missed a pending note"),
-                }
-                p.clock.advance(chrono::Duration::seconds(9));
-                read.open();
+        for (count, write_s, read_s) in [(5, 0, 9), (1, 29, 2)] {
+            let (mut bridge, p) = maintenance().await;
+            let dir = tempfile::tempdir().unwrap();
+            bridge.opts.data_dir = dir.path().into();
+            let mut seat = control(&bridge, "desk").await;
+            let mut reads = Vec::new();
+            for seq in 1..=count {
+                let id = format!("held-{seq}");
+                reads.push(p.hub.gate(&format!("get:{}", dispatch::note_key(&id))));
+                let (env, body) = Draft::new("note.assign", json!({"text":"work"}))
+                    .id(id)
+                    .stamp("coordinator", &p.clock);
+                seat.pending.push_back(Delivery::detached(Message {
+                    env,
+                    body,
+                    place: kit::Place::new("notes", seq),
+                }));
             }
-            refresh.await.unwrap()
-        };
-        assert!(leases.expiry() > cutoff);
-        assert!(until > p.clock.now());
-        let name = "worker.impl.demo.1";
-        bridge.astray.insert(name.into());
-        bridge.beat_bound(until).await;
-        assert!(!bridge.astray.contains(name));
+            bridge.seats.insert("desk".into(), seat);
+            let bus = bridge.bus.waiting();
+            let beat = p.clock.now() + tuning::beat();
+            let cutoff = bound::Leases::cutoff(beat);
+            let leases = bound::Leases::new(beat, cutoff);
+            let until = {
+                let put = format!("put:{}", seat::document("desk"));
+                let first = p.hub.gate(&put);
+                let second = p.hub.gate(&put);
+                let refresh = bridge.refresh_for_workers(&bus, beat, &leases);
+                tokio::pin!(refresh);
+                tokio::select! {
+                    () = first.reached() => {},
+                    _ = &mut refresh => panic!("missed lease write"),
+                }
+                p.clock.advance(chrono::Duration::seconds(write_s));
+                first.open();
+                for read in reads {
+                    tokio::select! {
+                        () = read.reached() => {},
+                        _ = &mut refresh => panic!("missed a pending note"),
+                    }
+                    p.clock.advance(chrono::Duration::seconds(read_s));
+                    read.open();
+                }
+                tokio::select! {
+                    () = second.reached() => {},
+                    _ = &mut refresh => panic!("missed overdue lease write"),
+                }
+                p.clock.advance(chrono::Duration::seconds(write_s));
+                second.open();
+                refresh.await.unwrap()
+            };
+            assert!(leases.expiry() > cutoff);
+            assert!(until > p.clock.now());
+            let name = "worker.impl.demo.1";
+            bridge.astray.insert(name.into());
+            bridge.beat_bound(until).await;
+            assert!(!bridge.astray.contains(name));
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -1475,7 +1567,8 @@ pub(super) mod tests {
             p.clock.set(if count == 4 { until } else { beat - delay });
             let rules = p.hub.gate(&format!("get:{RULES}"));
             let second = gates();
-            let reconcile = bridge.reconcile_with(Some(&leases));
+            let mut check = RulesCheck::default();
+            let reconcile = bridge.reconcile_with(Some(&leases), &mut check);
             tokio::pin!(reconcile);
             if count == 5 {
                 tokio::select! {
