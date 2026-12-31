@@ -951,8 +951,12 @@ impl PolicyDoc {
             .await
             .map_err(|_| "rules unavailable")?
             .ok_or("no rules")?;
+        Self::verified(hub, &current).await
+    }
+
+    pub(crate) async fn verified(hub: &dyn Hub, current: &Doc) -> Result<Self, String> {
         let kept = Self::revision_doc(hub, current.revision).await?;
-        Ok(Self::retained(&current, kept.as_ref()))
+        Ok(Self::retained(current, kept.as_ref()))
     }
 
     async fn revision_doc(hub: &dyn Hub, revision: Revision) -> Result<Option<Doc>, String> {
