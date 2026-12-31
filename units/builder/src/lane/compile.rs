@@ -70,10 +70,10 @@ pub(super) fn pin_packers(
         step.run_for(platform) == Some("sh pack.sh") && !skipped(step, whole, &trigger)
     });
     if let Some(step) = packers.next() {
-        ensure!(packers.next().is_none(), "ambiguous pack scripts");
+        ensure!(packers.next().is_none(), invalid("ambiguous pack scripts"));
         ensure!(
             matches!(step.cwd.as_str(), "" | "."),
-            "unexpected pack directory"
+            invalid("unexpected pack directory")
         );
         let path = crate::unit::path(unit, "pack.sh");
         let script = lane.git(src, &["show", &format!("HEAD:{path}")])?;
@@ -94,11 +94,18 @@ pub(super) fn pin_packers(
             ("bridge", "b128922ede791668e7c4f5af774ff99f84556ec5beac6f2c1cede028a03195d0") => {
                 &["lib", "contracts"]
             }
-            _ => bail!("unreviewed compile-only pack script for {unit}"),
+            _ => {
+                return Err(
+                    invalid(format!("unreviewed compile-only pack script for {unit}")).into(),
+                );
+            }
         };
         if !archived.is_empty() {
             // The release recipe unpacks artifacts/compile/<unit>-tests.tar.
-            ensure!(step.name == "compile", "wrong archive output directory");
+            ensure!(
+                step.name == "compile",
+                invalid("wrong archive output directory")
+            );
         }
         step.run = crate::recipe::Run::One(script);
     }
@@ -185,7 +192,7 @@ pub(super) fn select_for(
     select_steps(recipe, b, platform, whole, &request::trigger(b))
 }
 
-fn invalid(reason: impl Into<String>) -> InvalidSteps {
+pub(super) fn invalid(reason: impl Into<String>) -> InvalidSteps {
     InvalidSteps(RecipeError::Invalid(reason.into()))
 }
 
