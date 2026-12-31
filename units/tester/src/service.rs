@@ -18,8 +18,6 @@ pub(crate) const PREFIX: &str = "doc.tester.run.";
 // Reserve room for the event envelope, the verdict word and publication flags.
 // The run includes the original ask and about, which publication strips.
 const RUN_LIMIT: usize = hgl_ai_kit::hub::nats::MAX_MESSAGE_BYTES - (64 << 10);
-/// The longest reason that refuses the steps a request names.
-const REFUSAL: usize = 4 << 10;
 
 /// Keep the outcome, the build's plan and the resources supplied or missing.
 const KEPT: [&str; 7] = [
@@ -81,6 +79,13 @@ fn shorten_failures(run: &mut Value) -> bool {
     let more = rows.len() > most;
     rows.truncate(most);
     more
+}
+
+/// The longest reason that the ended run `r` has room for. One that refuses named tests is
+/// as long as their names, and only the hub's limit may cut it.
+fn reason_room(r: &Value) -> Result<usize> {
+    let rest = serde_json::to_vec(r)?.len() + (1 << 10);
+    Ok(RUN_LIMIT.saturating_sub(rest).max(HUB_MESSAGE))
 }
 
 fn fit_result(run: &mut Value) -> Result<()> {
@@ -1924,7 +1929,7 @@ impl Worker {
                     && let Some(why) = &s.reason
                 {
                     // The asker corrects the request from it, so it keeps its names.
-                    r["reason"] = self.shared(why, REFUSAL).into()
+                    r["reason"] = self.shared(why, reason_room(&r)?).into()
                 } else if !judged(&r) {
                     r["reason"] = self
                         .shared(
@@ -1941,8 +1946,12 @@ impl Worker {
                 tracing::warn!(%id, %error, %cause, "run ends without a result");
                 // The error itself tells the cause, not what is left to share.
                 let whole = e.to_string();
-                let reason = self.shared(&crate::recipe::told(e), 240);
+                let refused = e.downcast_ref::<crate::driver::NoPlan>();
+                let refused = refused.is_some_and(|e| e.invalid);
+                let max = if refused { reason_room(&r)? } else { 240 };
+                let reason = self.shared(&crate::recipe::told(e), max);
                 let cause = match whole.as_str() {
+                    _ if refused => Some("invalid-request"),
                     "ended" | "tester restarted" => Some("ended"),
                     "no tester for this platform" => Some("no-tester"),
                     _ => None,

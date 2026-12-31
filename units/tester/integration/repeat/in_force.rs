@@ -196,11 +196,11 @@ async fn a_replaced_build_under_test_gives_its_asker_no_result() {
     }
 }
 
-/// hgl-ai#7431: the coordinator reads the cause, and the author the reason in full.
+/// hgl-ai#7431: the coordinator reads the cause, and the author the reason in full. The
+/// recipe tells what is wrong, so nothing else is fetched, of the build under test neither.
 #[tokio::test]
 async fn a_wrong_test_name_ends_the_run_as_an_invalid_request_that_names_it() {
-    let long = "x".repeat(35);
-    let names = [1, 2, 3, 4, 5, 6, 7, 8].map(|n| format!("{long}-{n}"));
+    let names: Vec<_> = (0..200).map(|n| format!("{n:0>40}")).collect();
     let mut asked = vec!["unit"];
     asked.extend(names.iter().map(String::as_str));
     let e = Examples::new();
@@ -215,12 +215,18 @@ async fn a_wrong_test_name_ends_the_run_as_an_invalid_request_that_names_it() {
     check_no_result(&p, "asking again with the same names cannot succeed");
     let ended = events(&p, "evt.tester.not_run");
     assert_eq!(ended[0].body["not_run_cause"], "invalid-request");
-    let reason = ended[0].body["reason"].as_str().unwrap();
-    for name in &names {
-        assert!(reason.contains(&format!("no step {name}")), "{reason}");
-    }
-    let (_, listed) = reason.split_once("; steps on ").unwrap();
-    assert!(listed.contains(": unit"), "{reason}");
+    let want = format!(
+        "asking again with the same names cannot succeed: no step {}; steps on {} {}: unit, \
+         night (on nightly)",
+        names.join(", "),
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    );
+    assert_eq!(ended[0].body["reason"], want);
+    let fetched = events(&p, "req.builder.artifact");
+    assert_eq!(fetched.len(), 1);
+    assert_eq!(fetched[0].body["id"], CARRIER);
+    assert_eq!(fetched[0].body["step"], "artifacts/pack/tests.toml");
     service.stop().await.unwrap();
     w.shutdown().await;
     server.abort();

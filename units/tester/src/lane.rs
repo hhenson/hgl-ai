@@ -302,9 +302,13 @@ struct Pieces<'a> {
     once: bool,
     /// A placed Ready may only copy a verified local file.
     local_only: bool,
+    /// Holds the recipe, which then comes first, to the request before any other file.
+    check: Option<RecipeCheck<'a>>,
     #[cfg(unix)]
     reported: BTreeSet<String>,
 }
+
+type RecipeCheck<'a> = Box<dyn Fn(&Path) -> Result<()> + Send + Sync + 'a>;
 
 impl<'a> Pieces<'a> {
     fn of(hub: &'a dyn Hub, lane: &'a Lane, build: &'a Value) -> Self {
@@ -317,6 +321,7 @@ impl<'a> Pieces<'a> {
             taken: None,
             once: false,
             local_only: false,
+            check: None,
             #[cfg(unix)]
             reported: BTreeSet::new(),
         }
@@ -540,6 +545,66 @@ fn inventory(build: &Value) -> Result<Vec<&str>> {
         .collect()
 }
 
+/// The recipe of a pack, as the build lists it.
+const RECIPE: &str = "artifacts/pack/tests.toml";
+
+/// Give `recipe` a step for each of `names` that it lacks and whose program is in the
+/// pack's `tests/`, which `packed` knows. The driver refuses a name that has neither.
+fn add_packed(
+    recipe: &mut Recipe,
+    names: &[String],
+    packed: impl Fn(&str) -> bool,
+) -> Result<BTreeSet<String>> {
+    let mut added = BTreeSet::new();
+    for name in names {
+        if recipe.steps.iter().any(|s| &s.name == name)
+            || !crate::recipe::name_ok(name)
+            || !(packed(name) || (cfg!(windows) && packed(&format!("{name}.exe"))))
+        {
+            continue;
+        }
+        let run = if cfg!(windows) {
+            format!("./tests/{name}")
+        } else {
+            format!("tests/{name}")
+        };
+        recipe
+            .steps
+            .push(serde_json::from_value(json!({"name":name,"run":run}))?);
+        added.insert(name.clone());
+    }
+    Ok(added)
+}
+
+/// Whether the recipe at `path`, with the programs that `b` lists, has the tests that `r`
+/// names. What is wrong with them needs no other file (hgl-ai#7431).
+fn check_named(r: &Value, b: &Value, names: &[String], path: &Path) -> Result<()> {
+    let text = crate::recipe::read(path).context("unusable packed tests.toml")?;
+    let mut recipe = Recipe::parse(&text)?;
+    check_owner(&recipe, r)?;
+    let listed: BTreeSet<_> = inventory(b)?
+        .into_iter()
+        .filter_map(|path| path.strip_prefix("artifacts/pack/tests/"))
+        .collect();
+    add_packed(&mut recipe, names, |file| listed.contains(file))?;
+    let platform = crate::build::Platform::current().context("unknown tester platform")?;
+    let opts = driver::Options {
+        release: r["kind"] == "release",
+        only: Some(names.to_vec()),
+        trigger: trigger(r)?,
+        ..Default::default()
+    };
+    Ok(driver::check_names(&recipe, platform, &opts)?)
+}
+
+fn trigger(r: &Value) -> Result<driver::Trigger> {
+    let asked = r.get("worktree_trigger").cloned();
+    Ok(asked
+        .map(serde_json::from_value)
+        .transpose()?
+        .unwrap_or_default())
+}
+
 async fn fetch(
     mut pieces: Pieces<'_>,
     dest: &Path,
@@ -548,7 +613,10 @@ async fn fetch(
     send: &tokio::sync::watch::Sender<Value>,
 ) -> Result<u64> {
     let build = pieces.build;
-    let items = inventory(build)?;
+    let mut items = inventory(build)?;
+    if pieces.check.is_some() {
+        items.sort_by_key(|path| *path != RECIPE);
+    }
     let most = u64::from(pieces.lane.figures().build_artifacts_gib) << 30;
     fetch_paths(&mut pieces, dest, inputs, cancel, send, &items, most).await
 }
@@ -659,6 +727,11 @@ async fn fetch_paths(
                 break hash.finalize().into();
             }
         };
+        if path == RECIPE
+            && let Some(check) = &pieces.check
+        {
+            check(&target)?;
+        }
         inputs.insert(target, digest);
     }
     ensure!(inputs.len() > initial_files, "empty artifact");
@@ -1383,8 +1456,15 @@ impl Lane {
         let tmp = base.join("scratch");
         let out = base.join("output");
         let mut inputs = BTreeMap::new();
+        let named = match diagnostic {
+            true => None,
+            false => crate::plan::selectors(r)?,
+        };
         let pieces = Pieces {
             local_only: crate::plan::placed_ready(r, b),
+            check: named.map(|names| -> RecipeCheck<'_> {
+                Box::new(move |path| check_named(r, b, &names, path))
+            }),
             ..Pieces::of(h, self, b)
         };
         let pack_left = if diagnostic {
@@ -1492,30 +1572,12 @@ impl Lane {
             recipe.steps.retain(|s| selected.contains(&s.name));
         }
         self.check_jobs(&recipe)?;
-        let mut build_only = BTreeSet::new();
-        if let Some(names) = &only {
-            for name in names {
-                if !recipe.steps.iter().any(|s| &s.name == name) {
-                    let packed = crate::recipe::name_ok(name)
-                        && (pack.join("tests").join(name).is_file()
-                            || (cfg!(windows)
-                                && pack.join("tests").join(format!("{name}.exe")).is_file()));
-                    if !packed {
-                        // The driver refuses the run and names each such step.
-                        continue;
-                    }
-                    let run = if cfg!(windows) {
-                        format!("./tests/{name}")
-                    } else {
-                        format!("tests/{name}")
-                    };
-                    recipe
-                        .steps
-                        .push(serde_json::from_value(json!({"name":name,"run":run}))?);
-                    build_only.insert(name.clone());
-                }
-            }
-        }
+        let build_only = match &only {
+            None => BTreeSet::new(),
+            Some(names) => add_packed(&mut recipe, names, |file| {
+                pack.join("tests").join(file).is_file()
+            })?,
+        };
         if self.admission.is_none() {
             self.in_force_now()
                 .rules
@@ -1564,12 +1626,7 @@ impl Lane {
                 .cloned()
                 .map(serde_json::from_value)
                 .transpose()?,
-            trigger: r
-                .get("worktree_trigger")
-                .cloned()
-                .map(serde_json::from_value)
-                .transpose()?
-                .unwrap_or_default(),
+            trigger: trigger(r)?,
             keep_going: r["kind"] == "release"
                 || r["asked"]["request"]["body"]["keep_going"] == true,
             after_failure,

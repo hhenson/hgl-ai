@@ -1,10 +1,11 @@
 //! Named steps that a run cannot have (hgl-ai#7431).
-use super::{Options, elsewhere};
+use super::{Options, elsewhere, scope_exclusion};
 use crate::build::Platform;
 use crate::recipe::{Recipe, Step, StepTrigger};
 
 /// Why a run has no plan.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("{why}")]
 pub(crate) struct NoPlan {
     pub(crate) why: String,
     /// The names asked for are at fault, so the same request fails again.
@@ -20,40 +21,44 @@ impl From<String> for NoPlan {
     }
 }
 
-/// The refusal of `names`, if one of them is no step of this platform and processor.
-pub(super) fn wrong_names(recipe: &Recipe, platform: Platform, names: &[String]) -> Option<NoPlan> {
-    let wrong: Vec<_> = names
-        .iter()
-        .filter_map(|name| {
-            let Some(step) = recipe.steps.iter().find(|s| &s.name == name) else {
-                return Some(format!("no step {name}"));
-            };
-            elsewhere(step, platform)?;
-            Some(format!("step {name} runs on {}", places(step, platform)))
-        })
-        .collect();
-    (!wrong.is_empty()).then(|| refusal(recipe, platform, &wrong))
-}
-
-/// The refusal of a run whose `names` are all left out by its trigger.
-pub(super) fn all_left_out(
+/// Refuse the steps that `opts` names if one of them is no step of this platform and
+/// processor, or if the trigger leaves out all of them. The refusal then tells of each
+/// name that gets no run, so that one correction is enough.
+pub(crate) fn check_names(
     recipe: &Recipe,
     platform: Platform,
-    names: &[String],
     opts: &Options,
-) -> NoPlan {
-    let steps = recipe.steps.iter().filter(|s| names.contains(&s.name));
-    let wrong: Vec<_> = steps
-        .filter(|s| s.trigger_skip(&opts.trigger).is_some())
-        .map(|s| format!("this run's trigger does not select step {}", shown(s)))
-        .collect();
-    refusal(recipe, platform, &wrong)
-}
-
-/// The names of the steps go last, since a long reason is cut at its end.
-fn refusal(recipe: &Recipe, platform: Platform, wrong: &[String]) -> NoPlan {
-    let steps = recipe.steps.iter();
-    let here: Vec<_> = steps
+) -> Result<(), NoPlan> {
+    let Some(names) = opts.only.as_deref().filter(|names| !names.is_empty()) else {
+        return Ok(());
+    };
+    let (mut unknown, mut wrong, mut left_out) = (Vec::new(), Vec::new(), Vec::new());
+    for name in names {
+        match recipe.steps.iter().find(|s| &s.name == name) {
+            None => unknown.push(name.as_str()),
+            Some(step) if elsewhere(step, platform).is_some() => {
+                wrong.push(format!("step {name} runs on {}", places(step, platform)));
+            }
+            Some(step) if scope_exclusion(step, platform, opts).is_some() => {
+                left_out.push(shown(step));
+            }
+            Some(_) => {}
+        }
+    }
+    if unknown.is_empty() && wrong.is_empty() && left_out.len() < names.len() {
+        return Ok(());
+    }
+    // One heading for many names: the reason is then no longer than the request.
+    if !unknown.is_empty() {
+        wrong.insert(0, format!("no step {}", unknown.join(", ")));
+    }
+    if !left_out.is_empty() {
+        let steps = left_out.join(", ");
+        wrong.push(format!("this run's trigger does not select step {steps}"));
+    }
+    let here: Vec<_> = recipe
+        .steps
+        .iter()
         .filter(|s| elsewhere(s, platform).is_none())
         .map(shown)
         .collect();
@@ -61,14 +66,14 @@ fn refusal(recipe: &Recipe, platform: Platform, wrong: &[String]) -> NoPlan {
         true => "none".to_owned(),
         false => here.join(", "),
     };
-    NoPlan {
+    Err(NoPlan {
         why: format!(
             "asking again with the same names cannot succeed: {}; steps on {platform} {}: {here}",
             wrong.join("; "),
             std::env::consts::ARCH,
         ),
         invalid: true,
-    }
+    })
 }
 
 /// Where `step` runs, for a reader who asked for it on `platform`.

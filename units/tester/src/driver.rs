@@ -21,7 +21,7 @@ mod schedule;
 mod step;
 pub(crate) mod test_retry;
 pub(crate) mod times;
-pub(crate) use refused::NoPlan;
+pub(crate) use refused::{NoPlan, check_names};
 use step::StepContext;
 
 pub use crate::selection::Trigger;
@@ -278,11 +278,7 @@ pub(crate) fn plan<'a>(
     platform: Platform,
     opts: &Options,
 ) -> Result<Plan<'a>, NoPlan> {
-    if let Some(names) = &opts.only
-        && let Some(refused) = refused::wrong_names(recipe, platform, names)
-    {
-        return Err(refused);
-    }
+    check_names(recipe, platform, opts)?;
     let steps = recipe
         .plan(platform, opts.only.as_deref())
         .map_err(|e| e.to_string())?;
@@ -366,12 +362,7 @@ pub(crate) fn plan<'a>(
             .all(|(_, plan)| plan.trigger_skip.is_some() && plan.left_for.is_none()),
     };
     if none {
-        return Err(match &opts.only {
-            Some(names) if !names.is_empty() => {
-                refused::all_left_out(recipe, platform, names, opts)
-            }
-            _ => "no matching test plan for this platform".to_owned().into(),
-        });
+        return Err("no matching test plan for this platform".to_owned().into());
     }
     Ok(Plan {
         rows: planned,

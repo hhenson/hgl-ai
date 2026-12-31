@@ -197,8 +197,12 @@ fn a_run_refuses_wrong_names_by_name_and_for_good() {
         (&["mac"], "step mac runs on macos, not on linux"),
         (&["unit", "unti"], "no step unti"),
         (
-            &["unti", "unit", "mac"],
-            "no step unti; step mac runs on macos, not on linux",
+            &["unti", "unit", "mac", "nihgt"],
+            "no step unti, nihgt; step mac runs on macos, not on linux",
+        ),
+        (
+            &["night", "unti"],
+            "no step unti; this run's trigger does not select step night (on nightly)",
         ),
         (
             &["night"],
@@ -212,8 +216,10 @@ fn a_run_refuses_wrong_names_by_name_and_for_good() {
         let want = format!("asking again with the same names cannot succeed: {wrong}; {here}");
         assert_eq!(s.reason.unwrap(), want);
     }
-    let s = asked(&["unit"]);
-    assert_eq!((s.status, s.not_run_cause), (BuildStatus::Pass, None));
+    for names in [&["unit"][..], &["unit", "night"]] {
+        let s = asked(names);
+        assert_eq!((s.status, s.not_run_cause), (BuildStatus::Pass, None));
+    }
 }
 
 #[test]
