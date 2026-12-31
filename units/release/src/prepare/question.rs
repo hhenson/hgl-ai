@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 use super::{
     Held, Preparer, on_github,
     prove::{BLOCKER, BUG, Closer, is_p1, remember_blockers},
-    publish::TAG,
+    publish::{TAG, is_let_out},
     rehearse::SYNC,
     set_step,
 };
@@ -85,9 +85,11 @@ enum Recheck {
         known_bugs: Option<Vec<Bug>>,
         missing: Vec<String>,
     },
-    /// The tag is already on GitHub at the cut, by this unit or by hand; the cutoff has been
-    /// crossed.
+    /// The tag is on GitHub at the cut, and the unit had begun to make it: the checks held right
+    /// before that, and the cutoff has been crossed.
     Tagged,
+    /// It is there and the unit had not come to it, so somebody made it by hand.
+    Found,
     Reopen {
         step: &'static str,
         reason: String,
@@ -505,9 +507,15 @@ impl Preparer {
 
         // Re-read settings after remote recheck reads: if `gate` or `status_by` changed while
         // recheck was in flight, re-run recheck against the current requirements before saving.
+        let mut found = false;
         let checked = loop {
-            let checked = self.recheck(r, &held.run, &figures, step).await?;
+            let checked = self.recheck(r, &held.run, &figures, found, step).await?;
             *step = RECHECK;
+            if matches!(checked, Recheck::Found) && is_let_out(&held.run) {
+                // It would go on to write: what else the recheck looks at has to hold for that.
+                found = true;
+                continue;
+            }
             let Recheck::Ready { .. } = &checked else {
                 break checked;
             };
@@ -522,28 +530,13 @@ impl Preparer {
             figures = current;
             break checked;
         };
+        if found {
+            let stands = self.stands(r, &held.run, &figures, checked).await?;
+            return self.adopt(held, stands).await;
+        }
         match checked {
-            Recheck::Tagged => {
-                let at = utc_stamp(self.now());
-                let mut tag = json!({ "state": "done", "at": at });
-                if held.run.step(TAG).is_none() {
-                    // By hand. `approval` stays as it is, so a run that nobody let out has none.
-                    tag["found"] = json!(true);
-                    if withdraw_in_doc(&mut held.value, &at, "the tag is on GitHub already") {
-                        remove_step(&mut held.value, QUESTION);
-                    }
-                }
-                restore_reviews(held, &at);
-                if !held.run.done(RECHECK) {
-                    remove_step(&mut held.value, RECHECK);
-                }
-                held.value["state"] = json!("publishing");
-                set_step(&mut held.value, TAG, tag);
-                self.save(held).await?;
-                self.flush_withdraw(&held.run).await?;
-                tracing::info!(repo = %r.repo, version = ?held.run.version, "the tag is there");
-                Ok(Decided::Done)
-            }
+            Recheck::Tagged => self.adopt(held, true).await,
+            Recheck::Found => self.adopt(held, false).await,
             Recheck::Wrong(reason) => {
                 // Let `Preparer::failed` persist both the withdrawal and the stop in one write,
                 // then flush the withdrawal.
@@ -621,17 +614,7 @@ impl Preparer {
                 }
 
                 let body = question_body(r, &held.run, &proofs, known_bugs, &missing)?;
-                let w = waits::of(self.hub.as_ref(), &held.run).await?;
-                let current_qid = held.run.question.as_ref().map(|q| q.id.as_str());
-                // Compare against the saved body even when `sent` is false (publication may have
-                // succeeded before the post-publish `waits` write was cut off).
-                let saved_body = w
-                    .waits
-                    .question
-                    .as_ref()
-                    .filter(|a| Some(a.id.as_str()) == current_qid)
-                    .and_then(|a| a.body.as_ref());
-                let card_changed = saved_body.is_some_and(|prev| prev != &body);
+                let card_changed = self.card_changed(&held.run, &body).await?;
 
                 if has_yes && !card_changed {
                     let changed = apply_rechecked(held, &proofs, &missing, overridden, &at);
@@ -712,11 +695,81 @@ impl Preparer {
         }
     }
 
+    /// Whether the open question shows something else than `body` would.
+    async fn card_changed(&self, run: &Run, body: &Value) -> Result<bool> {
+        let w = waits::of(self.hub.as_ref(), run).await?;
+        let current_qid = run.question.as_ref().map(|q| q.id.as_str());
+        // Compare against the saved body even when `sent` is false (publication may have
+        // succeeded before the post-publish `waits` write was cut off).
+        let saved_body = w
+            .waits
+            .question
+            .as_ref()
+            .filter(|a| Some(a.id.as_str()) == current_qid)
+            .and_then(|a| a.body.as_ref());
+        Ok(saved_body.is_some_and(|prev| prev != body))
+    }
+
+    /// Whether what let the run out still holds, by a recheck that passed over the tag.
+    async fn stands(
+        &self,
+        r: &Entry,
+        run: &Run,
+        figures: &Figures,
+        checked: Recheck,
+    ) -> Result<bool> {
+        let Recheck::Ready {
+            proofs,
+            known_bugs,
+            missing,
+        } = checked
+        else {
+            return Ok(false);
+        };
+        if !is_overridden(run) && figures.approval(&r.repo) == Approval::None {
+            return Ok(true);
+        }
+        let body = question_body(r, run, &proofs, known_bugs, &missing)?;
+        Ok(valid_yes(run) && !self.card_changed(run, &body).await?)
+    }
+
+    /// Go on from a tag that is there. Without `stands` nothing lets the run change GitHub any
+    /// more: neither a yes nor `approval` stays on its record, and it only reads.
+    async fn adopt(&self, held: &mut Held, stands: bool) -> Result<Decided> {
+        let at = utc_stamp(self.now());
+        let mut tag = json!({ "state": "done", "at": at });
+        if held.run.step(TAG).is_none() {
+            tag["found"] = json!(true);
+            if withdraw_in_doc(&mut held.value, &at, "the tag is on GitHub already") {
+                remove_step(&mut held.value, QUESTION);
+            }
+        }
+        if !stands && let Some(doc) = held.value.as_object_mut() {
+            doc.remove("approval");
+            if doc.remove("answer").is_some() {
+                doc.remove("question");
+            }
+        }
+        restore_reviews(held, &at);
+        if !held.run.done(RECHECK) || !stands {
+            remove_step(&mut held.value, RECHECK);
+        }
+        held.value["state"] = json!("publishing");
+        set_step(&mut held.value, TAG, tag);
+        self.save(held).await?;
+        self.flush_withdraw(&held.run).await?;
+        let (repo, version) = (&held.run.repo, &held.run.version);
+        tracing::info!(%repo, ?version, stands, "the tag is there");
+        Ok(Decided::Done)
+    }
+
+    /// `found`: the tag is there and was made by hand, so all else is looked at.
     async fn recheck(
         &self,
         r: &Entry,
         run: &Run,
         figures: &Figures,
+        found: bool,
         step: &mut &'static str,
     ) -> Result<Recheck> {
         let (hub, repo) = (self.hub.as_ref(), r.repo.as_str());
@@ -735,23 +788,35 @@ impl Preparer {
         };
         let public = self.github.tags(repo).await;
         let public = public.context("GitHub's tags cannot be read")?;
-        if let Some(tag_name) = public
+        let tag_name = public
             .iter()
-            .find(|tag| r.how.version_of(tag) == Some(version))
-        {
+            .find(|tag| r.how.version_of(tag) == Some(version));
+        ensure!(
+            !found || tag_name.is_some(),
+            "GitHub showed the tag of {version}, and does not any more"
+        );
+        if let Some(tag_name) = tag_name {
             let tagged = self
                 .github
                 .tagged(repo, tag_name)
                 .await
                 .context("the tag on GitHub cannot be read")?;
-            if tagged.commit == cut {
+            let at = &tagged.commit;
+            if at != cut {
+                let why = format!(
+                    "the version {version} is no longer free: the tag {tag_name} on GitHub is at \
+                     {at}, not at the cut {cut}"
+                );
+                // The next look stops at it.
+                ensure!(!found, why);
+                return Ok(Recheck::Wrong(why));
+            }
+            if run.step(TAG).is_some() {
                 return Ok(Recheck::Tagged);
             }
-            let at = &tagged.commit;
-            return Ok(Recheck::Wrong(format!(
-                "the version {version} is no longer free: the tag {tag_name} on GitHub is at {at}, \
-                 not at the cut {cut}"
-            )));
+            if !found {
+                return Ok(Recheck::Found);
+            }
         }
         let taken = seen
             .tags

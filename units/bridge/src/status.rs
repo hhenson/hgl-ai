@@ -1,4 +1,4 @@
-//! `hgl-ai bridge status` (cmd.bridge.status.v1): the hosts with their seats, and each
+//! `hgl-ai bridge status` (cmd.bridge.status.v2): the hosts with their seats, and each
 //! note that waits, with why and the way past it. It reads the hub alone, so it has the
 //! seats and the notes of a bridge that is away too (hgl-ai#4379).
 //!
@@ -653,9 +653,9 @@ impl View {
             let text = format!("its document cannot be read, and only a drop gets past it: {drop}");
             return Ok(Why::new("held", text));
         }
-        if let Some(waits) = self.gathers(open, &served) {
-            let text = format!("{waits}. {} takes it alone now", way(ways::DELIVER));
-            return Ok(Why::new("busy", text));
+        if let Some(wait) = self.gathers(open, &served) {
+            let text = format!("{wait}. {} takes it alone now", way(ways::DELIVER));
+            return Ok(Why::new("tick", text));
         }
         let by = open.by(&self.rules)?;
         let docs = BTreeSet::from([by.as_str(), served.as_str()]);
@@ -736,8 +736,12 @@ impl View {
     }
 
     /// That a worker's lines wait for the tick after which one turn takes them ([`gather`]).
-    /// The contract has no word of its own for that. It is no stall, so the row is `busy`.
+    /// It is no stall. A control seat alone gathers: a worker or a topic that has such a note
+    /// takes it as any other.
     fn gathers(&self, open: &Open, served: &str) -> Option<String> {
+        if !matches!(open.seat, Seat::Control { .. }) {
+            return None;
+        }
         let msg = open.msg.as_ref().filter(|_| !open.delivers)?;
         let role = bound::control_role(&self.rules, served);
         let role = role.as_str().unwrap_or_default();
@@ -1262,7 +1266,7 @@ mod tests {
             let mut argv: Vec<&str> = args.to_vec();
             argv.push("--json");
             let record = json!({"args":argv,"exit":0,"result":done.value});
-            let wrong = self.contracts.check_value("cmd.bridge.status.v1", &record);
+            let wrong = self.contracts.check_value("cmd.bridge.status.v2", &record);
             assert!(wrong.is_empty(), "{wrong:?}: {record}");
             done
         }
@@ -1926,14 +1930,29 @@ mod tests {
         for id in ["lines", "asked"] {
             let note = Draft::new("note.distil", json!({})).id(id);
             rig.bridge.send_note("desk", note).await.unwrap();
-            rig.taken(id, &desk).await;
+            let taken = json!({"note":id,"seat":desk,"kind":"note.distil",
+                "sender":"bridge.one","state":"taken"});
+            rig.state(taken).await;
         }
         let asked = json!({"note":"asked","seat":desk,
             "overrides":[{"request":"r1","way":"deliver"}]});
         rig.doc("doc.bridge.note.asked", asked).await;
+        // One that was sent to a worker waits for no tick.
+        rig.bound("impl", 12, "one", json!({})).await;
+        let to = worker("impl", 12);
+        let sent = Draft::new("note.distil", json!({})).id("sent");
+        let seat = seat_of(&to).unwrap();
+        rig.bridge.send_note_to(&seat, sent).await.unwrap();
+        let taken = json!({"note":"sent","seat":to,"kind":"note.distil",
+            "sender":"bridge.one","state":"taken"});
+        rig.state(taken).await;
 
         let done = rig.look().await;
-        assert_eq!(note(&done, "lines")["waits"], "busy");
+        assert_eq!(note(&done, "sent")["waits"], "busy");
+        assert!(!text_of(&done, "sent").contains("next tick"));
+        assert_eq!(note(&done, "lines")["waits"], "tick");
+        assert_eq!(note(&done, "lines")["kind"], "distil");
+        assert_ne!(note(&done, "asked")["waits"], "tick");
         let text = text_of(&done, "lines").to_owned();
         for part in [
             format!("the next tick of the schedule distil, due at {due}"),
@@ -1958,6 +1977,7 @@ mod tests {
             "{waiting}"
         );
         assert!(!waiting.contains("due at"), "{waiting}");
+        assert_eq!(note(&done, "lines")["waits"], "tick");
 
         let name = "doc.bridge.seat.control.desk";
         let live = rig.bridge.doc_get(name).await.unwrap().unwrap();
@@ -1967,6 +1987,7 @@ mod tests {
         rig.bridge.doc_update(name, value, at).await.unwrap();
         let done = rig.look().await;
         assert!(!text_of(&done, "lines").contains("next tick"));
+        assert_eq!(note(&done, "lines")["waits"], "busy");
     }
 
     #[test]

@@ -673,6 +673,39 @@ async fn a_run_on_a_tag_is_not_one_of_a_branch_with_its_name() {
     w.hub.state().run_rows.as_mut().unwrap().push(its);
     let run = look().await.unwrap().unwrap();
     assert_eq!((run.id, run.attempt, run.over), (1, 2, Some(Ok(()))));
+    // Another tag's is not it, whatever name it shows.
+    let another = row(6, "@refs/tags/1.1", "push", "1.0", &main);
+    w.hub.state().run_rows = Some(vec![another]);
+    assert_eq!(look().await.unwrap(), None);
+
+    // The branch is gone, and a run that does not say what it is of can be its own.
+    let kept = |kind: &str, minute: u32| {
+        json!({
+            "ref": "refs/heads/1.0", "activity_type": kind,
+            "timestamp": format!("2026-12-24T06:{minute:02}:00Z"),
+        })
+    };
+    let made = |minute: u32| {
+        let mut run = row(7, "", "push", "1.0", &main);
+        run["created_at"] = json!(format!("2026-12-24T06:{minute:02}:00Z"));
+        run
+    };
+    w.hub.state().activity = vec![kept("branch_deletion", 20), kept("branch_creation", 10)];
+    for (minute, is_its) in [(5, true), (10, false), (15, false), (20, false), (25, true)] {
+        w.hub.state().run_rows = Some(vec![made(minute)]);
+        assert_eq!(look().await.unwrap().is_some(), is_its, "{minute}");
+    }
+    // Its start is not on record any more.
+    w.hub.state().activity = vec![kept("branch_deletion", 20)];
+    w.hub.state().run_rows = Some(vec![made(5)]);
+    assert_eq!(look().await.unwrap(), None);
+    w.hub.state().run_rows = Some(vec![row(7, "", "push", "1.0", &main)]);
+    assert_eq!(look().await.unwrap(), None);
+    // What cannot be read is no word for it.
+    w.hub.state().activity = vec![json!({ "ref": "refs/heads/1.0" })];
+    assert!(look().await.is_err());
+    w.hub.state().activity.clear();
+    assert!(look().await.unwrap().is_some());
 
     // While there is such a branch no run counts, and none is started.
     w.set("refs/tags/1.0", &main);

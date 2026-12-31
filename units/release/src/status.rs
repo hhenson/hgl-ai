@@ -21,7 +21,7 @@ use crate::{
     intake,
     list::{List, Names},
     plan,
-    prepare::{IDLE, START, on_tag, waits_of},
+    prepare::{IDLE, START, waits_of},
     redact::line,
     run::{self, Doc, Need, ProofState, Run, State, StepState},
     sync::CHECK,
@@ -333,7 +333,7 @@ pub fn stalls(run: &Run, waits: &Result<Waits>, list: &List) -> Vec<Stall> {
 /// version's.
 fn unserved(run: &Run, list: &List) -> Option<Stall> {
     let r = list.release(&run.repo)?;
-    if run.state != State::Publishing || !on_tag(r).iter().all(|step| run.done(step)) {
+    if run.state != State::Publishing || !plan::on_tag(r).iter().all(|(step, _)| run.done(step)) {
         return None;
     }
     let later = plan::after(r).into_iter().map(|step| step.name);

@@ -309,16 +309,23 @@ asks nothing more. The recheck is made again right before the tag.
   each later step too: `abandon`, and the next number. A page that is a draft or for another commit
   is for a person to put right on GitHub, and then `again`.
 - **A run of a workflow** counts by the workflow, the event, the tag and the commit, and the newest
-  one does. A branch can have the name of the tag, and GitHub shows a run by the name alone: while
-  there is such a branch none counts and none is started, and the reason says to take it away.
+  one does. A branch can have the name of the tag, and GitHub shows a run by the name alone. While
+  there is such a branch none counts and none is started, and the reason says to take it away. Once
+  it is gone, a run counts only if it names the tag's whole ref, if a release page started it, or
+  if GitHub's record of the branch shows that there was none when the run was made.
 - **Its failed jobs run again** by themselves, `reruns` times. After that the run stops. `again`
-  gives it a new limit and as many new tries. A wish that GitHub does not show within `start_wait` is
+  gives it a new limit and as many new tries. If GitHub refuses to, it is asked again for
+  `retry_for` from the first refusal. A wish that GitHub does not show within `start_wait` is
   sent again, as the same try.
 - **It has `start_wait` to begin** and then `timeout.REPO` to end, from each new attempt on.
 - **A tag that was made by hand** at the cut is accepted at the recheck. An open question is
-  withdrawn. If the run was not let out by then, it changes nothing on GitHub: it reads and records
-  each step, and stops at one that is missing or failed there. The owner's own command
+  withdrawn. If the run was let out by then, the whole recheck is made for it, and only where all of
+  it holds, and the forge has no tag of that version, may it still change GitHub. Any other run
+  loses its yes and its `approval`. It changes nothing on GitHub: it reads and records each step,
+  and stops at one that is missing or failed there. The owner's own command
   (hgl-ai#4340) does that step, and `again` goes on from it.
+- **What the workflow itself decides,** which files it builds, verifies and publishes, is in
+  `src/assets.rs` with its tests. The workflow still uses the scripts in `ci/` (hgl-ai#7203).
 - **After the workflows** the run stays open for the version that does the rest, and the operator is
   told. Do not `abandon` one that is out: its number would count as never released.
 
@@ -650,6 +657,7 @@ Copied at `7559d94c3fe6929d700e7f7094e505a76596025a`.
 | `Http`, the `Link` parser and `check_same_api_base` of `crates/forge/src/forge/http.rs` and `http/transport.rs` | `src/github/http.rs` | One provider, so one way to page; its limits are settings |
 | `push`, `update_branch_if` of `crates/forge/src/forge/github/git.rs` | `src/git.rs`, `Copy::push` | One function; it refuses a move that is not forward |
 | The steps `tag`, `workflow` and the page of `tooling/release-run.sh` (hgl-ai#4340), with `workflow` and `wrong_tag` of `tooling/test-release-run.sh` | `src/prepare/publish.rs`, `tests/publish.rs` | The run's document is the record in place of a log, a failed job runs again by itself, and a branch with the tag's name is told apart |
+| The decisions of `ci/release-plan.sh`, `ci/verify-release.sh` and `ci/publish-release.sh`, with their cases in `ci/test-release.sh` | `src/assets.rs` | They take what was read and do nothing themselves; an attestation is given as what it says |
 | `GithubPublicProvider::runs_at` of `crates/forge/src/forge/github/release_back.rs` | `src/github.rs`, `Session::runs` | Without the jobs |
 | The daily sync by hand (a script on the hub's host, not in this repository) | `src/sync.rs`, `src/github/sync.rs` | Its rule for an earlier sync commit is kept. A direct push takes the place of its pull request, pins give the order, and the tap goes to the forge |
 | `read` of `crates/forge/src/forge/github/intake.rs`; `IntakeRecord` of `crates/release/src/release_back/store.rs` | `src/github/intake.rs`; `Book` in `src/intake.rs` | One REST list of a repository in place of a GraphQL batch, and all that is open in place of a cursor. The record has one document for each repository, with the request until it is filed |

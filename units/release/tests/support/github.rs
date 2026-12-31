@@ -147,6 +147,8 @@ pub struct State<S> {
     pub started: Vec<(String, String, String)>,
     /// Each run whose failed jobs were run again.
     pub rerun: Vec<u64>,
+    /// What GitHub has recorded of the branch that is asked for.
+    pub activity: Vec<Value>,
     pub pages: BTreeMap<String, Value>,
     pub pulls: Vec<Pull>,
     pub issues: Vec<bool>,
@@ -246,6 +248,7 @@ impl<S: Store> GitHub<S> {
             ends_of: BTreeMap::new(),
             started: Vec::new(),
             rerun: Vec::new(),
+            activity: Vec::new(),
             pages: BTreeMap::new(),
             pulls: Vec::new(),
             issues: Vec::new(),
@@ -530,6 +533,11 @@ impl<S: Store> GitHub<S> {
                     .filter_map(|name| name.strip_prefix("refs/tags/"));
                 let tags: Vec<_> = tags.map(|name| json!({ "name": name })).collect();
                 self.part(repo, "tags", &tags, &asked)
+            }
+            ("GET", ["activity"]) => {
+                assert!(asked("ref").unwrap().contains("heads"));
+                let all = self.state().activity.clone();
+                self.part(repo, "activity", &all, &asked)
             }
             ("GET", ["compare", range]) => {
                 let (main, commit) = range.split_once("...").unwrap();

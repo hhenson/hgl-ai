@@ -189,6 +189,33 @@ pub struct Run {
     pub status: String,
     pub conclusion: Option<String>,
     pub html_url: String,
+    #[serde(default)]
+    pub created_at: Option<Time>,
+}
+
+/// Whether there was a branch, or can have been, when a run was made: by what GitHub has recorded
+/// of that branch, each with its time.
+fn had_branch(activity: &[Value], made: Option<Time>) -> Result<bool> {
+    let read = |entry: &Value| {
+        let at = entry["timestamp"].as_str()?.parse::<Time>().ok()?;
+        Some((at, entry["activity_type"].as_str()?.to_owned()))
+    };
+    let all: Option<Vec<_>> = activity.iter().map(read).collect();
+    let mut all = all.context("GitHub gave an activity that cannot be read")?;
+    if all.is_empty() {
+        return Ok(false);
+    }
+    all.sort();
+    let Some(made) = made else { return Ok(true) };
+    // The times are of whole seconds, so one in the same second says nothing.
+    if all.iter().any(|(at, _)| *at == made) {
+        return Ok(true);
+    }
+    let before = all.iter().rfind(|(at, _)| *at < made);
+    Ok(match before {
+        Some((_, kind)) => kind != "branch_deletion",
+        None => all[0].1 != "branch_creation",
+    })
 }
 
 impl Run {
@@ -198,10 +225,15 @@ impl Run {
         path.strip_prefix(".github/workflows/") == Some(file)
     }
 
-    /// Whether GitHub says that it is from a branch. It can have the name of a tag.
-    fn is_from_branch(&self) -> bool {
-        let from = self.path.split_once('@');
-        from.is_some_and(|(_, from)| from.starts_with("refs/heads/"))
+    /// Whether it is of the tag, as far as it says so itself. `None`: it could be of a branch
+    /// with the same name as well.
+    fn is_of_tag(&self, tag: &str) -> Option<bool> {
+        match self.path.split_once('@') {
+            Some((_, from)) if from == format!("refs/tags/{tag}") => Some(true),
+            Some((_, from)) if from != tag && from != self.head_sha => Some(false),
+            // Only a tag has a release page.
+            _ => (self.event == "release").then_some(true),
+        }
     }
 
     /// As the runs of a release read it.
@@ -1172,13 +1204,31 @@ impl Publisher for Client {
         let watch = self.step(repo, Step::Watch).await?;
         let file = watch.file_of(workflow).await?;
         let its = |run: &Run| {
-            run.is_of(&file)
-                && run.event == event
-                && run.head_branch.as_deref() == Some(tag)
-                && !run.is_from_branch()
+            run.is_of(&file) && run.event == event && run.head_branch.as_deref() == Some(tag)
         };
         let runs = watch.runs(commit).await?.into_iter().filter(its);
-        Ok(runs.max_by_key(|run| run.id).map(Run::shown))
+        let mut runs: Vec<_> = runs.collect();
+        runs.sort_by_key(|run| std::cmp::Reverse(run.id));
+        let mut activity = None;
+        for run in runs {
+            let is_its = match run.is_of_tag(tag) {
+                Some(is_its) => is_its,
+                // A branch that is gone can have made it.
+                None => {
+                    if activity.is_none() {
+                        let read = self.step(repo, Step::Read).await?;
+                        let of = format!("refs/heads/{tag}");
+                        let all = read.all(&["activity"], &[("ref", of.as_str())], None).await;
+                        activity = Some(all.context("whether a branch had the tag's name")?);
+                    }
+                    !had_branch(activity.as_deref().unwrap_or_default(), run.created_at)?
+                }
+            };
+            if is_its {
+                return Ok(Some(run.shown()));
+            }
+        }
+        Ok(None)
     }
 
     async fn start_on_tag(&self, repo: &str, workflow: &str, tag: &str) -> Result<()> {

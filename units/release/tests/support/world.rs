@@ -22,7 +22,7 @@ use hgl_ai_release::{
     figures::Live,
     installed::Installed,
     intake::Intake,
-    prepare::{Preparer, Started},
+    prepare::{Act, Asked, Preparer, Started},
     revoked::Rules,
     run, schema, service,
     sources::{
@@ -76,6 +76,20 @@ struct Repo {
     out: Out,
     /// What the public has open on GitHub.
     opened: Vec<Opened>,
+}
+
+impl Repo {
+    /// GitHub gets the tag, on this commit of the forge.
+    fn tag(&mut self, tag: &str, commit: &str, at: Time) {
+        let on = self.line.iter().find(|c| c.landing.commit == commit);
+        let tagged = Tagged {
+            commit: commit.into(),
+            tree: on.unwrap().landing.tree.clone(),
+            parents: Vec::new(),
+            at,
+        };
+        self.public.insert(tag.into(), tagged);
+    }
 }
 
 /// Holds each push of a sync until it is let on.
@@ -269,16 +283,7 @@ impl World {
     pub fn publish(&self, repo: &str, tag: &str, commit: &str, at: Time) {
         let mut state = self.lock();
         let repo = state.repos.get_mut(repo).unwrap();
-        let on = repo.line.iter().find(|c| c.landing.commit == commit);
-        let tree = on.unwrap().landing.tree.clone();
-        let commit = commit.into();
-        let tagged = Tagged {
-            commit,
-            tree,
-            at,
-            parents: Vec::new(),
-        };
-        repo.public.insert(tag.into(), tagged);
+        repo.tag(tag, commit, at);
     }
 
     /// The forge never had the commit.
@@ -707,14 +712,7 @@ impl Publisher for World {
             };
         }
         of.out.takes(format!("tag {tag} {commit}"))?;
-        let on = of.line.iter().find(|c| c.landing.commit == commit);
-        let tagged = Tagged {
-            commit: commit.into(),
-            tree: on.unwrap().landing.tree.clone(),
-            parents: Vec::new(),
-            at: Time::UNIX_EPOCH,
-        };
-        of.public.insert(tag.into(), tagged);
+        of.tag(tag, commit, Time::UNIX_EPOCH);
         of.out.starts("push", tag, commit);
         of.out.answers()
     }
@@ -1161,6 +1159,20 @@ impl Bench {
         assert_eq!(started, Started::Yes);
         unit.advance_all().await;
         self.run(repo).await
+    }
+
+    /// The operator's request `id` on the open run, which is done.
+    pub async fn act(&self, id: &str, repo: &str, act: Act<'_>) {
+        let asked = Asked {
+            id,
+            repo,
+            run: None,
+            version: None,
+            reason: Some("by the test"),
+            act,
+        };
+        let went = self.preparer().act(&asked).await.unwrap();
+        assert_eq!(went, Started::Yes, "{id}");
     }
 
     /// Why the operator's `prepare` starts nothing.

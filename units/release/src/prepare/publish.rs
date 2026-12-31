@@ -25,7 +25,8 @@ use super::{
 };
 use crate::{
     figures::{Approval, Figures},
-    list::{Entry, Rehearsal},
+    list::Entry,
+    plan,
     run::{Run, StepState},
     sources::{Publisher, Unanswered, Wrong, wrong},
     waits::{self, Awaited, Waits},
@@ -33,31 +34,15 @@ use crate::{
 
 pub(super) const TAG: &str = "tag";
 const PAGE: &str = "github-release";
-const WORKFLOW: &str = "workflow";
 
 /// Why a run does nothing on GitHub, and who does it.
 const NOT_LET_OUT: &str = "The tag was there already, and this run has neither the owner's yes nor \
-                           `approval` `none`, so it changes nothing on GitHub. The owner's own \
+                           `approval` `none` that still holds, so it changes nothing on GitHub. The owner's own \
                            release command (hgl-ai#4340) does that step, and then the command goes on";
-
-/// The steps of a release from its tag to the end of its workflows, in their order.
-pub fn steps(r: &Entry) -> Vec<&'static str> {
-    let mut steps = vec![TAG];
-    if r.rehearsal == Rehearsal::Tag {
-        steps.push(REHEARSAL);
-    }
-    if r.github_release {
-        steps.push(PAGE);
-    }
-    if !r.how.workflows().is_empty() {
-        steps.push(WORKFLOW);
-    }
-    steps
-}
 
 /// Whether the run may change GitHub: by the owner's yes to this version and commit, or by
 /// `approval` `none` with nothing missing.
-fn is_let_out(run: &Run) -> bool {
+pub(super) fn is_let_out(run: &Run) -> bool {
     let by_setting = run.approval == Some(Approval::None);
     valid_yes(run) || (by_setting && run.missing.is_empty() && !is_overridden(run))
 }
@@ -117,7 +102,7 @@ impl Preparer {
             return Ok(None);
         };
         loop {
-            let mut steps = steps(r).into_iter();
+            let mut steps = plan::on_tag(r).into_iter().map(|(step, _)| step);
             let Some(step) = steps.find(|step| !held.run.done(step)) else {
                 return Ok(None);
             };
@@ -139,6 +124,7 @@ impl Preparer {
         publisher: &dyn Publisher,
         step: &'static str,
     ) -> Result<Looked> {
+        self.restart(held, step).await?;
         // Nothing goes on for a tag that somebody moved or took away.
         let (tag, cut) = target(r, &held.run)?;
         let at = publisher.tag_at(&r.repo, &tag).await;
@@ -158,6 +144,26 @@ impl Preparer {
                     .await
             }
         }
+    }
+
+    /// A step that `again` opened has neither tries nor a limit: its workflows get both anew. This
+    /// comes before all that can fail, since a try that failed hides that it was `again`.
+    async fn restart(&self, held: &Held, step: &str) -> Result<()> {
+        let again = held
+            .run
+            .step(step)
+            .is_some_and(|s| s.state == StepState::Open && s.tries.is_none() && s.until.is_none());
+        if !again {
+            return Ok(());
+        }
+        let mut w = waits::of(self.hub.as_ref(), &held.run).await?;
+        let its = |f: &&mut Awaited| f.step == step && !f.passed;
+        for f in w.waits.awaited.iter_mut().filter(its) {
+            (f.since, f.asked) = (utc_stamp(self.now()), None);
+            (f.reruns, f.rerun_of, f.refused_until) = (0, None, None);
+        }
+        w.save(self.hub.as_ref()).await?;
+        Ok(())
     }
 
     /// The release page of the tag, with the note.
@@ -236,18 +242,7 @@ impl Preparer {
         let mut own: Vec<Awaited> = names
             .map(|name| known(name).unwrap_or_else(|| new(name)))
             .collect();
-        // A step that `again` opened has neither. It gets a new limit and new tries.
-        let again = held
-            .run
-            .step(step)
-            .is_some_and(|s| s.state == StepState::Open && s.tries.is_none() && s.until.is_none());
-        if again {
-            for f in own.iter_mut().filter(|f| !f.passed) {
-                (f.since, f.asked) = (utc_stamp(now), None);
-                (f.reruns, f.rerun_of) = (0, None);
-            }
-        }
-        // Before anything that can fail, which would hide that it was `again`.
+        // Its limit counts from the first look, also where that fails.
         keep(&mut w.waits, step, &own);
         w.save(hub).await?;
 
@@ -255,19 +250,24 @@ impl Preparer {
         let (mut next, mut until) = (None, None);
         let mut late: Option<String> = None;
         let mut wants = Vec::new();
-        for (i, f) in own.iter_mut().enumerate().filter(|(_, f)| !f.passed) {
+        // Also one that passed: until the step is done its jobs can run again.
+        for (i, f) in own.iter_mut().enumerate() {
             let name = f.workflow.clone();
             let seen = publisher.run_of(repo, &name, event, tag, cut).await;
             let seen = seen.with_context(|| format!("the workflow {name} cannot be read"))?;
             // A stale page has an earlier run, or an earlier attempt of this one.
             let seen = seen.filter(|run| (Some(run.id), run.attempt) >= (f.run, f.attempt));
+            if f.passed && seen.is_none() {
+                continue;
+            }
+            f.passed = false;
             if let Some(run) = &seen {
                 if f.run != Some(run.id) {
                     (f.run, f.attempt) = (Some(run.id), run.attempt);
-                    (f.asked, f.rerun_of) = (None, None);
+                    (f.asked, f.rerun_of, f.refused_until) = (None, None, None);
                     f.since = utc_stamp(now);
                 } else if run.attempt > f.attempt {
-                    f.attempt = run.attempt;
+                    (f.attempt, f.refused_until) = (run.attempt, None);
                     f.since = utc_stamp(now);
                 }
                 f.url = Some(run.url.clone());
@@ -284,6 +284,7 @@ impl Preparer {
                 false => run_limit,
             };
             let limit = whole_second_up(since + limit);
+            let refused = f.refused_until.as_deref().and_then(parse_stamp);
             let page = f.url.as_deref().unwrap_or("GitHub shows no run of it");
             let mut wait = |want: Option<Want>| {
                 if now >= limit {
@@ -296,7 +297,10 @@ impl Preparer {
                     ));
                     return;
                 }
-                earlier(&mut until, limit);
+                earlier(
+                    &mut until,
+                    refused.map_or(limit, |refused| refused.min(limit)),
+                );
                 match (want, shown) {
                     (Some(_), Some(shown)) => earlier(&mut next, shown),
                     (Some(want), None) => wants.push((i, want)),
@@ -322,7 +326,8 @@ impl Preparer {
                             true => wait(Some(Want::Again(id))),
                             // Its limit counts from here.
                             false => {
-                                earlier(&mut until, whole_second_up(now + run_limit));
+                                let limit = whole_second_up(now + run_limit);
+                                earlier(&mut until, refused.unwrap_or(limit));
                                 wants.push((i, Want::Again(id)));
                             }
                         }
@@ -375,16 +380,29 @@ impl Preparer {
                     (again, "failed, and its failed jobs are not run again")
                 }
             };
-            if let Err(e) = asked {
-                if !e.is::<Unanswered>() {
-                    let what = format!("the workflow {name} {what}");
-                    own[i] = before;
-                    keep(&mut w.waits, step, &own);
-                    w.save(hub).await?;
-                    return Err(e.context(what));
+            let refused = asked.as_ref().is_err_and(|e| !e.is::<Unanswered>());
+            if refused {
+                // The first refusal sets the limit. A read that goes well between two of them, or
+                // the run's own limit, gives no other one.
+                let known = before.refused_until.as_deref().and_then(parse_stamp);
+                let last = known.unwrap_or_else(|| whole_second_up(now + figures.retry_for));
+                own[i] = Awaited {
+                    refused_until: Some(utc_stamp(last)),
+                    ..before.clone()
+                };
+                keep(&mut w.waits, step, &own);
+                w.save(hub).await?;
+                if let Err(e) = &asked
+                    && now >= last
+                {
+                    let why = format!("the workflow {name} {what}: {e:#} (tried until the limit)");
+                    return Err(Late(why).into());
                 }
-                return Err(e.context(format!("the workflow {name} {what}")));
+            } else if own[i].refused_until.take().is_some() {
+                keep(&mut w.waits, step, &own);
+                w.save(hub).await?;
             }
+            asked.with_context(|| format!("the workflow {name} {what}"))?;
             tracing::info!(%repo, workflow = %name, %tag, "asked of GitHub");
         }
         earlier(&mut next, now + figures.watch_every);

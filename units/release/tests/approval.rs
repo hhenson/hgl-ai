@@ -33,7 +33,7 @@ mod fleet;
 mod inputs;
 #[path = "support/world.rs"]
 mod world;
-use fleet::{Fleet, event, example, head, landed, receipt};
+use fleet::{Fleet, answer, event, example, head, hgraph, landed, receipt};
 use world::{Bench, World, step};
 
 const BASE_SETTINGS: &str = "status_by = [\"windows-check\"]\n\
@@ -62,23 +62,17 @@ impl Case {
     async fn new(approval: Option<&str>) -> Self {
         let bench = Bench::new();
         bench.settings(&settings_for(approval));
-        let old = bench.world.land("hgraph", "Old (#2)", &[]);
-        let at = bench.now() - Duration::days(1);
-        bench.world.publish("hgraph", "0.9.41", &old, at);
-        let first = bench.world.land("hgraph", "Keep the order (#3)", &[]);
-        bench.world.rehearsed("hgraph");
         let forge = bench.adaptor(None).await;
         let (fleet, builder) = Fleet::start(&bench).await;
         let coordinator = bench.coordinator().await;
-        let case = Self {
+        let first = hgraph(&bench, "Keep the order (#3)").await;
+        Self {
             bench,
             fleet,
             seq: Cell::new(1),
-            first: first.clone(),
+            first,
             _services: [forge, builder, coordinator],
-        };
-        case.landed(3, &first, None).await;
-        case
+        }
     }
 
     fn set_approval(&self, mode: Option<&str>) {
@@ -105,20 +99,7 @@ impl Case {
     }
 
     fn windows(&self, commit: &str, state: &str, by: &str) {
-        let row = json!({
-            "context": "windows",
-            "state": state,
-            "by": by,
-            "at": "20261224T055500Z",
-            "text": "",
-            "url": "https://builds.example/1",
-        });
-        self.bench
-            .board
-            .lock()
-            .unwrap()
-            .statuses
-            .insert(commit.to_owned(), vec![row]);
+        fleet::windows(&self.bench, commit, state, by);
     }
 
     fn open_issue(&self, number: u64, title: &str, labels: &[&str]) {
@@ -167,13 +148,7 @@ impl Case {
     /// Pass all proofs (Linux, macOS, Windows) at the run's current commit, then advance.
     async fn all_pass(&self) -> Value {
         let run = self.bench.run("hgraph").await;
-        let commit = run["commit"].as_str().unwrap().to_owned();
-        self.windows(&commit, "success", "windows-check");
-        for proof in run["proofs"].as_array().into_iter().flatten() {
-            if let Some(id) = proof["build"].as_str() {
-                self.fleet.pass(&self.bench, id).await;
-            }
-        }
+        self.fleet.pass_all(&self.bench, &run).await;
         self.look().await
     }
 
@@ -199,18 +174,8 @@ impl Case {
 
     /// Deliver an `evt.owner.answer` directly to `Preparer::answer`.
     async fn answer_raw(&self, sender: &str, repo: Option<&str>, body: Value) {
-        let mut env = json!({
-            "id": new_id(),
-            "kind": "evt.owner.answer",
-            "v": 1,
-            "time": "20261224T060000Z",
-            "sender": sender,
-        });
-        if let Some(repo) = repo {
-            env["about"] = json!({ "repo": repo });
-        }
-        let whole = json!({ "env": env, "body": body });
-        let msg = self.event(whole, "evt.owner.answer.v1");
+        self.seq.set(self.seq.get() + 1);
+        let msg = answer(&self.bench, self.seq.get(), sender, repo, body);
         self.bench.preparer().answer(&msg).await.unwrap();
     }
 

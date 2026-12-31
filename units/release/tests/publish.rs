@@ -5,10 +5,7 @@
 
 use chrono::Duration;
 use hgl_ai_kit::{Hub, Running, hub::new_id};
-use hgl_ai_release::{
-    prepare::{Act, Asked, Started},
-    run, status,
-};
+use hgl_ai_release::{prepare::Act, run, status};
 use serde_json::{Value, json};
 
 #[path = "support/fleet.rs"]
@@ -17,7 +14,7 @@ mod fleet;
 mod inputs;
 #[path = "support/world.rs"]
 mod world;
-use fleet::{Fleet, event, landed};
+use fleet::{Fleet, answer, hgraph};
 use world::{Bench, OnTag, Out, step};
 
 const FLOW: &str = "Build, test, and publish Python distributions";
@@ -44,35 +41,15 @@ impl Case {
     async fn new(approval: &str) -> Self {
         let bench = Bench::new();
         bench.settings(&settings("", approval));
-        let old = bench.world.land("hgraph", "Old (#2)", &[]);
-        let at = bench.now() - Duration::days(1);
-        bench.world.publish("hgraph", "0.9.41", &old, at);
-        let cut = bench.world.land("hgraph", "New (#3)", &[]);
-        bench.world.rehearsed("hgraph");
+        let forge = bench.adaptor(None).await;
+        let (fleet, builder) = Fleet::start(&bench).await;
+        let cut = hgraph(&bench, "New (#3)").await;
         bench
             .world
             .out("hgraph", |out| out.starts = Some(("push", FLOW)));
-        let forge = bench.adaptor(None).await;
-        let (fleet, builder) = Fleet::start(&bench).await;
-        let msg = event(&bench, 1, landed(3, &cut, None), "evt.lander.landed.v1");
-        bench.preparer().landed(&msg).await.unwrap();
         let run = bench.prepare("hgraph", "ask-1").await;
         assert_eq!(run["commit"], cut);
-        let status = json!({
-            "context": "windows", "state": "success", "by": "windows-check",
-            "at": "20261224T055500Z", "text": "", "url": "https://builds.example/1",
-        });
-        bench
-            .board
-            .lock()
-            .unwrap()
-            .statuses
-            .insert(cut.clone(), vec![status]);
-        for proof in run["proofs"].as_array().unwrap() {
-            if let Some(id) = proof["build"].as_str() {
-                fleet.pass(&bench, id).await;
-            }
-        }
+        fleet.pass_all(&bench, &run).await;
         Self {
             bench,
             cut,
@@ -117,12 +94,7 @@ impl Case {
         for (key, value) in with.as_object().unwrap() {
             body[key] = value.clone();
         }
-        let env = json!({
-            "id": new_id(), "kind": "evt.owner.answer", "v": 1, "time": "20261224T060000Z",
-            "sender": "owner", "about": { "repo": "hgraph" },
-        });
-        let whole = json!({ "env": env, "body": body });
-        let msg = event(&self.bench, 2, whole, "evt.owner.answer.v1");
+        let msg = answer(&self.bench, 2, "owner", Some("hgraph"), body);
         self.bench.preparer().answer(&msg).await.unwrap();
     }
 }
@@ -139,16 +111,7 @@ async fn shown(bench: &Bench) -> String {
 }
 
 async fn acts(bench: &Bench, repo: &str, act: Act<'_>) {
-    let asked = Asked {
-        id: &new_id(),
-        repo,
-        run: None,
-        version: None,
-        reason: None,
-        act,
-    };
-    let came = bench.publisher().act(&asked).await.unwrap();
-    assert_eq!(came, Started::Yes);
+    bench.act(&new_id(), repo, act).await;
 }
 
 fn has(run: &Value, name: &str) -> bool {
@@ -360,6 +323,47 @@ async fn a_tag_that_was_found_is_accepted_and_nothing_is_changed() {
     }
 }
 
+/// The owner said yes, and the tag was made by hand before the unit looked again. The yes lets
+/// the unit write only while all that it was given for still holds.
+#[tokio::test]
+async fn a_yes_lets_a_found_run_write_only_while_every_check_holds() {
+    for since in ["nothing", "blocker", "forge tag"] {
+        let case = Case::new("owner").await;
+        assert_eq!(case.look().await["state"], "asked");
+        case.answers(json!({ "session": "ses-1" })).await;
+        let world = &case.bench.world;
+        world.publish("hgraph", NEXT, &case.cut, case.bench.now());
+        let its = on_tag(FLOW, "push", NEXT, &case.cut, "failure");
+        case.out(|out| out.runs.push(its));
+        match since {
+            "blocker" => {
+                let row = (
+                    "A key is lost".to_owned(),
+                    vec!["release-blocker".to_owned()],
+                );
+                case.bench.board.lock().unwrap().open.insert(700, row);
+            }
+            "forge tag" => world.forge_tag("hgraph", NEXT),
+            _ => {}
+        }
+        let run = case.look().await;
+        assert_eq!(run["state"], "publishing", "{since}");
+        assert_eq!(step(&run, "tag")["found"], true, "{since}");
+        // To run its failed jobs again is a change on GitHub.
+        match since {
+            "nothing" => {
+                assert_eq!(run["answer"]["choice"], "yes");
+                assert_eq!(case.calls(), ["rerun 1"]);
+            }
+            _ => {
+                assert!(run.get("answer").is_none() && run.get("approval").is_none());
+                assert_eq!(run["stop"]["step"], "workflow", "{since}");
+                assert!(case.calls().is_empty(), "{since}");
+            }
+        }
+    }
+}
+
 // --- The end of the workflow -------------------------------------------------------------
 
 #[tokio::test]
@@ -443,6 +447,69 @@ async fn failed_jobs_that_do_not_run_are_asked_for_again() {
         assert_eq!(step(&run, "workflow")["state"], "done", "{loses}");
         assert_eq!(case.calls().len(), 3, "{loses}");
     }
+}
+
+/// GitHub can be read all the while and refuses the wish: the limit counts from the first refusal.
+#[tokio::test]
+async fn a_refusal_to_run_failed_jobs_again_comes_to_its_limit() {
+    let case = Case::new("none").await;
+    case.bench.settings(&settings("retry_for = \"3m\"", "none"));
+    case.look().await;
+    case.out(|out| {
+        (out.runs[0].ends, out.refuses) = (Some("failure"), Some("no more today"));
+    });
+    for _ in 0..3 {
+        assert!(case.after(1).await.get("stop").is_none());
+    }
+    let run = case.after(1).await;
+    assert_eq!(run["stop"]["step"], "workflow");
+    assert_eq!(run["stop"]["command"], "hgl-ai release again hgraph");
+    assert!(why(&run).contains("no more today"), "{}", why(&run));
+    // Each refusal was the same try, so it is still there.
+    case.out(|out| (out.refuses, out.ends) = (None, vec!["success"]));
+    acts(&case.bench, "hgraph", Act::Again).await;
+    case.look().await;
+    let run = case.after(1).await;
+    assert_eq!(step(&run, "workflow")["state"], "done");
+    assert_eq!(case.calls(), [case.tagged(), "rerun 1".into()]);
+}
+
+/// The first look after `again` cannot read GitHub. The new tries are not lost by that.
+#[tokio::test]
+async fn again_gives_new_tries_also_where_the_next_read_fails() {
+    let case = Case::new("none").await;
+    case.out(|out| out.ends = vec!["failure"; 2]);
+    case.look().await;
+    assert_eq!(case.after(1).await["stop"]["step"], "workflow");
+    acts(&case.bench, "hgraph", Act::Again).await;
+    case.bench.world.down(Some("no route"));
+    let run = case.look().await;
+    assert_eq!(step(&run, "workflow")["tries"], 1);
+    case.bench.world.down(None);
+    case.out(|out| out.ends = vec!["success"]);
+    case.after(1).await;
+    let run = case.after(1).await;
+    assert_eq!(step(&run, "workflow")["state"], "done");
+    assert_eq!(case.calls().len(), 3);
+}
+
+/// It passed, and the hub went away before the run had that. Its jobs were run again since.
+#[tokio::test]
+async fn a_pass_is_read_again_until_the_step_is_done() {
+    let case = Case::new("none").await;
+    case.look().await;
+    case.out(|out| out.runs[0].ends = Some("success"));
+    case.bench.bus.cut(RUN, 0);
+    let run = case.after(1).await;
+    assert_eq!(step(&run, "workflow")["state"], "open");
+    let waits = case.bench.unit().doc_get(WAITS).await.unwrap().unwrap();
+    assert_eq!(waits.value["awaited"][0]["passed"], true);
+    case.out(|out| (out.runs[0].attempt, out.runs[0].ends) = (2, None));
+    let run = case.after(1).await;
+    assert_eq!(step(&run, "workflow")["state"], "open");
+    case.out(|out| out.runs[0].ends = Some("success"));
+    let run = case.after(1).await;
+    assert_eq!(step(&run, "workflow")["state"], "done");
 }
 
 #[tokio::test]

@@ -183,6 +183,9 @@ pub struct Awaited {
     /// How often the unit had its failed jobs run again, since `again` if there was one.
     #[serde(default)]
     pub reruns: u64,
+    /// GitHub refuses what the unit asks for, and it is asked again until then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused_until: Option<String>,
     /// The attempt whose failed jobs it asked for last. A later one is their run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rerun_of: Option<u64>,

@@ -9,6 +9,7 @@
 //! has one, and waits for the workflows that publish (hgl-ai#4355). It does not check yet what
 //! came out.
 pub mod ask;
+pub mod assets;
 pub mod command;
 pub mod cut;
 pub mod figures;

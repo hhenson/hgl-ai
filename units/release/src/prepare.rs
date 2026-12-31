@@ -56,7 +56,6 @@ pub use past::{Act, Asked};
 pub use prove::waits_of;
 use prove::{Looked, STEPS};
 use publish::TAG;
-pub use publish::steps as on_tag;
 use question::{Decided, RECHECK, remove_step, withdraw_in_doc};
 pub use rehearse::steps as on_github;
 use rehearse::{Late, SYNC};

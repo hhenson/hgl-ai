@@ -751,8 +751,10 @@ It names no task, and its turn is the seat's own.
   the notes after the first one. The turn's events are about a repository only where all its notes
   name that one. `abouts` has what each is about, for when one is taken out.
 - **No other note waits behind it,** and it is no stall: it is not counted in `held.queued`, and
-  `notes` does not list it. `bridge status` has it as `busy`, with the time of the next tick
-  where the rules' schedule gives one (`src/cadence.rs`). `deliver` lets one note go alone.
+  `notes` does not list it. `bridge status` (`cmd.bridge.status.v2`) has it as `tick`,
+  with the time of the next tick where the rules' schedule gives one (`src/cadence.rs`).
+  `deliver` lets one note go alone. Only a control seat gathers: a note of this kind that was
+  sent to a worker waits for no tick.
 - **A turn that died** has any outcome but `clean`, unless a person ended it. Before its first
   `req.forge.write` its notes have one more turn, by the row in `again` of the document. Each
   such request is in `spoke` of the turn before it goes out, and is taken out only where no unit
