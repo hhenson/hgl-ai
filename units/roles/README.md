@@ -890,7 +890,16 @@ and the head have several, it compares main with the tree of their merge,
 and the prompt says so and names any file that conflicts. A stack or
 fix delta starts at its exact predecessor. Text that is not UTF-8 is shown
 with replacement characters, and the prompt names its files. An unreadable
-patch or a prompt over 16 MiB fails preparation.
+patch or a prompt over the selected seat's limit fails preparation before
+the run. Roles counts the entire UTF-8 prompt, including the diff. The limit
+is `max_prompt` in the seat's host table, defaulting to 1,048,576 bytes for
+Codex and 16 MiB for the other adaptors.
+
+At Ready, roles checks the full diff against the review offers in the task's
+class. Each review role needs at least one offer that can take the diff.
+Roles uses its host's settings for local offers and the runtime defaults for
+remote ones. An oversized diff stops Ready with both sizes so the author can
+split the change. The reviewer checks its own limit again with the actual prompt.
 
 `note send --kind receipt --body-file -` takes one JSON review on stdin.
 The role checks the receipt against the request, binding and clean checkout.
