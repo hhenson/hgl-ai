@@ -37,11 +37,11 @@ use crate::hub::held::{HeldCopy, Source};
 use crate::hub::nats::{bucket, check_doc, check_under};
 use crate::hub::{
     Acker, Answer, Deliveries, Delivery, Doc, DocWrite, Draft, EVENTS, EventStep, HOST_PREFIX,
-    Held, HeldKeys, Hub, HubError, Malformed, Message, NOTES, NoteInbox, NoteTarget, Place,
-    ReplyTarget, Result, Revision, Revisions, Seat, SendReceipt, StreamState, binding,
-    bucket_made_again, check_durable, check_event_filters, check_inbox_filters,
-    check_message_stream, check_name, control_inbox_filters, covers, event_step, first_after,
-    gap_before, is_host, is_token, matches, needs_host, reply_kind, stream_and_subject, unit_of,
+    Held, Hub, HubError, Malformed, Message, NOTES, NoteInbox, NoteTarget, Place, ReplyTarget,
+    Result, Revision, Revisions, Seat, SendReceipt, StreamState, binding, bucket_made_again,
+    check_durable, check_event_filters, check_inbox_filters, check_message_stream, check_name,
+    control_inbox_filters, covers, event_step, first_after, gap_before, is_host, is_token, matches,
+    needs_host, reply_kind, stream_and_subject, unit_of,
 };
 use crate::testing::layout::DUPLICATE_WINDOW;
 use crate::way::is_late;
@@ -2142,9 +2142,9 @@ impl Hub for MemoryClient {
         }))
     }
 
-    async fn doc_hold_keys(&self, prefix: &str) -> Result<HeldKeys> {
+    async fn doc_hold_keys(&self, prefix: &str) -> Result<crate::HeldKeys> {
         check_under(prefix)?;
-        Ok(HeldKeys::new(HeldHere {
+        Ok(crate::HeldKeys::new(HeldHere {
             keys_only: true,
             client: self.clone(),
             prefix: prefix.to_owned(),
