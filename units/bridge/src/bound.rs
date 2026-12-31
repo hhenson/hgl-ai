@@ -3351,6 +3351,85 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn control_seats_repeat_after_seconds_and_workers_after_beats() {
+        let p = kit::testing::player::Player::new(&["../../contracts".into()]).unwrap();
+        let clock = p.clock.clone();
+        let hub = p.hub.clone();
+        let bus = bus_of(p);
+        let dir = tempfile::tempdir().unwrap();
+        let opts: Options = serde_json::from_value(json!({
+            "host":"one","roles":"roles","data_dir":dir.path()
+        }))
+        .unwrap();
+        let cfg = SeatConfig {
+            name: "desk".into(),
+            role: "designer".into(),
+            binding: json!({"host":"one"}),
+            text: String::new(),
+        };
+        let mut control = SeatRt::take_seat(&opts, &bus, cfg).await.unwrap().unwrap();
+
+        let name = "worker.pin.demo.12";
+        let value = json!({
+            "seat":{"kind":"worker","role":"pin","repo":"demo","issue":12},
+            "repo":"demo",
+            "issue":12,
+            "bindings":[{"number":1,"host":"one","proven":true,"step":"dec-pin"}]
+        });
+        let at = bus
+            .hub
+            .doc_create(&seat::document(name), value.clone())
+            .await
+            .unwrap();
+        let mut worker = Bound::open(&bus, name, value, at);
+        worker.inbox = Some(Box::pin(futures::stream::empty()));
+        let mut state = RunState {
+            invalid: true,
+            tuning: Tuning {
+                seat_alive_s: 64,
+                state_beats: 2,
+                ..Tuning::default()
+            },
+            ..RunState::default()
+        };
+        let statements = |kind: &str| {
+            hub.stored()
+                .iter()
+                .filter_map(|stored| stored.decode().ok())
+                .filter(|event| {
+                    event.env.kind == "evt.bridge.seat" && event.body["seat"]["kind"] == kind
+                })
+                .map(|event| event.body["state"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+
+        control.beat(&bus, &state).await.unwrap();
+        worker.advertise(&bus, &state).await.unwrap();
+        assert_eq!(statements("control"), ["held"]);
+        assert_eq!(statements("worker"), ["held"]);
+        for expected in [1, 2] {
+            clock.advance(chrono::Duration::seconds(30));
+            control.beat(&bus, &state).await.unwrap();
+            worker.beat(&bus, &state.tuning).await.unwrap();
+            worker.advertise(&bus, &state).await.unwrap();
+            assert_eq!(statements("control"), ["held"]);
+            assert_eq!(statements("worker").len(), expected);
+        }
+        clock.advance(chrono::Duration::seconds(3));
+        control.beat(&bus, &state).await.unwrap();
+        assert_eq!(statements("control"), ["held"]);
+        clock.advance(chrono::Duration::seconds(1));
+        control.beat(&bus, &state).await.unwrap();
+        worker.advertise(&bus, &state).await.unwrap();
+        assert_eq!(statements("control"), ["held", "held"]);
+        assert_eq!(statements("worker"), ["held", "held"]);
+
+        state.stopped = true;
+        control.beat(&bus, &state).await.unwrap();
+        assert_eq!(statements("control"), ["held", "held", "stopped"]);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn sweep_keeps_waiting_and_locked_readers_and_retires_moved_and_drained_workers() {
         let p = kit::testing::player::Player::new(&["../../contracts".into()]).unwrap();
         let data = tempfile::tempdir().unwrap();

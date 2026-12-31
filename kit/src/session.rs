@@ -1,0 +1,850 @@
+//! Drain a private session across process groups. Adapted from cap's procs,
+//! container and draining. Requires visibility of the child's whole session.
+//! A process that creates a new session is outside this boundary.
+
+use std::{
+    collections::{HashMap, HashSet},
+    io,
+    time::{Duration, Instant},
+};
+
+#[cfg_attr(target_os = "linux", path = "session/linux.rs")]
+#[cfg_attr(target_os = "macos", path = "session/macos.rs")]
+mod imp;
+
+#[cfg(any(test, target_os = "macos"))]
+mod darwin;
+
+/// Process IDs visible to this caller. Bind a fresh handle before signalling.
+pub use imp::pids;
+#[cfg(target_os = "macos")]
+pub use imp::{bsd, task_info};
+
+// new-copy: exception: cap #7669 will use pids and its bounded libproc reader here.
+/// Bound on the macOS pid list: far above `kern.maxproc`.
+#[cfg(any(target_os = "macos", test))]
+const MAX_PIDS: usize = 1 << 20;
+
+/// The pids that `call` lists, as `proc_listallpids` does: it fills the buffer and returns
+/// how many it wrote, or for an empty buffer how many there are. The caller itself is
+/// always there, so 0 is a failure too: libproc returns it when the kernel refuses.
+#[cfg(any(target_os = "macos", test))]
+fn read_pids(mut call: impl FnMut(&mut [libc::pid_t]) -> libc::c_int) -> io::Result<Vec<u32>> {
+    let mut count = |buf: &mut [libc::pid_t]| match usize::try_from(call(buf)) {
+        Ok(n) if n > 0 => Ok(n),
+        _ => {
+            let e = io::Error::last_os_error();
+            Err(io::Error::other(format!("cannot list processes: {e}")))
+        }
+    };
+    // Room for processes started between the two calls; a full buffer is retried.
+    let mut cap = (count(&mut [])? + 64).min(MAX_PIDS);
+    loop {
+        let mut buf = vec![0; cap];
+        let got = count(&mut buf)?;
+        if got < cap {
+            buf.truncate(got);
+            return Ok(buf
+                .into_iter()
+                .filter_map(|p| u32::try_from(p).ok())
+                .filter(|p| *p > 0)
+                .collect());
+        }
+        if cap == MAX_PIDS {
+            return Err(io::Error::other("cannot list processes: too many"));
+        }
+        cap = (cap * 2).min(MAX_PIDS);
+    }
+}
+
+// new-copy: exception: cap #7669, builder #7670 and tester #7671 move to this handle separately.
+/// One process pinned by pidfd (Linux) or audit token (macOS).
+pub struct Process {
+    pid: u32,
+    handle: imp::Handle,
+}
+
+impl Process {
+    /// Bind to the process that has `pid` now. Fails when there is none
+    /// or where the system offers no handle (Linux before 5.3).
+    pub fn open(pid: u32) -> io::Result<Process> {
+        if pid <= 1 || i32::try_from(pid).is_err() {
+            return Err(io::Error::from_raw_os_error(libc::ESRCH));
+        }
+        Ok(Process {
+            pid,
+            handle: imp::Handle::open(pid)?,
+        })
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// Send `sig` to this process only, even if its PID has been reused.
+    pub fn signal(&self, sig: libc::c_int) -> io::Result<()> {
+        self.handle.signal(sig)
+    }
+
+    /// Check the identity after looking up the session by numeric PID.
+    pub fn session(&self) -> io::Result<u32> {
+        let sid = session_id(self.pid)?;
+        self.handle.still(self.pid)?;
+        Ok(sid)
+    }
+}
+
+fn session_id(pid: u32) -> io::Result<u32> {
+    // SAFETY: getsid reads no memory.
+    let sid = unsafe { libc::getsid(pid as libc::pid_t) };
+    u32::try_from(sid).map_err(|_| io::Error::last_os_error())
+}
+
+/// Pin a private session before waiting for the command. Keep the leader
+/// unreaped until cleanup returns, including on cancellation. Both cleanup
+/// and Drop block. Drop skips TERM and logs any failure to verify exit.
+#[must_use]
+pub struct Session {
+    leader: Option<Process>,
+    wait: Duration,
+}
+
+impl Session {
+    /// The leader must have called setsid. Supply the budget for KILL and
+    /// verification. A handle from before PID reuse cannot pin a new session.
+    pub fn pin(leader: Process, wait: Duration) -> io::Result<Self> {
+        if leader.session()? != leader.pid || session_id(0)? == leader.pid {
+            return Err(io::Error::other("expected a separate session leader"));
+        }
+        Ok(Self {
+            leader: Some(leader),
+            wait,
+        })
+    }
+
+    /// TERM once per process, then repeatedly KILL after grace. Two complete
+    /// empty scans verify exit. The budgets exclude a final verification.
+    pub fn cleanup(mut self, grace: Duration) -> io::Result<()> {
+        self.finish(grace)
+    }
+
+    fn finish(&mut self, grace: Duration) -> io::Result<()> {
+        let Some(leader) = self.leader.take() else {
+            return Ok(());
+        };
+        let start = Instant::now();
+        let mut known = HashSet::new();
+        let mut sent = HashMap::new();
+        drain(
+            grace,
+            self.wait,
+            |sig| {
+                if sig != Some(libc::SIGTERM) {
+                    sent.clear();
+                }
+                let mut delivered = Vec::new();
+                let result = census(
+                    leader.pid,
+                    &mut known,
+                    imp::lists(),
+                    |entry, verifying| member(entry, leader.pid, &mut sent, verifying),
+                    || leader.handle.held(leader.pid),
+                    |p| {
+                        if let Some(s) = sig {
+                            p.signal(s)?;
+                            if s == libc::SIGTERM {
+                                delivered.push((p.pid, p));
+                            }
+                        }
+                        Ok(())
+                    },
+                );
+                sent.retain(|pid, _| known.contains(pid));
+                sent.extend(delivered);
+                result
+            },
+            || start.elapsed(),
+            std::thread::sleep,
+        )
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        if let Err(error) = self.finish(Duration::ZERO) {
+            tracing::error!(%error, "could not verify session cleanup on drop");
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Entry {
+    pid: u32,
+    identity: Option<u128>,
+    zombie: bool,
+    #[cfg(any(target_os = "macos", test))]
+    before: Option<u128>,
+}
+
+enum Seen<P> {
+    // Outside now. It may have called setsid since enumeration.
+    Outside,
+    // The listed identity inherited an unrelated session.
+    Inherited,
+    Missing,
+    NewlyDead,
+    Delivered,
+    Live(P),
+}
+
+// Test a successful TERM's handle before allocating another descriptor.
+// Drop a stale handle before opening the replacement, even at capacity.
+fn reuse_or_open<P>(
+    sent: &mut HashMap<u32, P>,
+    pid: u32,
+    current: impl FnOnce(&P) -> io::Result<bool>,
+    open: impl FnOnce() -> io::Result<Seen<P>>,
+) -> io::Result<Seen<P>> {
+    if let Some(old) = sent.get(&pid)
+        && current(old)?
+    {
+        return Ok(Seen::Delivered);
+    }
+    sent.remove(&pid);
+    open()
+}
+
+fn outside<P>(pid: u32, sid: u32, unchanged: impl FnOnce() -> bool) -> Seen<P> {
+    // A process can only change sessions by becoming a session leader.
+    // A nonleader's inherited SID covers enumeration if it was the listed process.
+    if sid != pid && unchanged() {
+        Seen::Inherited
+    } else {
+        Seen::Outside
+    }
+}
+
+fn classify<P>(p: P, exited: impl FnOnce(&P) -> io::Result<bool>) -> io::Result<Seen<P>> {
+    // The next pass checks the listing identity. Release zombie handles
+    // now so enumeration still has a descriptor even for many zombies.
+    if exited(&p)? {
+        Ok(Seen::NewlyDead)
+    } else {
+        Ok(Seen::Live(p))
+    }
+}
+
+fn member(
+    entry: Entry,
+    sid: u32,
+    sent: &mut HashMap<u32, Process>,
+    verifying: bool,
+) -> io::Result<Seen<Process>> {
+    let pid = entry.pid;
+    if entry.zombie {
+        return Ok(Seen::NewlyDead);
+    }
+    match session_id(pid) {
+        Ok(id) if id == sid => {}
+        Ok(id) => return Ok(outside(pid, id, || verifying && imp::unchanged(entry))),
+        Err(e) if e.raw_os_error() == Some(libc::ESRCH) => {
+            // Darwin can omit a zombie from getsid while libproc still lists it.
+            #[cfg(target_os = "macos")]
+            if imp::zombie(pid) {
+                return Ok(Seen::NewlyDead);
+            }
+            return Ok(Seen::Missing);
+        }
+        Err(e) => return Err(e),
+    }
+    reuse_or_open(
+        sent,
+        pid,
+        |old| old.handle.current(),
+        || {
+            let p = Process::open(pid)?;
+            if p.session()? != sid {
+                return Err(io::Error::other("session changed while binding process"));
+            }
+            classify(p, |p| p.handle.exited())
+        },
+    )
+}
+
+fn census<P>(
+    sid: u32,
+    known: &mut HashSet<u32>,
+    mut list: impl FnMut() -> io::Result<Vec<Entry>>,
+    mut bind: impl FnMut(Entry, bool) -> io::Result<Seen<P>>,
+    held: impl FnOnce() -> io::Result<()>,
+    mut send: impl FnMut(P) -> io::Result<()>,
+) -> io::Result<bool> {
+    let mut members = Vec::new();
+    let mut gap = None;
+    let mut delivered = false;
+    // A dead process cannot fork. A process outside cannot join the pinned
+    // session. Both facts cover the next listing only for the same identity.
+    let mut settled = HashMap::new();
+    for verifying in [false, true] {
+        let mut ids = list()?;
+        if !ids.iter().any(|entry| entry.pid == sid) {
+            return Err(io::Error::other("session leader missing from process list"));
+        }
+        // Also check members omitted by the listing. Never trust a cached PID.
+        for entry in &ids {
+            known.remove(&entry.pid);
+        }
+        let listed = ids.len();
+        ids.extend(known.drain().map(|pid| Entry {
+            pid,
+            identity: None,
+            zombie: false,
+            #[cfg(any(target_os = "macos", test))]
+            before: None,
+        }));
+        for (index, entry) in ids.into_iter().enumerate() {
+            let Entry { pid, identity, .. } = entry;
+            if verifying && identity.is_some() && settled.get(&pid) == identity.as_ref() {
+                continue;
+            }
+            match bind(entry, verifying) {
+                Ok(Seen::Live(p)) => {
+                    known.insert(pid);
+                    members.push(p);
+                }
+                Ok(Seen::Delivered) => {
+                    known.insert(pid);
+                    delivered = true;
+                }
+                Ok(Seen::Outside | Seen::NewlyDead | Seen::Inherited) if !verifying => {
+                    if let Some(id) = identity {
+                        settled.insert(pid, id);
+                    }
+                }
+                Ok(Seen::Inherited) => {}
+                Ok(Seen::Outside) => {
+                    gap = Some(io::Error::other(if identity.is_none() {
+                        "outside process identity unavailable during verification"
+                    } else {
+                        "outside process appeared or changed during verification"
+                    }));
+                }
+                Ok(Seen::Missing) if index >= listed => {}
+                Ok(Seen::Missing | Seen::NewlyDead) => {
+                    // A listed process may have forked after enumeration.
+                    // The first pass has another list to resolve that race.
+                    // A second handoff needs a fresh sweep within the budget.
+                    if verifying {
+                        gap = Some(io::Error::other(
+                            "process exited during session verification",
+                        ));
+                    }
+                }
+                Err(e) => {
+                    known.insert(pid);
+                    gap = Some(e);
+                }
+            }
+        }
+        if delivered || !members.is_empty() || gap.is_some() {
+            break;
+        }
+    }
+    // Only after all targets are pinned can the leader prove whose SID
+    // they had. Never signal by numeric PID, even after a failed scan.
+    held()?;
+    let empty = !delivered && members.is_empty();
+    for p in members {
+        if let Err(e) = send(p) {
+            gap = Some(e);
+        }
+    }
+    match gap {
+        Some(e) => Err(e),
+        None => Ok(empty),
+    }
+}
+
+fn drain(
+    grace: Duration,
+    wait: Duration,
+    mut sweep: impl FnMut(Option<i32>) -> io::Result<bool>,
+    elapsed: impl Fn() -> Duration,
+    mut pause: impl FnMut(Duration),
+) -> io::Result<()> {
+    const POLL: Duration = Duration::from_millis(50);
+    while elapsed() < grace {
+        if matches!(sweep(Some(libc::SIGTERM)), Ok(true)) {
+            return Ok(());
+        }
+        pause(POLL.min(grace.saturating_sub(elapsed())));
+    }
+    let since = elapsed();
+    loop {
+        if matches!(sweep(Some(libc::SIGKILL)), Ok(true)) {
+            return Ok(());
+        }
+        let left = wait.saturating_sub(elapsed().saturating_sub(since));
+        if left.is_zero() {
+            return if sweep(None)? {
+                Ok(())
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "session member survived KILL",
+                ))
+            };
+        }
+        pause(POLL.min(left));
+    }
+}
+
+// new-copy: exception: cap #7669 will retire its pid_list tests with the reader.
+#[cfg(test)]
+mod pid_list {
+    use super::*;
+
+    /// [`read_pids`] over scripted answers: the return value, and the pids written. The
+    /// sizes of the buffers it offered come with the result.
+    fn read(script: &[(libc::c_int, &[libc::pid_t])]) -> (io::Result<Vec<u32>>, Vec<usize>) {
+        let mut sizes = Vec::new();
+        let list = read_pids(|buf| {
+            let (n, pids) = script[sizes.len()];
+            sizes.push(buf.len());
+            buf[..pids.len()].copy_from_slice(pids);
+            n
+        });
+        (list, sizes)
+    }
+
+    #[test]
+    fn a_failure_of_either_call_is_an_error() {
+        for failed in [-1, 0] {
+            assert!(read(&[(failed, &[])]).0.is_err());
+            let (list, sizes) = read(&[(2, &[]), (failed, &[])]);
+            assert!(list.is_err());
+            assert_eq!(sizes, [0, 66]);
+        }
+    }
+
+    #[test]
+    fn a_list_holds_the_live_pids_and_not_the_absent() {
+        let (list, _) = read(&[(3, &[]), (3, &[0, 41, 42])]);
+        assert_eq!(list.unwrap(), [41, 42]);
+    }
+
+    #[test]
+    fn a_full_buffer_is_read_again_and_never_passes_for_a_whole_list() {
+        let (list, sizes) = read(&[(1, &[]), (65, &[]), (1, &[42])]);
+        assert_eq!(list.unwrap(), [42]);
+        assert_eq!(sizes, [0, 65, 130]);
+        let full = libc::c_int::try_from(MAX_PIDS).unwrap();
+        assert!(read(&[(full, &[]), (full, &[])]).0.is_err());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    fn entries(ids: &[u32]) -> Vec<Entry> {
+        ids.iter()
+            .map(|&pid| Entry {
+                pid,
+                identity: Some(pid.into()),
+                zombie: false,
+                before: None,
+            })
+            .collect()
+    }
+
+    fn replacement(pid: u32) -> Vec<Entry> {
+        let mut list = entries(&[7, pid]);
+        list[1].identity = Some(100);
+        list
+    }
+
+    #[test]
+    fn reused_leader_invalidates_every_target_before_delivery() {
+        let generation = Cell::new(1);
+        let result = census(
+            7,
+            &mut HashSet::new(),
+            || Ok(entries(&[7, 8])),
+            |Entry { pid, .. }, _| {
+                if pid == 8 {
+                    generation.set(2);
+                }
+                Ok(Seen::Live(pid))
+            },
+            || {
+                if generation.get() == 1 {
+                    Ok(())
+                } else {
+                    Err(io::Error::other("reused"))
+                }
+            },
+            |_| panic!("signal to a replacement session"),
+        );
+        assert_eq!(result.unwrap_err().to_string(), "reused");
+    }
+
+    #[test]
+    fn failed_binding_cannot_hide_a_survivor_or_spare_known_members() {
+        let mut sent = Vec::new();
+        let result = census(
+            7,
+            &mut HashSet::new(),
+            || Ok(entries(&[7, 8])),
+            |Entry { pid, .. }, _| match pid {
+                7 => Ok(Seen::Live(pid)),
+                _ => Err(io::ErrorKind::PermissionDenied.into()),
+            },
+            || Ok(()),
+            |p| {
+                sent.push(p);
+                Ok(())
+            },
+        );
+        assert_eq!(sent, [7]);
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn a_member_omitted_from_the_next_list_is_checked_again() {
+        let mut known = HashSet::from([8]);
+        let empty = census(
+            7,
+            &mut known,
+            || Ok(entries(&[7])),
+            |Entry { pid, .. }, _| {
+                Ok(if pid == 8 {
+                    Seen::Live(pid)
+                } else {
+                    Seen::Outside
+                })
+            },
+            || Ok(()),
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert!(!empty);
+    }
+
+    #[test]
+    fn child_reuses_an_unrelated_pid_before_its_parent_is_checked() {
+        let mut lists = [entries(&[7, 8, 9]), replacement(8)].into_iter();
+        let mut child = false;
+        let mut sent = Vec::new();
+        let empty = census(
+            7,
+            &mut HashSet::new(),
+            || Ok(lists.next().unwrap()),
+            |Entry { pid, .. }, _| {
+                match pid {
+                    8 if child => return Ok(Seen::Live("new child")),
+                    8 => {
+                        // The unrelated process exits and 9 forks into 8.
+                        child = true;
+                    }
+                    9 => {
+                        assert!(child);
+                        return Ok(Seen::Missing);
+                    }
+                    _ => {}
+                }
+                Ok(Seen::Outside)
+            },
+            || Ok(()),
+            |p| {
+                sent.push(p);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(!empty);
+        assert_eq!(sent, ["new child"]);
+    }
+
+    #[test]
+    fn unrelated_launches_do_not_block_verification() {
+        let mut lists = [vec![7, 8], vec![7, 9]].into_iter();
+        let mut checked = Vec::new();
+        let empty = census(
+            7,
+            &mut HashSet::new(),
+            || Ok(entries(&lists.next().unwrap())),
+            |Entry { pid, .. }, _| {
+                checked.push(pid);
+                Ok(outside::<()>(pid, 2, || true))
+            },
+            || Ok(()),
+            |_| panic!("unrelated process"),
+        )
+        .unwrap();
+        assert!(empty);
+        assert_eq!(checked, [7, 8, 9]);
+    }
+
+    #[test]
+    fn successive_forks_leave_the_final_scan_unresolved() {
+        for reused in [false, true] {
+            for zombie in [false, true] {
+                let first = if reused { vec![7, 10, 9] } else { vec![7, 9] };
+                let mut lists = [entries(&first), replacement(10)].into_iter();
+                let mut live = 9;
+                let result = drain(
+                    Duration::ZERO,
+                    Duration::ZERO,
+                    |sig| {
+                        if sig.is_some() {
+                            return Ok(false);
+                        }
+                        census(
+                            7,
+                            &mut HashSet::new(),
+                            || Ok(lists.next().unwrap()),
+                            |Entry { pid, .. }, _| {
+                                if pid != live {
+                                    return Ok(Seen::<()>::Outside);
+                                }
+                                // Each parent forks after the list and exits before inspection.
+                                live += 1;
+                                Ok(if zombie {
+                                    Seen::NewlyDead
+                                } else {
+                                    Seen::Missing
+                                })
+                            },
+                            || Ok(()),
+                            |_| panic!("no parent remained alive"),
+                        )
+                    },
+                    || Duration::ZERO,
+                    |_| panic!("no budget"),
+                );
+                assert_eq!(live, 11);
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("during session verification")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn outside_after_a_second_fork_does_not_prove_exit() {
+        for reused in [false, true] {
+            // An earlier, unrelated 10 can disappear before 9 forks into 10.
+            let mut lists = [entries(&[7, 10, 9]), replacement(10)].into_iter();
+            let mut live = 9;
+            let result = census(
+                7,
+                &mut HashSet::new(),
+                || Ok(lists.next().unwrap()),
+                |entry, verifying| {
+                    if entry.pid != live {
+                        return Ok(Seen::<()>::Outside);
+                    }
+                    live += 1;
+                    if !verifying {
+                        return Ok(Seen::Missing);
+                    }
+                    // After forking 11, either 10 calls setsid, or an unrelated
+                    // process inherits another SID and takes the number 10.
+                    Ok(if reused {
+                        outside(10, 2, || false)
+                    } else {
+                        outside(10, 10, || true)
+                    })
+                },
+                || Ok(()),
+                |_| panic!("cannot signal an outsider"),
+            );
+            assert_eq!(live, 11);
+            assert!(result.is_err());
+        }
+    }
+
+    #[test]
+    fn zombie_checks_release_descriptors_for_the_verification_list() {
+        let available = Cell::new(3usize);
+        struct Fd<'a>(&'a Cell<usize>);
+        impl Drop for Fd<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+        let allocate = || {
+            let left = available
+                .get()
+                .checked_sub(1)
+                .ok_or_else(|| io::Error::from_raw_os_error(libc::EMFILE))?;
+            available.set(left);
+            Ok::<_, io::Error>(Fd(&available))
+        };
+        let mut lists = 0;
+        let empty = census(
+            7,
+            &mut HashSet::new(),
+            || {
+                let _directory = allocate()?;
+                lists += 1;
+                Ok(entries(&[7, 8, 9]))
+            },
+            |_, _| classify(allocate()?, |_| Ok(true)),
+            || Ok(()),
+            |_| panic!("zombie"),
+        )
+        .unwrap();
+        assert!(empty);
+        assert_eq!(lists, 2);
+    }
+
+    #[test]
+    fn three_descriptors_suffice_to_retry_the_third_member() {
+        let mut sent = HashMap::new();
+        let mut known = HashSet::new();
+        let mut attempts = Vec::new();
+        for round in 1..=2 {
+            let mut available = 3 - sent.len();
+            let mut delivered = Vec::new();
+            let result = census(
+                7,
+                &mut known,
+                || Ok(entries(&[7, 8, 9])),
+                |Entry { pid, .. }, _| {
+                    reuse_or_open(
+                        &mut sent,
+                        pid,
+                        |_| Ok(true),
+                        || {
+                            if available == 0 {
+                                return Err(io::Error::from_raw_os_error(libc::EMFILE));
+                            }
+                            available -= 1;
+                            Ok(Seen::Live(pid))
+                        },
+                    )
+                },
+                || Ok(()),
+                |pid| {
+                    attempts.push(pid);
+                    if round == 1 && pid == 9 {
+                        return Err(io::ErrorKind::Interrupted.into());
+                    }
+                    delivered.push((pid, pid));
+                    Ok(())
+                },
+            );
+            sent.extend(delivered);
+            if round == 1 {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+            } else {
+                assert!(!result.unwrap());
+            }
+        }
+        assert_eq!(attempts, [7, 8, 9, 9]);
+    }
+
+    #[test]
+    fn grace_retries_failed_scans_and_sends_once_per_identity() {
+        let now = Cell::new(Duration::ZERO);
+        let mut known = HashSet::new();
+        let mut sent = HashMap::new();
+        let mut attempts = Vec::new();
+        let mut round = 0;
+        drain(
+            Duration::from_secs(1),
+            Duration::ZERO,
+            |sig| {
+                assert_eq!(sig, Some(libc::SIGTERM));
+                round += 1;
+                let mut delivered = Vec::new();
+                let result = census(
+                    7,
+                    &mut known,
+                    || {
+                        if round == 1 {
+                            Err(io::Error::other("list"))
+                        } else {
+                            Ok(entries(&[7, 8, 9]))
+                        }
+                    },
+                    |Entry { pid, .. }, _| {
+                        let identity = match pid {
+                            8 if round < 6 => (pid, 1),
+                            9 if round < 5 => (pid, 2),
+                            9 if round == 5 => (pid, 3),
+                            _ => return Ok(Seen::Outside),
+                        };
+                        reuse_or_open(
+                            &mut sent,
+                            pid,
+                            |old| Ok(*old == identity),
+                            || Ok(Seen::Live(identity)),
+                        )
+                    },
+                    || {
+                        if round == 2 {
+                            Err(io::Error::other("leader"))
+                        } else {
+                            Ok(())
+                        }
+                    },
+                    |p| {
+                        attempts.push((round, p));
+                        if round == 3 && p.0 == 9 {
+                            return Err(io::Error::other("signal"));
+                        }
+                        delivered.push((p.0, p));
+                        Ok(())
+                    },
+                );
+                sent.extend(delivered);
+                result
+            },
+            || now.get(),
+            |d| now.set(now.get() + d),
+        )
+        .unwrap();
+        assert_eq!(
+            attempts,
+            [(3, (8, 1)), (3, (9, 2)), (4, (9, 2)), (5, (9, 3))]
+        );
+    }
+
+    #[test]
+    fn final_scan_must_prove_exit() {
+        for end in [Ok(true), Ok(false), Err(io::ErrorKind::PermissionDenied)] {
+            let now = Cell::new(Duration::ZERO);
+            let mut sent = Vec::new();
+            let result = drain(
+                Duration::from_millis(10),
+                Duration::from_millis(20),
+                |sig| match sig {
+                    Some(s) => {
+                        sent.push(s);
+                        Ok(false)
+                    }
+                    None => end.map_err(io::Error::from),
+                },
+                || now.get(),
+                |d| now.set(now.get() + d),
+            );
+            assert_eq!(sent, [libc::SIGTERM, libc::SIGKILL, libc::SIGKILL]);
+            assert_eq!(now.get(), Duration::from_millis(30));
+            assert_eq!(
+                result.err().map(|e| e.kind()),
+                match end {
+                    Ok(true) => None,
+                    Ok(false) => Some(io::ErrorKind::TimedOut),
+                    Err(e) => Some(e),
+                }
+            );
+        }
+    }
+}

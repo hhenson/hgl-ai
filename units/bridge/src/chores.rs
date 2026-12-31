@@ -168,140 +168,59 @@ fn session(program: PathBuf) -> Command {
     command
 }
 
-#[cfg(target_os = "linux")]
-fn processes() -> std::io::Result<Vec<i32>> {
-    let mut ids = Vec::new();
-    for entry in std::fs::read_dir("/proc")? {
-        if let Some(pid) = entry?
-            .file_name()
-            .to_str()
-            .and_then(|s| s.parse::<i32>().ok())
-        {
-            ids.push(pid);
-        }
-    }
-    Ok(ids)
-}
-
+// Darwin can lose the leader's task before a pipe held by a descendant
+// times out. The unreaped child still reserves the session number, but
+// there is no longer an audit token with which to pin the leader.
 #[cfg(target_os = "macos")]
-fn processes() -> std::io::Result<Vec<i32>> {
-    // SAFETY: a null buffer asks only for the number of processes.
-    let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
-    if count <= 0 {
-        return Err(std::io::Error::last_os_error());
+fn orphaned_session(leader: u32) -> std::io::Result<bool> {
+    use kit::session::{Process, bsd, pids};
+    let mut found = false;
+    let listed = pids()?;
+    if !listed.contains(&leader) {
+        return Err(std::io::Error::other("missing unreaped session leader"));
     }
-    let mut ids = vec![0i32; count as usize + 1];
-    let bytes =
-        i32::try_from(std::mem::size_of_val(ids.as_slice())).map_err(std::io::Error::other)?;
-    // SAFETY: ids is writable for bytes bytes. A full listing is inconclusive.
-    let count = unsafe { libc::proc_listallpids(ids.as_mut_ptr().cast(), bytes) };
-    if count > 0 && (count as usize) < ids.len() {
-        ids.truncate(count as usize);
-        return Ok(ids);
-    }
-    Err(std::io::Error::other("incomplete process listing"))
-}
-
-// Session signalling mirrors cap::procs until the kit exports it (#7610).
-// A number from a listing is only a candidate. Pin the process first,
-// then check the session and signal through that same identity.
-#[cfg(target_os = "linux")]
-fn kill_member(pid: i32, leader: i32) -> std::io::Result<()> {
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-    // SAFETY: pidfd_open returns a new descriptor on success.
-    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: this function owns the new descriptor.
-    let handle = unsafe { OwnedFd::from_raw_fd(fd as i32) };
-    // SAFETY: getsid takes a pid. A reused pid cannot redirect the pidfd.
-    if unsafe { libc::getsid(pid) } == leader {
-        // SAFETY: the descriptor stays open and no siginfo is supplied.
-        let sent = unsafe {
-            libc::syscall(
-                libc::SYS_pidfd_send_signal,
-                handle.as_raw_fd(),
-                libc::SIGKILL,
-                std::ptr::null::<libc::siginfo_t>(),
-                0,
-            )
-        };
-        if sent < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-    }
-    Ok(())
-}
-
-#[cfg(target_os = "macos")]
-fn kill_member(pid: i32, leader: i32) -> std::io::Result<()> {
-    // XNU proc_uniqidentifierinfo and audit_token_t, as in cap::procs.
-    const PROC_PIDUNIQIDENTIFIERINFO: i32 = 17;
-    #[repr(C)]
-    struct Identity {
-        uuid: [u8; 16],
-        unique: u64,
-        parent: u64,
-        version: i32,
-        parent_version: i32,
-        reserved: [u64; 2],
-    }
-    unsafe extern "C" {
-        fn proc_signal_with_audittoken(token: *mut [u32; 8], signal: i32) -> i32;
-    }
-    let mut info = std::mem::MaybeUninit::<Identity>::zeroed();
-    let size = std::mem::size_of::<Identity>() as i32;
-    // SAFETY: the buffer matches the requested libproc structure.
-    let read = unsafe {
-        libc::proc_pidinfo(
-            pid,
-            PROC_PIDUNIQIDENTIFIERINFO,
-            0,
-            info.as_mut_ptr().cast(),
-            size,
-        )
-    };
-    if read != size {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: libproc initialized the whole structure. The kernel checks
-    // the captured pid version when delivering the signal.
-    unsafe {
-        if libc::getsid(pid) == leader {
-            let mut token = [0u32; 8];
-            token[5] = pid as u32;
-            token[7] = info.assume_init().version as u32;
-            let error = proc_signal_with_audittoken(&mut token, libc::SIGKILL);
-            if error != 0 {
-                return Err(std::io::Error::from_raw_os_error(error));
-            }
-        }
-    }
-    Ok(())
-}
-
-/// One finite pass. The blocking task owns the unreaped child throughout,
-/// even if its caller times out. No later scan can run after cancellation.
-fn signal_session(leader: i32) -> std::io::Result<bool> {
-    let mut found = kit::adaptor::proc::alive(leader);
-    for pid in processes()? {
-        // SAFETY: getsid takes only the process number.
-        if pid <= 1
-            || pid == leader
-            || unsafe { libc::getsid(pid) } != leader
-            || !kit::adaptor::proc::alive(pid)
-        {
+    for pid in listed {
+        if pid <= 1 || pid == leader {
             continue;
         }
-        found = true;
-        if let Err(error) = kill_member(pid, leader)
-            && error.raw_os_error() != Some(libc::ESRCH)
-        {
-            return Err(error);
+        // SAFETY: getsid takes a process number. Only the pinned handle
+        // below can authorize a signal after this preliminary filter.
+        let sid = unsafe { libc::getsid(pid as i32) };
+        if sid < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ESRCH) {
+                return Err(error);
+            }
+            continue;
+        }
+        if sid != leader as i32 {
+            continue;
+        }
+        if bsd(pid)?.pbi_status == libc::SZOMB {
+            continue;
+        }
+        let member = Process::open(pid)?;
+        if member.session()? == leader {
+            member.signal(libc::SIGKILL)?;
+            found = true;
         }
     }
     Ok(found)
+}
+
+fn clean_session(id: u32, budget: std::time::Duration) -> std::io::Result<bool> {
+    use kit::session::{Process, Session};
+    #[cfg(target_os = "macos")]
+    if kit::session::bsd(id)?.pbi_status == libc::SZOMB {
+        // Check again for descendants forked during enumeration.
+        if orphaned_session(id)? {
+            return Ok(true);
+        }
+        return orphaned_session(id);
+    }
+    let session = Session::pin(Process::open(id)?, budget)?;
+    session.cleanup(std::time::Duration::ZERO)?;
+    Ok(false)
 }
 
 async fn cleanup_until(
@@ -336,24 +255,31 @@ async fn retry_scans<F: Future<Output = std::io::Result<bool>> + Send>(
     }
 }
 
-type Leader = Arc<tokio::sync::Mutex<tokio::process::Child>>;
+struct Leader {
+    child: tokio::process::Child,
+    verified: bool,
+}
 
-// Each scan owns its handle so it can finish even if the deadline
-// cancels the caller while the blocking task still pins the leader.
-async fn scan_session(leader: Leader) -> std::io::Result<bool> {
+type HeldLeader = Arc<tokio::sync::Mutex<Leader>>;
+
+// Keep the unreaped child and the verification result together even
+// when the async deadline expires during a blocking kit cleanup.
+async fn scan_session(leader: HeldLeader, budget: std::time::Duration) -> std::io::Result<bool> {
     let mut held = leader.lock_owned().await;
-    let Some(id) = held.id() else {
+    if held.verified {
+        return Ok(false);
+    }
+    let Some(id) = held.child.id() else {
         return Ok(false);
     };
-    if let Err(error) = held.start_kill()
-        && error.raw_os_error() != Some(libc::ESRCH)
-    {
-        return Err(error);
-    }
     tokio::task::spawn_blocking(move || {
-        let result = signal_session(id as i32);
-        drop(held);
-        result
+        let more = clean_session(id, budget).inspect_err(|_| {
+            // Even a failed pin must stop the command. Keep its child
+            // handle until a later pass can verify all descendants.
+            let _ = held.child.start_kill();
+        })?;
+        held.verified = !more;
+        Ok(more)
     })
     .await
     .map_err(std::io::Error::other)?
@@ -362,7 +288,7 @@ async fn scan_session(leader: Leader) -> std::io::Result<bool> {
 /// Keep the unreaped leader across cleanup deadlines. A follow-check
 /// must finish the push's cleanup before it can inspect its claim.
 #[derive(Default)]
-pub(super) struct Sessions(Mutex<BTreeMap<String, Leader>>);
+pub(super) struct Sessions(Mutex<BTreeMap<String, HeldLeader>>);
 
 impl Sessions {
     async fn retry(
@@ -373,9 +299,11 @@ impl Sessions {
     ) -> Result<()> {
         let pending = self.0.lock().unwrap().get(key).cloned();
         let Some(leader) = pending else { return Ok(()) };
-        cleanup_until(clock, clock.now() + limit.min(tuning::beat()), async {
-            retry_scans(clock, || scan_session(leader.clone())).await?;
-            leader.lock().await.wait().await?;
+        let budget = limit.min(tuning::beat());
+        cleanup_until(clock, clock.now() + budget, async {
+            let wait = budget.to_std()?;
+            retry_scans(clock, || scan_session(leader.clone(), wait)).await?;
+            leader.lock().await.child.wait().await?;
             Ok(())
         })
         .await?;
@@ -399,10 +327,13 @@ impl Sessions {
         if slot.as_ref().and_then(|child| child.id()).is_none() {
             return Ok(());
         }
-        let held = Arc::new(tokio::sync::Mutex::new(slot.take().unwrap()));
+        let held = Arc::new(tokio::sync::Mutex::new(Leader {
+            child: slot.take().unwrap(),
+            verified: false,
+        }));
         self.0.lock().unwrap().insert(key.to_owned(), held.clone());
         self.retry(key, clock, limit).await?;
-        *slot = Arc::into_inner(held).map(tokio::sync::Mutex::into_inner);
+        *slot = Arc::into_inner(held).map(|leader| leader.into_inner().child);
         Ok(())
     }
 }

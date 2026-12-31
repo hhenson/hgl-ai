@@ -71,40 +71,71 @@ async fn a_follow_deadline_releases_the_nested_groups_claim() {
             }
         }
         _ => {
-            let dir = tempfile::tempdir().unwrap();
-            let ready = tokio::net::UnixListener::bind(dir.path().join("ready")).unwrap();
-            let mut child = session(exe)
-                .arg(case)
-                .env(MODE, "leader")
-                .current_dir(dir.path())
-                .kill_on_drop(true)
-                .spawn()
-                .unwrap();
-            tokio::select! {
-                connected=ready.accept()=>drop(connected.unwrap()),
-                status=child.wait()=>panic!("leader ended early {status:?}"),
-            }
-            let claim = dir.path().join("claim");
-            assert!(!FileLock::is_free(&claim).unwrap());
-            let sessions = Sessions::default();
-            let expired = kit::ScriptedClock::at_epoch();
-            assert!(
+            for exited in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let ready = tokio::net::UnixListener::bind(dir.path().join("ready")).unwrap();
+                // An exited leader can leave a descendant holding the pipe.
+                let mut command = if exited {
+                    let mut shell = session("sh".into());
+                    shell
+                        .args(["-c", r#""$@" &"#, "sh"])
+                        .arg(&exe)
+                        .env(MODE, "nested");
+                    shell
+                } else {
+                    let mut leader = session(exe.clone());
+                    leader.env(MODE, "leader");
+                    leader
+                };
+                let mut child = command
+                    .arg(case)
+                    .current_dir(dir.path())
+                    .kill_on_drop(true)
+                    .spawn()
+                    .unwrap();
+                if exited {
+                    drop(ready.accept().await.unwrap());
+                    let pid = child.id().unwrap();
+                    // SAFETY: waitid writes the status of our own child and
+                    // WNOWAIT leaves its PID reserved for cleanup.
+                    let result = unsafe {
+                        let mut info: libc::siginfo_t = std::mem::zeroed();
+                        libc::waitid(
+                            libc::P_PID,
+                            pid as libc::id_t,
+                            &mut info,
+                            libc::WEXITED | libc::WNOWAIT,
+                        )
+                    };
+                    assert_eq!(result, 0);
+                } else {
+                    tokio::select! {
+                        connected=ready.accept()=>drop(connected.unwrap()),
+                        status=child.wait()=>panic!("leader ended early {status:?}"),
+                    }
+                }
+                let claim = dir.path().join("claim");
+                assert!(!FileLock::is_free(&claim).unwrap());
+                let sessions = Sessions::default();
+                let expired = kit::ScriptedClock::at_epoch();
+                assert!(
+                    sessions
+                        .terminate(
+                            "follow",
+                            &mut Some(child),
+                            &expired,
+                            chrono::Duration::zero()
+                        )
+                        .await
+                        .is_err()
+                );
+                assert!(!FileLock::is_free(&claim).unwrap());
                 sessions
-                    .terminate(
-                        "follow",
-                        &mut Some(child),
-                        &expired,
-                        chrono::Duration::zero()
-                    )
+                    .retry("follow", &kit::clock::UtcClock, tuning::beat())
                     .await
-                    .is_err()
-            );
-            assert!(!FileLock::is_free(&claim).unwrap());
-            sessions
-                .retry("follow", &kit::clock::UtcClock, tuning::beat())
-                .await
-                .unwrap();
-            assert!(FileLock::is_free(&claim).unwrap());
+                    .unwrap();
+                assert!(FileLock::is_free(&claim).unwrap());
+            }
         }
     }
 }

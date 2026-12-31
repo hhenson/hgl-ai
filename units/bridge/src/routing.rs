@@ -426,7 +426,6 @@ mod tests {
             file: None,
             played: None,
             played_tree: None,
-            seat_alive_s: None,
         };
         let running = Bridge::start(owner.clone(), opts, p.clock.now(), None)
             .await

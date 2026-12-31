@@ -177,7 +177,6 @@ fn options(dir: &Path, roles: PathBuf) -> Options {
         file: None,
         played: Some(reads(dir.into())),
         played_tree: Some(std::sync::Arc::new(no_claims)),
-        seat_alive_s: None,
     }
 }
 
@@ -724,7 +723,7 @@ async fn an_idle_control_seat_is_stated_once_while_another_works() {
     const PASSES: usize = 100;
     let mut h = H::new(json!([])).await;
     h.opts.roles = h.opts.data_dir.join("no-roles");
-    h.opts.seat_alive_s = std::num::NonZeroU32::new(60);
+    h.opts.tuning.seat_alive_s = 60;
     let mut both = rules(json!([]));
     let mut other = both["seat"][0].clone();
     other["name"] = json!("other");
