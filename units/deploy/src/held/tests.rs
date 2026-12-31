@@ -1125,35 +1125,104 @@ async fn a_place_in_an_earlier_event_stream_makes_no_version_newer() {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Ends {
+    /// It waited for too long.
+    Expired,
+    /// The same, and another request for that version names a prior one that no host has.
+    Refused,
+    /// It finds another version than it names.
+    WrongPrior,
+}
+
 #[tokio::test(start_paused = true)]
-async fn a_request_that_finds_another_prior_version_takes_no_further_host_back() {
+async fn a_request_that_ended_takes_back_only_the_prior_version_that_it_named() {
     const OTHER: &str = "doc.deploy.host.other";
-    let farm = Farm::new(false).await;
-    farm.set("limits = { landings = 5 }");
-    for n in [1, 2, 4] {
-        farm.land("builder", n).await;
+    const LIMITS: &str = "limits = { landings = 5 }";
+    for (ends, left) in [
+        (Ends::Expired, 4),
+        (Ends::Expired, 2),
+        (Ends::Refused, 4),
+        (Ends::Refused, 2),
+        (Ends::WrongPrior, 4),
+        (Ends::WrongPrior, 2),
+    ] {
+        let farm = Farm::new(false).await;
+        farm.set(LIMITS);
+        for n in [1, 2, 4] {
+            farm.land("builder", n).await;
+        }
+        farm.installed(&[("builder", 4)]).await;
+        farm.host(OTHER, &[("builder", 4)]).await;
+        let running = farm.start().await;
+        farm.tick().await;
+        let hub = farm.as_("operator");
+        let request = async |prior| {
+            let body = json!({"unit":"builder","version":version(1),"prior":version(prior)});
+            let draft = Draft::new("req.deploy.roll", body);
+            ask(&hub, Duration::from_secs(30), draft).await.unwrap();
+        };
+        request(4).await;
+        let p = farm.tick().await;
+        assert_eq!((ordered(&p).1, ordered(&p).2), (&*version(1), "demo"));
+        farm.completed(&p).await;
+        farm.set(&format!("held = true\n{LIMITS}"));
+        if ends == Ends::WrongPrior {
+            farm.host(OTHER, &[("builder", 2)]).await;
+        } else {
+            let p = farm.tick().await;
+            assert!(p.asks.values().all(|r| r.adopted) && p.asks.len() == 1);
+            farm.clock.advance(chrono::Duration::days(30));
+        }
+        let mut p = farm.tick().await;
+        assert!(p.asks.is_empty() && p.closed.len() == 1, "{ends:?}");
+        if ends == Ends::Refused {
+            // Not the version of any host.
+            request(3).await;
+            p = farm.tick().await;
+            assert!(p.asks.is_empty() && p.closed.len() == 2);
+        }
+        let last = p.closed.last().unwrap();
+        let wrong = last.reason == "wrong prior version";
+        assert_eq!(wrong, ends != Ends::Expired, "{}", last.reason);
+
+        farm.host(OTHER, &[("builder", left)]).await;
+        farm.set(LIMITS);
+        let p = farm.tick().await;
+        assert_eq!(p.wanted["builder"], version(1));
+        if left == 4 {
+            assert_eq!((ordered(&p).1, ordered(&p).2), (&*version(1), "other"));
+        } else {
+            assert!(p.flight.is_none(), "{ends:?}");
+            let why = &p.stalled["builder"];
+            assert!(why.starts_with("installed is newer: "), "{ends:?} {why}");
+        }
+        running.stop().await.unwrap();
     }
-    farm.installed(&[("builder", 4)]).await;
-    farm.host(OTHER, &[("builder", 4)]).await;
-    let running = farm.start().await;
-    farm.tick().await;
-    let body = json!({"unit":"builder","version":version(1),"prior":version(4)});
-    let hub = farm.as_("operator");
-    let draft = Draft::new("req.deploy.roll", body);
-    ask(&hub, Duration::from_secs(30), draft).await.unwrap();
-    let p = farm.tick().await;
-    assert_eq!((ordered(&p).1, ordered(&p).2), (&*version(1), "demo"));
-    farm.completed(&p).await;
-    // Somebody gives the other host a version that the request does not name.
-    farm.host(OTHER, &[("builder", 2)]).await;
-    let p = farm.tick().await;
-    assert_eq!(p.closed.last().unwrap().reason, "wrong prior version");
-    let p = farm.tick().await;
-    assert_eq!(p.wanted["builder"], version(1));
-    assert!(p.flight.is_none());
-    let why = &p.stalled["builder"];
-    assert!(why.starts_with("installed is newer: "), "{why}");
-    running.stop().await.unwrap();
+}
+
+#[test]
+fn a_roll_that_comes_back_still_names_what_it_was_to_replace() {
+    let mut p = Plan {
+        seq: 7,
+        ..Default::default()
+    };
+    p.set_roll("builder", Some((version(1), 5)), Some(version(4)));
+    let rolls = |p: &Plan, n| p.rolling("builder", &version(1), &version(n));
+    for (wanted, prior) in [(0, None), (1, None), (1, Some(3))] {
+        let roll = proof::Roll {
+            unit: "builder".into(),
+            version: version(wanted),
+            prior: prior.map(version),
+            ..Default::default()
+        };
+        p.asks.insert("later".into(), roll);
+        p.set_target("later");
+        assert_eq!(rolls(&p, 2), wanted == 1 && prior.is_none());
+        // It moved no host.
+        p.close("later", "late", "now");
+        assert!(rolls(&p, 4) && !rolls(&p, 2), "{wanted} {prior:?}");
+    }
 }
 
 #[test]
@@ -1175,7 +1244,7 @@ fn a_roll_takes_a_newer_host_back_until_every_host_has_had_it() {
         all.iter().enumerate().map(host).collect::<Map<_, _>>()
     };
     let mut p = Plan::default();
-    p.set_roll("builder", Some((version(1), 5)));
+    p.set_roll("builder", Some((version(1), 5)), None);
     let newer = |p: &Plan| p.keeps("builder", Some(&version(2)), "", &version(1));
     for some in [&[][..], &[1, 2]] {
         p.finish_rolls(&hosts(some));
@@ -1200,14 +1269,12 @@ fn a_roll_takes_a_newer_host_back_until_every_host_has_had_it() {
     p.asks.clear();
     assert!(newer(&p));
     // A later one that ends without its roll leaves the finished one as it was.
-    p.set_roll("builder", Some((version(0), 9)));
-    p.set_roll("builder", Some((version(1), 5)));
+    p.set_roll("builder", Some((version(0), 9)), None);
+    p.set_roll("builder", Some((version(1), 5)), None);
     assert!(newer(&p));
-    p.set_roll("builder", Some((version(1), 9)));
+    p.set_roll("builder", Some((version(1), 9)), None);
     assert!(!newer(&p));
-    p.stop_roll("builder", &version(0));
-    assert!(!newer(&p));
-    p.stop_roll("builder", &version(1));
+    p.set_roll("builder", Some((version(1), 9)), Some(version(4)));
     assert!(newer(&p));
 }
 

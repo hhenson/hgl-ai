@@ -489,12 +489,15 @@ impl Plan {
         };
         let same = |r: &Roll| r.unit == roll.unit && r.version == roll.version;
         let last = self.roll_of(&roll.unit);
-        if roll.set_at.is_some()
-            && !roll.adopted
-            && last.is_some_and(|(version, _)| *version == roll.version)
-            && !self.asks.values().any(|r| same(r) && r.set_at.is_some())
-        {
-            self.set_roll(&roll.unit, roll.instead_of.zip(roll.instead_at));
+        if roll.set_at.is_none() || last.is_none_or(|(version, _)| *version != roll.version) {
+            return;
+        }
+        if roll.adopted {
+            // Another request for this version can have named another one since.
+            self.set_prior(&roll.unit, roll.prior);
+        } else if !self.asks.values().any(|r| same(r) && r.set_at.is_some()) {
+            let instead = roll.instead_of.zip(roll.instead_at);
+            self.set_roll(&roll.unit, instead, roll.instead_prior);
         }
     }
 
@@ -524,17 +527,25 @@ impl Plan {
         let mut others = self.asks.values().filter(|r| {
             r.unit == unit && Some(&r.version) == wanted && r.set_at.is_some() && !r.adopted
         });
-        let (instead_of, instead_at) = match (others.next(), self.roll_of(&unit)) {
-            (Some(other), _) => (other.instead_of.clone(), other.instead_at),
-            (_, Some((version, at))) => (Some(version.clone()), Some(*at)),
-            _ => (wanted.cloned(), None),
+        let (instead_of, instead_at, instead_prior) = match (others.next(), self.roll_of(&unit)) {
+            (Some(other), _) => (
+                other.instead_of.clone(),
+                other.instead_at,
+                other.instead_prior.clone(),
+            ),
+            (_, Some((version, at))) => {
+                let prior = self.prior_of(&unit).cloned();
+                (Some(version.clone()), Some(*at), prior)
+            }
+            _ => (wanted.cloned(), None, None),
         };
-        let at = self.seq;
+        let (at, prior) = (self.seq, ask.prior.clone());
         if let Some(ask) = self.asks.get_mut(id) {
             ask.set_at = Some(at);
             (ask.instead_of, ask.instead_at) = (instead_of, instead_at);
+            ask.instead_prior = instead_prior;
         }
-        self.set_roll(&unit, Some((version, at)));
+        self.set_roll(&unit, Some((version, at)), prior);
     }
 
     /// An order of `request`, if any, moved its host. A request for that
@@ -591,7 +602,8 @@ impl Plan {
             && let Some(at) = roll.taken_at
             && self.roll_of(&op.unit).is_none_or(|(_, last)| *last <= at)
         {
-            self.set_roll(&op.unit, Some((op.version.clone(), at)));
+            let prior = roll.prior.clone();
+            self.set_roll(&op.unit, Some((op.version.clone(), at)), prior);
         }
     }
 
@@ -1422,7 +1434,7 @@ mod tests {
             let mut p = plan();
             p.main_versions.insert("builder".into(), version(1));
             p.places.get_or_insert_default();
-            p.set_roll("builder", Some((version(1), 5)));
+            p.set_roll("builder", Some((version(1), 5)), None);
             for (id, n) in [("b", 2), ("a", last)] {
                 p.seq += 10;
                 let version = version(n);
@@ -1522,10 +1534,10 @@ mod tests {
             let found = places.found.entry("builder".into()).or_default();
             found.insert(version.into());
         }
-        p.set_roll("builder", Some(("a".into(), 70)));
+        p.set_roll("builder", Some(("a".into(), 70)), None);
         let live = p.live_versions(&Map::new());
         assert!(live.contains(&("builder".into(), "l".into())), "{live:?}");
-        p.set_roll("builder", None);
+        p.set_roll("builder", None, None);
         assert_eq!(p.wanted["builder"], "l");
     }
 

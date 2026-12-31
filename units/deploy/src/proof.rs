@@ -173,6 +173,10 @@ pub struct Places {
     // Unit to its last roll by request, whatever landed since.
     #[serde(skip_serializing_if = "Map::is_empty")]
     pub(crate) rolls: Map<String, (String, u64)>,
+    // Unit to the version that its last roll was to replace, where the request named one.
+    // It bounds what the roll takes back, also once the request has ended.
+    #[serde(skip_serializing_if = "Map::is_empty")]
+    pub(crate) priors: Map<String, String>,
     // Unit to the place of its last roll that every host had. That roll and an earlier one
     // take no host back any more. Absent only in a set that an older service wrote.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -287,6 +291,9 @@ pub struct Roll {
     pub instead_of: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instead_at: Option<u64>,
+    // What that roll was to replace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instead_prior: Option<String>,
     // An order for this version has moved a host.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub adopted: bool,
@@ -406,6 +413,7 @@ impl Plan {
                 .filter(|(unit, version)| self.main_versions.get(*unit) != Some(*version))
                 .map(|(unit, version)| (unit.clone(), (version.clone(), at)))
                 .collect(),
+            priors: Map::new(),
             rolled: None,
             wanted: all(&mut self.wanted.keys()),
             main_versions: all(&mut self.main_versions.keys()),
@@ -417,8 +425,14 @@ impl Plan {
     }
 
     /// Record a roll by request, or that there is none. It replaces the
-    /// wanted version until a later landing or roll.
-    pub(crate) fn set_roll(&mut self, unit: &str, roll: Option<(String, u64)>) {
+    /// wanted version until a later landing or roll. `prior` is what it is to replace.
+    pub(crate) fn set_roll(
+        &mut self,
+        unit: &str,
+        roll: Option<(String, u64)>,
+        prior: Option<String>,
+    ) {
+        self.set_prior(unit, prior.filter(|_| roll.is_some()));
         let places = self.places.get_or_insert_default();
         let before = match roll {
             Some(roll) => places.rolls.insert(unit.into(), roll),
@@ -430,6 +444,18 @@ impl Plan {
             places.wanted.remove(unit);
         }
         self.settle(unit);
+    }
+
+    pub(crate) fn set_prior(&mut self, unit: &str, prior: Option<String>) {
+        let priors = &mut self.places.get_or_insert_default().priors;
+        match prior {
+            Some(prior) => priors.insert(unit.into(), prior),
+            None => priors.remove(unit),
+        };
+    }
+
+    pub(crate) fn prior_of(&self, unit: &str) -> Option<&String> {
+        self.places.as_ref()?.priors.get(unit)
     }
 
     pub(crate) fn roll_of(&self, unit: &str) -> Option<&(String, u64)> {
@@ -449,32 +475,22 @@ impl Plan {
         }
     }
 
-    /// A host has another version than the request was to replace. What it moved stays, and
-    /// it takes no other host back.
-    pub(crate) fn stop_roll(&mut self, unit: &str, version: &str) {
-        let places = self.places.get_or_insert_default();
-        if let Some((_, at)) = places.rolls.get(unit).filter(|(v, _)| v == version) {
-            let last = places.rolled.get_or_insert_default();
-            let last = last.entry(unit.into()).or_default();
-            *last = (*last).max(*at);
-        }
-    }
-
-    /// A request for this version is under way, and it can take a host back from the installed
-    /// one: it set the target, and that is what it was to replace. Or it ended once it had
-    /// moved some host, and not every one has had the version yet.
+    /// A roll to this version is under way, and it can take a host back from the installed
+    /// one: that is what it was to replace, or its request named none. The request set the
+    /// target and waits, or it ended before every host has had the version.
     pub(crate) fn rolling(&self, unit: &str, version: &str, installed: &String) -> bool {
         let Some((_, at)) = self.roll_of(unit).filter(|(v, _)| v == version) else {
             return false;
         };
+        let replaces = |prior: Option<&String>| prior.is_none_or(|prior| prior == installed);
         let own = |r: &&Roll| r.unit == unit && r.version == version && r.set_at.is_some();
         let mut asked = self.asks.values().filter(own).peekable();
         if asked.peek().is_some() {
-            return asked.any(|r| r.prior.as_ref().is_none_or(|prior| prior == installed));
+            return asked.any(|r| replaces(r.prior.as_ref()));
         }
         let places = self.places.as_ref();
         let last = places.and_then(|p| p.rolled.as_ref()?.get(unit));
-        last.is_none_or(|last| last < at)
+        last.is_none_or(|last| last < at) && replaces(self.prior_of(unit))
     }
 
     // The latest landing and what is wanted, from the landings and the last
