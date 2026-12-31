@@ -30,7 +30,8 @@ Only where the slot in charge is unhealthy, a `roll` may follow at once.
 | missing or unreadable | It refuses. Write `a` or `b` into it by hand. |
 
 - A `mend` that is cut off is repeated.
-- A restart of the host at any moment starts a slot that may serve.
+- A restart of the host at any moment starts a slot that may serve, if one of the two had a program before the `roll`.
+- On an empty pair, with no program in either slot, nothing served before the `roll`. A restart starts nothing until the new version is healthy and set to start at boot. A `mend` before the journal says `switch` leaves the pair empty, and a version that failed is not started again: `roll` again.
 - A new version that was not proved is removed. The version before stays on the host until a `roll` has put another one in its place.
 - A slot in charge without a program gets the one of the other slot. If there is none, `look` says `roll`.
 - `roll` and `back` do not need a healthy slot in charge, as they can be the way out.

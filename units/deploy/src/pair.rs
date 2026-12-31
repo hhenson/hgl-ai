@@ -213,9 +213,7 @@ pub fn mend(seen: &Seen) -> Result<Vec<Step>, Refused> {
         Some(Selection::Switching(new)) => (new, true),
     };
     let found = seen.at(new);
-    // Also where there is nothing to go back to: the new version is the only one then.
-    let forward = switching || seen.at(new.other()).release.is_none();
-    if !forward || found.release.is_none() || found.health == Health::Bad {
+    if !switching || found.release.is_none() || found.health == Health::Bad {
         return Ok(take_back(seen, new));
     }
     let mut steps = up(found, new);
@@ -281,14 +279,16 @@ fn take_over(seen: &Seen, new: Slot, proved: bool) -> Vec<Step> {
     steps
 }
 
-/// The new slot goes, and the old one is in charge. Its program goes too, unless it was proved
-/// or is the only one.
+/// The new slot goes, and the old one is in charge, also of a pair that had no program: it has
+/// none again. The new program goes too, unless it was proved. So one that failed is not
+/// started again, wherever this is cut off.
 fn take_back(seen: &Seen, new: Slot) -> Vec<Step> {
     let old = new.other();
     let (old_found, found) = (seen.at(old), seen.at(new));
+    let empty = old_found.release.is_none();
     let mut steps = vec![];
     // Before the journal lets it serve again, so that a boot then starts it.
-    if !old_found.boots {
+    if !old_found.boots && !empty {
         steps.push(Step::Boots(old, true));
     }
     if seen.journal != Some(Selection::Starting(new)) {
@@ -301,13 +301,12 @@ fn take_back(seen: &Seen, new: Slot) -> Vec<Step> {
     if found.service != Service::Stopped {
         steps.push(Step::End(new));
     }
-    let lone = old_found.release.is_none();
-    if found.release.is_some() && found.mark != Mark::Proved && !lone {
+    if found.release.is_some() && found.mark != Mark::Proved {
         steps.push(Step::Clear(new));
     }
     // Before the start: if the old version does not start either, a roll is possible again.
     steps.push(Step::Journal(Selection::Active(old)));
-    if !lone && old_found.service != Service::Runs {
+    if !empty && old_found.service != Service::Runs {
         steps.extend(up(old_found, old));
     }
     steps

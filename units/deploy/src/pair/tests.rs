@@ -276,18 +276,82 @@ fn a_slot_in_charge_without_a_program_does_not_strand_the_pair() {
     assert_eq!(back(&gone), Err(Refused::Mend));
     let after = World::new(gone.clone(), &[]).mended();
     assert_eq!(after.a, slot("v1", Runs, true, Good));
+}
 
-    // With no program at all a roll is the way out, also one that is cut off or fails.
-    let mut none = gone;
-    none.b.release = None;
-    assert_eq!(look(&none).needs, Needs::Roll);
+/// Nothing serves on an empty pair, so there is nothing to go back to.
+fn empty() -> Seen {
+    let none = slot("", Stopped, false, Unknown);
+    Seen {
+        a: none.clone(),
+        b: none,
+        journal: Some(Active(A)),
+    }
+}
+
+#[test]
+fn a_roll_of_an_empty_pair_that_is_cut_off_takes_over_or_leaves_it_empty() {
+    assert_eq!(look(&empty()).needs, Needs::Roll);
     for bad in [&[][..], &["v3"]] {
-        let world = World::new(none.clone(), bad);
-        for (cut, found) in cuts(&world, &roll(&none, "v3").unwrap()) {
-            let after = found.mended();
-            assert!(roll(&after, "v4").is_ok(), "{cut}: {after:?}");
+        let world = World::new(empty(), bad);
+        for (cut, found) in cuts(&world, &roll(&empty(), "v3").unwrap()) {
+            let case = format!("{cut}, bad {bad:?}");
+            assert_eq!(look(&found.seen).needs, Needs::Mend, "{case}");
+            // A restart starts the new version from the moment that it is healthy and set to
+            // start at boot, and nothing before that.
+            if cut.starts_with("restart") {
+                let boots = found.seen.b.boots;
+                assert_eq!(found.seen.b.service == Runs, boots, "{case}");
+                assert!(boots || found.seen.journal == Some(Starting(B)), "{case}");
+            }
+            let took_over = found.seen.journal != Some(Starting(B));
+            let steps = mend(&found.seen).unwrap();
+            if !took_over {
+                assert!(!steps.iter().any(|s| matches!(s, Start(_) | Copy(_))));
+            }
+            let mut ends = vec![found.clone()];
+            ends.extend(cuts(&found, &steps).into_iter().map(|(_, found)| found));
+            for found in ends {
+                let after = found.mended();
+                if took_over {
+                    assert_eq!(after.journal, Some(Active(B)), "{case}");
+                    assert_eq!(after.b.release.as_deref(), Some("v3"), "{case}");
+                    assert_eq!((after.b.service, after.b.mark), (Runs, Proved), "{case}");
+                } else {
+                    assert_eq!(after.journal, Some(Active(A)), "{case}");
+                    assert_eq!((&after.a.release, &after.b.release), (&None, &None));
+                    assert_eq!(look(&after).needs, Needs::Roll, "{case}");
+                    assert!(roll(&after, "v4").is_ok(), "{case}");
+                }
+            }
         }
     }
+}
+
+/// It is healthy at first, and fails once the journal has selected it.
+#[test]
+fn a_first_version_that_fails_in_the_switch_is_not_started_again() {
+    let mut seen = 0;
+    let world = World::new(empty(), &[]);
+    for (cut, mut found) in cuts(&world, &roll(&empty(), "v3").unwrap()) {
+        if found.seen.journal != Some(Switching(B)) {
+            continue;
+        }
+        seen += 1;
+        found.bad.push("v3");
+        found.seen.b.health = Bad;
+        let steps = mend(&found.seen).unwrap();
+        assert_eq!(steps[0], Journal(Starting(B)), "{cut}");
+        for (again, found) in cuts(&found, &steps) {
+            let steps = mend(&found.seen).unwrap_or_default();
+            assert!(
+                !steps.iter().any(|s| matches!(s, Start(_) | Copy(_))),
+                "{again}"
+            );
+            let after = found.mended();
+            assert_eq!((&after.a.release, &after.b.release), (&None, &None));
+        }
+    }
+    assert!(seen > 0);
 }
 
 #[test]
