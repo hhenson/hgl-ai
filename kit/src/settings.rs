@@ -110,7 +110,7 @@ fn plain(key: &str, most: usize, dots: bool) -> Option<&str> {
 /// The fault of a unit's own table, in words of ours. The `toml` error's text can hold the
 /// value, so the only things taken from it are a key, in the plain form that serde quotes
 /// it, and the path that it ends with (``in `a.b` ``).
-fn table_fault(error: &toml::de::Error) -> String {
+pub(crate) fn table_fault(error: &toml::de::Error) -> String {
     let message = error.message();
     let quoted = |after: &str| {
         let key = message.strip_prefix(after)?.strip_prefix('`')?;
