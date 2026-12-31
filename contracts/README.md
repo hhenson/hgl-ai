@@ -770,9 +770,10 @@ events that have them.
 The operator sends `req.builder.run.v4` once per recipe platform, with a common
 `batch`, repository and full commit SHA. For a unit under `units/`, the matrix
 is `platforms` in its `unit.toml` at that SHA. For `repository`, `kit` and
-`contracts`, use the corresponding `github.gate.<repo>.units.<unit>.verdicts`
-in the owner's landing settings (`file.lander.landing.v1`), falling back to
-`github.gate.<repo>.verdicts`. These settings supply target pairs only.
+`contracts`, the builder reads `builder.main_platforms.<repo>.units.<unit>`
+in its own host settings, falling back to `builder.main_platforms.<repo>.platforms`
+if the unit entry is absent. Each entry is an array of platform pairs maintained
+to match the corresponding landing settings. The builder reads its own table.
 An OS-only entry means `linux-x86_64`, `macos-arm64` (`mac` or `macos`), or
 `windows-x86_64`, respectively. Wire `aarch64` is platform suffix `arm64`.
 Refuse admission if the matrix cannot be resolved or omits the requested pair.
@@ -801,11 +802,13 @@ the platform pair, before acting on them.
 Run all steps applicable to main and the requested OS and architecture, in
 recipe order with dependencies. An absent trigger includes main. Honor
 platform exclusions declared by the recipe and bypass changed-path filters.
-Record one row per recipe step, with reasons for trigger and platform skips
-and for work blocked by a dependency or an earlier failure. Use the same rules
-for the complete main test plan. Run each applicable test step once, or hand off
-an empty plan if the recipe defines no test steps. Reconcile terminal rows with
-the resolved recipe or test plan in order, with every step exactly once. A pass
+Use the same rules for the complete main test plan. Run each applicable test
+step once, or hand off an empty plan if the recipe defines no test steps.
+For pass, fail and skipped outcomes, reconcile the rows with the resolved recipe
+or test plan in order, with every step exactly once. Give reasons for trigger and
+platform skips and for work blocked by a dependency or an earlier failure.
+A not-run or stopped outcome records the rows it reached, or none if no recipe
+was resolved. No terminal outcome carries a running row. A pass
 requires every applicable step to pass and every skipped row to match a recipe
 skip. Dependency skips or unfinished applicable work cannot count as a pass.
 A skipped test verdict requires no applicable steps. Main work carries no merge,

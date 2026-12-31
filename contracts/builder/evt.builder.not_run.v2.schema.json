@@ -11,6 +11,9 @@
     },
     "handoff": {
       "enum": []
+    },
+    "steps": {
+      "$ref": "evt.builder.built.v5.schema.json#/oneOf/1/properties/steps"
     }
   },
   "required": [
