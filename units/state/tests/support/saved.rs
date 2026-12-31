@@ -1136,3 +1136,106 @@ async fn regression_corrupt_part_is_replaced_on_first_restart() {
         assert_eq!(entries(&counted).contains(&1), first);
     }
 }
+
+#[tokio::test]
+async fn invalid_rules_warn_without_stopping_startup_or_heartbeats() {
+    let Expiry {
+        bus,
+        c,
+        clock,
+        rules,
+        rev,
+    } = expiry().await;
+    let issue = example("evt.forge.issue.v1", "closed");
+    let mut service = hgl_ai_state::start(c.hub.clone()).await.unwrap();
+    give(&bus, &mut service, issue, 1).await;
+    service.stop().await.unwrap();
+    clock.advance(chrono::Duration::minutes(5));
+    let bad = rules
+        .doc_update("doc.rules.rules", json!({"queue_priority":true}), rev)
+        .await
+        .unwrap();
+    let p = Projector::default();
+    let mut service = start_with(c.hub.clone(), p.clone()).await.unwrap();
+    let warns = |checks: Vec<hgl_ai_kit::Check>| {
+        checks
+            .iter()
+            .any(|check| check.detail.contains("invalid rules"))
+    };
+    assert!(warns(p.checks(&c).await));
+    let heartbeat = example("evt.bridge.host.v1", "host");
+    let place = give(&bus, &mut service, heartbeat.clone(), 2).await;
+    assert_eq!(get(&c, "host.host-a").await["folded"]["place"], place);
+    assert!(get(&c, "timeline.hgl-ai.2385").await["done_at"].is_string());
+    assert!(warns(p.checks(&c).await));
+    rules
+        .doc_update("doc.rules.rules", json!({}), bad)
+        .await
+        .unwrap();
+    give(&bus, &mut service, heartbeat, 3).await;
+    assert!(!warns(p.checks(&c).await));
+    assert!(
+        c.hub
+            .doc_get("doc.state.timeline.hgl-ai.2385")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    service.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn health_answers_while_retention_restores_the_index() {
+    for reopen in [true, false] {
+        let Expiry {
+            bus,
+            c,
+            clock,
+            rules,
+            rev,
+        } = expiry().await;
+        bus.only("req.*.health", &["operator"]);
+        let p = Projector::default();
+        let mut service = start_with(c.hub.clone(), p.clone()).await.unwrap();
+        let first = give(
+            &bus,
+            &mut service,
+            example("evt.forge.issue.v1", "closed"),
+            1,
+        )
+        .await;
+        clock.advance(chrono::Duration::minutes(5));
+        let heartbeat = example("evt.bridge.host.v1", "host");
+        give(&bus, &mut service, heartbeat.clone(), 2).await;
+        let event = if reopen {
+            example("evt.forge.issue.v1", "opened")
+        } else {
+            rules
+                .doc_update("doc.rules.rules", json!({"timeline_kept":"1h"}), rev)
+                .await
+                .unwrap();
+            heartbeat
+        };
+        let gate = bus.gate(&format!("get:doc.state.event.{first:020}"));
+        let (place, ()) = tokio::join!(give(&bus, &mut service, event, 3), async {
+            gate.reached().await;
+            let reason = if reopen {
+                "task reopened"
+            } else {
+                "retention was extended"
+            };
+            assert!(p.checks(&c).await[0].detail.contains(reason));
+            let check = health(&bus.connect("operator")).await;
+            assert_eq!(check["level"], "warn");
+            let detail = check["detail"].as_str().unwrap();
+            assert!(
+                detail.contains("given-3 at EVT") && detail.contains("timeline"),
+                "{detail}"
+            );
+            gate.open();
+        });
+        assert!(place > first);
+        assert_eq!(health(&bus.connect("operator")).await["level"], "ok");
+        service.stop().await.unwrap();
+    }
+}

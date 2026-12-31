@@ -571,8 +571,11 @@ keeps the time at which the hub took the event. An entry that an earlier
 version wrote keeps the time of its index write.
 The closing row ends the timeline until the task reopens. The CLI hides
 expired timelines by the hub clock. On startup and event publication the
-writer removes expired parts by revision. Reopening or extending retention
-restores the history from the event index. The rule `timeline_kept` counts
+writer removes expired parts by revision. A reader beside it omits those
+parts from its saved picture and leaves removal to the writer. Invalid
+rules suspend removal and give a `timeline retention` health warning.
+Reopening or extending retention restores the history from the event index.
+The rule `timeline_kept` counts
 from the task's end. With rules but no such setting it expires immediately.
 `status REPO#N` then gives the line on the task and
 says why its timeline is not shown (hgl-ai#3665). With `--json` that is an

@@ -292,15 +292,7 @@ async fn an_expired_timeline_is_refused_until_its_task_is_reopened() {
     let key = "doc.state.timeline.hgl-ai.2385";
     let mut histories = Vec::new();
     for damage in [true, false] {
-        let (bus, clock) = MemoryHub::scripted();
-        let c = Ctx {
-            unit: "state".into(),
-            hub: Arc::new(bus.connect("state")),
-        };
-        bus.connect("rules")
-            .doc_create("doc.rules.rules", json!({"timeline_kept":"5m"}))
-            .await
-            .unwrap();
+        let Expiry { c, clock, .. } = expiry().await;
         let p = Projector::default();
         apply(&p, &c, example("evt.forge.issue.v1", "closed"), 1).await;
         clock.advance(chrono::Duration::minutes(5));

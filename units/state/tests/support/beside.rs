@@ -648,3 +648,42 @@ async fn the_limit_holds_for_what_a_skip_reads_again() {
         clock.advance(chrono::Duration::seconds(1));
     }
 }
+
+#[tokio::test]
+async fn takeover_does_not_replay_intentionally_expired_timelines() {
+    use hgl_ai_kit::Hub;
+    for already_removed in [true, false] {
+        let (bus, old, new, counted) = pair();
+        let rules = bus.connect("rules");
+        let key = "doc.state.timeline.hgl-ai.2385";
+        if already_removed {
+            rules
+                .doc_create("doc.rules.rules", json!({}))
+                .await
+                .unwrap();
+        }
+        apply(&of("old"), &old, example("evt.forge.issue.v1", "closed"), 1).await;
+        let standby = of("new");
+        if !already_removed {
+            // The policy changes between rounds, before the writer sees it.
+            assert_eq!(round(&standby, &new).await, read(1, 1));
+            rules
+                .doc_create("doc.rules.rules", json!({}))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            round(&standby, &new).await,
+            read(1, u64::from(already_removed))
+        );
+        only_pictures(&bus);
+        assert_eq!(
+            old.hub.doc_get(key).await.unwrap().is_none(),
+            already_removed
+        );
+        entries(&counted);
+        apply(&of("new"), &new, issue(102), 2).await;
+        assert!(!entries(&counted).contains(&1));
+        assert!(old.hub.doc_get(key).await.unwrap().is_none());
+    }
+}

@@ -80,6 +80,8 @@ impl Projector {
             }
         };
         picture.epoch = epoch;
+        // Save marks only for documents this fold would publish.
+        timeline::retain(hub, &mut picture, reading, None, None).await?;
         if picture.unsettled.is_none() {
             picture.unsettled = given_again(hub, &picture, reading).await?;
         }

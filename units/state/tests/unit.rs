@@ -456,18 +456,38 @@ async fn override_keeps_the_aside_at_its_original_place_until_unskip() {
     assert!(u.get("aside").is_none());
 }
 
-#[tokio::test]
-async fn expiry_uses_the_hub_clock() {
+struct Expiry {
+    bus: MemoryHub,
+    clock: hgl_ai_kit::clock::ScriptedClock,
+    c: Ctx,
+    rules: hgl_ai_kit::hub::memory::MemoryClient,
+    rev: hgl_ai_kit::Revision,
+}
+
+async fn expiry() -> Expiry {
     use hgl_ai_kit::Hub;
     let (bus, clock) = MemoryHub::scripted();
     let c = Ctx {
         unit: "state".into(),
         hub: Arc::new(bus.connect("state")),
     };
-    bus.connect("rules")
+    let rules = bus.connect("rules");
+    let rev = rules
         .doc_create("doc.rules.rules", json!({"timeline_kept":"5m"}))
         .await
         .unwrap();
+    Expiry {
+        bus,
+        clock,
+        c,
+        rules,
+        rev,
+    }
+}
+
+#[tokio::test]
+async fn expiry_uses_the_hub_clock() {
+    let Expiry { c, clock, .. } = expiry().await;
     apply(
         &Projector::default(),
         &c,
@@ -10249,16 +10269,7 @@ async fn state_list_leaves_out_withdrawn_documents_and_later_parts() {
 
 #[tokio::test]
 async fn state_list_leaves_out_a_timeline_that_state_get_refuses() {
-    use hgl_ai_kit::Hub;
-    let (bus, clock) = MemoryHub::scripted();
-    let c = Ctx {
-        unit: "state".into(),
-        hub: Arc::new(bus.connect("state")),
-    };
-    bus.connect("rules")
-        .doc_create("doc.rules.rules", json!({"timeline_kept":"5m"}))
-        .await
-        .unwrap();
+    let Expiry { c, clock, .. } = expiry().await;
     let closed = example("evt.forge.issue.v1", "closed");
     apply(&Projector::default(), &c, closed, 1).await;
     let key = "timeline.hgl-ai.2385\n";
@@ -11404,16 +11415,13 @@ async fn an_override_refused_at_publication_has_no_retry_id() {
 #[tokio::test]
 async fn closed_tree_stops_at_close_and_expires_on_replay() {
     use hgl_ai_kit::Hub;
-    let (bus, clock) = MemoryHub::scripted();
-    let c = Ctx {
-        unit: "state".into(),
-        hub: Arc::new(bus.connect("state")),
-    };
-    let rules = bus.connect("rules");
-    let rev = rules
-        .doc_create("doc.rules.rules", json!({"timeline_kept":"5m"}))
-        .await
-        .unwrap();
+    let Expiry {
+        c,
+        clock,
+        rules,
+        rev,
+        ..
+    } = expiry().await;
     let p = Projector::default();
     let host = example("evt.bridge.host.v1", "host");
     let mut closed = example("evt.forge.issue.v1", "closed");

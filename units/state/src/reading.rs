@@ -29,6 +29,7 @@ struct Now {
     /// How the reading began: from a saved picture or not.
     from: String,
     unsaved: Option<String>,
+    invalid_rules: bool,
     /// The place of the entry for which no picture is saved.
     unsettled: Option<u64>,
     /// The history is read beside the writer.
@@ -158,6 +159,9 @@ impl Reading {
     pub fn began(&self, from: String) {
         self.now().from = from;
     }
+    pub fn invalid_rules(&self, invalid: bool) {
+        self.now().invalid_rules = invalid;
+    }
     pub fn saved(&self, failed: Option<String>) {
         self.now().unsaved = failed;
     }
@@ -192,6 +196,13 @@ impl Reading {
         } else {
             Check::ok(CHECK, format!("history read{}", now.from))
         }];
+        if now.invalid_rules {
+            checks.push(Check::warn(
+                "timeline retention",
+                "invalid rules document, timeline removal is suspended",
+                "correct the rules or use `hgl-ai rules revert N --reason TEXT`",
+            ));
+        }
         if let Some(why) = &now.unsaved {
             checks.push(Check::warn(
                 "saved picture",

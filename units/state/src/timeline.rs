@@ -28,6 +28,8 @@ pub(super) struct Retention {
     closed: BTreeMap<String, i64>,
     // Like stored, this describes the last publication, even after a late link.
     expired: BTreeSet<String>,
+    // Parts the previous writer still had when this fold took over.
+    pending: BTreeSet<String>,
     // Cutoffs in this interval leave every closed timeline on the same
     // side of expiry. A heartbeat then needs only the rules read.
     #[serde(skip)]
@@ -35,21 +37,35 @@ pub(super) struct Retention {
 }
 
 impl Retention {
+    pub(super) fn has_expired(&self) -> bool {
+        !self.expired.is_empty()
+    }
+
     pub(super) fn published(&mut self, old: Self) {
         self.expired = old.expired;
+        self.pending = old.pending;
         self.checked = None;
     }
 
-    fn excludes(&self, key: &str) -> bool {
-        let Some(rest) = key.strip_prefix("doc.state.timeline.") else {
-            return false;
-        };
+    fn expired_root<'a>(&self, key: &'a str) -> Option<&'a str> {
+        let rest = key.strip_prefix("doc.state.timeline.")?;
         let root = if rest.matches('.').count() == 2 {
             key.rsplit_once('.').unwrap().0
         } else {
             key
         };
-        self.expired.contains(root)
+        self.expired.contains(root).then_some(root)
+    }
+
+    // The prepared picture deliberately has no value for this key.
+    // Publication rechecks the rules and revision before removing it.
+    pub(super) fn still_stored(&mut self, key: &str) -> bool {
+        let Some(root) = self.expired_root(key) else {
+            return false;
+        };
+        self.pending.insert(root.into());
+        self.checked = None;
+        true
     }
 
     pub(super) fn fold(&mut self, key: &str, first: &Value) {
@@ -67,12 +83,31 @@ pub(super) async fn retain(
     picture: &mut Picture,
     reading: &Reading,
     delivering: Option<u64>,
+    cause: Option<&Message>,
 ) -> Result<()> {
+    // A reader beside the writer has no claim. It can change only its picture.
+    let beside = picture.writer == 0;
     let timelines = &picture.timelines;
     if timelines.closed.is_empty() && timelines.expired.is_empty() {
+        reading.invalid_rules(false);
         return Ok(());
     }
-    let rules = command::rules(hub, "doc.rules.rules").await?;
+    let rules = hub.doc_get("doc.rules.rules").await?.map(|doc| doc.value);
+    let invalid = rules
+        .as_ref()
+        .is_some_and(|r| !schema::accepts("doc.rules.v2", r));
+    reading.invalid_rules(invalid);
+    // Without a trustworthy policy, leave existing timelines alone. Reopen
+    // still restores a task that no longer belongs to the closed set.
+    if invalid
+        && timelines
+            .expired
+            .iter()
+            .all(|key| timelines.closed.contains_key(key))
+    {
+        return Ok(());
+    }
+    let rules = rules.filter(|_| !invalid);
     let now = hub.clock().now();
     let cutoff = rules.as_ref().map_or(i64::MIN, |r| cutoff(r, now));
     if let Some((since, next)) = timelines.checked
@@ -86,11 +121,17 @@ pub(super) async fn retain(
 
     // Reopening or extending retention needs even the middle parts, which
     // a saved picture does not carry. Include the current pending delivery.
-    if timelines
+    if let Some(key) = timelines
         .expired
         .iter()
-        .any(|key| !timelines.closed.get(key).is_some_and(past))
+        .find(|key| !timelines.closed.get(*key).is_some_and(past))
     {
+        let why = if timelines.closed.contains_key(key) {
+            "retention was extended"
+        } else {
+            "the task reopened"
+        };
+        reading.whole(&format!("restoring {key} because {why}"), cause);
         let mut restored = Picture {
             writer: picture.writer,
             epoch: picture.epoch.clone(),
@@ -100,15 +141,17 @@ pub(super) async fn retain(
             hub,
             &mut restored,
             delivering,
-            None,
+            beside.then_some(u64::MAX),
             delivering.is_none(),
             reading,
         )
         .await?;
         // A previous save must not hide the restored parts on a restart
         // with shorter retention.
-        rebuild::begin_epoch(hub, &reading.fold, &mut restored).await?;
-        fenced = true;
+        if !beside {
+            rebuild::begin_epoch(hub, &reading.fold, &mut restored).await?;
+            fenced = true;
+        }
         *picture = restored;
     }
 
@@ -116,11 +159,20 @@ pub(super) async fn retain(
         .timelines
         .closed
         .iter()
-        .filter(|(key, done)| past(done) && !picture.timelines.expired.contains(*key))
+        .filter(|(key, done)| {
+            past(done)
+                && (!picture.timelines.expired.contains(*key)
+                    || picture.timelines.pending.contains(*key))
+        })
         .map(|(key, _)| key.clone())
         .collect();
     for key in &due {
         picture.timelines.expired.insert(key.clone());
+        if beside {
+            picture.resave = true;
+            continue;
+        }
+        picture.timelines.pending.remove(key);
         let mut parts = hub.doc_keys(&format!("{key}.")).await?;
         parts.retain(|name| rebuild::part_of(key, name).is_some());
         parts.push(key.clone());
@@ -152,9 +204,15 @@ pub(super) async fn retain(
         .copied();
     timelines.checked = Some((cutoff, next));
     if !timelines.expired.is_empty() {
-        picture.dirty.retain(|key| !timelines.excludes(key));
-        picture.stored.retain(|key, _| !timelines.excludes(key));
-        picture.docs.retain(|key, _| !timelines.excludes(key));
+        picture
+            .dirty
+            .retain(|key| timelines.expired_root(key).is_none());
+        picture
+            .stored
+            .retain(|key, _| timelines.expired_root(key).is_none());
+        picture
+            .docs
+            .retain(|key, _| timelines.expired_root(key).is_none());
     }
     picture.resave |= fenced;
     Ok(())
