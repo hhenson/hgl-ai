@@ -201,6 +201,19 @@ impl Site {
         get(self.h.as_ref(), id).await.unwrap().value
     }
 
+    async fn passes_after_waiting<G>(&self, waiting: &tokio::sync::Notify, held: G) {
+        self.submit(FIRST).await;
+        tokio::select! {
+            () = waiting.notified() => {},
+            row = self.ended(FIRST) => panic!("build ended before waiting for the resource: {row}"),
+        }
+        self.clock.advance(chrono::Duration::hours(1));
+        drop(held);
+        let row = self.ended(FIRST).await;
+        assert_eq!(row["status"], "pass", "{row}");
+        self.worker.drained().await;
+    }
+
     /// [`Self::ended`], where each next try to save the result is due at once.
     async fn ended_after_tries(&mut self, id: &str) -> Value {
         let retry = crate::waits::Waits::default().result_retry;
@@ -1734,16 +1747,7 @@ async fn a_new_recipe_keeps_the_units_longer_limit_until_its_first_pass() {
 async fn a_peer_can_hold_the_ledger_gate_past_the_build_limit() {
     let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
     let (gate, contended) = site.worker.lane.pool().unwrap().hold_gate();
-    site.submit(FIRST).await;
-    tokio::select! {
-        () = contended.notified() => {},
-        row = site.ended(FIRST) => panic!("no gate wait: {row}"),
-    }
-    site.clock.advance(chrono::Duration::hours(1));
-    drop(gate);
-    let row = site.ended(FIRST).await;
-    assert_eq!(row["status"], "pass", "{row}");
-    site.worker.drained().await;
+    site.passes_after_waiting(contended, gate).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -1756,16 +1760,7 @@ async fn a_build_can_wait_for_memory_longer_than_its_overall_limit() {
     let pool = site.worker.lane.pool().unwrap();
     let wait = crate::exec::ResourceWait::unbounded("the test", &Cancel::default());
     let held = pool.build().provision(1 << 30, &wait, &mut |_| ()).unwrap();
-    site.submit(FIRST).await;
-    tokio::select! {
-        () = pool.idle.notified() => {},
-        row = site.ended(FIRST) => panic!("no idle wait: {row}"),
-    }
-    site.clock.advance(chrono::Duration::hours(1));
-    drop(held);
-    let row = site.ended(FIRST).await;
-    assert_eq!(row["status"], "pass", "{row}");
-    site.worker.drained().await;
+    site.passes_after_waiting(&pool.idle, held).await;
 }
 
 #[tokio::test(start_paused = true)]
