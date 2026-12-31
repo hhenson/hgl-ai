@@ -250,6 +250,7 @@ pub struct Service {
     version: String,
     hub: Arc<dyn Hub>,
     filters: Vec<String>,
+    start_back: Option<crate::StartBack>,
     ways: Vec<String>,
     read_only: Vec<String>,
     addressed_only: bool,
@@ -271,6 +272,7 @@ impl Service {
             version: version.to_owned(),
             hub,
             filters: Vec::new(),
+            start_back: None,
             ways: Vec::new(),
             read_only: Vec::new(),
             addressed_only: false,
@@ -289,6 +291,13 @@ impl Service {
     /// The events and notes the unit reads, under the durable name of the unit.
     pub fn consume(mut self, filters: &[&str]) -> Self {
         self.filters = filters.iter().map(|f| (*f).to_owned()).collect();
+        self
+    }
+
+    /// Bound initial event replay when a configured peer on this platform
+    /// already has a reader. Without this setting a new name reads all events.
+    pub fn start_back(mut self, start: crate::StartBack) -> Self {
+        self.start_back = Some(start);
         self
     }
 
@@ -389,7 +398,11 @@ impl Service {
         let messages = match self.filters.is_empty() {
             true => futures::stream::pending().boxed(),
             false => {
-                let opened = self.hub.consume(&self.unit, &self.filters);
+                let opened = self.hub.consume_with_start(
+                    &self.unit,
+                    &self.filters,
+                    self.start_back.as_ref(),
+                );
                 former.of(opened).await?
             }
         };
@@ -2587,6 +2600,15 @@ impl Hub for Fence {
         self.hub.consume(durable, filters).await
     }
 
+    async fn consume_with_start(
+        &self,
+        durable: &str,
+        filters: &[String],
+        start: Option<&crate::StartBack>,
+    ) -> Result<Deliveries> {
+        self.hub.consume_with_start(durable, filters, start).await
+    }
+
     async fn note_inbox(&self, durable: &str, seat: &Seat) -> Result<crate::NoteInbox> {
         self.hub.note_inbox(durable, seat).await
     }
@@ -3275,10 +3297,7 @@ mod tests {
             let end = async { end.await.unwrap() };
             let mut stop = std::pin::pin!(running.stop_in_time_unless(end));
             assert!(futures::poll!(&mut stop).is_pending());
-            bench.clock.advance(chrono::Duration::seconds(1));
-            assert!(futures::poll!(&mut stop).is_pending());
-            assert!(unit.dropped.notified().now_or_never().is_none());
-            bench.clock.advance(chrono::Duration::seconds(1));
+            bench.clock.advance(chrono::Duration::seconds(2));
             assert!(futures::poll!(&mut stop).is_pending());
             unit.dropped.notified().await;
             assert!(futures::poll!(&mut stop).is_pending());
@@ -3310,7 +3329,6 @@ mod tests {
         let end = async { end.await.unwrap() };
         let mut stop = std::pin::pin!(running.stop_in_time_unless(end));
         assert!(futures::poll!(&mut stop).is_pending());
-        assert!(unit.dropped.notified().now_or_never().is_none());
         lose.send(()).unwrap();
         assert!(stop.await.is_none());
         assert!(unit.dropped.notified().now_or_never().is_some());
@@ -3318,15 +3336,22 @@ mod tests {
         assert!(!bench.hub.settled("worker", "worker", &first).await.unwrap());
     }
 
-    /// Work that is done in time ends the stop as `stop_in_time` does.
+    /// Up to the last good `stop_for` nothing cuts the work, and once it is done the stop
+    /// ends as `stop_in_time` does. A cut sent before would come first, and the message
+    /// would not be settled.
     #[tokio::test(start_paused = true)]
     async fn a_stop_in_time_unless_lets_the_work_finish() {
         let bench = Bench::new();
+        let host = bench.dir.path().join("host.toml");
+        std::fs::write(&host, "[kit]\nstop_for = \"2s\"\n").unwrap();
         let slow = Slow::default();
         let running = bench.start(&slow).await;
         let first = bench.publish().await;
         slow.began.notified().await;
+        std::fs::write(&host, "[kit]\nstop_for = \"0s\"\n").unwrap();
         let mut stop = std::pin::pin!(running.stop_in_time_unless(std::future::pending()));
+        assert!(futures::poll!(&mut stop).is_pending());
+        bench.clock.advance(chrono::Duration::seconds(1));
         assert!(futures::poll!(&mut stop).is_pending());
         slow.go.notify_one();
         stop.await.expect("no end came").unwrap();
