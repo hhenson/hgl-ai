@@ -86,11 +86,18 @@ impl Process {
         self.handle.signal(sig)
     }
 
+    /// Read by numeric PID and verify that it still belongs to this process
+    /// before returning the value. Use a read-only callback that does not
+    /// publish observations before this check. Callback errors pass through.
+    pub fn read_checked<T>(&self, read: impl FnOnce(u32) -> io::Result<T>) -> io::Result<T> {
+        let value = read(self.pid)?;
+        self.handle.still(self.pid)?;
+        Ok(value)
+    }
+
     /// Check the identity after looking up the session by numeric PID.
     pub fn session(&self) -> io::Result<u32> {
-        let sid = session_id(self.pid)?;
-        self.handle.still(self.pid)?;
-        Ok(sid)
+        self.read_checked(session_id)
     }
 }
 
@@ -98,6 +105,40 @@ fn session_id(pid: u32) -> io::Result<u32> {
     // SAFETY: getsid reads no memory.
     let sid = unsafe { libc::getsid(pid as libc::pid_t) };
     u32::try_from(sid).map_err(|_| io::Error::last_os_error())
+}
+
+#[cfg(all(test, feature = "integration", target_os = "linux"))]
+mod process_integration {
+    use super::*;
+    use std::process::{Command, Stdio};
+
+    #[test]
+    fn checked_read_rejects_a_live_pid_paired_with_a_reaped_handle() {
+        let mut child = Command::new("sh")
+            .args(["-c", "read -r line"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let bound = Process::open(child.id());
+        drop(child.stdin.take());
+        child.wait().unwrap();
+
+        // Model PID reuse without waiting for the allocator to wrap.
+        let mut bound = bound.unwrap();
+        bound.pid = std::process::id();
+        let mut observed_sid = None;
+        let read = bound.read_checked(|pid| {
+            let sid = session_id(pid)?;
+            observed_sid = Some(sid);
+            Ok(sid)
+        });
+        assert_eq!(observed_sid, Some(session_id(bound.pid).unwrap()));
+        assert_eq!(read.unwrap_err().raw_os_error(), Some(libc::ESRCH));
+        assert_eq!(
+            bound.signal(0).unwrap_err().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+    }
 }
 
 /// Pin a private session before waiting for the command. Keep the leader
