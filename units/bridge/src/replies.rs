@@ -1680,11 +1680,14 @@ pub(super) async fn ready_recorded(bus: &Bus, seat: &Value, ask: &Value) -> Resu
         && targets(&build, seat))
 }
 
-/// The display fields of a verified build or test record.
+/// The display fields of a verified build or test record. What the record does not state
+/// is absent.
 fn result_fields(record: &Value) -> Value {
     let mut fields = accounts::picked(
         record,
-        &["id", "head", "platform", "arch", "host", "status"],
+        &[
+            "id", "head", "tree", "base_sha", "platform", "arch", "host", "status", "wall_ms",
+        ],
     );
     if let Some(steps) = record["steps"].as_array() {
         let rows = steps
@@ -1692,7 +1695,14 @@ fn result_fields(record: &Value) -> Value {
             .map(|step| {
                 let mut row = accounts::picked(
                     step,
-                    &["name", "status", "selection", "trigger_skip", "left_for"],
+                    &[
+                        "name",
+                        "status",
+                        "wall_ms",
+                        "selection",
+                        "trigger_skip",
+                        "left_for",
+                    ],
                 );
                 // Free-form diagnostics can contain artifact names and private data.
                 if matches!(
@@ -3482,6 +3492,36 @@ mod tests {
             json!({"id":LATER,"head":H1,"host":"tester-a","platform":"linux","arch":"x86_64",
                 "status":"pass","steps":[{"name":"unit","status":"pass"}]})
         );
+        // The times, the tree and the base are there where the record states them.
+        let (tree, base) = ("a".repeat(40), "b".repeat(40));
+        let timed = |record: &Value, ms: u64| {
+            changed(record, |r| {
+                r["base_sha"] = json!(base);
+                r["wall_ms"] = json!(ms);
+                r["steps"][0]["wall_ms"] = json!(ms - 1);
+            })
+        };
+        let timed_build = changed(&timed(&made, 61_000), |b| b["tree"] = json!(tree));
+        let timed_run = timed(&good, 8_000);
+        rig.put(BUILDS, &timed_build).await;
+        rig.put(RUNS, &timed_run).await;
+        let matched = prove(&rig.bus, &desk(), &ask, &of(&timed_run))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            matched["result"],
+            json!({
+                "build":{"id":FIRST,"head":H1,"tree":tree,"base_sha":base,"host":"build-a",
+                    "platform":"linux","arch":"x86_64","status":"pass","wall_ms":61_000,
+                    "steps":[{"name":"compile","status":"pass","wall_ms":60_999}]},
+                "test":{"id":LATER,"head":H1,"base_sha":base,"host":"tester-a",
+                    "platform":"linux","arch":"x86_64","status":"pass","wall_ms":8_000,
+                    "steps":[{"name":"unit","status":"pass","wall_ms":7_999}]}
+            })
+        );
+        rig.put(BUILDS, &made).await;
+        rig.put(RUNS, &good).await;
         for steps in [
             json!([]),
             json!([{"name":"other","status":"pass","exit":0}]),
