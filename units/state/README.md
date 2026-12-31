@@ -322,6 +322,16 @@ one, and a `rebuild` end the pictures of every fold: each begins an `epoch` in t
 writer's document, `doc.state.event.writer`, and a picture holds only in the epoch in
 which it was saved. A build that knows no epoch drops it, which ends them too.
 
+For a list of the stored parts the hub looks through its whole store (hgl-ai#7517). So
+the writer lists them before the first save after it claims, and then keeps the names
+itself. It claims at a start, and again for a full read while it runs. It also lists
+at the first save after it finds that another build tried to save beside it, whether
+that was completed or not: such a save ends with a write of `doc.state.picture.mark`,
+which the writer writes too before each list. A part that another wrote after the list
+stays until the next list. After a write with no answer the writer reads whether the
+part is its own: a part has as `after` the revision of the writer's write before it, and
+there must be no other revision of the part since.
+
 Two folds can write a document otherwise. So the picture also has a digest of each
 document as its fold left it. Where another build wrote last, a start compares every
 document with that, which reads the documents and not the index. One that differs is
@@ -422,8 +432,11 @@ copy is safe.
 A build whose fold has no picture can read the history while another state goes on
 writing (hgl-ai#7283). `Projector::read_beside` does one round: it folds what the index
 has, and the next round adds what came since. It does not claim the writer, and the
-only documents that it writes are those of its own fold's saved picture. So the writer
-notices nothing, and its picture stays for a way back. No command calls it yet: that is
+only documents that it writes are those of its own fold's saved picture, and
+`doc.state.picture.mark`. So the writer only lists the stored parts again, and its
+picture stays for a way back. Parts that are left over while both save go with the
+writer's first save after the one beside it has ended. Where that was cut short, they
+can stay until the next save beside the writer, or the writer's next claim. No command calls it yet: that is
 the pair of hgl-ai#7284.
 
 - It reads at most `beside_reads_per_second` entries of the index a second, from 1 to

@@ -2546,6 +2546,16 @@ impl Hub for NatsHub {
         self.write(name, DocWrite::Delete(revision)).await.map(drop)
     }
 
+    // STREAM.PURGE accepts a sequence and filter but no stream generation.
+    // A replacement can reuse the sequence after any prior STREAM.INFO check.
+    // Never send an unguarded purge to a live bucket (hgl-ai#7594).
+    async fn doc_purge_before(&self, name: &str, _: Revision, _: crate::Time) -> Result<()> {
+        check_doc(name)?;
+        Err(HubError::Invalid(
+            "JetStream cannot bind a purge to the bucket generation".into(),
+        ))
+    }
+
     /// On a reader from the current revision: a watch's push consumer cannot deliver to
     /// another account.
     async fn doc_watch(&self, name: &str) -> Result<Revisions> {
@@ -2600,7 +2610,22 @@ impl Hub for NatsHub {
 
     async fn doc_hold(&self, prefix: &str) -> Result<Held> {
         let (unit, under) = check_under(prefix)?;
-        Ok(Held::new(held::source(self.conn.clone(), unit, under)))
+        Ok(Held::new(held::source(
+            self.conn.clone(),
+            unit,
+            under,
+            false,
+        )))
+    }
+
+    async fn doc_hold_keys(&self, prefix: &str) -> Result<crate::HeldKeys> {
+        let (unit, under) = check_under(prefix)?;
+        Ok(crate::HeldKeys::new(held::source(
+            self.conn.clone(),
+            unit,
+            under,
+            true,
+        )))
     }
 
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
