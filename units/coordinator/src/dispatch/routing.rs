@@ -475,7 +475,7 @@ pub(super) struct Order {
     by: Option<Box<crate::events::AskedBy>>,
 }
 
-pub(super) fn control(rules: &Rules, role: &str) -> Option<Seat> {
+pub(crate) fn control(rules: &Rules, role: &str) -> Option<Seat> {
     let mut seats = rules
         .seat
         .iter()
