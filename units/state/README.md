@@ -276,6 +276,9 @@ Follow-up to hgl-ai#3775, which changes `units/state/` only: the bridge's
 README and the comment on `state_reads` in its `tests/contracts/workers.rs`
 still say that State sets this start aside. Correct both, then remove this note.
 
+An `evt.watcher.stall.v6` that breaks one of its contract's reader checks is
+refused. v2 and v4 have none and stay readable for replay.
+
 ## Start
 
 State saves its picture after each 1,000 events, and after a full read

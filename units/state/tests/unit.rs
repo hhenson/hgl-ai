@@ -9813,6 +9813,58 @@ async fn a_reader_stopped_stall_with_zero_waiting_is_refused() {
     assert!(c.hub.doc_keys("doc.state.event.").await.unwrap().is_empty());
 }
 
+/// The examples of `evt.watcher.stall.v6` in the directory `kind`, by file name.
+fn stalls_v6(kind: &str) -> Vec<(&'static str, Value)> {
+    let dir = format!("watcher/evt.watcher.stall.v6.examples/{kind}/");
+    let stalls: Vec<_> = inputs::CONTRACTS
+        .iter()
+        .filter_map(|(file, text)| {
+            let name = file.strip_prefix(&dir)?;
+            Some((name, serde_json::from_str(text).unwrap()))
+        })
+        .collect();
+    assert!(!stalls.is_empty(), "{kind}");
+    stalls
+}
+
+#[tokio::test]
+async fn each_valid_v6_stall_is_recorded_whole() {
+    for (name, stall) in stalls_v6("ok") {
+        let (_, c) = context();
+        apply(&Projector::default(), &c, stall.clone(), 1).await;
+        let entry = get(&c, "event.00000000000000000001").await;
+        assert_eq!(entry["message"]["body"], stall["body"], "{name}");
+        assert_eq!(entry["message"]["env"]["v"], 6, "{name}");
+        assert!(entry.get("pending").is_none(), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn each_v6_stall_that_the_schema_or_the_reader_refuses_leaves_no_record() {
+    for kind in ["bad", "reader-bad"] {
+        for (name, stall) in stalls_v6(kind) {
+            let (_, c) = context();
+            refuse(&Projector::default(), &c, stall, 1, name).await;
+            let kept = c.hub.doc_keys("doc.state.event.").await.unwrap();
+            assert!(kept.is_empty(), "{name}: {kept:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_reader_checks_of_a_v6_stall_take_the_bound_and_no_older_version() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let mut over = example("evt.watcher.stall.v6", "disk-with-trees");
+    over["body"]["over_budget"][0]["build_bytes"] = json!(50_000_000_001_u64);
+    apply(&p, &c, over.clone(), 1).await;
+    // To v4 the trees are unknown fields, which it does not judge.
+    over["body"]["over_budget"][0]["build_bytes"] = json!(50_000_000_000_u64);
+    refuse(&p, &c, over.clone(), 2, "at the budget").await;
+    over["env"]["v"] = json!(4);
+    apply(&p, &c, over, 3).await;
+}
+
 /// The coordinator's escalation, its note as the bridge takes it, and the
 /// controller's turn on it (hgl-ai#5125).
 fn escalation(reason: &str) -> [Value; 4] {
