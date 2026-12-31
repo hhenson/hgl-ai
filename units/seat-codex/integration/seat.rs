@@ -453,6 +453,20 @@ fn a_terminal_multiline_error_takes_precedence_over_a_warning() {
 }
 
 #[test]
+fn an_echoed_limit_is_not_a_runtime_error() {
+    let h = Host::new();
+    h.signed_in("codex-a");
+    let prompt = "Input exceeds the maximum length of 654321 characters.";
+    let out = h.run("codex-a", 1, MODEL, None, prompt);
+    assert_eq!(
+        out.result()["error"],
+        "Codex stopped before its first answer"
+    );
+    assert!(!out.stdout.contains("654321"));
+    assert!(!out.stderr.contains("654321"));
+}
+
+#[test]
 fn quoted_input_in_an_error_stays_out_of_both_outputs() {
     let h = Host::new();
     h.signed_in("codex-a");
@@ -492,6 +506,10 @@ fn a_spent_allowance_a_refusal_and_a_crash_are_told_apart() {
         (json!(true), json!(false))
     );
     assert!(r.get("refused").is_none());
+    assert_eq!(
+        r["error"],
+        "You've hit your usage limit. Try again in 2 days."
+    );
 
     let refused = h.run("codex-a", 1, MODEL, None, "refuse");
     let r = refused.result();

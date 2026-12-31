@@ -59,12 +59,12 @@ The prompt may have up to `max_prompt` UTF-8 bytes and `max_prompt_chars` Unicod
 scalar values. Each setting accepts 1 to 16,777,216. The character default is
 Codex's published limit. Exceeding either gives `cannot-start` with the size and
 limit in that unit. An early failure reports up to three recognized diagnostic
-lines and 500 characters. Unknown text can contain the prompt or login data,
-so it gives a generic failure instead.
+lines from a CLI error block. Only the configured character limit can appear
+in a length diagnostic. Unknown text gives a generic failure.
 
-A result is `refused`, with the provider's message in `error`, where the provider refused
+A result is `refused`, with the recognized reason in `error`, where the provider refused
 the content, also after work (#3278), or rejected the turn before any work. Another failure
-after work is a crash.
+after work is a crash. A structured usage limit can include its retry interval.
 
 Each binding keeps its own dated rollouts, session tag and captures.
 

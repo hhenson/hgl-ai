@@ -322,24 +322,31 @@ pub async fn run(
     .await;
 
     let answered = parser.answered();
-    let mut parsed = parser.finish(ran.ended.success(), &ran.stderr_tail);
+    let refusal = parser.refusal_reason();
+    let limit = cfg.max_prompt_chars;
+    // Keep the launch values even if auth.json has since changed or disappeared.
+    mask_login(&mut masker, &dir);
+    let terminal = if !answered && !ran.ended.success() {
+        startup_error(
+            &masker.line(&ran.stderr_tail),
+            &String::from_utf8_lossy(prompt),
+            limit,
+        )
+    } else {
+        None
+    };
+    let mut parsed = parser.finish(ran.ended.success(), terminal.as_deref().unwrap_or_default());
     if parsed.success(ran.ended.success()) {
         // A warning that the CLI recovered from is not a terminal error.
         parsed.error = None;
     } else {
-        // A refresh can replace auth.json while the CLI is running. Keep the
-        // launch values registered even if the file has since disappeared.
-        mask_login(&mut masker, &dir);
-        let structured = parsed
-            .error
-            .take()
-            .and_then(|message| diagnostic(&masker.line(&message)));
-        let terminal = if !answered && (parsed.result_ok.is_none() || structured.is_none()) {
-            diagnostic(&masker.line(&ran.stderr_tail))
+        let message = masker.line(parsed.error.as_deref().unwrap_or_default());
+        let structured = structured_error(&parsed, refusal, &message, limit);
+        parsed.error = if parsed.result_ok.is_none() {
+            terminal.or(structured)
         } else {
-            None
+            structured.or(terminal)
         };
-        parsed.error = terminal.or(structured);
         if !answered && parsed.error.is_none() {
             parsed.error = Some("Codex stopped before its first answer".into());
         }
@@ -389,62 +396,133 @@ fn mask_login(masker: &mut proc::Masker, dir: &Path) {
     }
 }
 
-/// Both stderr and JSON error messages can include arbitrary input. Only
-/// publish complete, recognized messages, never a slice of an unknown line.
-fn diagnostic(message: &str) -> Option<String> {
-    let mut lines = Vec::new();
-    for line in message.lines().map(str::trim).filter(|s| !s.is_empty()) {
-        if !runtime_line(line) {
-            lines.clear();
-        } else if lines.len() < 3 {
-            lines.push(line);
+/// A terminal error starts with a CLI header. Only the immediately following
+/// causes belong to it. An unrelated log line ends the block, even at EOF.
+fn startup_error(stderr: &str, prompt: &str, limit: usize) -> Option<String> {
+    let mut lines = stderr.lines().map(str::trim).peekable();
+    let mut terminal = None;
+    while let Some(line) = lines.next() {
+        let header = line
+            .strip_prefix("Error: ")
+            .or_else(|| line.strip_prefix("ERROR: "))
+            .or_else(|| line.strip_prefix("error: "));
+        let bare = line == "failed to start turn" && lines.peek() == Some(&"Caused by:");
+        if header.is_none() && !bare {
+            continue;
         }
+        // A prompt can itself contain a complete error block.
+        if prompt.lines().any(|input| input.trim() == line) {
+            continue;
+        }
+        let mut error = if bare {
+            String::from("failed to start turn")
+        } else {
+            let Some(reason) = header.and_then(|s| runtime_reason(s, limit)) else {
+                continue;
+            };
+            format!("Error: {reason}")
+        };
+        if lines.peek() == Some(&"Caused by:") {
+            lines.next();
+        }
+        for _ in 0..2 {
+            let Some(cause) = lines.peek().and_then(|line| network_cause(line)) else {
+                break;
+            };
+            lines.next();
+            error.push('\n');
+            error.push_str(cause);
+        }
+        terminal = Some(error);
     }
-    (!lines.is_empty()).then(|| lines.join("\n").chars().take(500).collect())
+    terminal
 }
 
-fn runtime_line(line: &str) -> bool {
-    let reason = line
-        .strip_prefix("Error: ")
-        .or_else(|| line.strip_prefix("ERROR: "))
-        .or_else(|| line.strip_prefix("error: "))
-        .unwrap_or(line);
-    let reason = reason.strip_prefix("turn/start: ").unwrap_or(reason);
-    let reason = reason.strip_prefix("turn/start failed: ").unwrap_or(reason);
-    if let Some(count) = reason
-        .strip_prefix("Input exceeds the maximum length of ")
-        .and_then(|s| s.strip_suffix(" characters."))
-    {
-        return count.len() <= 8
-            && count.bytes().all(|b| b.is_ascii_digit())
-            && count
-                .parse::<usize>()
-                .is_ok_and(|n| (1..=MAX_PROMPT).contains(&n));
+/// Reconstruct only fixed wording and the independently configured limit.
+/// Never return a substring of stderr or a free-form provider message.
+fn runtime_reason(message: &str, limit: usize) -> Option<String> {
+    let message = message.strip_prefix("turn/start: ").unwrap_or(message);
+    let (start, reason) = match message.strip_prefix("turn/start failed: ") {
+        Some(reason) => ("turn/start failed: ", reason),
+        None => ("", message),
+    };
+    let maximum = format!("Input exceeds the maximum length of {limit} characters.");
+    if reason == maximum {
+        return Some(format!("{start}{maximum}"));
     }
-    matches!(
-        reason,
-        "input rejected"
-            | "failed to start turn"
-            | "connection refused"
-            | "connection timed out"
-            | "network error"
-            | "permission denied"
-            | "model unavailable"
-            | "stream disconnected"
-            | "stream disconnected before completion"
-            | "Invalid request."
-            | "Request declined."
-            | "Request blocked by policy."
-            | "Request blocked by policy. This does not count toward your usage limit."
-            | "Request blocked by policy, not by a rate limit."
-            | "This content was flagged for possible cybersecurity risk."
-            | "This content was flagged for possible biological risk."
-            | "This content was flagged for possible cybersecurity risk. This does not count toward your usage limit."
-            | "You hit your usage limit."
-            | "You've hit your usage limit."
-            | "Rate limit reached."
-            | "too many requests"
-    )
+    let fixed = match reason {
+        "input rejected" => "input rejected",
+        "failed to start turn" => "failed to start turn",
+        "permission denied" => "permission denied",
+        "model unavailable" => "model unavailable",
+        "stream disconnected" => "stream disconnected",
+        "stream disconnected before completion" => "stream disconnected before completion",
+        "Invalid request." => "Invalid request.",
+        "Request declined." => "Request declined.",
+        _ => network_cause(reason)?,
+    };
+    Some(format!("{start}{fixed}"))
+}
+
+fn network_cause(line: &str) -> Option<&'static str> {
+    match line {
+        "network error" => Some("network error"),
+        "connection refused" => Some("connection refused"),
+        "connection timed out" => Some("connection timed out"),
+        "connection reset by peer" => Some("connection reset by peer"),
+        _ => None,
+    }
+}
+
+/// Retry intervals come only from the structured quota result, never the
+/// transcript. Parse the duration rather than copying the surrounding text.
+fn quota_reason(message: &str, rate_limit: bool) -> String {
+    let reason = if rate_limit {
+        "Rate limit reached."
+    } else {
+        "You've hit your usage limit."
+    };
+    let Some(delay) = message
+        .strip_prefix("You've hit your usage limit. Try again in ")
+        .and_then(|s| s.strip_suffix('.'))
+    else {
+        return reason.into();
+    };
+    let Some((count, unit)) = delay.split_once(' ') else {
+        return reason.into();
+    };
+    let Ok(count) = count.parse::<u16>() else {
+        return reason.into();
+    };
+    let unit = match unit {
+        "day" | "days" => "day",
+        "hour" | "hours" => "hour",
+        "minute" | "minutes" => "minute",
+        "second" | "seconds" => "second",
+        _ => return reason.into(),
+    };
+    let plural = if count == 1 { "" } else { "s" };
+    format!("{reason} Try again in {count} {unit}{plural}.")
+}
+
+fn structured_error(
+    parsed: &Parsed,
+    refusal: Option<&str>,
+    message: &str,
+    limit: usize,
+) -> Option<String> {
+    if parsed.refused
+        && let Some(reason) = refusal
+    {
+        return Some(reason.into());
+    }
+    if parsed.quota {
+        return Some(quota_reason(message, parsed.rate_limit));
+    }
+    if message.starts_with("stream disconnected before completion: error decoding response body") {
+        return Some("stream disconnected before completion: error decoding response body".into());
+    }
+    runtime_reason(message, limit).or_else(|| parsed.network.then(|| "network error".into()))
 }
 
 /// A run whose processes could not be verified to have ended is no success, whatever
@@ -568,14 +646,64 @@ mod tests {
             "Error: permission denied: confidential-project",
             "Error: turn/start failed: input rejected 'confidential-project'",
         ] {
-            assert_eq!(diagnostic(echo), None);
+            assert_eq!(
+                startup_error(echo, "confidential-project", DEFAULT_PROMPT_CHARS),
+                None
+            );
         }
         let limit =
             "Error: turn/start failed: Input exceeds the maximum length of 1048576 characters.";
-        assert_eq!(diagnostic(limit).as_deref(), Some(limit));
         assert_eq!(
-            diagnostic("user\nprivate prompt\nfailed to start turn\nnetwork error\nconnection refused\npermission denied").unwrap(),
-            "failed to start turn\nnetwork error\nconnection refused"
+            startup_error(limit, "task", DEFAULT_PROMPT_CHARS).as_deref(),
+            Some(limit)
+        );
+        for echo in [
+            "Input exceeds the maximum length of 654321 characters.",
+            "Error: turn/start failed: Input exceeds the maximum length of 654321 characters.",
+            "permission denied",
+            "connection refused",
+            "failed to start turn",
+        ] {
+            assert_eq!(startup_error(echo, "task", DEFAULT_PROMPT_CHARS), None);
+        }
+        assert_eq!(startup_error(limit, limit, DEFAULT_PROMPT_CHARS), None);
+        assert_eq!(
+            startup_error("user\nprivate prompt\nError: failed to start turn\nnetwork error\nconnection refused\ncleanup complete", "private prompt", DEFAULT_PROMPT_CHARS).unwrap(),
+            "Error: failed to start turn\nnetwork error\nconnection refused"
+        );
+    }
+
+    #[test]
+    fn structured_outcomes_keep_the_cause_without_free_form_details() {
+        let outcome = |events: &str| {
+            let mut parser = Parser::new();
+            for line in events.lines() {
+                parser.line(line);
+            }
+            let refusal = parser.refusal_reason();
+            let parsed = parser.finish(false, "");
+            let message = parsed.error.as_deref().unwrap();
+            structured_error(&parsed, refusal, message, DEFAULT_PROMPT_CHARS).unwrap()
+        };
+        assert_eq!(
+            outcome(include_str!("../../fixtures/codex-quota.synthetic.jsonl")),
+            "You've hit your usage limit. Try again in 2 days."
+        );
+        assert_eq!(
+            outcome(include_str!("../../fixtures/codex-crash.synthetic.jsonl")),
+            "stream disconnected before completion: error decoding response body"
+        );
+        assert_eq!(
+            outcome(
+                r#"{"type":"turn.failed","error":{"code":"content_policy_violation","message":"private prompt"}}"#
+            ),
+            "Request blocked by content policy."
+        );
+        assert_eq!(
+            outcome(
+                r#"{"type":"turn.failed","error":{"message":"The prompt was flagged as potentially violating policy. private prompt"}}"#
+            ),
+            "Request blocked by content policy."
         );
     }
 

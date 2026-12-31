@@ -114,8 +114,15 @@ fi
 if [ "$prompt" = multiline-error ]; then
   echo '{"type":"error","message":"model unavailable"}'
   echo 'failed to start turn' >&2
+  echo 'Caused by:' >&2
   echo 'network error' >&2
   echo 'connection refused' >&2
+  echo 'cleanup complete' >&2
+  exit 1
+fi
+if [ "$prompt" = 'Input exceeds the maximum length of 654321 characters.' ]; then
+  echo 'user' >&2
+  echo "$prompt" >&2
   exit 1
 fi
 if [ "$prompt" = early-error ]; then
@@ -166,7 +173,7 @@ case "$prompt" in
     [ -f "$CODEX_HOME/auth.json" ] && [ ! -L "$CODEX_HOME/auth.json" ]
     cat "$CODEX_HOME/auth.json" > "$CODEX_HOME/auth-after" ;;
   hang) exec cat "$CODEX_HOME/block" ;;
-  quota) echo '{"type":"turn.failed","error":{"message":"You hit your usage limit."}}'; exit 1 ;;
+  quota) echo "{\"type\":\"turn.failed\",\"error\":{\"message\":\"You've hit your usage limit. Try again in 2 days.\"}}"; exit 1 ;;
   refuse) echo '{"type":"turn.failed","error":{"message":"model unavailable"}}'; exit 1 ;;
   flagged|.)
     echo '{"type":"item.completed","item":{"type":"agent_message","text":"some work"}}'

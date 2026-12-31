@@ -12,32 +12,37 @@ pub struct Parser {
     quota_hint: bool,
     rate_limit_hint: bool,
     /// The last structured error is the provider's content refusal.
-    content_refusal: bool,
+    content_refusal: Option<&'static str>,
 }
 
 /// Whether a structured error is the provider's refusal of the content: by its code where
 /// the stream gives one, else by its wording. codex-cli gives only the message today.
 /// `invalid_prompt` also stands for malformed requests, so there the wording decides.
-fn is_content_refusal(code: Option<&str>, msg: &str) -> bool {
-    const CODES: [&str; 4] = [
-        "cyber_policy",
-        "bio_policy",
-        "misalignment_policy_violation",
-        "content_policy_violation",
-    ];
-    // Each names the content or its risk: an account can be flagged too.
-    const PATTERNS: [&str; 4] = [
-        "flagged for possible cybersecurity risk",
-        "flagged for possible biological risk",
-        "prompt was flagged as potentially violating",
-        "blocked due to a misalignment policy violation",
-    ];
+fn content_refusal(code: Option<&str>, msg: &str) -> Option<&'static str> {
+    const CYBER: &str = "This content was flagged for possible cybersecurity risk.";
+    const BIO: &str = "This content was flagged for possible biological risk.";
+    const MISALIGNMENT: &str = "Request blocked due to a misalignment policy violation.";
+    const POLICY: &str = "Request blocked by content policy.";
     match code {
-        Some(code) if code != "invalid_prompt" => CODES.contains(&code),
-        _ => {
+        Some("cyber_policy") => Some(CYBER),
+        Some("bio_policy") => Some(BIO),
+        Some("misalignment_policy_violation") => Some(MISALIGNMENT),
+        Some("content_policy_violation") => Some(POLICY),
+        None | Some("invalid_prompt") => {
             let t = msg.to_lowercase();
-            PATTERNS.iter().any(|p| t.contains(p))
+            [
+                ("flagged for possible cybersecurity risk", CYBER),
+                ("flagged for possible biological risk", BIO),
+                ("prompt was flagged as potentially violating", POLICY),
+                (
+                    "blocked due to a misalignment policy violation",
+                    MISALIGNMENT,
+                ),
+            ]
+            .into_iter()
+            .find_map(|(pattern, reason)| t.contains(pattern).then_some(reason))
         }
+        Some(_) => None,
     }
 }
 
@@ -53,6 +58,10 @@ impl Parser {
 
     pub fn answered(&self) -> bool {
         self.answered
+    }
+
+    pub fn refusal_reason(&self) -> Option<&'static str> {
+        self.content_refusal
     }
 
     /// The tokens of the result, once seen.
@@ -120,9 +129,9 @@ impl Parser {
         }
     }
     fn error(&mut self, code: Option<&str>, msg: &str) {
-        self.content_refusal = is_content_refusal(code, msg);
+        self.content_refusal = content_refusal(code, msg);
         // A content refusal that mentions a limit does not say that one is spent.
-        if !self.content_refusal {
+        if self.content_refusal.is_none() {
             let rate_limit = is_rate_limit(msg);
             self.quota_hint |= rate_limit || is_quota(msg);
             self.rate_limit_hint |= rate_limit;
@@ -134,7 +143,7 @@ impl Parser {
     /// known from the runtime's error protocol.
     pub fn finish(mut self, exited_ok: bool, stderr_tail: &str) -> Parsed {
         let success = exited_ok && self.p.result_ok == Some(true);
-        if !success && self.content_refusal && self.p.result_ok == Some(false) {
+        if !success && self.content_refusal.is_some() && self.p.result_ok == Some(false) {
             // The provider refused the content, before or after work. That is the turn's
             // cause: a limit or network error that it got past earlier is not.
             self.p.refused = true;
