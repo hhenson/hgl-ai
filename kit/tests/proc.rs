@@ -302,13 +302,21 @@ mod unreadable {
         let Some(ready) = std::env::var_os(READY) else {
             return;
         };
-        // SAFETY: each call changes only this process.
-        unsafe {
-            assert_eq!(libc::prctl(libc::PR_SET_DUMPABLE, 0), 0);
-            std::fs::write(ready, std::process::id().to_string()).unwrap();
-            loop {
-                libc::pause();
-            }
+        // SAFETY: changes only this process.
+        assert_eq!(unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0) }, 0);
+        std::fs::write(ready, std::process::id().to_string()).unwrap();
+        if std::env::var_os("KIT_PROC_CHECK_PIPE").is_some() {
+            use std::io::Write as _;
+            // The test releases us only once run has returned, while we still hold stderr.
+            std::fs::read("probe").unwrap();
+            let closed = std::io::stderr()
+                .write_all(b"probe")
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::BrokenPipe);
+            std::fs::write("result", closed.to_string()).unwrap();
+        }
+        loop {
+            // SAFETY: waits for a signal in this helper.
+            unsafe { libc::pause() };
         }
     }
 
@@ -348,12 +356,13 @@ mod unreadable {
         let _alone = HELPER.write().await;
         let d = OwnedDir::new("kit-proc").unwrap();
         // The shell reads the pid from the pipe, so the run ends once the helper is closed.
-        let script = "mkfifo ready; setsid \"$@\" </dev/null >/dev/null 2>&1 & \
+        let script = "mkfifo ready probe result; setsid \"$@\" </dev/null >/dev/null & \
             read -r pid <ready; echo \"$pid\"";
         let mut spec = sh(script, d.path());
         spec.args.push("sh".into());
         spec.args.extend(command());
         spec.env.push((READY.into(), "ready".into()));
+        spec.env.push(("KIT_PROC_CHECK_PIPE".into(), "yes".into()));
         let mut pid = None;
         let limits = Limits {
             kill_grace: Duration::ZERO,
@@ -367,6 +376,12 @@ mod unreadable {
         let helper = Helper(pid.expect("the helper's pid"));
         assert!(r.ended.success() && alive(helper.0), "{r:?}");
         assert!(!r.reaped);
+        std::fs::write(d.path().join("probe"), b"check").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(d.path().join("result")).unwrap(),
+            "true",
+            "the stderr reader survived cleanup"
+        );
     }
 
     /// One that was there before the run is not of it, also where both started in one tick.
