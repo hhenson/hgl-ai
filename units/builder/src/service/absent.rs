@@ -10,7 +10,8 @@ use std::time::Duration;
 
 /// What to keep of a build that starts anew elsewhere, besides what was asked. The rest is
 /// of the former attempt.
-pub(super) const KEPT: [&str; 13] = [
+pub(super) const KEPT: [&str; 14] = [
+    "asked_order",
     "reservation_parent",
     "reservation_ended",
     "ready_main",
@@ -235,6 +236,7 @@ impl Worker {
     /// One look at the builders that are away, and at what each of them left.
     pub(super) async fn look_absent(&self, h: &Bus, known: &mut Absent) -> Result<()> {
         self.stop_moved(h.as_ref()).await?;
+        self.stop_superseded(h.as_ref()).await?;
         for id in known.taking.clone() {
             match self.settle_taken(h, &id).await {
                 Err(error) if is_away(&error) => return Err(error),
@@ -340,7 +342,9 @@ impl Worker {
         {
             return Ok(());
         }
-        let over = self.task_over(hub, &row).await?;
+        // Neither needs a builder that could run it.
+        let by = self.superseded(hub, &row).await?;
+        let over = by.is_some() || self.task_over(hub, &row).await?;
         if !over && sdk_mismatch(&row, here) {
             return Ok(());
         }
@@ -375,7 +379,15 @@ impl Worker {
             if row["ready_placement"].is_string() {
                 r["ready_placement"] = row["ready_placement"].clone();
             }
-            not_run(hub, &mut r, TASK_OVER, Some("ended"));
+            let why = match by {
+                Some(by) => {
+                    let why = superseded::reason(&by);
+                    r["superseded_by"] = by.into();
+                    why
+                }
+                None => TASK_OVER.into(),
+            };
+            not_run(hub, &mut r, &why, Some("ended"));
         }
         // On a first visit there is no old attempt here. Any files may
         // already belong to a direct transfer that won during placement.

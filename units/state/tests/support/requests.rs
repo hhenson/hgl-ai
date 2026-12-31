@@ -1654,3 +1654,98 @@ async fn either_worker_can_receive_the_copy_even_after_the_source_seat_clears() 
         }
     }
 }
+
+/// The progress and the end of a build that the operator asked for.
+fn operators_build(mut end: Value) -> [Value; 2] {
+    let b = end["body"].as_object_mut().unwrap();
+    b.remove("notify");
+    let mut progress = example("evt.builder.progress.v1", "step-starts");
+    progress["body"]["work"]["id"] = b["id"].clone();
+    end["env"]["about"] = json!({"repo":"hgl-ai","issue":2448,"ask":"operator-ask"});
+    progress["env"]["about"] = json!({"repo":"hgl-ai","issue":2448});
+    [progress, end]
+}
+
+#[tokio::test]
+async fn the_end_of_the_operators_own_build_ends_its_progress() {
+    let key = "task.hgl-ai.2448";
+    for end in [
+        example("evt.builder.built.v1", "iterate-manual-ran"),
+        built("iterate-manual-ran"),
+        example("evt.builder.not_run.v1", "invalid-request"),
+    ] {
+        let [progress, end] = operators_build(end);
+        for anew in [false, true] {
+            let (_, c) = context();
+            let p = Projector::default();
+            apply(&p, &c, progress.clone(), 1).await;
+            assert_eq!(get(&c, key).await["state"]["name"], "BUILDING");
+            let fresh = Projector::default();
+            let p = if anew { &fresh } else { &p };
+            apply(p, &c, end.clone(), 2).await;
+            let task = get(&c, key).await;
+            assert_eq!(task["state"]["name"], "QUEUED", "{}", end["env"]["kind"]);
+            assert!(task.get("progress").is_none());
+            assert!(task.get("waits").is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_end_of_the_operators_own_build_keeps_the_wait_of_a_seat() {
+    let failed = retry(&built("ready-worker"));
+    for end in [
+        built("iterate-manual-ran"),
+        example("evt.builder.not_run.v1", "invalid-request"),
+    ] {
+        let (_, c) = context();
+        let p = Projector::default();
+        apply(&p, &c, seat(&built("ready-worker")), 1).await;
+        apply(&p, &c, failed.clone(), 2).await;
+        let worker = get(&c, "seat.worker.impl.demo.7").await["waits"].clone();
+        let task = get(&c, "task.demo.7").await["open_waits"].clone();
+        assert_eq!(worker["on"], "build");
+        let [mut progress, mut end] = operators_build(end);
+        for v in [&mut progress, &mut end] {
+            v["env"]["about"]["repo"] = json!("demo");
+            v["env"]["about"]["issue"] = json!(7);
+        }
+        progress["body"]["task"] = json!({"repo":"demo","issue":7});
+        end["body"]["repo"] = json!("demo");
+        apply(&p, &c, progress, 3).await;
+        assert_eq!(get(&c, "task.demo.7").await["state"]["name"], "BUILDING");
+        apply(&p, &c, end, 4).await;
+        assert_eq!(get(&c, "seat.worker.impl.demo.7").await["waits"], worker);
+        let row = get(&c, "task.demo.7").await;
+        assert_eq!(row["state"]["for"], "build");
+        assert_eq!(row["open_waits"][0]["detail"], task[0]["detail"]);
+        assert_eq!(row["open_waits"].as_array().unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_build_with_a_malformed_seat_is_still_refused() {
+    let [progress, end] = operators_build(built("iterate-manual-ran"));
+    let (_, c) = context();
+    let p = Projector::default();
+    apply(&p, &c, progress, 1).await;
+    let before = picture(&c).await;
+    let (mut null, mut named, mut control, mut unasked) =
+        (end.clone(), end.clone(), end.clone(), end);
+    null["body"]["notify"] = Value::Null;
+    named["body"]["notify_parts"] = json!("seat-a");
+    control["body"]["notify_parts"] = json!({"kind":"control","name":"seat-a"});
+    unasked["body"]["notify_parts"] =
+        json!({"kind":"worker","repo":"hgl-ai","issue":2448,"role":"impl"});
+    unasked["env"]["about"]
+        .as_object_mut()
+        .unwrap()
+        .remove("ask");
+    for v in [null, named, control, unasked] {
+        assert!(matches!(
+            p.handle(&c, &msg(v, 2)).await,
+            Handled::Refused(_)
+        ));
+    }
+    assert_eq!(picture(&c).await, before);
+}
