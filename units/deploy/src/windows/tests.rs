@@ -1,0 +1,743 @@
+use super::files::Program;
+use super::*;
+use crate::slots::Slot::{A, B};
+use hgl_ai_kit::Up;
+use sha2::{Digest as _, Sha256};
+use std::fs;
+use std::sync::Mutex;
+
+const V1: &str = "1111111111111111111111111111111111111111.20261201-000000-000001";
+const V2: &str = "2222222222222222222222222222222222222222.20261202-000000-000002";
+const V3: &str = "3333333333333333333333333333333333333333.20261203-000000-000003";
+
+/// A program is a file with its release as text.
+fn sum(release: &str) -> String {
+    hex::encode(Sha256::digest(release))
+}
+
+/// What a program does once it is started.
+#[derive(Clone, Copy, PartialEq)]
+enum Way {
+    Crashes,
+    Hangs,
+    FailsACheck,
+    /// It runs and takes no request.
+    Silent,
+    /// It gets healthy, and Windows starts it again right after.
+    Restarts,
+}
+
+struct Svc {
+    state: State,
+    process: Option<Process>,
+    /// The program that the process was started from.
+    runs: String,
+    failed: bool,
+    startup: Startup,
+}
+
+struct Inner {
+    slots: [Svc; 2],
+    ups: Vec<Up>,
+    pids: u32,
+    ways: Vec<(&'static str, Way)>,
+    away: bool,
+    /// Who takes the next request.
+    turn: usize,
+    log: Vec<String>,
+}
+
+/// A host with a played service manager and hub, and real files.
+struct World {
+    dir: tempfile::TempDir,
+    began: tokio::time::Instant,
+    inner: Mutex<Inner>,
+}
+
+impl World {
+    /// As the setup leaves it.
+    fn empty() -> Self {
+        let idle = || Svc {
+            state: State::Stopped,
+            process: None,
+            runs: String::new(),
+            failed: false,
+            startup: Startup::Never,
+        };
+        let world = Self {
+            dir: tempfile::tempdir().unwrap(),
+            began: tokio::time::Instant::now(),
+            inner: Mutex::new(Inner {
+                slots: [idle(), idle()],
+                ups: vec![],
+                pids: 100,
+                ways: vec![],
+                away: false,
+                turn: 0,
+                log: vec![],
+            }),
+        };
+        for slot in ["a", "b"] {
+            fs::create_dir(world.path(slot)).unwrap();
+        }
+        fs::write(world.path("journal"), "a\n").unwrap();
+        world
+    }
+
+    /// Slot a is in charge with `V2`, and `V1` was before it.
+    fn new() -> Self {
+        let world = Self::empty();
+        world.proved(A, V2);
+        world.proved(B, V1);
+        world.inner.lock().unwrap().slots[0].startup = Startup::Boot;
+        world.start("unit-a").unwrap();
+        world
+    }
+
+    fn proved(&self, slot: Slot, release: &str) {
+        let (file, files) = (self.package(release), self.files().unwrap());
+        files.stage(slot, &file, &sum(release)).unwrap();
+        files.put(slot, release).unwrap();
+        let noted = files.noted(slot).unwrap().unwrap();
+        let mark = Mark::Proved;
+        files.note(slot, &Program { mark, ..noted }).unwrap();
+    }
+
+    fn with(way: Way, release: &'static str) -> Self {
+        let world = Self::new();
+        world.inner.lock().unwrap().ways.push((release, way));
+        world
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+
+    fn files(&self) -> Result<Files> {
+        Files::open(self.dir.path(), "unit.exe")
+    }
+
+    fn config(&self) -> Config {
+        Config {
+            root: self.dir.path().into(),
+            program: "unit.exe".into(),
+            a: "unit-a".into(),
+            b: "unit-b".into(),
+            healthy_seconds: 30,
+            ask_seconds: 1,
+        }
+    }
+
+    fn pair(&self) -> Pair<'_> {
+        Pair::open(&self.config(), self, self).unwrap()
+    }
+
+    fn package(&self, release: &str) -> PathBuf {
+        let path = self.path("package.exe");
+        fs::write(&path, release).unwrap();
+        path
+    }
+
+    async fn roll(&self, release: &str) -> Result<Done> {
+        let file = self.package(release);
+        let digest = sum(release);
+        let verb = Verb::Roll {
+            release,
+            file: &file,
+            digest: &digest,
+        };
+        self.call(verb).await
+    }
+
+    async fn call(&self, verb: Verb<'_>) -> Result<Done> {
+        call("unit", verb, &self.config(), self, self).await
+    }
+
+    async fn look(&self) -> (Seen, Look) {
+        self.pair().look().await.unwrap()
+    }
+
+    fn pid(&self, slot: Slot) -> Option<u32> {
+        let inner = self.inner.lock().unwrap();
+        inner.slots[at(slot)].process.map(|p| p.pid)
+    }
+
+    fn startup(&self, slot: Slot) -> Startup {
+        self.inner.lock().unwrap().slots[at(slot)].startup
+    }
+
+    /// The process that was told to stop has done its work.
+    fn drained(&self, slot: Slot) {
+        let mut inner = self.inner.lock().unwrap();
+        let svc = &mut inner.slots[at(slot)];
+        assert_eq!(svc.state, State::Stopping);
+        (svc.state, svc.process) = (State::Stopped, None);
+    }
+
+    fn reboot(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        let mut boots = vec![];
+        for (svc, name) in inner.slots.iter_mut().zip(["unit-a", "unit-b"]) {
+            (svc.state, svc.process, svc.failed) = (State::Stopped, None, false);
+            if svc.startup == Startup::Boot {
+                boots.push(name);
+            }
+        }
+        drop(inner);
+        for name in boots {
+            // One without a program does not start.
+            let _ = self.start(name);
+        }
+    }
+
+    fn log(&self) -> Vec<String> {
+        std::mem::take(&mut self.inner.lock().unwrap().log)
+    }
+}
+
+fn index(service: &str) -> usize {
+    match service {
+        "unit-a" => 0,
+        "unit-b" => 1,
+        other => panic!("{other}"),
+    }
+}
+
+impl Manager for World {
+    fn status(&self, service: &str) -> Result<Status> {
+        let inner = self.inner.lock().unwrap();
+        let svc = &inner.slots[index(service)];
+        let program = self.path(["a", "b"][index(service)]).join("unit.exe");
+        Ok(Status {
+            state: svc.state,
+            process: svc.process,
+            failed: svc.failed,
+            startup: svc.startup,
+            command: format!("\"{}\" serve --service", program.display()),
+            account: r".\unit".into(),
+            own: true,
+        })
+    }
+
+    fn set_startup(&self, service: &str, startup: Startup) -> Result<()> {
+        let mut inner = self.inner.lock().unwrap();
+        inner.log.push(format!("{service} {startup:?}"));
+        inner.slots[index(service)].startup = startup;
+        Ok(())
+    }
+
+    fn start(&self, service: &str) -> Result<()> {
+        let program = self.path(["a", "b"][index(service)]).join("unit.exe");
+        let release = fs::read_to_string(program)?;
+        let mut inner = self.inner.lock().unwrap();
+        inner.log.push(format!("{service} start"));
+        inner.pids += 1;
+        let process = Process {
+            pid: inner.pids,
+            began: self.now(),
+        };
+        let way = inner.ways.iter().find(|(of, _)| *of == release);
+        let way = way.map(|(_, way)| *way);
+        let svc = &mut inner.slots[index(service)];
+        assert_eq!(svc.state, State::Stopped);
+        ensure!(svc.startup != Startup::Never, "disabled");
+        (svc.runs, svc.failed) = (release.clone(), way == Some(Way::Crashes));
+        (svc.state, svc.process) = match way {
+            Some(Way::Crashes) => (State::Stopped, None),
+            Some(Way::Hangs) => (State::Starting, Some(process)),
+            _ => (State::Running, Some(process)),
+        };
+        if svc.state == State::Running {
+            let up = up(&release, process);
+            inner.ups.push(up);
+        }
+        Ok(())
+    }
+
+    fn stop(&self, service: &str) -> Result<()> {
+        let mut inner = self.inner.lock().unwrap();
+        inner.log.push(format!("{service} stop"));
+        let svc = &mut inner.slots[index(service)];
+        if svc.state == State::Running {
+            svc.state = State::Stopping;
+        }
+        Ok(())
+    }
+
+    fn kill(&self, service: &str) -> Result<()> {
+        let mut inner = self.inner.lock().unwrap();
+        inner.log.push(format!("{service} kill"));
+        let svc = &mut inner.slots[index(service)];
+        if svc.process.take().is_some() {
+            // Windows would start it again, and nobody would stop it.
+            assert_ne!(svc.startup, Startup::Demand);
+            (svc.state, svc.failed) = (State::Stopped, true);
+        }
+        Ok(())
+    }
+}
+
+fn up(release: &str, process: Process) -> Up {
+    Up {
+        running_version: "0.1.0".into(),
+        boot: String::new(),
+        boot_id: None,
+        host: None,
+        running_commit: Some(release[..40].into()),
+        started_at: String::new(),
+        id: format!("i-{}", process.pid),
+        pid: process.pid,
+    }
+}
+
+#[async_trait::async_trait]
+impl Evidence for World {
+    fn now(&self) -> Time {
+        let start = "2026-12-31T00:00:00Z".parse::<Time>().unwrap();
+        start + self.began.elapsed()
+    }
+
+    async fn tail(&self) -> Result<Place> {
+        let inner = self.inner.lock().unwrap();
+        gone(&inner)?;
+        Ok(Place::new("EVT", inner.ups.len() as u64))
+    }
+
+    async fn up(&self, since: &mut Place, of: Process) -> Result<Option<Up>> {
+        let inner = self.inner.lock().unwrap();
+        gone(&inner)?;
+        let new = inner.ups.iter().skip(since.seq as usize);
+        Ok(new.clone().find(|up| up.pid == of.pid).cloned())
+    }
+
+    async fn health(&self) -> Result<Option<Said>> {
+        let restarts = {
+            let mut inner = self.inner.lock().unwrap();
+            gone(&inner)?;
+            inner.turn += 1;
+            let turn = inner.turn;
+            let silent: Vec<_> = inner
+                .ways
+                .iter()
+                .filter(|(_, way)| *way == Way::Silent)
+                .collect();
+            let live = |svc: &&Svc| {
+                let takes = !silent.iter().any(|(of, _)| *of == svc.runs);
+                takes && matches!(svc.state, State::Running | State::Stopping)
+            };
+            let live: Vec<_> = inner.slots.iter().filter(live).collect();
+            if live.is_empty() {
+                return Ok(None);
+            }
+            let svc = live[turn % live.len()];
+            let way = inner.ways.iter().find(|(of, _)| *of == svc.runs);
+            let way = way.map(|(_, way)| *way);
+            if way != Some(Way::Restarts) {
+                let level = match way {
+                    Some(Way::FailsACheck) => "fail",
+                    _ => "ok",
+                };
+                let said = json!({
+                    "id": format!("i-{}", svc.process.unwrap().pid),
+                    "running_commit": svc.runs[..40],
+                    "checks": [{"name": "disk", "level": level}],
+                });
+                return Ok(Some(serde_json::from_value(said)?));
+            }
+            inner.slots.iter().position(|s| s.runs == svc.runs).unwrap()
+        };
+        // It ends before it answers.
+        let name = ["unit-a", "unit-b"][restarts];
+        self.inner.lock().unwrap().slots[restarts].state = State::Stopped;
+        self.start(name)?;
+        Ok(None)
+    }
+}
+
+fn gone(inner: &Inner) -> Result<()> {
+    if inner.away {
+        let (url, reason) = ("nats://hub".into(), "no route".into());
+        return Err(HubError::Unreachable { url, reason }.into());
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_roll_is_one_command() {
+    let world = World::new();
+    world.log();
+    let done = world.roll(V3).await.unwrap();
+    let want = [
+        "unit-b Demand",
+        "unit-b start",
+        "unit-b Boot",
+        "unit-a stop",
+        "unit-a Never",
+    ];
+    assert_eq!(world.log(), want);
+    let value = done.value;
+    assert_eq!(value["in_charge"], "b");
+    assert_eq!(
+        (&value["before"], &value["ending"]),
+        (&json!(V2), &json!("a"))
+    );
+    assert_eq!(value["needs"], "nothing");
+    let b = json!({"release": V3, "mark": "proved", "service": "runs", "boots": true, "health": "good"});
+    assert_eq!(value["b"], b);
+    assert!(done.text.contains("slot a: not in charge"), "{}", done.text);
+    assert_eq!(fs::read_to_string(world.path("journal")).unwrap(), "b\n");
+    // The old process still works.
+    let e = world.roll(V1).await.unwrap_err();
+    assert!(e.to_string().contains("still finishes its work"), "{e:#}");
+    world.drained(A);
+    world.roll(V1).await.unwrap();
+    assert_eq!(world.look().await.1.in_charge, Some(A));
+}
+
+/// The setup makes the services, the directories and the journal, and no program.
+#[tokio::test(start_paused = true)]
+async fn the_first_version_of_a_pair_is_a_roll_too() {
+    let world = World::empty();
+    assert_eq!(world.look().await.1.needs, Needs::Roll);
+    let done = world.roll(V1).await.unwrap();
+    assert_eq!(done.value["in_charge"], "b");
+    assert_eq!(done.value["a"]["release"], json!(null));
+    world.roll(V2).await.unwrap();
+    let look = world.look().await.1;
+    assert_eq!(
+        (look.in_charge, look.before.as_deref()),
+        (Some(A), Some(V1))
+    );
+    // One that fails leaves the pair as it was.
+    let world = World::empty();
+    world.inner.lock().unwrap().ways.push((V1, Way::Crashes));
+    assert!(world.roll(V1).await.is_err());
+    assert_eq!(world.look().await.1.needs, Needs::Roll);
+    world.roll(V2).await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_file_with_another_digest_changes_nothing() {
+    let world = World::new();
+    world.log();
+    let file = world.package("something else");
+    for (release, digest, why) in [
+        (V3, sum(V3), "has the SHA-256"),
+        (V3, "12".into(), "64 hexadecimal digits"),
+        ("v3", sum(V3), "COMMIT.BUILD"),
+        // The idle slot has it already.
+        (V1, sum(V3), "another SHA-256"),
+    ] {
+        let verb = Verb::Roll {
+            release,
+            file: &file,
+            digest: &digest,
+        };
+        let e = world.call(verb).await.unwrap_err();
+        assert!(format!("{e:#}").contains(why), "{e:#}");
+        assert!(world.log().is_empty());
+        let (seen, look) = world.look().await;
+        assert_eq!(look.needs, Needs::Nothing);
+        assert_eq!(look.before.as_deref(), Some(V1));
+        assert_eq!(seen.journal, Some(Selection::Active(A)));
+        assert!(!world.path("b/unit.exe.new").exists());
+    }
+}
+
+/// The old process never stops to serve, and the next roll is possible at once.
+#[tokio::test(start_paused = true)]
+async fn a_version_that_does_not_get_healthy_goes_by_itself() {
+    for (way, why) in [
+        (Way::Crashes, "it ended"),
+        (Way::Hangs, "does not report that it runs"),
+        (Way::FailsACheck, "its check disk fails"),
+        (Way::Restarts, "Windows started it again"),
+    ] {
+        let world = World::with(way, V3);
+        let old = world.pid(A);
+        let e = world.roll(V3).await.unwrap_err();
+        let text = format!("{e:#}");
+        assert!(text.contains(why) && text.contains("is mended"), "{text}");
+        assert_eq!(world.pid(A), old);
+        assert_eq!((world.pid(B), world.startup(B)), (None, Startup::Never));
+        assert!(!world.path("b/unit.exe").exists());
+        let (seen, look) = world.look().await;
+        assert_eq!((look.in_charge, look.needs), (Some(A), Needs::Nothing));
+        assert_eq!(seen.b.release, None);
+        world.roll(V1).await.unwrap();
+    }
+}
+
+/// A version that is good would go back otherwise, only as the old process was quicker.
+#[tokio::test(start_paused = true)]
+async fn silence_is_bad_after_its_time_and_answers_of_the_other_process_are_not() {
+    let world = World::new();
+    world.roll(V3).await.unwrap();
+    world.inner.lock().unwrap().ways.push((V3, Way::Silent));
+    tokio::time::advance(Duration::from_secs(29)).await;
+    assert_eq!(world.look().await.0.b.health, Health::Unknown);
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert_eq!(world.look().await.0.b.health, Health::Unknown);
+    world.drained(A);
+    let (seen, look) = world.look().await;
+    assert_eq!((seen.b.health, look.needs), (Health::Bad, Needs::Back));
+    world.call(Verb::Back).await.unwrap();
+    assert_eq!(world.look().await.1.needs, Needs::Nothing);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_program_of_another_commit_than_the_release_is_refused() {
+    let world = World::new();
+    let file = world.package(V3);
+    // The digest is right, and the release is not.
+    let release = V3.replace('3', "4");
+    let digest = sum(V3);
+    let verb = Verb::Roll {
+        release: &release,
+        file: &file,
+        digest: &digest,
+    };
+    let e = world.call(verb).await.unwrap_err();
+    assert!(format!("{e:#}").contains("its program is of 3333"), "{e:#}");
+    assert_eq!(world.look().await.1.in_charge, Some(A));
+}
+
+#[tokio::test(start_paused = true)]
+async fn back_is_one_command_and_leaves_an_old_process_alone() {
+    let world = World::new();
+    world.call(Verb::Back).await.unwrap();
+    let (seen, look) = world.look().await;
+    assert_eq!(look.in_charge, Some(B));
+    assert_eq!(seen.b.release.as_deref(), Some(V1));
+    // Slot a still works. The version of slot b was wrong too.
+    let old = world.pid(A);
+    let done = world.call(Verb::Back).await.unwrap();
+    assert_eq!(done.value["in_charge"], "b");
+    assert_eq!(done.value["b"]["release"], V2);
+    // Two processes of one version: only the instance tells them apart.
+    assert_eq!(done.value["b"]["health"], "good");
+    assert_eq!(world.pid(A), old);
+    assert_eq!(world.look().await.1.ending, Some(A));
+}
+
+#[tokio::test(start_paused = true)]
+async fn each_cut_of_a_command_is_mended_by_one_command() {
+    enum What {
+        Roll,
+        Back,
+        BackBesideOld,
+    }
+    for what in [What::Roll, What::Back, What::BackBesideOld] {
+        for reboot in [false, true] {
+            for cut in 1.. {
+                let world = World::new();
+                if let What::BackBesideOld = what {
+                    world.roll(V3).await.unwrap();
+                }
+                let mut pair = world.pair();
+                let seen = pair.seen().await.unwrap();
+                let steps = match what {
+                    What::Roll => pair::roll(&seen, V3).unwrap(),
+                    _ => pair::back(&seen).unwrap(),
+                };
+                if cut == steps.len() {
+                    break;
+                }
+                if let What::Roll = what {
+                    let file = world.package(V3);
+                    pair.files.stage(B, &file, &sum(V3)).unwrap();
+                }
+                pair.run(&steps[..cut]).await.unwrap();
+                drop(pair);
+                if reboot {
+                    world.reboot();
+                    let runs = [A, B].map(|slot| world.pid(slot).is_some());
+                    assert!(runs.contains(&true), "nothing serves after {cut}");
+                }
+                let case = format!("cut after {:?}, reboot {reboot}", steps[cut - 1]);
+                let done = world.call(Verb::Mend).await;
+                let done = done.unwrap_or_else(|e| panic!("{case}: {e:#}"));
+                assert_eq!(done.value["needs"], "nothing", "{case}");
+                let slot = done.value["in_charge"].as_str().unwrap();
+                let now = &done.value[slot];
+                assert_eq!(
+                    (&now["mark"], &now["health"]),
+                    (&json!("proved"), &json!("good"))
+                );
+                assert_eq!(now["boots"], true, "{case}");
+                // Nothing is left to do.
+                world.log();
+                world.call(Verb::Mend).await.unwrap();
+                assert!(world.log().is_empty(), "{case}");
+            }
+        }
+    }
+}
+
+/// Nobody can tell then whether a version is healthy, so none is judged.
+#[tokio::test(start_paused = true)]
+async fn no_version_goes_because_the_hub_is_away() {
+    let world = World::new();
+    let mut pair = world.pair();
+    let file = world.package(V3);
+    pair.files.stage(B, &file, &sum(V3)).unwrap();
+    let steps = pair::roll(&pair.seen().await.unwrap(), V3).unwrap();
+    let healthy = steps.iter().position(|s| *s == Step::Healthy(B)).unwrap();
+    pair.run(&steps[..healthy]).await.unwrap();
+    world.inner.lock().unwrap().away = true;
+    let e = pair.go(&steps[healthy..]).await.unwrap_err();
+    assert!(e.to_string().contains("the hub is away"), "{e:#}");
+    assert_eq!(cli::exit_code_for(&e), cli::EXIT_UNREACHABLE);
+    assert_eq!(pair.files.journal().unwrap(), Some(Selection::Starting(B)));
+    // Also in the check that `mend` makes.
+    pair.files.write_journal(Selection::Switching(B)).unwrap();
+    let e = pair.step(&Step::Confirm(B)).await.unwrap_err();
+    assert!(hub_away(&e), "{e:#}");
+    assert_eq!(pair.files.journal().unwrap(), Some(Selection::Switching(B)));
+    world.inner.lock().unwrap().away = false;
+    drop(pair);
+    let done = world.call(Verb::Mend).await.unwrap();
+    assert_eq!(done.value["in_charge"], "b");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_version_that_fails_in_the_switch_gives_way_to_the_one_before() {
+    let world = World::with(Way::FailsACheck, V3);
+    let mut pair = world.pair();
+    let file = world.package(V3);
+    pair.files.stage(B, &file, &sum(V3)).unwrap();
+    let steps = pair::roll(&pair.seen().await.unwrap(), V3).unwrap();
+    for step in &steps {
+        if *step != Step::Healthy(B) {
+            pair.step(step).await.unwrap();
+        }
+        if *step == Step::Stop(A) {
+            break;
+        }
+    }
+    world.drained(A);
+    drop(pair);
+    let done = world.call(Verb::Mend).await.unwrap();
+    assert_eq!(done.value["in_charge"], "a");
+    assert_eq!(done.value["a"]["release"], V2);
+    assert_eq!(world.startup(B), Startup::Never);
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_command_works_on_a_pair_and_look_does_not_wait() {
+    let world = World::new();
+    let lock = world.files().unwrap().lock().unwrap();
+    for verb in [Verb::Back, Verb::Mend] {
+        let e = world.call(verb).await.unwrap_err();
+        assert!(e.to_string().contains("another command"), "{e:#}");
+    }
+    world.log();
+    let done = world.call(Verb::Look).await.unwrap();
+    assert_eq!(done.value["needs"], "nothing");
+    assert!(world.log().is_empty());
+    drop(lock);
+    world.call(Verb::Mend).await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_mend_says_what_it_cannot_do() {
+    let world = World::with(Way::FailsACheck, V2);
+    fs::remove_file(world.path("b/unit.exe")).unwrap();
+    let e = world.call(Verb::Mend).await.unwrap_err();
+    assert_eq!(cli::exit_code_for(&e), cli::EXIT_NOT_READY, "{e:#}");
+    assert!(format!("{e:#}").contains("needs a `roll`"), "{e:#}");
+    fs::write(world.path("journal"), "?").unwrap();
+    let e = world.call(Verb::Mend).await.unwrap_err();
+    assert!(
+        e.to_string().contains("the journal cannot be read"),
+        "{e:#}"
+    );
+}
+
+#[test]
+fn a_cut_between_the_two_files_of_a_slot_leaves_no_program() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    assert!(Files::open(root, "unit.exe").is_err());
+    for slot in ["a", "b"] {
+        fs::create_dir(root.join(slot)).unwrap();
+    }
+    let files = Files::open(root, "unit.exe").unwrap();
+    assert_eq!(files.whole(A).unwrap(), None);
+    let new = root.join("new");
+    fs::write(&new, V1).unwrap();
+    files.stage(A, &new, &sum(V1)).unwrap();
+    // The stage alone is no program.
+    assert_eq!(files.whole(A).unwrap(), None);
+    files.put(A, V1).unwrap();
+    let program = files.whole(A).unwrap().unwrap();
+    assert_eq!((program.release.as_str(), program.mark), (V1, Mark::Fresh));
+    assert_eq!(program.commit().unwrap(), V1[..40]);
+    // The new file is there and the text is still that of the old one, or the other way.
+    fs::write(root.join("a/unit.exe"), V2).unwrap();
+    assert_eq!(files.whole(A).unwrap(), None);
+    for text in [
+        "none\n",
+        "",
+        "v1 12 proved\n",
+        &format!("{V1} {} good\n", sum(V2)),
+    ] {
+        fs::write(root.join("a/program"), text).unwrap();
+        assert_eq!(files.whole(A).unwrap(), None, "{text}");
+    }
+    files.clear(A).unwrap();
+    assert!(!root.join("a/unit.exe").exists());
+    files.clear(A).unwrap();
+}
+
+#[test]
+fn a_service_has_to_start_the_program_of_its_slot() {
+    let plain = Path::new(r"C:\hgl\unit\a\unit.exe");
+    let blank = Path::new(r"C:\my hgl\a\unit.exe");
+    for (command, program, right) in [
+        (r#""C:\hgl\unit\a\unit.exe" serve --service"#, plain, true),
+        (r#""c:\HGL\unit\a\unit.exe""#, plain, true),
+        (r"C:\hgl\unit\a\unit.exe serve", plain, true),
+        (r"C:\hgl\unit\a\unit.exe", plain, true),
+        (r"C:\hgl\unit\a\unit.exe.old serve", plain, false),
+        (r#""C:\hgl\unit\a\unit.exe.old" serve"#, plain, false),
+        (r"C:\hgl\unit\b\unit.exe serve", plain, false),
+        (r#""C:\my hgl\a\unit.exe" serve"#, blank, true),
+        (r"C:\my hgl\a\unit.exe serve", blank, false),
+        ("", plain, false),
+    ] {
+        assert_eq!(starts(command, program), right, "{command}");
+    }
+}
+
+#[test]
+fn the_settings_and_the_words_are_checked() {
+    let dir = tempfile::tempdir().unwrap();
+    let text = format!(
+        "[deploy]\nhost = 'win'\nhub = 'nats://hub'\ncredential = 'key'\nrepo = 'r'\n\
+         [deploy.windows.unit]\nroot = '{}'\nprogram = 'unit.exe'\na = 'unit-a'\nb = 'unit-b'\n",
+        dir.path().display()
+    );
+    let read = |text: &str| -> Result<Config> {
+        let path = Path::new("host.toml");
+        let settings: Settings = hgl_ai_kit::settings::parse_at(text, path, "deploy")?;
+        let config = settings.windows["unit"].clone();
+        config.check()?;
+        Ok(config)
+    };
+    let config = read(&text).unwrap();
+    assert_eq!((config.healthy_seconds, config.ask_seconds), (300, 10));
+    for (from, to) in [
+        ("program = 'unit.exe'", r"program = 'x\unit.exe'"),
+        ("b = 'unit-b'", "b = 'UNIT-A'"),
+        ("b = 'unit-b'", "b = 'unit-b'\nhealthy_seconds = 0"),
+        ("b = 'unit-b'", "b = 'unit-b'\nask_seconds = 61"),
+        ("b = 'unit-b'", "b = 'unit-b'\nother = 1"),
+    ] {
+        assert!(read(&text.replace(from, to)).is_err(), "{to}");
+    }
+    for args in [&["look"][..], &["roll", "unit", V3], &["stop", "unit"], &[]] {
+        assert!(parse(args).is_err(), "{args:?}");
+    }
+    assert!(matches!(parse(&["back", "unit"]), Ok(("unit", Verb::Back))));
+}

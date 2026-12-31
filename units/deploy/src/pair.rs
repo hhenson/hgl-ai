@@ -406,5 +406,7 @@ fn up(found: &Found, slot: Slot, check: Step) -> Vec<Step> {
     steps
 }
 
+// By its path, as the program of Windows takes this file by its own.
 #[cfg(test)]
+#[path = "pair/tests.rs"]
 mod tests;

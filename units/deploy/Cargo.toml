@@ -32,6 +32,15 @@ tempfile = "3"
 tokio = { version = "1", features = ["sync", "macros", "rt", "process", "signal", "net", "io-util"] }
 tracing = "0.1"
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Registry",
+    "Win32_System_Services",
+    "Win32_System_Threading",
+] }
+
 [dev-dependencies]
 async-nats = { version = "0.42", default-features = false }
 rustix = { version = "1", features = ["net", "stdio"] }

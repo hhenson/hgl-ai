@@ -121,13 +121,7 @@ impl World {
 
     /// Windows starts what boots, and a slot that the journal retired ends by itself.
     fn reboot(&mut self) {
-        let text = match self.seen.journal.unwrap() {
-            Selection::Legacy => unreachable!(),
-            Active(slot) => slot.letter().to_owned(),
-            Starting(slot) => format!("start {}", slot.letter()),
-            Switching(slot) => format!("switch {}", slot.letter()),
-            Failed(slot) => format!("fail {}", slot.letter()),
-        };
+        let text = self.seen.journal.unwrap().text().unwrap();
         for at in [A, B] {
             let found = self.slot(at);
             let runs = found.boots && found.release.is_some() && !retired(at, Some(&text));
