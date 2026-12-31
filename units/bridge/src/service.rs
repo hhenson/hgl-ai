@@ -763,7 +763,8 @@ impl Bridge {
         let retiring: Vec<_> = self
             .seats
             .values()
-            .filter(|s| s.retiring && s.idle())
+            // The lease stays here until the end of each topic's turn is on record.
+            .filter(|s| s.retiring && s.idle() && s.ends.is_empty())
             .map(|s| s.cfg.name.clone())
             .collect();
         for name in retiring {
@@ -828,6 +829,9 @@ impl Bridge {
 
     async fn finish_retirement(&mut self, mut seat: SeatRt) -> Result<()> {
         let bus = self.bus.waiting();
+        // The next holder is given them soon, and not after the acknowledgement wait.
+        let held = seat.close();
+        leaving::return_notes(held, self.state.tuning.return_after()).await;
         seat.replays.shutdown().await;
         // Cancellation can drop a save between the commit and its reply.
         // Keep the local lock and use the hub's matching value and revision.
@@ -2028,6 +2032,7 @@ mod tests {
             topic: None,
             claims: None,
             login: Value::Null,
+            moved: false,
             warning: Arc::new(Mutex::new(Some("soft-limit-current".into()))),
             ending: false,
         };

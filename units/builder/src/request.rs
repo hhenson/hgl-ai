@@ -102,7 +102,7 @@ pub fn check(m: &Message) -> Result<()> {
     }
     if b["purpose"] == "iterate"
         && !debugger(&env.sender, env.role.as_deref())
-        && !(compiles_only(b) && implementor(&env.sender, env.role.as_deref()))
+        && !(names_nothing(b) && implementor(&env.sender, env.role.as_deref()))
     {
         named_steps(b)?;
     }
@@ -203,8 +203,8 @@ fn implementor(sender: &str, role: Option<&str>) -> bool {
     sender.starts_with("bridge.") && role == Some("implementor")
 }
 
-/// The unit's own plan selects the steps, and nothing is tested after them.
-fn compiles_only(b: &Value) -> bool {
+/// The default build steps of the unit run, checks among them, without a tester handoff.
+fn names_nothing(b: &Value) -> bool {
     b["steps"].is_null() && b["test"].is_null()
 }
 

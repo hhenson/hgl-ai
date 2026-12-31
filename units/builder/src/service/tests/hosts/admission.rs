@@ -567,6 +567,22 @@ async fn activation_requires_the_addressed_host_and_only_shares_unit_files() {
     assert!(worker.placement_data(h, &b).await.is_err());
 }
 
+/// The ask `message` for the `iterate` build `id`, from the worker `seat` stamped with `role`.
+fn worker_iterate(id: &str, message: &str, seat: &str, role: &str) -> Draft {
+    let mut ask = ready(id).id(message);
+    ask.seat = None;
+    let seat = Seat::Worker {
+        repo: "demo".into(),
+        issue: 12,
+        role: seat.into(),
+    };
+    let mut ask = ask
+        .from_parts(seat, role)
+        .binding("worker-a", "vendor/model");
+    ask.body["purpose"] = "iterate".into();
+    ask
+}
+
 #[tokio::test(start_paused = true)]
 async fn debugger_run_build_with_or_without_tests_uses_an_ordinary_slot() {
     let (memory, _) = fleet();
@@ -576,17 +592,7 @@ async fn debugger_run_build_with_or_without_tests_uses_an_ordinary_slot() {
     let bridge = memory.connect("bridge.host-a");
     let until = bridge.clock().now() + chrono::Duration::seconds(30);
     for id in [FIRST, SECOND] {
-        let mut ask = ready(id).id(id);
-        ask.seat = None;
-        let seat = Seat::Worker {
-            repo: "demo".into(),
-            issue: 12,
-            role: "debug".into(),
-        };
-        let mut ask = ask
-            .from_parts(seat, "debugger")
-            .binding("worker-a", "vendor/model");
-        ask.body["purpose"] = "iterate".into();
+        let mut ask = worker_iterate(id, id, "debug", "debugger");
         ask.body["tree"] = "host-a=demo=12=debug".into();
         if id == SECOND {
             ask.body["test"] = json!({"steps":["unit"],"times":1});
@@ -608,7 +614,7 @@ async fn debugger_run_build_with_or_without_tests_uses_an_ordinary_slot() {
 
 /// hgl-ai#7371
 #[tokio::test(start_paused = true)]
-async fn an_implementor_can_compile_only_and_keeps_to_the_test_slots() {
+async fn an_implementor_can_name_no_steps_and_keeps_to_the_test_slots() {
     let (memory, _) = fleet();
     let site = Site::new(&memory, LINUX).await;
     site.control("draining").await;
@@ -616,17 +622,7 @@ async fn an_implementor_can_compile_only_and_keeps_to_the_test_slots() {
     let bridge = memory.connect("bridge.host-a");
     let until = bridge.clock().now() + chrono::Duration::seconds(30);
     let ask = async |name: &str, seat: &str, role: &str, change: Value| {
-        let mut ask = ready(FIRST).id(name);
-        ask.seat = None;
-        let seat = Seat::Worker {
-            repo: "demo".into(),
-            issue: 12,
-            role: seat.into(),
-        };
-        let mut ask = ask
-            .from_parts(seat, role)
-            .binding("worker-a", "vendor/model");
-        ask.body["purpose"] = "iterate".into();
+        let mut ask = worker_iterate(FIRST, name, seat, role);
         for (key, value) in change.as_object().unwrap() {
             ask.body[key] = value.clone();
         }
@@ -649,7 +645,7 @@ async fn an_implementor_can_compile_only_and_keeps_to_the_test_slots() {
     }
     assert!(records(site.h.as_ref()).await.unwrap().is_empty());
 
-    let answer = ask("compile", "impl", "implementor", json!({})).await;
+    let answer = ask("default", "impl", "implementor", json!({})).await;
     assert_eq!(answer["state"], "accepted", "{answer}");
     let r = get(site.h.as_ref(), FIRST).await.unwrap().value;
     assert_eq!(request::handoff(asked_body(&r["asked"])), None);

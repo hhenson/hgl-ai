@@ -44,7 +44,8 @@ This runs the named recipe steps with the manual trigger. No gate or automatic
 release tests follow. A bridge request may instead name `test.steps` for the
 tester. An empty selection is refused.
 An implementor's bridge request may leave out both `steps` and `test`.
-It then compiles only, by the plan that the builder has for the unit, also for `kit` and `contracts`.
+The unit's default build steps then run, such as format, lint, compile and pack, without a handoff to the tester.
+For `kit` and `contracts` they come from the builder's reviewed plan.
 It waits for a TEST slot as the others do. List, status and log show `TEST`.
 Where a worker relay denies the build document, log still returns the bytes
 without a label.
