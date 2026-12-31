@@ -2,19 +2,19 @@
 //! the operator"): `doc.owner.acts`, for the page. It is counted from the unit's own records
 //! and changes nothing.
 //!
-//! The proposals of a thread are read at the start, and again once the thread was written
-//! ([`crate::index::Noted`]). What the events say of a rule or a roll is known only while they are
+//! The proposals of a thread are read at the start, and again once the thread or one of them was
+//! written, by whichever instance of the unit ([`crate::kept`]). What the events say of a rule or a roll is known only while they are
 //! read, so it is written on the proposal then, also before the act has its end
 //! ([`Acts::heard`]).
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
 use chrono::Duration;
 use hgl_ai_kit::{
-    Check, Hub, HubError, Message, Revision,
+    Check, HeldDocs, Hub, HubError, Message, Revision,
     clock::{parse_stamp, utc_stamp},
 };
 use serde::{Deserialize, Serialize};
@@ -24,10 +24,11 @@ use tokio::sync::Notify;
 use crate::{
     ask::{BACK, ROLLED, ROLLED_BACK},
     gate::{self, PROPOSED, Proposed},
+    kept::Records,
     model::{Act, Leave, ProposalState, Thread, check_id, decision_id},
     schema,
     settings::Live,
-    store::{self, Error, RULES, Result, written},
+    store::{self, Error, RULES, Result, THREAD, written},
 };
 
 const ACTS: &str = "doc.owner.acts";
@@ -294,6 +295,8 @@ struct Cards {
     moves: Vec<Move>,
     /// The rules and the rolls that the owner let through, whose events are listened to.
     tracked: Vec<Proposed>,
+    /// The highest revision of what they were read from.
+    newest: u64,
 }
 
 /// The issue of a write of the priority, and whether it sets it.
@@ -440,20 +443,31 @@ struct Held {
     threads: BTreeMap<String, Cards>,
     /// Written since they were read.
     touched: BTreeSet<String>,
+    /// The records and the proposals as they were at the last look.
+    seen: (HeldDocs, HeldDocs),
     /// Why the document is not up to date.
     late: Option<String>,
 }
 
 /// The cards of every thread, in memory, and the task that keeps the document.
-#[derive(Default)]
 pub struct Acts {
     held: Mutex<Held>,
+    records: Arc<Records>,
     /// One reads at a time, so that who comes back from [`Acts::catch_up`] has all of it.
     reading: tokio::sync::Mutex<()>,
     new: Notify,
 }
 
 impl Acts {
+    pub(crate) fn new(records: Arc<Records>) -> Self {
+        Self {
+            held: Mutex::default(),
+            records,
+            reading: tokio::sync::Mutex::default(),
+            new: Notify::new(),
+        }
+    }
+
     fn held(&self) -> MutexGuard<'_, Held> {
         self.held.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -461,21 +475,41 @@ impl Acts {
     /// The thread `id` was written.
     pub(crate) fn touch(&self, id: &str) {
         self.held().touched.insert(id.to_owned());
+        self.wake();
+    }
+
+    /// Another instance can have written something.
+    pub(crate) fn wake(&self) {
         self.new.notify_one();
     }
 
-    /// Every thread with a proposal is to be read.
-    pub(crate) async fn load(&self, hub: &dyn Hub) -> Result<()> {
-        let names = hub.doc_keys(PROPOSED).await?;
-        let keys = names.iter().filter_map(|name| name.strip_prefix(PROPOSED));
-        let threads = keys.filter_map(|key| Some(key.split_once('.')?.0));
-        let threads = threads.filter(|id| check_id(id).is_ok());
-        self.held().touched.extend(threads.map(str::to_owned));
+    /// Each thread with a proposal that was written since the last look is to be read.
+    async fn look(&self, hub: &dyn Hub) -> Result<()> {
+        let (mut threads, mut proposals) = self.held().seen.clone();
+        let cards = self.records.proposals.news(hub, &mut proposals).await?;
+        let written = self.records.threads.news(hub, &mut threads).await?;
+        let mut held = self.held();
+        let of = cards.iter().filter_map(|key| Some(key.split_once('.')?.0));
+        let has_card = |id: &&String| {
+            let of = format!("{PROPOSED}{id}.");
+            let mut from = proposals.range(of.clone()..);
+            held.threads.contains_key(*id)
+                || from.next().is_some_and(|(name, _)| name.starts_with(&of))
+        };
+        let written = written.iter().filter(has_card).map(String::as_str);
+        let news: BTreeSet<_> = of
+            .chain(written)
+            .filter(|id| check_id(id).is_ok())
+            .collect();
+        let news: Vec<_> = news.into_iter().map(str::to_owned).collect();
+        held.touched.extend(news);
+        held.seen = (threads, proposals);
         Ok(())
     }
 
     async fn catch_up(&self, hub: &dyn Hub) -> Result<()> {
         let _one = self.reading.lock().await;
+        self.look(hub).await?;
         loop {
             // Taken out before it is read: a write meanwhile puts it back.
             let Some(id) = self.held().touched.pop_first() else {
@@ -565,16 +599,25 @@ impl Acts {
         Ok(())
     }
 
-    /// Write the document where it says something else.
+    /// Write the document where it says something else, or is older than what was counted: then an
+    /// older count that another instance still holds is not written over it, though the figures are
+    /// the same.
     async fn count(&self, hub: &dyn Hub, live: &Live) -> Result<()> {
-        self.catch_up(hub).await?;
-        let most = live.refresh().acts_cards as usize;
-        let value = measure(&self.held().threads, most);
         loop {
-            let done = match hub.doc_get(ACTS).await? {
-                Some(doc) if doc.value == value => return Ok(()),
-                Some(doc) => hub.doc_update(ACTS, value.clone(), doc.revision).await,
-                None => hub.doc_create(ACTS, value.clone()).await,
+            // It is read before the cards are: where another instance has counted since, and
+            // perhaps more, the write below fails, and they are counted again.
+            let there = hub.doc_get(ACTS).await?;
+            self.catch_up(hub).await?;
+            let most = live.refresh().acts_cards as usize;
+            let (value, newest) = {
+                let threads = &self.held().threads;
+                let newest = threads.values().map(|t| t.newest).max();
+                (measure(threads, most), newest.unwrap_or_default())
+            };
+            let done = match there {
+                Some(doc) if doc.value == value && doc.revision.0 > newest => return Ok(()),
+                Some(doc) => hub.doc_update(ACTS, value, doc.revision).await,
+                None => hub.doc_create(ACTS, value).await,
             };
             if written(done)? {
                 return Ok(());
@@ -626,17 +669,23 @@ async fn cards(hub: &dyn Hub, id: &str) -> Result<Cards> {
         return Ok(Cards::default());
     }
     let mut all = Vec::new();
+    let mut newest = 0;
     for name in names {
-        let Some(s) = store::read::<Proposed>(hub, &name).await? else {
+        let Some(doc) = hub.doc_get(&name).await? else {
             continue;
         };
+        newest = newest.max(doc.revision.0);
+        let s: Proposed = store::decode(doc)?;
         // It is written once, so its revision is its place among all ends.
         let ended = hub.doc_get(&gate::ended_name(id, &s.proposal.id)).await?;
         all.push((s, ended.map_or(0, |doc| doc.revision.0)));
     }
     // After them: a proposal that the record drops meanwhile touches the thread again.
+    let record = hub.doc_get(&format!("{THREAD}{id}")).await?;
+    let newest = newest.max(record.map_or(newest, |doc| doc.revision.0));
     let thread = store::show_full(hub, id).await?;
-    Ok(thread.map_or_else(Cards::default, |t| Cards::of(&t, &all)))
+    let cards = thread.map_or_else(Cards::default, |t| Cards::of(&t, &all));
+    Ok(Cards { newest, ..cards })
 }
 
 #[cfg(test)]

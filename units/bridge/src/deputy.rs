@@ -403,7 +403,8 @@ impl SeatRt {
         topics::name(&self.cfg.name, msg)
     }
 
-    /// The seat with the binding of the turn that runs.
+    /// The seat with the binding of the turn that runs: a move or a changed row is of the
+    /// next one.
     pub(super) fn bound(&self) -> SeatConfig {
         let binding = self.desk.running.as_ref().unwrap_or(&self.cfg.binding);
         SeatConfig {
