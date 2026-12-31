@@ -10885,6 +10885,8 @@ async fn status_hosts_and_seats_validate_arguments_before_querying_the_hub() {
     }
 }
 
+#[path = "support/builds.rs"]
+mod builds;
 #[path = "support/identity.rs"]
 mod identity;
 

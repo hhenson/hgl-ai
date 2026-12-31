@@ -756,7 +756,9 @@ during a switch leaves the right slot running.
 
 ### The pair of Windows
 
-What its command decides is here, and no program that does it yet: [Windows](docs/windows.md).
+`hgl-ai-deploy-windows`, a program of its own, rolls one unit's pair of services by hand, with a way back: [Windows](docs/windows.md).
+The service and the agent of deploy do not run on Windows, so no order of the fleet reaches it.
+The gate builds this program on Linux alone, where it only refuses.
 
 ### The reboot helper of a Mac
 
