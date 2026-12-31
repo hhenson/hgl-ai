@@ -1304,3 +1304,45 @@ async fn a_retry_that_waits_for_room_goes_out_when_another_task_is_parked() {
     assert_eq!(asks(&p).len(), 2);
     assert!(answering.findings().is_empty());
 }
+
+#[tokio::test]
+async fn landed_pick_uses_one_policy_even_when_the_rules_move() {
+    for review in [false, true] {
+        let (p, unit, ctx) = setup_with(19, Vec::new()).await;
+        let answering = p.answer_requests(&unit).await;
+        let rules = p.connect("rules");
+        let key = "doc.rules.rules";
+        let mut before = rules.doc_get(key).await.unwrap().unwrap();
+        let old = before.revision.0;
+        let racing = altered::during(
+            &ctx,
+            |name, revision| name == "doc.rules.rules" && revision.is_number(),
+            Box::pin(async move {
+                if review {
+                    before.value["review"]["rule"][0]["path"][0]["stage"][0]["reviewer"] =
+                        json!("carbon");
+                } else {
+                    before.value["tester"]["slots"]["host-a"] = json!(7);
+                }
+                rules
+                    .doc_update(key, before.value, before.revision)
+                    .await
+                    .unwrap();
+            }),
+        );
+        accepted(&racing, "rel-1").await;
+        let new = ctx.hub.doc_get(key).await.unwrap().unwrap().revision.0;
+        assert_ne!(new, old);
+        let steps = decisions(&p, "review");
+        assert_eq!(steps.len(), 1);
+        let (revision, model) = if review { (new, CARBON) } else { (old, NEON) };
+        assert_eq!(steps[0].body["binding"]["model"], model);
+        assert!(
+            steps[0].body["reason"]
+                .as_str()
+                .unwrap()
+                .starts_with(&format!("rules r{revision}:"))
+        );
+        assert!(answering.findings().is_empty());
+    }
+}

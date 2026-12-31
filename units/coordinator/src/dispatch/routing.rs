@@ -27,6 +27,7 @@ mod commit;
 mod contract_read;
 mod dispute;
 pub(super) mod failed;
+pub(super) mod inputs;
 mod landed;
 mod moved;
 mod one_more;
@@ -1436,8 +1437,11 @@ impl Handling<'_> {
     pub(super) async fn route(&self, hub: &dyn Hub, task: &Task, trigger: u64) -> Result<()> {
         let routed = async {
             loop {
-                if let ControlFlow::Break(later) = self.boxed_routed(hub, task, trigger).await? {
-                    return Ok(later);
+                match self.boxed_routed(hub, task, trigger).await {
+                    Ok(ControlFlow::Break(later)) => return Ok(later),
+                    Ok(ControlFlow::Continue(())) => (),
+                    Err(e) if e.is::<inputs::Changed>() => self.reading.end(),
+                    Err(e) => return Err(e),
                 }
             }
         };
@@ -1759,13 +1763,15 @@ impl Handling<'_> {
             work.writers.extend(c.writers.iter().cloned());
             work.risk = Some(c.class.risk);
             snapshot.tasks.insert(task.clone(), work);
+            let policy = inputs::PolicyAt::new(&rules_doc);
             boxed(|| {
-                self.reading.restore(
+                self.reading.restore_with_policy(
                     hub,
                     task,
                     &mut snapshot,
                     &rules,
                     Some((&self.landing, tuning)),
+                    Some(&policy),
                 )
             })
             .await?;
@@ -1935,11 +1941,8 @@ impl Handling<'_> {
                 });
             }
             let doc = if c.assessment.review_receipt {
-                let doc = PolicyDoc::read(hub).await.map_err(anyhow::Error::msg)?;
-                ensure!(
-                    doc.revision() == rules_doc.revision.0,
-                    "rules changed during review"
-                );
+                let doc = policy.get(hub).await;
+                inputs::check(hub, task, rules_doc.revision, Some(&rules_doc.value)).await?;
                 Some(doc)
             } else {
                 None
@@ -1952,7 +1955,7 @@ impl Handling<'_> {
                     .filter_map(|carry| checks.check(base, carry).ok())
                     .find(|facts| {
                         landing::reviewed(
-                            doc.as_ref(),
+                            doc,
                             facts,
                             &tuning,
                             &contract_read::held(read, facts),
@@ -2028,7 +2031,7 @@ impl Handling<'_> {
                         return Ok(Some(dispute::ask(&j.row, c, d, &facts, &pool, &tuning)));
                     }
                     let open = facts.open_finding;
-                    let next = match &doc {
+                    let next = match doc {
                         Some(doc) => plan_item(
                             &j.row,
                             c,
@@ -2542,12 +2545,11 @@ impl Handling<'_> {
         retry: bool,
     ) -> Result<Delivery> {
         let decision = order.decision(&j.row.task);
+        let task = j.row.task.clone();
         let check = async |rev: Revision| {
+            inputs::check(hub, &task, rules, None).await?;
             ensure!(
-                hub.doc_get(RULES)
-                    .await?
-                    .is_some_and(|d| d.revision == rules)
-                    && hub.doc_get(KEY).await?.is_some_and(|d| d.revision == rev),
+                hub.doc_get(KEY).await?.is_some_and(|d| d.revision == rev),
                 "routing inputs changed"
             );
             Ok::<_, anyhow::Error>(())

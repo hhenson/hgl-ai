@@ -665,7 +665,9 @@ impl Handling<'_> {
             return wait(format!("{repo}#{issue} has an author at work"));
         }
         let tuning = self.tuning.get();
-        let by = match wrote(hub, ask, &rules(hub).await?, tuning.history_reads).await? {
+        let rules_doc = hub.doc_get(RULES).await?.context("missing rules")?;
+        let rules: Rules = serde_json::from_value(rules_doc.value.clone())?;
+        let by = match wrote(hub, ask, &rules, tuning.history_reads).await? {
             Ok(by) => by,
             Err(said) => return Ok(said),
         };
@@ -686,7 +688,7 @@ impl Handling<'_> {
             retired: None,
             notes: Vec::new(),
         }));
-        let plan = Box::pin(self.plan_landed(hub, j)).await?;
+        let plan = Box::pin(self.plan_under(hub, j, rules_doc, rules)).await?;
         let pick = match plan.pick {
             Ok(pick) => pick,
             Err(why) => {
@@ -734,12 +736,23 @@ impl Handling<'_> {
     /// Pick the reviewer that the rules ask for first, of no family that wrote
     /// the change.
     async fn plan_landed(&self, hub: &dyn Hub, j: &mut Journal) -> Result<Plan> {
+        let rules_doc = hub.doc_get(RULES).await?.context("missing rules")?;
+        let rules = serde_json::from_value(rules_doc.value.clone())?;
+        self.plan_under(hub, j, rules_doc, rules).await
+    }
+
+    async fn plan_under(
+        &self,
+        hub: &dyn Hub,
+        j: &mut Journal,
+        rules_doc: Doc,
+        rules: Rules,
+    ) -> Result<Plan> {
         let tuning = self.tuning.get();
         let task = j.row.task.clone();
         let landed = j.row.routing.landed.clone().context("no landed change")?;
-        let rules_doc = hub.doc_get(RULES).await?.context("missing rules")?;
         let revision = rules_doc.revision;
-        let rules: Rules = serde_json::from_value(rules_doc.value)?;
+        let policy = inputs::PolicyAt::new(&rules_doc);
         let mut snapshot = j.snapshot(hub).await?;
         j.row.restore_review_proofs(&mut snapshot);
         let mut work = j.row.work.clone();
@@ -748,20 +761,21 @@ impl Handling<'_> {
         work.risk = Some(landed.class.risk);
         snapshot.tasks.insert(task.clone(), work);
         self.reading
-            .restore(
+            .restore_with_policy(
                 hub,
                 &task,
                 &mut snapshot,
                 &rules,
                 Some((&self.landing, tuning)),
+                Some(&policy),
             )
             .await?;
         let usage = self.reading.usage(hub).await?;
         let (signed_out, waiting) = allowance::state(hub).await?;
         snapshot.waiting_offers = waiting;
         let now = hub.clock().now();
-        let doc = PolicyDoc::read(hub).await.map_err(anyhow::Error::msg)?;
-        ensure!(doc.revision() == revision.0, "rules changed during review");
+        let doc = policy.get(hub).await;
+        inputs::check(hub, &task, revision, Some(&rules_doc.value)).await?;
         let pool = Pool {
             rules: &rules,
             snapshot: &snapshot,
@@ -793,12 +807,12 @@ impl Handling<'_> {
             last_finding: KnownFact::Known(None),
         };
         let held = Held::No;
-        let judgement = judge_held(Ok(&doc), &facts, &[], &tuning, &held);
+        let judgement = judge_held(Ok(doc), &facts, &[], &tuning, &held);
         let row = &*j.row;
         let mut stage_waits = BTreeMap::new();
         let mut allowance_wait = false;
         let pick = alternatives_for(
-            &doc,
+            doc,
             &facts,
             &[],
             &judgement,

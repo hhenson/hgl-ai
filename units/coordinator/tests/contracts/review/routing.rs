@@ -1459,14 +1459,11 @@ mod contract_read;
 #[path = "routing/effort.rs"]
 mod effort_offers;
 
-#[tokio::test]
-async fn five_moves_for_sixty_waiting_changes() {
-    let (p, _, ctx, _answering) = answered().await;
-    let d = service();
+async fn sixty_waiting(p: &Player, ctx: &Ctx, d: &Dispatch, risk: &str) {
     for n in 0..60 {
         let issue = 100 + n;
         let base = 10 + 6 * n;
-        labels(&p, &ctx, base, "demo", issue, "ordinary").await;
+        labels(p, ctx, base, "demo", issue, risk).await;
         let mut end = writer(base + 1);
         for key in ["seat", "task"] {
             end.body[key]["issue"] = json!(issue);
@@ -1487,10 +1484,17 @@ async fn five_moves_for_sixty_waiting_changes() {
             if a.pr.is_some() {
                 a.pr = Some(200 + n);
             }
-            assert_eq!(d.handle(&ctx, &m).await, Handled::Done);
+            assert_eq!(d.handle(ctx, &m).await, Handled::Done);
         }
     }
-    assert_eq!(inputs(&ctx).await.len(), 60);
+    assert_eq!(inputs(ctx).await.len(), 60);
+}
+
+#[tokio::test]
+async fn five_moves_for_sixty_waiting_changes() {
+    let (p, _, ctx, _answering) = answered().await;
+    let d = service();
+    sixty_waiting(&p, &ctx, &d, "ordinary").await;
     let mut backlog = Vec::new();
     for tip in 1..=5 {
         for n in 0..60 {
@@ -1594,4 +1598,88 @@ async fn a_main_change_still_needs_its_pass_after_a_cut() {
     play(&ctx, &first).await;
     assert!(saved().await.get("reviews_due").is_none());
     assert_eq!(saved().await["main"], MAIN);
+}
+
+#[tokio::test]
+async fn live_rules_during_sixty_reviews() {
+    for review in [false, true] {
+        let (p, _, ctx, _answering) = answered().await;
+        let d = service();
+        sixty_waiting(&p, &ctx, &d, "sensitive").await;
+        // A miss names both the policy revision and its rule in the decision.
+        let key = "doc.rules.rules";
+        revise(&p, "rules", key, |r| {
+            let mut rows = policy(19);
+            rows["rule"].as_array_mut().unwrap().truncate(1);
+            rows["rule"][0]["id"] = json!("before");
+            rows["rule"][0]["when"] = json!({"risk":["ordinary"]});
+            r["review"] = rows;
+        })
+        .await;
+        let old = ctx.hub.doc_get(key).await.unwrap().unwrap().revision.0;
+        let prior = decisions(&p, "escalate").len();
+        let (counting, calls) = altered::counted(&ctx);
+        let mut m = status(1000, MAIN);
+        m.env.about.as_mut().unwrap().pr = Some(200);
+        m.body["pr"] = json!(200);
+        inject(&p, &mut m);
+        // The first main read prepares the write. Task 31 has its rules
+        // in hand when its main read starts.
+        let gates: Vec<_> = (0..32)
+            .map(|_| p.hub.gate("get:doc.coordinator.main.demo"))
+            .collect();
+        let edit = async {
+            for (i, gate) in gates.into_iter().enumerate() {
+                gate.reached().await;
+                if i == 31 {
+                    revise(&p, "rules", key, |r| {
+                        if review {
+                            r["review"]["rule"][0]["id"] = json!("after");
+                        } else {
+                            r["builder"]["slots"]["host-a"] = json!(7);
+                        }
+                    })
+                    .await;
+                }
+                gate.open();
+            }
+        };
+        let pass = d.handle(&counting, &m);
+        tokio::pin!(pass);
+        tokio::select! {
+            result = &mut pass => panic!("pass ended before the edit: {result:?}"),
+            () = edit => {}
+        }
+        assert_eq!(pass.await, Handled::Done);
+        let new = ctx.hub.doc_get(key).await.unwrap().unwrap().revision.0;
+        let attempts = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| *c == "doc_get doc.coordinator.main.demo")
+            .count();
+        assert_eq!(attempts, 61 + usize::from(review));
+        let all = decisions(&p, "escalate");
+        let pass = &all[prior..];
+        assert_eq!(pass.len(), 60);
+        let mut issues = std::collections::BTreeSet::new();
+        for (i, decision) in pass.iter().enumerate() {
+            assert!(issues.insert(decision.env.about.as_ref().unwrap().issue.unwrap()));
+            let revision = if i < 30 || (!review && i == 30) {
+                old
+            } else {
+                new
+            };
+            let rule = if review && i >= 30 { "after" } else { "before" };
+            let reason = decision.body["reason"].as_str().unwrap();
+            assert!(
+                reason.starts_with(&format!("rules r{revision}:")),
+                "{reason}"
+            );
+            assert!(
+                reason.contains(&format!("policy r{revision}: no rule matches; {rule}:")),
+                "{reason}"
+            );
+        }
+    }
 }

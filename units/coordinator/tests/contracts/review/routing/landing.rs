@@ -1053,7 +1053,7 @@ async fn a_clean_review_that_the_stage_refuses_answers_no_finding() {
 }
 
 #[tokio::test]
-async fn no_request_goes_out_under_rules_that_changed_after_the_judgement() {
+async fn landing_rechecks_its_join_requirements_and_ignores_the_task_cap() {
     // The rules were judged before the queue is read and the step saved.
     let queue_read = |name: &str, _: &Value| name == "doc.lander.queue.demo";
     let step_saved = |_: &str, v: &Value| v["row"]["routing"]["land"]["state"] == "Asking";
@@ -1061,7 +1061,7 @@ async fn no_request_goes_out_under_rules_that_changed_after_the_judgement() {
         ("read", queue_read as fn(&str, &Value) -> bool),
         ("save", step_saved),
     ] {
-        for decided in [false, true] {
+        for (decided, blocks) in [(false, false), (true, false), (false, true), (true, true)] {
             if decided && point == "save" {
                 // A saved step is not saved again before its request.
                 continue;
@@ -1082,7 +1082,12 @@ async fn no_request_goes_out_under_rules_that_changed_after_the_judgement() {
                 Box::pin(async move {
                     let doc = rules.doc_get("doc.rules.rules").await.unwrap().unwrap();
                     let mut value = doc.value;
-                    value["tasks_in_hand"] = json!(9);
+                    if blocks {
+                        value["flow"] =
+                            json!([{"id":"test-first","steps":{"join":{"needs":["tested"]}}}]);
+                    } else {
+                        value["tasks_in_hand"] = json!(9);
+                    }
                     rules
                         .doc_update("doc.rules.rules", value, doc.revision)
                         .await
@@ -1090,10 +1095,14 @@ async fn no_request_goes_out_under_rules_that_changed_after_the_judgement() {
                 }),
             );
             let outcome = lands().handle(&raced, &m).await;
-            assert!(matches!(outcome, Handled::Stuck(_)), "{point} {decided}");
-            assert_eq!(asked(&p).len(), before, "{point} {decided}");
-            give(&ctx, &m).await;
-            assert!(!asked(&p).is_empty());
+            assert_eq!(outcome, Handled::Done, "{point} {decided} {blocks}");
+            if blocks {
+                assert_eq!(asked(&p).len(), before, "{point} {decided}");
+                assert_eq!(decisions(&p, "land").len(), usize::from(decided));
+            } else {
+                assert_eq!(decisions(&p, "land").len(), 1);
+                assert_eq!(standing(&ctx).await["routing"]["land"]["state"], "Queued");
+            }
             assert!(answering.findings().is_empty());
         }
     }
