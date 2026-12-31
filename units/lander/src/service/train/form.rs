@@ -85,12 +85,14 @@ impl Lander {
         let mut ordered: Vec<_> = asks.iter().collect();
         ordered.sort_by_key(|(ask, _)| places.get(&ask.request).copied().unwrap_or(usize::MAX));
         reviews.retain(|id| asks.iter().any(|(a, _)| a.request == id));
-        let queued: Vec<_> = ordered.iter().map(|(ask, _)| ask).collect();
-        let expand = async |lane: &mut Lane, reviews: &mut crate::journal::ReviewWait| {
+        let mut queued: Vec<_> = ordered.iter().map(|(ask, _)| ask).collect();
+        let expand = async |lane: &mut Lane,
+                            reviews: &mut crate::journal::ReviewWait,
+                            queued: &[&LandAsk]| {
             let ws = &lane.remotes.as_ref().context("no Git remotes")?.ws;
             let repo = &lane.repo;
             let renew = async || self.keep_lease(repo, r, s).await;
-            let mut scan = review::Scan::new(&mut lane.review_ancestry, &queued);
+            let mut scan = review::Scan::new(&mut lane.review_ancestry, queued);
             let failures = scan
                 .paths(&mut lane.merges, &renew, async |merge: &Merges| {
                     use crate::evidence::carry;
@@ -101,7 +103,7 @@ impl Lander {
                 .await?;
             reviews
                 .extend(
-                    &queued,
+                    queued,
                     &order,
                     &lane.gates,
                     &mut scan,
@@ -121,7 +123,28 @@ impl Lander {
             lane.review_ancestry.clear();
             BTreeMap::new()
         } else {
-            expand(lane, &mut reviews).await?
+            expand(lane, &mut reviews, &queued).await?
+        };
+        let mut removed = BTreeSet::new();
+        let mut finish = async |lane: &mut Lane,
+                                ask: &LandAsk,
+                                view: &mut View,
+                                judged: &Judged,
+                                end: End,
+                                why: &str,
+                                reviews: &mut crate::journal::ReviewWait| {
+            if !self.fresh_decision(lane, ask, view, judged).await? {
+                return Ok::<_, anyhow::Error>(false);
+            }
+            if let Some(batch) = lane.train.as_ref().expect("preview").live {
+                self.check_train_enabled(&lane.repo, batch)?;
+            }
+            if !self.terminal(r, s, ask, judged, end, why).await? {
+                return Ok(false);
+            }
+            removed.insert(ask.request.clone());
+            reviews.retain(|id| id != ask.request);
+            Ok(true)
         };
         let mut deferred = BTreeSet::new();
         let mut ready = Vec::new();
@@ -206,11 +229,9 @@ impl Lander {
             if let Some((end, why)) = judged.standing.end() {
                 ensure!(!lane.unread, "incomplete train history");
                 self.tell(ask, &judged.status(ask, *place)?).await?;
-                if self.fresh_decision(lane, ask, &mut view, &judged).await? {
-                    if let Some(batch) = lane.train.as_ref().expect("preview").live {
-                        self.check_train_enabled(&lane.repo, batch)?;
-                    }
-                    self.terminal(r, s, ask, &judged, end, &why).await?;
+                if finish(lane, ask, &mut view, &judged, end, &why, &mut reviews).await? {
+                    queued.retain(|a| a.request != ask.request);
+                    continue;
                 }
                 lane.train.as_mut().expect("preview").again = true;
                 return Ok(());
@@ -241,7 +262,7 @@ impl Lander {
             // No gate starts a review timer here. Exclude a waiting root
             // immediately, together with every ask that could carry it.
             if waiting && reviews.hold_before_gate(&ask.request) {
-                path_failures = expand(lane, &mut reviews).await?;
+                path_failures = expand(lane, &mut reviews, &queued).await?;
                 // Admission order can differ from ancestry. Re-form before
                 // sending any work if the closure reaches an earlier member.
                 if ready
@@ -327,12 +348,19 @@ impl Lander {
                     && !plan_only
                     && let Some(why) = self.set_aside_before(ask, &visit, &view).await?
                 {
-                    if self.fresh_decision(lane, ask, &mut view, &judged).await? {
-                        if let Some(batch) = lane.train.as_ref().expect("preview").live {
-                            self.check_train_enabled(&lane.repo, batch)?;
-                        }
-                        self.terminal(r, s, ask, &judged, isolate::FAILED, &why)
-                            .await?;
+                    if finish(
+                        lane,
+                        ask,
+                        &mut view,
+                        &judged,
+                        isolate::FAILED,
+                        &why,
+                        &mut reviews,
+                    )
+                    .await?
+                    {
+                        queued.retain(|a| a.request != ask.request);
+                        continue;
                     }
                     lane.train.as_mut().expect("preview").again = true;
                     return Ok(());
@@ -396,7 +424,7 @@ impl Lander {
                                 && active.is_none()
                                 && solo.is_none()
                                 && ready.is_empty()
-                                && asks.len() > limits.0
+                                && queued.len() > limits.0
                                 && waited.unwrap_or(0) < limits.1
                                 && crate::builds::changes_recipe(&train.paths[0])
                             {
@@ -498,6 +526,25 @@ impl Lander {
             statuses.push((ask, *place, judged));
         }
 
+        // A pinned member leaving changes the gate itself. Revisit the
+        // deferred suffix with a fresh snapshot after checking all pins.
+        if pinned_first && !removed.is_empty() {
+            lane.train.as_mut().expect("preview").again = true;
+            return Ok(());
+        }
+        let mut survivors;
+        let asks = if removed.is_empty() {
+            asks
+        } else {
+            survivors = asks.to_vec();
+            settle::compact(&mut survivors, &removed);
+            let positions: BTreeMap<_, _> =
+                survivors.iter().map(|(a, p)| (&a.request, *p)).collect();
+            for (ask, place, _) in &mut statuses {
+                *place = positions[&ask.request];
+            }
+            survivors.as_slice()
+        };
         let train = lane.train.as_mut().expect("preview");
         let parked =
             solo.and_then(|edit| edit.select(train, &mut ready, &mut plans, &mut candidates));
@@ -675,7 +722,7 @@ impl Lander {
                 "main moved during train formation"
             );
         }
-        // New asks may follow the snapshot. Every original ask must still
+        // New asks may follow the snapshot. Every surviving ask must still
         // occupy its original queue position, regardless of admission order.
         let mut slot = r.slot.lock().await;
         let journal = self.journal(&mut slot, &lane.repo, &s.figures).await?;
@@ -719,6 +766,7 @@ impl Lander {
                     // Keep the previous admissions in place across every look,
                     // including looks where none of them can stage yet.
                     let mut held = order.clone();
+                    held.retain(|m| !removed.contains(&m.request));
                     held.extend(
                         ready
                             .into_iter()

@@ -103,8 +103,29 @@ impl Trees {
         if merges.is_empty() {
             return Ok(());
         }
-        let mainline = self.scan(&["rev-list", "--first-parent", &tip]).await?;
-        let mainline: BTreeSet<_> = mainline.lines().collect();
+        let wanted = merges
+            .lines()
+            .flat_map(|line| line.split_whitespace().skip(2))
+            .collect::<BTreeSet<_>>();
+        let out = self
+            .git
+            .stoppable_output(
+                &self.checkout,
+                ["--no-replace-objects", "rev-list", "--first-parent", &tip],
+                None,
+                Some(crate::child::Prefix::MatchingLines(&wanted)),
+            )
+            .await?;
+        let mainline: BTreeSet<_> = std::str::from_utf8(&out.stdout)?.lines().collect();
+        // Closing the pipe after the last match can interrupt rev-list.
+        use std::os::unix::process::ExitStatusExt as _;
+        ensure!(
+            out.status.success()
+                || (out.status.signal() == Some(libc::SIGPIPE) && mainline == wanted),
+            "Git main history failed ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
         let limit = Limits::read(&self.git.stop.env).count(&MERGE_LOST_LINES);
         for line in merges.lines() {
             let parents: Vec<_> = line.split_whitespace().collect();
@@ -717,5 +738,34 @@ mod tests {
             lost_lines(&edits("@@ -2 +1,0 @@\n"), &to_base, &branch),
             (0, None)
         );
+    }
+
+    #[tokio::test]
+    async fn a_long_main_still_checks_the_merge_and_reports_walk_failures() {
+        let tip = "a".repeat(40);
+        let parent = "b".repeat(40);
+        let merge = "c".repeat(40);
+        let branch = "d".repeat(40);
+        let history = format!("{tip}\n").repeat(204_601) + &format!("{parent}\n");
+        for (status, output) in [(0, history.as_str()), (1, "")] {
+            let f = crate::scripted::fixture();
+            f.script.expect(&[
+                ("rev-list --first-parent --merges", 0, &merge),
+                ("ls-remote", 0, &format!("{tip}\trefs/heads/main\n")),
+                ("fetch", 0, ""),
+                (
+                    "rev-list --merges",
+                    0,
+                    &format!("{merge} {branch} {parent}\n"),
+                ),
+                ("rev-list --first-parent", status, output),
+            ]);
+            if status == 0 {
+                f.script.expect(&[("diff-tree", 0, "")]);
+            }
+            let remarks = f.trees.check_merge_loss(&merge, &branch, "").await.unwrap();
+            assert_eq!(remarks.is_empty(), status == 0, "{remarks:?}");
+            f.script.done();
+        }
     }
 }

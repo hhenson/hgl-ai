@@ -67,7 +67,7 @@ pub struct Tuning {
     pub triage_retry_seconds: usize,
     /// Paths of one task in hand that a request for more work names, at most.
     pub refill_files: usize,
-    /// Seconds from one look at the accounts' state to the next, at least.
+    /// Seconds between retries of failed watches and between looks at the accounts' state.
     pub accounts_look_seconds: usize,
     /// Seconds that an implementor's note may still wait for its account. Where the
     /// stated end is further off, the worker goes to another account.

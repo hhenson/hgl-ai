@@ -218,9 +218,9 @@ impl Lander {
         let timed = asked.as_ref().is_ok_and(|a| a.moved.is_some());
         let (view, task) = self.read_change(lane, s, ask, issues, timed).await?;
         let said = asked.as_ref().map_err(String::as_str);
-        let mut judged = self
-            .judge(lane, s, ask, said, (&view, task), path_failure)
-            .await?;
+        // Leave stack space for dispatch in the same round.
+        let mut judged =
+            Box::pin(self.judge(lane, s, ask, said, (&view, task), path_failure)).await?;
         judged.batch = Some(lane.batch);
         Ok((asked, view, judged))
     }
@@ -323,6 +323,7 @@ impl Lander {
         Ok(true)
     }
 
+    /// True only when this decision removed the exact queue entry.
     pub(super) async fn terminal(
         &self,
         r: &Repo,
@@ -331,7 +332,7 @@ impl Lander {
         judged: &Judged,
         end: End,
         why: &str,
-    ) -> Result<Next> {
+    ) -> Result<bool> {
         let mut body = refused(ask, end, why, judged.main.as_deref());
         let lacked = judged.standing.lacked();
         if !lacked.is_empty() {
@@ -571,7 +572,8 @@ impl Lander {
             return Ok(Next::Waits);
         }
         if let Some((end, why)) = end {
-            return self.terminal(r, s, ask, &judged, end, &why).await;
+            self.terminal(r, s, ask, &judged, end, &why).await?;
+            return Ok(Next::Again);
         }
         self.land(lane, r, s, ask, asked, &view, judged, body, place)
             .await
