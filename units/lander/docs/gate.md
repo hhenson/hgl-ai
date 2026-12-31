@@ -92,7 +92,7 @@ alone, and of two asks for one unit the landing of the first asks for the gate o
 again. **Raise it only once each builder host has a `tree` with #4867**: an older one refuses
 such a base, and the gate is not run.
 
-- **One change depends on another** if the landing of that would void its gate, by the rule above
+- **One change depends on another** if the landing of that would void its gate, by [the rule above](gates-ahead.md#gates-ahead)
   (`voided_by` in `src/past.rs`, the one test of it).
 - **The base** is the `main` of now with those under the ask merged in the order of landing: the
   ones that it depends on, and the ones that these do. Only an ask that has its pass or lacks

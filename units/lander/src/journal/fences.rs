@@ -1,49 +1,5 @@
 use super::*;
 
-impl Dropped {
-    /// What this row makes of the document that it moves to. Only of the same ask can one be
-    /// a more complete version of the other.
-    pub(super) fn beside(&self, old: &Value, repo: &str) -> Beside {
-        let Some(known) = Self::known(old, repo, &self.by) else {
-            let mut new = self.clone();
-            // The ask is damaged there. The answer can be all the same, and a part of one
-            // still shows that this was a `set-aside`.
-            if old["by"] == self.by
-                && says(&old["aside"]) > self.says()
-                && !names_another(&old["ask"], &json!(self.ask))
-                && !self
-                    .aside
-                    .as_ref()
-                    .is_some_and(|own| contradicts(&old["aside"], own))
-            {
-                new.aside = Some(old["aside"].clone());
-            }
-            return Beside::Less(json!(new));
-        };
-        if known == *self {
-            return Beside::Enough;
-        }
-        if known.ask != self.ask {
-            return Beside::Other;
-        }
-        if let (Some(old), Some(own)) = (&known.aside, &self.aside)
-            && contradicts(old, own)
-        {
-            return Beside::Other;
-        }
-        match (&known.confirmed, &self.confirmed) {
-            (Some(old), Some(own)) if old != own => Beside::Other,
-            // The stronger answer and its confirmation can be split
-            // between the two copies in either direction.
-            (Some(_), None) if known.says() < self.says() => Beside::Other,
-            (None, Some(_)) if known.says() > self.says() => Beside::Other,
-            (Some(_), None) => Beside::Enough,
-            _ if known.says() > self.says() => Beside::Enough,
-            _ => Beside::Less(json!(self)),
-        }
-    }
-}
-
 /// A head whose entry an operator dropped (#3384). A request that was sent
 /// before the drop can still come: the coordinator's count no more, until the
 /// branch has left the head and is pushed to it again after this EVT place.
@@ -63,6 +19,15 @@ pub(super) struct Fence {
     /// A landing ended it. The document stays: see [Journal::end_fences].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) ended: bool,
+}
+
+impl Fence {
+    pub(super) fn end(&self) -> Self {
+        Self {
+            ended: true,
+            ..self.clone()
+        }
+    }
 }
 
 /// The document of a spent REQ place.

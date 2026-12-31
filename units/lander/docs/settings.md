@@ -1,5 +1,3 @@
-# Settings
-
 ### Settings
 
 `[lander]` in the host's settings file:

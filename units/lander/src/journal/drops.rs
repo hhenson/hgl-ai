@@ -35,6 +35,48 @@ impl Dropped {
     pub(super) fn says(&self) -> u8 {
         self.aside.as_ref().map_or(0, says)
     }
+
+    /// What this row makes of the document that it moves to. Only of the same ask can one be
+    /// a more complete version of the other.
+    pub(super) fn beside(&self, old: &Value, repo: &str) -> Beside {
+        let Some(known) = Self::known(old, repo, &self.by) else {
+            let mut new = self.clone();
+            // The ask is damaged there. The answer can be all the same, and a part of one
+            // still shows that this was a `set-aside`.
+            if old["by"] == self.by
+                && says(&old["aside"]) > self.says()
+                && !names_another(&old["ask"], &json!(self.ask))
+                && !self
+                    .aside
+                    .as_ref()
+                    .is_some_and(|own| contradicts(&old["aside"], own))
+            {
+                new.aside = Some(old["aside"].clone());
+            }
+            return Beside::Less(json!(new));
+        };
+        if known == *self {
+            return Beside::Enough;
+        }
+        if known.ask != self.ask {
+            return Beside::Other;
+        }
+        if let (Some(old), Some(own)) = (&known.aside, &self.aside)
+            && contradicts(old, own)
+        {
+            return Beside::Other;
+        }
+        match (&known.confirmed, &self.confirmed) {
+            (Some(old), Some(own)) if old != own => Beside::Other,
+            // The stronger answer and its confirmation can be split
+            // between the two copies in either direction.
+            (Some(_), None) if known.says() < self.says() => Beside::Other,
+            (None, Some(_)) if known.says() > self.says() => Beside::Other,
+            (Some(_), None) => Beside::Enough,
+            _ if known.says() > self.says() => Beside::Enough,
+            _ => Beside::Less(json!(self)),
+        }
+    }
 }
 
 /// How much this says of what a `set-aside` answered: nothing, a part, or all.
@@ -119,15 +161,6 @@ pub(super) fn nonce_request(nonce: &str) -> Option<&str> {
     nonce.split_once('-').map(|(_, request)| request)
 }
 
-impl Fence {
-    pub(super) fn end(&self) -> Self {
-        Self {
-            ended: true,
-            ..self.clone()
-        }
-    }
-}
-
 impl Journal {
     /// What the override `by` dropped or set aside, and what that left, read
     /// without the lease.
@@ -164,6 +197,18 @@ impl Journal {
             && attempt["ask"]["request"] == by
             && (attempt["state"] == "Dispatched" || attempt["state"] == "Landed");
         Ok(open.then_some(None))
+    }
+
+    /// Keep how the override `by` ended. Those that the kit has recorded go.
+    pub(super) async fn end(&self, kept: &mut Kept, by: &str, ended: Ended) -> Result<()> {
+        for id in self.kept.ends.keys() {
+            let record = format!("doc.lander.override.{id}");
+            if self.hub.doc_get(&record).await?.is_some() {
+                kept.ends.remove(id);
+            }
+        }
+        kept.ends.insert(by.into(), ended);
+        Ok(())
     }
 
     /// Whether this ask was refused, where neither the queue nor a [Spent] document knows it:

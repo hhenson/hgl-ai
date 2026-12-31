@@ -1,5 +1,3 @@
-# Attempt
-
 ### Attempt
 
 - **Places.** The attempt binds every event kind that the judge reads, the rules,

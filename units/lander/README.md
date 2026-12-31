@@ -101,7 +101,7 @@ One loop for each repository of the landing settings, beside the kit's service:
    its ask has left, and each without a record is stopped before the new visit is saved (#5798).
    A failure stops such builds of its own entry, visit and, on asks ahead, base in the same way.
    Manual retries and committed results stand.
-5. **Land.** Have the forge read the risk again (below), check the evidence,
+5. **Land.** Have the forge read the risk again ([below](docs/review.md#risk)), check the evidence,
    save the attempt, check again, push `main`
    and the mark together, publish `evt.lander.landed`, clear the entry, delete
    the staged ref on the second host and bring its `main` up. The landing does not wait
@@ -291,4 +291,5 @@ One subject, one page. A change edits the page of its subject.
 - [Shared trains](docs/trains.md)
 - [Compiling ahead](docs/trains-compile.md)
 - [A red train](docs/trains-red.md)
-- <a id="an-attempt-that-holds-up-the-others"></a>[Overrides, attempts and merge events that hold up others](docs/ways-out.md)
+- <a id="an-attempt-that-holds-up-the-others"></a>[Overrides, attempts and merge events that hold up others](docs/ways-out.md),
+  with [an attempt that holds up the others](docs/ways-out.md#an-attempt-that-holds-up-the-others)

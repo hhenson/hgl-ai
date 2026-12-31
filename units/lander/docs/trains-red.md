@@ -1,5 +1,3 @@
-# A red train
-
 ##### A red train
 
 One search for a repository with units (#6557) and one without (#6624), which is one unit that

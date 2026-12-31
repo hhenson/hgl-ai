@@ -1,12 +1,10 @@
-# Compiling ahead
-
 #### Compiling ahead
 
 Off unless the repository has its own table. First roll out Builder with
 kept compilation, full gate admission and pack release, Tester with
 recovery of admitted runs, and the Forge receiver that verifies kept
-gate evidence. Then roll out Lander on every holder. Use the shared train
-setup above, including the receiver setting for unit trains. Drain ordinary
+gate evidence. Then roll out Lander on every holder. Use the [shared train
+setup above](trains.md#shared-trains-6010), including the receiver setting for unit trains. Drain ordinary
 gates before enabling this on a repository. For example, with `demo` in
 `train_repositories`:
 
@@ -49,5 +47,5 @@ Invalid requests and repeated refusals appear on line 5 and in health.
 The full gate
 tests the kept tip and requires a release verdict for each target. An
 admission remains valid after the reservation expires. Failed tests use
-the existing red train search below. For rollback, drain with the train
-procedure above before removing the table or reverting the readers.
+the existing [red train search below](trains-red.md#a-red-train). For rollback, drain with the [train
+procedure above](trains.md#shared-trains-6010) before removing the table or reverting the readers.

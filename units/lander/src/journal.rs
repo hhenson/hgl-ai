@@ -1337,17 +1337,6 @@ impl Journal {
         let own = |r: &&Record| r.outstanding() && r.over.is_some();
         self.record().filter(own).map(|r| r.ask.request.as_str())
     }
-    /// Keep how the override `by` ended. Those that the kit has recorded go.
-    async fn end(&self, kept: &mut Kept, by: &str, ended: Ended) -> Result<()> {
-        for id in self.kept.ends.keys() {
-            let record = format!("doc.lander.override.{id}");
-            if self.hub.doc_get(&record).await?.is_some() {
-                kept.ends.remove(id);
-            }
-        }
-        kept.ends.insert(by.into(), ended);
-        Ok(())
-    }
     /// The first attempts, and what became of each.
     pub fn counted(&self) -> &Counted {
         &self.kept.counted

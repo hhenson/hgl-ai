@@ -1,5 +1,3 @@
-# A followed repository
-
 ### A followed repository
 
 `followed = true` of a repository in the landing settings (#3109, #3111) says that another
