@@ -282,8 +282,9 @@ fn refusal(result: &Value, address: Option<&str>, codes: &[String]) -> String {
 
 // Only the challenge and the checked reason of a failed login reach the terminal.
 // Ignore stderr and never include a raw request, result or pasted input in an error
-// or a durable record. Each step of a failed login's end has `limit`: the account's
-// lock is held until then.
+// or a durable record. Each step after the result, also of a sign-in, or after a
+// cancelled paste has `limit`: the account's lock is held until then. What waits for the
+// person has none.
 fn interact(cmd: Cmd, account: &str, pasted: bool, limit: Duration) -> Result<()> {
     let mut child = cmd
         .command()
@@ -364,24 +365,22 @@ fn interact(cmd: Cmd, account: &str, pasted: bool, limit: Duration) -> Result<()
         ensure!(signed_in || failed(&result), REFUSED);
         // No code is wanted any more. The result is the last line.
         drop(child.stdin.take());
-        let more = if signed_in {
-            line(&mut reader, |_| Ok(()))?
-        } else {
-            line(&mut reader, within(limit))?
-        };
+        let more = line(&mut reader, within(limit))?;
         ensure!(more.is_none(), REFUSED);
         Ok((!signed_in).then(|| refusal(&result, issued.as_deref(), &codes)))
     })();
     if r.is_err() {
         let _ = child.kill();
     }
-    if let Ok(Some(refusal)) = &r {
+    let status = exit(&mut child, limit);
+    // Why the login failed says more than how its adaptor ended.
+    let refusal = r?;
+    let status = status?;
+    if let Some(refusal) = refusal {
         // The contract gives a reason with exit 1 alone.
-        ensure!(exit(&mut child, limit)?.code() == Some(1), REFUSED);
+        ensure!(status.code() == Some(1), REFUSED);
         bail!("{refusal}");
     }
-    let status = child.wait()?;
-    r?;
     ensure!(status.success(), "adaptor failed");
     Ok(())
 }
@@ -728,3 +727,5 @@ mod tests {
         }
     }
 }
+
+crate::integration_items!("src_login.rs");
