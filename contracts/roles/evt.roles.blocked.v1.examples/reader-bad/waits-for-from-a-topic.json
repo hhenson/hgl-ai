@@ -1,0 +1,31 @@
+{
+  "env": {
+    "id": "evt-0029-7c1e",
+    "kind": "evt.roles.blocked",
+    "v": 1,
+    "time": "20261231T083400Z",
+    "sender": "bridge.host-a",
+    "about": {
+      "repo": "demo",
+      "issue": 12
+    },
+    "seat_parts": {
+      "kind": "topic",
+      "name": "designer",
+      "repo": "demo",
+      "issue": 12
+    },
+    "role": "designer"
+  },
+  "body": {
+    "text": "[claude] Contract read of demo#12: one edit, after demo#41.\n",
+    "waits_for": [
+      {
+        "issue": {
+          "repo": "demo",
+          "issue": 41
+        }
+      }
+    ]
+  }
+}

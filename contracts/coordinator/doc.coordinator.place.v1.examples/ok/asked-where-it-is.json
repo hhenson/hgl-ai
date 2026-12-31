@@ -1,0 +1,26 @@
+{
+  "seat": "architect",
+  "role": "architect",
+  "number": 3,
+  "place": {
+    "account": "codex-b",
+    "model": "model-b",
+    "host": "host-b"
+  },
+  "cause": "asked",
+  "reason": "finish the comparison on codex-b",
+  "since": "20261231T110000Z",
+  "rules": 41,
+  "from": {
+    "account": "claude-b",
+    "model": "model-a",
+    "effort": "high",
+    "host": "host-a"
+  },
+  "asked": {
+    "request": "req-move-0002",
+    "at": "20261231T113000Z",
+    "reason": "finish the comparison on codex-b"
+  },
+  "request": "req-move-0002"
+}

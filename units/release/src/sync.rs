@@ -336,6 +336,51 @@ pub enum Since {
     Stopped,
 }
 
+/// How far [`follow`] came.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Past {
+    /// The forge was read.
+    Look,
+    /// GitHub's `main` is in the copy, and is another one.
+    Take,
+    /// The forge's `main` holds no commit of its own.
+    Own,
+}
+
+/// Move the forge's `main` of a repository that changes on GitHub first forward to GitHub's, and
+/// say where it is then. [`Foreign`]: it holds a commit that GitHub's lacks, and stays.
+pub async fn follow(
+    forge: &dyn Forge,
+    github: &dyn Github,
+    repo: &str,
+    past: &mut (dyn FnMut(Past) + Send),
+) -> Result<String> {
+    let look = async || {
+        let seen = forge.look(repo).await;
+        anyhow::Ok(seen.context("the forge cannot be read")?.main)
+    };
+    let from = look().await?;
+    past(Past::Look);
+    let main = github.take_main(repo).await?;
+    if from == main {
+        return Ok(main);
+    }
+    past(Past::Take);
+    if let Some(own) = forge.beyond(repo, &from, &main).await?.first() {
+        let (commit, at) = (own.commit.clone(), own.at);
+        return Err(Foreign { commit, at }.into());
+    }
+    past(Past::Own);
+    let pushed = forge.push_main(repo, &main, &from).await;
+    // The answer to a push can be lost: what counts is what is there.
+    let there = look().await?;
+    if there != main {
+        pushed.context("the forge did not take main")?;
+        return Err(anyhow!("the forge's main is at {there}, not at {main}"));
+    }
+    Ok(main)
+}
+
 pub struct Syncer {
     hub: Arc<dyn Hub>,
     list: Arc<List>,
@@ -687,34 +732,21 @@ impl Syncer {
 
     /// The forge's `main` forward to GitHub's.
     async fn to_forge(&self, repo: &str, now: &mut Try) -> Result<String> {
-        let (forge, github) = (self.forge.as_ref(), self.github.as_ref());
-        let look = async || {
-            let seen = forge.look(repo).await;
-            anyhow::Ok(seen.context("the forge cannot be read")?.main)
+        let mut past = |past| match past {
+            Past::Look => {
+                now.done();
+                now.goes_to(act::READ_GITHUB, checks::TAKE);
+            }
+            Past::Take => {
+                now.done();
+                now.goes_to(act::PUSH_FORGE, checks::PUSH);
+            }
+            Past::Own => {
+                now.way.past.extend(["read-both", "foreign"]);
+                now.goes_to(act::PUSH_FORGE, &["push"]);
+            }
         };
-        let from = look().await?;
-        now.done();
-        now.goes_to(act::READ_GITHUB, checks::TAKE);
-        let main = github.take_main(repo).await?;
-        if from == main {
-            return Ok(main);
-        }
-        now.done();
-        now.goes_to(act::PUSH_FORGE, checks::PUSH);
-        if let Some(own) = forge.beyond(repo, &from, &main).await?.first() {
-            let (commit, at) = (own.commit.clone(), own.at);
-            return Err(Foreign { commit, at }.into());
-        }
-        now.way.past.extend(["read-both", "foreign"]);
-        now.goes_to(act::PUSH_FORGE, &["push"]);
-        let pushed = forge.push_main(repo, &main, &from).await;
-        // The answer to a push can be lost: what counts is what is there.
-        let there = look().await?;
-        if there != main {
-            pushed.context("the forge did not take main")?;
-            return Err(anyhow!("the forge's main is at {there}, not at {main}"));
-        }
-        Ok(main)
+        follow(self.forge.as_ref(), self.github.as_ref(), repo, &mut past).await
     }
 
     /// File the one issue for a commit that only the side has which is brought up. The

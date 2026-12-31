@@ -6,14 +6,15 @@
 //! where one is needed (hgl-ai#4354), one alert for each stop (hgl-ai#4564), the operator's
 //! ways past one (hgl-ai#4783, hgl-ai#4985, hgl-ai#5029), and the intake of what the public opens on GitHub
 //! (hgl-ai#4359). Once a release may go out it tags the cut, makes the release page where the list
-//! has one, and waits for the workflows that publish (hgl-ai#4355). It does not check yet what
-//! came out.
+//! has one, and waits for the workflows that publish (hgl-ai#4355). Then it checks what came out,
+//! merges the tap's pull request, tags the forge and says that the release is out (hgl-ai#4356).
 pub mod ask;
 pub mod assets;
 pub mod command;
 pub mod cut;
 pub mod figures;
 pub mod forge;
+pub mod formula;
 pub mod git;
 pub mod github;
 pub mod installed;
@@ -23,6 +24,7 @@ pub mod list;
 pub mod plan;
 pub mod prepare;
 pub mod proof;
+pub mod published;
 pub mod redact;
 pub mod reviews;
 pub mod revoked;
@@ -33,6 +35,7 @@ pub mod sources;
 pub mod status;
 pub mod stops;
 pub mod sync;
+pub mod tap;
 mod versions;
 pub mod waits;
 pub mod way;

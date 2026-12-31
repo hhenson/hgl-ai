@@ -10,6 +10,7 @@ mod pins;
 mod program;
 pub(crate) mod programs;
 pub(crate) mod single_user;
+mod tuning;
 use crate::{
     files,
     managed::Managed,
@@ -92,6 +93,13 @@ pub struct Stage {
     build_home: Option<build_home::BuildHome>,
     /// The volumes that the bridge reports.
     load: Option<load::Load>,
+    /// The figures of the bridge.
+    bridge: Option<tuning::Bridge>,
+}
+/// The tables of the host file that a stage gives anew.
+struct Tables {
+    load: Option<toml::Value>,
+    tuning: Option<toml::Value>,
 }
 /// Figures of the host that the owner can stage. Each command reads those in force. All but
 /// the first are written only where staged, so that an installer from before them reads the
@@ -623,13 +631,13 @@ impl Program {
 
 impl Stage {
     // The plan applies these inputs to a fresh home. Stage keeps any existing
-    // figures that the new table does not name. `bridge` is that table of the host file.
+    // figures that the new table does not name. `tables` is the host file.
     fn configure(
         &self,
         role: Role,
         settings: &mut Settings,
-        bridge: Option<&toml::Value>,
-    ) -> Result<Option<toml::Value>> {
+        tables: &toml::Table,
+    ) -> Result<Tables> {
         if let Some(limits) = self.limits {
             settings.limits = limits.over(settings.limits, role)?;
         }
@@ -646,13 +654,37 @@ impl Stage {
                 );
             }
         }
-        self.load.as_ref().map(|l| l.table(bridge)).transpose()
+        let bridge = tables.get("bridge");
+        let new = self.bridge.as_ref().map(|b| b.over(bridge)).transpose()?;
+        let (tuning, set) = new.unzip();
+        // The volumes go by the figures that this stage leaves.
+        let most = || -> Result<u32> {
+            let set = set.map_or_else(|| tuning::of(bridge), Ok)?;
+            Ok(set.load_volumes)
+        };
+        let load = self.load.as_ref();
+        let load = load.map(|l| l.table(most()?)).transpose()?;
+        if load.is_none()
+            && self.bridge.as_ref().is_some_and(|b| b.sets_volumes())
+            // The bridge takes an empty table for no volumes, and refuses any other without them.
+            && let Some(now) = tables.get("load")
+            && !now.as_table().is_some_and(toml::Table::is_empty)
+        {
+            let now: load::Load = now
+                .clone()
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("invalid [load] in the host file"))?;
+            now.table(most()?).context(
+                "this stage would leave the host with too long a [load]: give a shorter one too",
+            )?;
+        }
+        Ok(Tables { load, tuning })
     }
 
     fn fresh_inputs(&self, role: Role) -> Result<()> {
         role.inputs(self)?;
         self.check_endpoint()?;
-        self.configure(role, &mut Settings::default(), None)?;
+        self.configure(role, &mut Settings::default(), &toml::Table::new())?;
         launch::manifest_inputs(&self.manifests)
     }
 
@@ -1207,6 +1239,7 @@ impl Host {
                 || s.limits.is_some_and(Figures::any)
                 || s.build_home.as_ref().is_some_and(|b| !b.is_default())
                 || s.load.is_some()
+                || s.bridge.is_some()
                 || s.intermittent_hosts.is_some(),
             "no reviewed programs, manifests or install settings"
         );
@@ -1253,9 +1286,18 @@ impl Host {
             crate::doctor::landing(&policy, &self.home)?;
             settings.landing = Some(policy);
         }
-        let load = s.configure(self.role, &mut settings, self.tables.get("bridge"))?;
-        if let Some(load) = load {
+        let new = s.configure(self.role, &mut settings, &self.tables)?;
+        if let Some(load) = new.load {
             self.tables.insert("load".into(), load);
+        }
+        if let Some(tuning) = new.tuning {
+            let bridge = self
+                .tables
+                .entry("bridge".to_owned())
+                .or_insert_with(|| toml::Table::new().into())
+                .as_table_mut()
+                .context("invalid bridge settings")?;
+            bridge.insert("tuning".into(), tuning);
         }
         if let Some(worker) = s.worker.clone() {
             ensure!(
@@ -1634,6 +1676,10 @@ impl Host {
         if let Some(load) = &s.load {
             let shown = load.shown();
             report!("load.volumes: {shown}. The bridge takes them at its next sample");
+        }
+        if let Some(bridge) = &s.bridge {
+            let shown = bridge.shown();
+            report!("bridge.tuning: {shown}. The bridge takes them at its next beat");
         }
         // The operator can add a tool later, so a missing one refuses nothing.
         if builds {

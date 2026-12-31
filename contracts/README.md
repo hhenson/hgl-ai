@@ -569,6 +569,146 @@ own checks. For rollback, remove those
 land steps through the rules first, then disable v5 writes. Retain v5
 readers while saved attempts or reachable marks can still name v5.
 
+## The places of a standing role
+
+A standing role has an ordered list of places, each an account with a model and an
+effort: its row in `doc.rules` `seat`, whose own account is the first, and then the row's
+`then`. One mechanism serves every role with a v3 row and every provider. The deputy has
+no row: its menu in `deputy` has its accounts in order already.
+
+| Contract | What it says |
+| --- | --- |
+| `doc.rules.v2` | `seat[].then`, the list, and `standing`, the two margins |
+| `doc.coordinator.place.v1` | Where the role serves now, why and since when, its pin and its wait |
+| `evt.coordinator.place.v1` | The role moved, waits, or serves again |
+| `note.place.v1` | The same to the controller, for every role but its own |
+| `req.coordinator.move.v1` | The controller asks for a move |
+| `override.coordinator.v3` | The operator's `pin-seat` and `release-seat`, recorded with a reason |
+
+**Who decides.** The coordinator, by rule and with no model, as for workers. It does not
+need the controller's account, so it moves the controller too. A move never writes
+`doc.rules`. The first document names the row's own place, with number 1 and the cause
+`start`, whatever room it has. Leaving it is a move like any other.
+
+**Room.** A place has room by what `doc.coordinator.accounts` is decided by: the login is
+signed in, no hold on the account or its host and no reservation bars it, a limit of
+workers has space, and no window is at its stop or spent. The role's own place in a limit
+does not count against it. A reading that is missing or too old (`unread`) is no room to
+go to, and no reason to leave.
+
+**Holds.** `dispatch_hold` says whom a hold stops, as today. For room only two count, and
+only where they stop this role: a hold on the account, and one on its host. A hold on a
+host in v2's form (`host` without `covers`) spares the controller, so it takes no room
+from it, and one that lists `seats` is a hold on those seats. A restart hold never counts.
+A hold on the fleet, the role, the seat or a task does not count either. What does not
+count moves nothing and is no wait of the document: no event and no note.
+
+**When it leaves.** What is left of a window is a share of its stop (`standing`). With
+`leave_pct` or less left in a window the role leaves its place, for the first in the list
+that has room and more than that left in every window. If there is none, it serves on up
+to the stop. Where its place has no room it leaves at once, for the same one, and if there
+is none, for the first place with room, however little is left there. It waits only where
+no place has room.
+
+**When it goes back.** Once an earlier place has room and at least `return_pct` left in
+every window, the first such. Between the margins nothing moves, so it does not swing. A
+place that the controller asked for is kept until the role leaves it by rule. That is so
+too where the role was there already: the document then has the cause `asked`, the
+`request` and `asked`, with the same `number` and no event. An ask for a place with no
+room, or with `leave_pct` or less left in a window, is refused.
+
+**Between turns.** The document names the place of the next turn. A turn that runs ends
+where it started, and no bridge starts another before that end is on record. A note is
+addressed to the role's name, so one that waits is taken at the new place, once.
+
+**What moves with it.** The handover of `design/v3/2-architecture.md`, one topic at a
+time, each when its next note comes. For the same model on another account the session is
+kept, where the runtime is proven to carry it. For another model or runtime the topic
+starts from its bundle, at the level that the adaptor accepts. Another effort alone is no
+handover.
+
+**A pin** holds the role at one place of its list, with room or without. Rules and the
+controller's asks do not move it, but it follows the account to another host. It ends by
+`release-seat`, or when the row loses the place, and then the rule chooses again. Where the
+role is there already, the pin sets the cause `pin` with its reason and `request`, with the
+same `number` and no event. A release names the document's revision, so a late one cannot
+end a newer pin. It changes none of the three unless the role then moves. Each pin
+and release stays in `taken`, with the pin that it ended, until its override record is
+stored. So when asked again it is answered done with the same record, also where another
+pin came in between.
+
+**No place has room.** The role waits and says so once, with the place that has room first
+and its time where one is known. Once a place gets room it goes there. If that is where
+it was, it serves again with no move, and the document keeps that wait in `waited` until
+the next move or wait.
+
+**The rules change.** A place is named by its account and model. If the row no longer has
+the one that serves, the role leaves it as one without room (`rules`), and if no place has
+room it goes to the first of the list and waits there. If the row still has it, the
+coordinator writes the copy in the document again where it differs:
+
+- Another effort: the same `number` and no event. It holds from the next turn.
+- Another host of the account: a move to the same account and model with the next `number`
+  and the cause `rules`, since another bridge takes over. A pin or an ask stays.
+
+**Order.** The coordinator writes the document, then publishes the event, then sends the
+note. Both are made from the document. `untold` in it names what may not be out yet: the
+move, the wait or the end of a wait. The write that makes one puts it there, and it is
+taken off once its event and note are out. Until the list is gone nothing else is written
+there. After a restart the coordinator looks up by their ids only those that it names, and
+publishes what is missing. So a move that the hub no longer keeps is not told again.
+
+A move to a place with no room is one write, with the move and `waits`. No turn starts
+there, also while the two are still to be told or the coordinator is away.
+
+**Cause.** It is what made this move, or this write in place. A pin or an ask counts only
+for the write that took it, not while it only stands. Where several made one move, the
+first counts: `pin`, `asked`, `rules`, `spent`, `stop`, `closed`, `margin`, `back`. A move
+that only follows the account to another host is always `rules`. A role that was asked to
+stay, waits there and then goes elsewhere has moved for what its place lacked.
+
+The examples follow one architect with three places: `standing-second-provider` in
+`doc.rules.v2`, then `moved-same-provider`, `moved-second-provider`, `all-full`,
+`room-again` and `back` in the document and the event. `pinned`, `asked` and
+`host-changed` start from its first place. In `least-left` only that one has room, with
+less than the margin. `pinned-host-changed` follows `pinned`. In `wait-ended-by-move` a
+designer's wait ends by a move.
+
+**Rollout.** A reader that knows neither `then` nor the document stays at the row's own
+account. Before a row gets a `then`, the rules unit must check it, the bridges must read
+the document, and the coordinator must write it (hgl-ai#7216).
+
+## What a blocked task waits for
+
+`evt.roles.blocked.v1` may name it in `waits_for`, and the coordinator keeps it in
+`doc.coordinator.waiting.v1`, with `since` and who said it (hgl-ai#7239). Each entry is an
+object with one key, its kind. One of each:
+
+```json
+[
+  {"issue": {"repo": "demo", "issue": 41}},
+  {"thread": "q-0a1b2c3d"},
+  {"operator": "Sign the build account in on host-b."}
+]
+```
+
+- The kinds are an open list, held by the key, since the value of each kind has its own
+  form. No `oneOf` names them: that would close the list. A later kind is a new optional
+  property. `open-list` of `checks contracts` reads strings only, so this list is the
+  author's and the reviewer's.
+- A reader keeps an entry of a kind that it does not know, shows it as "other" and never
+  counts it as over. Such a task does not wake by itself. An assign still starts it.
+- `waits_for` counts only in the `blocked` of a worker (`env.seat_parts.kind` is `worker`).
+  From a control seat or its topic, as with a designer's edits or an architect's objection,
+  it is passed over and makes no wait (reader check).
+- The operator can give a wait too, by a `req.coordinator.override` (hgl-ai#7240). Then
+  `said` names no event and no worker.
+- `since` is the time at which the hub took the event or that request, as a wait is a
+  duration.
+- An issue is over when its change has landed, a pull request when it is merged. Closed
+  without that, it still holds the task, and the coordinator tells the controller once.
+- An event without `waits_for` means what it meant before the field came.
+
 ## Rights follow the names
 
 A unit publishes `evt.<unit>.>`, writes `doc.<unit>.>`, and nothing else.

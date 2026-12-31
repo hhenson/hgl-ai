@@ -17,7 +17,7 @@ use hgl_ai_release::{
     git::{Git, Refused, Remote},
     github::{
         app::Rights,
-        http::{Method, Reply, Request, Transport},
+        http::{Get, Got, Method, Reply, Request, Transport},
     },
     sources::Extra,
 };
@@ -175,6 +175,10 @@ pub struct State<S> {
     pub loose: bool,
     /// A sync commit gets a tree of its own, as a fault of the unit would give it.
     pub another_tree: bool,
+    /// What each address gives that is read as a file: its status and its text.
+    pub places: BTreeMap<String, (u16, String)>,
+    /// Each that was read so, and whether with a token.
+    pub reads: Vec<(String, bool)>,
 }
 
 pub struct GitHub<S = Memory> {
@@ -267,6 +271,8 @@ impl<S: Store> GitHub<S> {
             guarded: true,
             loose: false,
             another_tree: false,
+            places: BTreeMap::new(),
+            reads: Vec::new(),
         };
         Self {
             api: api.into(),
@@ -653,7 +659,10 @@ impl<S: Store> GitHub<S> {
                 let open = if pull.open { "open" } else { "closed" };
                 answer(
                     200,
-                    json!({ "head": { "sha": pull.head }, "state": open, "merged": pull.merged }),
+                    json!({
+                        "head": { "sha": pull.head }, "base": { "ref": "main" }, "state": open,
+                        "merged": pull.merged,
+                    }),
                 )
             }
             ("PUT", ["pulls", id, "merge"]) => {
@@ -707,6 +716,16 @@ impl<S: Store> Transport for GitHub<S> {
             ..
         } = request;
         self.answer(&method, url, authorization, body)
+    }
+
+    async fn read(&self, get: Get<'_>) -> Result<Got> {
+        let mut state = self.state();
+        let has_token = get.authorization.is_some();
+        state.reads.push((get.url.to_owned(), has_token));
+        let found = state.places.get(get.url).cloned();
+        let (status, text) = found.unwrap_or((404, String::new()));
+        ensure!(text.len() <= get.max, "the file is too large");
+        Ok(Got::of(status, text.as_bytes(), get.keep))
     }
 }
 

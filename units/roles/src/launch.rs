@@ -6,7 +6,7 @@ use crate::{
     endpoint::{ENDPOINT_ENV, Endpoint, TOKEN_ENV},
     issue::{LAYERS_ENV, REPO_ENV, TURN_ENV},
     job::Job,
-    limits::{Limits, TURN_GIB},
+    limits::{HELP_ANSWER, Limits, TURN_GIB},
     note_send::TurnHandler,
     redact::{redact, single_line},
     soft_limit,
@@ -19,7 +19,7 @@ use std::{
     io::Write,
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
-    process::Stdio,
+    process::{Output, Stdio},
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader},
@@ -114,6 +114,27 @@ pub async fn task_trees(env: &Env, repo: &str, stop: &Stop) -> Result<Value> {
         .args(["--kind", "task", "--no-size", "--json"])
         .arg(format!("--repo={repo}"));
     answered(cmd, "hgl-ai", &words, stop).await
+}
+
+/// `hgl-ai help --json`: the groups that are installed, as [`crate::groups::listed`] has it.
+pub async fn help(env: &Env, stop: &Stop) -> Result<Value> {
+    let out = local(env, &["help", "--json"], stop).await?;
+    crate::groups::listed(out.status.success(), &out.stdout)
+}
+
+/// Start the unit of `group` through `hgl-ai`, for [`crate::groups::started`].
+pub async fn group(env: &Env, group: &str, stop: &Stop) -> Result<Output> {
+    local(env, &[group, "--help", "--json"], stop).await
+}
+
+/// A command of `hgl-ai` that reads the install alone, within `help_answer`.
+async fn local(env: &Env, words: &[&str], stop: &Stop) -> Result<Output> {
+    let mut cmd = command(env, "hgl-ai")?;
+    cmd.args(words);
+    crate::child::output(&mut cmd, stop, Some(&HELP_ANSWER))
+        .await
+        .context("running hgl-ai")?
+        .map_err(|why| anyhow::anyhow!("hgl-ai {} {why}", words.join(" ")))
 }
 
 async fn answered(mut cmd: Command, program: &str, words: &[&str], stop: &Stop) -> Result<Value> {

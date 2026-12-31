@@ -118,6 +118,26 @@ mod tests {
     }
 
     #[test]
+    fn a_control_seat_is_told_of_the_installed_groups_alone() {
+        use crate::groups::{Groups, NAMED};
+        for lacks in NAMED {
+            let j = Job::parse(&escalated(WITH_PR)).unwrap();
+            let rows = NAMED.iter().filter(|group| **group != lacks);
+            let rows: Vec<_> = rows.map(|group| json!({"group":group})).collect();
+            let _ = j.groups.set(Groups::of(Ok(json!({"groups":rows}))));
+            let s = prompt::escalate(&j, &Limits::default(), true);
+            for group in NAMED {
+                let named = s.contains(&format!("`hgl-ai {group} "));
+                assert_eq!(named, group != lacks, "{group}: {s}");
+            }
+            assert!(
+                s.contains(&format!("installed here: `hgl-ai {lacks}`.")),
+                "{s}"
+            );
+        }
+    }
+
+    #[test]
     fn an_escalation_names_its_decision_and_its_text_fits() {
         for name in [WITH_PR, WITHOUT_PR] {
             let v = escalated(name);

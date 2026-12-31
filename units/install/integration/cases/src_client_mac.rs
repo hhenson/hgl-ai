@@ -504,6 +504,7 @@ echo confined
         let tools = build.tools()?;
         for more in [
             "[limits]\nadaptor_seconds=600\n",
+            "[bridge.tuning]\nquiet_beats=3\n",
             "[worker]\nuser='w'\nfile='/w'\napi='a'\nmain='m'\nwrites=[]\nreads=[]\n",
             "[landing]\npath='/p'\nsha256='0'\n",
             "[skills.a]\npath='/p'\nsha256='0'\n",

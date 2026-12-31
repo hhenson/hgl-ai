@@ -1225,6 +1225,36 @@ mod tests {
     }
 
     #[test]
+    fn a_reviewer_is_told_what_is_checked_and_what_is_missing() {
+        let told = |groups: Value| {
+            let job = Job::parse(&request()).unwrap();
+            let _ = job.groups.set(crate::groups::Groups::of(Ok(groups)));
+            let review = job.review.as_ref().unwrap();
+            prompt::review(&job, review, &scope(), None, &Limits::default(), true)
+        };
+        let has = told(json!({"groups":[{"group":"issues"}]}));
+        let lacks = told(json!({"groups":[{"group":"build"}]}));
+        for prompt in [&has, &lacks] {
+            for part in [
+                "Git cannot be used in this turn. The role has checked the head, main and the range",
+                "is a limitation and no finding, unless the change's own rule asks for it",
+            ] {
+                assert!(prompt.contains(part), "{part}: {prompt}");
+            }
+        }
+        // It names no command of the other groups, so it is not told of them.
+        assert!(
+            has.contains("hgl-ai issues show") && !has.contains("Missing in"),
+            "{has}"
+        );
+        assert!(!lacks.contains("hgl-ai issues show"), "{lacks}");
+        assert!(
+            lacks.contains("installed here: `hgl-ai issues`."),
+            "{lacks}"
+        );
+    }
+
+    #[test]
     fn renewed_or_widened_review_covers_the_whole_new_scope() {
         let mut j = request();
         let render = |j: &Value, scope: &Scope| {

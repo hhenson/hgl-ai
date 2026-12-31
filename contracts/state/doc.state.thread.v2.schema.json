@@ -109,6 +109,11 @@
             "minimum": 1,
             "description": "The forge's comment id."
           },
+          "pr": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Added (hgl-ai#7217): the pull request that the comment is on, from evt.forge.comment `about.pr`. State omits it where no event of the comment had one, and keeps it when a later edit has none. A comment without it is not proved to be the issue's: one folded before this field can be of either, so a reader says that its origin is not stated."
+          },
           "author": {
             "type": "string",
             "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}(\\[bot\\])?$",
@@ -171,7 +176,7 @@
           "body"
         ]
       },
-      "description": "The issue's thread and the pull request's comments, in the forge's order."
+      "description": "The issue's thread and the pull request's comments, in the forge's order. `pr` marks those of a pull request."
     },
     "reviews": {
       "type": "array",

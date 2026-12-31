@@ -1,7 +1,7 @@
 //! The forge as the unit reads it: Git for everything that is in the repository, and the
 //! forge's API for the title of a pull request, which v3's lander does not write into the
-//! landing. The one thing it writes is the `main` of a repository that changes on GitHub
-//! first.
+//! landing. It writes the `main` of a repository that changes on GitHub first, and the tag of a
+//! release that is out.
 
 use std::sync::Arc;
 
@@ -12,7 +12,7 @@ use serde::Deserialize;
 
 use crate::{
     figures::Live,
-    git::{Copy, Remote, Shelf},
+    git::{Copy, Remote, Shelf, is_plain_tag},
     list::{From, List},
     sources::{Extra, Forge, Landing, Pin, Seen},
 };
@@ -141,6 +141,21 @@ impl Forge for Fleet {
         let remote = self.remote(repo)?;
         let push = self.copy(repo);
         push.push(&remote, &name, commit, Some(from)).await
+    }
+
+    async fn own_tag(&self, repo: &str, tag: &str) -> Result<Option<String>> {
+        self.copy(repo).tag_at(tag).await
+    }
+
+    async fn push_tag(&self, repo: &str, tag: &str, commit: &str) -> Result<()> {
+        ensure!(
+            self.list.release(repo).is_some() && is_plain_tag(tag),
+            "{repo} gets no such tag, by the release list"
+        );
+        let remote = self.remote(repo)?;
+        let name = format!("refs/tags/{tag}");
+        let push = self.copy(repo);
+        push.push(&remote, &name, commit, None).await
     }
 
     async fn title(&self, repo: &str, pr: u64) -> Result<String> {
