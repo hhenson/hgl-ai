@@ -158,7 +158,7 @@ impl Rules {
     }
 }
 pub async fn start(h: Arc<dyn Hub>) -> hub::Result<Running> {
-    store::apply(h.as_ref(), store::Input::Initialize)
+    store::initialize(h.as_ref())
         .await
         .map_err(|e| hub::HubError::Invalid(e.to_string()))?;
     if let Some(doc) = h.doc_get(RULES).await? {

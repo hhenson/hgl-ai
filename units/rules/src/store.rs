@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 const JOURNAL: &str = "doc.rules.journal";
 const RECOVERY_REASON: &str = "recover missing rules";
 
-/// Every attempt lost its compare-and-set to another writer.
+/// Every attempt lost a document or event position to another writer.
 #[derive(Debug, thiserror::Error)]
 #[error("rules kept changing, retry")]
 struct Contended;
@@ -748,14 +748,28 @@ fn passing(e: &anyhow::Error) -> bool {
 /// can still have landed, so the request's `until` ends no attempt either: the
 /// journal and the receipt make the next one finish the same change.
 pub async fn request(h: &dyn Hub, m: &Message) -> Result<Reply> {
+    retry(h, Some(m)).await
+}
+
+/// Other publishers can take every reserved place in a burst. Resume the
+/// journal after backoff, keeping other startup failures visible to the caller.
+pub async fn initialize(h: &dyn Hub) -> Result<()> {
+    retry(h, None).await.map(|_| ())
+}
+
+async fn retry(h: &dyn Hub, request: Option<&Message>) -> Result<Reply> {
     let clock = h.clock();
     let mut delay = chrono::Duration::seconds(1);
     loop {
-        match apply(h, Input::Request(m)).await {
-            Err(e) if passing(&e) => {
+        let input = request.map_or(Input::Initialize, Input::Request);
+        match (request, apply(h, input).await) {
+            (Some(m), Err(e)) if passing(&e) => {
                 tracing::warn!(id = %m.env.id, %e, "rules change needs another attempt");
             }
-            result => return result,
+            (None, Err(e)) if e.is::<Contended>() => {
+                tracing::warn!(%e, "rules initialization needs another attempt");
+            }
+            (_, result) => return result,
         }
         clock.until(clock.now() + delay).await;
         delay = (delay * 2).min(chrono::Duration::minutes(1));

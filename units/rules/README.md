@@ -155,6 +155,8 @@ when storing the event, even if a retry outlives the duplicate window.
 If another event took that position, the writer checks it before reserving
 another. Older journals without a reservation, expired duplicate windows
 and future-dated archives require an event lookup before retrying.
+If competing writes exhaust the attempts during startup, the writer resumes
+the journal with the same backoff as a request.
 
 While no service reads task waivers, PR events leave no waiver history.
 Before enabling the first proof, define when to remove push receipts,

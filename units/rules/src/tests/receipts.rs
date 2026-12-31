@@ -167,6 +167,36 @@ async fn interrupted_publication(
 }
 
 #[tokio::test]
+async fn startup_finishes_a_pending_change_after_a_burst_of_unrelated_events() {
+    let (bus, clock, _, edit) = interrupted_publication(false).await;
+    let ctx = context(&bus);
+    let mut startup = Box::pin(start(ctx.hub.clone()));
+    let other = bus.connect("lander");
+    for n in 0..ATTEMPTS {
+        let gate = bus.gate("publish:evt.rules.changed");
+        tokio::select! {
+            () = gate.reached() => {}
+            _ = &mut startup => panic!("startup ended before conflict {n}"),
+        }
+        other
+            .publish(Draft::new("evt.lander.landed", json!({})).id(format!("other-{n}")))
+            .await
+            .unwrap();
+        gate.open();
+    }
+    // Deliver the last conflict and let startup begin its backoff.
+    assert!((&mut startup).now_or_never().is_none());
+    assert_eq!(bus.stored().len(), ATTEMPTS);
+    clock.advance(chrono::Duration::seconds(1));
+    let service = startup.await.unwrap();
+    assert!(Rules.request(&ctx, &edit).await.repeated);
+    let events = bus.stored();
+    assert_eq!(events.len(), ATTEMPTS + 1);
+    assert_eq!(events.last().unwrap().subject, "evt.rules.changed");
+    service.stop().await.unwrap();
+}
+
+#[tokio::test]
 async fn recent_publication_retries_without_a_history_lookup() {
     for landed in [true, false] {
         let (bus, _, cut, edit) = interrupted_publication(landed).await;
