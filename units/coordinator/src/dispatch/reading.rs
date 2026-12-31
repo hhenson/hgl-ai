@@ -85,7 +85,7 @@ impl Kept {
             kept.at
         };
         let saved = row.saved;
-        let mut row = Row::deserialize(serde_json::to_value(row)?)?;
+        let mut row = Box::<Row>::deserialize(serde_json::to_value(row)?)?;
         row.saved = saved;
         // A row that cannot be read stops the steps that need every row (`rows`),
         // and not each message.
@@ -98,7 +98,7 @@ impl Kept {
     }
 
     /// The pool was saved over `before`, with this row as it now reads there.
-    pub(super) fn saved(&self, before: Option<Revision>, at: Revision, row: Row) {
+    pub(super) fn saved(&self, before: Option<Revision>, at: Revision, row: Box<Row>) {
         let mut kept = lock(&self.rows);
         if before.is_none() || kept.at != before {
             drop(kept);
@@ -107,11 +107,11 @@ impl Kept {
         kept.at = Some(at);
         kept.pool = Row::key(&row.task);
         let key = kept.pool.clone();
-        kept.put(key, Arc::new(row));
+        kept.put(key, row.into());
     }
 
     /// Start anew from the pool's row, with every archived row if they are given.
-    fn fill(&self, at: Revision, row: Row, archived: Option<Vec<Row>>) {
+    fn fill(&self, at: Revision, row: Box<Row>, archived: Option<Vec<Arc<Row>>>) {
         let pool = Row::key(&row.task);
         let whole = archived.is_some();
         let mut kept = Rows {
@@ -121,10 +121,10 @@ impl Kept {
             ..Rows::default()
         };
         for row in archived.into_iter().flatten() {
-            kept.put(Row::key(&row.task), Arc::new(row));
+            kept.put(Row::key(&row.task), row);
         }
         // It is newer than its archived copy.
-        kept.put(pool, Arc::new(row));
+        kept.put(pool, row.into());
         *lock(&self.rows) = kept;
     }
 
@@ -175,7 +175,7 @@ impl Kept {
             }
             kept.at
         };
-        let row = Arc::new(Row::look(hub, task).await?);
+        let row: Arc<Row> = Row::look(hub, task).await?.into();
         let mut kept = lock(&self.rows);
         // A save during the read can have replaced it.
         if at.is_some() && kept.at == at && !kept.whole {
@@ -186,11 +186,11 @@ impl Kept {
 }
 
 /// Every row that is out of the pool.
-async fn archived(hub: &dyn Hub, reads: usize) -> Result<Vec<Row>> {
+async fn archived(hub: &dyn Hub, reads: usize) -> Result<Vec<Arc<Row>>> {
     let mut rows = Vec::new();
     for doc in documents(hub, "doc.coordinator.task.", reads).await? {
         let archive: Archive = crate::evidence::decode(hub, doc.value).await?;
-        rows.push(archive.row.saved(doc.created));
+        rows.push(archive.row.saved(doc.created).into());
     }
     Ok(rows)
 }
@@ -329,7 +329,7 @@ impl Reading {
     }
 
     /// This message saved the pool.
-    pub(super) fn saved(&self, before: Option<Revision>, at: Revision, row: Row) {
+    pub(super) fn saved(&self, before: Option<Revision>, at: Revision, row: Box<Row>) {
         lock(&self.state).pool = Some(at);
         self.kept.saved(before, at, row);
     }

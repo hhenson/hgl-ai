@@ -1,5 +1,6 @@
+use super::kept::kept;
 use super::*;
-use crate::{change, source::Input, source::Mem};
+use crate::{change, source::Mem};
 
 /// A function `name` whose body is the ten or more lines of `of`.
 fn function(name: &str, of: &str, lines: usize) -> String {
@@ -13,22 +14,11 @@ type Files<'a> = [(&'a str, &'a str)];
 
 /// Each finding of the rule: file, line, whether it is advisory, and the message.
 fn found(base: &Files, head: &Files) -> Vec<(String, usize, bool, String)> {
-    let input = Input {
-        head: Box::new(Mem::new(head.iter().copied())),
-        base: Some(Box::new(Mem::new(base.iter().copied()))),
-        git: None,
-    };
-    let report = change::check(&input).unwrap();
-    let rule = report.findings().iter().filter(|f| f.rule == RULE);
-    rule.map(|f| {
-        (
-            f.file.clone(),
-            f.line.unwrap(),
-            f.advisory,
-            f.message.clone(),
-        )
-    })
-    .collect()
+    let tree = |files: &Files| Mem::new(files.iter().copied());
+    let found = change::found(RULE, tree(base), tree(head)).into_iter();
+    found
+        .map(|f| (f.file, f.line.unwrap(), f.advisory, f.message))
+        .collect()
 }
 
 const A: &str = "units/tree/src/a.rs";
@@ -44,8 +34,9 @@ fn a_copy_names_both_places_and_the_function() {
     };
     assert_eq!((file.as_str(), *line, *advisory), (B, 2, false));
     assert!(
-        message
-            .starts_with("12 lines, 2 to 13, also stand at units/tree/src/a.rs:2 to 13 (`judge`)"),
+        message.starts_with(
+            "12 lines, 2 to 13 (`decide`), also stand at units/tree/src/a.rs:2 to 13 (`judge`)"
+        ),
         "{message}"
     );
 }
@@ -89,7 +80,7 @@ fn spacing_comments_imports_attributes_and_brackets_do_not_hide_a_copy() {
     let imports: String = (0..12)
         .map(|n| format!("use std::{{\n    a{n},\n}};\n// {n}\n#[a{n}]\n}}\n\n"))
         .collect();
-    assert_eq!(counted(&imports), []);
+    assert_eq!(Language::Rust.counted(&imports), []);
 }
 
 #[test]
@@ -148,8 +139,8 @@ fn a_unit_and_the_kit_fail_and_another_unit_is_advisory() {
     let short = function("short", "part", 11);
     let base = [(cap, old.as_str()), (kit, &short)];
     let found = found(&base, &[base[0], base[1], (A, &new)]);
-    assert_eq!(found.len(), 1, "{found:?}");
-    assert!(!found[0].2 && found[0].3.contains(kit), "{found:?}");
+    let told: Vec<_> = found.iter().map(|f| (f.2, f.3.contains(kit))).collect();
+    assert_eq!(told, [(false, true), (true, false)], "{found:?}");
 }
 
 #[test]
@@ -181,27 +172,159 @@ fn a_waiver_needs_a_reason_and_a_place_at_the_copy() {
     let elsewhere = format!("{mark}fn other() {{}}\n{new}");
     let literal = format!("const S: &str = \"{}\";\n{new}", mark.trim());
     let bare = format!("// new-copy: exception:\n{new}");
-    for refused in [elsewhere, literal, bare] {
+    // Inside the run, at its end, and above another statement of the function.
+    let inside = new.replace("    let part_5", &format!("    {mark}    let part_5"));
+    let last = new.replace(", 11);", &format!(", 11); {}", mark.trim()));
+    let other = new.replace(first, &format!("    {mark}    other();\n{first}"));
+    for refused in [elsewhere, literal, bare, inside, last, other] {
         let head = [(A, old.as_str()), (B, &refused)];
         assert_eq!(found(&[(A, &old)], &head).len(), 1, "{refused}");
     }
 }
 
 #[test]
-fn added_lines_are_those_that_the_old_text_has_not() {
+fn an_edit_of_both_old_copies_is_no_new_copy_unless_it_adds_ten_lines() {
+    let (one, two) = (function("one", "part", 12), function("two", "part", 12));
+    let base = [(A, one.as_str()), (B, &two)];
+    let edit = |text: &str| text.replace("= part(", "= whole(");
+    assert_eq!(found(&base, &[(A, &edit(&one)), (B, &edit(&two))]), []);
+    let both = format!("{one}{two}");
+    assert_eq!(found(&[(A, &both)], &[(A, &edit(&both))]), []);
+    let grow = |text: &str, lines| {
+        let body = function("x", "more", lines);
+        let body = body.split_once('\n').unwrap().1.trim_end_matches("}\n");
+        edit(text).replace("}\n", &format!("{body}}}\n"))
+    };
+    let grown = found(&base, &[(A, &grow(&one, 9)), (B, &grow(&two, 9))]);
+    assert_eq!(grown, []);
+    let grown = found(&base, &[(A, &grow(&one, 10)), (B, &grow(&two, 10))]);
+    assert_eq!(grown.len(), 1, "{grown:?}");
+    // Two functions that were no copies become one.
+    let other = function("two", "other", 12);
+    let same = found(
+        &[(A, &one), (B, &other)],
+        &[(A, &edit(&one)), (B, &edit(&two))],
+    );
+    assert_eq!(same.len(), 1, "{same:?}");
+}
+
+#[test]
+fn parts_that_are_deleted_and_put_together_are_moved() {
+    let line = |n: usize| format!("    step({n});\n");
+    let run = |lines: Range<usize>| lines.map(line).collect::<String>();
+    let (whole, parts) = (
+        run(1..12),
+        format!("{}between();\n{}", run(1..11), run(2..12)),
+    );
+    let base = [(A, whole.as_str()), (B, &parts)];
+    assert_eq!(found(&base, &[(A, &whole), (B, &whole)]), []);
+}
+
+#[test]
+fn copies_of_two_places_that_overlap_are_both_told() {
+    let run = |lines: Range<usize>| -> String { lines.map(|n| format!("step({n});\n")).collect() };
+    let (one, two, new) = (run(1..11), run(10..20), run(1..20));
+    let (c, mark) = ("units/tree/src/c.rs", "// new-copy: exception: a reason\n");
+    let base = [(A, one.as_str()), (B, &two)];
+    let told = found(&base, &[base[0], base[1], (c, &new)]);
+    let lines: Vec<_> = told.iter().map(|f| (f.1, f.3.contains(A))).collect();
+    assert_eq!(lines, [(1, true), (10, false)], "{told:?}");
+    // A waiver of the first is none of the second.
+    let waived = format!("{mark}{new}");
+    let told = found(&base, &[base[0], base[1], (c, &waived)]);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].3.contains(B), "{told:?}");
+}
+
+#[test]
+fn the_text_of_a_string_keeps_its_spaces() {
+    let texts = |text: &str| -> Vec<String> {
+        let counted = Language::Rust.counted(text).into_iter();
+        counted.map(|(_, line)| line).collect()
+    };
+    assert_ne!(texts("say(\"fall back\");"), texts("say(\"fallback\");"));
+    assert_ne!(texts("say(r\"a\n  b\");"), texts("say(r\"a\n b\");"));
+    assert_eq!(texts("say( \"a b\" );"), texts("say(\"a b\");"));
+    // What follows a `\` at the end of a line is no part of the text.
+    assert_eq!(
+        texts("say(\"a \\\n    b c\");"),
+        texts("say(\"a \\\n  b c\");")
+    );
+    assert_ne!(
+        texts("say(\"a \\\n  b c\");"),
+        texts("say(\"a \\\n  bc\");")
+    );
+}
+
+#[test]
+fn scripts_are_read_too() {
+    let body = |indent: &str| -> String {
+        (0..12)
+            .map(|n| format!("{indent}step {n} \"$input\"\n\n{indent}# {n}\n"))
+            .collect()
+    };
+    let old = format!("judge() {{\n{}}}\n", body("    "));
+    let new = format!("decide() {{\n{}}}\n", body("\t"));
+    let (a, b) = ("units/tree/pack.sh", "units/tree/run.sh");
+    let told = found(&[(a, &old)], &[(a, &old), (b, &new)]);
+    assert_eq!(told.len(), 1, "{told:?}");
+    let (message, advisory) = (&told[0].3, told[0].2);
+    assert!(
+        message.starts_with("12 lines, 2 to 35 (`decide`)"),
+        "{message}"
+    );
+    assert!(
+        message.contains("(`judge`)") && message.contains("`# new-copy:"),
+        "{message}"
+    );
+    assert!(!advisory);
+    let waived = format!("# new-copy: exception: a reason\n{new}");
+    assert_eq!(found(&[(a, &old)], &[(a, &old), (b, &waived)]), []);
+    let test = "units/tree/integration/run.sh";
+    assert!(found(&[(a, &old)], &[(a, &old), (test, &new)])[0].2);
+    let script = |name: &str| format!("export function {name}() {{\n{}}}\n", body("  "));
+    let (a, b) = ("units/tree/web/a.js", "units/tree/web/b.js");
+    let (old, new) = (script("one"), script("two"));
+    let told = found(&[(a, &old)], &[(a, &old), (b, &new)]);
+    assert!(
+        told[0].3.contains("(`two`)") && told[0].3.contains("(`one`)"),
+        "{told:?}"
+    );
+}
+
+#[test]
+fn a_raw_name_is_a_function() {
+    let functions = Language::Rust.functions("fn r#match() {\n    a();\n}\n");
+    let names: Vec<_> = functions
+        .iter()
+        .map(|f| (&*f.name, f.first, f.last))
+        .collect();
+    assert_eq!(names, [("r#match", 1, 3)]);
+}
+
+#[test]
+fn kept_lines_are_those_of_the_old_text() {
     let marks = |old: &[u32], new: &[u32]| -> String {
-        let added = added(old, new);
-        added.iter().map(|&a| if a { '+' } else { '.' }).collect()
+        let kept = kept(old, new);
+        for (line, place) in kept.iter().enumerate() {
+            assert!(place.is_none_or(|place| old[place] == new[line]));
+        }
+        assert!(kept.iter().flatten().is_sorted_by(|a, b| a < b));
+        let marks = kept
+            .iter()
+            .map(|place| if place.is_some() { '.' } else { '+' });
+        marks.collect()
     };
     assert_eq!(marks(&[], &[1, 2]), "++");
     assert_eq!(marks(&[1, 2, 3], &[1, 9, 2, 3]), ".+..");
     assert_eq!(marks(&[1, 2, 3, 4, 5], &[9, 4, 1, 2, 3, 9]), "++...+");
     // No line is there once: the longest common part.
-    assert_eq!(
-        marks(&[1, 2, 1, 2], &[2, 2, 1, 1, 2, 2, 1])
-            .matches('.')
-            .count(),
-        3
-    );
+    let mixed = marks(&[1, 2, 1, 2], &[2, 2, 1, 1, 2, 2, 1]);
+    assert_eq!(mixed.matches('.').count(), 3);
     assert_eq!(marks(&[1, 1, 2, 2], &[3, 1, 1, 3, 2, 2, 3]), "+..+..+");
+    // Too large for one table: what stays is still told from what is added.
+    let old: Vec<u32> = (0..2_100).map(|n| n % 7 + 1).collect();
+    let new: Vec<u32> = [&[8, 8][..], &old, &[9, 9]].concat();
+    let old = [&[5, 5][..], &old, &[6, 6]].concat();
+    assert_eq!(marks(&old, &new), format!("++{}++", ".".repeat(2_100)));
 }

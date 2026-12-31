@@ -253,10 +253,12 @@ whose `required-features` are not enabled by default — is excluded. Paused Tok
 ## New copies
 
 `new-copy` (hgl-ai#7238, hgl-ai#5724): a change adds no run of 10 lines or more that stands
-elsewhere in the tree's Rust files, or twice in the change. Blank lines, comments, `use`
-lines, attributes, lone brackets and spacing do not count. The finding names both places and
-the functions there. A run counts where each of its lines is added and the tree holds it
-more often than the base, so moved code and old copies are not reported.
+elsewhere in the tree, or twice in the change. It reads Rust, shell (`.sh`) and JavaScript
+(`.js`). Blank lines, comments, `use` and `import` lines, attributes, lone brackets and
+indentation do not count, and in Rust no spacing outside a string literal. The finding names
+both places and the functions there. A run counts where each of its lines is added and the
+tree holds each 10 lines of it more often than the base, so moved code and old copies are not
+reported. An edit of two old copies alike is reported where it gives them 10 lines more.
 
 | The copy | Finding |
 | --- | --- |
@@ -264,9 +266,9 @@ more often than the base, so moved code and old copies are not reported.
 | the same, where either place is test code | advisory |
 | of another unit's code, or of code outside the units and the kit | advisory |
 
-A copy that has to stay is marked `// new-copy: exception: <why>` on its first line or above
-it, or above the function that it is in. Code that goes from a unit to the kit is such a
-copy until the unit's own change removes it: name that issue as the reason.
+A copy that has to stay is marked `// new-copy: exception: <why>` (`#` in shell) on its first
+line or above it, or above the function that it starts in. Code that goes from a unit to the
+kit is such a copy until the unit's own change removes it: name that issue as the reason.
 
 ## The native selection
 

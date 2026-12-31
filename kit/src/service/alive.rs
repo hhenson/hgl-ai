@@ -19,8 +19,8 @@ const DEFAULT: u64 = 60;
 const MOST: u64 = 600;
 
 /// The beats that `[kit] silent_after` may ask for. At 1 each late write would count as
-/// silence.
-const BEATS: RangeInclusive<u64> = 2..=100;
+/// silence. `load_silent_after` of `[bridge.tuning]` has the same bounds.
+pub(crate) const BEATS: RangeInclusive<u64> = 2..=100;
 
 /// Why there is no beat, or not as the host file asks; for `health`.
 #[derive(Clone, Default)]

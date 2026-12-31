@@ -35,7 +35,7 @@ use crate::way::{
     Record, Reply, SKIP, Side, Taken, UNSKIP, Up, WayOutcome, short_refusal, short_way,
 };
 
-mod alive;
+pub(crate) mod alive;
 mod ready;
 #[cfg(any(windows, test))]
 pub mod scm;

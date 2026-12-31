@@ -253,6 +253,23 @@ pub fn check(input: &Input) -> Result<Report> {
     Ok(report)
 }
 
+/// The findings of one rule on the change from `base` to `head`, for the tests of each rule.
+#[cfg(test)]
+pub(crate) fn found(
+    rule: &str,
+    base: crate::source::Mem,
+    head: crate::source::Mem,
+) -> Vec<Finding> {
+    let input = Input {
+        head: Box::new(head),
+        base: Some(Box::new(base)),
+        git: None,
+    };
+    let report = check(&input).unwrap();
+    let findings = report.findings().iter();
+    findings.filter(|f| f.rule == rule).cloned().collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
