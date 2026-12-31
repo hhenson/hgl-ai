@@ -24,7 +24,10 @@ use hgl_ai_release::{
     figures::Live,
     forge::{Fleet, Settings},
     git::{Copies, Remote, Shelf},
-    github::{Client, http::Http},
+    github::{
+        Client,
+        http::{Get, Got, Http, Transport as _},
+    },
     sources::{Forge, Pin, Wrong},
     sync::Syncer,
 };
@@ -290,6 +293,10 @@ async fn the_forge_is_read_by_git_and_by_its_api() {
         (&seen.main, &seen.tags[..]),
         (&second, &["0.9.41".into()][..])
     );
+    // Through the object of an annotated tag.
+    let tagged = forge.own_tag("hgraph", "0.9.41").await.unwrap();
+    assert_eq!(tagged.as_ref(), Some(&first));
+    assert_eq!(forge.own_tag("hgraph", "0.9.4").await.unwrap(), None);
     let line = forge.line("hgraph", &seen.main).await.unwrap();
     let words: Vec<_> = line.iter().map(|l| (&*l.commit, &*l.subject)).collect();
     assert_eq!(words, [(&*first, "First"), (&*second, "Pin (#7)")]);
@@ -353,11 +360,80 @@ async fn the_forge_is_read_by_git_and_by_its_api() {
     let seconds: Vec<_> = line.iter().map(|l| l.second.as_deref()).collect();
     assert_eq!(seconds, [None, None, None, Some(&*head)]);
     assert_eq!((&line[3].commit, &*line[3].subject), (&merge, subject));
+
+    // The tag of a release comes to the forge once, and is never moved.
+    forge.push_tag("hgraph", "0.9.42", &merge).await.unwrap();
+    assert!(forge.push_tag("hgraph", "0.9.42", &first).await.is_err());
+    assert!(forge.push_tag("lib", "0.9.42", &merge).await.is_err());
+    forge.look("hgraph").await.unwrap();
+    let tagged = forge.own_tag("hgraph", "0.9.42").await.unwrap();
+    assert_eq!(tagged, Some(merge.clone()));
     let config = fs::read_to_string(copy.join("config")).unwrap();
     assert!(
         !config.contains(TOKEN) && !config.contains("127.0.0.1"),
         "{config}"
     );
+}
+
+/// GitHub sends a file from another address than its API names, and that one gets no token.
+#[tokio::test]
+async fn a_file_is_read_where_it_leads_to_and_the_token_stays() {
+    use std::{
+        io::{BufRead as _, BufReader, Write as _},
+        net::TcpListener,
+        sync::mpsc,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let (seen, asked) = mpsc::channel();
+    // It ends with the test's process.
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let lines = BufReader::new(stream.try_clone().unwrap()).lines();
+            let lines: Vec<_> = lines
+                .map_while(Result::ok)
+                .take_while(|line| !line.is_empty())
+                .collect();
+            let path = lines[0].split(' ').nth(1).unwrap().to_owned();
+            let has_token = lines.iter().any(|line| line.contains(TOKEN));
+            let (head, body) = match path.as_str() {
+                "/asset" => ("302 Found\r\nlocation: /file", ""),
+                "/round" => ("302 Found\r\nlocation: /round", ""),
+                "/away" => ("302 Found\r\nlocation: http://files.example/x", ""),
+                _ => ("200 OK", "the file"),
+            };
+            seen.send((path, has_token)).unwrap();
+            let length = body.len();
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {head}\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n{body}"
+            );
+        }
+    });
+    let http = Http::new().unwrap();
+    let authorization = format!("Bearer {TOKEN}");
+    let read = async |path: &str, max: usize| {
+        let url = format!("{base}{path}");
+        let get = Get {
+            url: &url,
+            authorization: Some(&authorization),
+            accept: "application/octet-stream",
+            max,
+            keep: 100,
+            wait: std::time::Duration::from_secs(60),
+        };
+        http.read(get).await
+    };
+    let got = read("/asset", 100).await.unwrap();
+    assert_eq!(got, Got::of(200, b"the file", 100));
+    let both: Vec<_> = asked.try_iter().collect();
+    assert_eq!(both, [("/asset".into(), true), ("/file".into(), false)]);
+    assert!(read("/asset", 7).await.is_err());
+    assert!(read("/round", 100).await.is_err());
+    // An address without HTTPS is not asked.
+    let why = read("/away", 100).await.unwrap_err().to_string();
+    assert!(why.contains("without HTTPS"), "{why}");
 }
 
 /// v2's `real_git_push_creates_only_a_missing_tag` and

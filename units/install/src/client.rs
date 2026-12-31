@@ -99,7 +99,7 @@ pub struct Stage {
 /// The tables of the host file that a stage gives anew.
 struct Tables {
     load: Option<toml::Value>,
-    tuning: Option<toml::Table>,
+    tuning: Option<toml::Value>,
 }
 /// Figures of the host that the owner can stage. Each command reads those in force. All but
 /// the first are written only where staged, so that an installer from before them reads the
@@ -655,12 +655,15 @@ impl Stage {
             }
         }
         let bridge = tables.get("bridge");
-        let tuning = self.bridge.as_ref().map(|b| b.over(bridge)).transpose()?;
+        let new = self.bridge.as_ref().map(|b| b.over(bridge)).transpose()?;
+        let (tuning, set) = new.unzip();
         // The volumes go by the figures that this stage leaves.
-        let set = tuning
-            .as_ref()
-            .or_else(|| bridge?.get("tuning")?.as_table());
-        let load = self.load.as_ref().map(|l| l.table(set)).transpose()?;
+        let most = || -> Result<u32> {
+            let set = set.map_or_else(|| tuning::of(bridge), Ok)?;
+            Ok(set.load_volumes)
+        };
+        let load = self.load.as_ref();
+        let load = load.map(|l| l.table(most()?)).transpose()?;
         if load.is_none()
             && self.bridge.as_ref().is_some_and(|b| b.sets_volumes())
             // The bridge takes an empty table for no volumes, and refuses any other without them.
@@ -671,7 +674,7 @@ impl Stage {
                 .clone()
                 .try_into()
                 .map_err(|_| anyhow::anyhow!("invalid [load] in the host file"))?;
-            now.table(set).context(
+            now.table(most()?).context(
                 "this stage would leave the host with too long a [load]: give a shorter one too",
             )?;
         }
@@ -1294,7 +1297,7 @@ impl Host {
                 .or_insert_with(|| toml::Table::new().into())
                 .as_table_mut()
                 .context("invalid bridge settings")?;
-            bridge.insert("tuning".into(), tuning.into());
+            bridge.insert("tuning".into(), tuning);
         }
         if let Some(worker) = s.worker.clone() {
             ensure!(

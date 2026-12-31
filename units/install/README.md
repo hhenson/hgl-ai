@@ -109,8 +109,8 @@ the command line.
    ```
 
    At most as many as `load_volumes` of `[bridge.tuning]` in this host's file says:
-   8 where it is not set, else 1 to 64. With any other figure there a stage of
-   `[load]` is refused. The same stage can set it, as below.
+   8 where it is not set, else 1 to 64. Where the bridge would refuse that table, a
+   stage of `[load]` is refused too. The same stage can set the figure, as below.
    A name is 1 to 32 of `a-z`, `0-9` and `-`, a path is absolute or
    starts with `~/`. It can be staged alone, replaces the whole list and needs no
    restart: the bridge reads it at each sample, and its health row `load` shows

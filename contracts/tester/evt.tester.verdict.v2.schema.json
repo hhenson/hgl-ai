@@ -67,6 +67,9 @@
             "properties": {
               "changed_paths": {
                 "type": "null"
+              },
+              "tests": {
+                "$ref": "evt.tester.verdict.v1.schema.json#/properties/steps/items/properties/tests"
               }
             }
           }

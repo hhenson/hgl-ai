@@ -1,0 +1,66 @@
+{
+  "seat": {
+    "kind": "worker",
+    "role": "impl",
+    "repo": "demo",
+    "issue": 41
+  },
+  "repo": "demo",
+  "issue": 41,
+  "bindings": [
+    {
+      "number": 1,
+      "host": "host-b",
+      "account": "worker-b",
+      "model": "vendor/model-2"
+    }
+  ],
+  "turn": {
+    "id": "20261221T090000Z-host-b-impl-demo-41-1-2",
+    "started_at": "20261221T090000Z",
+    "notes": [
+      "test-release-41"
+    ],
+    "end_id": "end-release-41",
+    "matched": {
+      "test-release-41": {
+        "id": "ask-release-41",
+        "kind": "build",
+        "ref": "20261221-084000-ab0041",
+        "purpose": "ready",
+        "result": {
+          "build": {
+            "id": "20261221-084000-ab0041",
+            "status": "pass",
+            "head": "4141414141414141414141414141414141414141",
+            "tree": "7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a",
+            "base_sha": "8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b",
+            "wall_ms": -1,
+            "steps": [
+              {
+                "name": "clippy",
+                "status": "pass",
+                "wall_ms": 48200
+              }
+            ]
+          },
+          "test": {
+            "id": "20261221-085000-cd0041",
+            "status": "pass",
+            "steps": [
+              {
+                "name": "unit",
+                "status": "pass",
+                "wall_ms": 12340
+              }
+            ],
+            "head": "4141414141414141414141414141414141414141",
+            "tree": "7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a",
+            "base_sha": "8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b",
+            "wall_ms": 19240
+          }
+        }
+      }
+    }
+  }
+}
