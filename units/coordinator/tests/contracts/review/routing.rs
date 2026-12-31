@@ -1458,3 +1458,6 @@ mod contract_read;
 
 #[path = "routing/effort.rs"]
 mod effort_offers;
+
+#[path = "routing/watch_faults.rs"]
+mod watch_faults;

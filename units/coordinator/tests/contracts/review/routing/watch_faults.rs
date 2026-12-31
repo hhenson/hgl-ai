@@ -1,0 +1,120 @@
+//! Independent failures of persisted watches and document reads.
+use super::*;
+
+#[tokio::test]
+async fn a_missing_retry_deadline_does_not_stop_timeline_wakes() {
+    use futures::FutureExt;
+    let (p, _, ctx, _) = setup().await;
+    let key = "doc.coordinator.asks";
+    let bad = json!({"asks":[{"repo":"demo","issue":13,"trigger":1,
+        "since":"2026-12-01T00:00:00Z","unanswered":true}]});
+    let revision = ctx.hub.doc_create(key, bad.clone()).await.unwrap();
+    let watch = hgl_ai_coordinator::watch(ctx.hub.clone(), Live::default(), Default::default());
+    tokio::pin!(watch);
+    let ended = watch.as_mut().now_or_never();
+    assert!(ended.is_none(), "{ended:?}");
+    caught_up(&p, 10).await;
+    ctx.hub
+        .doc_create(
+            "doc.coordinator.waits",
+            json!({"waits":[
+        {"repo":"demo","issue":12,"through":10}]}),
+        )
+        .await
+        .unwrap();
+    assert!(watch.as_mut().now_or_never().is_none());
+    assert_eq!(wakes(&p).len(), 1);
+    let kept = ctx.hub.doc_get(key).await.unwrap().unwrap();
+    assert_eq!((kept.revision, kept.value), (revision, bad));
+}
+
+#[tokio::test]
+async fn a_failed_retained_read_is_not_a_missing_policy() {
+    let (_p, _, ctx, _) = setup().await;
+    let key = "doc.rules.rules";
+    let revision = ctx.hub.doc_get(key).await.unwrap().unwrap().revision;
+    let mut hub = Altered::new(&ctx);
+    hub.fail_revision = true;
+    let error = hgl_ai_coordinator::review_policy::PolicyDoc::read(&hub)
+        .await
+        .unwrap_err();
+    assert!(
+        error.contains(key)
+            && error.contains(&revision.0.to_string())
+            && error.contains("revision read failed"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn adding_a_wait_leaves_the_existing_reader_and_bound_alone() {
+    let (_p, _, ctx, _) = setup().await;
+    let key = "doc.coordinator.waits";
+    let idle = Arc::new(tokio::sync::Notify::new());
+    let mut hub = Altered::new(&ctx);
+    hub.idle = Some((key, idle.clone()));
+    let calls = hub.calls.clone();
+    let watch = hgl_ai_coordinator::watch(Arc::new(hub), Live::default(), Default::default());
+    tokio::pin!(watch);
+    let first = json!({"repo":"demo","issue":12,"through":10});
+    let second = json!({"repo":"demo","issue":13,"through":15});
+    let revision = ctx
+        .hub
+        .doc_create(key, json!({"waits":[first]}))
+        .await
+        .unwrap();
+    tokio::select! {
+        ended = &mut watch => panic!("{ended:?}"),
+        () = idle.notified() => (),
+    }
+    calls.lock().unwrap().clear();
+    ctx.hub
+        .doc_update(key, json!({"waits":[first,second]}), revision)
+        .await
+        .unwrap();
+    tokio::select! {
+        ended = &mut watch => panic!("{ended:?}"),
+        () = idle.notified() => (),
+    }
+    let calls = calls.lock().unwrap();
+    for op in ["doc_watch", "doc_get"] {
+        assert!(
+            calls.contains(&format!("{op} doc.state.timeline.demo.13")),
+            "{calls:?}"
+        );
+        assert!(
+            !calls.contains(&format!("{op} doc.state.timeline.demo.12")),
+            "{calls:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn placement_read_failure_leaves_the_decisions_visible() {
+    let (p, _, ctx, _) = setup().await;
+    caught_up(&p, 0).await;
+    let mut decision = event(
+        "coordinator/evt.coordinator.decision.v2.examples/ok/review",
+        1,
+    );
+    let about = decision.env.about.as_mut().unwrap();
+    about.repo = Some("demo".into());
+    about.issue = Some(12);
+    inject(&p, &mut decision);
+    let task = hgl_ai_coordinator::Task {
+        repo: "demo".into(),
+        issue: 12,
+    };
+    let key = "doc.builder.build.20261228-051000-000001";
+    p.connect("builder.host-b")
+        .doc_create(key, json!({}))
+        .await
+        .unwrap();
+    let mut hub = Altered::new(&ctx);
+    hub.fail_document = Some(key.into());
+    let (done, beside) = hgl_ai_coordinator::why::why(&hub, &task, &Default::default())
+        .await
+        .unwrap();
+    assert_eq!(done.value["decisions"][0]["id"], decision.env.id);
+    assert!(beside.iter().any(|line| line.contains(key)), "{beside:?}");
+}

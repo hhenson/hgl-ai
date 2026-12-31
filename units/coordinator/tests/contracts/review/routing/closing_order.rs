@@ -688,3 +688,18 @@ async fn a_refused_landing_that_finishes_a_new_lifetime_gives_its_room() {
     }
     assert!(given >= 1, "no refused landing finished the reading");
 }
+
+#[tokio::test]
+async fn closing_without_a_pr_does_not_need_another_tasks_comparison() {
+    let (p, _, ctx) = coding().await;
+    // A pre-index stage with the owner inline and a lost comparison part.
+    revise(&p, "coordinator", "doc.coordinator.pull.demo.40", |stage| {
+        stage["issue"] = json!(13);
+        stage["pull"]["files"] = Value::Null;
+        *stage = json!({"inline":stage,"parts":[],
+            "comparisons":["doc.coordinator.evidence.missing.0.part"]});
+    })
+    .await;
+    play(&ctx, &issue(21, "issue-closed")).await;
+    assert!(ended(&ctx).await);
+}

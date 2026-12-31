@@ -742,3 +742,54 @@ async fn a_task_waiting_for_an_account_does_not_block_disjoint_starts() {
     assert!(answering.findings().is_empty());
     assert_eq!(p.check_published(&unit), Vec::<String>::new());
 }
+
+#[tokio::test]
+async fn a_login_change_in_a_replacement_evt_can_have_a_lower_place() {
+    for signed_in in [false, true] {
+        let (p, _, ctx, _) = setup().await;
+        let read = |seq, state| read_login(seq, "host-a", "claude-a", state);
+        for seq in [90, 91] {
+            assert_eq!(
+                dispatch().handle(&ctx, &read(seq, !signed_in)).await,
+                Handled::Done
+            );
+        }
+        p.clock.advance(chrono::Duration::seconds(1));
+        p.hub.remake_stream("EVT");
+        assert_eq!(
+            dispatch().handle(&ctx, &read(3, signed_in)).await,
+            Handled::Done
+        );
+        let doc = ctx.hub.doc_get(WAITS).await.unwrap().unwrap();
+        let login = doc.value["logins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["host"] == "host-a" && v["login"] == "claude-a")
+            .unwrap();
+        assert_eq!(login["signed_in"], signed_in);
+        assert_eq!(login["at"], 3);
+    }
+}
+
+#[tokio::test]
+async fn a_legacy_login_is_dated_by_its_document_before_evt_replacement() {
+    let (p, _, ctx, _) = setup().await;
+    ctx.hub
+        .doc_create(
+            WAITS,
+            json!({"waits":[],"logins":[{
+                "host":"host-a","login":"claude-a","at":5,"observed":9,"signed_in":false
+            }]}),
+        )
+        .await
+        .unwrap();
+    p.clock.advance(chrono::Duration::seconds(1));
+    p.hub.remake_stream("EVT");
+    // The replacement already extends beyond both saved places.
+    super::review::routing::upgrade(&p, 10);
+    let m = read_login(3, "host-a", "claude-a", true);
+    assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
+    let doc = ctx.hub.doc_get(WAITS).await.unwrap().unwrap();
+    assert_eq!(doc.value["logins"][0]["signed_in"], true);
+}
