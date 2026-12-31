@@ -592,7 +592,7 @@ impl<'a> Feed<'a> {
         // The branch's own creation has an empty row. No push precedes it.
         let mut born = false;
         let mut passed = false;
-        let mut last_id: Option<u64> = None;
+        let mut last: Option<(u64, _)> = None;
         let mut count = 0;
         let mut bytes = 0usize;
         // The length of the feed at the first page and at the last one.
@@ -628,7 +628,7 @@ impl<'a> Feed<'a> {
             let size = *size.get_or_insert(total);
             match newest.replace(total) {
                 Some(old) if old > total => return Err(UPSTREAM),
-                Some(old) if old < total => repeated = last_id,
+                Some(old) if old < total => repeated = last,
                 _ => (),
             }
             if bytes > self.limit {
@@ -646,8 +646,11 @@ impl<'a> Feed<'a> {
             }
             for row in rows {
                 let id = row["id"].as_u64().filter(|id| *id > 0).ok_or(UPSTREAM)?;
-                if let Some(last) = repeated {
-                    if id < last {
+                // The forge sorts by the second and then by the ID. Rows that are
+                // written at the turn of a second can get their IDs the other way.
+                let at = super::date(&row["created"]);
+                if let Some((last, then)) = repeated {
+                    if id < last && at <= then {
                         return Err(UPSTREAM);
                     }
                     if id == last {
@@ -659,7 +662,10 @@ impl<'a> Feed<'a> {
                 if count > size {
                     return Err(UPSTREAM);
                 }
-                if last_id.replace(id).is_some_and(|last| last <= id) {
+                if last
+                    .replace((id, at))
+                    .is_some_and(|(last, then)| last <= id && (at.is_none() || then <= at))
+                {
                     return Err(UPSTREAM);
                 }
                 passed = anchor.is_some_and(|anchor| id <= anchor.activity);
@@ -669,7 +675,7 @@ impl<'a> Feed<'a> {
                 }
                 let since = if opened { task } else { made };
                 if anchor.is_none()
-                    && let (Some(since), Some(at)) = (since, super::date(&row["created"]))
+                    && let (Some(since), Some(at)) = (since, at)
                     && at < since
                 {
                     if !opened {
@@ -1061,6 +1067,35 @@ mod tests {
         )
         .await;
         assert_eq!((found.push, found.updates), (Some(85), 4));
+    }
+
+    // Two rows of other branches got their IDs against the order of their seconds.
+    #[tokio::test(start_paused = true)]
+    async fn rows_written_at_the_turn_of_a_second_do_not_end_the_read() {
+        let other = |id: u64, second: u64| {
+            json!({"id":id,"op_type":"commit_repo","act_user_id":9,"content":"",
+                "ref_name":"refs/heads/other","created":format!("2026-12-18T17:10:{second}Z")})
+        };
+        let read = async |rows: [Value; 3]| {
+            let (repo, pull, seen) = restart(
+                json!({"through":0,"moves":[],"empty_opening":B}),
+                C,
+                json!([push(82, C)]),
+                [&rows[..], &[action(14, B, C), action(13, A, B)]].concat(),
+            );
+            super::super::current_position(&repo, 7, &pull, &seen, true, None).await
+        };
+        let sorted = read([other(27, 39), other(26, 38), other(25, 37)]).await;
+        assert!(sorted.is_ok(), "{sorted:?}");
+        let crossed = read([other(26, 39), other(27, 38), other(25, 37)]).await;
+        assert_eq!(crossed, sorted);
+        // A row that comes twice, or a later one in the same second, is no such case.
+        for rows in [
+            [other(27, 39), other(27, 39), other(25, 37)],
+            [other(26, 39), other(27, 39), other(25, 37)],
+        ] {
+            assert_eq!(read(rows).await, Err(Unplaced::Status(UPSTREAM)));
+        }
     }
 
     // Another push leaves the row where it is.

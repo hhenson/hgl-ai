@@ -53,7 +53,9 @@ peak of its recent runs plus the margin, scaled by `step_count_percent`
 and rounded up to bytes, at most its limit or the pool. Estimates for extra
 jobs stay whole. The memory limit is unchanged.
 The runs that count are those of the same repository, unit, step and
-purpose on this host, passed or failed. A step that was stopped does not count.
+purpose on this host, passed or failed. Until this purpose has a measurement,
+take the same number of recent runs across purposes here. A step that was
+stopped does not count.
 
 - On Linux, waiting checks share one second of memory readings. Two
   passes over the processes bracket the available memory reading for
