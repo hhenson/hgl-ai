@@ -296,52 +296,73 @@ fn render_mac(host: &Host, settings: &Settings, machine: &str, given: &Given) ->
     let repo = repo(given, text(&agent, "repo"))?.to_owned();
     let (mut local, mut rolled) = take_units(&mut agent)?;
 
-    let mut services = vec![];
-    let mut notes = String::new();
+    let mut known = vec![];
     if settings.program.contains_key("bridge") {
-        services.push("bridge".to_owned());
-    } else if !rolled.contains_key("bridge") {
-        notes += "# Left out: bridge is not staged in this home. To have it rolled, stage it and run this again.\n";
+        known.push("bridge".to_owned());
     }
     if let Some(file) = &given.build {
         let part = fs::read_to_string(file).with_context(|| file.display().to_string())?;
-        services.extend(
+        known.extend(
             mac_pairs::staged_workers(host, settings, &part)
                 .with_context(|| file.display().to_string())?,
         );
     }
-    for name in WORKERS {
-        if !rolled.contains_key(name) && !services.iter().any(|s| s == name) {
-            notes += &format!(
-                "# Left out: {name} is not known to be staged in the build home. To have it rolled, stage it there and run this again with --build FILE, what install mac-pairs --build prints there.\n"
-            );
-        }
-    }
     // Root's step made the helpers and rights of just the units that the agent had then.
-    if mac::handed_over(host, DEPLOY)? {
-        notes.clear();
-        services.retain(|name| !rolled.contains_key(name));
-        for name in services.drain(..) {
-            notes += &format!(
-                "# Left out: root's step had no {name}. For it go back first (install mac-pairs, back), then run this again.\n"
-            );
+    let handed_over = mac::handed_over(host, DEPLOY)?;
+    let mut notes = String::new();
+    for name in mac_pairs::SERVICES {
+        if rolled.contains_key(name) {
+            continue;
         }
-    } else {
-        services.push(DEPLOY.to_owned());
+        let is_known = known.iter().any(|k| k == name);
+        if is_known && !handed_over {
+            rolled.insert(name.into(), place(name, &units.join(name))?.into());
+            continue;
+        }
+        let worker = WORKERS.contains(&name);
+        let why = match (is_known, worker) {
+            (true, _) => "root's step was without it",
+            (false, true) => "not known to be staged in the build home",
+            (false, false) => "not staged in this home",
+        };
+        let back = if handed_over {
+            "go back first (install mac-pairs, back), then "
+        } else {
+            ""
+        };
+        let stage = match (is_known, worker) {
+            (true, _) => "",
+            (false, true) => "stage it there and ",
+            (false, false) => "stage it and ",
+        };
+        let build = if worker {
+            " with --build FILE, what install mac-pairs --build prints in the build home"
+        } else {
+            ""
+        };
+        notes += &format!(
+            "# Left out: {name}, {why}. To have it rolled, {back}{stage}run this again{build}.\n"
+        );
     }
-    for name in services {
-        if !rolled.contains_key(&name) {
-            let place = place(&name, &units.join(&name))?;
-            rolled.insert(name, place.into());
-        }
+    if !handed_over && !rolled.contains_key(DEPLOY) {
+        rolled.insert(DEPLOY.into(), place(DEPLOY, &units.join(DEPLOY))?.into());
     }
     local.insert("units".into(), rolled.into());
     for (key, value) in [
         ("platform", platform().into()),
         ("lock", plain(&host.base.join(LOCK))?),
-        ("reboot", plain(&units.join(DEPLOY).join("hgl-ai-reboot"))?),
     ] {
         local.entry(key).or_insert(value);
+    }
+    // Root's step and its sudo rule are for this helper alone, so another one is put right.
+    let reboot = mac_pairs::reboot_helper(units.to_str().context("a path is not UTF-8")?);
+    if let Some(old) = local.insert("reboot".into(), reboot.clone().into())
+        && old.as_str() != Some(&reboot)
+    {
+        notes += &format!(
+            "# Changed: agent.reboot was {:?}. Root's step allows its own helper alone.\n",
+            old.as_str().unwrap_or_default()
+        );
     }
     agent.insert("agent".into(), local.into());
     agent.insert("repo".into(), repo.into());
@@ -947,7 +968,7 @@ mod tests {
         assert_eq!(rolled(&first), ["bridge", "deploy"]);
         for name in WORKERS {
             assert!(
-                first.contains(&format!("# Left out: {name} is not known")),
+                first.contains(&format!("# Left out: {name}, not known")),
                 "{first}"
             );
         }
@@ -970,15 +991,40 @@ mod tests {
         let last = p.print().unwrap();
         assert_eq!(rolled(&last), ["bridge", "deploy"]);
         assert!(
-            last.contains("# Left out: root's step had no builder"),
+            last.contains("# Left out: builder, root's step was without it"),
             "{last}"
         );
-        assert!(!last.contains("tester"), "{last}");
+        // Each with the way back first, also where nothing is known of it.
+        assert!(last.contains("# Left out: tester, not known"), "{last}");
+        assert_eq!(last.matches("rolled, go back first").count(), 2, "{last}");
         p.given.build = None;
         p.stage(&next);
         let kept = p.print().unwrap();
         assert_eq!(rolled(&kept), ["bridge", "builder", "deploy"]);
-        assert!(!kept.contains("# Left out"), "{kept}");
+        assert_eq!(kept.matches("# Left out").count(), 1, "{kept}");
+        assert!(kept.contains("# Left out: tester"), "{kept}");
+        p.settings.program.remove("bridge");
+        let kept = p.print().unwrap();
+        assert!(!kept.contains("# Left out: bridge"), "{kept}");
+    }
+
+    #[test]
+    fn a_mac_agent_staged_by_hand_gets_the_reboot_helper_of_roots_step() {
+        let mut p = Mac::new(&["bridge"]);
+        let first = p.print().unwrap();
+        assert!(!first.contains("# Changed"), "{first}");
+        let own = p.units().join("deploy/hgl-ai-reboot");
+        let own = own.to_str().unwrap();
+        p.stage(&first.replace(own, "/fixture/reboot"));
+        let next = p.print().unwrap();
+        assert!(
+            next.contains("# Changed: agent.reboot was \"/fixture/reboot\"."),
+            "{next}"
+        );
+        let settings = agent_of(&next).settings;
+        assert_eq!(settings["agent"]["reboot"].as_str(), Some(own));
+        let whole = toml::Table::from_iter([(DEPLOY.to_owned(), settings.into())]);
+        mac_pairs::calls_reboot(&whole, p.units().to_str().unwrap()).unwrap();
     }
 
     #[test]
@@ -1014,6 +1060,8 @@ mod tests {
         p.build(&["builder"]);
         let file = p.given.build.clone().unwrap();
         let text = fs::read_to_string(&file).unwrap();
+        fs::write(&file, text.replace(&digest(b"builder"), "x")).unwrap();
+        refused(&p, "builder.sha256 must be 64 lowercase hex digits");
         fs::write(&file, text.replace("/build'", "/elsewhere/build'")).unwrap();
         refused(&p, "with its home beside this one");
         fs::write(&file, "builder='x'\n").unwrap();

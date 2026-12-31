@@ -687,9 +687,12 @@ key (#2777). Nothing here starts it.
 
    - It reads what is staged and needs nothing of root's: `UNITS` comes with step 5. It changes
      nothing, and makes no key.
-   - Without `--build` the table has no builder and no tester. A comment names each service left
-     out. Until root's step, stage that one and run both commands again.
-   - After root's step the units stay as they are. For another one go back first, see below.
+   - `--build` adds a builder and a tester that the staged agent does not have yet. Those that it
+     has stay without it. The first time, a table without `--build` has neither.
+   - A comment names each service left out and what to do for it. Until root's step, stage that
+     one and run both commands again. After it the units stay as they are, so go back first, see
+     below.
+   - An `agent.reboot` staged by hand becomes the helper of root's step, and a comment says so.
    - Later runs take the repository, the keys and the units from what is staged. They still need
      the release for its manifest: the installer's own, or `--root DIR`.
    - The seat home needs an earlier stage, which gives the host's label and the endpoint. Where

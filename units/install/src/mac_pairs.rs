@@ -21,7 +21,7 @@ use std::{collections::BTreeMap, fmt::Write as _, path::Path};
 
 const BRIDGE: &str = "bridge";
 /// What can be a pair on a Mac, in the order in which root moves them.
-const SERVICES: [&str; 3] = [BRIDGE, "builder", "tester"];
+pub(crate) const SERVICES: [&str; 3] = [BRIDGE, "builder", "tester"];
 pub(crate) const OWN: &str = "org.hgl-ai.v3";
 
 /// A turn, a build or a test run that is under way may end.
@@ -84,6 +84,14 @@ pub struct Part {
     programs: BTreeMap<String, String>,
 }
 
+fn is_digest(name: &str, sha: &str) -> Result<()> {
+    ensure!(
+        sha.len() == 64 && sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+        "{name}.sha256 must be 64 lowercase hex digits"
+    );
+    Ok(())
+}
+
 impl Part {
     fn login(&self) -> Login {
         Login {
@@ -95,11 +103,12 @@ impl Part {
 
     /// It says nothing of a program of the seat home, which is measured there.
     fn check(&self) -> Result<()> {
-        for name in self.programs.keys() {
+        for (name, sha) in &self.programs {
             ensure!(
                 WORKERS.contains(&name.as_str()),
                 "build.programs has {name}, which is not of the build home"
             );
+            is_digest(name, sha)?;
         }
         Ok(())
     }
@@ -201,12 +210,12 @@ fn agent_lock(settings: &toml::Table, home: &str, units: &str) -> Result<(String
 }
 
 /// Where the script puts the helper of a planned restart.
-fn reboot_helper(units: &str) -> String {
+pub(crate) fn reboot_helper(units: &str) -> String {
     format!("{units}/{DEPLOY}/hgl-ai-reboot")
 }
 
 /// The staged agent calls that helper and no other one: sudo refuses it any other path.
-fn calls_reboot(settings: &toml::Table, units: &str) -> Result<()> {
+pub(crate) fn calls_reboot(settings: &toml::Table, units: &str) -> Result<()> {
     let agent = settings.get(DEPLOY).and_then(|d| d.get("agent"));
     let named = agent.and_then(|a| a.get("reboot")).and_then(|v| v.as_str());
     let wanted = reboot_helper(units);
@@ -544,9 +553,6 @@ impl Plan {
             (1..=99999).contains(&self.manager_seconds),
             "manager_seconds must be 1 to 99999"
         );
-        let hex = |sha: &str| {
-            sha.len() == 64 && sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        };
         for (name, sha) in [
             ("helper", &self.helper.sha256),
             ("reboot", &self.reboot.sha256),
@@ -558,7 +564,7 @@ impl Plan {
                 .iter()
                 .map(|(name, sha)| (name.as_str(), sha)),
         ) {
-            ensure!(hex(sha), "{name}.sha256 must be 64 lowercase hex digits");
+            is_digest(name, sha)?;
         }
         let workers = self.services().iter().any(|(n, _)| WORKERS.contains(n));
         ensure!(
@@ -893,7 +899,10 @@ mod tests {
             user: "_build".into(),
             uid: 472,
             home: "/srv/v3/build".into(),
-            programs: names.iter().map(|n| (n.to_string(), "1".into())).collect(),
+            programs: names
+                .iter()
+                .map(|n| (n.to_string(), digest(b"1")))
+                .collect(),
         };
         let given = |plan: &Plan, names: &[&str]| {
             let programs = plan.of_build(&part(names)).map_err(|e| e.to_string())?;
