@@ -2606,7 +2606,22 @@ impl Hub for NatsHub {
 
     async fn doc_hold(&self, prefix: &str) -> Result<Held> {
         let (unit, under) = check_under(prefix)?;
-        Ok(Held::new(held::source(self.conn.clone(), unit, under)))
+        Ok(Held::new(held::source(
+            self.conn.clone(),
+            unit,
+            under,
+            false,
+        )))
+    }
+
+    async fn doc_hold_keys(&self, prefix: &str) -> Result<crate::HeldKeys> {
+        let (unit, under) = check_under(prefix)?;
+        Ok(crate::HeldKeys::new(held::source(
+            self.conn.clone(),
+            unit,
+            under,
+            true,
+        )))
     }
 
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {

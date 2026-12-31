@@ -95,7 +95,14 @@ what the wake was published for, where a plain watch can still be behind it.
 - Nothing is asked of a consumer that stands: the hub answers a write before it counts it as
   pending for its consumers, and a reader of some keys has no right to a consumer's state.
 - In a test, `MemoryHub::gate("newest:doc.state.task.")` holds the next call back, and `cut`
-  with that name fails it. A hub of a unit's own around the kit's passes `doc_hold` on.
+  with that name fails it. A hub of a unit's own around the kit's passes `doc_hold` and
+  `doc_hold_keys` on.
+
+`Hub::doc_hold_keys("doc.state.task.")` holds only live names. `HeldKeys::newest()`
+returns an `Arc<BTreeSet<String>>` with the same catch-up and rebuild guarantees.
+It reads headers and skips JSON decoding, so an unreadable value still has a name.
+Both sets count subjects, including deletion markers, with filtered `STREAM.INFO`
+before reading on. Only a fill or rebuild needs a last-per-subject reader.
 
 `Place` now has private reader metadata. Replace `Place { stream, seq }`
 literals with `Place::new(&stream, seq)` and match with `Place { stream, seq, .. }`.

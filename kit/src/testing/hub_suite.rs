@@ -3055,6 +3055,8 @@ pub async fn holds_a_set_of_documents(f: &dyn Fixture) {
     let reader = f.connect("rights").await;
     let (a, b, c) = ("doc.shelf.held.a", "doc.shelf.held.b.2", "doc.shelf.held.c");
     let held = reader.doc_hold("doc.shelf.held.").await.unwrap();
+    let keys = reader.doc_hold_keys("doc.shelf.held.").await.unwrap();
+    assert!(keys.newest().await.unwrap().is_empty());
     assert_eq!(newest(&held).await, []);
     hub.doc_create("doc.shelf.heldover", json!(0))
         .await
@@ -3067,6 +3069,8 @@ pub async fn holds_a_set_of_documents(f: &dyn Fixture) {
     let was = held.newest().await.unwrap();
     assert_eq!(*was[a], hub.doc_get(a).await.unwrap().unwrap());
     assert_eq!(was[c].revision, rc, "a stored null is a document");
+    let before = keys.newest().await.unwrap();
+    assert_eq!(before.iter().collect::<Vec<_>>(), [a, b, c]);
 
     // What was not written is the same value, and the answer before stays as it was.
     ra = hub.doc_update(a, json!(1), ra).await.unwrap();
@@ -3080,14 +3084,24 @@ pub async fn holds_a_set_of_documents(f: &dyn Fixture) {
         ra = hub.doc_update(a, json!(n), ra).await.unwrap();
     }
     hub.doc_delete(c, rc).await.unwrap();
+    assert_eq!(
+        keys.newest().await.unwrap().iter().collect::<Vec<_>>(),
+        [a, b]
+    );
+    assert!(before.contains(c));
     let is = held.newest().await.unwrap();
     assert_eq!(is.keys().collect::<Vec<_>>(), [a, b]);
     assert_eq!((&is[a].value, is[a].revision), (&json!(10), ra));
 
     hub.doc_delete(b, rb).await.unwrap();
+    assert!(!keys.newest().await.unwrap().contains(b));
     let rb = hub.doc_create(b, json!(2)).await.unwrap();
     let rc = hub.doc_create(c, json!(3)).await.unwrap();
     hub.doc_delete(c, rc).await.unwrap();
+    assert_eq!(
+        keys.newest().await.unwrap().iter().collect::<Vec<_>>(),
+        [a, b]
+    );
     let want = [(a.into(), json!(10), ra), (b.into(), json!(2), rb)];
     assert_eq!(newest(&held).await, want);
     // Two that ask at once, and one that begins now.
@@ -3098,6 +3112,7 @@ pub async fn holds_a_set_of_documents(f: &dyn Fixture) {
 
     hub.doc_delete(a, ra).await.unwrap();
     hub.doc_delete(b, rb).await.unwrap();
+    assert!(keys.newest().await.unwrap().is_empty());
     assert_eq!(newest(&held).await, []);
 
     // More than one read of them, by a set that has read some and by one that has not.
@@ -3108,10 +3123,19 @@ pub async fn holds_a_set_of_documents(f: &dyn Fixture) {
         many.push((name, json!(n), r));
     }
     assert_eq!(newest(&held).await, many);
+    assert!(
+        keys.newest()
+            .await
+            .unwrap()
+            .iter()
+            .eq(many.iter().map(|m| &m.0))
+    );
     let fresh = reader.doc_hold("doc.shelf.held.").await.unwrap();
     assert_eq!(newest(&fresh).await, many);
 
     for not in ["doc.shelf.held", "doc.shelf", "doc.", "", "evt.shelf."] {
+        let refused = hub.doc_hold_keys(not).await.map(drop);
+        assert!(matches!(refused, Err(HubError::Invalid(_))), "{refused:?}");
         let refused = hub.doc_hold(not).await.map(drop);
         assert!(matches!(refused, Err(HubError::Invalid(_))), "{refused:?}");
     }
@@ -3158,15 +3182,18 @@ pub async fn holds_a_bucket_made_again(f: &dyn Fixture) {
     for past in [None, Some(-1), Some(0), Some(1)] {
         f.remake("KV_doc_shelf").await;
         let held = hub.doc_hold("doc.shelf.made.").await.unwrap();
+        let keys = hub.doc_hold_keys("doc.shelf.made.").await.unwrap();
         hub.doc_create("doc.shelf.made.older", json!(0))
             .await
             .unwrap();
         hub.doc_create("doc.shelf.other", json!(0)).await.unwrap();
         let last = hub.doc_create(old, json!("old")).await.unwrap();
         assert_eq!(newest(&held).await.len(), 2);
+        assert!(keys.newest().await.unwrap().contains(old));
         f.remake("KV_doc_shelf").await;
         let Some(past) = past else {
             assert_eq!(newest(&held).await, []);
+            assert!(keys.newest().await.unwrap().is_empty());
             continue;
         };
         let mut at = hub.doc_create(new, json!(0)).await.unwrap();
@@ -3174,6 +3201,10 @@ pub async fn holds_a_bucket_made_again(f: &dyn Fixture) {
             at = hub.doc_update(new, json!(at.0), at).await.unwrap();
         }
         let docs = newest(&held).await;
+        assert_eq!(
+            keys.newest().await.unwrap().iter().collect::<Vec<_>>(),
+            [new]
+        );
         assert_eq!(docs.len(), 1, "{past}: {docs:?}");
         assert_eq!((docs[0].0.as_str(), docs[0].2), (new, at), "{past}");
     }
