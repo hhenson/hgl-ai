@@ -85,6 +85,41 @@ fn the_raw_peak_decides_the_bypass_and_the_scaled_charge_stays_in_the_pool() {
     assert!(owner.take(48 * GIB, false).is_some());
 }
 
+#[tokio::test(start_paused = true)]
+async fn first_iteration_uses_the_highest_recent_peak_until_it_has_its_own() {
+    let host = pool();
+    set(&host, |c| c.step_peak_runs = Some(2));
+    let work = step("unit", "");
+    let key = |purpose: &str| {
+        super::peaks::scope(&json!({
+            "repo":"demo", "unit":"common", "purpose":purpose
+        }))
+    };
+    let iteration = key("iterate");
+    let record = |scope: &str, n: i64, gib: u64| {
+        let mut row = StepSummary::new("unit", StepStatus::Pass);
+        row.peak_at_us = Some(n);
+        row.peak_bytes = Some(gib * GIB);
+        host.record(scope, &format!("run-{n}"), &row);
+    };
+    record(&key("ready"), 1, 20);
+    record(&key("ready"), 2, 10);
+    record(&key("gate"), 3, 1);
+    record(
+        &super::peaks::scope(&json!({"repo":"demo","unit":"other","purpose":"ready"})),
+        4,
+        30,
+    );
+    record(
+        &super::peaks::scope(&json!({"repo":"other","unit":"common","purpose":"ready"})),
+        5,
+        30,
+    );
+    assert_eq!(reserved(&host, &iteration, &work), 11 * GIB);
+    record(&iteration, 6, 1);
+    assert_eq!(reserved(&host, &iteration, &work), GIB + (256 << 20));
+}
+
 #[test]
 fn a_step_reserves_its_highest_measured_peak_and_the_margin() {
     for host in [pool(), mac()] {
@@ -100,7 +135,7 @@ fn a_step_reserves_its_highest_measured_peak_and_the_margin() {
         let small = GIB / 2 + (256 << 20);
         assert_eq!(reserved(&host, "gate", &plain), small);
         assert_eq!(reserved(&host, "gate", &capped), small);
-        // Another purpose, or another step, was not measured.
+        // An unrelated scope and another step were not measured.
         assert_eq!(reserved(&host, "artifact", &plain), 8 * GIB);
         assert_eq!(reserved(&host, "gate", &step("other", "")), 8 * GIB);
 
