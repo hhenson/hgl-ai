@@ -64,7 +64,13 @@ async fn follow(hub: &dyn Hub, round: &Mutex<()>) -> Result<Infallible, HubError
     loop {
         let due = {
             let _round = round.lock().await;
-            check(hub).await?
+            loop {
+                match check(hub).await {
+                    // Another instance wrote the ledger first: again, from what it wrote.
+                    Err(HubError::Conflict { .. }) => continue,
+                    done => break done?,
+                }
+            }
         };
         let passed = async {
             match due {

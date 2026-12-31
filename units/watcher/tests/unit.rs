@@ -12,6 +12,7 @@ use std::time::Duration;
 use chrono::{DateTime, TimeDelta, Utc};
 use futures::StreamExt;
 use hgl_ai_kit::clock::{ScriptedClock, parse_stamp, utc_stamp};
+use hgl_ai_kit::hub::Place;
 use hgl_ai_kit::hub::memory::MemoryHub;
 use hgl_ai_kit::hub::nats::MAX_DOC_BYTES;
 use hgl_ai_kit::{Clock, Draft, Hub, command};
@@ -1875,6 +1876,237 @@ async fn an_unchanged_tick_after_a_restart_is_silent_and_a_bad_picture_clears_no
     running.stop().await.unwrap();
     assert_eq!(active(&mem), [key]);
     assert_eq!(published(&mem).len(), 1);
+}
+
+/// One hub for two instances of the service, with a pull request that waits too long and a
+/// scheduler that has just written its heartbeat.
+struct Pair {
+    mem: MemoryHub,
+    clock: ScriptedClock,
+    rules: hgl_ai_kit::Revision,
+    beat: hgl_ai_kit::Revision,
+}
+
+impl Pair {
+    async fn new() -> Self {
+        let clock = ScriptedClock::new(t("20261220T120000Z"));
+        let mem = MemoryHub::new(Arc::new(clock.clone()));
+        let rules = mem
+            .connect("rules")
+            .doc_create(
+                "doc.rules.rules",
+                json!({ "stall_limits": { "scheduler_stale": "2m", "ready_stalled": "15m" } }),
+            )
+            .await
+            .unwrap();
+        mem.connect("state")
+            .doc_create(
+                "doc.state.pr.demo.5",
+                json!({
+                    "repo": "demo", "number": 5,
+                    "head": "1f0d3c4b5a69788796a5b4c3d2e1f00112233445", "draft": false,
+                    "waits": { "on": "review", "since": "20261220T110000Z" },
+                    "folded": { "place": 2, "id": "p5" }
+                }),
+            )
+            .await
+            .unwrap();
+        let beat = write_heartbeat(&mem.connect("scheduler"), &utc_stamp(clock.now())).await;
+        Self {
+            mem,
+            clock,
+            rules,
+            beat,
+        }
+    }
+
+    async fn start(&self) -> hgl_ai_kit::Running {
+        let hub = Arc::new(self.mem.connect("watcher"));
+        service::start(hub).await.unwrap()
+    }
+
+    async fn tick(&self, id: &str, schedule: &str) -> Place {
+        let now = self.clock.now();
+        let body = json!({
+            "schedule": schedule, "seq": 1, "due": utc_stamp(now),
+            "not_after": utc_stamp(now + TimeDelta::minutes(5)),
+        });
+        let tick = Draft::new("evt.scheduler.tick", body).id(id);
+        let sent = self.mem.connect("scheduler").publish(tick).await;
+        sent.unwrap().place
+    }
+
+    /// The ledger, in which nothing is owed.
+    async fn ledger(&self) -> Ledger {
+        let (ledger, _) = ledger::load(&self.mem.connect("watcher")).await.unwrap();
+        assert!(ledger.outbox.is_empty());
+        ledger
+    }
+
+    /// The kind of each stall event that the hub stored.
+    fn kinds(&self) -> Vec<String> {
+        let events = published(&self.mem);
+        let kinds = events.iter().map(|(_, body)| body["kind"].as_str());
+        kinds.map(|kind| kind.unwrap().to_owned()).collect()
+    }
+}
+
+async fn handled(running: &mut hgl_ai_kit::Running, id: &str) {
+    let status = running
+        .wait(|s| s.stuck.is_some() || s.handled.iter().any(|(_, done, _)| done == id))
+        .await;
+    assert_eq!(status.stuck, None);
+    let done = status.handled.iter().find(|(_, done, _)| done == id);
+    assert_eq!(done.unwrap().2, hgl_ai_kit::Handled::Done);
+}
+
+/// Where the first tick of a [`Pair`] is stored: the start of the first instance is before it.
+const TICK_PLACE: &str = "EVT/2";
+
+/// An instance ends in the middle of a tick, before or after each of its writes, and the
+/// tick is given to the other: one event, and nothing owed.
+#[tokio::test]
+async fn a_tick_that_one_instance_leaves_half_done_gives_one_event() {
+    for point in [
+        format!("create:{LEDGER_KEY}"),
+        "publish:evt.watcher.stall".into(),
+        format!("put:{LEDGER_KEY}"),
+        format!("wrote:{LEDGER_KEY}"),
+        format!("ack:{TICK_PLACE}"),
+    ] {
+        let pair = Pair::new().await;
+        let held = pair.mem.gate(&point);
+        let first = pair.start().await;
+        let place = pair.tick("tick-1", "watch").await;
+        assert_eq!(place.to_string(), TICK_PLACE);
+        held.reached().await;
+        // Of another second, so that an event made anew has another id.
+        pair.clock.advance(TimeDelta::seconds(5));
+        let mut second = pair.start().await;
+        let ended = first.stop_unless(std::future::ready(())).await;
+        assert!(ended.is_none(), "{point}");
+        pair.mem.redeliver(&place);
+        handled(&mut second, "tick-1").await;
+        second.stop().await.unwrap();
+
+        assert_eq!(pair.kinds(), ["ready_stalled"], "{point}");
+        let ledger = pair.ledger().await;
+        assert_eq!(ledger.active.len(), 1, "{point}");
+        assert!(ledger.active.values().all(|f| f.notified), "{point}");
+    }
+}
+
+/// An instance is overtaken before it writes the ledger: by the other one with the same
+/// tick, and with the tick of another schedule. It goes on at once from what is there now,
+/// is not stuck, and what the other wrote stays.
+#[tokio::test]
+async fn an_instance_that_is_overtaken_in_a_tick_goes_on_at_once() {
+    for other in [None, Some("nightly")] {
+        let pair = Pair::new().await;
+        let held = pair.mem.gate(&format!("create:{LEDGER_KEY}"));
+        let mut first = pair.start().await;
+        let place = pair.tick("tick-1", "watch").await;
+        held.reached().await;
+        pair.clock.advance(TimeDelta::seconds(5));
+        let mut second = pair.start().await;
+        match other {
+            None => {
+                pair.mem.redeliver(&place);
+                handled(&mut second, "tick-1").await;
+            }
+            Some(schedule) => {
+                pair.tick("tick-2", schedule).await;
+                handled(&mut second, "tick-2").await;
+            }
+        }
+        held.open();
+        handled(&mut first, "tick-1").await;
+        first.stop().await.unwrap();
+        second.stop().await.unwrap();
+
+        assert_eq!(pair.kinds(), ["ready_stalled"]);
+        let ledger = pair.ledger().await;
+        assert_eq!(ledger.active.len(), 1);
+        let schedules: Vec<_> = ledger.schedules.keys().map(String::as_str).collect();
+        let expected: Vec<_> = other.into_iter().chain(["watch"]).collect();
+        assert_eq!(schedules, expected);
+    }
+}
+
+/// Both instances keep the deadline of the heartbeat, which passes with time or by a lower
+/// limit in the rules. One that is overtaken as it reports still keeps it: with the other
+/// gone, a fresh heartbeat clears the incident at once.
+#[tokio::test]
+async fn two_deadlines_report_a_stopped_scheduler_once() {
+    for lowered in [false, true] {
+        let pair = Pair::new().await;
+        let held = pair.mem.gate(&format!("create:{LEDGER_KEY}"));
+        let first = pair.start().await;
+        if lowered {
+            pair.clock.advance(TimeDelta::seconds(60));
+            let rules = json!({ "stall_limits": { "scheduler_stale": "30s" } });
+            pair.mem
+                .connect("rules")
+                .doc_update("doc.rules.rules", rules, pair.rules)
+                .await
+                .unwrap();
+        } else {
+            pair.clock.advance(TimeDelta::seconds(121));
+        }
+        held.reached().await;
+        pair.clock.advance(TimeDelta::seconds(5));
+        let second = pair.start().await;
+        pair.mem.until(|mem| owed_by_write(mem) == [1, 0]).await;
+        held.open();
+        second.stop().await.unwrap();
+
+        let beat = json!({
+            "instance": "host-1:42", "lease": 1, "at": utc_stamp(pair.clock.now()),
+            "schedules": 1, "armed": 1, "overdue": 0
+        });
+        pair.mem
+            .connect("scheduler")
+            .doc_update("doc.scheduler.heartbeat", beat, pair.beat)
+            .await
+            .unwrap();
+        pair.mem.until(|mem| active(mem).is_empty()).await;
+        first.stop().await.unwrap();
+        assert_eq!(pair.kinds(), ["scheduler_stale"]);
+        pair.ledger().await;
+    }
+}
+
+/// An instance ends as its deadline reports, before or after each of its writes: the other
+/// one reports once.
+#[tokio::test]
+async fn a_deadline_that_one_instance_leaves_half_done_gives_one_event() {
+    for point in [
+        format!("create:{LEDGER_KEY}"),
+        "publish:evt.watcher.stall".into(),
+        format!("put:{LEDGER_KEY}"),
+        format!("wrote:{LEDGER_KEY}"),
+    ] {
+        let pair = Pair::new().await;
+        let held = pair.mem.gate(&point);
+        let first = pair.start().await;
+        pair.clock.advance(TimeDelta::seconds(121));
+        held.reached().await;
+        pair.clock.advance(TimeDelta::seconds(5));
+        // The deadline is no work of the service's messages: it ends with the service.
+        first.stop().await.unwrap();
+        let mut second = pair.start().await;
+        pair.mem.until(|mem| owed_by_write(mem) == [1, 0]).await;
+        // A tick finds the same incident: of it, nothing new.
+        pair.tick("tick-1", "watch").await;
+        handled(&mut second, "tick-1").await;
+        second.stop().await.unwrap();
+        assert_eq!(
+            pair.kinds(),
+            ["scheduler_stale", "ready_stalled"],
+            "{point}"
+        );
+        pair.ledger().await;
+    }
 }
 
 /// The disk stall of a host with `free` GB of the 200 it has to keep.
