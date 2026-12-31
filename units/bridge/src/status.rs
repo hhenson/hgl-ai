@@ -736,8 +736,12 @@ impl View {
     }
 
     /// That a worker's lines wait for the tick after which one turn takes them ([`gather`]).
-    /// It is no stall.
+    /// It is no stall. A control seat alone gathers: a worker or a topic that has such a note
+    /// takes it as any other.
     fn gathers(&self, open: &Open, served: &str) -> Option<String> {
+        if !matches!(open.seat, Seat::Control { .. }) {
+            return None;
+        }
         let msg = open.msg.as_ref().filter(|_| !open.delivers)?;
         let role = bound::control_role(&self.rules, served);
         let role = role.as_str().unwrap_or_default();
@@ -1933,8 +1937,19 @@ mod tests {
         let asked = json!({"note":"asked","seat":desk,
             "overrides":[{"request":"r1","way":"deliver"}]});
         rig.doc("doc.bridge.note.asked", asked).await;
+        // One that was sent to a worker waits for no tick.
+        rig.bound("impl", 12, "one", json!({})).await;
+        let to = worker("impl", 12);
+        let sent = Draft::new("note.distil", json!({})).id("sent");
+        let seat = seat_of(&to).unwrap();
+        rig.bridge.send_note_to(&seat, sent).await.unwrap();
+        let taken = json!({"note":"sent","seat":to,"kind":"note.distil",
+            "sender":"bridge.one","state":"taken"});
+        rig.state(taken).await;
 
         let done = rig.look().await;
+        assert_eq!(note(&done, "sent")["waits"], "busy");
+        assert!(!text_of(&done, "sent").contains("next tick"));
         assert_eq!(note(&done, "lines")["waits"], "tick");
         assert_eq!(note(&done, "lines")["kind"], "distil");
         assert_ne!(note(&done, "asked")["waits"], "tick");
