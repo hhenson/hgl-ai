@@ -794,7 +794,7 @@ impl Bridge {
                             self.state.proof_turn = true;
                         } else {
                             self.state.proof_turn = false;
-                            self.beat_bound(until).await;
+                            self.worker_pass(&leases, until, false).await?;
                         }
                         self.renew_due(Some(&leases)).await?;
                         follows.beat();

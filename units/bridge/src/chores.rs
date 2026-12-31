@@ -168,54 +168,79 @@ fn session(program: PathBuf) -> Command {
     command
 }
 
-// Darwin can lose the leader's task before a pipe held by a descendant
-// times out. The unreaped child still reserves the session number, but
-// there is no longer an audit token with which to pin the leader.
+// A process that disappeared during verification could have left a child
+// behind the listing cursor. Only an already dead identity is conclusive.
+#[cfg(any(test, target_os = "macos"))]
+#[derive(Default)]
+struct Departures(BTreeMap<u32, (u64, u64)>);
+
+#[cfg(any(test, target_os = "macos"))]
+impl Departures {
+    fn uncertain(&mut self, pid: u32, birth: Option<(u64, u64)>, verifying: bool) -> bool {
+        if !verifying {
+            if let Some(at) = birth {
+                self.0.insert(pid, at);
+            }
+            return false;
+        }
+        birth.is_none_or(|at| self.0.get(&pid) != Some(&at))
+    }
+}
+
+// Darwin can lose the leader's task before a descendant closes the pipe.
+// The unreaped child still reserves the session number.
 #[cfg(target_os = "macos")]
 fn orphaned_session(leader: u32) -> std::io::Result<bool> {
     use kit::session::{Process, bsd, pids};
-    let mut found = false;
-    let listed = pids()?;
-    if !listed.contains(&leader) {
-        return Err(std::io::Error::other("missing unreaped session leader"));
-    }
-    for pid in listed {
-        if pid <= 1 || pid == leader {
-            continue;
+    let mut dead = Departures::default();
+    for verifying in [false, true] {
+        let listed = pids()?;
+        if !listed.contains(&leader) {
+            return Err(std::io::Error::other("missing unreaped session leader"));
         }
-        // SAFETY: getsid takes a process number. Only the pinned handle
-        // below can authorize a signal after this preliminary filter.
-        let sid = unsafe { libc::getsid(pid as i32) };
-        if sid < 0 {
-            let error = std::io::Error::last_os_error();
-            if error.raw_os_error() != Some(libc::ESRCH) {
-                return Err(error);
+        let mut retry = false;
+        for pid in listed {
+            if pid <= 1 || pid == leader {
+                continue;
             }
-            continue;
+            // SAFETY: getsid takes a process number. The pinned handle
+            // below rechecks membership before sending a signal.
+            let sid = unsafe { libc::getsid(pid as i32) };
+            if sid < 0 {
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() != Some(libc::ESRCH) {
+                    return Err(error);
+                }
+            } else if sid != leader as i32 {
+                continue;
+            }
+            let state = bsd(pid);
+            if sid < 0 || state.as_ref().is_ok_and(|b| b.pbi_status == libc::SZOMB) {
+                let birth = state
+                    .ok()
+                    .filter(|b| b.pbi_status == libc::SZOMB)
+                    .map(|b| (b.pbi_start_tvsec, b.pbi_start_tvusec));
+                retry |= dead.uncertain(pid, birth, verifying);
+                continue;
+            }
+            state?;
+            let member = Process::open(pid)?;
+            if member.session()? == leader {
+                member.signal(libc::SIGKILL)?;
+            }
+            retry = true;
         }
-        if sid != leader as i32 {
-            continue;
-        }
-        if bsd(pid)?.pbi_status == libc::SZOMB {
-            continue;
-        }
-        let member = Process::open(pid)?;
-        if member.session()? == leader {
-            member.signal(libc::SIGKILL)?;
-            found = true;
+        if retry {
+            return Ok(true);
         }
     }
-    Ok(found)
+    Ok(false)
 }
 
 fn clean_session(id: u32, budget: std::time::Duration) -> std::io::Result<bool> {
     use kit::session::{Process, Session};
     #[cfg(target_os = "macos")]
     if kit::session::bsd(id)?.pbi_status == libc::SZOMB {
-        // Check again for descendants forked during enumeration.
-        if orphaned_session(id)? {
-            return Ok(true);
-        }
         return orphaned_session(id);
     }
     let session = Session::pin(Process::open(id)?, budget)?;
@@ -338,6 +363,23 @@ impl Sessions {
     }
 }
 
+// The caller can retire its journal when a PR closes. Only the cleanup
+// task can release its share of the admission lock.
+pub(super) async fn keep_reserved(
+    tree: Arc<FileLock>,
+    first: tokio::sync::oneshot::Sender<Result<()>>,
+    stop: impl Future<Output = Result<()>>,
+    retry: impl Future<Output = ()>,
+) {
+    let result = stop.await;
+    let unresolved = result.is_err();
+    let _ = first.send(result);
+    if unresolved {
+        retry.await;
+    }
+    drop(tree);
+}
+
 /// Run a single JSON request. The file remains alive until the child exits.
 pub(super) async fn request_json(
     bus: &Bus,
@@ -346,6 +388,7 @@ pub(super) async fn request_json(
     args: &[&str],
     request: &Value,
     failure: &str,
+    tree: Option<Arc<FileLock>>,
 ) -> Result<Value> {
     let file = tempfile::NamedTempFile::new().context(NotStarted)?;
     serde_json::to_writer(file.as_file(), request).context(NotStarted)?;
@@ -392,10 +435,32 @@ pub(super) async fn request_json(
             Ok(serde_json::from_slice(&bytes)?)
         },
         async |child| {
-            documents
-                .sessions
-                .terminate(&key, child, &*clock, limit)
-                .await
+            let Some(tree) = tree else {
+                return documents
+                    .sessions
+                    .terminate(&key, child, &*clock, limit)
+                    .await;
+            };
+            let clock = clock.clone();
+            let mut slot = child.take();
+            let (first, result) = tokio::sync::oneshot::channel();
+            tokio::spawn(async move {
+                let sessions = &documents.sessions;
+                let stop = sessions.terminate(&key, &mut slot, &*clock, limit);
+                let retry = async {
+                    loop {
+                        clock.until(clock.now() + tuning::beat()).await;
+                        match sessions.retry(&key, &*clock, limit).await {
+                            Ok(()) => break,
+                            Err(error) => {
+                                tracing::warn!("follow cleanup still pending for {key}: {error:#}")
+                            }
+                        }
+                    }
+                };
+                keep_reserved(tree, first, stop, retry).await;
+            });
+            result.await?
         },
     )
     .await
@@ -414,7 +479,7 @@ pub(super) async fn forget(
         .cloned()
         .unwrap_or_else(|| format!("seat-{runtime}").into());
     let failure = format!("seat-{runtime} forget failed");
-    let result = request_json(bus, limit, program, &["forget"], request, &failure).await?;
+    let result = request_json(bus, limit, program, &["forget"], request, &failure, None).await?;
     bus.check(
         "cmd.seat.forget.v1",
         &json!({"args":["--request","request.json","--json"],"exit":0,
@@ -571,6 +636,17 @@ mod deadline_tests {
     use super::*;
 
     crate::integration_items!("src_chores_tests.rs");
+
+    #[test]
+    fn an_exit_during_verification_requires_another_listing() {
+        let mut dead = Departures::default();
+        assert!(!dead.uncertain(10, None, false));
+        assert!(!dead.uncertain(11, Some((1, 2)), false));
+        assert!(dead.uncertain(12, None, true));
+        assert!(dead.uncertain(12, Some((2, 3)), true));
+        assert!(dead.uncertain(11, Some((3, 4)), true));
+        assert!(!dead.uncertain(11, Some((1, 2)), true));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn a_full_listing_is_retried_before_releasing_the_claim() {

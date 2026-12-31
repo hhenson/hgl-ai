@@ -303,8 +303,15 @@ impl Watch {
                     drop(lock);
                     return input.scan(bus, author, cursor).await;
                 }
+                let lock = Arc::new(lock);
                 input
-                    .apply(&bus, author, roles, &activity, snapshot)
+                    .apply(
+                        &bus,
+                        author,
+                        (roles.0, roles.1, Some(lock.clone())),
+                        &activity,
+                        snapshot,
+                    )
                     .await?;
                 drop(lock);
                 Ok(None)
@@ -706,7 +713,7 @@ impl Input {
     async fn invoke(
         &self,
         bus: &Bus,
-        roles: (PathBuf, u32),
+        roles: (PathBuf, u32, Option<Arc<FileLock>>),
         offer: Option<Revision>,
     ) -> Result<Value> {
         let mut request = json!(self);
@@ -725,6 +732,7 @@ impl Input {
             &args,
             &request,
             &failure,
+            roles.2,
         )
         .await?;
         bus.check(
@@ -881,7 +889,7 @@ impl Input {
         &self,
         bus: &Bus,
         author: Option<Seat>,
-        roles: (PathBuf, u32),
+        roles: (PathBuf, u32, Option<Arc<FileLock>>),
         activity: &ActivityDocs,
         snapshot: Option<Snapshot>,
     ) -> Result<()> {
@@ -1213,7 +1221,7 @@ mod tests {
             .apply(
                 &bus,
                 None,
-                (roles, Tuning::default().tree_limit_s),
+                (roles, Tuning::default().tree_limit_s, None),
                 &activity,
                 None,
             )
@@ -1227,7 +1235,7 @@ mod tests {
         let failed = input.apply(
             &bus,
             None,
-            (PathBuf::new(), Tuning::default().tree_limit_s),
+            (PathBuf::new(), Tuning::default().tree_limit_s, None),
             &activity,
             None,
         );
@@ -1237,6 +1245,24 @@ mod tests {
         assert_eq!(held.value, armed.value);
         let warning = health(&bus).await?.unwrap();
         assert!(warning.detail.contains("demo#40"));
+        let data = tempfile::tempdir()?;
+        let (mut bridge, _) = service::tests::maintenance().await;
+        bridge.opts.data_dir = data.path().into();
+        let task = json!({"repo":input.repo,"issue":input.issue});
+        let tree = seat::task_tree(&task, &bridge.opts.host).unwrap();
+        let admission = bridge.trees().await.admission(&task, &[]);
+        let reservation = Arc::new(lock::alone(data.path(), &tree)?.unwrap());
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let (first, expired) = tokio::sync::oneshot::channel();
+        let cleanup = tokio::spawn(chores::keep_reserved(
+            reservation,
+            first,
+            async { anyhow::bail!("cleanup expired") },
+            async {
+                wait.await.unwrap();
+            },
+        ));
+        assert!(expired.await?.is_err());
         let pr = json!({"repo":"demo","number":40,"head":input.head,"closed":true});
         state.doc_create("doc.state.pr.demo.40", pr).await?;
         let roles = PathBuf::new();
@@ -1244,13 +1270,17 @@ mod tests {
             .apply(
                 &bus,
                 None,
-                (roles, Tuning::default().tree_limit_s),
+                (roles, Tuning::default().tree_limit_s, None),
                 &activity,
                 None,
             )
             .await?;
         assert!(bus.hub.doc_get(flight).await?.is_none());
         assert!(health(&bus).await?.is_none());
+        assert!(admission.hold(&bus).await.is_none());
+        release.send(()).unwrap();
+        cleanup.await?;
+        assert!(admission.hold(&bus).await.unwrap().tree.is_some());
         Ok(())
     }
 
@@ -1288,7 +1318,7 @@ mod tests {
             first.apply(
                 &bus,
                 None,
-                (PathBuf::new(), Tuning::default().tree_limit_s),
+                (PathBuf::new(), Tuning::default().tree_limit_s, None),
                 &activity,
                 None,
             )
@@ -1339,7 +1369,7 @@ mod tests {
                 .apply(
                     &bus,
                     Some(author.clone()),
-                    (PathBuf::new(), Tuning::default().tree_limit_s),
+                    (PathBuf::new(), Tuning::default().tree_limit_s, None),
                     &activity,
                     None,
                 )
