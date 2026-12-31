@@ -427,20 +427,28 @@ impl Opened {
             }
         }
         let last = last.map(|(push, _)| push);
-        match (edges, last) {
-            // Without a push row an unread opening row could follow.
-            (1.., None) if push == 0 => Anchor {
-                place: self.settled,
-                head: tips[0].clone(),
-                updates: self.base,
-                push,
-            },
-            _ => Anchor {
-                place,
-                head: tips[edges].clone(),
-                updates: self.base + edges as u64,
-                push: last.unwrap_or(push),
-            },
+        // Without a push row an unread opening row could follow.
+        let push = last.unwrap_or(push);
+        if edges > 0 && push == 0 {
+            place = self.settled;
+            edges = 0;
+        }
+        // A replay with missing timeline rows needs the reopen even when
+        // the retained updates all follow it. Drop pairs once the saved
+        // push has passed them. Newer activities will be read again.
+        let reopens = self
+            .reopens
+            .iter()
+            .filter_map(|(&pair, &action)| {
+                (pair.1 > push && action <= place).then_some((pair, action))
+            })
+            .collect();
+        Anchor {
+            place,
+            head: tips[edges].clone(),
+            updates: self.base + edges as u64,
+            push,
+            reopens,
         }
     }
 }
@@ -722,7 +730,10 @@ impl<'a> Feed<'a> {
         let mut found = History {
             before: anchor.map(|anchor| anchor.head.clone()),
             updates: Vec::new(),
-            reopens: BTreeMap::new(),
+            reopens: anchor
+                .into_iter()
+                .flat_map(|a| a.reopens.iter().copied())
+                .collect(),
             base: anchor.map_or(0, |anchor| anchor.updates),
             settled: anchor.map(|anchor| anchor.place).unwrap_or_default(),
             recent: Activity::default(),

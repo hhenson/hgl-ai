@@ -29,7 +29,6 @@ impl Queue {
     pub(in crate::adaptor) fn put(&self, target: Target) {
         let mut state = self.state.lock().unwrap();
         if !state.pending.contains(&target) {
-            state.failed.remove(&target);
             state.pending.push_back(target);
             self.wake.notify_one();
         }
@@ -58,14 +57,16 @@ impl Queue {
         }
     }
 
-    // A failed read is retried by the worker. Report its cause to Ready
-    // while keeping the normal refusal deadline for unproved histories.
+    // Scheduling a retry does not answer the last failed read. Deliver
+    // that result once, even if a periodic read already queued its retry.
     pub(in crate::adaptor) fn waiting(&self, target: Target) -> Result<bool, Unplaced> {
         let mut state = self.state.lock().unwrap();
         let pending = state.pending.contains(&target);
         if let Some(failure) = state.failed.remove(&target) {
-            state.pending.push_back(target);
-            self.wake.notify_one();
+            if !pending {
+                state.pending.push_back(target);
+                self.wake.notify_one();
+            }
             return Err(failure);
         }
         Ok(pending)
@@ -158,6 +159,8 @@ async fn waiting_reads_precede_catch_up_periodic_and_failed_retries() {
     queue.finish(Ok(true));
     assert_eq!(queue.next().await, key(2));
     queue.finish(Err(Unplaced::Status(StatusCode::BAD_GATEWAY)));
+    // A periodic read can schedule the retry before Ready sees the failure.
+    queue.put(key(2));
     assert_eq!(
         queue.waiting(key(2)),
         Err(Unplaced::Status(StatusCode::BAD_GATEWAY))
@@ -169,4 +172,6 @@ async fn waiting_reads_precede_catch_up_periodic_and_failed_retries() {
     assert_eq!(queue.next().await, key(1));
     queue.finish(Ok(false));
     assert_eq!(queue.next().await, key(2));
+    queue.finish(Ok(false));
+    assert_eq!(queue.waiting(key(2)), Ok(false));
 }

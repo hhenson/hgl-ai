@@ -366,6 +366,46 @@ async fn a_push_before_the_first_turn_stays_pending_for_ready() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_background_anchor_keeps_the_reopen_for_a_missing_row_after_restart() {
+    const MIDDLE: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    let (bus, _, state, scan) = cold().await;
+    {
+        let mut f = state.lock().unwrap();
+        f.timeline = json!([
+            push(81, HEAD),
+            {"id":82,"type":"close","created_at":DATE},
+            {"id":83,"type":"reopen","created_at":DATE},
+            push(84, NEXT),
+            push(86, LAST)
+        ]);
+        f.status_actions = vec![
+            (0, "close_pull_request", 82),
+            (0, "reopen_pull_request", 83),
+        ];
+        f.ref_updates = vec![NEXT, MIDDLE, LAST];
+        // All three moves and both status actions have aged off page one.
+        f.status_actions
+            .extend((0..50).map(|_| (3, "comment_issue", 0)));
+    }
+    let ready = at(&scan, &state, LAST);
+    record::anchors::once(&scan).await;
+    let doc = scan.hub.doc_get(&open_key()).await.unwrap().unwrap();
+    let progress = &doc.value["progress"];
+    assert_eq!(progress["anchor"]["push"], 81);
+    assert_eq!(progress["anchor"]["reopens"][0][0], json!([82, 83]));
+    assert!(progress["reopen_action"].is_null());
+    assert_eq!(snapshots(&bus).len(), 1);
+    record::anchors::once(&scan).await;
+
+    let restarted = start(&bus, &state);
+    assert_eq!(apply(&restarted, &ready).await, Handled::Done);
+    assert_eq!(snapshots(&bus).last().unwrap().body["push"], 86);
+    let doc = restarted.hub.doc_get(&open_key()).await.unwrap().unwrap();
+    assert_eq!(doc.value["progress"]["anchor"]["push"], 86);
+    assert!(doc.value["progress"]["anchor"]["reopens"].is_null());
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_background_hole_names_the_missing_push_and_waits_for_a_fresh_failure() {
     let (_, clock, state, scan) = cold().await;
     {
@@ -376,6 +416,7 @@ async fn a_background_hole_names_the_missing_push_and_waits_for_a_fresh_failure(
     }
     let ready = at(&scan, &state, LAST);
     record::anchors::once(&scan).await;
+    scan.anchors.put(("demo".into(), 40));
     let Handled::Stuck(why) = apply(&scan, &ready).await else {
         panic!("missing background failure")
     };

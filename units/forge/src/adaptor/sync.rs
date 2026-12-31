@@ -194,6 +194,10 @@ pub(crate) struct Anchor {
     head: String,
     updates: u64,
     push: u64,
+    /// Close and reopen comment IDs with their reopen activity. The feed
+    /// can pass a reopen before the timeline prefix includes its next push.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    reopens: Vec<((u64, u64), Activity)>,
 }
 
 /// What is known of the opening apart from the feed, and where to stop.

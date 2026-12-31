@@ -356,10 +356,12 @@ show no closure since then and no push that the feed rows do not explain.
 Scans and deliveries queue a background read for each open local PR.
 Periodic reads refresh it. Ready waits for a queued first read even
 when the head moves. The worker saves a position before any pending
-moves so Ready can still prove them. It spends no push receipt.
+moves so Ready can still prove them. It keeps the matching close and
+reopen evidence until the saved push passes the reopen. It spends no
+push receipt.
 The first walk catches up with a second pass and saves its place only
-if the PR cursor is unchanged. Ready reports a failed proof once and
-queues another read behind those already waiting.
+if the PR cursor is unchanged. Ready reports a failed proof once, even
+if a periodic read has already queued its retry.
 When a page moves, the reader finds the last row it took and continues
 after it. A changed row at that ID contradicts the read. The warning
 names the failure and the number of pages requested.
