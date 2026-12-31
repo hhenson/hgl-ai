@@ -1233,18 +1233,11 @@ async fn overall_limit_ends_prepare_and_pack_even_with_live_host_beats() {
     }
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_successor_cannot_free_a_tree_with_an_unproven_local_writer() {
+async fn successor_with_record(site: &Site, what: &str, writable: String) -> (Worker, String) {
     use crate::exec::{
         local::Local,
         record::{Container, Record, Records},
     };
-    let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
-    site.list_build();
-    let mut row = site.ask(FIRST);
-    row["status"] = "running".into();
-    row["taking_tree"] = true.into();
-    site.h.doc_create(&key(FIRST), row).await.unwrap();
     let root = site.worker.lane.cfg.root.clone();
     let nonce = crate::exec::launch::new_nonce().unwrap();
     let records = Records::new(root.join("records"));
@@ -1252,13 +1245,13 @@ async fn a_successor_cannot_free_a_tree_with_an_unproven_local_writer() {
         records
             .create(Record {
                 nonce: nonce.clone(),
-                what: "tree".into(),
+                what: what.into(),
                 owner: 1,
                 container: Container::Session {
                     sid: Some(u32::MAX),
                     leader: Some(1),
                 },
-                roots: vec!["/".into()],
+                roots: vec![writable],
                 boot: crate::procs::boot_id(),
                 slice: None,
             })
@@ -1272,6 +1265,18 @@ async fn a_successor_cannot_free_a_tree_with_an_unproven_local_writer() {
     );
     let next = Worker::new(lane);
     next.lane.exec.unit_launcher().unwrap().take_over().unwrap();
+    (next, nonce)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_successor_cannot_free_a_tree_with_an_unproven_local_writer() {
+    let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    site.list_build();
+    let mut row = site.ask(FIRST);
+    row["status"] = "running".into();
+    row["taking_tree"] = true.into();
+    site.h.doc_create(&key(FIRST), row).await.unwrap();
+    let (next, nonce) = successor_with_record(&site, "tree", "/".into()).await;
     next.reconcile_runs(site.h.clone()).await.unwrap();
     let row = site.saved(FIRST).await;
     assert_eq!(row["status"], "not-run");

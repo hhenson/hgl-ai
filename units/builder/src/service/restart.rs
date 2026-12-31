@@ -42,14 +42,25 @@ impl Worker {
         Ok(())
     }
 
-    /// Settle the builds that a former start left. This asks tree nothing.
-    pub(super) async fn settle_runs(&self, h: Bus) -> Result<()> {
-        let root = self.lane.cfg.root.join("artifacts");
-        if let Err(error) =
-            tokio::task::spawn_blocking(move || crate::pack::reclaim_stages(&root)).await?
-        {
+    pub(super) async fn reclaim_stages(&self, only: Option<&str>) -> Result<()> {
+        let worker = self.clone();
+        let only = only.map(str::to_owned);
+        let scan = move || {
+            crate::pack::reclaim_stages(&worker.lane, |id| {
+                only.as_deref().is_none_or(|build| build == id)
+                    && !worker.handed_over()
+                    && !worker.held_beside(id)
+            })
+        };
+        if let Err(error) = tokio::task::spawn_blocking(scan).await? {
             tracing::warn!(%error, "cannot recover pack staging directories");
         }
+        Ok(())
+    }
+
+    /// Settle the builds that a former start left. This asks tree nothing.
+    pub(super) async fn settle_runs(&self, h: Bus) -> Result<()> {
+        self.reclaim_stages(None).await?;
         let history = self.history(h.as_ref()).await?;
         // Before any build starts, so that its steps reserve what former ones used.
         if let Some(pool) = self.lane.pool() {

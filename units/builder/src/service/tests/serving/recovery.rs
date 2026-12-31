@@ -273,6 +273,25 @@ async fn release_checks_do_not_rescan_history_for_each_unmarked_build() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_unlocked_stage_waits_for_its_resource_command() {
+    let site = Site::new("").await;
+    let root = site.worker.lane.cfg.root.join("artifacts");
+    fs::create_dir_all(&root).unwrap();
+    let stage = crate::pack::stage(&root, FIRST).unwrap().0.keep();
+    let other = crate::pack::stage(&root, SECOND).unwrap().0.keep();
+    let build = stage.join("producer/build");
+    fs::create_dir_all(&build).unwrap();
+    let writable = build.canonicalize().unwrap().to_str().unwrap().to_owned();
+    let (next, nonce) = successor_with_record(&site, "resource", writable).await;
+    next.settle_runs(site.h.clone()).await.unwrap();
+    assert!(build.exists());
+    assert!(!other.exists());
+    next.lane.exec.set_aside(&nonce).unwrap();
+    next.settle_runs(site.h.clone()).await.unwrap();
+    assert!(!stage.exists());
+}
+
+#[tokio::test(start_paused = true)]
 async fn recovery_removes_abandoned_staging_but_spares_a_live_pack() {
     use std::os::unix::fs::PermissionsExt;
 

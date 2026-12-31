@@ -164,8 +164,8 @@ pub(crate) fn stage(root: &Path, id: &str) -> Result<(tempfile::TempDir, crate::
 
 /// Only named staging directories participate. Old anonymous temporary
 /// directories carry no proof of ownership and may still have a writer.
-pub(crate) fn reclaim_stages(root: &Path) -> io::Result<()> {
-    let entries = match fs::read_dir(root) {
+pub(crate) fn reclaim_stages(lane: &Lane, eligible: impl Fn(&str) -> bool) -> io::Result<()> {
+    let entries = match fs::read_dir(lane.cfg.root.join("artifacts")) {
         Ok(entries) => entries,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
@@ -182,15 +182,35 @@ pub(crate) fn reclaim_stages(root: &Path) -> io::Result<()> {
         };
         if suffix.is_empty()
             || crate::build::check_build_id(id).is_err()
+            || !eligible(id)
             || !entry.file_type()?.is_dir()
         {
             continue;
         }
         let path = entry.path();
-        // A stopped resource producer may have left read-only directories.
-        if let Some(_guard) = lock_stage(&path)?
-            && let Err(error) = crate::exec::local::remove_dir(&path)
-        {
+        let Some(_guard) = lock_stage(&path)? else {
+            continue;
+        };
+        // The lock dies with the builder. A resource command can outlive it
+        // and still have a writable root below this directory.
+        if lane.exec.kind() == "local" {
+            let canonical = match path.canonicalize() {
+                Ok(dir) => dir,
+                Err(error) => {
+                    tracing::warn!(%id, %error, "cannot resolve pack path");
+                    continue;
+                }
+            };
+            let Some(dir) = canonical.to_str() else {
+                tracing::warn!(%id, "cannot check non-UTF-8 pack path");
+                continue;
+            };
+            if let Err(error) = lane.exec.settle(Some(dir)) {
+                tracing::warn!(%id, ?error, "cannot prove pack writer has ended");
+                continue;
+            }
+        }
+        if let Err(error) = crate::exec::local::remove_dir(&path) {
             tracing::warn!(%id, ?error, "cannot remove abandoned pack");
         }
     }
