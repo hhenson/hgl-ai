@@ -1438,7 +1438,12 @@ impl Work {
                     Wait::Work { unit, work, .. } if unit == e.unit => result.id != work.id,
                     _ => true,
                 });
-                if current && e.kind.ends_with("not_run") && !pipeline::gate_result(e) {
+                // The operator's own build: its end leaves the task no wait,
+                // since no later event would settle that.
+                let own = e.kind == "evt.builder.not_run"
+                    && b["purpose"] == "iterate"
+                    && e.about["ask"].is_string();
+                if current && e.kind.ends_with("not_run") && !own && !pipeline::gate_result(e) {
                     let key = Wait::Work {
                         unit: e.unit.into(),
                         work: result,
