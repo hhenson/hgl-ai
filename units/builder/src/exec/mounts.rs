@@ -240,6 +240,19 @@ fn permitted() -> io::Result<bool> {
     decide(&PERMITTED, trial)
 }
 
+#[cfg(all(test, feature = "integration"))]
+pub(super) fn require_private_mounts(test: &str) -> bool {
+    let reason = if unsafe { libc::geteuid() } == 0 {
+        "private job mounts require a non-root builder"
+    } else if !permitted().expect("probe private job mounts") {
+        "the host refuses private job mounts"
+    } else {
+        return true;
+    };
+    writeln!(io::stderr(), "not run: {test}: {reason}").unwrap();
+    false
+}
+
 fn decide(
     cache: &Mutex<Option<bool>>,
     trial: impl FnOnce() -> io::Result<ExitStatus>,

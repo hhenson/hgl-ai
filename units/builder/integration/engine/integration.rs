@@ -1028,7 +1028,11 @@ impl LinkedFixture {
             expected,
             "{summary:?}\n{}\n{}\n{}",
             log("@fetch-compiler-plain.log"),
-            log("@resource-compiler-plain.log"),
+            format_args!(
+                "{}{}",
+                log("@resource-compiler-plain.log"),
+                log("@resource-lib-plain.log")
+            ),
             log("use.log")
         );
         (task, summary)
@@ -1640,11 +1644,45 @@ denied 'cat "$common/../../../secret"'
     assert!(!task.join("units/demo/new").exists() && !common.join("new").exists());
 }
 
+/// Check the host rights needed by Linux resource producers before running a fixture.
+#[cfg(target_os = "linux")]
+fn resource_cap(test: &str) -> Option<String> {
+    use std::io::Write as _;
+    use std::os::unix::net::UnixStream;
+
+    let cap = real_cap();
+    let result = Command::new(&cap)
+        .args(["cap", "health", "--json", "--profile", "source"])
+        .output()
+        .unwrap();
+    let health: Value = serde_json::from_slice(&result.stdout)
+        .unwrap_or_else(|e| panic!("cannot read cap health: {e}: {result:?}"));
+    let checks: Vec<hgl_ai_kit::way::Check> =
+        serde_json::from_value(health["checks"].clone()).unwrap();
+    let profile = checks.iter().find(|check| check.name == "profile").unwrap();
+    let reason = if profile.level == hgl_ai_kit::way::Level::Fail {
+        profile.detail.clone()
+    } else {
+        match UnixStream::pair() {
+            Ok(_) => return Some(cap),
+            Err(e) if matches!(e.raw_os_error(), Some(libc::EACCES | libc::EPERM)) => {
+                format!("the host refuses the source profile's Unix socketpair: {e}")
+            }
+            Err(e) => panic!("cannot probe the source profile's Unix socketpair: {e}"),
+        }
+    };
+    writeln!(std::io::stderr(), "not run: {test}: {reason}").unwrap();
+    None
+}
+
 /// The producer sees only the selected source. A test may read the
 /// extracted tar, but cannot write to it or reach the supervisor's copy.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn real_cap_keeps_the_resource_outside_author_writes() {
+    let Some(cap) = resource_cap("real_cap_keeps_the_resource_outside_author_writes") else {
+        return;
+    };
     let sdk = tempfile::tempdir().unwrap();
     fs::write(sdk.path().join("version"), "installed").unwrap();
     let fixture = LinkedFixture::configured(
@@ -1692,7 +1730,9 @@ cp unit.toml "$HGL_AI_BUILD_DIR/out/data"
     let row = &summary.resources[0];
     assert!(
         matches!(&row.result, crate::build::ResourceResult::Made { .. }),
-        "{summary:?}"
+        "{summary:?}\n{}",
+        fs::read_to_string(Path::new(&summary.log_dir).join("@resource-lib-plain.log"))
+            .unwrap_or_default()
     );
     let tar = lane
         .cfg
@@ -1720,7 +1760,7 @@ cp unit.toml "$HGL_AI_BUILD_DIR/out/data"
     );
     let scratch = fixture.root.join("private");
     fs::create_dir(&scratch).unwrap();
-    let result = Command::new(real_cap())
+    let result = Command::new(&cap)
         .current_dir(&scratch)
         .args(["cap", "1G", "--profile", "test", "--writable"])
         .arg(&scratch)
@@ -2688,6 +2728,9 @@ fn real_cap_fetches_main_with_the_settings_of_the_linked_checkout() {
 #[tokio::test]
 async fn pinned_resource_is_reused_only_from_the_landed_producer() {
     use crate::build::ResourceResult::{Made, Taken};
+    let Some(cap) = resource_cap("pinned_resource_is_reused_only_from_the_landed_producer") else {
+        return;
+    };
     let repos = tempfile::tempdir().unwrap();
     let tool = repos.path().join("tool");
     let data = repos.path().join("data");
@@ -2789,14 +2832,17 @@ run='test "$("$HGL_AI_RESOURCE_COMPILER/tool")" = one'
     // The fetch fixture supplies the crate and its sparse index entry.
     let seed = fixture.lane.cfg.root.join("registry-seed");
     let entry = fs::read_to_string(registry.join("index/3/d/dep")).unwrap();
+    fs::create_dir(&seed).unwrap();
+    fs::write(seed.join("config.toml"), "[net]\noffline = true\n").unwrap();
+    let registry_seed = seed.join("registry");
     let registry_id = crate::exec::fetch::tests::sparse_index(
-        &seed,
+        &registry_seed,
         "3/d/dep",
         "0.1.0",
         entry.trim(),
         "https://example.invalid",
     );
-    let cache = seed.join("cache").join(registry_id);
+    let cache = registry_seed.join("cache").join(registry_id);
     fs::create_dir_all(&cache).unwrap();
     fs::copy(
         registry.join("dep-0.1.0.crate"),
@@ -2804,7 +2850,7 @@ run='test "$("$HGL_AI_RESOURCE_COMPILER/tool")" = one'
     )
     .unwrap();
     // The producer runs under the real offline profile.
-    fs::write(fixture.lane.cfg.root.join("real-cap"), real_cap()).unwrap();
+    fs::write(fixture.lane.cfg.root.join("real-cap"), cap).unwrap();
     fixture.lane.cfg.git_urls = [
         ("tool".into(), tool.display().to_string()),
         ("data".into(), data.display().to_string()),
