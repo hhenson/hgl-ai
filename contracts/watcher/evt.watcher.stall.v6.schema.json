@@ -361,7 +361,7 @@
     },
     {
       "type": "object",
-      "description": "Added in version 6 (hgl-ai#7400): as many turns of one host as the limit names ended at their time limit within its period. Source: evt.bridge.turn (v2 and v3) with `ending.kind` `limit` and `ending.limit` `time`, whatever its phase; an end at the memory limit does not count. A turn counts once by its `id`, so a replay adds nothing, at the time at which the hub first took its end. An end that the hub took later than its `ended_at` by more than the period is an old one published again (`hgl-ai bridge override turns`): it adds nothing, also where the watcher no longer knows its `id`. The key is host and since. It is reported once, and again only after the count was below the number.",
+      "description": "Added in version 6 (hgl-ai#7400): as many turns of one host as the limit names ended at their time limit within its period. Source: evt.bridge.turn (v2 and v3) of phase `ended` or `failed`, with `ending.kind` `limit` and `ending.limit` `time`. No other phase counts, whatever its `ending`, and neither does an end at the memory limit. A turn counts once by its `id`, at the time at which the hub first took its end; no sender's clock decides. A bridge can publish an old end again at any time (`hgl-ai bridge override turns`), later than the hub knows a repeated message or keeps the first. So the watcher keeps the `id` of each such end that it has taken, with no age limit and also while the check is off, and an end whose `id` it has adds nothing. At its first start it takes the ends that the hub still has. An end from before those, published again, is new to it and counts once. The key is host and turn. It is reported once, and again only after the count was below the number.",
       "properties": {
         "kind": {
           "const": "turns_at_limit"
@@ -369,7 +369,7 @@
         "host": {
           "type": "string",
           "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
-          "description": "`host` of the turns."
+          "description": "`host` of the turns: the host of the bridge that ran them. evt.bridge.turn holds it loosely, but a bridge's host has this form in binding.v1 and in its hub identity `bridge.<host>`. A record with any other names no host and does not count."
         },
         "turns": {
           "type": "integer",
@@ -383,10 +383,15 @@
             "$ref": "evt.watcher.stall.v4.schema.json#/oneOf/27/properties/task"
           }
         },
+        "turn": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9_-]{1,143}$",
+          "description": "The `id` of the turn whose end brought the count to the number. It stays the same until the count was below the number, and a later crossing has another."
+        },
         "since": {
           "type": "string",
           "pattern": "^[0-9]{8}T[0-9]{6}Z$",
-          "description": "The time at which the hub took the end that brought the count to the number. It stays the same until the count was below the number."
+          "description": "The time at which the hub took the end of `turn`. It is for the reader to show, and no key: two crossings can fall in one second."
         },
         "limit": {
           "$ref": "evt.watcher.stall.v2.schema.json#/oneOf/0/properties/limit",
@@ -413,6 +418,7 @@
         "host",
         "turns",
         "tasks",
+        "turn",
         "since",
         "limit"
       ]

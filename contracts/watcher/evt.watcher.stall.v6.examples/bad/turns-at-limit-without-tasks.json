@@ -1,6 +1,6 @@
 {
   "env": {
-    "id": "stall-turns-at-limit-host-a-20261231-104500",
+    "id": "stall-turns-at-limit-7c1e40d2a9b3",
     "kind": "evt.watcher.stall",
     "v": 6,
     "time": "20261231T104510Z",
@@ -10,6 +10,7 @@
     "kind": "turns_at_limit",
     "host": "host-a",
     "turns": 3,
+    "turn": "20261231T084500Z-host-a-impl-demo-15-1-1",
     "since": "20261231T104500Z",
     "limit": {
       "name": "turns_at_limit",

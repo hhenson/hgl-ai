@@ -722,7 +722,7 @@ schema stays as long as v6 does.
 | `version_drift` | `units` of each `doc.state.host.v2` | `stall_limits.version_drift` in `doc.rules.v2` |
 | `test_queue_idle` | `doc.tester.resources.v1` of the host | `queue_stall_seconds` of that row |
 | `disk`: `largest`, `over_budget` | `trees` of the `doc.state.host.v2` | `stall_limits.target_budget_gb`, held against `build_bytes` alone |
-| `turns_at_limit` | `evt.bridge.turn.v2` and `.v3`, `ending.limit` `time` | `stall_limits.turns_at_limit`, the number, and `turns_at_limit_period` |
+| `turns_at_limit` | `evt.bridge.turn.v2` and `.v3`: `ended` or `failed`, `ending.limit` `time` | `stall_limits.turns_at_limit`, the number, and `turns_at_limit_period` |
 
 The schema cannot say these, so the reader checks them: a drift names each host once, at
 least two hosts and at least two versions, a tree in `over_budget` has more
@@ -741,8 +741,9 @@ boot, or one without that evidence, is no running version.
    would look complete and be wrong.
 2. The watcher consumes `doc.state.host.v2` and `doc.tester.resources.v1`. Only then does
    it fill `largest` and `over_budget` and report `version_drift` and `test_queue_idle`.
-3. `turns_at_limit` waits for step 1's readers alone. The watcher then consumes
-   `evt.bridge.turn.v2` and `.v3` and reports it.
+3. `turns_at_limit` waits for step 1's readers, but not for `doc.state.host.v2`, and for
+   the watcher card (`design/v3/3-contracts.md`) to list `evt.bridge.turn` under Reads
+   (hgl-ai#7420). The watcher then consumes `evt.bridge.turn.v2` and `.v3` and reports it.
 
 Until then the watcher keeps v2 and v4, and both stay for the readers and the stored
 events that have them.
