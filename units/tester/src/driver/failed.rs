@@ -1,5 +1,5 @@
-//! What a failed step tells whoever reads its result: each failed test with the end of its
-//! output, or else the step's own last lines (hgl-ai#4205).
+//! What a failed step tells whoever reads its result: each failed test with its reason and
+//! the end of its output, or else those of the step itself (hgl-ai#4205, hgl-ai#7234).
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::path::Path;
@@ -8,6 +8,7 @@ use super::step::Completion;
 use super::{Options, read_log};
 use crate::config::Failed;
 use crate::parse::{self, Outcome, TestCase};
+use crate::reason;
 
 /// The one failure of a step that names no failed test, under the step's own name. `output`
 /// is its part of the step's log.
@@ -68,57 +69,55 @@ fn tell_with(opts: &Options, log: &Path, done: &mut Completion, read: impl Fn(&P
     {
         by_file.entry(test.source.clone()).or_default().push(test);
     }
+    let run = if opts.run.is_empty() {
+        "RUN"
+    } else {
+        &opts.run
+    };
     for (source, tests) in by_file {
         match source {
-            None => show(&opts.failed, text(), tests),
-            Some(report) => show(&opts.failed, &read(&opts.log_dir.join(report)), tests),
+            None => show(&opts.failed, text(), tests, run, &row.name, false),
+            Some(report) => {
+                let text = read(&opts.log_dir.join(&report));
+                // A shell takes it as it is, whatever the report's name.
+                let file = crate::log::report_reference(&report);
+                show(&opts.failed, &text, tests, run, &file, true);
+            }
         }
     }
 }
 
-/// Put the end of each test's part of `text` below its message.
-fn show(limits: &Failed, text: &[u8], tests: Vec<&mut TestCase>) {
-    let parts: Vec<_> = tests
+/// Put why each test failed and the end of its part of `text` in its message. `file` is
+/// what the log command calls `text`.
+fn show(
+    limits: &Failed,
+    text: &[u8],
+    tests: Vec<&mut TestCase>,
+    run: &str,
+    file: &str,
+    report: bool,
+) {
+    let choices: Vec<_> = tests
         .iter()
-        .map(|t| last_lines(text, t.start as usize..t.end as usize, limits.failed_lines))
+        .map(|t| reason::choose(text, t.start..t.end, report, limits))
         .collect();
-    let ranges: Vec<_> = parts
+    let wanted: Vec<_> = choices
         .iter()
-        .map(|(r, _)| r.start as u64..r.end as u64)
+        .flat_map(|c| c.reasons.iter().chain(&c.last).cloned())
         .collect();
-    let Ok(shown) = crate::log::redacted_ranges(text, &ranges) else {
+    let width = limits.failed_line_bytes as usize;
+    let Ok(shown) = reason::show(text, &wanted, None, width) else {
         return;
     };
-    let width = limits.failed_line_bytes as usize;
-    let line = |s: &str| {
-        let plain = parse::strip_ansi(s.trim_end());
-        crate::redact::cut(crate::redact::lines(&plain), width)
-    };
-    for ((test, (_, before)), shown) in tests.into_iter().zip(parts).zip(shown) {
-        let end: Vec<_> = String::from_utf8_lossy(&shown).lines().map(line).collect();
-        let first = line(test.message.lines().next().unwrap_or_default());
-        let known = first.is_empty() || end.iter().any(|l| l.trim() == first.trim());
-        let mut message: Vec<_> = (!known).then_some(first).into_iter().collect();
-        if before > 0 {
-            message.push(format!("[{before} lines before these]"));
-        }
-        message.extend(end);
-        test.message = message.join("\n");
+    let mut shown = shown.into_iter();
+    for (test, choice) in tests.into_iter().zip(choices) {
+        let first = reason::plain(test.message.lines().next().unwrap_or_default());
+        let first = crate::redact::cut(first, width);
+        let mut next = |count: usize| shown.by_ref().take(count).flatten().collect();
+        let (reasons, last) = (next(choice.reasons.len()), next(choice.last.len()));
+        let command = reason::command(run, file, test.start..test.end);
+        test.message = choice.message(first, reasons, last, &command);
     }
-}
-
-/// The last lines of a part of `text` without the blank ones at its end, at most what one
-/// log reply carries, and how many lines of the part are before them.
-fn last_lines(text: &[u8], part: Range<usize>, lines: u32) -> (Range<usize>, usize) {
-    let from = part.start.min(text.len());
-    let part = &text[from..part.end.clamp(from, text.len())];
-    let end = part.iter().rposition(|b| !b.is_ascii_whitespace());
-    let part = &part[..end.map_or(0, |last| last + 1)];
-    let mut breaks = part.iter().enumerate().rev().filter(|(_, b)| **b == b'\n');
-    let start = breaks.nth(lines as usize - 1).map_or(0, |(at, _)| at + 1);
-    let start = start.max(part.len().saturating_sub(crate::log::MAX as usize));
-    let before = part[..start].iter().filter(|b| **b == b'\n').count();
-    (from + start..from + part.len(), before)
 }
 
 /// Parse failed tests from only the child-output ranges of `text`, keeping each
@@ -211,7 +210,7 @@ fn reporting_reads_only_the_logs_it_uses() {
             let test = done.parsed.tests.last().unwrap();
             assert_eq!((test.start, test.end), (0, raw.len() as u64));
             assert!(test.message.contains("[redacted]"));
-            assert!(test.message.ends_with("last line"));
+            assert!(test.message.contains("\nlast line\n[no reason found;"));
             assert!(!test.message.contains("hunter2"));
         }
     }

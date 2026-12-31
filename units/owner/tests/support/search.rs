@@ -633,10 +633,7 @@ async fn a_written_thread_waits_until_it_is_read() {
     let hub = fleet.owner();
     let index = Arc::new(Index::new(fleet.clock.now()));
     index.load(hub.as_ref()).await.unwrap();
-    let noted = Noted {
-        hub: hub.as_ref(),
-        index: &index,
-    };
+    let noted = Noted::over(hub.as_ref(), &index);
     let name = format!("doc.owner.thread.{c}");
     let doc = noted.doc_get(&name).await.unwrap().unwrap();
     let mut value = doc.value;

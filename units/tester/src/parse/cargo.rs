@@ -35,7 +35,7 @@ static HUMAN: LazyLock<Regex> = LazyLock::new(|| {
 static ARROW: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*--> (?P<file>.+?):(?P<line>\d+):(?P<col>\d+)$").unwrap());
 /// Lines that only say how many came before, or that a crate failed because of them.
-static ECHO: LazyLock<Regex> = LazyLock::new(|| {
+pub(crate) static ECHO: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"^(aborting due to|\d+ warnings? emitted|could not compile|test failed, to rerun|\d+ targets? failed|build failed|`[^`]+` \([^)]*\) generated \d+ warnings?|for more information about this error|some errors have detailed explanations)",
     )

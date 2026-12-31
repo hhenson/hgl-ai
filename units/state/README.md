@@ -222,9 +222,14 @@ as split in hgl-ai#2391. All paths below are relative to the v2 source tree.
 
 For #2669 the same port keeps the table and pipeline tests. No tests were
 omitted from #2391. Typed requester and ask matching has no v2 source.
-State reads both built majors. A name selects a control seat. Worker and
+State reads built v1 to v4. A name selects a control seat. Worker and
 topic results use the kit's seat parts. Only the request envelope ID
 correlates a result with its ask, within that seat and task.
+A result of any version ends the progress of its build, also progress that is
+delivered after it. A compile-only v3 that passed is `compiled` in the timeline
+and no test verdict. When a pull request closes, builder progress that names it
+ends on every task, and stays ended if the pull request opens again. Other builds
+go on (hgl-ai#7383).
 
 The seat document shows one wait. The newest outstanding retry takes
 precedence, followed by the current bridge wait and then a test handoff.
@@ -350,6 +355,38 @@ one after another instance took over the writer. Only the log tells of those.
 A stop does not wait for a full read: the event comes again.
 A picture that cannot be saved is the warning `saved picture`.
 Where an event that state did not finish is the reason, it names the place.
+
+### Beside a running state
+
+A build whose fold has no picture can read the history while another state goes on
+writing (hgl-ai#7283). `Projector::read_beside` does one round: it folds what the index
+has, and the next round adds what came since. It does not claim the writer, and the
+only documents that it writes are those of its own fold's saved picture. So the writer
+notices nothing, and its picture stays for a way back. No command calls it yet: that is
+the pair of hgl-ai#7284.
+
+- It reads at most `beside_reads_per_second` entries of the index a second, from 1 to
+  10,000, in `[state]` of the host file. Without it that is 250: a million events
+  take a little more than an hour. The limit holds across rounds.
+  The writer's own reads have none, nor have the list of the index and the parts of the
+  picture. With a bad value the service does not
+  start and the check `settings` of `state health` fails.
+- It saves after the first round, and then as often as the writer. A start of that fold
+  then reads only the later events. It compares every document with the picture first,
+  since another build wrote them. One that differs or is
+  missing, and that no later event gives, still makes that start read everything.
+- The picture that a round keeps in memory has every document only if this process read
+  the whole history. After a restart from a saved picture it has those that changed
+  since, and the copies kept for late links. No start uses it yet.
+- A `skip`, an `unskip`, a `rebuild`, an event at an earlier place, or a late link that is
+  too far back makes the next round read everything again.
+- An event that the writer did not finish holds the rounds back, and no picture is saved,
+  until it is finished or skipped. As the last entry it is only left to the next round.
+  One that an `unskip` gave again holds them back until the record of the `unskip` comes.
+  A start does not use a saved picture that leaves out such an event.
+- Where the writer has the same fold, the round saves nothing: the writer does.
+- A round that is cut short while it saves leaves no picture of its fold. The next one
+  reads everything, and the writer loses nothing.
 
 ## Recovery and limits
 

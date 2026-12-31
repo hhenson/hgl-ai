@@ -897,6 +897,9 @@ instead: only it can say whether its saved evidence is complete. In both cases
 **The operator's commands.** Stage writes `.local/share/hgl-v3/operator.toml`,
 which holds paths to keys on the same hub. `[hub]` uses `operator.cred`.
 For an offline tick, `[scheduler.hub]` also names `scheduler.cred`.
+Once deploy is staged, `[deploy]` has its `repo`, `host`, `hub`, `manifests` and `taken`,
+with `operator.cred`. A stage of deploy with other settings changes it too. A host staged
+before that gets it with its next stage.
 As the service login:
 
 ```sh
@@ -905,7 +908,7 @@ HGL_AI_HOST_FILE=$v3/operator.toml $v3/bin/hgl-ai rules set KEY JSON --reason TE
 ```
 
 It serves `rules`, `hold`, `status`, `usage`, `build`, `test` and, once they are staged,
-`thread` of the owner unit, `watcher` and `release` (see "The release"). The lander's
+`deploy` (`deploy status`, `deploy override`, `deploy recover`), `thread` of the owner unit, `watcher` and `release` (see "The release"). The lander's
 commands need its own program with the same file:
 `.local/bin/v3/units/lander/bin/hgl-ai-lander pending` or `override`.
 
@@ -2127,8 +2130,9 @@ on them: the single service ends its work with systemd's own limit.
    command is cut off, repeat it as it was: a move that is not over takes no other release, and
    says which one it has. Only a slot that does not get ready while nobody
    waits for it leaves nothing running, until that or a boot.
-2. Then add the unit to the staged agent, not before, and restart it. The agent reads the
-   journal of each unit that it has, and would roll a unit that is no pair:
+2. Then add the unit to the staged agent, not before, and restart it, see "One more unit for
+   deploy". The agent reads the journal of each unit that it has, and would roll a unit that is
+   no pair. `deploy-setup` writes this table:
 
    ```toml
    [program.deploy-agent.settings.agent.units.lander]
@@ -2139,7 +2143,9 @@ on them: the single service ends its work with systemd's own limit.
    service = true                    # false for deploy itself
    ```
 
-From then on deploy alone replaces the program, and `stage` refuses to. Settings are staged
+From then on deploy alone replaces the program. `stage` refuses to, for each unit in the staged
+agent's `units`, also a command, and names the way: `hgl-ai deploy override roll`, or take the
+unit out first. By hand the unit would be `broken` and hold every roll. Settings are staged
 as before: name the staged program, `.local/share/hgl-v3/services/bin/UNIT`. `install pair
 UNIT` again writes changed figures into the services, without a restart.
 
@@ -2205,21 +2211,28 @@ and nothing to stop. The steps are those above, with these differences:
   was cut off is no move: repeat it first.
 - `install pair UNIT --back` puts the program that the place has now into those files. Take the
   unit out of the agent's settings first, as for a pair.
-- `install deploy-setup` gives the agent each unit that runs from its place, with
-  `service = false`, once all its launchers start the program in the directory of `--units`. It
-  takes the unit out of `observed`, where the agent had it only to look at.
+- `install deploy-setup --units` takes such a unit too, with `service = false`, once all its
+  launchers start the program in its directory, see "One more unit for deploy".
 - `stage` refuses another program for such a unit. For a new `unit.toml`, such as one with
   another command group, or for the account of `seat-agy`, name the launcher as the program. The
   refusal gives its path. A roll leaves `unit.toml` as it was staged.
 - Neither direction changes a seat adaptor while a sign-in with it is pending. A roll does not
   look for one.
 
+- `install pair UNIT` also writes `unit_places` into `[cap]` of `bridge/host.toml`, the directory
+  of the places, if it is not there (#7341). By it cap lets a confined run start what is in them.
+  The steps of a staged builder or tester have a cap that reads `services/builder.toml` or
+  `services/tester.toml`, so these get it too, and a later stage of one keeps it. The other keys
+  stay, and so does this one after `--back`. A value that names another directory is refused
+  before anything changes. Cap is asked with copies that have the key, and the files get it only
+  once cap agrees.
+
 It checks two things before it changes a launcher, and a refusal leaves the login as it was:
 
 | Check | Why | Refused today |
 | --- | --- | --- |
 | The program in its place answers `--json health` without a failure and in less than 128 KiB, with the agent's host file | The agent asks just that after a roll, and else puts the version back | `cli`, which has no `health` yet (#7334). `tree`, if the agent was staged before #7287: its file lacks `[tree]`. Run `install deploy-setup` and stage its table |
-| The staged cap lets a confined run start the program, with the profiles `seat` and `build` | A turn and a step start these commands inside the sandbox | All of them, until a cap with #7333 is staged |
+| The staged cap lets a confined run start the program, with the profile `seat` and the host file, with `build` and the file of a staged builder, and with `test` and that of a staged tester. Without either, `build` has the host file | A turn and a step start these commands inside the sandbox | All of them, until a cap with #7333 is staged |
 
 ### Deploy on the hub's host
 
@@ -2236,10 +2249,9 @@ DIR/units/install/bin/hgl-ai-install install stage < deploy.toml
   prints only its public half. One that is there stays. It changes nothing else, and a refusal
   makes no key. Keep a backup of the key: a staged one that is gone is not made again.
 - The table has the program in `/opt/hgl-v3/units/deploy`, the manifest of the release, and for
-  the agent each unit that runs as its pair or from its place. A comment names each one left out, which the
-  agent must not roll yet, and what to do for it.
-- Deploy itself is left out the first time. Run `install pair deploy`, then both commands again,
-  and restart the agent. After each `install pair` of a further unit do the same.
+  the agent the units that you name, see below. The first time that is none. A comment names each
+  one left out that has a directory of root's, and what to do for it.
+- Then run `install pair deploy` and add `deploy` as the first unit.
 - Later runs take the repository from what is staged, so they need no `--repo`. They need no
   release either if deploy's service is staged and its manifest is there,
   `.local/bin/v3/units/deploy/unit.toml` in the login's home. If `install` is staged here, its
@@ -2254,12 +2266,47 @@ DIR/units/install/bin/hgl-ai-install install stage < deploy.toml
   `--root DIR`. So it is before the service is staged, and where it was staged from a manifest
   without command groups, which stage does not keep.
 - It refuses a staged `manifests` that was set by hand. Move that first, see step 4.
-- Once staged, the table says `replace = true` and names the staged programs. Other settings,
-  keys and units that are staged stay as they are. So take a unit out for its way back by hand.
+- Once staged, the table says `replace = true` and names the staged programs. Other settings and
+  keys that are staged stay as they are.
 - `reboot` is `/usr/bin/systemctl`. The agent asks for `sudo -n -- /usr/bin/systemctl reboot`, which
   sudo refuses until root allows just that, so a planned restart fails until then.
-- `--root DIR` names another release than the installer's own, `--units DIR` other directories
-  than `/opt/hgl-v3/units`.
+- `--root DIR` names another release than the installer's own, `--places DIR` other directories
+  than `/opt/hgl-v3/units`. `--units DIR` with an absolute path is the same, beside a list or not.
+
+**One more unit for deploy.** `--units A,B` are all the units that the agent rolls, and
+`--observe C,D` all those that it only reports (units/deploy, "Observed units"). Name each list
+whole: a unit that it leaves out is taken out. `none` is an empty list. A list that is not given
+stays as it is staged, so without both the table changes nothing. To add `notifier` to an agent
+that has `deploy` and `rules`, once `install pair notifier` is done, from the login's home:
+
+```sh
+install=.local/bin/v3/units/install/bin/hgl-ai-install
+$install install deploy-setup --units deploy,rules,notifier > deploy.toml
+$install install stage < deploy.toml
+systemctl --user restart hgl-v3-deploy-agent-a.service
+```
+
+The way back is the same without the unit, while no order for it is under way (`flight` in
+`hgl-ai deploy status`), and then its single service, if you want that:
+
+```sh
+$install install deploy-setup --units deploy,rules > deploy.toml
+$install install stage < deploy.toml
+systemctl --user restart hgl-v3-deploy-agent-a.service
+$install install pair notifier --back
+```
+
+- A unit in both lists is refused, and so is one in `--units` that is no pair yet or does not
+  run from its place. One that was observed leaves `observed` once `--units` has it, also
+  without `--observe`.
+- For an observed unit the table has the program that really runs: that of its pair or in its
+  place, wherever that is, else the one that stage put here. After an `install pair` of an observed
+  unit, name `--observe` again.
+- `stage` replaces no program while the agent runs since before its settings changed, as it can
+  still roll a unit that was taken out. Restart it first.
+- `stage` refuses an observed path that is not absolute or has no program that the login can run,
+  and an agent whose deploy does not know `observed`: that one would say nothing of it. It asks
+  the program for its offline health, of a pair the one in root's directory.
 
 On a Mac the same command prints the agent's table alone, see "The deploy agent of a Mac".
 

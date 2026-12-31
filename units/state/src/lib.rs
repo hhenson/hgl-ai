@@ -1,5 +1,6 @@
 //! State is a single writer. The stream position orders all folds, including
 //! a delivery restored by unskip. There is no subscription to NOTE.
+mod beside;
 pub mod command;
 mod days;
 mod delivery;
@@ -18,10 +19,12 @@ mod thread;
 mod usual;
 
 use anyhow::{Context, Result, ensure};
+pub use beside::Round;
 use hgl_ai_kit::{
     Changed, Check, Ctx, Delivery, Doc, Handled, Hub, HubError, Message, Override, Place, Service,
     Unit, WayOutcome, clock::utc_stamp, hub::EVENTS,
 };
+pub use reading::BesideReads;
 use reading::Reading;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -142,6 +145,8 @@ struct Event<'a> {
     request: Result<Option<requests::Request>, ()>,
     confirmed_ready: Option<PendingReady>,
     moved_comments: Vec<(u64, Task, Task)>,
+    // Progress of a build that is in `Picture::ended_builds`.
+    over: bool,
 }
 impl<'a> Event<'a> {
     fn new(m: &'a Message, at: String) -> Self {
@@ -158,6 +163,7 @@ impl<'a> Event<'a> {
             request: Ok(None),
             confirmed_ready: None,
             moved_comments: Vec::new(),
+            over: false,
         };
         if pipeline::is_result(event.kind) {
             event.request = requests::Request::read(&event);
@@ -690,6 +696,10 @@ struct Picture {
     compare: bool,
     // The last event that a full read left out.
     last_excluded: Option<Value>,
+    // By place, the entries that a skip keeps out: the ID of each, and the place of its
+    // skip. The index can have one ID at several places, and an unskip gives one of them
+    // again. That can commit without a new epoch: `given_again`.
+    skipped: BTreeMap<u64, (String, u64)>,
     // Pictures from before events missing a PR owner or build source, by place.
     #[serde(skip)]
     points: Vec<late::Point>,
@@ -713,6 +723,9 @@ struct Picture {
     threads: BTreeMap<Task, Arc<thread::Thread>>,
     #[serde(with = "saved::pairs")]
     running: BTreeMap<(String, String), BTreeSet<Task>>,
+    // The builds that have a result, or whose PR closed while they ran. Progress can
+    // be delivered after that, also once the PR is open again.
+    ended_builds: BTreeSet<String>,
     usual: usual::Usual,
     #[serde(skip)]
     days: days::Days,
@@ -899,7 +912,7 @@ impl Picture {
         }
     }
     // False means earlier evidence invalidated an indexed NOTE event.
-    async fn fold(&mut self, hub: &dyn Hub, e: &mut Event<'_>) -> Result<bool> {
+    async fn fold(&mut self, hub: &dyn Hub, e: &mut Event<'_>, reading: &Reading) -> Result<bool> {
         if self.ids.contains_key(&e.msg.env.id) {
             self.through = e.msg.place.seq;
             return Ok(true);
@@ -915,10 +928,13 @@ impl Picture {
                 .as_str()
                 .filter(|s| hgl_ai_kit::hub::is_id(s))
         {
-            if let Some(seq) = self.ids.get(id)
-                && let Some(doc) = hub.doc_get(&format!("doc.state.event.{seq:020}")).await?
+            if let Some(&seq) = self.ids.get(id)
+                && let Some(doc) = {
+                    reading.turn(hub.clock().as_ref()).await;
+                    hub.doc_get(&entry_key(seq)).await?
+                }
             {
-                self.fleet.skip(e, *seq, wire(&doc.value).clone());
+                self.fleet.skip(e, seq, wire(&doc.value).clone());
             } else if let Some(doc) = hub.doc_get(&format!("doc.state.aside.{id}")).await? {
                 // Even when the first index write failed, the kit keeps
                 // state's original wire and place for every unit's skip.
@@ -992,6 +1008,26 @@ impl Picture {
                 }
             }
         }
+        // Work can show a build for a PR that another task owns.
+        if let Some(key) = &pr
+            && self.table.closed(key)
+        {
+            for (t, work) in &self.work {
+                if t.repo != key.0 {
+                    continue;
+                }
+                for id in work.builds_for_pr(key.1) {
+                    self.ended_builds.insert(id.into());
+                    refresh.insert(t.clone());
+                }
+            }
+            if e.kind == "evt.builder.progress" {
+                self.ended_builds.insert(text(&e.b["work"]["id"]).into());
+            }
+        }
+        if e.kind == "evt.builder.progress" {
+            e.over = self.ended_builds.contains(text(&e.b["work"]["id"]));
+        }
         // A completion need only name the work. The earlier progress
         // or start already associated it with the task.
         match e.kind {
@@ -999,7 +1035,7 @@ impl Picture {
                 let key = (e.unit.into(), text(&e.b["run"]).into());
                 tasks.extend(self.running.remove(&key).into_iter().flatten());
             }
-            "evt.builder.progress" | "evt.tester.progress" | "evt.tester.run" => {
+            "evt.builder.progress" | "evt.tester.progress" | "evt.tester.run" if !e.over => {
                 // A PR can change hands between start, progress and end.
                 // Remember every task that displays this work.
                 let id = if e.kind == "evt.tester.run" {
@@ -1038,6 +1074,9 @@ impl Picture {
                     .into_iter()
                     .filter_map(Value::as_str)
                 {
+                    if e.unit == "builder" {
+                        self.ended_builds.insert(id.into());
+                    }
                     let key = (e.unit.to_owned(), id.to_owned());
                     tasks.extend(self.running.remove(&key).into_iter().flatten());
                 }
@@ -1196,6 +1235,19 @@ async fn retry_applied(hub: &dyn Hub, id: &str, matches_skip: bool) -> Result<bo
     Ok(aside.unskip.is_some_and(|take| take.given))
 }
 
+// The place of an event that `picture` leaves out for a skip, and that an unskip has
+// given again since. Its retry begins an epoch before it commits, and the next one
+// comes with the record of the unskip. A picture read in between holds in the first.
+async fn given_again(hub: &dyn Hub, picture: &Picture, reading: &Reading) -> Result<Option<u64>> {
+    for (&seq, (id, skip)) in &picture.skipped {
+        let retried = Entry::read(hub, seq, reading).await?.retried;
+        if retried.is_some() && retry_applied(hub, id, retried == Some(*skip)).await? {
+            return Ok(Some(seq));
+        }
+    }
+    Ok(None)
+}
+
 const WRITER: &str = "doc.state.event.writer";
 async fn owns(hub: &dyn Hub, writer: u64) -> Result<bool> {
     Ok(hub
@@ -1265,7 +1317,13 @@ impl Entry {
             && Event::new(&self.msg, self.at.clone()).valid()
     }
 
-    async fn read(hub: &dyn Hub, seq: u64) -> Result<Self> {
+    async fn read(hub: &dyn Hub, seq: u64, reading: &Reading) -> Result<Self> {
+        reading.turn(hub.clock().as_ref()).await;
+        Self::admitted(hub, seq).await
+    }
+
+    // One whose turn has come.
+    async fn admitted(hub: &dyn Hub, seq: u64) -> Result<Self> {
         let doc = hub.doc_get(&entry_key(seq)).await?;
         let doc = doc.context("missing event")?;
         let msg = Message::decode(
@@ -1299,10 +1357,17 @@ fn read_named_doc<'a, T: Send + 'a>(
 fn index_reads<'a>(
     hub: &'a dyn Hub,
     places: &'a [u64],
+    reading: &'a Reading,
 ) -> futures::stream::BoxStream<'a, Result<Entry>> {
     use futures::{StreamExt, stream};
 
-    stream::iter(places.iter().map(move |&seq| Entry::read(hub, seq)))
+    // One turn after the other: only a read whose turn has come joins the others.
+    stream::iter(places)
+        .then(move |&seq| async move {
+            reading.turn(hub.clock().as_ref()).await;
+            seq
+        })
+        .map(move |seq| Entry::admitted(hub, seq))
         .buffered(INDEX_READS)
         .boxed()
 }
@@ -1315,7 +1380,7 @@ async fn read_entries(
 ) -> Result<Vec<Entry>> {
     use futures::StreamExt;
 
-    let mut reads = index_reads(hub, places);
+    let mut reads = index_reads(hub, places, reading);
     let mut entries = Vec::with_capacity(places.len());
     reading.step(what, 0, places.len()).await;
     while let Some(entry) = reads.next().await {
@@ -1364,8 +1429,9 @@ async fn replay(
     let mut history = Vec::with_capacity(total);
     let mut decisions = BTreeMap::new();
     let mut excluded = BTreeMap::new();
+    let mut skipped = BTreeMap::new();
     let mut pending_tail = None;
-    let mut reads = index_reads(hub, &places);
+    let mut reads = index_reads(hub, &places, reading);
     reading.step("events read", 0, total).await;
     while let Some(entry) = reads.next().await {
         let entry = entry?;
@@ -1425,6 +1491,7 @@ async fn replay(
             }
             if !*applied {
                 excluded.insert(msg.env.id.clone(), json!({"id":id,"place":skip}));
+                skipped.insert(msg.place.seq, (msg.env.id.clone(), *skip));
             }
             if *applied && !take {
                 provisional = provisional.or(Some(msg.place.seq));
@@ -1468,7 +1535,7 @@ async fn replay(
             picture.entries += 1;
             if *applied {
                 let mut event = Event::new(msg, at.clone());
-                if !picture.fold(hub, &mut event).await? {
+                if !picture.fold(hub, &mut event, reading).await? {
                     *applied = false;
                     rediscover |= event.pr().is_some() && event.task().is_some();
                     excluded.insert(msg.env.id.clone(), event.folded);
@@ -1494,6 +1561,7 @@ async fn replay(
     }
     picture.unsettled = picture.unsettled.or(provisional);
     picture.pending_tail = pending_tail;
+    picture.skipped = skipped;
     picture.last_excluded = excluded
         .values()
         .max_by_key(|v| v["place"].as_u64())
@@ -1587,7 +1655,26 @@ async fn mend_other(
 
     let mut usual: BTreeMap<_, _> = picture.usual.all(reading.shown).into_iter().collect();
     for kind in KINDS {
-        let mut keys = hub.doc_keys(&format!("doc.state.{kind}.")).await?;
+        let prefix = format!("doc.state.{kind}.");
+        let mut keys = hub.doc_keys(&prefix).await?;
+        // This fold can give one that the other never wrote.
+        let there: BTreeSet<_> = keys.iter().map(String::as_str).collect();
+        let missing: Vec<_> = picture
+            .stored
+            .keys()
+            .filter(|key| key.starts_with(&prefix) && !there.contains(key.as_str()))
+            .filter(|key| !picture.dirty.contains(*key))
+            .cloned()
+            .collect();
+        for key in missing {
+            if let Some(doc) = usual.remove(&key) {
+                picture.docs.insert(key.clone(), Arc::new(doc));
+            }
+            if !picture.docs.contains_key(&key) {
+                return Ok(Some(key));
+            }
+            picture.dirty.insert(key);
+        }
         // The later events give the dirty ones.
         keys.retain(|key| !picture.dirty.contains(key) && !days::past(key, hub.clock().now()));
         let (what, total) = (format!("{kind} documents compared"), keys.len());
@@ -1779,6 +1866,17 @@ impl Projector {
         }))
     }
 
+    /// With the settings of the service: the durations that `doc.state.usual` shows,
+    /// and the pace of [`Projector::read_beside`].
+    pub fn configured(durations: Shown, beside: BesideReads) -> Self {
+        let mut reading = Reading::showing(durations);
+        reading.beside_reads = Some(beside);
+        Self(Arc::new(Inner {
+            reading,
+            ..Default::default()
+        }))
+    }
+
     /// Show the last `durations` of each step in `doc.state.usual`, in place of
     /// the usual number.
     pub fn showing(durations: Shown) -> Self {
@@ -1964,7 +2062,7 @@ impl Projector {
             Some(mut p) if appends(&p) && Self::follows(Some(&p), msg) => {
                 p.pending_tail = None;
                 ensure!(
-                    p.fold(hub, &mut e).await?,
+                    p.fold(hub, &mut e, reading).await?,
                     "NOTE evidence changed after validation"
                 );
                 p.entries += 1;
