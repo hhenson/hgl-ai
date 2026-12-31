@@ -1082,32 +1082,24 @@ async fn an_unserved_area_alert_is_withdrawn_if_join_becomes_blocked_before_deli
             })
             .await;
         }
-        let rules = p.connect("rules");
-        let original = rules.doc_get(key).await.unwrap().unwrap();
-        let mut blocked = original.value.clone();
-        if waived {
-            blocked.as_object_mut().unwrap().remove("waivers");
-        } else {
-            blocked["flow"] = flow;
-        }
-        let raced = during(
+        let original = altered::change_rules_during(
+            &p,
             &ctx,
+            &reads(),
+            &receipt(&asks(&p)[0], 41, NEON, "clean"),
             |_, value| value["row"]["routing"]["review"]["intent"]["rule"] == "area-unserved",
-            Box::pin(async move {
-                rules
-                    .doc_update(key, blocked, original.revision)
-                    .await
-                    .unwrap();
-            }),
-        );
-        give(&raced, &receipt(&asks(&p)[0], 41, NEON, "clean")).await;
-        assert_ne!(
-            ctx.hub.doc_get(key).await.unwrap().unwrap().revision,
-            original.revision
-        );
+            |r| {
+                if waived {
+                    r.as_object_mut().unwrap().remove("waivers");
+                } else {
+                    r["flow"] = flow;
+                }
+            },
+        )
+        .await;
         assert!(reasons(&p, "area-unserved").is_empty());
         assert!(all(&p, "note.escalate").is_empty());
-        revise(&p, "rules", key, |r| *r = original.value).await;
+        revise(&p, "rules", key, |r| *r = original).await;
         give(&ctx, &changed(42)).await;
         assert_eq!(reasons(&p, "area-unserved").len(), 1);
         assert_eq!(all(&p, "note.escalate").len(), 1);

@@ -1071,34 +1071,26 @@ async fn moving_the_architect_after_saving_asking_invalidates_the_signoff() {
         let answering = p.answer_requests(&unit).await;
         give(&ctx, &ready).await;
         give(&ctx, &receipt(&asks(&p)[0], 41, NEON, "clean")).await;
-        let rules = p.connect("rules");
-        let original = rules.doc_get(key).await.unwrap().unwrap();
-        let mut moved = original.value.clone();
-        if runtime {
-            moved["fleet"]["bridge_hosts"] = json!({"host-b":["arch"]});
-        } else {
-            moved["accounts"]["claude-a"]["host"] = json!("host-b");
-        }
-        let raced = during(
+        let original = altered::change_rules_during(
+            &p,
             &ctx,
+            &lands(),
+            &signoff,
             |_, value| value["row"]["routing"]["land"]["state"] == "Asking",
-            Box::pin(async move {
-                rules
-                    .doc_update(key, moved, original.revision)
-                    .await
-                    .unwrap();
-            }),
-        );
-        give(&raced, &signoff).await;
-        assert_ne!(
-            ctx.hub.doc_get(key).await.unwrap().unwrap().revision,
-            original.revision
-        );
+            |r| {
+                if runtime {
+                    r["fleet"]["bridge_hosts"] = json!({"host-b":["arch"]});
+                } else {
+                    r["accounts"]["claude-a"]["host"] = json!("host-b");
+                }
+            },
+        )
+        .await;
         assert!(decisions(&p, "land").is_empty());
         assert!(asked(&p).is_empty());
 
         // The saved ask can go out once the original signoff counts again.
-        revise(&p, "rules", key, |r| *r = original.value).await;
+        revise(&p, "rules", key, |r| *r = original).await;
         give(&ctx, &changed(43)).await;
         assert_eq!(decisions(&p, "land").len(), 1);
         assert_eq!(asked(&p).len(), 1);
@@ -1129,27 +1121,15 @@ async fn landing_rechecks_its_join_requirements_and_ignores_the_task_cap() {
             let answering = p.answer_requests(&unit).await;
             assert_eq!(decisions(&p, "land").len(), usize::from(decided));
             let before = asked(&p).len();
-            let rules = p.connect("rules");
-            let raced = during(
-                &ctx,
-                call,
-                Box::pin(async move {
-                    let doc = rules.doc_get("doc.rules.rules").await.unwrap().unwrap();
-                    let mut value = doc.value;
-                    if blocks {
-                        value["flow"] =
-                            json!([{"id":"test-first","steps":{"join":{"needs":["tested"]}}}]);
-                    } else {
-                        value["tasks_in_hand"] = json!(9);
-                    }
-                    rules
-                        .doc_update("doc.rules.rules", value, doc.revision)
-                        .await
-                        .unwrap();
-                }),
-            );
-            let outcome = lands().handle(&raced, &m).await;
-            assert_eq!(outcome, Handled::Done, "{point} {decided} {blocks}");
+            altered::change_rules_during(&p, &ctx, &lands(), &m, call, |value| {
+                if blocks {
+                    value["flow"] =
+                        json!([{"id":"test-first","steps":{"join":{"needs":["tested"]}}}]);
+                } else {
+                    value["tasks_in_hand"] = json!(9);
+                }
+            })
+            .await;
             if blocks {
                 assert_eq!(asked(&p).len(), before, "{point} {decided}");
                 assert_eq!(decisions(&p, "land").len(), usize::from(decided));
