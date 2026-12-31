@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "The reply.v1 body for req.lander.check-rules. A part, each example is the body alone. Echo the request id. Done means the comparison returned results, even when it found faults. Refuse with a reason when the comparison as a whole is unavailable. See contracts/README.md, Checking landing rules.",
+  "$ref": "../common/reply.v1.schema.json",
+  "oneOf": [
+    {
+      "properties": {
+        "state": {"const": "refused"},
+        "value": {"enum": []}
+      }
+    },
+    {
+      "required": ["value"],
+      "properties": {
+        "state": {"const": "done"},
+        "value": {
+          "type": "object",
+          "required": ["repositories"],
+          "properties": {
+            "repositories": {
+              "description": "Exactly one result per affected repository, including passes. Empty only if none are affected.",
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["repo", "existing", "introduced", "resolved", "unavailable"],
+                "properties": {
+                  "repo": {"$ref": "../common/envelope.v1.schema.json#/properties/about/properties/repo"},
+                  "existing": {
+                    "description": "Faults on both sides. Give a human reason per fault, naming the setting, any inherited value and the failed requirement.",
+                    "type": "array",
+                    "items": {"type": "string", "minLength": 1}
+                  },
+                  "introduced": {
+                    "description": "Reasons for faults only in proposed.",
+                    "$ref": "#/oneOf/1/properties/value/properties/repositories/items/properties/existing"
+                  },
+                  "resolved": {
+                    "description": "Reasons for faults only in current.",
+                    "$ref": "#/oneOf/1/properties/value/properties/repositories/items/properties/existing"
+                  },
+                  "unavailable": {
+                    "description": "Checks that could not be compared and why. Any entry means the result is incomplete.",
+                    "$ref": "#/oneOf/1/properties/value/properties/repositories/items/properties/existing"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,20 @@
+{
+  "id": "check-held-ahead",
+  "state": "done",
+  "value": {
+    "repositories": [
+      {
+        "repo": "demo",
+        "existing": [
+          "group_proof compile requires train membership"
+        ],
+        "introduced": [
+          "compile_ahead requires train membership",
+          "compile_ahead needs a test executable producer in the landed plan"
+        ],
+        "resolved": [],
+        "unavailable": []
+      }
+    ]
+  }
+}

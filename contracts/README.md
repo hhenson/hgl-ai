@@ -469,6 +469,53 @@ If it stopped before the notes are sent, the author would get neither a new try 
 Until it stops, it asks nothing once the bridge no longer lists the ask.
 If it asks again before the note is admitted, the bridge refuses that note, since a later attempt is in force, and the new attempt sends its own.
 
+## Checking landing rules
+
+For changes requiring comparison, Rules sends `req.lander.check-rules.v1` with the
+complete `lander` and `flow` sections before and after the edit, including a revert.
+Omit absent sections and entries. Apply deletions first. Never fill in
+defaults at the writer. Use a fresh request id for each comparison. If the
+rules revision changes before publication, start again from that revision.
+
+Only the active Lander answers. Compare both snapshots with the same active
+service defaults, `train_repositories`, landing settings and landed plans
+(one main revision per repository). Read only. Never queue, start or cancel
+work, write landing state or issue evidence.
+
+* Include each repository whose compile ahead entry or group proof changes
+  on the wire, including removal. Resolve each setting independently as in
+  `doc.rules.v2` (#7605). Absence inherits. Explicit `off` and `full` override.
+* For a flow change also include every repository with effective `compile`
+  on either side, including service defaults outside the train list.
+  Check whether any row with a `land` step can apply under Flow landing marks,
+  even with no queued change. Such a row conflicts with `compile` in either
+  order of activation.
+* Both modes require train membership. For compile ahead, including a hold
+  at zero, check the kept compile selection for test executable producers.
+  For `compile` check the group evidence requirements of #7606. A recipe
+  without test producers can satisfy that proof.
+
+Return `check-rules-answer.v1`. Compare faults by repository, setting and
+failed requirement, independently for each mode. Report every reason, even
+when another check fails. A fault on both sides is existing, one added is
+introduced and one removed is resolved. Put an indeterminate comparison
+in unavailable. Refuse with a reason if the scope or common inputs cannot
+be established. A complete proposed pass has empty existing, introduced
+and unavailable lists.
+
+Rules checks the reply kind, sender, version, request id and coverage.
+Treat no answer, refusal, invalid or repeated repository rows and missing
+results as unavailable. Refuse introduced faults. Report existing faults
+as warnings. Require an available comparison to enable or change an active
+mode, to remove an override that could enable one, or to add or extend
+the reach of a flow landing step that could conflict with compile proof.
+An unrelated unavailable check cannot block recovery. Explicit `off`,
+`full`, `batch`, `review_wait` and `write_scoped` edits alone need no answer.
+For a mixed edit still check every possible activation.
+
+Deploy the contracts, hub rights and responder before enabling the
+validating writer (#7597). Disable that writer first on rollback.
+
 ## Flow at join and landing
 
 The examples for issue 691 in `demo` follow one head. The task waits for

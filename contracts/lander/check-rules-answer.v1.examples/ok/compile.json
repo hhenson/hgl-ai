@@ -1,0 +1,15 @@
+{
+  "id": "check-compile",
+  "state": "done",
+  "value": {
+    "repositories": [
+      {
+        "repo": "demo",
+        "existing": [],
+        "introduced": [],
+        "resolved": [],
+        "unavailable": []
+      }
+    ]
+  }
+}

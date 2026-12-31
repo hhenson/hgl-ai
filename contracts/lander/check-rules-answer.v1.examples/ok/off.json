@@ -1,0 +1,17 @@
+{
+  "id": "check-off",
+  "state": "done",
+  "value": {
+    "repositories": [
+      {
+        "repo": "demo",
+        "existing": [],
+        "introduced": [],
+        "resolved": [],
+        "unavailable": [
+          "Cannot read the landed plan for the current inherited compile_ahead entry"
+        ]
+      }
+    ]
+  }
+}

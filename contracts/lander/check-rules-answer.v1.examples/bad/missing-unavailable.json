@@ -1,0 +1,14 @@
+{
+  "id": "check-missing-unavailable",
+  "state": "done",
+  "value": {
+    "repositories": [
+      {
+        "repo": "demo",
+        "existing": [],
+        "introduced": [],
+        "resolved": []
+      }
+    ]
+  }
+}

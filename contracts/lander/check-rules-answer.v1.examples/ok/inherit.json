@@ -1,0 +1,17 @@
+{
+  "id": "check-inherit",
+  "state": "done",
+  "value": {
+    "repositories": [
+      {
+        "repo": "demo",
+        "existing": [],
+        "introduced": [
+          "Inherited compile_ahead needs a test executable producer in the landed plan"
+        ],
+        "resolved": [],
+        "unavailable": []
+      }
+    ]
+  }
+}
