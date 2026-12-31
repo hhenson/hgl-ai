@@ -297,21 +297,24 @@ impl Used {
         self.stop * (100.0 - share) / 100.0
     }
 
-    /// Whether more than this share is left. A figure within `EXACT` of the margin is at
-    /// it: 75.05 of 79 has just 5% left, and no float says so.
-    pub fn over(&self, share: f64) -> bool {
-        self.pct < self.used_at(share) - Self::EXACT
+    /// How far from a margin a figure still counts as at it: 75.05 of 79 has just 5%
+    /// left, and no float says so. It is less than half of what lies between the two
+    /// margins, so that no figure is at both.
+    fn exact(&self, leave: f64, back: f64) -> f64 {
+        let between = self.used_at(leave) - self.used_at(back);
+        Self::EXACT.min(between.max(0.0) / 4.0)
+    }
+
+    /// Whether more is left than the share at which a role leaves. `back` is the one at
+    /// which it returns.
+    pub fn over(&self, leave: f64, back: f64) -> bool {
+        self.pct < self.used_at(leave) - self.exact(leave, back)
     }
 
     /// Whether a role that left at the one share comes back at the other. Never where it
-    /// would leave again, however close the two are.
+    /// would leave again, also where no float lies between the two.
     pub fn returns(&self, leave: f64, back: f64) -> bool {
-        self.over(leave) && self.at_least(back)
-    }
-
-    /// Whether at least this share is left.
-    fn at_least(&self, share: f64) -> bool {
-        self.stop > 0.0 && self.pct <= self.used_at(share) + Self::EXACT
+        self.over(leave, back) && self.pct <= self.used_at(back) + self.exact(leave, back)
     }
 }
 
@@ -549,23 +552,29 @@ mod tests {
 
     #[test]
     fn a_margin_is_met_at_its_exact_decimal() {
-        for (stop, pct, share) in [(79.0, 75.05, 5.0), (79.0, 63.2, 20.0), (80.0, 76.0, 5.0)] {
-            let used = |pct| Used {
-                window: "all week".into(),
-                pct,
-                stop,
-            };
-            assert!(!used(pct).over(share) && used(pct).at_least(share), "{pct}");
-            assert!(used(pct - 0.01).over(share), "{pct}");
-            assert!(!used(pct + 0.01).at_least(share), "{pct}");
-        }
-        // Two margins closer than `EXACT` do not both hold.
-        let near = Used {
-            window: "all 5h".into(),
-            pct: 95.0,
-            stop: 100.0,
+        let used = |stop, pct| Used {
+            window: "all week".into(),
+            pct,
+            stop,
         };
-        assert!(!near.over(5.0) && !near.returns(5.0, 5.000_000_000_5));
+        let (leave, back) = (5.0, 20.0);
+        for (stop, pct) in [(79.0, 75.05), (80.0, 76.0)] {
+            assert!(!used(stop, pct).over(leave, back), "{pct}");
+            assert!(used(stop, pct - 0.01).over(leave, back), "{pct}");
+        }
+        for (stop, pct) in [(79.0, 63.2), (80.0, 64.0)] {
+            assert!(used(stop, pct).returns(leave, back), "{pct}");
+            assert!(!used(stop, pct + 0.01).returns(leave, back), "{pct}");
+        }
+        // Margins closer than `EXACT`: each holds at its own figure, and never both.
+        let back = 5.000_000_000_5;
+        assert!(!used(100.0, 95.0).over(leave, back));
+        assert!(!used(100.0, 95.0).returns(leave, back));
+        assert!(used(100.0, 94.999_999_999_5).over(leave, back));
+        assert!(used(100.0, 94.999_999_999_5).returns(leave, back));
+        // No float of the figures lies between these two.
+        let back = 5.0_f64.next_up();
+        assert!(!used(100.0, 95.0).returns(leave, back));
     }
 
     #[test]

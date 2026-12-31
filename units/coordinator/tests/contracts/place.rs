@@ -1135,5 +1135,62 @@ async fn two_margins_that_all_but_meet_do_not_swing_the_role() {
     .await;
     rig.looked(async {}).await;
     assert_eq!(rig.at(ARCHITECT).await, is(B.0, 2, "margin"));
+    // Just at the other margin it goes back, and stays.
+    rig.looked(rig.used(A, 94.999_999_999_5, 10.0, None)).await;
+    rig.looked(async {}).await;
+    assert_eq!(rig.at(ARCHITECT).await, is(A.0, 3, "back"));
     rig.clean();
+}
+
+#[tokio::test]
+async fn a_pin_that_first_follows_its_account_waits_from_that_write() {
+    for spent in [false, true] {
+        let rig = Rig::new().await;
+        rig.moves_host(A).await;
+        // The other places have room. The pin makes that none of the role's.
+        if spent {
+            rig.used(A, 100.0, 10.0, Some(3600)).await;
+        } else {
+            rig.unread(A).await;
+        }
+        for _ in 0..Tuning::default().step_tries {
+            rig.p.hub.cut("evt.coordinator.place", 0);
+        }
+        let m = pin("ov-1", A.0, OPUS);
+        let ov: Override = serde_json::from_value(m.body.clone()).unwrap();
+        assert_eq!(dispatch().way_or_later(&rig.ctx, &m, &ov).await, None);
+        let doc = rig.doc(ARCHITECT).await;
+        assert_eq!(rig.at(ARCHITECT).await, is(A.0, 2, "rules"));
+        assert_eq!(doc["pin"]["request"], "ov-1");
+        assert_eq!(doc["untold"], json!(["moved", "waits"]));
+        assert_eq!(doc["waits"]["first"]["account"], A.0);
+        let why = doc["waits"]["reason"].as_str().unwrap();
+        assert!(why.contains("the role is pinned to it"), "{why}");
+
+        let changed = done(rig.way(&m).await);
+        assert_eq!(changed.before, None);
+        assert_eq!(rig.at(ARCHITECT).await, is(A.0, 2, "pin"));
+        let after = rig.doc(ARCHITECT).await;
+        assert_eq!(after["waits"], doc["waits"]);
+        assert_eq!(after["taken"], doc["taken"]);
+        let events = rig.sent("evt.coordinator.place");
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].body["cause"], "rules");
+        rig.clean();
+    }
+}
+
+#[tokio::test]
+async fn a_saved_answer_needs_no_place_that_can_be_read() {
+    let mut rig = Rig::new().await;
+    let m = ask("move-1", B.0, OPUS);
+    assert_eq!(rig.asked(&m).await.state, State::Done);
+    rig.stop();
+    revise(&rig.p, "coordinator", ARCHITECT, |r| *r = json!({"seat":1})).await;
+    let again = rig.asked(&m).await;
+    assert!(again.repeated, "{again:?}");
+    assert_eq!(again.value, Some(json!({"number":2})));
+    // Without a saved answer nothing is known.
+    let other = rig.asked(&ask("move-2", A.0, OPUS)).await;
+    assert_eq!(other.state, State::Accepted);
 }

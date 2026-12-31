@@ -238,51 +238,65 @@ fn overtaken(e: &Error) -> bool {
     matches!(e.downcast_ref(), Some(HubError::Conflict { .. }))
 }
 
-/// Look at each role once. Gives the time at which one can change with no event.
-async fn look(hub: &dyn Hub, kept: &Kept, tuning: &Live) -> Result<Option<Time>> {
-    let read = || Facts::read(hub, dispatch::Reading::new(kept, tuning.get()));
-    let mut facts = read().await?;
-    let mut faults = Vec::new();
-    for key in hub.doc_keys(PREFIX).await? {
-        for left in (0..WRITES).rev() {
-            if facts.has(&key) {
-                break;
-            }
-            let Err(e) = left_over(hub, &facts, &key).await else {
-                break;
+/// One thing of a look, which holds up no other.
+enum Part {
+    /// By its key, a document that may have no row to serve by.
+    Left(String),
+    Seat(String),
+}
+
+impl Part {
+    async fn run(&self, hub: &dyn Hub, facts: &mut Facts) -> Result<()> {
+        match self {
+            Self::Left(key) if facts.has(key) => Ok(()),
+            Self::Left(key) => left_over(hub, facts, key).await,
+            Self::Seat(seat) => match facts.roles.of(seat).cloned() {
+                Some(row) => settle(hub, facts, &row).await,
+                None => Ok(()),
+            },
+        }
+    }
+
+    /// Do it, again where another writer was first. Gives its fault. After a failure the
+    /// facts are read again: a write that failed can be there all the same, and the next
+    /// part counts it.
+    async fn done(
+        &self,
+        hub: &dyn Hub,
+        (kept, tuning): (&Kept, &Live),
+        facts: &mut Facts,
+    ) -> Result<Option<String>> {
+        let mut tries = WRITES;
+        loop {
+            let Err(e) = self.run(hub, facts).await else {
+                return Ok(None);
             };
-            facts = read().await?;
-            if left == 0 || !overtaken(&e) {
-                faults.push(format!("{key}: {e:#}"));
-                break;
+            *facts = Facts::read(hub, dispatch::Reading::new(kept, tuning.get())).await?;
+            tries -= 1;
+            if tries == 0 || !overtaken(&e) {
+                let (Self::Left(name) | Self::Seat(name)) = self;
+                return Ok(Some(format!("{name}: {e:#}")));
             }
         }
     }
-    let wrong = facts
-        .roles
-        .wrong
-        .iter()
-        .map(|why| format!("standing: {why}"));
-    faults.extend(wrong);
+}
+
+/// Look at each role once. Gives the time at which one can change with no event.
+async fn look(hub: &dyn Hub, kept: &Kept, tuning: &Live) -> Result<Option<Time>> {
+    let mut facts = Facts::read(hub, dispatch::Reading::new(kept, tuning.get())).await?;
+    let mut faults = Vec::new();
+    for key in hub.doc_keys(PREFIX).await? {
+        let part = Part::Left(key);
+        faults.extend(part.done(hub, (kept, tuning), &mut facts).await?);
+    }
+    let wrong = facts.roles.wrong.iter();
+    faults.extend(wrong.map(|why| format!("standing: {why}")));
     let rows = facts.roles.faults.iter();
     faults.extend(rows.map(|(seat, why)| format!("the row {seat}: {why}")));
     let seats: Vec<_> = facts.roles.rows.iter().map(|r| r.name.clone()).collect();
     for seat in seats {
-        for left in (0..WRITES).rev() {
-            let Some(row) = facts.roles.of(&seat).cloned() else {
-                break;
-            };
-            let Err(e) = settle(hub, &mut facts, &row).await else {
-                break;
-            };
-            // A write that failed can be there all the same, and the next role counts it.
-            facts = read().await?;
-            if left == 0 || !overtaken(&e) {
-                // The fault of one holds up no other.
-                faults.push(format!("{seat}: {e:#}"));
-                break;
-            }
-        }
+        let part = Part::Seat(seat);
+        faults.extend(part.done(hub, (kept, tuning), &mut facts).await?);
     }
     ensure!(faults.is_empty(), "{}", faults.join("; "));
     Ok(facts.pool().next_turn())

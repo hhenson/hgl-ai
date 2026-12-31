@@ -286,19 +286,16 @@ impl Spot {
         self.against.is_empty()
     }
 
-    /// Every window has more than this share left.
-    fn over(&self, share: f64) -> bool {
-        self.windows.iter().all(|w| w.over(share))
+    /// Every window has more left than the share at which a role leaves.
+    fn over(&self, margins: Margins) -> bool {
+        let (leave, back) = (margins.leave_pct, margins.return_pct);
+        self.windows.iter().all(|w| w.over(leave, back))
     }
 
     /// It has the room that a role goes back for.
     fn returns(&self, margins: Margins) -> bool {
-        let Margins {
-            leave_pct,
-            return_pct,
-        } = margins;
-        let mut windows = self.windows.iter();
-        self.open() && windows.all(|w| w.returns(leave_pct, return_pct))
+        let (leave, back) = (margins.leave_pct, margins.return_pct);
+        self.open() && self.windows.iter().all(|w| w.returns(leave, back))
     }
 
     fn tightest(&self) -> Option<&Used> {
@@ -430,9 +427,8 @@ impl Now<'_> {
     /// Where a role without room goes: the first with room and more than the margin, else
     /// the first with room.
     fn choice(&self) -> Option<usize> {
-        let leave = self.margins.leave_pct;
         let first = |fits: &dyn Fn(&Spot) -> bool| self.spots.iter().position(fits);
-        first(&|s| s.open() && s.over(leave)).or_else(|| first(&Spot::open))
+        first(&|s| s.open() && s.over(self.margins)).or_else(|| first(&Spot::open))
     }
 
     /// The wait of a role with this pin.
@@ -576,7 +572,6 @@ impl Record {
 
     /// What the rule makes of it, if that is another document. Nothing may be untold.
     fn next(&self, now: &Now<'_>) -> Option<Self> {
-        let leave = now.margins.leave_pct;
         let own = Self {
             role: now.role.into(),
             ..self.clone()
@@ -607,14 +602,14 @@ impl Record {
             let mut why = here.lacks();
             if self.waits.is_some() {
                 why += &format!("; {} has room again", there.label);
-            } else if let Some(w) = there.tightest().filter(|_| !there.over(leave)) {
+            } else if let Some(w) = there.tightest().filter(|_| !there.over(now.margins)) {
                 why += &format!("; {} has {:.2}% of its stop left", there.label, w.left());
             }
             return Some(own.moved(now, to, here.cause(), &why, false));
         }
         if !stuck && self.waits.is_none() && self.pin.is_none() {
-            if here.open() && !here.over(leave) {
-                let more = |s: &Spot| s.open() && s.over(leave);
+            if here.open() && !here.over(now.margins) {
+                let more = |s: &Spot| s.open() && s.over(now.margins);
                 if let Some(to) = now.spots.iter().position(more) {
                     return Some(own.moved(now, to, "margin", &here.figures(), false));
                 }

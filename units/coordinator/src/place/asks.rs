@@ -92,6 +92,17 @@ impl Ask {
         }
     }
 
+    fn taken_in<'a>(&self, record: &'a Record) -> Option<&'a Taken> {
+        record.taken.iter().find(|t| t.request == self.request)
+    }
+
+    /// The write that took the pin only followed the account to its new host. The place
+    /// is still to say that the pin holds the role there.
+    fn half_taken(&self, record: &Record) -> bool {
+        let pin = record.pin.as_ref().filter(|p| p.request == self.request);
+        pin.is_some_and(|p| p.at == record.since) && record.cause == "rules"
+    }
+
     /// The kit's record is made from this. It is the same each time, whatever pin stands
     /// by then.
     fn changed(&self, taken: &Taken) -> Changed {
@@ -145,12 +156,17 @@ async fn take(
 ) -> Result<Result<Changed, String>> {
     let found = load(hub, &ask.seat).await?;
     // What was taken stays so, whatever the rules say by now.
-    let mut taken = found.iter().flat_map(|(record, _)| &record.taken);
-    if let Some(taken) = taken.find(|t| t.request == ask.request) {
-        return Ok(Ok(ask.changed(taken)));
+    let mut done = None;
+    if let Some((record, _)) = &found
+        && let Some(taken) = ask.taken_in(record)
+    {
+        let changed = ask.changed(taken);
+        if !ask.half_taken(record) {
+            return Ok(Ok(changed));
+        }
+        done = Some(changed);
     }
     let facts = Facts::read(hub, reading).await?;
-    let stamp = utc_stamp(hub.clock().now());
     let (at, next) = match &ask.way {
         // It needs no row: a pin can be ended while the list has a fault.
         Way::Release { .. } => {
@@ -172,30 +188,41 @@ async fn take(
             // The rule chooses again at the next look, from where the role is.
             let mut next = at.0.clone();
             let before = next.pin.take();
+            let stamp = utc_stamp(hub.clock().now());
             next.taken.push(ask.taken(&stamp, before));
             (at, next)
         }
         Way::Pin { account, model } => {
             let Some(row) = facts.roles.of(&ask.seat) else {
-                return Ok(Err(no_role(&facts, &ask.seat)));
+                return Ok(done.ok_or_else(|| no_role(&facts, &ask.seat)));
             };
             let spots = facts.spots(row);
             let now = facts.now(row, &spots);
             let Some(to) = now.find(account, model) else {
-                return Ok(Err(no_place(&spots, &ask.seat, account, model)));
+                return Ok(done.ok_or_else(|| no_place(&spots, &ask.seat, account, model)));
             };
             let at = current(hub, &facts, row).await?;
             facts.judge(&at.0)?;
             let at = tell(hub, &facts.rules, at).await?;
-            let at = on_host(hub, &facts, &now, at, to).await?;
-            let mut next = at.0.clone();
-            let before = next.pin.replace(ask.pin(account, model, &stamp));
-            next.taken.push(ask.taken(&stamp, before));
+            let mut pinned = at.0.clone();
+            if ask.taken_in(&pinned).is_none() {
+                let stamp = utc_stamp(now.at);
+                let before = pinned.pin.replace(ask.pin(account, model, &stamp));
+                pinned.taken.push(ask.taken(&stamp, before));
+            }
+            // The first write has the pin, also where it only follows the account: a wait
+            // there is that of the pinned place.
+            let at = on_host(hub, &facts, &now, at, &pinned, to).await?;
+            let next = if at.0.number == pinned.number {
+                pinned
+            } else {
+                at.0.clone()
+            };
             let next = next.taken_to(&now, to, "pin", &ask.reason, &ask.request);
             (at, next)
         }
     };
-    let taken = next.taken.last().cloned();
+    let taken = ask.taken_in(&next).cloned();
     let at = store(hub, Some(&at), next).await?;
     // It is taken. What is still to be told is in the document, and the watcher tells it.
     said(tell(hub, &facts.rules, at).await);
@@ -206,13 +233,21 @@ async fn take(
 }
 
 /// Where the ask names the place where the role is and its account has another host now,
-/// follow it first. That move is the rules' and not the ask's, which then moves nothing.
-async fn on_host(hub: &dyn Hub, facts: &Facts, now: &Now<'_>, at: At, to: usize) -> Result<At> {
+/// follow it first, as `next`, which is the document with what was asked. That move is the
+/// rules' and not the ask's, which then moves nothing.
+async fn on_host(
+    hub: &dyn Hub,
+    facts: &Facts,
+    now: &Now<'_>,
+    at: At,
+    next: &Record,
+    to: usize,
+) -> Result<At> {
     let there = &now.spots[to].place;
     if !at.0.place.is(&there.account, &there.model) || at.0.place.host == there.host {
         return Ok(at);
     }
-    let at = store(hub, Some(&at), at.0.follows(now, to)).await?;
+    let at = store(hub, Some(&at), next.follows(now, to)).await?;
     tell(hub, &facts.rules, at).await
 }
 
@@ -321,12 +356,13 @@ pub(crate) async fn request(
 
 async fn answered(hub: &dyn Hub, reading: Reading, ask: &Move) -> Result<Reply> {
     // The answer is saved before the document loses the ask or its number. So with none
-    // after this read, the document as it was read has the ask, or it was never taken.
-    let found = load(hub, &ask.seat).await?;
+    // after this read, the document as it was read has the ask, or it was never taken. One
+    // that cannot be read stands in the way of no answer that is saved.
+    let found = load(hub, &ask.seat).await;
     let (answer, before) = match hub.doc_get(&answer_key(&ask.request)).await? {
         Some(saved) => (saved.value, true),
         None => {
-            let (answer, before) = match serve_at(hub, reading, ask, found).await? {
+            let (answer, before) = match serve_at(hub, reading, ask, found?).await? {
                 Ok((number, before)) => (json!({"number":number}), before),
                 Err(why) => (json!({"refused":single_line(&why, REFUSAL)}), false),
             };
@@ -374,7 +410,7 @@ async fn serve_at(
     if !there.open() {
         return Ok(Err(format!("it has no room: {}", there.lacks())));
     }
-    if !there.over(now.margins.leave_pct) {
+    if !there.over(now.margins) {
         return Ok(Err(format!("it is near its stop: {}", there.figures())));
     }
     // The write below is for the document as it was read before the answer.
@@ -392,7 +428,8 @@ async fn serve_at(
         )));
     }
     let at = tell(hub, &facts.rules, at).await?;
-    let at = on_host(hub, &facts, &now, at, to).await?;
+    let next = at.0.clone();
+    let at = on_host(hub, &facts, &now, at, &next, to).await?;
     let old = Record {
         pin: None,
         ..at.0.clone()
