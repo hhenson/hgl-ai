@@ -32,6 +32,130 @@ fn binding(r: &Value) -> Option<String> {
 }
 
 impl Worker {
+    pub(super) async fn watch_builds(&self, h: &Bus) {
+        self.watch_until_quiet(h, "gate builds", || self.builds_once(h.as_ref()))
+            .await;
+    }
+
+    async fn builds_once(&self, h: &dyn Hub) -> Result<()> {
+        // On open and after a gap the watch replays current builds. Skip
+        // historical claims in bulk. Binding still settles concurrent delivery.
+        let mut builds = h.doc_watch_all(lane::BUILDS).await?;
+        let claimed: BTreeSet<_> = self
+            .history(h)
+            .await?
+            .values()
+            .filter_map(|d| binding(&d.value))
+            .collect();
+        while let Some(next) = builds.next().await {
+            let doc = next?;
+            if doc.is_deleted() {
+                continue;
+            }
+            let result = if doc.value["gate"].is_object() {
+                self.take_kept(h, &doc).await
+            } else {
+                self.restore_gate(h, &doc, &claimed).await
+            };
+            if let Err(e) = result {
+                if unreachable(&e) {
+                    return Err(e);
+                }
+                tracing::warn!(build=%doc.name,%e,"invalid gate build");
+            }
+        }
+        bail!("build watch ended")
+    }
+
+    pub(super) async fn restore_gate(
+        &self,
+        h: &dyn Hub,
+        doc: &Doc,
+        claimed: &BTreeSet<String>,
+    ) -> Result<()> {
+        let b = &doc.value;
+        if b["purpose"] != "gate"
+            || b["published"] != true
+            || b["status"] != "pass"
+            || !b["test"].is_object()
+            || !b["compile_only"].is_null()
+        {
+            return Ok(());
+        }
+        // Match builder's result::publish and record::change, including
+        // the original request on a build retry.
+        let build = field(b, "id")?;
+        let event = format!("result-{build}");
+        if claimed.contains(&name(&event, build)) {
+            return Ok(());
+        }
+        self.lane.check_build(&doc.name, b)?;
+        let env = &b["asked"]["request"]["env"];
+        let mut about: About = serde_json::from_value(env["about"].clone()).unwrap_or_default();
+        about.repo = about.repo.or_else(|| b["repo"].as_str().map(str::to_owned));
+        about.head = about.head.or_else(|| b["head"].as_str().map(str::to_owned));
+        if let Some(ask) = env["id"].as_str() {
+            about.ask = Some(ask.into());
+        }
+        // A stable ID prefix only if neither a binding, a run nor the
+        // publication survives. No timestamp decides whether work is due.
+        let time = b["ended_at"]
+            .as_str()
+            .or_else(|| b["started_at"].as_str())
+            .and_then(hgl_ai_kit::clock::parse_stamp)
+            .context("missing build time")?;
+        self.automatic(h, b, &event, time, Some(&about)).await
+    }
+
+    pub(super) async fn automatic(
+        &self,
+        h: &dyn Hub,
+        b: &Value,
+        event: &str,
+        time: hgl_ai_kit::Time,
+        about: Option<&About>,
+    ) -> Result<()> {
+        // Even a peer on another platform must be able to record a
+        // placed Ready if the chosen tester never saw the event.
+        let claims = self.claims(h, b);
+        if !claims && b["purpose"] != "ready" {
+            return Ok(());
+        }
+        let build = field(b, "id")?;
+        let candidate = run_id(event, time, build);
+        let mut r = plan::from_event(h, &self.lane.cfg.host, &candidate, BUILT, event, about, b)
+            .map_err(refusal)?;
+        // No later try would make room for a result.
+        let (_, asker) = Self::check_submission(&r).map_err(refusal)?;
+        let placed = match &asker {
+            Some(asker) => self.check_asked(h, &r, asker).await?,
+            None => false,
+        };
+        if placed {
+            r["host"] = r["builder"].clone();
+            closing::date(h, &mut r).await?;
+        } else if !claims {
+            return Ok(());
+        }
+        // `unskip` gives the event once, so a lost answer is no refusal.
+        retry_unreachable(h, &candidate, || self.note_gate(h, &r)).await?;
+        // An event that is published again has a later time. Its run keeps the first.
+        let id =
+            retry_unreachable(h, &candidate, || self.bind(h, event, build, &candidate)).await?;
+        r["id"] = id.clone().into();
+        if !placed
+            && h.host().is_some()
+            && let Some(saved) = self.existing_or_peer_claim(h, &key(&id), b).await?
+            && !self.owns(&saved.value)
+        {
+            Self::check_replay(&saved.value, &r)?;
+        } else {
+            self.queue_checked(h, &r, &id, true).await?;
+        }
+        retry_unreachable(h, &id, || self.drop_replaced(h, &r)).await?;
+        Ok(())
+    }
+
     /// Every run that is saved now. The first read is of all, in batches. A later one is of
     /// what was written since, or of all where the kit cannot show that it goes on.
     pub(super) async fn history(&self, h: &dyn Hub) -> Result<hgl_ai_kit::HeldDocs> {
@@ -39,15 +163,15 @@ impl Worker {
         Ok(held.newest().await?)
     }
 
-    /// The id of the event's run, whichever publication `m` is. The create decides between
+    /// The id of the event's run, across publications. The create decides between
     /// testers that read two publications at once. Made again, it changes nothing.
-    pub(super) async fn bind(&self, h: &dyn Hub, m: &Message, build: &str) -> Result<String> {
-        let name = name(&m.env.id, build);
+    async fn bind(&self, h: &dyn Hub, event: &str, build: &str, candidate: &str) -> Result<String> {
+        let name = name(event, build);
         if let Some(d) = h.doc_get(&name).await? {
             return Ok(field(&d.value, "id")?.to_owned());
         }
-        let id = self.first_id(h, m, build, &name).await?;
-        let bound = json!({"id":id,"event":m.env.id,"build":build});
+        let id = self.first_id(h, event, build, &name, candidate).await?;
+        let bound = json!({"id":id,"event":event,"build":build});
         match h.doc_create(&name, bound).await {
             Ok(_) => Ok(id),
             Err(e @ HubError::Conflict { .. }) => {
@@ -61,24 +185,32 @@ impl Worker {
     /// The id that the first publication gives the run. While the hub keeps that event, it
     /// does not matter when an older tester saves the run. The event is looked up before the
     /// runs are, so one that is gone has its run among them, if a tester took it.
-    async fn first_id(&self, h: &dyn Hub, m: &Message, build: &str, bound: &str) -> Result<String> {
-        let first = match h.fetch(&m.env.id).await {
+    async fn first_id(
+        &self,
+        h: &dyn Hub,
+        event: &str,
+        build: &str,
+        bound: &str,
+        candidate: &str,
+    ) -> Result<String> {
+        let first = match h.fetch(event).await {
             Ok(first) => first,
             // No event has the id, and this unit reads no notes.
             Err(HubError::Denied { .. }) => None,
             Err(e) => return Err(e.into()),
         };
-        let id = next_id(m, build);
         // The hash is the same for each publication. The oldest run comes first.
-        let hash = &id[15..];
+        let hash = &candidate[15..];
         let runs = self.history(h).await?;
         let mut of = runs.iter().filter(|(name, _)| name.ends_with(hash));
         // The first copy that is kept can itself be a repeat, so a saved run goes first.
         if let Some((_, d)) = of.find(|(_, d)| binding(&d.value).as_deref() == Some(bound)) {
             return Ok(field(&d.value, "id")?.to_owned());
         }
-        let same = |f: &Message| f.env.kind == m.env.kind && f.body["id"] == build;
-        Ok(first.filter(same).map_or(id, |f| next_id(&f, build)))
+        let same = |f: &Message| f.env.kind == BUILT && f.body["id"] == build;
+        Ok(first
+            .filter(same)
+            .map_or_else(|| candidate.to_owned(), |f| next_id(&f, build)))
     }
 }
 
@@ -134,7 +266,10 @@ mod tests {
             self.p.clock.advance(window);
         }
         async fn bind(&self, m: &Message, build: &str) -> String {
-            self.w.bind(self.h.as_ref(), m, build).await.unwrap()
+            self.w
+                .bind(self.h.as_ref(), &m.env.id, build, &next_id(m, build))
+                .await
+                .unwrap()
         }
         async fn runs(&self) -> Vec<Value> {
             records(self.h.as_ref()).await.unwrap()
@@ -284,7 +419,10 @@ mod tests {
         for n in 0..100 {
             s.built["env"]["id"] = format!("result-{n}").into();
             let m = s.publish().await.0;
-            let id = s.w.bind(cut.as_ref(), &m, build).await.unwrap();
+            let id =
+                s.w.bind(cut.as_ref(), &m.env.id, build, &next_id(&m, build))
+                    .await
+                    .unwrap();
             assert_eq!(id, next_id(&m, build));
         }
         assert_eq!(cut.holds.load(std::sync::atomic::Ordering::SeqCst), 1);

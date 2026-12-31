@@ -134,8 +134,10 @@
       "description": "Added (the ask's correlation; workflow 5 publishes a status for each req.lander.land and each req.lander.override merge): the id of the request whose standing this is."
     },
     "minimum_tier": {
-      "enum": [2, 3],
-      "description": "The minimum landing tier when the PR is missing its tier label or the label is below that minimum."
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 3,
+      "description": "Added (hgl-ai#7707): the lander's minimum tier for this head on `main`, 1 to 3 as v2's tier labels name them, where the pull request has no tier label or one below that minimum. Absent: the lander states no minimum here, which does not say that the label suffices."
     },
     "queue": {
       "type": "object",

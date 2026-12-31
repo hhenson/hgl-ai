@@ -737,6 +737,16 @@ struct Held {
     retry_until: Option<crate::Time>,
 }
 
+/// The consumer and place that must have settled before maintenance can trim this key.
+pub(crate) fn past_delivery(id: &str, bytes: &[u8]) -> Option<(String, Place)> {
+    let held: Held = serde_json::from_slice(bytes).ok()?;
+    (held.hold == Hold::Past
+        && held.message.pointer("/env/id")?.as_str()? == id
+        && held.place.seq != 0
+        && crate::hub::is_sender(&held.consumer))
+    .then_some((held.consumer, held.place))
+}
+
 /// How the unit has a delivery, by its stuck document as [`Runner::begin`] read it.
 #[derive(Debug, Clone, Copy)]
 enum Had {
