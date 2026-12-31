@@ -177,8 +177,13 @@ pub(crate) async fn run(env: &Env, request: &Value) -> Result<Value> {
     // in that case so the ref check can still report stale_head. The only
     // claim this recovery can replace is our own.
     make["recover"] = json!({"turn":user["turn"]});
-    let made = launch::request(env, "hgl-ai", &["tree", "make"], &make, &stop).await?;
+    let made = launch::request(env, "hgl-ai", &["tree", "make"], &make, &stop).await;
+    let made = match made {
+        Err(e) if !e.is::<launch::Interrupted>() => return Err(e),
+        other => other,
+    };
     let result = async {
+        let made = made?;
         let meta = made["file"].clone();
         let file: TaskFile = serde_json::from_value(meta.clone())?;
         let dir = launch::task_dir(&made)?;
@@ -200,7 +205,13 @@ pub(crate) async fn run(env: &Env, request: &Value) -> Result<Value> {
     }
     .await;
     let free = json!({"key":key,"user":user});
-    let released = launch::request(env, "hgl-ai", &["tree", "free"], &free, &stop).await?;
+    let released = launch::request(env, "hgl-ai", &["tree", "free"], &free, &stop).await;
+    if let Err(e) = &result
+        && e.is::<launch::Interrupted>()
+    {
+        return result;
+    }
+    let released = released?;
     ensure!(
         released["key"] == key && released["freed"] == true,
         "tree user was not held"

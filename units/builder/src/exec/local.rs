@@ -26,7 +26,7 @@ struct SourceUse {
     build: String,
     tmp: String,
     _holds: Vec<super::source::Hold>,
-    shared: Option<PathBuf>,
+    shared: Option<(PathBuf, Cancel)>,
 }
 
 pub struct Local {
@@ -46,6 +46,7 @@ pub struct Local {
     /// The source directories claimed for live builds, by build directory
     /// (hgl-ai#636): each lock is held until the build's cleanup, or its process ends.
     source_holds: std::sync::Mutex<Vec<SourceUse>>,
+    deferred_trims: std::sync::Mutex<std::collections::BTreeSet<PathBuf>>,
     /// Starts every child that can change the executor (BUILD-19).
     launcher: Launcher,
     waits: crate::waits::Live,
@@ -94,6 +95,7 @@ impl Local {
             require_seatbelt: false,
             proxy_port: 0,
             source_holds: Default::default(),
+            deferred_trims: Default::default(),
             launcher: Launcher::unrecorded(),
             generation: None,
             generation_hold: Default::default(),
@@ -1148,7 +1150,7 @@ impl Local {
                 },
             }
         };
-        let staging = super::source::staging(&layout.sources)?;
+        let staging = super::source::staging(&layout.sources, cancel)?;
         let staged = super::source::stage(
             sources,
             &super::source::Store::Shared(&layout.sources),
@@ -1159,20 +1161,15 @@ impl Local {
             &mut source_runner,
         )
         .and_then(|env| {
-            let readers = super::source::readers(&layout.sources, sources)?;
-            self.source_holds
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(SourceUse {
-                    build: ws.build.clone(),
-                    tmp: ws.tmp.clone(),
-                    _holds: readers,
-                    shared: Some(layout.sources.clone()),
-                });
+            let readers = super::source::readers(&layout.sources, sources, cancel)?;
+            self.keep_sources(ws, readers, Some((layout.sources.clone(), cancel.clone())));
             Ok(env)
         });
         drop(staging);
-        super::source::reclaim(&layout.sources, self.source_cache_bytes);
+        self.reclaim_sources(&layout.sources, cancel);
+        if cancel.is_cancelled() {
+            return Err("stopped".into());
+        }
         staged
     }
 
@@ -1207,7 +1204,8 @@ impl Local {
     /// Recipe sources (hgl-ai#636) where steps run unconfined: the same staging, its
     /// children unconfined. A step could change a shared tree, so the verified archives
     /// are cached under `<root>/sources/` and each build extracts its own copy into a
-    /// directory it claims in `<build>/hgl-ai-sources/`, kept until its cleanup.
+    /// directory per source that it claims in `<build>/hgl-ai-sources/`, kept until its
+    /// cleanup.
     fn plain_sources(
         &self,
         ws: &Workspace,
@@ -1225,8 +1223,7 @@ impl Local {
             limits: super::source::LIMITS,
         };
         let archives = super::source::archive_dir(&self.sources_dir())?;
-        // This build's own directory, beside any other build sharing the build directory.
-        let claim = super::source::claim(&Path::new(&ws.build).join("hgl-ai-sources"))?;
+        let base = Path::new(&ws.build).join("hgl-ai-sources");
         let mut runner = |cmd: &Command, log: &Path, run: &Path, phase| match self.launcher.start(
             if phase == super::source::Phase::Download {
                 "fetch"
@@ -1242,32 +1239,85 @@ impl Local {
                 ..StepRun::default()
             },
         };
-        let staging = super::source::staging(&archives)?;
-        let staged = super::source::stage(
-            sources,
-            &super::source::Store::PerBuild {
-                archives: &archives,
-                out: &claim.dir,
-            },
-            &tools,
-            &mut super::source::PlainRuns(claim.runs.clone()),
-            log_dir,
-            cancel,
-            &mut runner,
-        );
+        let staging = super::source::staging(&archives, cancel)?;
+        let mut holds = Vec::new();
+        let staged = super::source::per_digest(sources, log_dir, |source| {
+            // One directory per digest keeps the path independent of other pins.
+            let claim = super::source::claim(&base, &source.sha256, cancel)?;
+            let staged = super::source::stage(
+                std::slice::from_ref(source),
+                &super::source::Store::PerBuild {
+                    archives: &archives,
+                    out: &claim.dir,
+                },
+                &tools,
+                &mut super::source::PlainRuns(claim.runs.clone()),
+                log_dir,
+                cancel,
+                &mut runner,
+            )?;
+            holds.push(claim.hold);
+            Ok(staged)
+        });
         drop(staging);
-        super::source::reclaim(&archives, self.source_cache_bytes);
+        self.reclaim_sources(&archives, cancel);
+        if cancel.is_cancelled() {
+            return Err("stopped".into());
+        }
         let staged = staged?;
+        self.keep_sources(ws, holds, None);
+        Ok(staged)
+    }
+
+    fn keep_sources(
+        &self,
+        ws: &Workspace,
+        holds: Vec<super::source::Hold>,
+        shared: Option<(PathBuf, Cancel)>,
+    ) {
         self.source_holds
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(SourceUse {
                 build: ws.build.clone(),
                 tmp: ws.tmp.clone(),
-                _holds: vec![claim.hold],
-                shared: None,
+                _holds: holds,
+                shared,
             });
-        Ok(staged)
+    }
+
+    /// Release the SDK's claims before step staging, and step claims at cleanup.
+    fn release_sources(&self, ws: &Workspace) {
+        let mut shared = None;
+        self.source_holds
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|usage| {
+                if usage.build != ws.build || usage.tmp != ws.tmp {
+                    return true;
+                }
+                if usage.shared.is_some() {
+                    shared.clone_from(&usage.shared);
+                }
+                false
+            });
+        if let Some((path, cancel)) = shared {
+            self.reclaim_sources(&path, &cancel.for_worker(&super::build_stop().stop));
+        }
+    }
+
+    /// A cancelled last reader must leave a trim for the periodic sweep.
+    pub(crate) fn reclaim_sources(&self, path: &Path, cancel: &Cancel) {
+        if let Err(error) = super::source::trim(path, self.source_cache_bytes, cancel) {
+            if cancel.is_cancelled() {
+                self.deferred_trims
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(path.to_owned());
+            } else {
+                tracing::warn!(%error, "could not trim source cache");
+            }
+        }
     }
 }
 
@@ -1937,7 +1987,11 @@ impl Executor for Local {
         cancel: &Cancel,
         waiting: &mut dyn FnMut(Option<crate::build::AdmissionWait>),
     ) -> Result<Option<(String, String)>, String> {
-        hgraph_sdk::ensure(self, ws, recipe, opts, compiler, cancel, waiting)
+        let sdk = hgraph_sdk::ensure(self, ws, recipe, opts, compiler, cancel, waiting);
+        // The SDK is complete and no step has a source yet. A step's copy of a source that
+        // the SDK used gets the path that it has in a build without this (hgl-ai#7522).
+        self.release_sources(ws);
+        sdk
     }
 
     fn has_tool(&self, tool: &str) -> Result<bool, HostError> {
@@ -2442,22 +2496,7 @@ cargo fetch --offline --locked --target "$host""#;
     }
 
     fn cleanup(&self, ws: &Workspace) -> Result<(), HostError> {
-        let mut shared = None;
-        self.source_holds
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|usage| {
-                if usage.build != ws.build || usage.tmp != ws.tmp {
-                    return true;
-                }
-                if usage.shared.is_some() {
-                    shared.clone_from(&usage.shared);
-                }
-                false
-            });
-        if let Some(path) = shared {
-            super::source::reclaim(&path, self.source_cache_bytes);
-        }
+        self.release_sources(ws);
         if ws.slot
             && ws.clone.is_none()
             && self.generation().is_some()
@@ -2474,6 +2513,16 @@ cargo fetch --offline --locked --target "$host""#;
     }
 
     fn clean_older(&self, keep: &std::collections::BTreeSet<String>) -> Result<(), HostError> {
+        let pending = std::mem::take(
+            &mut *self
+                .deferred_trims
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        let stop = super::build_stop();
+        for path in pending {
+            self.reclaim_sources(&path, &stop.stop);
+        }
         self.clean_generations(false, keep)
     }
 

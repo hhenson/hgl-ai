@@ -422,7 +422,7 @@ fn a_layer_that_the_rules_moved_comes_whole_though_nothing_landed() {
     assert!(prompt.starts_with("You are seat"), "{prompt}");
 
     // Where the session had its layers from is lost, so each comes whole.
-    let state = f.root.join("state/hgl-ai/roles");
+    let state = f.root.join("state/hgl-ai/roles/expiring");
     let mut lost = 0;
     for entry in fs::read_dir(state).unwrap() {
         let entry = entry.unwrap();

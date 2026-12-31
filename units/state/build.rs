@@ -124,6 +124,8 @@ fn main() {
             "state"
         } else if id == "doc.rules.v2" {
             "rules"
+        } else if id == "doc.builder.build.v2" {
+            "builder"
         } else {
             continue;
         };

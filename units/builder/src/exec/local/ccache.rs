@@ -124,7 +124,7 @@ pub(crate) fn configure(
         env.push((key.into(), value));
     };
     env.retain(|(key, _)| !key.starts_with("CCACHE_"));
-    let Some(tools) = tools.filter(|_| ws.job.is_some()) else {
+    let Some((tools, job)) = tools.zip(ws.job.as_ref()) else {
         set(env, TOOL_ENV, String::new());
         set(env, "CCACHE_DISABLE", "1".into());
         set(env, "CMAKE_CXX_COMPILER_LAUNCHER", String::new());
@@ -155,6 +155,9 @@ pub(crate) fn configure(
         ("CCACHE_MAXSIZE", "32G".into()),
         ("CCACHE_NAMESPACE", format!("{repo}:{}", config.mode)),
         ("CCACHE_COMPILERCHECK", "content".into()),
+        // The checkout and the build folder are below the job, whose path carries the
+        // task's name. ccache makes paths below it relative to the working directory.
+        ("CCACHE_BASEDIR", job.clone()),
         ("CCACHE_TEMPDIR", scratch.into()),
         ("CCACHE_STATSLOG", format!("{scratch}/{LOG}")),
     ] {

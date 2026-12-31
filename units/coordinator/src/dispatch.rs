@@ -41,9 +41,11 @@ mod join;
 mod landing;
 mod reading;
 mod refill;
+mod room;
 mod routing;
 mod seat_failures;
 mod seats;
+mod status;
 mod step;
 mod triage;
 use closing::Lands;
@@ -1461,6 +1463,11 @@ impl Handling<'_> {
         let reads = self.tuning.get().history_reads;
         let mut open = Vec::new();
         for row in &rows {
+            // A queued start without a review step cannot contribute an
+            // input. Recover its writers when the task itself needs them.
+            if row.review.step.is_none() {
+                continue;
+            }
             let mut review = row.review.clone();
             review.writers.recover(hub, &row.task, None, reads).await?;
             open.push((&row.task, review));
@@ -2541,12 +2548,26 @@ impl Handling<'_> {
             let rev = rev.context("missing task pool")?;
             self.park(hub, &mut j, rev).await?;
         }
+        let mut room = None;
         for (.., task) in waiting {
+            if refused.is_none()
+                && let Some(at_limit) =
+                    boxed(|| self.still_waiting(hub, &doc, &task, trigger, &mut room)).await?
+            {
+                full |= at_limit;
+                if at_limit && !causes {
+                    break;
+                }
+                continue;
+            }
             // A due retry no longer appears in held(). Its bind still
             // belongs to #3908 until the retry handler resolves it.
             if recovery && again::lists(&BIND, hub, &task).await? {
                 continue;
             }
+            // Loading and finishing a step can change the reservations
+            // or end the shared reading.
+            room = None;
             let (mut j, rev) = Journal::load(hub, &self.reading, &task, None, reads).await?;
             let mut rev = rev.context("missing task pool")?;
             let retry = j.row.pending.is_some();
@@ -3081,24 +3102,33 @@ impl Handling<'_> {
         };
         let rules = matches!(fact, Fact::Rules);
         if rules || names_main {
+            let status = status::Status::of(&fact);
             if let Some(write) = &mut main {
                 write.save(hub).await?;
             }
             let mut began = false;
+            let mut current = None;
             let mut result = Handled::Done;
             // Release the landed task's reservations first so waiting
             // candidates see the newly available account on this event.
             if let Some(task) = &task {
                 result = boxed(|| self.fold(hub, m, fact, task.clone(), None)).await?;
                 // One that is refused can have finished the reading as well.
-                began = boxed(|| self.ended_or_began(hub, task, m.place.seq))
-                    .await?
-                    .1;
+                let row = Row::newest(hub, task).await?;
+                began = row.closing.replayed == m.place.seq;
                 if !began && !matches!(result, Handled::Done) {
                     return Ok(result);
                 }
+                current = Some(row);
             }
-            let repo = if let Some(write) = main {
+            if !began
+                && let (Some(status), Some(write)) = (status, &main)
+                && !boxed(|| self.status_reviews(hub, status, current.as_deref(), write)).await?
+            {
+                return Ok(result);
+            }
+            drop(current);
+            let repo = if let Some(write) = &mut main {
                 Some(write.finish(hub).await?)
             } else {
                 None
@@ -3106,7 +3136,7 @@ impl Handling<'_> {
             // Only an accepted train can offer its resulting main. MainWrite
             // has checked the entire remaining suffix and saved the tip.
             if landed
-                && let Some(repo) = repo.as_deref()
+                && let Some(repo) = repo
                 && !self.landing.followed(repo)
                 && self.tuning.follow().get(repo).is_some_and(|f| f.enabled)
                 && routing::newest_main(hub, repo)
@@ -3123,8 +3153,11 @@ impl Handling<'_> {
             // One that landed or began was routed above.
             let own = task.as_ref().filter(|_| !landed && !began);
             let closing = task.as_ref().filter(|_| landed);
-            let repo = repo.as_deref().filter(|_| closing.is_none());
+            let repo = repo.filter(|_| closing.is_none());
             boxed(|| self.route_reviews(hub, m.place.seq, repo, closing, own)).await?;
+            if let Some(write) = main {
+                write.reviewed(hub).await?;
+            }
             // An end makes room, and so can other rules.
             if rules || landed || began {
                 boxed(|| self.offer_room(hub, m.place.seq, rules, rules.then_some(m))).await?;

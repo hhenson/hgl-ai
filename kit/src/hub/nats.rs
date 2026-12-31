@@ -61,9 +61,10 @@ use crate::hub::{
     Acker, Answer, Deliveries, Delivery, Doc, DocWrite, Draft, EVENTS, EventStep, HOST_PREFIX,
     Held, Hub, HubError, Malformed, Message, NOTES, NoteInbox, NoteTarget, Place, ReplyTarget,
     Result, Revision, Revisions, Seat, SendReceipt, StreamState, binding, bucket_made_again,
-    check_durable, check_event_filters, check_inbox_filters, check_kv_key, check_message_stream,
-    check_name, control_inbox_filters, covers, event_step, first_after, gap_before, is_host,
-    is_sender, is_token, matches, needs_host, reply_kind, returns, stream_and_subject, unit_of,
+    check_durable, check_event_filters, check_inbox_filters, check_kv_key, check_limit,
+    check_message_stream, check_name, control_inbox_filters, covers, event_step,
+    expiring_control_filters, expiring_note_filters, first_after, gap_before, is_host, is_sender,
+    is_token, matches, needs_host, reply_kind, returns, stream_and_subject, unit_of,
 };
 use crate::settings::{self, Every};
 use crate::way::is_late;
@@ -443,6 +444,8 @@ impl Conn {
 
     /// Strict creation also binds an identical durable atomically. On conflict
     /// keep the winner's start, including when a later version omits start_back.
+    /// Of an inbox only a cap or another inactivity limit needs an update. Never
+    /// rewrite one that has neither, even on a reconnect.
     async fn open_strict(
         &self,
         stream: &str,
@@ -524,19 +527,47 @@ impl Conn {
                 "{what}: incompatible note consumer"
             )));
         }
-        if current.max_ack_pending == UNCAPPED {
+        // A shorter limit is one to end it by, a longer one of older settings.
+        if current.max_ack_pending == UNCAPPED
+            && current.inactive_threshold == config.inactive_threshold
+        {
             return Ok(Some(PullConsumer::new(current, info, self.js.clone())));
         }
-        // Preserve the original subjects and other settings. JetStream
-        // updates by name. Refuse to bind if the generation changed.
         current.max_ack_pending = UNCAPPED;
-        match stream.update_consumer(current).await {
-            Ok(c) if c.cached_info().created == info.created => Ok(Some(c)),
-            Ok(_) => Err(HubError::Invalid(format!(
-                "{what}: replaced during upgrade"
-            ))),
+        current.inactive_threshold = config.inactive_threshold;
+        self.update_inbox(stream, current, info.created, &what)
+            .await
+    }
+
+    /// Give the note durable of `info` the limit `after`. False: it is gone.
+    async fn retire(&self, info: jetstream::consumer::Info, after: Duration) -> Result<bool> {
+        let what = format!("retiring {NOTES}/{}", info.name);
+        let mut config = pull::Config::try_from_consumer_config(info.config)
+            .map_err(|e| self.failed(&what, e))?;
+        config.inactive_threshold = after;
+        let stream = self.stream(NOTES).await?;
+        let updated = self.update_inbox(&stream, config, info.created, &what);
+        Ok(updated.await?.is_some())
+    }
+
+    /// Update the note durable made at `created` in place. `config` is its own
+    /// but for what changes: its subjects and other settings are preserved.
+    /// JetStream updates by name with no condition on the generation: another
+    /// one has got `config`, which is an error. What it had is not known, and a
+    /// second write could hit a third, so none is made. The lock of the seat
+    /// keeps others from making one meanwhile. None means that it is gone.
+    async fn update_inbox(
+        &self,
+        stream: &jetstream::stream::Stream<()>,
+        config: pull::Config,
+        created: time::OffsetDateTime,
+        what: &str,
+    ) -> Result<Option<PullConsumer>> {
+        match stream.update_consumer(config).await {
+            Ok(c) if c.cached_info().created == created => Ok(Some(c)),
+            Ok(_) => Err(HubError::Invalid(format!("{what}: replaced during update"))),
             Err(e) if e.kind() == ConsumerUpdateErrorKind::DoesNotExist => Ok(None),
-            Err(e) => Err(self.failed(&what, e)),
+            Err(e) => Err(self.failed(what, e)),
         }
     }
 
@@ -679,13 +710,20 @@ impl NatsHub {
             .boxed()
     }
 
-    /// The inbox `durable` on the note subjects `filters`.
-    async fn inbox(&self, durable: &str, filters: Vec<String>) -> Result<NoteInbox> {
+    /// The inbox `durable` on the note subjects `filters`, with the inactivity
+    /// limit `idle`; zero is none.
+    async fn inbox(
+        &self,
+        durable: &str,
+        filters: Vec<String>,
+        idle: Duration,
+    ) -> Result<NoteInbox> {
         check_durable(durable)?;
         let mut config = self.durable(durable, filters);
         // Any finite cap could hide the answer behind that many held notes.
         // Reader still pulls just one message on demand, including on reopen.
         config.max_ack_pending = UNCAPPED;
+        config.inactive_threshold = idle;
         let reader = self.reader(NOTES, config).await?;
         let info = reader.consumer.cached_info();
         Ok(NoteInbox {
@@ -2203,11 +2241,77 @@ impl Hub for NatsHub {
 
     async fn note_inbox(&self, durable: &str, seat: &Seat) -> Result<NoteInbox> {
         let filters = seat.note_filters().map_err(HubError::Invalid)?;
-        self.inbox(durable, filters).await
+        self.inbox(durable, filters, Duration::ZERO).await
     }
 
     async fn control_inbox(&self, durable: &str, name: &str) -> Result<NoteInbox> {
-        self.inbox(durable, control_inbox_filters(name)?).await
+        self.inbox(durable, control_inbox_filters(name)?, Duration::ZERO)
+            .await
+    }
+
+    async fn expiring_note_inbox(
+        &self,
+        durable: &str,
+        seat: &Seat,
+        idle: Duration,
+    ) -> Result<NoteInbox> {
+        self.inbox(durable, expiring_note_filters(seat, idle)?, idle)
+            .await
+    }
+
+    async fn expiring_control_inbox(
+        &self,
+        durable: &str,
+        name: &str,
+        idle: Duration,
+    ) -> Result<NoteInbox> {
+        self.inbox(durable, expiring_control_filters(name, idle)?, idle)
+            .await
+    }
+
+    async fn note_readers(&self) -> Result<Vec<(String, Vec<String>)>> {
+        let conn = &self.conn;
+        let own = consumer_name(&conn.identity, "");
+        let stream = conn.stream(NOTES).await?;
+        let subject = format!("{API_PREFIX}.CONSUMER.LIST.{NOTES}");
+        let listed = conn.guarded(&subject, async {
+            let all = stream.consumers().try_collect::<Vec<_>>().await;
+            all.map_err(|e| conn.failed("listing the note readers", e))
+        });
+        let mut readers: Vec<_> = (listed.await?.into_iter())
+            .filter_map(|info| {
+                let durable = info.config.durable_name?.strip_prefix(&own)?.to_owned();
+                let mut filters = info.config.filter_subjects;
+                if !info.config.filter_subject.is_empty() {
+                    filters.push(info.config.filter_subject);
+                }
+                Some((durable, filters))
+            })
+            .collect();
+        readers.sort();
+        // A page that shifts while it is listed can give one twice.
+        readers.dedup();
+        Ok(readers)
+    }
+
+    async fn retire_note_reader(
+        &self,
+        durable: &str,
+        after: Duration,
+        empty_only: bool,
+    ) -> Result<bool> {
+        check_durable(durable)?;
+        check_limit("the time to its end", after)?;
+        let conn = &self.conn;
+        let name = consumer_name(&conn.identity, durable);
+        let Some(info) = conn.consumer_info(NOTES, &name).await? else {
+            return Ok(false);
+        };
+        if empty_only && (info.num_pending != 0 || info.num_ack_pending != 0) {
+            return Ok(false);
+        }
+        let subject = format!("{API_PREFIX}.CONSUMER.CREATE.{NOTES}.{name}");
+        conn.guarded(&subject, conn.retire(info, after)).await
     }
 
     /// An identity that reads no note is not told of one. Where it writes notes, the id may
@@ -2972,6 +3076,69 @@ mod tests {
         assert_eq!(info(of).await.num_ack_pending, 1);
         assert_eq!(former.until().await.unwrap(), None);
         mine.ack().await.unwrap();
+    }
+
+    /// With the rights that the tree's own layout gives a bridge.
+    #[cfg(feature = "integration")]
+    #[tokio::test]
+    async fn each_open_sets_the_limit_of_a_note_reader_in_place() {
+        use crate::testing::layout::{LaidOut, Layout};
+        let layout = Layout::read(&crate::testing::data::contracts()).unwrap();
+        let server = LaidOut::start(&layout, &["bridge.host-a", "bridge.host-b"]).await;
+        let connect = async |id| {
+            let hub = server.connect(id, Arc::new(crate::UtcClock)).await;
+            hub.unwrap()
+        };
+        let (hub, other) = (
+            connect("bridge.host-a").await,
+            connect("bridge.host-b").await,
+        );
+        let seat = Seat::from_key("worker.impl.x.1").unwrap();
+        let stream = server.admin().get_stream(NOTES).await.unwrap();
+        let limit = async |hub: &NatsHub| {
+            let name = consumer_name(hub.identity(), "seat");
+            let info = stream.consumer_info(&name).await.unwrap();
+            (info.created, info.config.inactive_threshold)
+        };
+        let (long, short) = (Duration::from_secs(14 * 86_400), Duration::from_secs(3600));
+        drop(
+            other
+                .expiring_note_inbox("seat", &seat, long)
+                .await
+                .unwrap(),
+        );
+        let theirs = limit(&other).await;
+        drop(hub.note_inbox("seat", &seat).await.unwrap());
+        let (made, none) = limit(&hub).await;
+        assert_eq!(none, Duration::ZERO);
+        for idle in [long, long * 2, long] {
+            drop(hub.expiring_note_inbox("seat", &seat, idle).await.unwrap());
+            assert_eq!(limit(&hub).await, (made, idle));
+        }
+        assert!(hub.retire_note_reader("seat", short, true).await.unwrap());
+        assert_eq!(limit(&hub).await, (made, short));
+        drop(hub.expiring_note_inbox("seat", &seat, long).await.unwrap());
+        assert_eq!(limit(&hub).await, (made, long));
+        assert!(hub.retire_note_reader("seat", short, false).await.unwrap());
+        drop(hub.note_inbox("seat", &seat).await.unwrap());
+        assert_eq!(limit(&hub).await, (made, Duration::ZERO));
+        assert_eq!(limit(&other).await, theirs);
+        let own = [("seat".to_owned(), seat.note_filters().unwrap())];
+        assert_eq!(hub.note_readers().await.unwrap(), own);
+
+        // One made without the seat's lock since it was looked at, for other subjects: the
+        // caller is told, and it has got what the one before had, by one write.
+        let name = consumer_name(hub.identity(), "seat");
+        let stale = stream.consumer_info(&name).await.unwrap();
+        stream.delete_consumer(&name).await.unwrap();
+        assert!(!hub.conn.retire(stale.clone(), short).await.unwrap());
+        let next = Seat::from_key("worker.impl.x.2").unwrap();
+        drop(hub.expiring_note_inbox("seat", &next, long).await.unwrap());
+        let (replacement, _) = limit(&hub).await;
+        let refused = hub.conn.retire(stale, short).await;
+        assert!(matches!(refused, Err(HubError::Invalid(_))), "{refused:?}");
+        assert_eq!(limit(&hub).await, (replacement, short));
+        assert_eq!(hub.note_readers().await.unwrap(), own);
     }
 
     #[cfg(feature = "integration")]

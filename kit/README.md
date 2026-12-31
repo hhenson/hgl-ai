@@ -111,7 +111,7 @@ account and model. `Envelope::recipient` and `Envelope::from_seat` read either f
 
 For a bridge waiting on a later note, use `Hub::note_inbox(durable, &seat)`
 with the same durable and one reader per seat. JetStream uses strict creation
-on open and reopen. Only removing a pre-existing cap requires an update.
+on open and reopen. Only a pre-existing cap or another inactivity limit requires an update.
 Keep the durable in place during this upgrade. Both hubs refuse a durable
 with different note subjects. Order is immaterial.
 Changing filters in place would retain old pending deliveries and could skip
@@ -128,6 +128,17 @@ A control seat reads its own notes and those of its topics through one durable:
 `Hub::control_inbox(durable, name)` is that inbox on `note.control.<name>`,
 `note.<name>` and `note.topic.<name>.*.*`, so a topic first named after the open
 is read too. Everything else is as for `note_inbox`.
+
+`expiring_note_inbox` and `expiring_control_inbox` take a time after which the hub removes
+a durable that nothing pulls from. Each open sets it in place, and an open without one
+takes it away. `note_readers()` lists the identity's own durables on NOTE with their
+filters. `retire_note_reader(durable, after, empty_only)` sets the time to a short one, so
+the hub removes the durable a little later; an open before then keeps it. A delivery with no
+answer puts that off by up to twice the hub's acknowledgement wait. With `empty_only`
+one that has a note waiting or unanswered is left alone, and the answer is `false`. The
+caller holds the seat's lock, since two bridges of one host are one identity. A durable made
+again gives each note that the stream still has, also one settled before: its reader has to know
+those by its own record.
 
 JetStream pulls one note on demand with no cap on outstanding acknowledgements.
 Index held notes by place and id. Keep `Delivery::into_acker()` to release the
