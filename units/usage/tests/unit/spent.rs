@@ -570,6 +570,9 @@ async fn a_new_refusal_and_its_replay_need_no_stream_wide_id_lookup() {
     let hub = super::fail_read(&b.ctx, "fetch");
     assert!(spent::publish_if_spent(hub.as_ref(), &msg).await.unwrap());
     assert!(!spent::publish_if_spent(hub.as_ref(), &msg).await.unwrap());
+    let hub = super::fail_read(&b.ctx, ACCOUNT_KEY);
+    assert!(!spent::publish_if_spent(hub.as_ref(), &msg).await.unwrap());
+    assert!(hub.fail_get.lock().unwrap().is_some());
     assert_eq!(b.spent_events().len(), 1);
 }
 
@@ -777,4 +780,107 @@ async fn legacy_catch_up_runs_outside_the_reader_and_resumes_after_stop() {
     restarted.stop().await.unwrap();
     assert_eq!(b.spent_events().len(), 1);
     assert_eq!(b.spent_events()[0].body["account"], "5e1f0c2a9b77");
+}
+
+const ACCOUNT_KEY: &str = "doc.usage.account.claude.5e1f0c2a9b77";
+
+#[tokio::test]
+async fn saved_refusal_survives_redelivery_without_an_account_read() {
+    let (b, msg) = refusal(bench()).await;
+    let ack = b.bus.gate(&format!("ack:{}", msg.place));
+    let send = b.bus.gate("publish:evt.usage.spent");
+    let first = hgl_ai_usage::start(b.ctx.hub.clone()).await.unwrap();
+    ack.reached().await;
+    send.reached().await;
+    assert!(first.stop_unless(std::future::ready(())).await.is_none());
+    b.bus.redeliver(&msg.place);
+    let paused = b.bus.gate("publish:evt.usage.spent");
+    let fault = super::fail_read(&b.ctx, ACCOUNT_KEY);
+    let mut next = hgl_ai_usage::start(fault.clone()).await.unwrap();
+    paused.reached().await;
+    let status = next
+        .wait(|s| s.stuck.is_some() || s.handled.iter().any(|(_, id, _)| id == &msg.env.id))
+        .await;
+    assert_eq!(status.stuck, None);
+    assert!(fault.fail_get.lock().unwrap().is_some());
+    paused.open();
+    b.bus
+        .until(|bus| bus.stored().iter().any(|m| m.subject == spent::SPENT))
+        .await;
+    next.stop().await.unwrap();
+    assert_eq!(b.spent_events().len(), 1);
+}
+
+async fn queue(b: &Bench, turn: &str) -> String {
+    let id = spent::event_id(turn, "20261205T041100Z");
+    let stream = b.ctx.hub.stream_state(spent::SPENT).await.unwrap().created;
+    let body = example("usage/evt.usage.spent.v1.examples/ok/refused-turn.json");
+    b.ctx
+        .hub
+        .doc_create(
+            &format!("doc.usage.spent-pending.{id}"),
+            json!({"stream":stream,"body":body}),
+        )
+        .await
+        .unwrap();
+    id
+}
+
+#[tokio::test]
+async fn a_contested_refusal_gives_other_ids_a_turn_between_retries() {
+    let b = bench();
+    let first = queue(&b, "first").await;
+    let mut gate = b.bus.gate("publish:evt.usage.spent");
+    let running = hgl_ai_usage::start(b.ctx.hub.clone()).await.unwrap();
+    for turn in ["second", "third", "fourth"] {
+        gate.reached().await;
+        let other = queue(&b, turn).await;
+        b.ctx
+            .hub
+            .publish(Draft::new("evt.usage.cost", json!({})))
+            .await
+            .unwrap();
+        gate.open();
+        b.bus
+            .until(|_| {
+                b.spent_events()
+                    .iter()
+                    .any(|m| m.env.id == other || m.env.id == first)
+            })
+            .await;
+        assert_eq!(b.spent_events().last().unwrap().env.id, other);
+        gate = b.bus.gate("publish:evt.usage.spent");
+        b.clock.advance(chrono::Duration::minutes(1));
+    }
+    gate.reached().await;
+    gate.open();
+    b.bus
+        .until(|_| b.spent_events().iter().any(|m| m.env.id == first))
+        .await;
+    running.stop().await.unwrap();
+    assert_eq!(b.spent_events().len(), 4);
+}
+
+#[tokio::test]
+async fn a_slow_failure_does_not_restart_the_watch_before_the_third_refusal() {
+    let b = bench();
+    let hub = b.ctx.hub.as_ref();
+    for name in ["first", "second"] {
+        hub.doc_create(&format!("doc.usage.spent-pending.{name}"), json!({}))
+            .await
+            .unwrap();
+    }
+    let healthy = queue(&b, "third").await;
+    let slow = b.bus.gate("get:doc.usage.spent-pending.second");
+    let again = b.bus.gate("get:doc.usage.spent-pending.second");
+    let running = hgl_ai_usage::start(b.ctx.hub.clone()).await.unwrap();
+    slow.reached().await;
+    b.clock.advance(chrono::Duration::minutes(1));
+    slow.open();
+    tokio::select! {
+        ()=again.reached()=>panic!("second failure retried before the unread suffix"),
+        ()=b.bus.until(|_|!b.spent_events().is_empty())=>{}
+    }
+    assert_eq!(b.spent_events()[0].env.id, healthy);
+    running.stop().await.unwrap();
 }

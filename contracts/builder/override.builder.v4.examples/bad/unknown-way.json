@@ -1,0 +1,18 @@
+{
+  "env": {
+    "id": "01JFH000000000000000000614",
+    "kind": "req.builder.override",
+    "v": 4,
+    "time": "20261231T150000Z",
+    "sender": "operator",
+    "until": "20261231T150500Z",
+    "reply": "_INBOX.operator.614"
+  },
+  "body": {
+    "way": "merge",
+    "item": {
+      "id": "20261127-083000-3fa9c1"
+    },
+    "reason": "not a way of the builder"
+  }
+}

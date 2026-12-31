@@ -215,8 +215,11 @@ For the tokens of a task, copied and adapted from v2 at `69318a31`:
   recorded in `doc.usage.spent-receipt.<id>` with the event stream creation time.
   The service saves the resolved refusal in `doc.usage.spent-pending.<id>`
   before acknowledging the turn. A separate publisher watches these documents,
-  including those left by a stop. It retries a failed watch or delivery after
-  `spent_retry_s` seconds in `[usage]` (positive, default 30).
+  including those left by a stop. Redelivery reuses the saved refusal without
+  resolving the login again. A lost publication slot leaves that refusal for
+  retry while the watch continues. In `[usage]`, `spent_retry_s` (positive,
+  default 30 seconds) sets the delay for each failed delivery and for
+  reopening a failed watch.
 - Startup and the publisher import spent events since the saved stream position
   to cover older writers during a roll. Every send requires the verified tail.
   If traffic wins that place or the reply is lost, the publisher checks the

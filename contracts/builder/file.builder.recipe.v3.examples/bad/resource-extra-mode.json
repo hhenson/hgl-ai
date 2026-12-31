@@ -1,0 +1,38 @@
+{
+  "repo": "sample",
+  "git": [
+    {
+      "name": "tool-src",
+      "repo": "tools",
+      "rev": "1234567890abcdef1234567890abcdef12345678"
+    }
+  ],
+  "resource": [
+    {
+      "name": "compiler",
+      "paths": [
+        "build-tool.sh"
+      ],
+      "run": "sh build-tool.sh",
+      "platforms": [
+        "linux"
+      ],
+      "mode": "plain",
+      "output": "out/compiler",
+      "git": "tool-src",
+      "lock": "tools/Cargo.lock"
+    }
+  ],
+  "step": [
+    {
+      "name": "check",
+      "run": "sh check.sh",
+      "platforms": [
+        "linux"
+      ],
+      "needs": [
+        "resource:compiler/plain/debug"
+      ]
+    }
+  ]
+}

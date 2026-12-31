@@ -1521,6 +1521,7 @@ impl CapChild {
         let mut reaped = None;
         let mut delay = false;
         let hard_at_ms = self.hard_deadline.and_then(HardDeadline::as_millis);
+        let mut output = lines::Output::default();
         let (status, cpu) = loop {
             if delay {
                 std::thread::sleep(POLL);
@@ -1572,7 +1573,8 @@ impl CapChild {
             }
             if !exited && term.is_none() && !self.stop.load(Ordering::SeqCst) {
                 let elapsed = now - self.started;
-                self.soft.observe(elapsed, out.peak_bytes, hard_at_ms);
+                self.soft
+                    .observe(elapsed, out.peak_bytes, hard_at_ms, &mut output);
             }
             let elapsed = self.started.elapsed();
             let overdue = kill.overdue(elapsed);
@@ -1654,6 +1656,7 @@ impl CapChild {
                 }
             }
         };
+        output.finish();
         if let Some(gap) = lost
             && !out.limit_reached()
         {
@@ -1802,7 +1805,9 @@ impl CapChild {
         let mut running = self.method == Method::Rlimit;
         // The failed process list that leaves open whether the tree is gone.
         let mut unproven: Option<io::Error> = None;
+        let mut progress = lines::KillProgress::default();
         let hard_at_ms = self.hard_deadline.and_then(HardDeadline::as_millis);
+        let mut output = lines::Output::default();
         let status = loop {
             if self.method == Method::Scope && scope_cg.is_none() {
                 let slice = self
@@ -1859,8 +1864,11 @@ impl CapChild {
             let now = Instant::now();
             let elapsed = now - self.started;
             let mut signal = |sig, spare| {
-                unproven =
-                    signal_tree(me, scope_cg.as_deref(), sig, spare, self.pgid, members).err();
+                unproven = progress.signal(
+                    sig,
+                    || signal_tree(me, scope_cg.as_deref(), sig, spare, self.pgid, members),
+                    || self.started.elapsed(),
+                );
             };
             if let Some(flags) = signals {
                 for sig in take_signals(flags) {
@@ -1882,14 +1890,14 @@ impl CapChild {
                     .is_some_and(|f| f.as_file().metadata().is_ok_and(|m| m.len() > 0));
             }
             if matches!(phase, Phase::Running) && running {
-                self.soft.observe(elapsed, None, hard_at_ms);
+                self.soft.observe(elapsed, None, hard_at_ms, &mut output);
                 if self.soft.memory.is_some()
                     && now >= next_sample
                     && let Some(cg) = &scope_cg
                 {
                     next_sample = now + SAMPLE;
                     peak = peak.max(scope_peak(cg));
-                    self.soft.observe(elapsed, peak, hard_at_ms);
+                    self.soft.observe(elapsed, peak, hard_at_ms, &mut output);
                 }
             }
             match phase {
@@ -1908,7 +1916,7 @@ impl CapChild {
                             if rss > 0 {
                                 peak = Some(peak.unwrap_or(0).max(rss));
                             }
-                            self.soft.observe(elapsed, peak, hard_at_ms);
+                            self.soft.observe(elapsed, peak, hard_at_ms, &mut output);
                             if rss > self.spec.mem_bytes {
                                 // Like the kernel at a cgroup limit: KILL, no grace. The Kill
                                 // phase repeats it until the tree is gone.
@@ -1932,6 +1940,11 @@ impl CapChild {
                     && now.duration_since(since) < REPORT_GRACE)
                     .then_some(me);
                 signal(libc::SIGKILL, spare);
+                if self.method == Method::Rlimit
+                    && let Some(line) = progress.report(me, self.started.elapsed())
+                {
+                    output.queue(line, false);
+                }
             }
             std::thread::sleep(POLL);
         };
@@ -1989,6 +2002,7 @@ impl CapChild {
         if let Some((name, wait)) = &self.cap_slice {
             release_cap_slice(name, cap_group, *wait);
         }
+        output.finish();
         // A final scope report can capture a memory spike between samples.
         // Cleanup time is not command time.
         if outcome.started {
@@ -2853,7 +2867,8 @@ fn run_prepared(
         }
         return run_prepared(spec, Method::Rlimit, base, soft, sandbox, place, subreaper);
     }
-    eprintln!("{}", outcome.result_line(spec, refused));
+    use std::io::Write as _;
+    let _ = writeln!(io::stderr(), "{}", outcome.result_line(spec, refused));
     Ok(outcome.status)
 }
 

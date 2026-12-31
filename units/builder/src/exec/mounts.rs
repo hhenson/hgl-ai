@@ -251,10 +251,7 @@ fn decide(
     }
     let answer = verdict(trial()?)?;
     if !answer {
-        tracing::warn!(
-            "this host refuses private job mounts, so jobs run on the host's own paths \
-             and share less of the compiler cache"
-        );
+        tracing::warn!("this host refuses private job mounts, so jobs run on the host's own paths");
     }
     *known = Some(answer);
     Ok(answer)

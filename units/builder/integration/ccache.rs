@@ -267,6 +267,39 @@ fn every_cached_compile_is_keyed_on_its_preprocessed_source() {
     }
 }
 
+/// hgl-ai#7522: a program that needs its absolute `__FILE__` says so in its own calls.
+#[test]
+fn a_call_can_keep_its_absolute_paths() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    executable(
+        &root.join("clang++"),
+        "#!/bin/sh\necho \"${CCACHE_BASEDIR-none}\"\n",
+    );
+    for (flag, base) in [
+        ("-DOTHER", "job"),
+        ("-DHGL_AI_ABSOLUTE_PATHS_NOT", "job"),
+        ("-DHGL_AI_ABSOLUTE_PATHS", "none"),
+        ("-DHGL_AI_ABSOLUTE_PATHS=1", "none"),
+    ] {
+        // env stands in for ccache and runs the compiler with what it was given.
+        let out = Command::new("/bin/bash")
+            .arg(publish(&root).unwrap())
+            .env_clear()
+            .env("PATH", format!("{}:/usr/bin:/bin", root.display()))
+            .env("HGL_AI_CXX_HOST", "macos")
+            .env("HGL_AI_CXX_APPLE", &root)
+            .env("HGL_AI_CCACHE", "/usr/bin/env")
+            .env("CCACHE_BASEDIR", "job")
+            .args(["clang++", flag, "-c", "unit.cpp"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{flag}");
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(text.trim_end(), base, "{flag}");
+    }
+}
+
 // Each source stays as it is. Only the header that the compiler reads for it changes.
 fn changed_headers(work: &Path, env: &[(String, String)]) {
     let work = work.join("headers");
@@ -506,8 +539,7 @@ fn cross_job_objects_follow_compiler_inputs() {
     let archives = crate::exec::source::archive_dir(&local.sources_dir()).unwrap();
     fs::copy(archive, archives.join(&source.sha256)).unwrap();
     three_builds(&local, &root, source, &config, cxx);
-    #[cfg(target_os = "linux")]
-    mounted_replay(&local, &root, source, &config, cxx);
+    renamed_jobs(&local, &root, source, &config, cxx);
     for (i, (mode, header, flag, hits)) in [
         ("plain", 1, 1, 0),
         ("plain", 1, 1, 0), // the prior checkout cannot populate this cache
@@ -657,6 +689,9 @@ int main() { printf("%s %s %d\n", captured, stamp, f()); }
             fs::read_to_string(job.join(LOG)).unwrap()
         );
     }
+    // Last: a host can refuse the mounts, and the cases before do not need them.
+    #[cfg(target_os = "linux")]
+    mounted_replay(&local, &root, source, &config, cxx);
 }
 
 #[cfg(target_os = "macos")]
@@ -815,6 +850,29 @@ fn stats_logs_share_the_cutoff_and_reject_links() {
     assert_eq!(stats(&ws, path), None);
 }
 
+/// Run `script` in `dir` as a step with a cache: after the check of the tool and, on macOS,
+/// of the compiler.
+fn launch(dir: &Path, env: Vec<(String, String)>, script: &str) {
+    let apple = if cfg!(target_os = "macos") {
+        APPLE_COMPILER
+    } else {
+        ""
+    };
+    let out = replay_shell()
+        .current_dir(dir)
+        .envs(env)
+        .arg("-ec")
+        .arg(format!("{CHECK_TOOL}{apple}{script}"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}: {}",
+        dir.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 // Two successive first-parent commits have the same tree. Give the third
 // build only the second cache, which contains no locally compiled results.
 fn three_builds(local: &Local, root: &Path, source: &Source, config: &CxxCache, cxx: &str) {
@@ -847,32 +905,17 @@ fn three_builds(local: &Local, root: &Path, source: &Source, config: &CxxCache, 
             &path,
             &mut env,
         );
-        let apple = if cfg!(target_os = "macos") {
-            APPLE_COMPILER
-        } else {
-            ""
-        };
-        let out = replay_shell()
-            .current_dir(&job)
-            .envs(env)
-            .arg("-ec")
-            .arg(format!(
-                "{CHECK_TOOL}{apple}{}",
-                r#"
+        launch(
+            &job,
+            env,
+            r#"
                 for n in 1 2 3; do
                     echo "int f$n(){ return $n; }" > "$n.cpp"
                     "$CXX" -g -MD -MF "$n.d" -c "$n.cpp" -o "$n.o"
                     test -s "$n.o"
                     test -s "$n.d"
                 done
-            "#
-            ))
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
+            "#,
         );
         let counts = stats(&ws, &path).unwrap();
         assert_eq!(counts.breakdown, Some(CxxUncacheable::default()));
@@ -905,6 +948,111 @@ fn three_builds(local: &Local, root: &Path, source: &Source, config: &CxxCache, 
         }
         assert!(!job.join("ccache").exists());
         history = format!("{} {tree}\n{history}", i.to_string().repeat(40));
+    }
+    super::super::remove_dir(&work.join(".builder")).unwrap();
+}
+
+/// hgl-ai#7522: on host paths, a job reads what a job of another name compiled. The unit
+/// includes a header of the checkout and one of an unpacked source, each by its full path.
+fn renamed_jobs(local: &Local, root: &Path, tool: &Source, config: &CxxCache, cxx: &str) {
+    let work = root.join("renamed");
+    let made = work.join("made");
+    fs::create_dir_all(made.join("dep-1")).unwrap();
+    fs::write(made.join("dep-1/dep.h"), "#define DEP 1\n").unwrap();
+    let tar = Command::new("tar")
+        .args(["-czf", "dep.tar.gz", "dep-1"])
+        .current_dir(&made)
+        .status()
+        .unwrap();
+    assert!(tar.success());
+    let bytes = fs::read(made.join("dep.tar.gz")).unwrap();
+    let dep = Source {
+        name: "dep".into(),
+        url: "https://example.invalid/dep.tar.gz".into(),
+        sha256: format!("{:x}", Sha256::digest(&bytes)),
+    };
+    let archives = crate::exec::source::archive_dir(&local.sources_dir()).unwrap();
+    fs::write(archives.join(&dep.sha256), &bytes).unwrap();
+
+    let tree = "e".repeat(40);
+    let history = format!("{} {tree}\n", "a".repeat(40));
+    let mut object = Vec::new();
+    for (task, header, hits) in [
+        ("task-1", 1, 0),
+        ("a-longer-task-22", 1, 1),
+        ("task-333", 2, 0),
+    ] {
+        let ws = super::store::tests::tree_workspace(&work, task);
+        let (src, build) = (Path::new(&ws.src), Path::new(&ws.build));
+        fs::create_dir(src.join("include")).unwrap();
+        fs::create_dir(build.join("cpp")).unwrap();
+        fs::write(
+            src.join("include/value.h"),
+            format!("#define VALUE {header}\ninline const char* header() {{ return __FILE__; }}\n"),
+        )
+        .unwrap();
+        fs::write(
+            src.join("unit.cpp"),
+            "#include \"value.h\"\n#include <dep.h>\n\
+             int f() { return VALUE + DEP + header()[0]; }\n",
+        )
+        .unwrap();
+        let cancel = Cancel::default();
+        let tools = local.ccache_tools(&ws, tool, build, &cancel).unwrap();
+        let staged = local
+            .plain_sources(&ws, std::slice::from_ref(&dep), build, &cancel)
+            .unwrap();
+        let mut store = local.store_for(&ws, "demo");
+        if !object.is_empty() {
+            store.seed = Some(store.select(&history).unwrap().unwrap());
+        }
+        let mut env = vec![("CXX".into(), cxx.into())];
+        let seed = store.seed.as_ref();
+        configure(config, Some(&tools), seed, &ws, "demo", &ws.tmp, &mut env);
+        env.push(("SRC".into(), ws.src.clone()));
+        env.push(("DEP".into(), staged[0].1.clone()));
+        launch(
+            &build.join("cpp"),
+            env.clone(),
+            r#"
+                "$CXX" -g -I"$SRC/include" -isystem "$DEP/dep-1" -MD -MF unit.d \
+                    -c "$SRC/unit.cpp" -o unit.o
+            "#,
+        );
+        let counts = stats(&ws, &ws.tmp).unwrap();
+        assert_eq!(
+            (counts.hits, counts.misses, counts.uncacheable),
+            (hits, 1 - hits, 0),
+            "{task}"
+        );
+        // A program that finds its source by __FILE__ from another directory.
+        fs::write(
+            src.join("fixture.cpp"),
+            "#include <stdio.h>\nint main() { return fopen(__FILE__, \"r\") ? 0 : 1; }\n",
+        )
+        .unwrap();
+        let log = build.join("absolute.stats");
+        env.push(("CCACHE_STATSLOG".into(), log.display().to_string()));
+        launch(
+            &build.join("cpp"),
+            env,
+            r#"
+                "$CXX" -DHGL_AI_ABSOLUTE_PATHS -c "$SRC/fixture.cpp" -o fixture.o
+                "$CXX" fixture.o -o fixture
+                program=$PWD/fixture
+                cd /
+                "$program"
+            "#,
+        );
+        let counts = parse(&fs::read(log).unwrap());
+        assert_eq!((counts.hits, counts.misses), (0, 1), "{task}");
+        let bytes = fs::read(build.join("cpp/unit.o")).unwrap();
+        if object.is_empty() {
+            object = bytes;
+            store.publish(&ws, &tree, false).unwrap();
+        } else {
+            assert_eq!(bytes == object, hits == 1, "{task}");
+        }
     }
     super::super::remove_dir(&work.join(".builder")).unwrap();
 }

@@ -13,6 +13,7 @@ use hgl_ai_kit::{About, Draft, Hub, HubError, Message, Place, Revision, Seat, St
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::collections::VecDeque;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
@@ -381,6 +382,13 @@ async fn confirmed(hub: &dyn Hub, state: &StreamState, after: u64, id: &str) -> 
     Ok(false)
 }
 
+async fn sent(hub: &dyn Hub, id: &str, stream: Time) -> Result<bool> {
+    Ok(hub
+        .doc_get(&receipt_name(id))
+        .await?
+        .is_some_and(|doc| doc.value["stream"] == json!(stream) && doc.value["sent"] == true))
+}
+
 /// Publish `evt.usage.spent.v1` if `msg` is a validated `evt.bridge.turn` (v2 or v3) ending
 /// on a spent allowance and not yet published. Returns `Ok(true)` when a new event was
 /// published, `Ok(false)` when the turn was not allowance-spent, was already published, or
@@ -390,6 +398,9 @@ pub async fn publish_if_spent(hub: &dyn Hub, msg: &Message) -> Result<bool> {
         return Ok(false);
     };
     let id = event_id(&turn.turn_id, &turn.at);
+    if sent(hub, &id, hub.stream_state(SPENT).await?.created).await? {
+        return Ok(false);
+    }
     let Some(event) = prepare(hub, &turn, &id).await? else {
         return Ok(false);
     };
@@ -399,7 +410,15 @@ pub async fn publish_if_spent(hub: &dyn Hub, msg: &Message) -> Result<bool> {
 async fn publish(hub: &dyn Hub, id: &str, event: &Draft, origin: Option<Time>) -> Result<bool> {
     let key = receipt_name(id);
     let mut published = false;
+    let mut retry = false;
     loop {
+        if retry {
+            // The watch schedules queued work. Only a standalone caller
+            // retries inline, since it has no durable queue.
+            anyhow::ensure!(origin.is_none(), "spent publication contended for {id}");
+            tokio::task::yield_now().await;
+        }
+        retry = true;
         let held = hub.doc_get(&key).await?;
         let mut state = hub.stream_state(SPENT).await?;
         if origin.is_some_and(|stream| stream != state.created) {
@@ -447,10 +466,7 @@ async fn publish(hub: &dyn Hub, id: &str, event: &Draft, origin: Option<Time>) -
         let send = event.clone().expected_events_tail(state.last);
         let sent = match hub.publish(send).await {
             Ok(sent) => sent,
-            Err(HubError::Conflict { .. }) => {
-                tokio::task::yield_now().await;
-                continue;
-            }
+            Err(HubError::Conflict { .. }) => continue,
             Err(e) => return Err(e.into()),
         };
         if hub.stream_state(SPENT).await?.created != state.created {
@@ -550,10 +566,13 @@ pub(crate) async fn enqueue(hub: &dyn Hub, msg: &Message) -> Result<()> {
     let id = event_id(&turn.turn_id, &turn.at);
     let name = format!("{PENDING}{id}");
     let stream = hub.stream_state(SPENT).await?.created;
-    if hub
-        .doc_get(&receipt_name(&id))
-        .await?
-        .is_some_and(|doc| doc.value["stream"] == json!(stream) && doc.value["sent"] == true)
+    // The publisher marks the receipt sent before deleting the queue
+    // entry. Read in the opposite order so a handoff cannot hide both.
+    let mut held = hub.doc_get(&name).await?;
+    if held
+        .as_ref()
+        .is_some_and(|doc| doc.value["stream"] == json!(stream))
+        || sent(hub, &id, stream).await?
     {
         return Ok(());
     }
@@ -565,22 +584,22 @@ pub(crate) async fn enqueue(hub: &dyn Hub, msg: &Message) -> Result<()> {
         body: event.body,
         about: event.about,
     };
-    loop {
-        let held = hub.doc_get(&name).await?;
-        if held
-            .as_ref()
-            .is_some_and(|doc| doc.value["stream"] == json!(stream))
-            || hub.stream_state(SPENT).await?.created != stream
-        {
-            return Ok(());
-        }
+    while hub.stream_state(SPENT).await?.created == stream {
         if store::put_rev(hub, &name, held.as_ref(), json!(pending))
             .await?
             .is_some()
         {
-            return Ok(());
+            break;
+        }
+        held = hub.doc_get(&name).await?;
+        if held
+            .as_ref()
+            .is_some_and(|doc| doc.value["stream"] == json!(stream))
+        {
+            break;
         }
     }
+    Ok(())
 }
 
 async fn deliver(hub: &dyn Hub, name: &str) -> Result<()> {
@@ -603,27 +622,33 @@ async fn deliver(hub: &dyn Hub, name: &str) -> Result<()> {
 async fn watch(hub: &dyn Hub, delay: chrono::Duration) -> Result<()> {
     let mut changes = hub.doc_watch_all(PENDING).await?;
     let clock = hub.clock();
-    let mut retry = None;
+    // Keep the watch cursor even when a delivery takes longer than the
+    // retry delay. Each failed name has its own due time and rejoins at
+    // the back, leaving the unread snapshot available between attempts.
+    let mut retries = VecDeque::<(Time, String)>::new();
     loop {
-        // Keep serving other refusals if one uncertain range cannot be read.
-        let change = if let Some(at) = retry {
+        let change = if let Some((at, _)) = retries.front() {
             tokio::select! {
-                biased;
-                () = clock.until(at) => return Ok(()),
-                next = changes.next() => next,
+                () = clock.until(*at) => None,
+                next = changes.next() => Some(next),
             }
         } else {
-            changes.next().await
+            Some(changes.next().await)
         };
-        let Some(change) = change else {
-            bail!("spent watch ended")
+        let name = match change {
+            Some(Some(doc)) => {
+                let doc = doc?;
+                if doc.is_deleted() {
+                    continue;
+                }
+                doc.name
+            }
+            Some(None) => bail!("spent watch ended"),
+            None => retries.pop_front().expect("due retry").1,
         };
-        let doc = change?;
-        if !doc.is_deleted()
-            && let Err(error) = deliver(hub, &doc.name).await
-        {
-            tracing::warn!(name = %doc.name, %error, "retrying pending quota refusal");
-            retry.get_or_insert_with(|| clock.now() + delay);
+        if let Err(error) = deliver(hub, &name).await {
+            tracing::warn!(%name, %error, "retrying pending quota refusal");
+            retries.push_back((clock.now() + delay, name));
         }
     }
 }

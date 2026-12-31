@@ -48,6 +48,9 @@ when no check fails and `1` otherwise.
 A run ends with one JSON result including the command status, limit flags
 and measured peak when available. A launch or usage error ends with an error
 line instead. The child inherits stdin, stdout and stderr.
+Soft warnings are queued in order. A slow stderr reader can delay the result
+after cleanup. While the command runs, limits and signal forwarding continue
+even if stderr blocks or a write fails.
 
 On Linux a cap may wait until the host has room for it. Where the host refuses it, it ends
 with status 125 and an error line, and nothing ran: [When a cap starts](ADMISSION.md).
@@ -319,6 +322,10 @@ A process list that fails is an error, never an empty list, and sends no signal 
 own. While a session drains it is read again for up to 2 s. If the last list fails, so
 that it cannot show the processes gone, the wait for the command is an error. So it is
 when a process of the session is still there 2 s after KILL.
+On Linux with rlimit, while the leader remains alive, cap keeps sending KILL and
+holds its share. Every KILL grace period (2 s) it reports the PID, time
+since KILL and last inspection error on stderr. A full warning queue
+can skip these progress reports.
 
 Run `sh ci/v3-gate.sh cap` from the repository root. The integration tier
 checks actual stderr against the schema, releases a blocked child after its

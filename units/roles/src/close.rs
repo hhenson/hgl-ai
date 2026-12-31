@@ -422,16 +422,17 @@ pub async fn turn(
     }
     // Never `--salvage`: work not on the forge keeps the place (#2609).
     // The place is the task's whole place, by its unsuffixed key.
-    let remove = crate::launch::remove(env, &key);
+    let stop = crate::child::Stop::new(env);
+    let remove = crate::launch::remove(env, &key, &stop);
     tokio::pin!(remove);
     let answer = loop {
         tokio::select! {
             biased;
             answer = &mut remove => break answer,
             Some(line) = replies.recv() => {
-                // An applied end drops the command, which kills tree. Its
-                // removal is whole or none; a replay answers `gone`.
                 if let Some(reason) = c.ended(&line) {
+                    stop.set(true);
+                    let _ = remove.await;
                     let (why, ending) = controller_ended(&reason);
                     return c.failed(&why, ending);
                 }
