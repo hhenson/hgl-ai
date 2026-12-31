@@ -261,6 +261,10 @@ pub struct ReviewDecision {
     // another EVT. One that an earlier version saved keeps the ID that it had.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mark: Option<String>,
+    // The ID of the untold decision that this one took the place of. It goes out
+    // under that same ID, of which the hub keeps one, whoever publishes first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recalled: Option<String>,
 }
 
 /// A stable ID fragment for one task, for IDs shared by a trigger.
@@ -886,6 +890,64 @@ impl History {
         Ok((pull, current, ready))
     }
 
+    /// The class and what it asks for by these settings. It needs no rules.
+    fn assessed(
+        &self,
+        task: &Task,
+        (pull, current): (&Pull, &Current<'_>),
+        files: &[String],
+        settings: &LandingSettings,
+    ) -> Result<(Requirement, Assessment), &'static str> {
+        let labels = self.issue_labels.as_ref().ok_or("missing issue labels")?;
+        let class = Requirement::parse(labels).ok_or("missing or ambiguous complexity and risk")?;
+        let pr_labels = pull.labels(current).ok_or("missing PR labels")?;
+        let assessment = settings.for_routing(&task.repo, files, labels, &pr_labels, class)?;
+        Ok((class, assessment))
+    }
+
+    /// What these settings ask for, if that is a lower tier than the step names.
+    pub fn lowered(&self, settings: &LandingSettings) -> Option<Assessment> {
+        let step = self.step.as_ref()?;
+        let told = step.choice.as_ref().ok()?;
+        let pull = self.pull.as_ref().filter(|p| p.number == told.pr)?;
+        let current = pull.current();
+        if current.head != Some(&told.head) {
+            return None;
+        }
+        let files = pull.paths(&current)?;
+        let now = self.assessed(&step.task, (pull, &current), files, settings);
+        let (_, now) = now.ok()?;
+        (now.tier < told.assessment.tier).then_some(now)
+    }
+
+    /// Put this in place of what the step asks for, under the same ID. Only for a
+    /// step that is not on record.
+    pub fn recall(&mut self, now: Assessment) {
+        let Some(step) = &mut self.step else {
+            return;
+        };
+        let id = step.id();
+        if let Ok(told) = &mut step.choice {
+            told.assessment = now;
+            step.recalled = Some(id);
+            step.scope = Some(format!("tier-{}", scope(&step.task)));
+        }
+    }
+
+    /// The decision that this step was to take the place of is on record after all,
+    /// by an older handler. So this one follows it. False: it took no such place.
+    pub fn outrun(&mut self) -> bool {
+        let Some(step) = &mut self.step else {
+            return false;
+        };
+        let Some(id) = step.recalled.take() else {
+            return false;
+        };
+        step.supersedes = Some(id);
+        step.mark = Some(crate::evt::unique());
+        true
+    }
+
     fn plan_item(
         &self,
         task: &Task,
@@ -900,10 +962,7 @@ impl History {
         if current.draft().ok_or("unknown draft at current head")? {
             return Err("draft PR".into());
         }
-        let labels = self.issue_labels.as_ref().ok_or("missing issue labels")?;
-        let class = Requirement::parse(labels).ok_or("missing or ambiguous complexity and risk")?;
-        let pr_labels = pull.labels(&current).ok_or("missing PR labels")?;
-        let assessment = settings.for_routing(&task.repo, files, labels, &pr_labels, class)?;
+        let (class, assessment) = self.assessed(task, (pull, &current), files, settings)?;
         let area = settings.area(&task.repo, files);
         let aside = self
             .writer_aside
@@ -920,6 +979,21 @@ impl History {
             area,
             writers,
         })
+    }
+
+    /// Whether the tier on record is not the one of these settings. They can
+    /// change with no event of the task.
+    pub fn retiered(&self, task: &Task, rules: &Rules, settings: &LandingSettings) -> bool {
+        let Some(step) = &self.step else {
+            return false;
+        };
+        let Ok(now) = self.plan_item(task, rules, settings) else {
+            return false;
+        };
+        match &step.choice {
+            Ok(told) => told.assessment.tier != now.assessment.tier,
+            Err(why) => crate::tier::unsettled(why),
+        }
     }
 
     pub fn refresh(
@@ -964,12 +1038,14 @@ impl History {
             supersedes: self.step.as_ref().map(ReviewDecision::id),
             scope,
             mark: Some(crate::evt::unique()),
+            recalled: None,
         });
     }
 
     pub fn close(&mut self, trigger: u64) {
         if let Some(step) = &mut self.step {
             step.supersedes = Some(step.id());
+            step.recalled = None;
             step.trigger = trigger;
             step.scope = None;
             step.mark = Some(crate::evt::unique());
@@ -986,6 +1062,9 @@ impl History {
 
 impl ReviewDecision {
     pub(crate) fn id(&self) -> String {
+        if let Some(id) = &self.recalled {
+            return id.clone();
+        }
         let mut id = format!("inputs-{}", self.trigger);
         if let Some(scope) = &self.scope {
             id = format!("{id}-{scope}");

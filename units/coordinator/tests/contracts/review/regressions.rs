@@ -701,6 +701,144 @@ async fn a_risk_high_after_the_landing_ask_publishes_the_candidate_at_tier_three
     assert_eq!(told[1].body["supersedes"], told[0].env.id);
 }
 
+// hgl-ai#7249. The lander reads its file at each check. A coordinator that kept the
+// list of its start named tier 2, and the change waited for a label set by hand.
+#[tokio::test]
+async fn a_path_listed_while_the_service_runs_raises_the_tier_of_a_ready_change() {
+    let dir = OwnedDir::new("coordinator-tier").unwrap();
+    let landing = dir.path().join("landing.toml");
+    let list = |paths: &str| {
+        let text = format!(
+            "[landing]\noverriders = []\n[github.gate.demo]\ntier3_paths = [{paths}]\n\
+             review_receipt = false\n\
+             [github.gate.demo.units.repository]\nverdicts = [\"linux-x86_64\"]\n"
+        );
+        std::fs::write(&landing, text).unwrap();
+    };
+    list("\"elsewhere/\"");
+    let host = HostFile(dir.path().join("host.toml"));
+    host.write(&format!(
+        "[coordinator]\nlanding = {landing:?}\nbind_seconds = 30\n\
+         hub = {{ url = \"nats://hub:4222\", credential = \"hub.nk\" }}\n"
+    ));
+    let (p, ctx, _a) = joined().await;
+    // One service, which is not started again.
+    let d = host.start(service());
+    let open = |seq| {
+        let mut m = pr(seq, "opened-with-files", HEAD, Some(12));
+        m.body["files"] = json!(["listed/a.json"]);
+        m
+    };
+    let rules = |seq| event("rules/evt.rules.changed.v1.examples/ok/set", seq);
+    let tiers = |p: &Player| -> Vec<Value> {
+        let told = candidates(p).into_iter();
+        told.map(|m| m.body["tier"].clone()).collect()
+    };
+    for m in [open(7), rules(8)] {
+        assert_eq!(d.handle(&ctx, &m).await, Handled::Done);
+    }
+    // A path that is not of the list keeps the level.
+    assert_eq!(tiers(&p), [2]);
+
+    list("\"listed/\"");
+    p.hub.cut("evt.coordinator.decision", 0);
+    let m = rules(9);
+    assert!(matches!(d.handle(&ctx, &m).await, Handled::Stuck(_)));
+    // The next route has another trigger, and sends what this one left.
+    assert_eq!(tiers(&p), [2]);
+    assert_eq!(d.handle(&ctx, &rules(10)).await, Handled::Done);
+    assert_eq!(tiers(&p), [2, 3]);
+    let told = candidates(&p).pop().unwrap();
+    assert_eq!(told.body["state"], "applied");
+    let about = told.env.about.unwrap();
+    assert_eq!((about.pr, about.head.as_deref()), (Some(40), Some(HEAD)));
+
+    // One that is still untold when the list changes again goes out first, and the
+    // list of now is judged all the same: at another event, and at the same one again.
+    for (cut, next) in [(11, 12), (13, 13)] {
+        let before = tiers(&p).len();
+        list("\"elsewhere/\"");
+        p.hub.cut("evt.coordinator.decision", 0);
+        let m = rules(cut);
+        assert!(matches!(d.handle(&ctx, &m).await, Handled::Stuck(_)));
+        assert_eq!(tiers(&p).len(), before);
+        list("\"listed/\"");
+        assert_eq!(d.handle(&ctx, &rules(next)).await, Handled::Done);
+        assert_eq!(tiers(&p)[before..], [2, 3]);
+    }
+    // A raise that is untold when the path leaves the list never goes out, since the
+    // forge would keep its label: at another event, at the same one again, and at an
+    // event of the task, whose fold sends what is owed.
+    for (at, next) in [(20, rules(22)), (30, rules(31)), (40, open(42))] {
+        let before = tiers(&p).len();
+        list("\"elsewhere/\"");
+        assert_eq!(d.handle(&ctx, &rules(at)).await, Handled::Done);
+        list("\"listed/\"");
+        p.hub.cut("evt.coordinator.decision", 0);
+        assert!(matches!(
+            d.handle(&ctx, &rules(at + 1)).await,
+            Handled::Stuck(_)
+        ));
+        list("\"elsewhere/\"");
+        assert_eq!(d.handle(&ctx, &next).await, Handled::Done);
+        assert_eq!(tiers(&p)[before..], [2, 2]);
+        list("\"listed/\"");
+        assert_eq!(d.handle(&ctx, &rules(at + 3)).await, Handled::Done);
+        assert_eq!(tiers(&p)[before..], [2, 2, 3]);
+    }
+    // An older handler still holds the raise as the path leaves the list. The hub
+    // keeps one decision of that ID: the lower tier, or the raise and then the lower.
+    for (at, raise_first) in [(50, false), (60, true)] {
+        let before = tiers(&p).len();
+        list("\"elsewhere/\"");
+        assert_eq!(d.handle(&ctx, &rules(at)).await, Handled::Done);
+        list("\"listed/\"");
+        let raise = p.hub.gate("publish:evt.coordinator.decision");
+        let (older, newer) = (rules(at + 1), rules(at + 2));
+        let (held, ()) = tokio::join!(d.handle(&ctx, &older), async {
+            raise.reached().await;
+            list("\"elsewhere/\"");
+            if raise_first {
+                let lower = p.hub.gate("publish:evt.coordinator.decision");
+                let _ = tokio::join!(d.handle(&ctx, &newer), async {
+                    lower.reached().await;
+                    raise.open();
+                    p.hub.until(|_| tiers(&p).len() == before + 2).await;
+                    lower.open();
+                });
+            } else {
+                assert_eq!(d.handle(&ctx, &newer).await, Handled::Done);
+                raise.open();
+            }
+        });
+        if !raise_first {
+            assert!(matches!(held, Handled::Stuck(_)));
+        }
+        // Either can have lost a write to the other, and then comes again.
+        for m in [&older, &newer] {
+            assert_eq!(d.handle(&ctx, m).await, Handled::Done);
+        }
+        let told: &[u64] = if raise_first { &[2, 3, 2] } else { &[2, 2] };
+        assert_eq!(json!(tiers(&p)[before..]), json!(told));
+        list("\"listed/\"");
+        assert_eq!(d.handle(&ctx, &rules(at + 3)).await, Handled::Done);
+        assert_eq!(tiers(&p).last(), Some(&json!(3)));
+    }
+    for pair in candidates(&p).windows(2) {
+        assert_eq!(pair[1].body["supersedes"], pair[0].env.id);
+    }
+
+    // It is said once, and a file that does not parse changes nothing.
+    std::fs::write(&landing, "[github.gate.demo").unwrap();
+    let before = tiers(&p);
+    assert_eq!(d.handle(&ctx, &rules(300)).await, Handled::Done);
+    assert_eq!(tiers(&p), before);
+    let checks = d.checks(&ctx).await;
+    let check = checks.iter().find(|c| c.name == "followed").unwrap();
+    assert_eq!(check.level, hgl_ai_kit::way::Level::Warn);
+    assert!(check.detail.contains("demo: served"), "{}", check.detail);
+}
+
 // The label that the adaptor sets comes back as an event. It decides nothing new.
 #[tokio::test]
 async fn the_adaptors_own_label_publishes_no_second_candidate() {

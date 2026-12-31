@@ -720,6 +720,16 @@ impl Refiller {
     /// Look once: write the figures if they changed, and ask if work is wanted.
     /// Gives when the answer can change with no event.
     pub async fn check(&self, hub: &dyn Hub, kept: &Kept, tuning: Tuning) -> Result<Option<Time>> {
+        self.check_by(hub, kept, tuning, &self.landing).await
+    }
+
+    async fn check_by(
+        &self,
+        hub: &dyn Hub,
+        kept: &Kept,
+        tuning: Tuning,
+        landing: &LandingSettings,
+    ) -> Result<Option<Time>> {
         let (mut doc, mut revision) = Saved::read(hub).await?;
         self.deliver(hub, &mut doc, &mut revision).await?;
         let before = doc.clone();
@@ -733,7 +743,7 @@ impl Refiller {
             return Ok(None);
         };
         let reading = Reading::new(kept, tuning);
-        let seen = Seen::read(hub, &reading, &rules, &self.landing, tuning);
+        let seen = Seen::read(hub, &reading, &rules, landing, tuning);
         let seen = Box::pin(seen).await?;
         let now = seen.now;
         let (accounts, slower) = behind(&rules, set, &seen.usage, now);
@@ -742,7 +752,7 @@ impl Refiller {
         } else {
             accounts.keys().cloned().collect()
         };
-        let repos = order(&rules, set, &self.landing);
+        let repos = order(&rules, set, landing);
         (doc.free, doc.by_class) = seen.room(&rules, &repos, None);
         (doc.own.room, _) = seen.room(&rules, &repos, Some(&logins));
         doc.accounts = accounts;
@@ -797,12 +807,14 @@ impl Refiller {
             prefixes: &[allowance::ACCOUNTS, accounts::SEATS, triage::DOCS],
             failed: "the look for free places failed",
         };
-        let look = || -> Look<'_> { Box::pin(self.look(hub, kept, tuning.get())) };
+        let look = || -> Look<'_> { Box::pin(self.look(hub, kept, tuning)) };
         watcher.run(look).await
     }
 
-    async fn look(&self, hub: &dyn Hub, kept: &Kept, tuning: Tuning) -> Result<Option<Time>> {
-        let found = self.check(hub, kept, tuning).await;
+    async fn look(&self, hub: &dyn Hub, kept: &Kept, live: &Live) -> Result<Option<Time>> {
+        let read = live.landing();
+        let landing = read.as_ref().unwrap_or(&self.landing);
+        let found = self.check_by(hub, kept, live.get(), landing).await;
         match found.as_ref().map_err(|e| e.downcast_ref::<HubError>()) {
             // The event consumer wrote meanwhile: look at what it wrote.
             Err(Some(HubError::Conflict { .. })) => Ok(Some(hub.clock().now())),

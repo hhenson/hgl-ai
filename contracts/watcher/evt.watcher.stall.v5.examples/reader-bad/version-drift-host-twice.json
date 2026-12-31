@@ -17,6 +17,10 @@
       {
         "host": "host-a",
         "version": "4be1c0d2"
+      },
+      {
+        "host": "host-b",
+        "version": "4be1c0d2"
       }
     ],
     "since": "20261230T201500Z",

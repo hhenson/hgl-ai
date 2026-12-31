@@ -723,11 +723,18 @@ else is as in v4, save that a `not_run_wait` of a build or a run now refuses a t
 
 The schema cannot say these, so the reader checks them: a drift names each host once, at
 least two hosts and at least two versions, and a tree in `over_budget` has more
-`build_bytes` than the budget. The `reader-bad` examples break one each.
+`build_bytes` than the budget. The `reader-bad` examples show each.
 
-**Rollout.** State and the notifier read v5 before the watcher publishes it. Until then
-the watcher keeps v2 and v4, and both stay for the readers and the stored events that
-have them.
+**Rollout.** In order:
+
+1. State and the notifier read v5. State provides `doc.state.host.v2`. No unit does yet,
+   and the `trees` of v1 leave out a v3 task tree that nobody uses, so a list made from it
+   would look complete and be wrong.
+2. The watcher consumes `doc.state.host.v2` and `doc.tester.resources.v1`. Only then does
+   it fill `largest` and `over_budget` and report `version_drift` and `test_queue_idle`.
+
+Until then the watcher keeps v2 and v4, and both stay for the readers and the stored
+events that have them.
 
 ## Rights follow the names
 

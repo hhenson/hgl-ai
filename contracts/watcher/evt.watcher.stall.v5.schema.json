@@ -960,7 +960,7 @@
                 "minLength": 1,
                 "maxLength": 200,
                 "pattern": "^[^/\\\\]+$",
-                "description": "Which tree: its `key` in doc.state.host.v2 trees, or `<repo>#<issue> (<seat>)` for a v2 row without a key. Never its path."
+                "description": "Which tree: its `key` in doc.state.host.v2 trees, or for a v2 row without a key `<repo>#<issue> (<seat>)`, or `<repo>#<issue> (<seat>, review)` where its `review` is true. Never its path."
               },
               "size_bytes": {
                 "type": "integer",
@@ -985,7 +985,7 @@
                 "minLength": 1,
                 "maxLength": 200,
                 "pattern": "^[^/\\\\]+$",
-                "description": "Which tree: its `key` in doc.state.host.v2 trees, or `<repo>#<issue> (<seat>)` for a v2 row without a key. Never its path."
+                "description": "Which tree: its `key` in doc.state.host.v2 trees, or for a v2 row without a key `<repo>#<issue> (<seat>)`, or `<repo>#<issue> (<seat>, review)` where its `review` is true. Never its path."
               },
               "build_bytes": {
                 "type": "integer",
