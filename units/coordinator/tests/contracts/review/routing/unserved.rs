@@ -529,6 +529,128 @@ async fn the_same_refusal_at_the_same_head_goes_to_the_controller() {
     assert_eq!(all(&p, "note.sendback").len(), 2);
 }
 
+/// How many notes the worker and the controller have.
+fn told(p: &Player) -> (usize, usize) {
+    let escalated = all(p, "note.escalate");
+    for note in &escalated {
+        assert_eq!(note.env.to.as_deref(), Some("controller"));
+    }
+    (all(p, "note.sendback").len(), escalated.len())
+}
+
+/// The two events of one refusal, as the forge adaptor orders them (#7278).
+fn both(p: &Player, ready: &Message) -> [Message; 2] {
+    ["operator", "worker"].map(|to| {
+        let mut m = refused(p, ready, to);
+        m.env.id.push_str("-both");
+        m.body["cause"] = json!("outside");
+        inject(p, &mut m);
+        m
+    })
+}
+
+async fn bound(p: &Player, is: bool) {
+    revise(p, "bridge.host-a", IMPL, |d| d["cleared"] = json!(!is)).await;
+}
+
+#[tokio::test]
+async fn the_two_events_of_a_refusal_give_each_seat_one_note() {
+    for (is, want) in [(true, (1, 1)), (false, (0, 1))] {
+        for swapped in [false, true] {
+            let (mut p, unit, ctx) = coding().await;
+            bound(&p, is).await;
+            let ready = sent(&p, &ctx, "ready-1").await;
+            let mut events = both(&p, &ready);
+            if swapped {
+                events.reverse();
+            }
+            for m in events.iter().chain(&events) {
+                play(&ctx, m).await;
+            }
+            assert_eq!(told(&p), want, "bound {is}, swapped {swapped}");
+            assert_eq!(handed(&p).len(), want.0 + want.1);
+            assert_eq!(p.check_published(&unit), Vec::<String>::new());
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_worker_unbound_between_the_two_events_is_told_of_the_next_refusal() {
+    let (p, _, ctx) = coding().await;
+    let ready = sent(&p, &ctx, "ready-1").await;
+    let [operator, worker] = both(&p, &ready);
+    play(&ctx, &operator).await;
+    bound(&p, false).await;
+    play(&ctx, &worker).await;
+    assert_eq!(told(&p), (0, 1));
+    bound(&p, true).await;
+    let ready = sent(&p, &ctx, "ready-2").await;
+    for m in both(&p, &ready) {
+        play(&ctx, &m).await;
+    }
+    assert_eq!(told(&p), (1, 2));
+}
+
+#[tokio::test]
+async fn the_same_cause_at_the_same_head_once_more_gives_the_controller_one_note() {
+    let (p, _, ctx) = coding().await;
+    for (id, want) in [
+        ("ready-1", (1, 1)),
+        ("ready-2", (1, 2)),
+        ("ready-3", (1, 3)),
+    ] {
+        let ready = sent(&p, &ctx, id).await;
+        for m in both(&p, &ready) {
+            play(&ctx, &m).await;
+        }
+        assert_eq!(told(&p), want, "{id}");
+    }
+}
+
+/// Both wait in the row, or the first is cut off once its note is out.
+#[tokio::test]
+async fn two_events_that_wait_or_are_cut_off_give_the_controller_one_note() {
+    let (p, _, ctx) = coding().await;
+    bound(&p, false).await;
+    let ready = sent(&p, &ctx, "ready-1").await;
+    for m in both(&p, &ready) {
+        assert_eq!(follows().handle(&ctx, &m).await, Handled::Done);
+    }
+    silent(&p);
+    let served = offer(&p, "rules-1");
+    assert_eq!(played(false).handle(&ctx, &served).await, Handled::Done);
+    assert_eq!((told(&p), handed(&p).len()), ((0, 1), 1));
+
+    let (p, _, ctx) = coding().await;
+    bound(&p, false).await;
+    let ready = sent(&p, &ctx, "ready-1").await;
+    let [operator, worker] = both(&p, &ready);
+    let lost = played(true).handle(&ctx, &operator).await;
+    assert!(matches!(lost, Handled::Stuck(_)), "{lost:?}");
+    for m in [&worker, &operator, &worker] {
+        play(&ctx, m).await;
+    }
+    assert_eq!((told(&p), handed(&p).len()), ((0, 1), 1));
+}
+
+/// A note that another controller seat has is none for this one.
+#[tokio::test]
+async fn a_controller_that_was_not_told_gets_the_second_event() {
+    let (p, _, ctx) = coding().await;
+    bound(&p, false).await;
+    let ready = sent(&p, &ctx, "ready-1").await;
+    let [operator, worker] = both(&p, &ready);
+    play(&ctx, &operator).await;
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        change_controllers(r, "renamed")
+    })
+    .await;
+    play(&ctx, &worker).await;
+    let notes = all(&p, "note.escalate");
+    assert_eq!(notes.len(), 2);
+    assert_ne!(notes[0].env.to, notes[1].env.to);
+}
+
 #[tokio::test]
 async fn causes_that_take_turns_at_one_head_give_one_send_back_each() {
     let (p, _, ctx) = coding().await;

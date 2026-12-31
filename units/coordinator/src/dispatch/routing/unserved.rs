@@ -32,6 +32,9 @@ pub(in crate::dispatch) struct HandBack {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ready_in: Option<Origin>,
     head: String,
+    /// None if an earlier version saved it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cause: Option<String>,
     pr: Option<u64>,
     /// The implementor or the controller. None if the rules name no controller.
     to: Option<Seat>,
@@ -101,6 +104,7 @@ impl HandBack {
             ready: ready.seq,
             ready_in: ready.origin,
             head: r.head.clone(),
+            cause: Some(r.cause.clone()),
             pr: r.pr,
             to,
             reason: single_line(&reason, tuning.escalation_bytes),
@@ -207,6 +211,10 @@ pub(in crate::dispatch) struct RefusedReady {
     /// The causes at this head whose note the worker has.
     #[serde(default)]
     causes: BTreeSet<String>,
+    /// The causes of this one Ready that a controller has a note of, each with
+    /// its seat. The forge can state one refusal to both seats (#7358).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    escalated: Vec<(String, Seat)>,
 }
 
 impl RefusedReady {
@@ -215,6 +223,33 @@ impl RefusedReady {
         At {
             seq: self.at,
             origin: self.origin,
+        }
+    }
+
+    /// The cause of this hand-back, if it is of this Ready.
+    fn cause_of(&self, back: &HandBack) -> Option<String> {
+        let own = self.ready().is(&back.ready());
+        own.then(|| back.cause.as_ref().unwrap_or(&self.cause).clone())
+    }
+
+    /// Whether the controller that this is for has a note of the same refusal.
+    fn has_told(&self, back: &HandBack) -> bool {
+        let Some(cause) = self.cause_of(back) else {
+            return false;
+        };
+        let mut told = self.escalated.iter();
+        told.any(|(c, seat)| *c == cause && back.to.as_ref() == Some(seat))
+    }
+
+    /// Its seat has the note.
+    fn told(&mut self, back: &HandBack) {
+        let Some(cause) = self.cause_of(back) else {
+            return;
+        };
+        if back.worker().is_some() {
+            self.causes.insert(cause);
+        } else if let Some(to) = back.to.clone().filter(|_| !self.has_told(back)) {
+            self.escalated.push((cause, to));
         }
     }
 
@@ -233,7 +268,7 @@ impl RefusedReady {
 }
 
 enum Handed {
-    /// Nothing is left to do. True if the implementor has the note.
+    /// Nothing is left to do. True if its seat has the note.
     Over(bool),
     /// It would go out, but by an old reading of what holds the task.
     Unsure,
@@ -406,7 +441,11 @@ impl Handling<'_> {
         // A new Ready at the same head that fails the same way would go back
         // and forth for good.
         let old = j.row.refused_ready.take().filter(|old| old.head == r.head);
-        let causes = old.map(|old| old.causes).unwrap_or_default();
+        let (causes, escalated) = match old {
+            Some(old) if old.ready().is(&at) => (old.causes, old.escalated),
+            Some(old) => (old.causes, Vec::new()),
+            None => Default::default(),
+        };
         let again = r.worker && causes.contains(&r.cause);
         let to_worker = bound && !again;
         let to = if to_worker {
@@ -423,6 +462,7 @@ impl Handling<'_> {
             head: r.head.clone(),
             cause: r.cause.clone(),
             causes,
+            escalated,
         });
         j.row.unserved.push(back);
         Ok(None)
@@ -440,6 +480,13 @@ impl Handling<'_> {
     ) -> Result<()> {
         let mut at = 0;
         while let Some(back) = j.row.unserved.get(at).cloned() {
+            // The other event of this refusal has told the controller.
+            let refused = j.row.refused_ready.as_ref();
+            if refused.is_some_and(|r| r.has_told(&back)) {
+                j.row.unserved.remove(at);
+                *rev = j.save(hub, Some(*rev)).await?;
+                continue;
+            }
             let newest = j.row.review.newest_ready();
             let held = self.landing.followed(&j.row.task.repo) || j.row.held;
             let mut current =
@@ -459,10 +506,11 @@ impl Handling<'_> {
                 }
                 Handed::Over(told) => {
                     if told {
-                        j.row.last_note = Some(back.note_id(&j.row.task));
-                        let refused = j.row.refused_ready.as_mut();
-                        if let Some(r) = refused.filter(|r| r.ready().is(&back.ready())) {
-                            r.causes.insert(r.cause.clone());
+                        if back.worker().is_some() {
+                            j.row.last_note = Some(back.note_id(&j.row.task));
+                        }
+                        if let Some(refused) = &mut j.row.refused_ready {
+                            refused.told(&back);
                         }
                     }
                     j.row.unserved.remove(at);
@@ -516,22 +564,24 @@ impl Handling<'_> {
         let Some(to) = back.to.as_ref().filter(|_| current) else {
             return Ok(Handed::Over(false));
         };
+        let note = self.notes.escalation(json!({"text":back.text}));
+        let note = note.map(|note| back.addressed(task, note));
+        // It can be out from before a cut.
+        if let Some(note) = &note
+            && published(hub, note, Some(to)).await?.is_some()
+        {
+            return Ok(Handed::Over(true));
+        }
         if decided && j.row.impl_started_after(hub, back.place()).await? {
             return Ok(Handed::Over(false));
         }
         if control(&rules(hub).await?, "controller").as_ref() != Some(to) {
             return Ok(Handed::Over(false));
         }
-        let Some(note) = self.notes.escalation(json!({"text":back.text})) else {
+        let Some(note) = note.filter(|_| !held) else {
             return Ok(Handed::Waits);
         };
-        let note = back.addressed(task, note);
-        if published(hub, &note, Some(to)).await?.is_none() {
-            if held {
-                return Ok(Handed::Waits);
-            }
-            self.notes.send(hub, to, note).await?;
-        }
-        Ok(Handed::Over(false))
+        self.notes.send(hub, to, note).await?;
+        Ok(Handed::Over(true))
     }
 }

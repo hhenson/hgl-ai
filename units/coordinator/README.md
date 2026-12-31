@@ -1337,7 +1337,7 @@ the task's newest Ready and the task is not over:
 
 - `to` is `worker` and the implementor is bound: one `note.sendback` with the
   line and the paths, then its decision.
-- Otherwise: one `escalate` for the controller with the line, and its
+- Otherwise, unless that controller has a note of this refusal: one `escalate` for the controller with the line, and its
   `note.escalate` where the rules name one controller seat.
 
 Both have the rule `ready-refused` and go by the task, since there is often no
@@ -1355,7 +1355,10 @@ dropped by a turn start. A note that is out still gets its decision. If EVT no
 longer holds the Ready, the refusal counts if its head is that of the newest
 Ready in the row. If the worker already has a note of the same cause at the
 same head, the next such refusal goes to the controller, whatever other causes
-came in between. A refusal does not stop the review of a pull request that is
+came in between. The forge can state one refusal twice, to the operator and to the
+worker (#7278). Where both would go to the controller, it gets one note for that
+Ready and cause, and the other event makes no decision (#7358). A newer Ready
+at the same head is told anew. A refusal does not stop the review of a pull request that is
 open at the same head.
 
 ### A worker that stands still
