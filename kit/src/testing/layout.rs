@@ -683,10 +683,6 @@ impl Layout {
         }
         // A per-host key's second consumer is added when the layout knows the key.
         if let Some(u) = unit {
-            // History cleanup belongs only to the owner of the writable bucket.
-            if u.identity.is_some() {
-                out.insert(api(&format!("STREAM.PURGE.KV_{}", bucket(account))));
-            }
             let c = request_consumer(account);
             out.insert(api(&format!(
                 "CONSUMER.CREATE.{REQUESTS}.{c}.req.{account}.>"
@@ -1148,7 +1144,6 @@ mod tests {
             "evt.lander.>",
             "_reply.lander.>",
             "JS.HUB.API.$KV.doc_lander.>",
-            "JS.HUB.API.STREAM.PURGE.KV_doc_lander",
             "JS.HUB.API.CONSUMER.CREATE.REQ.req_lander.req.lander.>",
             "$JS.ACK.REQ.req_lander.>",
             "JS.HUB.API.DIRECT.GET.KV_doc_coordinator.$KV.doc_coordinator.>",
@@ -1160,6 +1155,7 @@ mod tests {
             "req.lander.land",
             "JS.HUB.API.$KV.doc_coordinator.>",
             "JS.HUB.API.STREAM.PURGE.KV_doc_coordinator",
+            "JS.HUB.API.STREAM.PURGE.KV_doc_lander",
             "JS.HUB.API.CONSUMER.CREATE.REQ.>",
             "JS.HUB.API.CONSUMER.CREATE.REQ",
         ] {

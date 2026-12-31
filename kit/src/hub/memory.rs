@@ -2112,11 +2112,15 @@ impl Hub for MemoryClient {
         self.write(name, DocWrite::Delete(revision)).map(drop)
     }
 
-    async fn doc_purge_before(&self, name: &str, keep: Revision) -> Result<()> {
+    async fn doc_purge_before(&self, name: &str, keep: Revision, created: Time) -> Result<()> {
         let (unit, _) = check_doc(name)?;
+        let stream = format!("KV_{}", bucket(unit));
         let mut state = self.hub.lock();
         if state.unit(&self.identity).as_deref() != Some(unit) {
             return Err(State::denied(&self.identity, name));
+        }
+        if state.remade.get(&stream).copied().unwrap_or(self.hub.since) != created {
+            return Err(bucket_made_again(name));
         }
         let start = state.purged.get(name).map_or(0, |i| i + 1);
         if keep != Revision(0)

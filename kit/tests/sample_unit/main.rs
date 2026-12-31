@@ -1187,21 +1187,27 @@ async fn a_skip_is_not_done_while_its_delivery_is_terminated() {
     assert_eq!(held.value["hold"], "termed");
 }
 
+async fn seed_retry(
+    player: &mut Player,
+    text: &str,
+    hold: &str,
+    consumer: &str,
+) -> (String, hgl_ai_kit::Place, String, hgl_ai_kit::Revision) {
+    let (id, place) = player.give(&say_example(text), false).unwrap();
+    let hub = player.connect(consumer);
+    let message = hub.read_at(&place).await.unwrap().unwrap();
+    let name = format!("doc.sample.stuck.{id}");
+    let held = json!({"message":message.to_json(), "place":place,
+        "why":"jammed", "hold":hold, "consumer":consumer});
+    let revision = hub.doc_create(&name, held).await.unwrap();
+    (id, place, name, revision)
+}
+
 #[tokio::test]
 async fn skip_of_an_interrupted_retry_outlives_the_source_event() {
     let mut player = Player::new(&contracts()).unwrap();
-    let (id, place) = player.give(&say_example("jam"), false).unwrap();
+    let (id, place, name, original) = seed_retry(&mut player, "jam", "trying", "sample").await;
     let hub = player.connect("sample");
-    let message = player
-        .hub
-        .stored()
-        .into_iter()
-        .find(|s| s.place == place)
-        .unwrap();
-    let held = json!({ "message": message.decode().unwrap().to_json(),
-        "place": place, "why": "jammed", "hold": "trying", "consumer": "sample" });
-    let name = format!("doc.sample.stuck.{id}");
-    hub.doc_create(&name, held.clone()).await.unwrap();
     player.hub.remove(&place);
     let (mut running, _host) = started(&player, Sample::default()).await;
     let request = override_request("s1", "20261218T010000Z", skip_of(&id));
@@ -1224,30 +1230,31 @@ async fn skip_of_an_interrupted_retry_outlives_the_source_event() {
     assert!(reply.reason.unwrap().contains("retry"));
     assert_eq!(records(&player)[0]["outcome"], "refused");
     assert_eq!(
-        hub.doc_get(&name).await.unwrap().unwrap().value["message"],
-        held["message"]
+        hub.doc_get(&name).await.unwrap().unwrap().revision,
+        original
     );
 }
 
 #[tokio::test]
 async fn a_live_retry_renews_even_if_the_event_expires() {
     let mut player = Player::new(&contracts()).unwrap();
-    let (id, place) = player.give(&say_example("slow"), false).unwrap();
+    let (id, place, name, _) = seed_retry(&mut player, "slow", "stuck", "sample").await;
     let hub = player.connect("sample");
-    let message = hub.read_at(&place).await.unwrap().unwrap();
-    let name = format!("doc.sample.stuck.{id}");
-    let held = json!({"message":message.to_json(), "place":place,
-        "why":"slow", "hold":"stuck", "consumer":"sample"});
-    hub.doc_create(&name, held).await.unwrap();
     let gate = player.hub.gate("get:doc.sample.slow");
     let mut first = slow(&player, Slow::default()).await;
     gate.reached().await;
-    let renewed = player.hub.gate(&format!("wrote:{name}"));
+    let trying = hub.doc_get(&name).await.unwrap().unwrap();
     player.hub.remove(&place);
     let window = chrono::Duration::from_std(hgl_ai_kit::hub::nats::ACK_WAIT).unwrap();
     player.clock.advance(window / 2);
-    renewed.reached().await;
-    renewed.open();
+    player
+        .hub
+        .until(|h| {
+            h.writes()
+                .iter()
+                .any(|w| w.name == name && w.revision > trying.revision)
+        })
+        .await;
     player.clock.advance(window / 2);
     let (mut second, _host) = started(&player, Sample::default()).await;
     let request = override_request("s1", "20261218T010000Z", skip_of(&id));
@@ -1265,6 +1272,47 @@ async fn a_live_retry_renews_even_if_the_event_expires() {
         hub.doc_get(&name).await.unwrap().unwrap().value["hold"],
         "past"
     );
+}
+
+#[tokio::test]
+async fn failed_or_stalled_renewal_fences_the_retry_and_its_background_work() {
+    for stalled in [false, true] {
+        let mut player = Player::new(&contracts()).unwrap();
+        let (_, place, name, _) = seed_retry(&mut player, "slow", "stuck", "sample").await;
+        let unit = Hangs::default();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        *unit.later.done.lock().unwrap() = Some(tx);
+        let running = Service::new("sample", "v1", player.connect("sample"))
+            .boot(chrono::DateTime::UNIX_EPOCH, None)
+            .consume(&["evt.feed.say"])
+            .start(unit.clone())
+            .await
+            .unwrap();
+        unit.gave.notified().await;
+        player.hub.remove(&place);
+        let gate = if stalled {
+            Some(player.hub.gate(&format!("put:{name}")))
+        } else {
+            player.hub.cut(&name, 0);
+            None
+        };
+        let window = chrono::Duration::from_std(hgl_ai_kit::hub::nats::ACK_WAIT).unwrap();
+        player.clock.advance(window / 2);
+        if let Some(gate) = &gate {
+            gate.reached().await;
+            player.clock.advance(window / 2);
+        }
+        player
+            .hub
+            .until(|h| h.events(&place).iter().any(|e| matches!(e, Ev::Nak(_))))
+            .await;
+        if let Some(gate) = gate {
+            gate.open();
+        }
+        unit.later.go.notify_one();
+        assert!(!rx.await.unwrap());
+        running.stop().await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -1300,18 +1348,8 @@ async fn a_settled_delivery_can_still_be_trying_in_the_units_queue() {
 #[tokio::test]
 async fn a_settled_retry_keeps_only_the_whole_past_revision() {
     let mut player = Player::new(&contracts()).unwrap();
-    let (id, place) = player.give(&say_example("slow"), false).unwrap();
+    let (id, place, name, stuck) = seed_retry(&mut player, "slow", "stuck", "sample").await;
     let hub = player.connect("sample");
-    let message = player
-        .hub
-        .stored()
-        .into_iter()
-        .find(|s| s.place == place)
-        .unwrap();
-    let held = json!({ "message": message.decode().unwrap().to_json(),
-        "place": place, "why": "jammed", "hold": "stuck", "consumer": "sample" });
-    let name = format!("doc.sample.stuck.{id}");
-    let stuck = hub.doc_create(&name, held.clone()).await.unwrap();
     let gate = player.hub.gate("get:doc.sample.slow");
     let mut running = slow(&player, Slow::default()).await;
     gate.reached().await;
@@ -1334,7 +1372,7 @@ async fn a_settled_retry_keeps_only_the_whole_past_revision() {
     assert!(player.hub.events(&place).contains(&Ev::Ack));
     let past = hub.doc_get(&name).await.unwrap().unwrap();
     assert_eq!(past.value["hold"], "past");
-    assert_eq!(past.value["message"], held["message"]);
+    assert_eq!(past.value["message"], trying.value["message"]);
     for old in [stuck, trying.revision] {
         assert!(
             hub.doc_get_at(&name, old).await.unwrap().is_none(),
@@ -1349,13 +1387,8 @@ async fn a_settled_retry_keeps_only_the_whole_past_revision() {
 #[tokio::test]
 async fn a_try_that_loses_its_stuck_document_leaves_the_delivery_to_come_again() {
     let mut player = Player::new(&contracts()).unwrap();
-    let (id, place) = player.give(&say_example("slow"), false).unwrap();
+    let (id, place, name, _) = seed_retry(&mut player, "slow", "stuck", "sample").await;
     let hub = player.connect("sample");
-    let message = player.hub.stored().into_iter().find(|s| s.place == place);
-    let held = json!({ "message": message.unwrap().decode().unwrap().to_json(),
-        "place": place, "why": "jammed", "hold": "stuck", "consumer": "sample" });
-    let name = format!("doc.sample.stuck.{id}");
-    hub.doc_create(&name, held).await.unwrap();
     let gate = player.hub.gate("get:doc.sample.slow");
     let unit = Slow::default();
     let mut running = slow(&player, unit.clone()).await;
@@ -1808,6 +1841,40 @@ async fn an_unskip_of_an_aside_no_kit_skip_set_down_is_refused() {
         assert!(reply.reason.as_deref().unwrap().contains(why), "{reply:?}");
     }
     assert!(said.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn another_host_can_refuse_skip_after_the_retry_owner_stops() {
+    let mut player = Player::new(&contracts()).unwrap();
+    player.hub.unit("sample", "sample", true);
+    let (id, place, name, _) = seed_retry(&mut player, "slow", "stuck", "sample.a").await;
+    let gate = player.hub.gate("get:doc.sample.slow");
+    let first = Service::new("sample", "v1", player.connect("sample.a"))
+        .boot(chrono::DateTime::UNIX_EPOCH, None)
+        .consume(&["evt.feed.say"])
+        .start(Slow::default())
+        .await
+        .unwrap();
+    gate.reached().await;
+    assert!(first.stop_unless(std::future::ready(())).await.is_none());
+    player.hub.remove(&place);
+    let hub = player.connect("sample.b");
+    let trying = hub.doc_get(&name).await.unwrap().unwrap();
+    assert_eq!(trying.value["consumer"], "sample.a");
+    player
+        .clock
+        .set(serde_json::from_value(trying.value["retry_until"].clone()).unwrap());
+    let (mut second, _host) = started_as(&player, "sample.b", Sample::default()).await;
+    let request = override_request("s1", "20261218T010000Z", skip_of(&id));
+    player.hub.inject("req.sample.override", request);
+    second
+        .wait(|s| !s.deferred.is_empty() || !s.answered.is_empty())
+        .await;
+    let reply = reply_of(&player.reply("s1").expect("recorded refusal").body);
+    assert_eq!(reply.state, State::Refused);
+    assert!(reply.reason.unwrap().contains("retry"));
+    assert_eq!(records(&player)[0]["outcome"], "refused");
+    assert_eq!(hub.doc_get(&name).await.unwrap().unwrap(), trying);
 }
 
 /// PC-22: a unit on each host reads under a consumer of each host's identity. A skip of

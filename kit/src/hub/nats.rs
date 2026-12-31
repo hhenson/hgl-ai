@@ -2386,27 +2386,14 @@ impl Hub for NatsHub {
         self.write(name, DocWrite::Delete(revision)).await.map(drop)
     }
 
-    async fn doc_purge_before(&self, name: &str, keep: Revision) -> Result<()> {
-        let (unit, key) = check_doc(name)?;
-        if self.doc_get_at(name, keep).await?.is_none() {
-            return Ok(());
-        }
-        let bucket = bucket(unit);
-        let stream = format!("KV_{bucket}");
-        let subject = format!("{API_PREFIX}.STREAM.PURGE.{stream}");
-        let store = self.store(&bucket).await?;
-        self.conn
-            .guarded(&subject, async {
-                store
-                    .stream
-                    .purge()
-                    .sequence(keep.0)
-                    .filter(format!("$KV.{bucket}.{key}"))
-                    .await
-                    .map(drop)
-                    .map_err(|e| self.conn.failed(&format!("purging history of {name}"), e))
-            })
-            .await
+    // STREAM.PURGE accepts a sequence and filter but no stream generation.
+    // A replacement can reuse the sequence after any prior STREAM.INFO check.
+    // Never send an unguarded purge to a live bucket (hgl-ai#7594).
+    async fn doc_purge_before(&self, name: &str, _: Revision, _: crate::Time) -> Result<()> {
+        check_doc(name)?;
+        Err(HubError::Invalid(
+            "JetStream cannot bind a purge to the bucket generation".into(),
+        ))
     }
 
     /// On a reader from the current revision: a watch's push consumer cannot deliver to

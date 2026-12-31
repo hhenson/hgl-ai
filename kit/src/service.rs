@@ -1162,7 +1162,10 @@ impl<U: Unit> Runner<U> {
     async fn handle(&mut self, d: Delivery, m: Message) -> Result<()> {
         let (at, handled) = match self.begin(&m).await? {
             Begin::Hand(at) => (at, self.unit.handle(&self.ctx, &m).await),
-            Begin::Retry(revision, held) => self.try_again(&m, revision, held).await,
+            Begin::Retry(revision, held) => match self.try_again(&m, revision, held).await {
+                Some(result) => result,
+                None => return self.lost(d).await,
+            },
             settled => {
                 let handled = match settled {
                     Begin::Term(aside) => {
@@ -1179,7 +1182,7 @@ impl<U: Unit> Runner<U> {
                     }
                     Begin::Ack(past) => {
                         d.ack().await?;
-                        self.trim_past(&m.env.id, past).await;
+                        self.trim_past(&m, past).await;
                         Handled::Done
                     }
                     Begin::Hand(_) | Begin::Retry(..) => unreachable!(),
@@ -1232,7 +1235,7 @@ impl<U: Unit> Runner<U> {
         }
         d.ack().await?;
         if let Some(revision) = past {
-            self.trim_past(&m.env.id, revision).await;
+            self.trim_past(&m, revision).await;
         }
         self.note(|s| {
             s.stuck = None;
@@ -1242,13 +1245,27 @@ impl<U: Unit> Runner<U> {
     }
 
     // Only after confirmed settlement. Cleanup failure cannot undo the ack.
-    async fn trim_past(&self, id: &str, past: Revision) {
-        if let Err(error) = self
-            .ctx
-            .hub
-            .doc_purge_before(&self.held_name(id), past)
-            .await
-        {
+    async fn trim_past(&self, m: &Message, past: Revision) {
+        let id = &m.env.id;
+        let name = self.held_name(id);
+        let hub = &self.ctx.hub;
+        let trim = async {
+            let created = hub.stream_state(&name).await?.created;
+            // Even the acknowledged sequence could now belong to a different bucket.
+            let Some(doc) = hub.doc_get_at(&name, past).await? else {
+                return Ok(());
+            };
+            if serde_json::from_value::<Held>(doc.value).is_ok_and(|h| {
+                h.hold == Hold::Past
+                    && h.place == m.place
+                    && h.consumer == hub.identity()
+                    && h.message == m.to_json()
+            }) {
+                hub.doc_purge_before(&name, past, created).await?;
+            }
+            Ok::<_, HubError>(())
+        };
+        if let Err(error) = trim.await {
             tracing::warn!(%id, %past, %error, "could not purge old stuck revisions");
         }
     }
@@ -1316,32 +1333,52 @@ impl<U: Unit> Runner<U> {
         m: &Message,
         mut revision: Revision,
         mut trying: Held,
-    ) -> (Had, Handled) {
+    ) -> Option<(Had, Handled)> {
         let clock = self.ctx.hub.clock();
         let name = self.held_name(&m.env.id);
         let window = self.retry_window();
-        let work = self.unit.handle(&self.ctx, m);
+        let mut until = trying.retry_until.expect("kit retry");
+        let fence = Arc::new(Fence {
+            hub: self.ctx.hub.clone(),
+            until: std::sync::Mutex::new(Some(until)),
+        });
+        let _closing = Closing(fence.clone());
+        let ctx = Ctx {
+            unit: self.ctx.unit.clone(),
+            hub: fence.clone(),
+        };
+        let work = self.unit.handle(&ctx, m);
         tokio::pin!(work);
         loop {
-            let renew = trying.retry_until.expect("kit retry") - window / 2;
+            // The initial take or a renewal can itself arrive too late.
+            if clock.now() >= until {
+                return None;
+            }
             tokio::select! {
                 biased;
-                done = &mut work => return (Had::Taken(revision), done),
-                () = clock.until(renew) => {}
+                () = clock.until(until) => return None,
+                done = &mut work => return (clock.now() < until).then_some((Had::Taken(revision), done)),
+                () = clock.until(until - window / 2) => {}
             }
-            trying.retry_until = Some(clock.now() + window);
-            match self.put_at(&name, &trying, revision).await {
-                Ok(Some(r)) => revision = r,
-                // A later mark still compares revisions. Never cancel the unit's
-                // work because another instance took the delivery.
-                Ok(None) => break,
-                Err(error) => {
-                    tracing::warn!(%name, %error, "could not renew retry");
-                    break;
+            let next = clock.now() + window;
+            trying.retry_until = Some(next);
+            tokio::select! {
+                biased;
+                () = clock.until(until) => return None,
+                renewed = self.put_at(&name, &trying, revision) => match renewed {
+                    Ok(Some(r)) if clock.now() < until => {
+                        revision = r;
+                        until = next;
+                        fence.renew(until);
+                    }
+                    Ok(_) => return None,
+                    Err(error) => {
+                        tracing::warn!(%name, %error, "could not renew retry");
+                        return None;
+                    }
                 }
             }
         }
-        (Had::Taken(revision), work.await)
     }
 
     /// Write where the message stands: at the revision that this instance took it at,
@@ -2286,7 +2323,6 @@ impl<U: Unit> Runner<U> {
                         .unwrap_or_else(|| doc.created + self.retry_window());
                     if held.place.stream != hub::EVENTS
                         || held.message["env"]["id"] != id
-                        || held.consumer != hub.identity()
                         || hub.clock().now() < until
                         || hub.read_at(&held.place).await?.is_some()
                         // A unit can take over a settled delivery in its own queue.
@@ -2606,7 +2642,7 @@ impl<U: Unit> Runner<U> {
     }
 }
 
-/// The hub that a unit given a message by `unskip` has: its effects (publish, note,
+/// The hub that a unit given a message by retry or `unskip` has: its effects (publish, note,
 /// request, answer, write) are refused once the attempt's lease is over or the attempt
 /// has ended, by its return or by being dropped; its reads go through.
 ///
@@ -2647,7 +2683,7 @@ impl Fence {
         match until {
             Some(t) if self.hub.clock().now() < t => Ok(()),
             _ => Err(HubError::Invalid(format!(
-                "{what}: the unskip that gave this message is over"
+                "{what}: the retry or unskip that gave this message is over"
             ))),
         }
     }
@@ -2793,9 +2829,14 @@ impl Hub for Fence {
         self.hub.doc_delete(name, revision).await
     }
 
-    async fn doc_purge_before(&self, name: &str, keep: Revision) -> Result<()> {
+    async fn doc_purge_before(
+        &self,
+        name: &str,
+        keep: Revision,
+        created: crate::Time,
+    ) -> Result<()> {
         self.open(name)?;
-        self.hub.doc_purge_before(name, keep).await
+        self.hub.doc_purge_before(name, keep, created).await
     }
 
     async fn doc_watch(&self, name: &str) -> Result<Revisions> {

@@ -487,11 +487,15 @@ The kit's own documents, which no other unit reads (`units/README.md`, rule 8):
 
 The kit bounds the stuck reason like an override refusal and keeps the whole event.
 During a retry it renews `retry_until` halfway through the longer of the acknowledgement
-wait and two retry intervals. If the event is gone and the retry has expired, a
-`skip` records a refusal and leaves the message intact. A settled delivery that a
-unit retries in its own queue stays with that unit. After acknowledgement the kit
-purges only revisions older than `past` for that key. Apply the updated hub layout
-to grant each unit `STREAM.PURGE` on its own bucket. A failed purge logs a warning.
+wait and two retry intervals. A failed or expired renewal stops the handler and
+closes its hub to new writes. If the event is gone and the retry has expired,
+any host can record a `skip` refusal and leave the message intact. A settled
+delivery that a unit retries in its own queue stays with that unit.
+
+After acknowledgement the memory hub purges only revisions older than `past`
+for that key, checking the bucket generation under the same lock. JetStream
+cannot bind a filtered purge to a bucket generation. The kit warns and leaves
+those revisions in place on JetStream (hgl-ai#7594).
 
 The one-call harness holds the unit to what its `unit.toml` consumes: it reads the events
 and documents named there, a note, and its own unit's names, and a read beyond that is

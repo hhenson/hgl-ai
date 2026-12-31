@@ -1386,8 +1386,9 @@ pub trait Hub: Send + Sync {
     }
 
     /// Discard only revisions of this key strictly before a known live revision.
-    /// A missing boundary leaves the key alone, including any newer writes.
-    async fn doc_purge_before(&self, _name: &str, _keep: Revision) -> Result<()> {
+    /// Match the bucket's creation time and boundary atomically with the purge.
+    /// Adapters must forward the generation too. Refuse if this cannot be guaranteed.
+    async fn doc_purge_before(&self, _name: &str, _keep: Revision, _created: Time) -> Result<()> {
         Err(HubError::Invalid(
             "document history purge is unsupported".into(),
         ))
