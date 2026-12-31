@@ -711,6 +711,10 @@ Before the first automatic roll, check with root on the Mac that sudo hands over
 socket and the locked file, the guard works under launchd, and a restart of the host
 during a switch leaves the right slot running.
 
+### The pair of Windows
+
+What its command decides is here, and no program that does it yet: [Windows](docs/windows.md).
+
 ### The reboot helper of a Mac
 
 `hgl-ai-reboot-mac`, a program of this unit's build, restarts the host for a planned restart.
