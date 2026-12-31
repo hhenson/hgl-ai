@@ -53,9 +53,17 @@ the hub cannot be reached (exit 10).
 `hgl-ai-bridge health` checks what a start needs without the hub: `settings`,
 `credential`, `contracts` and `programs`. A running bridge answers
 `req.bridge.health` with `seats`, `settings`, `programs`, `load`, `host`, `repositories`
-(below), `notes` (the notes that are kept back), `seat-documents` (the seats that their documents hold),
+(below), `notes` (the notes that are kept back), `note-readers` (this host's seat and reader counts), `seat-documents` (the seats that their documents hold),
 one check for each login and, after a start that wrote the drain record again, `drains`. A missing `roles`
 fails; a missing adaptor is a warning, since only its runtime is out.
+
+The bridge asks JetStream to retire a seat's NOTE reader after the seat drains, and retires empty readers when the seat moves or the bridge shuts down.
+At startup and daily, a background sweep checks its own seat readers under the seat locks.
+The sweep preserves readers with waiting notes until the worker has drained.
+Set `per_minute` in `[bridge_note_readers]` to change how many readers the sweep checks each minute.
+The default is 50, and the bridge reads the setting again between batches.
+A seat that returns before retirement takes effect restores the normal inactivity limit and keeps its reader.
+A recreated reader starts with retained notes, and durable note records determine which still need delivery.
 
 `repositories` (`src/repositories.rs`, hgl-ai#6418) warns, here and so in `doctor`, where the
 host file has a `clone_url` in neither `[roles]` nor `[tree]`. It also names each repository
@@ -361,6 +369,7 @@ No host file can set `played`, which answers a test's readings of a login in pla
 of that program, `played_tree`, which answers for `hgl-ai tree`, or `tree`, a test's contracts directory in place of the built-in ones.
 `[bridge.tuning]` sets these figures, none of them 0:
 `close_again_s` (30), `debt_retry_s` (3600), `quiet_beats` (10), `state_beats` (20),
+`note_reader_idle_s` (1209600, at least 14 days),
 `late_note_s` (30), `return_after_s` (1, at most 300, the hub's acknowledgement wait), `hub_retry_s` (2, at most 30),
 `seat_lease_s` (120, at least that: how long another host's control seat is left alone after
 its last write), `usage_every_s` (900),
