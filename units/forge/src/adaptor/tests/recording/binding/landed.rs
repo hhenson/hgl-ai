@@ -1620,3 +1620,20 @@ async fn a_landing_with_a_verified_binding_ignores_an_unreadable_other_task() {
     rig.idle().await;
     assert_eq!(rig.written(), [COMMENT, PULL, ISSUE]);
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_landing_waits_for_repair_of_its_indexed_binding() {
+    let rig = Rig::bound().await;
+    let hub = rig.ingress.hub.as_ref();
+    let key = format!("doc.forge.binding.{}", crate::fact::digest(&("demo", 12)));
+    let original = hub.doc_get(&key).await.unwrap().unwrap();
+    let damaged = hub
+        .doc_update(&key, json!({}), original.revision)
+        .await
+        .unwrap();
+    assert!(matches!(rig.hear(event(None)).await, Handled::Stuck(_)));
+    assert!(rig.written().is_empty());
+    hub.doc_update(&key, original.value, damaged).await.unwrap();
+    assert_eq!(rig.hear(event(None)).await, Handled::Done);
+    assert_eq!(rig.written(), [COMMENT, PULL, ISSUE]);
+}

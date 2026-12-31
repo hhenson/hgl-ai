@@ -201,10 +201,12 @@ async fn a_deferred_read_of_a_deleted_item_untracks_it_and_ends() {
     let mut refresh = std::pin::pin!(ingress.refresh(repo, 12));
     assert!(futures::poll!(refresh.as_mut()).is_pending());
     assert_eq!(script.calls(), [PR_ISSUE, ISSUE]);
+    assert_eq!(ingress.snapshots.checks().len(), 1);
     assert_eq!(ingress.hub.doc_keys("doc.forge.open.").await.unwrap(), left);
     clock.advance(chrono::Duration::seconds(1));
     refresh.await;
     assert_eq!(script.calls(), [PR_ISSUE, ISSUE, ISSUE]);
+    assert!(ingress.snapshots.checks().is_empty());
     assert!(ingress.deferred.items().is_empty());
     let left = ingress.hub.doc_keys("doc.forge.open.").await.unwrap();
     assert!(left.is_empty());
@@ -360,4 +362,129 @@ async fn a_stale_worker_cannot_clear_a_newer_work_marker() {
     let work = receiver(&bus).unfinished(prefix).await.unwrap();
     assert_eq!(work.len(), 1);
     assert_eq!(work[0].name, key);
+}
+
+#[tokio::test(start_paused = true)]
+async fn startup_retries_the_receipt_inside_pending_replay() {
+    let (bus, clock) = MemoryHub::scripted();
+    bus.cut("evt.forge.issue", 0);
+    let hook = signed("issues", json!({"action":"opened","issue":issue(12)}));
+    assert_eq!(
+        delivery(&receiver(&bus), hook).await,
+        Err(StatusCode::SERVICE_UNAVAILABLE)
+    );
+    let hub = binding::skip::fault::FailReads::new(Arc::new(bus.connect(ROLE)));
+    let pending = hub
+        .doc_get(&record::key("alpha", 12))
+        .await
+        .unwrap()
+        .unwrap();
+    let id = pending.value["id"].as_str().unwrap();
+    hub.reads
+        .lock()
+        .unwrap()
+        .push_back(format!("doc.forge.seen.{id}"));
+    let script = Scripted::new(API)
+        .page(OPEN, "[]", 0, None)
+        .ok(ISSUE, &issue(12).to_string());
+    let ingress = fixture(Arc::new(hub), provider(Arc::new(script)));
+    let mut start = std::pin::pin!(ingress.reconcile());
+    assert!(futures::poll!(start.as_mut()).is_pending());
+    clock.advance(chrono::Duration::seconds(1));
+    assert!(start.await.unwrap().is_empty());
+    assert_eq!(lifecycle(&bus), ["issue-opened"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn startup_retries_a_listed_issues_revision_lookup() {
+    let (bus, clock) = MemoryHub::scripted();
+    let hub = binding::skip::fault::FailReads::new(Arc::new(bus.connect(ROLE)));
+    hub.reads
+        .lock()
+        .unwrap()
+        .push_back(record::key("alpha", 12));
+    let script = Scripted::new(API)
+        .page(OPEN, r#"[{"number":12}]"#, 1, None)
+        .ok(ISSUE, &issue(12).to_string());
+    let ingress = fixture(Arc::new(hub), provider(Arc::new(script)));
+    let mut start = std::pin::pin!(ingress.reconcile());
+    assert!(futures::poll!(start.as_mut()).is_pending());
+    clock.advance(chrono::Duration::seconds(1));
+    assert!(start.await.unwrap().is_empty());
+    assert_eq!(lifecycle(&bus), ["issue-opened"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_deferred_close_reports_the_timeline_failure() {
+    let (bus, _) = MemoryHub::scripted();
+    let ingress = scripted(
+        &bus,
+        Scripted::new(API)
+            .page(OPEN, r#"[{"number":40}]"#, 1, None)
+            .ok(PR_ISSUE, r#"{"number":40,"pull_request":{}}"#)
+            .ok(PR, &closed_pr(false).to_string())
+            .status(TIMELINE, 403),
+    );
+    assert_eq!(ingress.reconcile().await.unwrap().len(), 1);
+    let checks = ingress.snapshots.checks();
+    assert!(checks[0].detail.contains("403"), "{}", checks[0].detail);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_unskip_lookup_replaces_a_stale_provider_warning() {
+    let (bus, _) = MemoryHub::scripted();
+    let hub = Arc::new(binding::skip::fault::FailReads::new(Arc::new(
+        bus.connect(ROLE),
+    )));
+    let script = Scripted::new(API)
+        .page(OPEN, r#"[{"number":12}]"#, 1, None)
+        .status(ISSUE, 403);
+    let ingress = fixture(hub.clone(), provider(Arc::new(script)));
+    ingress.reconcile().await.unwrap();
+    let repo = &ingress.repos["owner/alpha"];
+    hub.reads
+        .lock()
+        .unwrap()
+        .push_back(record::key("alpha", 12));
+    ingress.defer(repo, 12);
+    let mut refresh = std::pin::pin!(ingress.refresh(repo, 12));
+    assert!(futures::poll!(refresh.as_mut()).is_pending());
+    let checks = ingress.snapshots.checks();
+    assert!(!checks[0].detail.contains("403"), "{}", checks[0].detail);
+    assert!(checks[0].detail.contains("retry at"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_empty_queue_lists_no_subject_per_old_receipt() {
+    use crate::adaptor::recovery as index;
+    let (bus, _) = MemoryHub::scripted();
+    let hub = Arc::new(binding::skip::fault::FailReads::new(Arc::new(
+        bus.connect(ROLE),
+    )));
+    let ingress = fixture(hub.clone(), provider(Arc::new(Scripted::new(API))));
+    let prefix = "doc.forge.receipt.";
+    ingress.unfinished(prefix).await.unwrap();
+    for id in 0..64 {
+        let key = format!("{prefix}{id}");
+        index::mark(hub.as_ref(), &key).await.unwrap();
+        let ticket = index::ticket(hub.as_ref(), &key).await.unwrap();
+        hub.doc_create(&key, json!({"settled":true})).await.unwrap();
+        index::clear(hub.as_ref(), &key, ticket).await;
+    }
+    hub.listings.lock().unwrap().clear();
+    assert!(ingress.unfinished(prefix).await.unwrap().is_empty());
+    // LastPerSubject includes PURGE headers. Count distinct subjects even
+    // for documents that MemoryHub no longer returns from doc_keys.
+    let listed = hub.listings.lock().unwrap();
+    let subjects = bus
+        .writes()
+        .into_iter()
+        .map(|w| w.name)
+        .filter(|key| listed.iter().any(|prefix| key.starts_with(prefix.as_str())))
+        .collect::<std::collections::BTreeSet<_>>();
+    assert!(
+        subjects.len() <= 1,
+        "{} historical subjects",
+        subjects.len()
+    );
 }

@@ -331,3 +331,68 @@ async fn decisions_that_were_gone_before_a_start_are_told_until_the_next() {
     rig.restart().await;
     assert_eq!(rig.trouble(), "retry_s 30");
 }
+
+#[tokio::test(start_paused = true)]
+async fn retry_of_a_lost_settlement_cannot_retire_the_next_tier() {
+    let mut rig = Rig::bound().await;
+    rig.work.abort();
+    let mut ingress = start(&rig.bus, &rig.state);
+    let hub = skip::fault::FailReads::new(ingress.hub.clone());
+    let key = format!("doc.forge.tier.{}", crate::fact::digest(&("demo", 40)));
+    hub.answers.lock().unwrap().push_back((key.clone(), true));
+    Arc::get_mut(&mut ingress).unwrap().hub = Arc::new(hub);
+    rig.ingress = ingress;
+    rig.work = working(&rig.ingress);
+    tiers::load(&rig.ingress).await.unwrap();
+    rig.told(5, HEAD, 2).await;
+    assert!(rig.trouble().contains("the hub could not"));
+    assert_eq!(
+        rig.ingress.hub.doc_get(&key).await.unwrap().unwrap().value["settled"],
+        true
+    );
+
+    // The new marker exists, but the retry still sees the old decision.
+    let saving = rig.bus.gate(&format!("put:{key}"));
+    let msg = decision(6, HEAD, 3);
+    let mut save = std::pin::pin!(tiers::handle(&rig.ingress, rig.ingress.hub.as_ref(), &msg));
+    assert!(futures::poll!(save.as_mut()).is_pending());
+    saving.reached().await;
+    rig.later().await;
+    rig.work.abort();
+    saving.open();
+    assert_eq!(save.await, Handled::Done);
+    let pending = rig.ingress.unfinished("doc.forge.tier.").await.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].value["tier"], 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn catch_up_retries_the_missed_decisions_document_before_advancing() {
+    let rig = Rig::bound().await;
+    let last = rig
+        .bus
+        .connect("coordinator")
+        .publish(draft(2))
+        .await
+        .unwrap()
+        .place;
+    let mut ingress = start(&rig.bus, &rig.state);
+    let hub = skip::fault::FailReads::new(ingress.hub.clone());
+    let key = format!("doc.forge.tier.{}", crate::fact::digest(&("demo", 40)));
+    hub.reads.lock().unwrap().push_back(key.clone());
+    Arc::get_mut(&mut ingress).unwrap().hub = Arc::new(hub);
+    let mut scan = std::pin::pin!(tiers::load(&ingress));
+    assert!(futures::poll!(scan.as_mut()).is_pending());
+    assert!(
+        ingress
+            .hub
+            .doc_get("doc.forge.tiers")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    rig.clock.advance(chrono::Duration::seconds(1));
+    scan.await.unwrap();
+    assert!(rig.through().await >= last.seq);
+    assert!(ingress.hub.doc_get(&key).await.unwrap().is_some());
+}

@@ -23,6 +23,7 @@ pub(in super::super::super) struct FailReads {
     pub hub: Arc<dyn Hub>,
     pub invalid: Option<&'static str>,
     pub lose_create: Option<String>,
+    pub listings: Mutex<Vec<String>>,
     pub reads: Mutex<VecDeque<String>>,
     /// For each next update of a document named here, whether its answer is lost.
     pub answers: Mutex<VecDeque<(String, bool)>>,
@@ -37,6 +38,7 @@ impl FailReads {
             hub,
             invalid: None,
             lose_create: None,
+            listings: Default::default(),
             reads: Default::default(),
             answers: Default::default(),
             late: Default::default(),
@@ -203,6 +205,7 @@ impl Hub for FailReads {
     }
 
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
+        self.listings.lock().unwrap().push(prefix.to_owned());
         {
             let mut reads = self.reads.lock().unwrap();
             if reads.front().is_some_and(|key| key == prefix) {
