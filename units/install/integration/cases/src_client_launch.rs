@@ -647,7 +647,7 @@ if [ "$1" = builder ]; then checks change; fi
     // starts before it reads the old file, though the new text is already written.
     #[test]
     fn an_agent_that_starts_before_the_rename_has_not_read_the_new_settings() -> Result<()> {
-        use std::{thread::sleep, time::Duration};
+        use crate::pair::times;
         let dir = OwnedDir::new("rename")?;
         let host = shared_host(&dir)?;
         let services = host.base.join("services");
@@ -661,22 +661,31 @@ if [ "$1" = builder ]; then checks change; fi
                 let start = args.contains(&"ExecMainStartTimestamp");
                 Ok(if start { since.as_str() } else { "active" }.to_owned())
             };
-            host.agent_knows_its_units(control, crate::pair::times)
+            host.agent_knows_its_units(control, times)
         };
         // More than the step of the clock that stamps files.
-        let step = Duration::from_millis(50);
+        let step = std::time::Duration::from_millis(15);
         let draft = services.join("draft");
         host.managed.write(&draft, "# new\n", None)?;
-        sleep(step);
-        let between = std::time::SystemTime::now();
+        let [_, written] = times(&draft)?;
+        let between = written + step;
         asked(between)?;
-        sleep(step);
-        fs::rename(&draft, &path)?;
-        assert!(path.metadata()?.modified()? + Duration::from_millis(10) < between);
+        // Until a rename has a later time than that start. Nothing else touches the file.
+        let mut renamed = false;
+        for _ in 0..10_000_000 {
+            fs::rename(&draft, &path)?;
+            renamed = times(&path)?[1] > between;
+            if renamed {
+                break;
+            }
+            fs::rename(&path, &draft)?;
+        }
+        assert!(renamed, "a rename leaves the change time");
+        let [text, named] = times(&path)?;
+        assert!(text <= written);
         let why = asked(between).unwrap_err().to_string();
         assert!(why.contains("since before its settings changed"), "{why}");
-        sleep(step);
-        asked(std::time::SystemTime::now())
+        asked(named + step)
     }
 
     #[test]
