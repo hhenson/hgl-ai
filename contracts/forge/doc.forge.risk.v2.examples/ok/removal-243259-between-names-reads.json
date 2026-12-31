@@ -255,12 +255,24 @@
         "full_repo": "acme/demo",
         "number": 41,
         "label": "risk-high",
-        "from": 243259
+        "from": 243259,
+        "names": [
+          {
+            "full_repo": "acme/demo",
+            "number": 41
+          }
+        ]
       },
       {
         "full_repo": "acme/demo",
         "number": 41,
-        "label": "bug"
+        "label": "bug",
+        "names": [
+          {
+            "full_repo": "acme/demo",
+            "number": 41
+          }
+        ]
       }
     ],
     "whole": true,
