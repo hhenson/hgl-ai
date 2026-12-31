@@ -2004,8 +2004,11 @@ also one that `systemctl --user set-property` made.
 
 **A pair** has the files beside each slot, such as `hgl-v3-bridge-a.service.d/weight.conf` and
 `hgl-v3-bridge-b.service.d/weight.conf`. Both slots need the same names with the same text, else
-`install pair` refuses before it changes anything. Deploy itself has slot a alone, and its two
-services may differ. A roll and `install pair UNIT --back` leave the files as they are, and a
+`install pair` refuses before it changes anything. Once it has written the services and reloaded
+the user manager, it asks that one which drop-ins each slot has, and refuses any in another place
+before it starts or stops a service. Remove that one and repeat the command. Nothing looks for
+one that is made later, until `install pair` runs again. Deploy itself has slot a alone, and its
+two services may differ. A roll and `install pair UNIT --back` leave the files as they are, and a
 later move to the pair uses them again. The single service has its own file: neither direction
 copies a weight to the other side.
 

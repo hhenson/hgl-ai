@@ -46,6 +46,10 @@ struct Simulation {
     journal: RefCell<String>,
     /// Since when the agent runs.
     since: Cell<&'static str>,
+    /// The services that systemd has read.
+    known: RefCell<BTreeSet<String>>,
+    /// A drop-in of a service in another place than beside it.
+    elsewhere: RefCell<BTreeMap<String, &'static str>>,
 }
 
 impl Io for Played {
@@ -73,6 +77,7 @@ impl Io for Played {
                     "ActiveEnterTimestampMonotonic={ready}\nInactiveExitTimestampMonotonic=5"
                 ));
             }
+            "show" if args.contains(&"DropInPaths") => return Ok(self.drop_ins(&service)),
             "show" => return Ok(self.is(&service).into()),
             "enable" => {
                 if !enabled(&self.home(), &service) {
@@ -110,7 +115,12 @@ impl Io for Played {
                 self.simulation.state.borrow_mut().remove(&service);
                 self.simulation.killed.set(self.simulation.killed.get() + 1);
             }
-            "reset-failed" | "daemon-reload" => (),
+            "daemon-reload" => {
+                let files = fs::read_dir(self.units())?;
+                let names = files.map(|f| f.unwrap().file_name().into_string().unwrap());
+                *self.simulation.known.borrow_mut() = names.collect();
+            }
+            "reset-failed" => (),
             _ => panic!("{args:?}"),
         }
         Ok(String::new())
@@ -282,6 +292,8 @@ impl Played {
                 refused: Default::default(),
                 journal: RefCell::new(format!("installed {OLD}")),
                 since: Cell::new("Fri 2100-01-01 00:00:00.000000 UTC"),
+                known: Default::default(),
+                elsewhere: Default::default(),
             },
         };
         let (base, dir) = (new.base(), new.root().join(name));
@@ -333,6 +345,20 @@ impl Played {
             .is_some_and(|(w, s)| *w == word && s == service);
         ensure!(!this, "{word} {service} is refused");
         Ok(())
+    }
+    /// Of a service that systemd has not read it says none.
+    fn drop_ins(&self, service: &str) -> String {
+        if !self.simulation.known.borrow().contains(service) {
+            return String::new();
+        }
+        let own = self.units().join(service).with_extension("service.d");
+        let own = fs::read_dir(own).into_iter().flatten();
+        let mut paths: Vec<_> = own
+            .map(|f| f.unwrap().path().into_os_string().into_string().unwrap())
+            .collect();
+        let elsewhere = self.simulation.elsewhere.borrow();
+        paths.extend(elsewhere.get(service).map(|p| p.to_string()));
+        paths.join(" ")
     }
     /// The agent's settings.
     fn agent(&self, more: &str) {
@@ -860,4 +886,41 @@ fn a_pair_takes_only_a_cpu_weight_that_both_slots_have() {
     fs::rename(&other, &file).unwrap();
     host.go(Side::Slot, None).unwrap();
     assert!(host.all(Side::Slot));
+}
+
+/// Such as one of `systemctl --user --runtime set-property`. It outranks the files beside the
+/// slot, and a first move knows of it only once the slot is written (hgl-ai#7286).
+#[test]
+fn an_override_in_another_place_is_refused_before_a_service_changes() {
+    for name in ["lander", ALONE] {
+        let host = Played::new(name);
+        let app = host.apps.last().unwrap();
+        for s in slots(name) {
+            weigh(&host, &slot(app, s), WEIGHT);
+        }
+        let last = slot(app, slots(name).last().unwrap());
+        let refused = |side: Side| {
+            for path in [
+                "/run/user/7/systemd/user.control/x.service.d/50-CPUWeight.conf",
+                "/etc/systemd/user/service.d/weight.conf",
+            ] {
+                let mut elsewhere = host.simulation.elsewhere.borrow_mut();
+                elsewhere.insert(last.clone(), path);
+                drop(elsewhere);
+                let state = host.simulation.state.borrow().clone();
+                let ready = host.simulation.ready.borrow().clone();
+                let why = host.go(Side::Slot, None).unwrap_err().to_string();
+                assert!(why.contains(&last) && why.ends_with(path), "{why}");
+                assert!(host.all(side));
+                assert_eq!(*host.simulation.state.borrow(), state);
+                assert_eq!(*host.simulation.ready.borrow(), ready);
+            }
+            host.simulation.elsewhere.borrow_mut().clear();
+        };
+        refused(Side::Single);
+        host.go(Side::Slot, None).unwrap();
+        assert!(host.all(Side::Slot));
+        refused(Side::Slot);
+        host.go(Side::Slot, None).unwrap();
+    }
 }

@@ -1,6 +1,6 @@
 //! The one thing that an operator may add to a v3 service: its CPU weight.
 use crate::{files, managed::Managed};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use rustix::fs::Dir;
 use std::{
     collections::BTreeMap,
@@ -18,6 +18,21 @@ pub fn drop_ins(managed: &Managed, unit: &Path) -> Result<Vec<PathBuf>> {
     let path = unit.with_extension("service.d");
     let found = read(managed, &path)?;
     Ok(found.keys().map(|name| path.join(name)).collect())
+}
+
+/// Refuse a drop-in that the user manager has for `unit` and that is not beside it, such as one
+/// at run time or one for several services. `loaded` is its `DropInPaths`.
+pub fn only_own(managed: &Managed, unit: &Path, loaded: &str) -> Result<()> {
+    if loaded.is_empty() {
+        return Ok(());
+    }
+    let own = drop_ins(managed, unit)?;
+    // Their names have no space.
+    let other = |path: &&str| own.iter().all(|p| p.as_os_str() != *path);
+    if let Some(path) = loaded.split(' ').find(other) {
+        bail!("unexpected override of {}: {path}", unit.display());
+    }
+    Ok(())
 }
 
 /// The slots of a pair take turns, so each must have the drop-ins of the first one: the same
