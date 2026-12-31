@@ -356,7 +356,7 @@ It is no Ready: no Ready follows from its result, and `note.build` or `note.test
 - `--unit` and `--platform` choose as for a Ready. Of the platforms one is asked for, without alternatives.
 - `--tests` names steps of the unit's `tests.toml`. A name that is not there, or whose step does not run on the platform and processor asked for, is refused, as the tester would give no result for it.
 - Without `--tests` the request names each step of the unit's `recipe.toml` that runs on the platform: the builder refuses an author's `iterate` build that names nothing. Both files of `kit`, `contracts` and a unit that has none yet are those of its plan, `units/builder/plans/REPO/UNIT/`, as the checkout has it.
-- For the unit `repository` the builder chooses the host. The request names this host's platform where it names build steps or the steps differ by platform, and a processor where they differ by that. So it never has steps for two processors.
+- For the unit `repository` the builder chooses the host. The request names this host's platform where it names build steps or the steps differ by platform, and a processor where they differ by that: one that runs all that is asked for, this host's first. A recipe with steps for each processor gets this host's. For another platform it is refused then, as nothing here says which processor a builder there has.
 - The command looks in the checkout, so that a wrong name can be corrected, and the round end again at the pushed commit, which decides.
 - A refused push, or a run that failed, asks for nothing.
 - The journal has the last ask in `build`: its ID, head, request and turn and, once a turn brought it, the status. An answer is matched by the turn that asked, since a build that is made again has another ID.
@@ -376,7 +376,7 @@ author_cargo = { hgl-ai = false }
 ```
 
 It is read once for each turn, for the prompt and the sandbox alike.
-Then the author gets no Cargo directories, and its prompt does not have the local checks below. Each implementor's prompt has `skills/build-and-test.md`.
+Then the author gets no Cargo directories, and its prompt does not have the local checks below. Each implementor's prompt has `skills/build-and-test.md` where a builder has a place, and with a compiler in the turn it says that either way will do. Without a place it names the compiler of the turn alone, or neither: then the author says in Ready that nothing was compiled.
 Set `builder.test_slots.HOST.REPO` of the rules first (units/builder/docs/shares.md).
 Directories that a task has already stay until tree removes the task.
 

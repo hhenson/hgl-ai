@@ -297,11 +297,24 @@ impl Choice {
             body["platform"] = json!(local.os);
         }
         if body["arch"].is_null() && split(|step| step.arch.is_some()) {
-            body["arch"] = json!(match body["platform"].as_str() {
-                Some(os) if os == local.os => local.arch(),
-                Some("macos") => "aarch64",
-                _ => "x86_64",
-            });
+            let os = body["platform"].as_str();
+            let own = (os == Some(&local.os)).then(|| local.arch());
+            // The one that runs all that is asked for, this host's first. Of a recipe with a
+            // step for each processor, this host's part is a whole build. Nothing here says
+            // which part another platform's builder could run.
+            let runs_all = |arch: &&str| {
+                let of_os = all.iter().filter(asked).filter(|s| s.runs_on(os, None));
+                of_os.into_iter().all(|step| step.runs_on(os, Some(arch)))
+            };
+            let each = own.into_iter().chain(["x86_64", "aarch64"]);
+            let arch = each.clone().find(runs_all).or(own);
+            body["arch"] = json!(arch.with_context(|| {
+                format!(
+                    "no one processor runs all of these steps of {path} for {}: name tests that \
+                     one processor runs",
+                    os.unwrap_or_default()
+                )
+            })?);
         }
         let (os, arch) = (body["platform"].as_str(), body["arch"].as_str());
         let fit = all.iter().filter(|s| s.runs_on(os, arch));
@@ -668,6 +681,8 @@ mod tests {
         const TESTS: &str = "[[step]]\nname = 'unit'\nrun = 'a'\n";
         const PLAN: &str = "[[step]]\nname = 'unit'\nrun = 'a'\nplatforms = ['linux']\n\
             [[step]]\nname = 'unit-macos'\nrun = 'a'\nplatforms = ['macos']\n";
+        const ARM: &str = "[[step]]\nname = 'fmt'\nrun = 'a'\n\
+            [[step]]\nname = 'compile'\nrun = 'a'\narch = ['aarch64']\n";
         const SPLIT: &str = "[[step]]\nname = 'x'\nrun = 'a'\narch = ['x86_64']\n\
             [[step]]\nname = 'a'\nrun = 'a'\narch = ['aarch64']\n\
             [[step]]\nname = 'any'\nrun = 'a'\n";
@@ -709,10 +724,25 @@ mod tests {
         assert_eq!(trial(Some(REPOSITORY), None, &["x"]).unwrap(), body);
         body["steps"] = json!(["x", "any"]);
         assert_eq!(trial(Some(REPOSITORY), None, &[]).unwrap(), body);
-        assert_eq!(
-            trial(Some(REPOSITORY), Some("macos"), &[]).unwrap(),
-            json!({"unit":REPOSITORY,"platform":"macos","arch":"aarch64","steps":["a","any"]})
-        );
+        // A test for the other processor goes there, from this host and from another platform.
+        for os in ["linux", "macos"] {
+            assert_eq!(
+                trial(Some(REPOSITORY), Some(os), &["a", "any"]).unwrap(),
+                json!({"unit":REPOSITORY,"platform":os,"arch":"aarch64"})
+            );
+        }
+        // A build leaves out no step that a processor has for itself.
+        for (local, os) in [("linux-x86_64", None), ("macos-arm64", Some("linux"))] {
+            let choice = Choice::new(Some(REPOSITORY.into()), os.map(str::to_owned)).unwrap();
+            let read = |_: &str| Ok(Some(ARM.to_owned()));
+            let local = Platform::parse(local).unwrap();
+            let body = choice.trial_of(true, |_| Ok(None), read, &local, ("demo", &[]));
+            assert_eq!(
+                body.unwrap(),
+                json!({"unit":REPOSITORY,"platform":"linux","arch":"aarch64",
+                    "steps":["fmt","compile"]})
+            );
+        }
         // Without such a step the builder places it.
         assert_eq!(
             trial(Some(REPOSITORY), None, &["any"]).unwrap(),
@@ -727,6 +757,7 @@ mod tests {
             ),
             (Some("kit"), Some("macos"), &["unit"], "only: unit-macos"),
             (Some(REPOSITORY), None, &["x", "a"], "no step a for linux"),
+            (Some(REPOSITORY), Some("macos"), &[], "no one processor"),
             (Some("other"), None, &[], "no units/other/recipe.toml"),
             (
                 Some("contracts"),

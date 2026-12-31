@@ -3,6 +3,7 @@
 //! change before the work is done (hgl-ai#7356). The build is `iterate`: it makes no Ready.
 use crate::{
     job::Job,
+    limits::Limits,
     note_send::{TurnHandler, TurnSend},
     target::Choice,
     test_writer::check_steps,
@@ -160,10 +161,16 @@ impl Asked {
 }
 
 /// Why an author's build would only wait in the queue, by the rules of this turn's start.
-pub fn no_place(repo: &str) -> String {
+/// `cargo`: the author has a compiler in its turn, so it needs none.
+pub fn no_place(repo: &str, cargo: bool) -> String {
+    let way = if cargo {
+        "compile and test in this turn"
+    } else {
+        "read the change through, and say in Ready that nothing was compiled or tested"
+    };
     format!(
         "no builder has a place for these builds of {repo} now (`builder.test_slots` of the \
-         rules), so none is asked for: go on without one, and say in Ready what was not checked"
+         rules), so `hgl-ai roles run-build` is refused in this turn: {way}"
     )
 }
 
@@ -256,7 +263,8 @@ impl TurnHandler<'_> {
         self.no_end_yet()?;
         let repo = self.job.repo();
         if self.job.build_places() == Some(false) {
-            bail!(no_place(repo));
+            let cargo = self.job.author_cargo(&Limits::read(self.env));
+            bail!(no_place(repo, cargo));
         }
         if let Some(why) = self.kept.build.as_ref().and_then(|b| b.runs(self.job)) {
             bail!(why);
@@ -416,7 +424,12 @@ mod tests {
             assert!(j.pass().is_none() && !j.takes_main(), "{kind} {status}");
             assert!(!waits(&j));
             let head = j.items()[0].note["body"]["head"].as_str().unwrap();
-            let (_, mut asked) = asks(&j, None, "--tests unit", head).unwrap().unwrap();
+            // Only a build without tests is answered by its own pass.
+            let (text, other_text) = match (kind, status) {
+                ("note.build", "pass") => ("", "--tests unit"),
+                _ => ("--tests unit", ""),
+            };
+            let (_, mut asked) = asks(&j, None, text, head).unwrap().unwrap();
             // Another turn's build at the same head is not this one.
             let mut other = Some(asked.clone());
             hear(&j, &mut other);
@@ -430,12 +443,12 @@ mod tests {
             let kept = kept.as_ref();
             assert_eq!(kept.unwrap().result.as_deref(), Some(status));
             // The same again sends nothing and says so. Anything else is a new ask.
-            let why = asks(&j, kept, "--tests unit", head).unwrap_err();
+            let why = asks(&j, kept, text, head).unwrap_err();
             assert!(why.to_string().contains(ID), "{why}");
             for (text, head) in [
                 ("--tests contracts", head),
-                ("", head),
-                ("--tests unit", &"b".repeat(40)),
+                (other_text, head),
+                (text, &"b".repeat(40)),
             ] {
                 assert!(asks(&j, kept, text, head).unwrap().is_some(), "{text}");
             }
@@ -510,9 +523,9 @@ mod tests {
         }
 
         /// The turn asks and ends. The builder accepts what comes. Gives the ID of the request.
-        async fn ask(&self) -> (String, Asked) {
+        async fn ask(&self, text: &str) -> (String, Asked) {
             let j = Job::parse(&self.first).unwrap();
-            let (message, asked) = asks(&j, None, "--tests unit", HEAD).unwrap().unwrap();
+            let (message, asked) = asks(&j, None, text, HEAD).unwrap().unwrap();
             let draft = Draft::new("req.builder.run", message["body"].clone())
                 .v(2)
                 .about(serde_json::from_value(message["about"].clone()).unwrap())
@@ -550,11 +563,15 @@ mod tests {
             taken.ack().await.unwrap();
             assert!(self.inbox.next().now_or_never().is_none(), "two turns");
             let message = taken.message.as_ref().unwrap();
+            // The bridge's rule: a build that passed ends no wait for its tests.
+            let passed = message.env.kind == "note.build" && message.body["status"] == "pass";
+            assert!(!passed || asked.plan.get("test").is_none());
             let mut v = self.first.clone();
             v["turn_id"] = json!("20261220T080200Z-host-a-impl-demo-12-1-2");
             v["notes"][0]["note"] = json!({"env":message.env,"body":message.body});
             v["notes"][0]["matched"] = json!({"id":ask,"kind":"build","ref":asked.id,
-                "turn":asked.turn,"head":HEAD,"purpose":"iterate"});
+                "turn":asked.turn,"head":HEAD,"purpose":"iterate",
+                "platform":asked.plan["platform"],"arch":asked.plan["arch"]});
             v["handoff"] = json!({"revision":1,"record":{"role":{"turn":asked.turn,
                 "head":HEAD,"asked":[ask]}}});
             Some(Job::parse(&v).unwrap())
@@ -563,14 +580,14 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn an_ask_is_one_request_and_each_answer_one_turn_with_its_summary() {
-        for (unit, status) in [
-            ("build", "pass"),
-            ("build", "fail"),
-            ("test", "pass"),
-            ("test", "fail"),
+        for (text, unit, status, example, step) in [
+            ("", "build", "pass", "container-pass", "build"),
+            ("--tests unit", "build", "fail", "fail-with-excerpts", "fmt"),
+            ("--tests unit", "test", "pass", "ready-pass", "unit"),
+            ("--tests unit", "test", "fail", "fail-with-excerpts", "unit"),
         ] {
             let mut farm = Farm::new().await;
-            let (ask, asked) = farm.ask().await;
+            let (ask, asked) = farm.ask(text).await;
             // A turn that somebody forces meanwhile asks for no second one.
             let mut forced = farm.first.clone();
             forced["handoff"] = json!({"revision":1,"record":{"role":{"turn":asked.turn,
@@ -578,14 +595,15 @@ mod tests {
             let forced = Job::parse(&forced).unwrap();
             assert_eq!(asks(&forced, Some(&asked), "", HEAD).unwrap(), None);
 
-            let example = format!("roles/note.{unit}.v1.examples/ok/fail-with-excerpts.json");
+            let example = format!("roles/note.{unit}.v1.examples/ok/{example}.json");
             let mut body = contract(&example)["body"].take();
             let service = if unit == "build" { "builder" } else { "tester" };
             for (key, value) in [
                 ("repo", json!("demo")),
                 ("head", json!(HEAD)),
                 ("host", json!("build-a")),
-                ("status", json!(status)),
+                ("platform", json!("linux")),
+                ("arch", json!("x86_64")),
                 ("purpose", json!("iterate")),
             ] {
                 body[key] = value;
@@ -596,11 +614,16 @@ mod tests {
                 body["build"] = json!(asked.id);
                 body["kind"] = json!("custom");
             }
-            let excerpt = body["failure_logs"][0]["text"].as_str().unwrap();
-            let excerpt = excerpt.lines().next().unwrap().to_owned();
-            if status == "pass" {
-                body.as_object_mut().unwrap().remove("failure_logs");
-            }
+            assert_eq!(body["status"], status);
+            assert_eq!(body["steps"][0]["name"], step);
+            assert_eq!(body["steps"][0]["status"], status);
+            let excerpt = body["failure_logs"][0]["text"].as_str();
+            let excerpt = excerpt.map(|text| text.lines().next().unwrap().to_owned());
+            assert_eq!(excerpt.is_some(), status == "fail");
+            let summary = [
+                format!("\"steps\":{}", body["steps"]),
+                format!("\"status\":\"{status}\""),
+            ];
             let about = json!({"repo":"demo","issue":12,"head":HEAD,"ask":ask});
             let note = Draft::new(format!("note.{unit}"), body)
                 .about(serde_json::from_value(about).unwrap());
@@ -628,11 +651,11 @@ mod tests {
                 relay: true,
             });
             assert!(prompt.contains(&kept.unwrap().told()), "{prompt}");
-            assert!(
-                prompt.contains(&format!("\"status\":\"{status}\"")),
-                "{prompt}"
-            );
-            assert_eq!(prompt.contains(&excerpt), status == "fail", "{prompt}");
+            for part in summary.iter().chain(&excerpt) {
+                assert!(prompt.contains(part), "{part}: {prompt}");
+            }
+            let failed = prompt.contains("Failed step \"");
+            assert_eq!(failed, status == "fail", "{prompt}");
             assert_eq!((farm.stored("req."), farm.stored("note.")), (1, 1));
         }
     }
@@ -642,7 +665,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_build_that_did_not_run_keeps_the_author_waiting() {
         let mut farm = Farm::new().await;
-        let (ask, asked) = farm.ask().await;
+        let (ask, asked) = farm.ask("").await;
         let builder = farm.hub.connect("builder.build-a");
         let event = Draft::new("evt.builder.not_run", json!({"id":asked.id}));
         builder.publish(event).await.unwrap();

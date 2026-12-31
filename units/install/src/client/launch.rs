@@ -743,6 +743,12 @@ esac
         {
             cfg.insert("tree".into(), tree.clone());
         }
+        if host.role == Role::Hub
+            && crate::requests::WORKERS.contains(&name)
+            && let Some(cap) = worker_cap(&host.tables)
+        {
+            cfg.insert("cap".into(), cap.into());
+        }
         self.add(config.clone(), Input::Text(toml::to_string(&cfg)?))?;
         self.program(exe.clone(), p)?;
         let path = if host.role.builds() && crate::requests::WORKERS.contains(&name) {
@@ -1025,6 +1031,39 @@ pub(super) fn settle(host: &Host, settings: &mut Settings) -> Result<Vec<PathBuf
         }
     }
     Ok(open)
+}
+
+/// Take the side on disk of each of the `known` replacements, a file with its digest before and
+/// after, that was cut off. Says whether there was one. Any other stays open.
+pub(super) fn settle_known(
+    host: &Host,
+    settings: &mut Settings,
+    known: &[(PathBuf, [String; 2])],
+) -> Result<bool> {
+    let mut any = false;
+    for (key, pin) in &mut settings.files {
+        let Some(next) = &pin.next else { continue };
+        let path = host.home.join(key);
+        let of = |(file, both): &(PathBuf, [String; 2])| {
+            *file == path && both.contains(&pin.sha) && both.contains(next)
+        };
+        if known.iter().any(of) {
+            pin.sha = pin.current(&host.managed, &path)?;
+            pin.next = None;
+            any = true;
+        }
+    }
+    Ok(any)
+}
+
+/// `[cap]` of a worker's settings file, which is the host file of the cap that runs its steps:
+/// where the units' protected places are, once `install pair` has set that.
+pub(crate) fn worker_cap(tables: &toml::Table) -> Option<toml::Table> {
+    let places = tables.get("cap")?.get("unit_places")?;
+    Some(toml::Table::from_iter([(
+        "unit_places".to_owned(),
+        places.clone(),
+    )]))
 }
 
 /// Whether a replacement of the file at `path` is open that began or ends with `sha`.
