@@ -119,6 +119,7 @@ bridge	tuning.load_history_rows	288	service	file	move: service policy #7613	kit/
 bridge	tuning.load_history_s	86400	service	file	move: service policy #7613	kit/tuning:Tuning
 bridge	tuning.load_silent_after	3	service	file	move: service policy #7613	kit/tuning:Tuning
 bridge	tuning.load_volumes	8	service	file	move: service policy #7613	kit/tuning:Tuning
+bridge	tuning.note_reader_idle_s	1209600	service	file	move: note reader inactivity limit #7613	kit/tuning:Tuning
 bridge	tuning.override_wait_s	300	service	file	move: service policy #7613	kit/tuning:Tuning
 bridge	tuning.quiet_beats	10	service	file	move: service policy #7613	kit/tuning:Tuning
 bridge	tuning.repositories_every_s	600	service	file	move: service policy #7613	kit/tuning:Tuning
@@ -1663,6 +1664,7 @@ roles	merge_main	true	service	file	move: service policy #7625	roles/limits:@MERG
 roles	note_send.MAX_HEADLINE	160	constant	no	move: operating limit #7625	roles/note_send:MAX_HEADLINE
 roles	note_send.MAX_LOG	64 << 10	constant	no	move: operating limit #7625	roles/note_send:MAX_LOG
 roles	open.MOST_READ	16 << 20	constant	no	move: operating limit #7625	roles/open:MOST_READ
+roles	prepare_answer	600	service	file	move: preparation helper timeout #7625	roles/limits:@PREPARE_ANSWER
 roles	prepared.MAX_REPLY	64 * 1024	constant	no	rights: input or resource ceiling	roles/prepared:MAX_REPLY
 roles	record.ACTION_MAX	128	constant	no	move: operating limit #7625	roles/record:ACTION_MAX
 roles	record.AUDIT_LINE_MAX	4096	constant	no	move: operating limit #7625	roles/record:AUDIT_LINE_MAX
@@ -1685,6 +1687,7 @@ roles	since_bytes	32 << 10	service	file	move: service policy #7625	roles/limits:
 roles	skill_bytes	4096	service	file	move: service policy #7625	roles/limits:@SKILL_BYTES
 roles	soft_limit.HARD_SECS	7200	constant	no	move: operating limit #7625	roles/soft_limit:HARD_SECS
 roles	soft_limit.SOFT_MINS	90	constant	no	move: operating limit #7625	roles/soft_limit:SOFT_MINS
+roles	state_sweep	86400	service	file	move: interval between state sweeps #7625	roles/limits:@STATE_SWEEP
 roles	target.MAX	1 << 16	constant	no	move: operating limit #7625	roles/target:MAX
 roles	turn_gib	16	service	file	move: service policy #7625	roles/limits:@TURN_GIB
 roles	way.MOST	512	constant	no	move: operating limit #7625	roles/way:MOST
