@@ -57,9 +57,9 @@ the hub cannot be reached (exit 10).
 one check for each login and, after a start that wrote the drain record again, `drains`. A missing `roles`
 fails; a missing adaptor is a warning, since only its runtime is out.
 
-The bridge asks JetStream to retire a seat's NOTE reader after the seat drains or moves and retires empty readers when it shuts down.
+The bridge asks JetStream to retire a seat's NOTE reader after the seat drains, and retires empty readers when the seat moves or the bridge shuts down.
 At startup and daily, a background sweep checks its own seat readers under the seat locks.
-The sweep preserves readers with waiting notes unless the worker has drained or moved to another host.
+The sweep preserves readers with waiting notes until the worker has drained.
 Set `per_minute` in `[bridge_note_readers]` to change how many readers the sweep checks each minute.
 The default is 50, and the bridge reads the setting again between batches.
 A seat that returns before retirement takes effect restores the normal inactivity limit and keeps its reader.

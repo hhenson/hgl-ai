@@ -538,7 +538,7 @@ async fn sweep_reader(bus: &Bus, data: &std::path::Path, parts: &Seat, reader: &
             if assigned == Some(host) && !drained(&doc.value) {
                 return Ok(());
             }
-            empty_only = !(drained(&doc.value) || assigned.is_some_and(|owner| owner != host));
+            empty_only = !drained(&doc.value);
         } else if doc.value["serving"] == host {
             return Ok(());
         }
@@ -991,7 +991,7 @@ impl Bound {
             self.said = Value::Null;
         }
         if self.running.is_none() && self.settling.is_empty() {
-            self.retire_reader(bus, false).await;
+            self.retire_reader(bus, true).await;
         }
         self.loosen();
         Ok(())
@@ -2679,6 +2679,7 @@ mod tests {
     async fn a_worker_retires_its_reader_when_it_drains_or_moves() {
         let p = kit::testing::player::Player::new(&["../../contracts".into()]).unwrap();
         let clock = p.clock.clone();
+        let sender = p.connect("coordinator");
         let bus = bus_of(p);
         let dir = tempfile::tempdir().unwrap();
         let opts: Options = serde_json::from_value(json!({
@@ -2687,7 +2688,7 @@ mod tests {
         .unwrap();
         let rules = json!({"models":{"model-a":{"family":"gpt"}},
             "accounts":{"login":{"host":"one","runtime":"codex"}}});
-        for (issue, clears) in [(12, true), (13, false)] {
+        for (issue, clears, waiting) in [(12, true, false), (13, false, false), (14, false, true)] {
             let name = format!("worker.impl.demo.{issue}");
             let key = seat::document(&name);
             let parts = seat::parts(&name).unwrap();
@@ -2697,6 +2698,15 @@ mod tests {
             let mut worker = Bound::open(&bus, &name, record.clone(), rev);
             worker.take(&bus, &opts, &rules).await.unwrap();
             assert!(worker.serves("one"));
+            if waiting {
+                sender
+                    .send_note_to(
+                        &parts,
+                        Draft::new("note.assign", json!({"text":"work"})).id("move-waiting"),
+                    )
+                    .await
+                    .unwrap();
+            }
             if clears {
                 record["cleared_by"] = json!({"revision":rev.0});
                 bus.hub.doc_update(&key, record, rev).await.unwrap();
@@ -2715,14 +2725,17 @@ mod tests {
             }
             assert!(worker.inbox.is_none());
             clock.advance(chrono::Duration::from_std(RETIRE_AFTER).unwrap());
-            assert!(
-                !bus.hub
-                    .note_readers()
+            let present = |readers: Vec<(String, Vec<String>)>| {
+                readers.iter().any(|(reader, _)| *reader == durable(&name))
+            };
+            assert_eq!(present(bus.hub.note_readers().await.unwrap()), waiting);
+            if waiting {
+                sweep_reader(&bus, dir.path(), &parts, &durable(&name))
                     .await
-                    .unwrap()
-                    .iter()
-                    .any(|(reader, _)| *reader == durable(&name))
-            );
+                    .unwrap();
+                clock.advance(chrono::Duration::from_std(RETIRE_AFTER).unwrap());
+                assert!(present(bus.hub.note_readers().await.unwrap()));
+            }
         }
     }
 
