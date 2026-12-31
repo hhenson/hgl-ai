@@ -57,6 +57,17 @@ struct Nats {
 }
 
 impl Nats {
+    /// Put the two-hour cutoff immediately after this event's hub timestamp.
+    async fn age_through(&self, seq: u64) {
+        let events = self.hub.admin().get_stream("EVT").await.unwrap();
+        let last = events.get_raw_message(seq).await.unwrap();
+        let ns = last.time.unix_timestamp_nanos();
+        self.clock.set(
+            chrono::DateTime::from_timestamp_nanos(i64::try_from(ns).unwrap() + 1)
+                + chrono::Duration::hours(2),
+        );
+    }
+
     async fn start() -> Self {
         let mut units: Vec<String> = [
             "state",
@@ -2047,6 +2058,34 @@ async fn a_reader_whose_consumer_the_hub_dropped_reads_on() {
     }
     assert_eq!(places.last(), Some(&p2.unwrap().place));
 
+    // The only peer covering older work disappears with the timed reader.
+    let peer = f.connect("per-host.host-a").await;
+    let joining = f.connect("per-host.host-b").await;
+    let kind = "evt.per-host.work";
+    let filters = [kind.to_owned()];
+    let publish = async |n: u32| {
+        peer.publish(Draft::new(kind, json!(n)))
+            .await
+            .unwrap()
+            .place
+    };
+    let old = publish(1).await;
+    f.age_through(old.seq).await;
+    drop(peer.consume("per-host", &filters).await.unwrap());
+    let start = hgl_ai_kit::StartBack::new("linux-arm64", [("host-a", "linux-arm64")]);
+    let recent = publish(2).await;
+    let mut timed = joining
+        .consume_with_start("per-host", &filters, Some(&start))
+        .await
+        .unwrap();
+    let got = timed.next().await.unwrap().unwrap();
+    assert_eq!(got.place(), &recent);
+    got.ack().await.unwrap();
+    drop_consumers("EVT").await;
+    let recovered = timed.next().await.unwrap().unwrap();
+    assert_eq!(recovered.place(), &old);
+    recovered.ack().await.unwrap();
+
     // Dropped before its first pull, a watch still gives each revision written after it
     // began (r18 P2-8).
     let hub = f.connect("watch").await;
@@ -2268,7 +2307,6 @@ async fn a_new_host_answers_without_replaying_a_hundred_thousand_events() {
     let asker = f.connect("asker").await;
     let kind = "evt.per-host.work";
     let filters = [kind.to_owned()];
-    let events = f.hub.admin().get_stream("EVT").await.unwrap();
     let admin = f.hub.admin();
     let clock = &f.clock;
     futures::stream::iter(0..100_000)
@@ -2289,13 +2327,7 @@ async fn a_new_host_answers_without_replaying_a_hundred_thousand_events() {
                 .unwrap();
         })
         .await;
-    // Put the scripted cutoff just beyond the last stored timestamp.
-    let last = events.get_raw_message(100_000).await.unwrap();
-    let ns = last.time.unix_timestamp_nanos();
-    f.clock.set(
-        chrono::DateTime::from_timestamp_nanos(i64::try_from(ns).unwrap() + 1)
-            + chrono::Duration::hours(2),
-    );
+    f.age_through(100_000).await;
     let start = StartBack::new("linux-arm64", [("host-a", "linux-arm64")]);
     drop(
         peer.consume_with_start("per-host", &filters, Some(&start))

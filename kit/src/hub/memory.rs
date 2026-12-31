@@ -991,7 +991,8 @@ impl MemoryHub {
                                 .any(|s| s != REQUESTS && !c.readers.contains_key(s))
                         });
                         if lost {
-                            state.open_readers(&consumer, &filters, hub.clock.now(), false, since);
+                            // Peer coverage was checked only for the original open.
+                            state.open_readers(&consumer, &filters, hub.clock.now(), false, None);
                         }
                         let c = state.consumers.entry(consumer.clone()).or_default();
                         if let Some(durable) = &inbox {
@@ -2240,6 +2241,36 @@ mod tests {
         let e = hub.connect("pool.e");
         let mut all = e.consume("worker", &filters).await.unwrap();
         assert_eq!(all.next().await.unwrap().unwrap().place(), &old);
+    }
+
+    #[tokio::test]
+    async fn losing_both_event_readers_restores_the_whole_stream() {
+        let (hub, clock) = MemoryHub::scripted();
+        hub.unit("worker", "worker", true);
+        let peer = hub.connect("worker.a");
+        let joining = hub.connect("worker.b");
+        let filters = ["evt.worker.work".into()];
+        let publish = async || {
+            peer.publish(Draft::new("evt.worker.work", json!({})))
+                .await
+                .unwrap()
+                .place
+        };
+        let old = publish().await;
+        clock.advance(chrono::Duration::hours(3));
+        drop(peer.consume("worker", &filters).await.unwrap());
+        let start = crate::StartBack::new("linux-arm64", [("a", "linux-arm64")]);
+        let mut reader = joining
+            .consume_with_start("worker", &filters, Some(&start))
+            .await
+            .unwrap();
+        let recent = publish().await;
+        let got = reader.next().await.unwrap().unwrap();
+        assert_eq!(got.place(), &recent);
+        got.ack().await.unwrap();
+        hub.remove_reader("worker.a", "worker", EVENTS);
+        hub.remove_reader("worker.b", "worker", EVENTS);
+        assert_eq!(reader.next().await.unwrap().unwrap().place(), &old);
     }
 
     #[tokio::test]

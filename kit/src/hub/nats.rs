@@ -460,16 +460,15 @@ impl Conn {
                     continue;
                 };
                 if stream == EVENTS {
+                    // Matching subjects alone do not guarantee payloads or serial
+                    // delivery. Apply the requested settings or fail the open.
+                    if info.config.headers_only || info.config.ack_policy != config.ack_policy {
+                        return Err(HubError::Invalid(format!(
+                            "{what}: incompatible event consumer"
+                        )));
+                    }
                     let mut wanted = config.clone();
                     wanted.deliver_policy = info.config.deliver_policy;
-                    let current = pull::Config::try_from_consumer_config(info.config.clone())
-                        .map_err(|e| self.failed(&what, e))?;
-                    if current.filter_subjects == wanted.filter_subjects
-                        && current.filter_subject == wanted.filter_subject
-                    {
-                        return Ok(PullConsumer::new(current, info, self.js.clone()));
-                    }
-                    // As before, a change of filters updates the durable in place.
                     match s.update_consumer(wanted).await {
                         Ok(c) => return Ok(c),
                         Err(e) if e.kind() == ConsumerUpdateErrorKind::DoesNotExist => continue,
@@ -1355,7 +1354,11 @@ impl Pull for Reader {
 
     async fn reopen(&mut self) -> Result<()> {
         let mut config = self.config.clone();
-        if config.durable_name.is_none()
+        if self.stream == EVENTS && config.durable_name.is_some() {
+            // The peer that covered the older events may have disappeared too.
+            // Strict creation keeps any surviving or concurrently recreated reader.
+            config.deliver_policy = DeliverPolicy::All;
+        } else if config.durable_name.is_none()
             && let Some(seq) = self.last
         {
             let start_sequence = seq + 1;
@@ -2740,6 +2743,46 @@ mod tests {
             .into_iter()
             .flat_map(|case| (0..8).map(move |n| (case, n)));
         futures::future::join_all(all.map(|(case, n)| one(case, n))).await;
+    }
+
+    #[cfg(feature = "integration")]
+    #[tokio::test]
+    async fn a_matching_event_filter_still_requires_payloads_and_serial_acknowledgements() {
+        use crate::testing::layout::{LaidOut, Layout};
+        let layout = Layout::read(&crate::testing::data::contracts()).unwrap();
+        let server = LaidOut::start(&layout, &["state"]).await;
+        let hub = server
+            .connect("state", Arc::new(crate::ScriptedClock::at_epoch()))
+            .await
+            .unwrap();
+        let stream = server.admin().get_stream(EVENTS).await.unwrap();
+        let filters = vec!["evt.state.a".into()];
+        let mut headers = hub.durable("headers", filters.clone());
+        headers.headers_only = true;
+        stream.create_consumer(headers).await.unwrap();
+        assert!(matches!(
+            hub.consume("headers", &filters).await,
+            Err(HubError::Invalid(_))
+        ));
+
+        let mut cumulative = hub.durable("cumulative", filters.clone());
+        cumulative.ack_policy = AckPolicy::All;
+        stream.create_consumer(cumulative).await.unwrap();
+        assert!(matches!(
+            hub.consume("cumulative", &filters).await,
+            Err(HubError::Invalid(_))
+        ));
+
+        let mut parallel = hub.durable("parallel", filters.clone());
+        parallel.max_ack_pending = 2;
+        let before = stream.create_consumer(parallel).await.unwrap();
+        drop(hub.consume("parallel", &filters).await.unwrap());
+        let after = stream
+            .consumer_info(&consumer_name("state", "parallel"))
+            .await
+            .unwrap();
+        assert_eq!(after.created, before.cached_info().created);
+        assert_eq!(after.config.max_ack_pending, 1);
     }
 
     #[cfg(feature = "integration")]

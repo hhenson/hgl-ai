@@ -224,6 +224,8 @@ architecture together and each configured peer's host and platform.
 Only another host of the same unit and platform with that durable on EVT
 counts. Without one, on a failed lookup or without the setting, replay
 starts at the first retained event. Existing names keep their place.
+If a pull loses its reader, the kit recreates it from the first retained
+event because the peer may also be gone.
 Standby wrappers must forward `Hub::consume_with_start` on activation.
 
 ## Inspecting a durable reader
