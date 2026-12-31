@@ -38,17 +38,13 @@ impl Recovery {
 
     /// Only a strict create may use a short wait. On conflict the normal
     /// create/update path always offers the legacy wait, even on a retry.
-    pub async fn serial<T, F: Future<Output = Result<Option<T>>>>(
-        self,
-        config: &pull::Config,
-        create: impl FnOnce(pull::Config) -> F,
-    ) -> Result<Option<T>> {
+    pub fn serial(self, config: &pull::Config) -> Option<pull::Config> {
         if config.max_ack_pending != 1 || self.serial_wait == ACK_WAIT {
-            return Ok(None);
+            return None;
         }
         let mut short = config.clone();
         short.ack_wait = self.serial_wait;
-        create(short).await
+        Some(short)
     }
 
     pub fn begin(self) -> Backoff {
@@ -121,15 +117,15 @@ impl Backoff {
 
     // A reopened reader may have to repeat every batch before the failed
     // one. Bound each replay independently and charge only failed replays
-    // to the outstanding outage. Keep the pause and time already spent.
+    // to the outstanding outage. None is the open, never a replayed batch.
     pub async fn scan_attempt<T>(
         &mut self,
         url: &str,
         what: &str,
-        after: u64,
+        after: Option<u64>,
         call: impl Future<Output = Result<T>>,
     ) -> Result<T> {
-        if !self.retried || after >= self.through {
+        if !self.retried || after.is_none_or(|seq| seq >= self.through) {
             return self.attempt(url, what, call).await;
         }
         let started = Instant::now();
@@ -456,26 +452,23 @@ serial_progress = "8s"
             self.expires = Some(Instant::now() + self.wait.unwrap());
         }
 
-        async fn open(&mut self, legacy_arrives: bool) {
+        fn open(&mut self, legacy_arrives: bool) {
             let config = pull::Config {
                 max_ack_pending: 1,
                 ack_wait: ACK_WAIT,
                 ..Default::default()
             };
-            let strict = short_wait()
-                .serial(&config, |short| {
-                    if legacy_arrives {
-                        self.wait = Some(ACK_WAIT);
-                        self.dispatch();
-                    }
-                    // Strict creation never updates an existing different config.
-                    ready(Ok(match self.wait {
-                        Some(wait) if wait != short.ack_wait => None,
-                        _ => Some(short),
-                    }))
-                })
-                .await
-                .unwrap();
+            let strict = short_wait().serial(&config).and_then(|short| {
+                if legacy_arrives {
+                    self.wait = Some(ACK_WAIT);
+                    self.dispatch();
+                }
+                // Strict creation never updates an existing different config.
+                match self.wait {
+                    Some(wait) if wait != short.ack_wait => None,
+                    _ => Some(short),
+                }
+            });
             self.wait = Some(strict.unwrap_or(config).ack_wait);
         }
     }
@@ -496,17 +489,48 @@ serial_progress = "8s"
         let mut scan = policy.begin();
         let start = Instant::now();
         for elapsed in [0, 1, 3] {
-            scan.scan_attempt("hub", "listing", 0, ready(Ok(())))
+            scan.scan_attempt("hub", "listing", Some(0), ready(Ok(())))
                 .await
                 .unwrap();
             scan.progressed("listing", 256);
             assert_eq!(start.elapsed().as_secs(), elapsed);
             let error = scan
-                .scan_attempt("hub", "listing", 256, ready(Err::<(), _>(unanswered())))
+                .scan_attempt(
+                    "hub",
+                    "listing",
+                    Some(256),
+                    ready(Err::<(), _>(unanswered())),
+                )
                 .await
                 .unwrap_err();
             assert_eq!(scan.wait("listing", error).await.is_err(), elapsed == 3);
         }
+        assert_eq!(start.elapsed(), policy.limit);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silence_through_reopen_ends_at_the_missing_batch_deadline() {
+        let policy = Recovery {
+            limit: Duration::from_secs(7),
+            ..Recovery::read(None)
+        };
+        let mut scan = policy.begin();
+        scan.scan_attempt("hub", "listing", Some(0), ready(Ok(())))
+            .await
+            .unwrap();
+        scan.progressed("listing", 256);
+        let start = Instant::now();
+        let error = scan
+            .scan_attempt("hub", "listing", Some(256), async {
+                advance(Duration::from_secs(5)).await;
+                Err::<(), _>(unanswered())
+            })
+            .await
+            .unwrap_err();
+        scan.wait("listing", error).await.unwrap();
+        let reopen = policy.run("hub", "opening", || ready(Err::<(), _>(unanswered())));
+        let result = scan.scan_attempt("hub", "listing", None, reopen).await;
+        assert!(matches!(result, Err(HubError::Unreachable { .. })));
         assert_eq!(start.elapsed(), policy.limit);
     }
 
@@ -523,14 +547,14 @@ serial_progress = "8s"
         };
         for replay in [false, true] {
             for after in [0, 256] {
-                scan.scan_attempt("hub", "listing", after, batch())
+                scan.scan_attempt("hub", "listing", Some(after), batch())
                     .await
                     .unwrap();
                 scan.progressed("listing", after + 256);
             }
             if !replay {
                 let error = scan
-                    .scan_attempt("hub", "listing", 512, async {
+                    .scan_attempt("hub", "listing", Some(512), async {
                         advance(Duration::from_secs(5)).await;
                         Err::<(), _>(unanswered())
                     })
@@ -540,7 +564,7 @@ serial_progress = "8s"
             }
         }
         assert_eq!(scan.deadline() - Instant::now(), Duration::from_secs(1));
-        scan.scan_attempt("hub", "listing", 512, batch())
+        scan.scan_attempt("hub", "listing", Some(512), batch())
             .await
             .unwrap();
         scan.progressed("listing", 768);
@@ -550,7 +574,7 @@ serial_progress = "8s"
     #[tokio::test(start_paused = true)]
     async fn a_stalled_caller_renews_until_its_holder_dies() {
         let mut hub = Broker::default();
-        hub.open(false).await;
+        hub.open(false);
         let first = hub.pull();
         let second = hub.pull();
         let (progress, mut ticks) = tokio::sync::mpsc::unbounded_channel();
@@ -587,10 +611,10 @@ serial_progress = "8s"
     async fn an_old_reader_can_win_during_creation_or_retry() {
         let mut hub = Broker::default();
         let old = hub.pull();
-        hub.open(true).await;
+        hub.open(true);
         assert_eq!(old.await.unwrap(), 1);
         let second = hub.pull();
-        hub.open(false).await;
+        hub.open(false);
         advance(Duration::from_secs(45)).await;
         hub.dispatch();
         assert_eq!(hub.delivered, 1);

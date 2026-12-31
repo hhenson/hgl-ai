@@ -463,23 +463,59 @@ impl Conn {
         }
     }
 
-    /// Strict creation also binds an identical durable atomically. Only the
-    /// one-time upgrade from a capped inbox needs an update. Never rewrite
-    /// an already upgraded durable, even on a reconnect.
-    async fn open_inbox(&self, name: &str, config: pull::Config) -> Result<PullConsumer> {
-        let subject = format!("{API_PREFIX}.CONSUMER.CREATE.{NOTES}.{name}");
-        let what = format!("opening {NOTES}/{name}");
-        let s = self.stream(NOTES).await?;
+    /// Strict creation also binds an identical durable atomically. On conflict
+    /// keep the winner's start, including when a later version omits start_back.
+    async fn open_strict(
+        &self,
+        stream: &str,
+        name: &str,
+        config: pull::Config,
+    ) -> Result<PullConsumer> {
+        let subject = format!("{API_PREFIX}.CONSUMER.CREATE.{stream}.{name}");
+        let what = format!("opening {stream}/{name}");
+        let s = self.stream(stream).await?;
+        let strict = self
+            .recovery
+            .serial(&config)
+            .unwrap_or_else(|| config.clone());
         Box::pin(self.retry(&subject, || async {
             for _ in 0..REOPENS {
-                if let Some(c) = self.create_strict(&s, config.clone(), &what).await? {
+                if let Some(c) = self.create_strict(&s, strict.clone(), &what).await? {
                     return Ok(c);
                 }
                 // Another opener won, possibly with the subjects reversed.
                 // If the consumer disappeared, restart with strict creation.
-                let Some(info) = self.consumer_info(NOTES, name).await? else {
+                let Some(info) = self.consumer_info(stream, name).await? else {
                     continue;
                 };
+                if stream == EVENTS {
+                    // Matching subjects alone do not guarantee payloads or serial
+                    // delivery. Apply the requested settings or fail the open.
+                    if info.config.headers_only || info.config.ack_policy != config.ack_policy {
+                        return Err(HubError::Invalid(format!(
+                            "{what}: incompatible event consumer"
+                        )));
+                    }
+                    let mut wanted = config.clone();
+                    wanted.deliver_policy = info.config.deliver_policy;
+                    // A different start alone need not lengthen a short wait.
+                    // Only strict creation can safely bind with that wait.
+                    if strict.ack_wait != config.ack_wait
+                        && info.config.ack_wait == strict.ack_wait
+                        && wanted.deliver_policy != strict.deliver_policy
+                    {
+                        let mut bind = strict.clone();
+                        bind.deliver_policy = wanted.deliver_policy;
+                        if let Some(c) = self.create_strict(&s, bind, &what).await? {
+                            return Ok(c);
+                        }
+                    }
+                    match s.update_consumer(wanted).await {
+                        Ok(c) => return Ok(c),
+                        Err(e) if e.kind() == ConsumerUpdateErrorKind::DoesNotExist => continue,
+                        Err(e) => return Err(self.failed(&what, e)),
+                    }
+                }
                 if let Some(c) = self.bind_inbox(&s, info, &config).await? {
                     return Ok(c);
                 }
@@ -539,11 +575,10 @@ impl Conn {
     /// creates it, which names its filter: a durable where it has a durable name, else an
     /// ephemeral reader of a new name, waiting out the consumer limit.
     async fn open(&self, stream: &str, config: pull::Config) -> Result<PullConsumer> {
-        if stream == NOTES
-            && config.max_ack_pending == UNCAPPED
+        if (stream == EVENTS || (stream == NOTES && config.max_ack_pending == UNCAPPED))
             && let Some(name) = config.durable_name.clone()
         {
-            return Box::pin(self.open_inbox(&name, config)).await;
+            return Box::pin(self.open_strict(stream, &name, config)).await;
         }
         let config = match config.durable_name {
             Some(_) => config,
@@ -565,10 +600,9 @@ impl Conn {
         let s = self.stream(stream).await?;
         let made = self.retry(&subject, || async {
             let what = format!("opening {stream}/{name}");
-            let strict = self
-                .recovery
-                .serial(&config, |short| self.create_strict(&s, short, &what));
-            if let Some(c) = Box::pin(strict).await? {
+            if let Some(short) = self.recovery.serial(&config)
+                && let Some(c) = Box::pin(self.create_strict(&s, short, &what)).await?
+            {
                 return Ok(c);
             }
             let made = past_the_limit(|| s.create_consumer(config.clone()), at_limit);
@@ -1010,7 +1044,7 @@ impl NatsHub {
                         .map_err(late)?
                 };
                 let found = backoff
-                    .scan_attempt(&conn.url, what, after, Box::pin(batch))
+                    .scan_attempt(&conn.url, what, Some(after), Box::pin(batch))
                     .await?;
                 backoff.progressed(what, through);
                 if found {
@@ -1430,7 +1464,11 @@ impl Pull for Reader {
 
     async fn reopen(&mut self) -> Result<()> {
         let mut config = self.config.clone();
-        if config.durable_name.is_none()
+        if self.stream == EVENTS && config.durable_name.is_some() {
+            // The peer that covered the older events may have disappeared too.
+            // Strict creation keeps any surviving or concurrently recreated reader.
+            config.deliver_policy = DeliverPolicy::All;
+        } else if config.durable_name.is_none()
             && let Some(seq) = self.last
         {
             let start_sequence = seq + 1;
@@ -2346,6 +2384,15 @@ impl Hub for NatsHub {
     }
 
     async fn consume(&self, durable: &str, filters: &[String]) -> Result<Deliveries> {
+        self.consume_with_start(durable, filters, None).await
+    }
+
+    async fn consume_with_start(
+        &self,
+        durable: &str,
+        filters: &[String],
+        start: Option<&crate::StartBack>,
+    ) -> Result<Deliveries> {
         check_durable(durable)?;
         if let Some(f) = filters.iter().find(|f| stream_of_filter(f).is_none()) {
             let why = format!("{f:?} is not a filter of evt. or note.");
@@ -2361,7 +2408,15 @@ impl Hub for NatsHub {
             if filter_subjects.is_empty() {
                 continue;
             }
-            let config = self.durable(durable, filter_subjects);
+            let mut config = self.durable(durable, filter_subjects);
+            if stream == EVENTS
+                && let Some(start) = start
+                && let Some(since) = start.cutoff(self, durable).await
+                && let Some(ns) = since.timestamp_nanos_opt()
+                && let Ok(start_time) = time::OffsetDateTime::from_unix_timestamp_nanos(ns.into())
+            {
+                config.deliver_policy = DeliverPolicy::ByStartTime { start_time };
+            }
             let reader = self.reader(stream, config).await?;
             if let Some(held) = LeftOut::by_a_former(&reader, self.clock.clone()) {
                 super::predecessor::found(held);
@@ -2693,11 +2748,13 @@ impl Hub for NatsHub {
         let mut backoff = self.conn.recovery.begin();
         let mut incomplete = 0;
         while incomplete <= REOPENS {
+            // Opening retries internally. Its failures and pauses count
+            // against the missing batch, even if the open succeeds.
             let reader = backoff
                 .scan_attempt(
                     &self.conn.url,
                     &what,
-                    0,
+                    None,
                     self.conn.open(&stream, config.clone()),
                 )
                 .await?;
@@ -2986,6 +3043,86 @@ mod tests {
             .into_iter()
             .flat_map(|case| (0..8).map(move |n| (case, n)));
         futures::future::join_all(all.map(|(case, n)| one(case, n))).await;
+    }
+
+    #[cfg(feature = "integration")]
+    #[tokio::test]
+    async fn a_matching_event_filter_still_requires_payloads_and_serial_acknowledgements() {
+        use crate::testing::layout::{LaidOut, Layout};
+        let layout = Layout::read(&crate::testing::data::contracts()).unwrap();
+        let server = LaidOut::start(&layout, &["state"]).await;
+        let hub = server
+            .connect("state", Arc::new(crate::ScriptedClock::at_epoch()))
+            .await
+            .unwrap();
+        let stream = server.admin().get_stream(EVENTS).await.unwrap();
+        let filters = vec!["evt.state.a".into()];
+        let mut headers = hub.durable("headers", filters.clone());
+        headers.headers_only = true;
+        stream.create_consumer(headers).await.unwrap();
+        assert!(matches!(
+            hub.consume("headers", &filters).await,
+            Err(HubError::Invalid(_))
+        ));
+
+        let mut cumulative = hub.durable("cumulative", filters.clone());
+        cumulative.ack_policy = AckPolicy::All;
+        stream.create_consumer(cumulative).await.unwrap();
+        assert!(matches!(
+            hub.consume("cumulative", &filters).await,
+            Err(HubError::Invalid(_))
+        ));
+
+        let mut parallel = hub.durable("parallel", filters.clone());
+        parallel.max_ack_pending = 2;
+        let before = stream.create_consumer(parallel).await.unwrap();
+        drop(hub.consume("parallel", &filters).await.unwrap());
+        let after = stream
+            .consumer_info(&consumer_name("state", "parallel"))
+            .await
+            .unwrap();
+        assert_eq!(after.created, before.cached_info().created);
+        assert_eq!(after.config.max_ack_pending, 1);
+    }
+
+    #[cfg(feature = "integration")]
+    #[tokio::test]
+    async fn competing_event_openers_bind_the_same_start() {
+        use crate::testing::layout::{LaidOut, Layout};
+        let layout = Layout::read(&crate::testing::data::contracts()).unwrap();
+        let server = LaidOut::start(&layout, &["state"]).await;
+        let mut hub = server
+            .connect("state", Arc::new(crate::ScriptedClock::at_epoch()))
+            .await
+            .unwrap();
+        let wait = Duration::from_secs(15);
+        Arc::get_mut(&mut hub.conn).unwrap().recovery.serial_wait = wait;
+        let all = hub.durable("race", vec!["evt.state.a".into()]);
+        let mut timed = all.clone();
+        timed.deliver_policy = DeliverPolicy::ByStartTime {
+            start_time: time::OffsetDateTime::UNIX_EPOCH,
+        };
+        let (a, b) = tokio::join!(
+            hub.conn.open(EVENTS, all.clone()),
+            hub.conn.open(EVENTS, timed)
+        );
+        let a = a.unwrap();
+        let b = b.unwrap();
+        let winner = a.cached_info();
+        assert_eq!(winner.config.ack_wait, wait);
+        assert_eq!(b.cached_info().config.ack_wait, wait);
+        assert_eq!(winner.created, b.cached_info().created);
+        assert_eq!(
+            winner.config.deliver_policy,
+            b.cached_info().config.deliver_policy
+        );
+        let mut changed = all;
+        changed.filter_subjects.push("evt.state.b".into());
+        let later = hub.conn.open(EVENTS, changed.clone()).await.unwrap();
+        let info = later.cached_info();
+        assert_eq!(winner.created, info.created);
+        assert_eq!(winner.config.deliver_policy, info.config.deliver_policy);
+        assert_eq!(info.config.filter_subjects, changed.filter_subjects);
     }
 
     /// What a former process left of a serial durable, and what the service that opens it
