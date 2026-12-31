@@ -876,6 +876,7 @@ fn lock(path: &Path, cancel: &Cancel) -> Result<crate::lock::FileLock, String> {
         if Instant::now() >= deadline {
             return Err("another build's toolchain install did not finish in time".into());
         }
+        let _idle = crate::service::suspend_budget();
         std::thread::sleep(Duration::from_millis(250));
     }
 }
