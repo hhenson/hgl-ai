@@ -26,6 +26,8 @@ struct RecipeRule {
 #[serde(default)]
 pub(super) struct Operating {
     figures: serde_json::Map<String, Value>,
+    #[serde(skip)]
+    review_search_limit: Option<usize>,
     wide: BTreeMap<String, WideRule>,
     gate: BTreeMap<String, GateRule>,
     recipe_wait: BTreeMap<String, RecipeRule>,
@@ -36,11 +38,17 @@ pub(super) struct Operating {
 
 impl Operating {
     pub(super) fn read(doc: Option<&Value>) -> Result<Self> {
-        let Some(lander) = doc.and_then(|doc| doc.get("lander")) else {
-            return Ok(Self::default());
+        let mut rules = match doc.and_then(|doc| doc.get("lander")) {
+            Some(lander) => {
+                ensure!(crate::schema::lander_rules(lander), "invalid lander rules");
+                from_value::<Self>(lander.clone())?
+            }
+            None => Self::default(),
         };
-        ensure!(crate::schema::lander_rules(lander), "invalid lander rules");
-        let mut rules: Self = from_value(lander.clone())?;
+        if let Some(limit) = doc.and_then(|doc| doc.pointer("/coordinator/review_search_limit")) {
+            rules.review_search_limit =
+                Some(from_value(limit.clone()).context("invalid coordinator.review_search_limit")?);
+        }
         rules
             .figures
             .retain(|key, _| crate::schema::lander_figure(key));
@@ -54,8 +62,12 @@ impl Operating {
         Ok(rules)
     }
 
-    pub(super) fn figures(&self, host: Figures) -> Result<Figures> {
+    pub(super) fn figures(&self, mut host: Figures) -> Result<Figures> {
+        if let Some(limit) = self.review_search_limit {
+            host.review_search_limit = limit;
+        }
         if self.figures.is_empty() {
+            host.check()?;
             return Ok(host);
         }
         let mut figures = to_value(host)?;

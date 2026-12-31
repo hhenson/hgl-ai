@@ -1,3 +1,4 @@
+lander	coordinator.review_search_limit	100000	rules	yes	rules: shared review judge budget	doc.rules.v2#coordinator.review_search_limit
 lander	lander.figures	type default	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.figures
 lander	lander.figures.ask_seconds	30	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.figures.ask_seconds
 lander	lander.figures.attempts_counted	20	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.figures.attempts_counted
@@ -47,8 +48,8 @@ lander	lander.recipe_wait	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#land
 lander	lander.recipe_wait.*	empty	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.recipe_wait.*
 lander	lander.recipe_wait.*.max_trains	figures.recipe_max_trains	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.recipe_wait.*.max_trains
 lander	lander.recipe_wait.*.min_others	figures.recipe_min_others	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.recipe_wait.*.min_others
-lander	lander.train_repositories	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.train_repositories
-lander	lander.train_repositories.*	false	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.train_repositories.*
+lander	lander.train_repositories	absent	rules	no	rules: publishing requires the validating writer and lander responder #7662	doc.rules.v2#lander.train_repositories
+lander	lander.train_repositories.*	false	rules	no	rules: publishing requires the validating writer and lander responder #7662	doc.rules.v2#lander.train_repositories.*
 lander	lander.wide	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.wide
 lander	lander.wide.*	type default	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.wide.*
 lander	lander.wide.*.at_once	1	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.wide.*.at_once

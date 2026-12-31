@@ -849,7 +849,7 @@ mod tests {
         std::fs::write(
             file.path(),
             format!(
-                "{FILE}train_repositories=['other']\n[lander.recipe_wait.demo]\nmin_others=7\n"
+                "{FILE}train_repositories=['other']\n[lander.recipe_wait.demo]\nmin_others=7\n[lander.figures]\nreview_search_limit=500\n"
             ),
         )?;
         let live = Live::open(file.path())?;
@@ -857,8 +857,33 @@ mod tests {
         assert_eq!(live.for_repo("demo").recipe_limits("demo"), (7, 2));
         assert!(!live.for_repo("demo").train_repositories.contains("demo"));
 
+        assert_eq!(live.current().figures.review().search, 500);
+        let saved = writer
+            .doc_create(
+                key,
+                json!({
+                    "coordinator": {"review_search_limit": 700}
+                }),
+            )
+            .await?;
+        live.refresh_rules(&lander).await?;
+        assert_eq!(live.current().figures.review().search, 700);
+
+        let bad = json!({"coordinator": {"review_search_limit": 0}});
+        let saved = writer.doc_update(key, bad, saved).await?;
+        live.refresh_rules(&lander).await?;
+        assert_eq!(live.current().figures.review().search, 700);
+        assert!(
+            live.rules_shown()
+                .1
+                .unwrap()
+                .contains("review_search_limit")
+        );
+
+        // Seed the reader directly. The writer needs the lander responder to
+        // accept publishing a train membership change.
         let doc = json!({"lander": {
-            "figures": {"ask_seconds": 11, "batch": 0, "overdue_seconds": 20},
+            "figures": {"ask_seconds": 11, "batch": 0, "overdue_seconds": 20, "review_search_limit": 900},
             "batch": {"demo": 9},
             "wide": {"demo": {"at_once": 0, "hours": "23:00-02:00"}},
             "gate": {"demo": {"stop_on_failure": false}},
@@ -867,10 +892,11 @@ mod tests {
             "hold_labels": {"demo": []},
             "train_repositories": {"demo": true, "other": false}
         }});
-        let saved = writer.doc_create(key, doc.clone()).await?;
+        let saved = writer.doc_update(key, doc.clone(), saved).await?;
         live.refresh_rules(&lander).await?;
         let demo = live.for_repo("demo");
         assert_eq!(demo.figures.ask_seconds, 11);
+        assert_eq!(demo.figures.review().search, 500);
         assert_eq!(demo.figures.batch, 16);
         assert_eq!(demo.recipe_limits("demo"), (7, 3));
         assert_eq!(demo.wide.at_once, 0);
@@ -905,7 +931,13 @@ mod tests {
         live.refresh_rules(&lander).await?;
         let demo = live.for_repo("demo");
         assert_eq!(demo.wide, Wide::default());
-        assert_eq!(demo.figures, Figures::default());
+        assert_eq!(
+            demo.figures,
+            Figures {
+                review_search_limit: 500,
+                ..Figures::default()
+            }
+        );
         assert_eq!(demo.recipe_limits("demo"), (7, 2));
         assert!(demo.gate.stop_on_failure && !demo.write_v5);
         assert_eq!(demo.hold_labels, hold_labels());
