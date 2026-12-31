@@ -3,6 +3,7 @@
 //! answered meanwhile.
 use crate::{Projector, late, saved::Fold, usual::Shown};
 use async_trait::async_trait;
+use chrono::Duration;
 use futures::{StreamExt, stream};
 use hgl_ai_kit::{
     Answer, Check, Clock, Deliveries, Doc, Draft, EventStep, Hub, Message, NoteInbox, Place,
@@ -30,7 +31,41 @@ struct Now {
     unsaved: Option<String>,
     /// The place of the entry for which no picture is saved.
     unsettled: Option<u64>,
+    /// The history is read beside the writer.
+    beside: bool,
+    /// When the next entry's turn is. It outlasts a round, so that short ones do not
+    /// each begin with a read at once.
+    turn: Option<Time>,
 }
+
+/// How many entries of the index a second a reading beside the writer takes at most:
+/// `beside_reads_per_second`. The writer works on the same hub meanwhile.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BesideReads(u32);
+impl Default for BesideReads {
+    fn default() -> Self {
+        Self(250)
+    }
+}
+impl BesideReads {
+    const MOST: u32 = 10_000;
+    pub fn new(reads: i64) -> anyhow::Result<Self> {
+        let known = u32::try_from(reads).ok();
+        let good = known.filter(|n| (1..=Self::MOST).contains(n)).map(Self);
+        good.ok_or_else(|| {
+            anyhow::anyhow!(
+                "beside_reads_per_second is {reads}, and not from 1 to {}",
+                Self::MOST
+            )
+        })
+    }
+    fn gap(self) -> Duration {
+        Duration::nanoseconds(1_000_000_000 / i64::from(self.0))
+    }
+}
+/// What a reading may catch up on after a timer that woke late. A hub that was slow
+/// for longer is not asked for all of that at once.
+const LAG: Duration = Duration::milliseconds(100);
 
 #[derive(Default)]
 pub(super) struct Reading {
@@ -39,6 +74,8 @@ pub(super) struct Reading {
     pub shown: Shown,
     /// Another setting: whose saved picture is read and written.
     pub fold: Fold,
+    /// None: as fast as the hub gives them.
+    pub beside_reads: Option<BesideReads>,
 }
 
 impl Reading {
@@ -52,6 +89,34 @@ impl Reading {
         Self {
             fold,
             ..Self::default()
+        }
+    }
+    /// The entries are read beside the writer, at the pace of the setting. Until the drop.
+    pub fn beside(&self) -> Beside<'_> {
+        self.now().beside = true;
+        Beside(self)
+    }
+    /// Wait until the next entry of the index may be read. The turn is taken only as it
+    /// comes, so a wait that is dropped, or that ends late, leaves none behind.
+    pub async fn turn(&self, clock: &dyn Clock) {
+        let Some(reads) = self.beside_reads else {
+            return;
+        };
+        loop {
+            let at = {
+                let mut now = self.now();
+                if !now.beside {
+                    return;
+                }
+                let time = clock.now();
+                let at = now.turn.map_or(time, |next| next.max(time - LAG));
+                if at <= time {
+                    now.turn = Some(at + reads.gap());
+                    return;
+                }
+                at
+            };
+            clock.until(at).await;
         }
     }
     fn now(&self) -> MutexGuard<'_, Now> {
@@ -153,6 +218,15 @@ pub(super) struct Hold<'a>(&'a Reading);
 impl Drop for Hold<'_> {
     fn drop(&mut self) {
         self.0.end();
+    }
+}
+
+pub(super) struct Beside<'a>(&'a Reading);
+impl Drop for Beside<'_> {
+    fn drop(&mut self) {
+        let mut now = self.0.now();
+        now.beside = false;
+        now.whole = None;
     }
 }
 

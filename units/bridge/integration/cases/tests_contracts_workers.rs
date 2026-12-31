@@ -4334,3 +4334,49 @@ async fn an_uncertain_push_without_an_offer_only_checks_ancestry() {
     assert!(w.h.events("evt.bridge.turn").is_empty());
     w.check();
 }
+
+/// The role moves to the other host while a turn of it runs. That turn ends where it
+/// started, no bridge starts another before that end is on record, and the note behind it
+/// has its one turn at the new place, under a new binding of its topic.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_role_that_moves_during_a_turn_ends_it_where_it_started() {
+    use super::place::{at, first_place, put, second_place};
+    let mut w = W::new().await;
+    put(&w.h.p, at(1, first_place())).await;
+    let talked = |session: &str| json!({"outcome":"clean","messages":[],"run":{"session":session,"result_ok":true}});
+    w.roles.answers(talked("model-a-[desk-demo#12]"));
+    w.roles.gate(1);
+    let running = w.start().await;
+    let (second, theirs) = w.second().await;
+    theirs.answers(talked("model-b-[desk-demo#12]"));
+    let first = w.h.send_task("runs").await;
+    w.until(TOPIC, |d| d["turn"]["id"].is_string()).await;
+    let next = w.h.send_task("behind").await;
+    put(&w.h.p, at(2, second_place())).await;
+    // Longer than a lease: the old host keeps it while the turn runs.
+    w.beats(8).await;
+    assert_eq!(w.h.record().await["serving"], PLAYED_HOST);
+    assert!(theirs.runs().is_empty());
+    let busy = w.seats("busy").pop().unwrap();
+    assert_eq!(busy["account"], "login");
+    w.roles.release(&w.h.p.hub, 1).await;
+    w.h.ack(&first).await;
+    w.until(SEAT, |d| d.get("serving").is_none()).await;
+    w.beats(2).await;
+    w.h.ack(&next).await;
+    assert_eq!(w.roles.runs().len(), 1);
+    let runs = theirs.runs();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0]["notes"][0]["note"]["env"]["id"], "behind");
+    assert_eq!(runs[0]["binding"]["account"], "other");
+    assert_eq!(runs[0]["binding"]["effort"], "high");
+    let doc = w.h.doc(TOPIC).await;
+    assert_eq!(doc["bindings"][1]["host"], "second");
+    let hosts: Vec<_> = doc["turns"].as_array().unwrap().iter().collect();
+    assert_eq!(hosts[0]["body"]["host"], PLAYED_HOST);
+    assert_eq!(hosts[1]["body"]["host"], "second");
+    running.stop().await.unwrap();
+    second.stop().await.unwrap();
+    w.check();
+}
