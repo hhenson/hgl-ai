@@ -227,7 +227,7 @@
       "maxLength": 128
     },
     "observed": {
-      "description": "Added (hgl-ai#7280): unit to what the agent found of it on this host, for a unit that the agent only observes: it gives it no order, installs nothing and keeps no prior version of it. A unit is here or in `units`, never in both; where both have it, a reader takes `units`. A unit whose version the agent cannot tell is left out. Absent from an agent that observes nothing or is older than this field, so absence does not say that a unit is not installed.",
+      "description": "Added (hgl-ai#7280): unit to what the agent found of it on this host, for a unit that the agent only observes: it gives it no order, installs nothing and keeps no prior version of it. A unit that the agent rolls is in `units` alone. One that was taken out of the agent's settings keeps a record in `units`, idle and without `installed`, and can be here too: a reader then takes its version from here. In every other case where both have it, also a `broken` record without `installed`, a reader takes `units`. A unit whose version the agent cannot tell is left out. Absent from an agent that observes nothing or is older than this field, so absence does not say that a unit is not installed.",
       "type": "object",
       "additionalProperties": {
         "type": "object",
