@@ -2,6 +2,7 @@
 mod gates;
 mod merged;
 mod newer;
+mod recovery;
 mod rolls;
 use super::{
     faulty::{Fault, Faulty},

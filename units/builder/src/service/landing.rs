@@ -2,6 +2,8 @@
 //! Join both halves by the landing's place. A closed task has no builds to wait for.
 //! The same row remembers a place held for unpushed work across a restart.
 use super::*;
+#[cfg(test)]
+thread_local! { pub(super) static ID_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
 pub(crate) const CLAIMS: &str = "doc.builder.artifact-owner.";
 pub(super) const WAKE: &str = "doc.builder.artifact-change";
@@ -903,7 +905,13 @@ impl Worker {
         r: &Value,
         rows: &[&Value],
     ) -> Result<Option<Replacement>> {
-        let find = |id: &str| rows.iter().copied().find(|v| v["id"] == id);
+        let find = |id: &str| {
+            rows.iter().copied().find(|v| {
+                #[cfg(test)]
+                ID_VISITS.set(ID_VISITS.get() + 1);
+                v["id"] == id
+            })
+        };
         // `fresh` marks the build that did the work, which can be a gate that `v` reused.
         let marked = |v: &Value| {
             [v["id"].as_str(), Some(work(v))]

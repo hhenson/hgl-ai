@@ -231,6 +231,18 @@ impl Hub for Faulty {
             _ => Err(away("watch", name)),
         }
     }
+    async fn doc_watch_all(&self, prefix: &str) -> Result<Revisions> {
+        match (self.pick)("watch_all", prefix, &Value::Null) {
+            Fault::No => self.hub.doc_watch_all(prefix).await,
+            Fault::Short => Ok(futures::stream::empty().boxed()),
+            Fault::Lost => Ok(futures::stream::once(std::future::ready(Err(away(
+                "watch_all",
+                prefix,
+            ))))
+            .boxed()),
+            _ => Err(away("watch_all", prefix)),
+        }
+    }
     /// The relay of a turn has none.
     async fn doc_hold(&self, prefix: &str) -> Result<hgl_ai_kit::Held> {
         if self.turn {
