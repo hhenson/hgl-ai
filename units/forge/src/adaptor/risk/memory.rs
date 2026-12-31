@@ -462,19 +462,25 @@ impl Memory {
             whole => whole,
         };
         rows.write(value, whole, most);
-        // Reasons contain only fixed text. Point to the actual label in
-        // the same document, even when several labels are outstanding.
+        // The fixed reason identifies the first label of this subject.
+        // Keep other subjects in their original order.
         if let Some((who, label)) = &self.missing
             && let Some(labels) = value["seen"]["labels"].as_array_mut()
-            && let Some(at) = labels.iter().position(|r| {
-                r["full_repo"] == who.full_repo
-                    && r["number"] == who.number
-                    && r["label"]
+        {
+            let mut own = labels
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r["full_repo"] == who.full_repo && r["number"] == who.number)
+                .map(|(at, _)| at);
+            if let Some(first) = own.next()
+                && let Some(at) = own.find(|&at| {
+                    labels[at]["label"]
                         .as_str()
                         .is_some_and(|s| s.eq_ignore_ascii_case(label))
-            })
-        {
-            labels.swap(0, at);
+                })
+            {
+                labels.swap(first, at);
+            }
         }
     }
 

@@ -319,6 +319,10 @@ async fn only_a_new_removal_between_name_reads_accounts_for_the_sighting() {
         let from = if removed_first { 243260 } else { 243259 };
         assert!(seen(&changed).contains(&(41, "tier-2".into(), Some(from))));
         rig.world(|w| {
+            // A different, accounted label sorts ahead of the missing one.
+            w.item(41)
+                .timeline
+                .push(event(243930, false, "other", LATER, dev()));
             let gone = event(243931, false, "wide:wait", LATER, dev());
             w.item(41).timeline.push(gone);
         });
