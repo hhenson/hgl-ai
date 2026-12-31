@@ -80,6 +80,8 @@ For an implementor, `roles.cargo_build_jobs.HOST` and `roles.rust_test_threads.H
 with the turn's one read of the rules at its start: a change holds from the next turn, and
 a turn that runs keeps what it has. Where the rules have no whole number from 1 to 256 for
 the host, or cannot be read, the host file's holds. `roles health` shows the host file's.
+`roles.author_cargo.HOST.REPO`, `true` or `false`, goes before the host file's `author_cargo`
+in the same way.
 
 | Setting | Default | Range | What it is |
 | --- | --- | --- | --- |
@@ -94,7 +96,7 @@ the host, or cannot be read, the host file's holds. `roles health` shows the hos
 | `checkout_git` | `5m` | 0 s to 1 h | for another Git process in the checkout to end, before the commit is given up; `0s` tries once |
 | `checkout_git_retry` | `2s` | 1 s to 60 s | between two tries of that commit |
 | `merge_main` | `true` | `true`, `false` | whether the role brings the task's branch up to date with `main` |
-| `author_cargo` | `{}` | a table: a repository's name, `true` or `false` | whether the authors of that repository compile in their own turns on this host; one that is not named does |
+| `author_cargo` | `{}` | a table: a repository's name, `true` or `false` | whether the authors of that repository compile in their own turns on this host, unless the rules have `roles.author_cargo.HOST.REPO`; one that neither names does |
 | `bundle_least` | `4` | 2 to 50, at most `bundle_most` | the smallest usual size of a bundle, in issues |
 | `bundle_most` | `8` | 2 to 50 | the largest size of a bundle, in issues |
 | `comment_bytes` | `65536` | 1024 to 8388608 | the bytes of a task's comments that one prompt has at most, and so of its reviews, and of their findings |
@@ -369,21 +371,22 @@ A build that did not run gives no note (`evt.builder.not_run`, note.build.v1), s
 The coordinator asks for it again a number of times, or not at all where the request is invalid, and then tells the controller.
 #7373 is to give the author the reason.
 
-`[roles] author_cargo` switches a repository of a host from compiling in the turn to these builds:
+The rule `roles.author_cargo.HOST.REPO` switches a repository of a host from compiling in the turn to these builds. Give them a place first (units/builder/docs/shares.md):
 
-```toml
-[roles]
-author_cargo = { hgl-ai = false }
+```sh
+hgl-ai rules set builder.test_slots.HOST.REPO N --reason TEXT
+hgl-ai rules set roles.author_cargo.HOST.REPO false --reason TEXT
 ```
 
-It is read once for each turn, for the prompt and the sandbox alike.
-Then the author gets no Cargo directories, and its prompt does not have the local checks below. Each implementor's prompt has `skills/build-and-test.md` where a builder has a place, and with a compiler in the turn it says that either way will do. Without a place it names the compiler of the turn alone, or neither: then the author still runs the checks that need no compiler, and says in Ready what it checked and what could not run.
-Set `builder.test_slots.HOST.REPO` of the rules first (units/builder/docs/shares.md).
+`true` switches it back, also where the host file has `false`. HOST is the binding's host.
+Without an entry for the host and the repository, or where the rules cannot be read, `[roles] author_cargo` of the host file holds, as in `author_cargo = { hgl-ai = false }`, and without that the author compiles.
+The turn reads the rules once, at its start, and has one answer for the prompt, the sandbox and `run-build`. A change holds from the next turn, with no restart, and a turn that runs keeps what it has.
+Where compiling is off, the author gets no Cargo directories, and its prompt does not have the local checks below. Each implementor's prompt has `skills/build-and-test.md` where a builder has a place, and with a compiler in the turn it says that either way will do. Without a place it names the compiler of the turn alone, or neither: then the author still runs the checks that need no compiler, and says in Ready what it checked and what could not run.
 Directories that a task has already stay until tree removes the task.
 
 ## Local checks before Ready
 
-This holds where `author_cargo` is on for the repository, as it is by default.
+This holds where `author_cargo` is on for the repository on the host, as it is by default.
 
 Before each Ready the implementor runs the changed crates' test programs,
 the project's list checks and the cases the issue names (#6517). It fixes

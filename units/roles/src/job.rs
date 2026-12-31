@@ -98,8 +98,8 @@ pub struct Job {
     /// of the rules has it. Not set where that failed.
     #[serde(skip)]
     pub places: std::cell::OnceCell<bool>,
-    /// Whether the author has Cargo directories, by the first look of the turn: its prompt and
-    /// its sandbox have to agree.
+    /// Whether the author has Cargo directories, by the first look of the turn: its prompt, its
+    /// sandbox and `run-build` have to agree.
     #[serde(skip)]
     cargo: std::cell::OnceCell<bool>,
     /// The groups of the installed `hgl-ai`, as the turn read them for its prompt.
@@ -210,8 +210,13 @@ impl Job {
     pub fn build_places(&self) -> Option<bool> {
         self.places.get().copied()
     }
+    /// The one answer of the turn, by the rules that it read at its start and then by the host
+    /// file. The first look comes after that read.
     pub fn author_cargo(&self, limits: &crate::limits::Limits) -> bool {
-        *self.cargo.get_or_init(|| limits.author_cargo(self.repo()))
+        *self.cargo.get_or_init(|| {
+            let figures = self.figures.get().unwrap_or(&Value::Null);
+            limits.author_cargo_on(figures, &self.binding.host, self.repo())
+        })
     }
     pub fn parse(v: &Value) -> Result<Self> {
         let mut j: Self = serde_json::from_value(v.clone()).context("invalid worker request")?;
