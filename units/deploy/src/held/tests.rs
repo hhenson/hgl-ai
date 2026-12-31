@@ -491,12 +491,13 @@ async fn an_order_waits_until_the_installed_versions_landing_can_be_read() {
     let running = farm.start().await;
     // The hub gives the build's record, and not the event that asked for it.
     farm.hub.reads("deploy", &no_landings());
-    for _ in 0..2 {
-        let p = farm.tick().await;
+    let waits = |p: Plan| {
         assert!(p.flight.is_none() && p.ways.is_empty());
         let why = &p.stalled["builder"];
         assert!(why.starts_with("cannot tell if "), "{why}");
-    }
+    };
+    waits(farm.tick().await);
+    waits(farm.tick().await);
     assert!(!farm.hub.refused_reads().is_empty());
     farm.hub.reads("deploy", &["evt.lander.>".into()]);
     let p = farm.tick().await;
