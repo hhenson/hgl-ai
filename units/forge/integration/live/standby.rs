@@ -42,15 +42,16 @@ fn issue() -> Value {
 }
 
 /// SIGTERM, as a service manager sends it.
-fn term(pid: u32) {
-    let pid = pid.try_into().unwrap();
-    // SAFETY: the caller has yet to see the end of this child, so the ID is its own.
+fn term(child: &Child) {
+    // None once it was waited for.
+    let pid = child.id().unwrap().try_into().unwrap();
+    // SAFETY: the child is not waited for yet, so the ID is its own.
     assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
 }
 
 /// The program ends without an error.
 async fn stop(mut child: Child) {
-    term(child.id().unwrap());
+    term(&child);
     let ended = child.wait().await.unwrap();
     assert!(ended.success(), "{ended:?}");
 }
@@ -103,10 +104,16 @@ async fn a_second_program_stands_by_and_takes_the_webhooks_once_the_first_one_en
     // The first one is stopped while it answers a webhook. It still does, and refuses a new
     // one at once. Only then the second one has the address.
     let mut log = BufReader::new(first.stderr.take().unwrap()).lines();
-    let pid = first.id().unwrap();
-    let ending = async {
-        asked.notified().await;
-        term(pid);
+    let mut answered = Box::pin(told(6));
+    let begun = async {
+        tokio::select! {
+            () = &mut answered => panic!("answered without the forge"),
+            () = asked.notified() => (),
+        }
+    };
+    beside(&mut first, begun).await;
+    term(&first);
+    let draining = async {
         loop {
             let line = log.next_line().await.unwrap();
             let line = line.expect("the program ended before it drained");
@@ -118,25 +125,15 @@ async fn a_second_program_stands_by_and_takes_the_webhooks_once_the_first_one_en
         let other = reqwest::Client::new();
         let refused = post(&other, &url, "issue_comment", comment(7), true).await;
         assert_eq!(refused, 503);
-        answer.notify_one();
     };
-    let story = async {
-        tokio::join!(told(6), ending);
-        assert_eq!(next(&mut events, "comment").await.body["comment"], 6);
-    };
-    let mut story = Box::pin(story);
-    let ended = tokio::select! {
-        biased;
-        () = &mut story => first.wait().await,
-        // Its answer can still be on the way here. Without one the story fails.
-        ended = first.wait() => {
-            assert!(ended.as_ref().unwrap().success(), "{ended:?}");
-            story.as_mut().await;
-            ended
-        }
-    };
-    drop(story);
-    assert!(ended.unwrap().success());
+    beside(&mut first, draining).await;
+    answer.notify_one();
+    // The end of the program ends this wait too.
+    answered.await;
+    assert!(first.wait().await.unwrap().success());
+    // Without this event the next one is the `up` of the second program, which fails here.
+    let told = beside(&mut second, next(&mut events, "comment")).await;
+    assert_eq!(told.body["comment"], 6);
     // It comes up again once it serves.
     up(&mut second, &mut events).await;
     beside(&mut second, commented(7, &mut events)).await;
