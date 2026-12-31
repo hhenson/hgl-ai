@@ -27,6 +27,9 @@ pub const SLOTS: [&str; 2] = ["a", "b"];
 pub const HANDS_OVER: [&str; 3] = ["bridge", "builder", "tester"];
 /// It hands nothing over, but ends the push in work before it releases its lease (hgl-ai#7337).
 const LANDER: &str = "lander";
+/// Seconds that systemd gives the lander's stop. It reads `[kit] stop_for` again at the signal,
+/// so this covers the most that the kit takes, 3600, then the lander's own 20 and some to end.
+const LANDER_STOP: u32 = 3660;
 /// It restarts by itself once its program is replaced, so it has a helper and no pair.
 pub const ALONE: &str = "deploy";
 /// Units without a service: each turn or call starts their program anew, by a launcher of the
@@ -507,9 +510,8 @@ impl Unit {
             let stop = within(limits.stop_seconds);
             more += &format!("KillMode=mixed\nTimeoutStopSec={stop}\n");
         } else if app == LANDER {
-            // Its running Git commands must not get the stop signal. It ends within systemd's
-            // own 90 s.
-            more += "KillMode=mixed\n";
+            // Its running Git commands must not get the stop signal.
+            more += &format!("KillMode=mixed\nTimeoutStopSec={LANDER_STOP}\n");
         }
         if crate::requests::WORKERS.contains(&app) {
             let cap = self.home.join(".local/bin/v3/bin/cap");
