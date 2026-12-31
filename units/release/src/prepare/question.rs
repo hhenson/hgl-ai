@@ -735,7 +735,9 @@ impl Preparer {
     async fn adopt(&self, held: &mut Held, stands: bool) -> Result<Decided> {
         let at = utc_stamp(self.now());
         let mut tag = json!({ "state": "done", "at": at });
-        if held.run.step(TAG).is_none() {
+        // One that the unit had begun and that lets it write no more counts as found too: the
+        // contract knows a run without a yes and without `approval` by that alone.
+        if held.run.step(TAG).is_none() || !stands {
             tag["found"] = json!(true);
             if withdraw_in_doc(&mut held.value, &at, "the tag is on GitHub already") {
                 remove_step(&mut held.value, QUESTION);

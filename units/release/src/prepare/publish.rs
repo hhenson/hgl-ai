@@ -64,6 +64,16 @@ enum Want {
     Again(u64),
 }
 
+/// Why nothing more is asked for a workflow: the limit of a refusal is past. It holds also where
+/// GitHub would take it now, or does not show the run.
+fn expired(f: &Awaited, now: Time) -> Option<String> {
+    let refused = f.refused.as_ref()?;
+    let (name, why) = (&f.workflow, &refused.why);
+    (now >= parse_stamp(&refused.until)?).then(|| {
+        format!("GitHub takes no start of the workflow {name}: {why} (tried until the limit)")
+    })
+}
+
 /// Put how the workflows of one step stand in the place of what was known of them.
 fn keep(waits: &mut Waits, step: &str, own: &[Awaited]) {
     waits.awaited.retain(|known| known.step != step);
@@ -159,11 +169,14 @@ impl Preparer {
         }
         let mut w = waits::of(self.hub.as_ref(), &held.run).await?;
         for f in w.waits.awaited.iter_mut().filter(|f| f.step == step) {
-            // Its run is looked for anew: the one that was known can be gone.
+            // What was seen of its run stays the least that counts: a list can be stale.
             *f = Awaited {
                 step: step.into(),
                 workflow: f.workflow.clone(),
                 since: utc_stamp(self.now()),
+                run: f.run,
+                attempt: f.attempt,
+                again: f.run.is_some(),
                 ..Awaited::default()
             };
         }
@@ -260,6 +273,9 @@ impl Preparer {
             let name = f.workflow.clone();
             let seen = publisher.run_of(repo, &name, event, tag, cut).await;
             let seen = seen.with_context(|| format!("the workflow {name} cannot be read"))?;
+            // That can have taken long.
+            let now = self.now();
+            let is_gone = f.again && seen.as_ref().is_none_or(|run| Some(run.id) < f.run);
             // A stale page has an earlier run, or an earlier attempt of this one.
             let seen = seen.filter(|run| (Some(run.id), run.attempt) >= (f.run, f.attempt));
             if std::mem::take(&mut f.passed) && seen.is_none() {
@@ -275,7 +291,7 @@ impl Preparer {
                     (f.attempt, f.refused) = (run.attempt, None);
                     f.since = utc_stamp(now);
                 }
-                f.url = Some(run.url.clone());
+                (f.url, f.again) = (Some(run.url.clone()), false);
             }
             let since = parse_stamp(&f.since).unwrap_or(now);
             let asked = f.asked.as_deref().and_then(parse_stamp);
@@ -283,12 +299,18 @@ impl Preparer {
             let shown = asked.map(|asked| asked + figures.start_wait);
             let shown = shown.filter(|shown| *shown > now);
             let over = seen.and_then(|run| run.over);
-            let is_missing = f.run.is_none();
+            let is_missing = f.run.is_none() || (starts && is_gone);
             let limit = match is_missing && !starts {
                 true => figures.start_wait,
                 false => run_limit,
             };
             let limit = whole_second_up(since + limit);
+            if !matches!(over, Some(Ok(())))
+                && let Some(why) = expired(f, now)
+            {
+                late.get_or_insert(why);
+                continue;
+            }
             let refused = f.refused.as_ref().and_then(|r| parse_stamp(&r.until));
             let page = f.url.as_deref().unwrap_or("GitHub shows no run of it");
             let mut wait = |want: Option<Want>| {
@@ -348,18 +370,6 @@ impl Preparer {
                 }
             }
         }
-        // Nothing is asked once the limit of a refusal is past, also where GitHub would take it now.
-        let expired = |(i, _): &(usize, Want)| {
-            let refused = own[*i].refused.as_ref()?;
-            let until = parse_stamp(&refused.until)?;
-            let (name, why) = (&own[*i].workflow, &refused.why);
-            (now >= until).then(|| {
-                format!(
-                    "GitHub takes no start of the workflow {name}: {why} (tried until the limit)"
-                )
-            })
-        };
-        let late = late.or_else(|| wants.iter().find_map(expired));
         keep(&mut w.waits, step, &own);
         w.save(hub).await?;
         if let Some(late) = late {
@@ -376,6 +386,11 @@ impl Preparer {
             return Ok(Looked::On);
         }
         for (i, want) in wants {
+            // The reads and the writes before it can have taken it past the limit.
+            let now = self.now();
+            if let Some(why) = expired(&own[i], now) {
+                return Err(Late(why).into());
+            }
             let before = own[i].clone();
             let f = &mut own[i];
             // Before it is asked: the answer can be lost, and it comes all the same.
@@ -400,6 +415,7 @@ impl Preparer {
             if let Err(e) = &asked
                 && !e.is::<Unanswered>()
             {
+                let now = self.now();
                 // The first refusal sets the limit, whatever is read well between two of them.
                 let until = before.refused.as_ref().and_then(|r| parse_stamp(&r.until));
                 let until = until.unwrap_or_else(|| whole_second_up(now + figures.retry_for));
@@ -425,7 +441,7 @@ impl Preparer {
             asked.with_context(|| format!("the workflow {name} {what}"))?;
             tracing::info!(%repo, workflow = %name, %tag, "asked of GitHub");
         }
-        earlier(&mut next, now + figures.watch_every);
+        earlier(&mut next, self.now() + figures.watch_every);
         if let Some(until) = until {
             earlier(&mut next, until);
         }

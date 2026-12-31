@@ -390,6 +390,8 @@ async fn a_tag_that_the_unit_had_only_begun_is_no_leave_to_write() {
         let run = case.after(1).await;
         assert_eq!(step(&run, "tag")["state"], "done", "{blocked}");
         assert_eq!(run.get("approval").is_none(), blocked);
+        // A run that only reads is known by that.
+        assert_eq!(step(&run, "tag").get("found").is_some(), blocked);
         assert_eq!(case.calls().is_empty(), blocked);
     }
 }
@@ -505,6 +507,47 @@ async fn a_refusal_to_run_failed_jobs_again_comes_to_its_limit() {
     let run = case.after(1).await;
     assert_eq!(step(&run, "workflow")["state"], "done");
     assert_eq!(case.calls(), [case.tagged(), "rerun 1".into()]);
+}
+
+/// A look can last. What GitHub refuses counts from when it did, and nothing is asked past the limit.
+#[tokio::test]
+async fn a_slow_look_asks_nothing_past_the_limit_of_a_refusal() {
+    let case = Case::new("none").await;
+    case.bench.settings(&settings("retry_for = \"3m\"", "none"));
+    case.look().await;
+    let slow = || Some((case.bench.clock.clone(), Duration::minutes(5)));
+    case.out(|out| {
+        (out.runs[0].ends, out.refuses) = (Some("failure"), Some("no more today"));
+        out.slow = slow();
+    });
+    case.after(1).await;
+    assert!(case.after(2).await.get("stop").is_none());
+    // It begins before the limit and is over after it.
+    case.out(|out| (out.refuses, out.slow) = (None, slow()));
+    let run = case.look().await;
+    assert!(why(&run).contains("no more today"), "{}", why(&run));
+    assert_eq!(case.calls(), [case.tagged()]);
+}
+
+/// GitHub refused to run the failed jobs again, and then does not show the run.
+#[tokio::test]
+async fn a_refused_run_that_is_gone_stops_at_the_limit_of_the_refusal() {
+    let case = Case::new("none").await;
+    case.bench.settings(&settings("retry_for = \"3m\"", "none"));
+    case.look().await;
+    case.out(|out| {
+        (out.runs[0].ends, out.refuses) = (Some("failure"), Some("no more today"));
+    });
+    case.after(1).await;
+    case.out(|out| out.runs.clear());
+    for _ in 0..2 {
+        case.bench.clock.advance(Duration::minutes(1));
+        let next = case.bench.publisher().advance_all().await;
+        assert!(next > case.bench.now());
+    }
+    assert!(case.look().await.get("stop").is_none());
+    let run = case.after(1).await;
+    assert!(why(&run).contains("no more today"), "{}", why(&run));
 }
 
 /// The first look after `again` cannot read GitHub. The new tries are not lost by that.
@@ -687,6 +730,44 @@ async fn the_plugin_has_its_dry_run_before_its_release_page() {
         "https://pages.example/runs/2"
     );
     assert_eq!(calls(), made);
+}
+
+/// After `again` GitHub shows an older attempt, which passed. It is no pass of the newer one. Where
+/// the run is gone, another is started.
+#[tokio::test]
+async fn again_takes_no_older_attempt_and_starts_anew_where_the_run_is_gone() {
+    let (bench, _) = plugin(Some("none")).await;
+    let out = |with: &mut dyn FnMut(&mut Out)| bench.world.out(PLUGIN, with);
+    let calls = || bench.world.out(PLUGIN, |out| out.calls.clone());
+    let after = async || {
+        bench.clock.advance(Duration::minutes(1));
+        look(&bench, PLUGIN).await
+    };
+    out(&mut |out| out.ends = vec!["failure"; 2]);
+    for _ in 0..2 {
+        after().await;
+    }
+    assert_eq!(after().await["stop"]["step"], "rehearsal");
+    let start = format!("start {MARKET}");
+    let made = [start.clone(), "rerun 1".to_owned()];
+    assert_eq!(calls(), made);
+
+    out(&mut |out| (out.runs[0].attempt, out.runs[0].ends) = (1, Some("success")));
+    acts(&bench, PLUGIN, Act::Again).await;
+    for _ in 0..2 {
+        let run = after().await;
+        assert_eq!(step(&run, "rehearsal")["state"], "open");
+        assert!(!has(&run, "github-release"));
+    }
+    assert_eq!(calls(), made);
+
+    out(&mut |out| out.runs[0].tag = "gone".into());
+    out(&mut |out| out.ends = vec!["success"]);
+    after().await;
+    assert_eq!(calls(), [&made[..], std::slice::from_ref(&start)].concat());
+    let run = after().await;
+    assert_eq!(step(&run, "rehearsal")["state"], "done");
+    assert_eq!(step(&run, "github-release")["state"], "done");
 }
 
 #[tokio::test]

@@ -698,15 +698,23 @@ async fn a_run_on_a_tag_is_not_one_of_a_branch_with_its_name() {
         kept("1.0", new, 10),
         before.clone(),
     ]);
+    // An older run that is the tag's own does not take the place of one that can be too.
+    let older = row(1, "@refs/tags/1.0", "push", "1.0", &main);
     for (minute, is_its) in [(5, true), (10, false), (15, false), (20, false), (25, true)] {
-        w.hub.state().run_rows = Some(vec![made(minute)]);
-        assert_eq!(look().await.unwrap().is_some(), is_its, "{minute}");
+        w.hub.state().run_rows = Some(vec![older.clone(), made(minute)]);
+        match look().await {
+            Ok(run) => assert!(is_its && run.unwrap().id == 7, "{minute}"),
+            Err(e) => assert!(
+                !is_its && e.to_string().contains("delete it"),
+                "{minute}: {e}"
+            ),
+        }
     }
     w.hub.state().run_rows = Some(vec![made(15)]);
     // It was made anew and taken away again in one second, in whatever order that is shown.
     for (a, b) in [(gone, new), (new, gone)] {
         on_record(vec![kept("1.0", a, 20), kept("1.0", b, 20), before.clone()]);
-        assert_eq!(look().await.unwrap(), None);
+        assert!(look().await.is_err());
     }
     // Another branch says nothing of it, and shows that the record goes back far enough.
     on_record(vec![kept("main", "push", 20), before.clone()]);
@@ -721,6 +729,8 @@ async fn a_run_on_a_tag_is_not_one_of_a_branch_with_its_name() {
             kept("main", "push", 20),
             before.clone(),
         ],
+        // Also where that comes after what would have been enough.
+        vec![before.clone(), kept("1.0", gone, 20)],
         vec![json!({ "ref": "refs/heads/1.0" }), before.clone()],
     ] {
         on_record(record.clone());

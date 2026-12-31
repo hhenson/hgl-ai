@@ -720,6 +720,8 @@ async fn setting_changed_to_owner_before_tag_asks_and_after_tag_does_not() {
         let kept = if tag_state == "done" { "none" } else { "" };
         let approval = run["approval"].as_str().unwrap_or_default();
         assert_eq!(approval, kept, "{tag_state}");
+        let found = step(&run, "tag")["found"].as_bool();
+        assert_eq!(found, (tag_state == "open").then_some(true));
         assert!(case.questions().is_empty(), "{tag_state}");
     }
 }

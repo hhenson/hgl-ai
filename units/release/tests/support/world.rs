@@ -160,6 +160,8 @@ pub struct Out {
     pub refuses: Option<&'static str>,
     /// The answer to the next change is lost, though it is done.
     pub loses: bool,
+    /// The next look at a workflow takes so long.
+    pub slow: Option<(ScriptedClock, Duration)>,
     /// The next start, or the next run of failed jobs, is taken and nothing comes of it.
     pub drops: bool,
 }
@@ -747,6 +749,9 @@ impl Publisher for World {
         tag: &str,
         commit: &str,
     ) -> anyhow::Result<Option<WorkflowRun>> {
+        if let Some((clock, by)) = self.out(repo, |out| out.slow.take()) {
+            clock.advance(by);
+        }
         self.of(repo, |r| {
             let mut all = r.out.runs.iter().enumerate();
             let its = |(_, run): &(usize, &OnTag)| {

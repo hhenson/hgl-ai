@@ -313,7 +313,8 @@ asks nothing more. The recheck is made again right before the tag.
   there is such a branch none counts and none is started, and the reason says to take it away. Once
   it is gone, a run counts only if it names the tag's whole ref, if a release page started it, or
   if GitHub's record of the repository goes back beyond the run and has no such branch then. Where
-  that cannot be told, none counts, and the run stops with the reason.
+  that cannot be told, none counts, and the run stops with the reason. If such a run was the
+  branch's, delete it on GitHub, and `again` goes on.
 - **Its failed jobs run again** by themselves, `reruns` times. After that the run stops. `again`
   gives it a new limit and as many new tries. If GitHub refuses to, it is asked again for
   `retry_for` from the first refusal, and not after that. A wish that GitHub does not show within

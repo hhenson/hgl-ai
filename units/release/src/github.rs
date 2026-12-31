@@ -193,16 +193,17 @@ pub struct Run {
     pub created_at: Option<Time>,
 }
 
-/// Whether a branch that is not there now was there when a run was made, by all that GitHub has
-/// recorded of it from then on. It can only be gone if something ended it since. So with nothing on
-/// record it was not there, and else only if the first that came after was its creation. Times are
-/// of whole seconds, so nothing is read from the order within one, or from the run's own.
-fn had_branch(since: &[(Time, String)], made: Time) -> bool {
+/// Whether it is sure that a branch, which is not there now, was not there when a run was made: by
+/// all that GitHub has recorded of it from then on. It can only be gone if something ended it since.
+/// So with nothing on record it was not there, and else only if the first that came after was its
+/// creation. Times are of whole seconds, so nothing is read from the order within one, or from the
+/// run's own.
+fn had_no_branch(since: &[(Time, String)], made: Time) -> bool {
     let Some(first) = since.iter().map(|(at, _)| *at).min() else {
-        return false;
+        return true;
     };
     let mut firsts = since.iter().filter(|(at, _)| *at == first);
-    first == made || !firsts.all(|(_, kind)| kind == "branch_creation")
+    first != made && firsts.all(|(_, kind)| kind == "branch_creation")
 }
 
 impl Run {
@@ -955,6 +956,8 @@ impl Session<'_> {
         let mut pages = self.pages(&[what], &[("direction", "desc")])?;
         let (mut found, mut last): (Vec<_>, Option<Time>) = (Vec::new(), None);
         while let Some(reply) = self.next(&mut pages, what).await? {
+            // The whole page is looked at before any of it counts.
+            let mut page = Vec::new();
             for entry in entries(&reply, what, None)? {
                 let at = entry["timestamp"].as_str().map(str::parse::<Time>);
                 let kind = entry["activity_type"].as_str();
@@ -966,11 +969,14 @@ impl Session<'_> {
                     "GitHub's {what} is not in the order of its times"
                 );
                 last = Some(at);
+                page.push((at, kind.to_owned(), of == branch));
+            }
+            for (at, kind, is_its) in page {
                 if at < from {
                     return Ok(found);
                 }
-                if of == branch {
-                    found.push((at, kind.to_owned()));
+                if is_its {
+                    found.push((at, kind));
                 }
             }
         }
@@ -1228,17 +1234,22 @@ impl Publisher for Client {
         for run in runs {
             let is_its = match run.is_of_tag(tag) {
                 Some(is_its) => is_its,
-                // A branch that is gone can have made it.
+                // A branch that is gone can have made it, and so can the tag. To pass over it could
+                // bring back an older run in the place of the tag's newest.
                 None => {
                     let made = run.created_at;
                     let made = made.context("GitHub gave a run without its time")?;
                     let read = self.step(repo, Step::Read).await?;
                     let since = read.activity(&format!("refs/heads/{tag}"), made).await;
-                    let since = since.with_context(|| {
-                        let page = line(&run.html_url);
-                        format!("whether {page} is of the tag {tag} cannot be told")
-                    })?;
-                    !had_branch(&since, made)
+                    let page = line(&run.html_url);
+                    let unsure = format!("whether {page} is of the tag {tag} cannot be told");
+                    let since = since.with_context(|| unsure.clone())?;
+                    ensure!(
+                        had_no_branch(&since, made),
+                        "{unsure}: a branch had that name then. If the run is the branch's, delete \
+                         it on GitHub"
+                    );
+                    true
                 }
             };
             if is_its {

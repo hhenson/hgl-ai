@@ -185,6 +185,10 @@ pub struct Awaited {
     pub run: Option<u64>,
     #[serde(default)]
     pub attempt: u64,
+    /// `again` came, and no run was taken since. The one above only says which are older. If it is
+    /// gone, the unit can start another.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub again: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
     /// How often the unit had its failed jobs run again, since `again` if there was one.
