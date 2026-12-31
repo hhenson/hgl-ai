@@ -37,6 +37,8 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
   family even when the head stays put (#2658). A deputy's turn is no evidence,
   and a chain that names the deputy as a writer is refused (#3957). Match starts with unique
   ends and verify named predecessors separately from the Git chain.
+  A turn that ended where it started, at a commit of main, wrote nothing and
+  breaks no chain, but its seat and family still count (#7309).
   An applied coordinator override for this task, PR and head can set aside
   one detached writer line by its exact tip. Its seats and families still
   count. A carried root on that line cannot prove the reviewed line's root.

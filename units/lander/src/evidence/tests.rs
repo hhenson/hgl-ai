@@ -43,6 +43,7 @@ mod objection;
 mod refused;
 mod replay;
 mod revocation;
+mod stationary;
 
 fn review(seq: u64, final_stage: bool, main: &str) -> Message {
     let mut m = evt!("roles/evt.roles.receipt.v2.examples/ok/findings", seq);
