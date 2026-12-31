@@ -238,6 +238,17 @@ mod tests {
     }
 
     #[test]
+    fn progress_rate_follows_valid_host_edits() {
+        let (dir, path, followed) = setup();
+        assert_eq!(followed.read().figures.progress_per_minute, 4);
+        for (rate, in_force) in [(12, 12), (0, 12), (2, 2)] {
+            let body = format!("progress_per_minute = {rate}\n");
+            std::fs::write(&path, host_toml(dir.path(), &body)).unwrap();
+            assert_eq!(followed.read().figures.progress_per_minute, in_force);
+        }
+    }
+
+    #[test]
     fn parse_error_refusal_omits_raw_file_text() {
         let (_dir, path, followed) = setup();
         for text in [

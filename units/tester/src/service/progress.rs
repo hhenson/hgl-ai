@@ -1,4 +1,6 @@
 use super::*;
+use std::{collections::VecDeque, time::Duration};
+use tokio::{sync::watch, time::Instant};
 
 /// Dropping preparation interrupts hub retries. A blocking local copy keeps
 /// its progress sender until it stops using the files that cleanup removes.
@@ -58,6 +60,157 @@ pub(super) struct Change {
     pub failed: u64,
     pub left: u64,
     pub suite: Option<String>,
+}
+
+/// Keep every boundary in order, with room for one trailing ordinary update.
+pub(super) type Changes = Mutex<VecDeque<(Change, bool)>>;
+
+pub(super) fn enqueue(send: &watch::Sender<Changes>, change: Change, immediate: bool) {
+    send.send_modify(|queue| {
+        let queue = queue.get_mut().unwrap();
+        if queue.back().is_some_and(|(_, immediate)| !immediate) {
+            queue.pop_back();
+        }
+        queue.push_back((change, immediate));
+    });
+}
+
+async fn next_change(
+    queued: &mut watch::Receiver<Changes>,
+    last: Option<Instant>,
+    rate: impl Fn() -> u32,
+) -> Option<Change> {
+    loop {
+        let due = last.map(|last| {
+            last + Duration::from_nanos(60_000_000_000_u64.div_ceil(u64::from(rate())))
+        });
+        let wait = {
+            let state = queued.borrow_and_update();
+            let mut queue = state.lock().unwrap();
+            match (queue.front(), due) {
+                (Some((_, false)), Some(due)) if due > Instant::now() => Some(due),
+                (Some(_), _) => return queue.pop_front().map(|(change, _)| change),
+                (None, _) => None,
+            }
+        };
+        tokio::select! {
+            biased;
+            updated = queued.changed() => {
+                if updated.is_err() {
+                    return None;
+                }
+            }
+            () = async {
+                match wait {
+                    Some(due) => tokio::time::sleep_until(due).await,
+                    None => std::future::pending().await,
+                }
+            } => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod cadence {
+    use super::*;
+    use std::cell::Cell;
+
+    #[tokio::test(start_paused = true)]
+    async fn ordinary_progress_folds_and_follows_the_live_rate() {
+        let (send, mut queued) = watch::channel(Changes::default());
+        let rate = Cell::new(crate::config::Figures::default().progress_per_minute);
+        assert_eq!(rate.get(), 4);
+        let update = |passed, immediate| {
+            enqueue(
+                &send,
+                Change {
+                    passed,
+                    failed: 0,
+                    left: 1,
+                    suite: None,
+                },
+                immediate,
+            );
+        };
+        update(1, true);
+        assert_eq!(
+            next_change(&mut queued, None, || rate.get())
+                .await
+                .unwrap()
+                .passed,
+            1
+        );
+        {
+            let last = Some(Instant::now());
+            update(2, false);
+            let pending = next_change(&mut queued, last, || rate.get());
+            tokio::pin!(pending);
+            assert!(futures::poll!(&mut pending).is_pending());
+            tokio::time::advance(Duration::from_secs(14)).await;
+            update(3, false);
+            assert!(futures::poll!(&mut pending).is_pending());
+            tokio::time::advance(Duration::from_secs(1)).await;
+            assert_eq!(pending.await.unwrap().passed, 3);
+        }
+
+        let last = Some(Instant::now());
+        update(4, false);
+        let pending = next_change(&mut queued, last, || rate.get());
+        tokio::pin!(pending);
+        assert!(futures::poll!(&mut pending).is_pending());
+        rate.set(12);
+        tokio::time::advance(Duration::from_secs(5)).await;
+        update(5, false);
+        let std::task::Poll::Ready(Some(change)) = futures::poll!(&mut pending) else {
+            panic!("the new rate should make the latest update eligible");
+        };
+        assert_eq!(change.passed, 5);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn suite_changes_and_final_counts_replace_pending_ordinary_progress() {
+        let (send, mut queued) = watch::channel(Changes::default());
+        let update = |passed, left, suite: Option<&str>, immediate| {
+            enqueue(
+                &send,
+                Change {
+                    passed,
+                    failed: 0,
+                    left,
+                    suite: suite.map(str::to_owned),
+                },
+                immediate,
+            );
+        };
+        update(1, 2, Some("first"), true);
+        assert_eq!(
+            next_change(&mut queued, None, || 4)
+                .await
+                .unwrap()
+                .suite
+                .as_deref(),
+            Some("first")
+        );
+
+        let now = Instant::now();
+        update(2, 2, Some("first"), false);
+        update(3, 1, Some("second"), true);
+        update(4, 1, Some("second"), false);
+        update(5, 0, None, true);
+        drop(send);
+        let step = next_change(&mut queued, Some(now), || 4).await.unwrap();
+        assert_eq!(
+            (step.passed, step.left, step.suite.as_deref()),
+            (3, 1, Some("second"))
+        );
+        let final_state = next_change(&mut queued, Some(now), || 4).await.unwrap();
+        assert_eq!(
+            (final_state.passed, final_state.left, final_state.suite),
+            (5, 0, None)
+        );
+        assert_eq!(Instant::now(), now);
+        assert!(next_change(&mut queued, Some(now), || 4).await.is_none());
+    }
 }
 
 /// The rows of a run that goes on, as its record states them.
@@ -242,7 +395,7 @@ impl Worker {
         job: lane::Prepared,
         cancel: Cancel,
     ) -> Result<Summary> {
-        let (send, queued) = tokio::sync::mpsc::unbounded_channel();
+        let (send, queued) = watch::channel(Changes::default());
         let (over, stop) = tokio::sync::watch::channel(false);
         let id = field(r, "id")?;
         let record = h.clone();
@@ -294,16 +447,23 @@ impl Worker {
                     changes.push(now.first().cloned());
                 }
                 stated = left;
-                for suite in changes {
-                    first = false;
-                    // Only an end or a closure stops the program.
-                    let _ = send.send(Change {
-                        passed: s.tests.passed,
-                        failed: s.tests.failed,
-                        left,
-                        suite,
-                    });
+                let immediate = !changes.is_empty();
+                if !immediate {
+                    changes.push(now.first().cloned());
                 }
+                for suite in changes {
+                    enqueue(
+                        &send,
+                        Change {
+                            passed: s.tests.passed,
+                            failed: s.tests.failed,
+                            left,
+                            suite,
+                        },
+                        immediate,
+                    );
+                }
+                first = false;
                 running = now;
             };
             let d = crate::driver::drive(
@@ -324,6 +484,16 @@ impl Worker {
                 }
                 bail!("test supervision failed");
             }
+            enqueue(
+                &send,
+                Change {
+                    passed: d.summary.tests.passed,
+                    failed: d.summary.tests.failed,
+                    left: 0,
+                    suite: None,
+                },
+                true,
+            );
             if let Err(e) = crate::store::write_final(&job.opts.log_dir, &d.summary) {
                 // A local storage failure must not replace a completed outcome
                 // while the hub can still accept it.
@@ -351,7 +521,7 @@ impl Worker {
 pub(super) async fn tell(
     h: Bus,
     r: Value,
-    mut queued: tokio::sync::mpsc::UnboundedReceiver<Change>,
+    mut queued: watch::Receiver<Changes>,
     over: tokio::sync::watch::Receiver<bool>,
     lane: Arc<Lane>,
 ) {
@@ -368,7 +538,10 @@ pub(super) async fn tell(
     };
     let send_all = async {
         let mut seq = 0;
-        while let Some(change) = queued.recv().await {
+        let mut last = None;
+        while let Some(change) =
+            next_change(&mut queued, last, || lane.figures().progress_per_minute).await
+        {
             let draft = publish::progress(&r, seq, &change);
             seq += 1;
             let send = || async {
@@ -390,6 +563,7 @@ pub(super) async fn tell(
                 Some(sent) => sent,
                 None => send().await,
             };
+            last = Some(Instant::now());
             if matches!(sent, Ok(false)) {
                 return;
             }

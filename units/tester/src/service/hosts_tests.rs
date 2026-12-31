@@ -1812,8 +1812,8 @@ async fn old_progress_cannot_flush_or_deduplicate_progress_after_transfer() {
     let first = publish::progress(&old, 0, &change);
     let second = publish::progress(&new, 0, &change);
     assert_ne!(first.id, second.id);
-    let (send, queued) = tokio::sync::mpsc::unbounded_channel();
-    assert!(send.send(change).is_ok());
+    let (send, queued) = tokio::sync::watch::channel(progress::Changes::default());
+    progress::enqueue(&send, change, true);
     drop(send);
     let (_over, stop) = tokio::sync::watch::channel(true);
     progress::tell(h, old, queued, stop, tester.jobs.lane.clone()).await;
