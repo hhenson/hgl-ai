@@ -5,6 +5,7 @@ use std::io;
 /// The soft and hard `RLIMIT_NOFILE` values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
+    // new-copy: exception: hgl-ai#7637 migrates bridge to the kit in a separate change.
     pub soft: libc::rlim_t,
     pub hard: libc::rlim_t,
 }
