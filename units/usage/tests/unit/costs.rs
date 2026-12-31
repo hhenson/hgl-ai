@@ -1713,3 +1713,22 @@ async fn real_bridge_review_turn_without_about_scopes_to_reviewed_pr() {
         assert_eq!(turns41[0]["output_tokens"], 150, "{mode}");
     }
 }
+
+#[tokio::test]
+async fn settled_restart_skips_unchanged_private_pr_state() {
+    let b = bench();
+    let opened = example("forge/evt.forge.pr.v1.examples/ok/opened.json");
+    let a = about("demo", Some(12), Some(40), Some(HEAD_1));
+    b.give(
+        "forge",
+        "20261219T120000Z",
+        event("evt.forge.pr", 1, "open-40", a, opened),
+    )
+    .await;
+    let key = "doc.usage.cost-pr.demo.40";
+    assert!(b.ctx.hub.doc_get(key).await.unwrap().is_some());
+    cost::settle_pending(b.ctx.hub.as_ref()).await.unwrap();
+    let hub = super::fail_read(&b.ctx, key);
+    cost::settle_pending(hub.as_ref()).await.unwrap();
+    assert!(hub.fail_get.lock().unwrap().is_some());
+}

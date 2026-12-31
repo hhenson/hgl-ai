@@ -542,3 +542,27 @@ async fn replay_and_restart_never_emit_duplicate_spent_events() {
 
     assert_eq!(b.spent_events().len(), 1);
 }
+
+#[tokio::test]
+async fn a_new_refusal_and_its_replay_need_no_stream_wide_id_lookup() {
+    let b = bench();
+    b.account(
+        "acct-1",
+        "host-a",
+        account_reading("host-a", "claude-a", "5e1f0c2a9b77", None),
+    )
+    .await;
+    let msg = b
+        .publish(
+            "evt.bridge.turn",
+            2,
+            "turn-1",
+            "host-a",
+            spent_worker_turn(Some("claude-a")),
+        )
+        .await;
+    let hub = super::fail_read(&b.ctx, "fetch");
+    assert!(spent::publish_if_spent(hub.as_ref(), &msg).await.unwrap());
+    assert!(!spent::publish_if_spent(hub.as_ref(), &msg).await.unwrap());
+    assert_eq!(b.spent_events().len(), 1);
+}

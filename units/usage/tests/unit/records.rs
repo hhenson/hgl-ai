@@ -1922,3 +1922,82 @@ async fn late_binding_without_run_and_bound_only_reopen_advance_folded() {
     assert_eq!(model["folded"], after["folded"]);
     assert_eq!(model["by"], json!([]));
 }
+
+#[tokio::test]
+async fn token_updates_reuse_an_unchanged_completed_leaf() {
+    let b = bench();
+    let done = Worker {
+        host: "host-a",
+        role: "pin",
+        repo: "demo",
+        issue: 41,
+        binding: 1,
+    };
+    let active = Worker {
+        role: "impl",
+        issue: 12,
+        ..done
+    };
+    b.give(Send {
+        sender: "bridge.host-a",
+        kind: "evt.bridge.seat",
+        v: 1,
+        id: "done-seat",
+        stamp: "20261220T100000Z",
+        about: None,
+        body: bound(&done, None, None),
+    })
+    .await;
+    for (id, body) in [
+        ("label", issue_labelled(41, &["complexity:simple"])),
+        ("close", issue_closed(41)),
+    ] {
+        b.give(Send {
+            sender: "forge",
+            kind: "evt.forge.issue",
+            v: 1,
+            id,
+            stamp: "20261220T101000Z",
+            about: about_repo("demo"),
+            body,
+        })
+        .await;
+    }
+    let leaves = b
+        .ctx
+        .hub
+        .doc_keys("doc.usage.record-hleaf.host-a.")
+        .await
+        .unwrap();
+    let [completed] = leaves.as_slice() else {
+        panic!("expected one completed leaf: {leaves:?}")
+    };
+    b.give(Send {
+        sender: "bridge.host-a",
+        kind: "evt.bridge.seat",
+        v: 1,
+        id: "active-seat",
+        stamp: "20261220T101500Z",
+        about: None,
+        body: bound(&active, Some("claude-a"), Some("model-a")),
+    })
+    .await;
+    let run = |id| Send {
+        sender: "bridge.host-a",
+        kind: "evt.roles.run",
+        v: 2,
+        id,
+        stamp: "20261220T102000Z",
+        about: None,
+        body: task_run(&active, json!(100), json!(5)),
+    };
+    b.give(run("warm")).await;
+    let gate = b.bus.gate(&format!("get:{completed}"));
+    tokio::select! {
+        () = gate.reached() => panic!("reread the completed leaf"),
+        _ = b.give(run("more")) => {}
+    }
+    let host = b.host_doc("doc.usage.host.host-a").await.unwrap();
+    assert_eq!(host["by"][0]["tasks"][0]["task"]["issue"], 41);
+    assert_eq!(host["cost"]["input_tokens"], 200);
+}

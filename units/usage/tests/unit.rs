@@ -3396,3 +3396,70 @@ fn show_names_what_is_spent_and_the_way_past_it() {
     );
     assert!(shown.contains(&command), "{shown}");
 }
+
+fn fail_read(ctx: &hgl_ai_kit::Ctx, key: &str) -> Arc<FaultHub> {
+    Arc::new(FaultHub {
+        inner: ctx.hub.clone(),
+        fail_get: std::sync::Mutex::new(Some(key.into())),
+        lose_create_ack: std::sync::Mutex::new(None),
+        lose_update_ack: std::sync::Mutex::new(None),
+    })
+}
+
+#[tokio::test]
+async fn failed_journal_read_defers_the_same_request_and_releases_the_writer() {
+    let (bus, hub, svc, mut ctx) = fixture();
+    let r = reading("host-a", "rewrite", "20261218T160000Z");
+    give(&bus, &svc, &ctx, &r, "initial").await;
+    let (req, ov) = rewrite_req("defer", "codex", &r.account, 5.0, "20261218T200000Z");
+    let key = rewrite_doc_name(&req.env.id);
+    let fault = fail_read(&ctx, &key);
+    ctx.hub = fault.clone();
+    // A single failed read suffices to detect a retry inside the handler.
+    assert!(svc.way_or_later(&ctx, &req, &ov).await.is_none());
+    assert!(hub.doc_get(&key).await.unwrap().is_none());
+    let mut other = reading("host-b", "other", "20261218T161000Z");
+    other.login = "codex-b".into();
+    give(&bus, &svc, &ctx, &other, "other-reading").await;
+
+    let target = usage_doc_name(r.runtime, &r.account);
+    *fault.lose_update_ack.lock().unwrap() = Some(target.clone());
+    assert!(svc.way_or_later(&ctx, &req, &ov).await.is_none());
+    let written = hub.doc_get(&target).await.unwrap().unwrap();
+    assert_eq!(
+        hub.doc_get(&key).await.unwrap().unwrap().value["state"],
+        "pending"
+    );
+    *fault.fail_get.lock().unwrap() = Some(key.clone());
+    assert!(svc.way_or_later(&ctx, &req, &ov).await.is_none());
+    assert!(matches!(
+        svc.way_or_later(&ctx, &req, &ov).await,
+        Some(hgl_ai_kit::WayOutcome::Done(_))
+    ));
+    assert_eq!(
+        hub.doc_get(&target).await.unwrap().unwrap().revision,
+        written.revision
+    );
+    assert_eq!(
+        hub.doc_get(&key).await.unwrap().unwrap().value["state"],
+        "done"
+    );
+}
+
+#[tokio::test]
+async fn a_reading_skips_another_accounts_finished_rewrite() {
+    let (bus, _, svc, mut ctx) = fixture();
+    let r = reading("host-a", "rewritten", "20261218T160000Z");
+    give(&bus, &svc, &ctx, &r, "initial").await;
+    let (req, ov) = rewrite_req("finished", "codex", &r.account, 5.0, "20261218T200000Z");
+    assert!(matches!(
+        svc.way_or_later(&ctx, &req, &ov).await,
+        Some(hgl_ai_kit::WayOutcome::Done(_))
+    ));
+    let fault = fail_read(&ctx, &rewrite_doc_name(&req.env.id));
+    ctx.hub = fault.clone();
+    let mut other = reading("host-b", "other", "20261218T161000Z");
+    other.login = "codex-b".into();
+    give(&bus, &svc, &ctx, &other, "other-reading").await;
+    assert!(fault.fail_get.lock().unwrap().is_some());
+}
