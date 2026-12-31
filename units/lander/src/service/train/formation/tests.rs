@@ -96,6 +96,7 @@ pub(in crate::service::train) fn gated(
         platforms: tip.platforms.clone(),
         search: None,
         restart: None,
+        sent: None,
     };
     Ok((train, tip, gate))
 }
@@ -137,6 +138,7 @@ async fn single_gate(tip: &Tip, admission: Admission, tree: &Tree) -> Result<()>
         platforms: Vec::new(),
         search: None,
         restart: None,
+        sent: None,
     };
     let unit = &gate.members[0].targets[0].unit;
     let file = format!("units/{unit}/tests.toml");
@@ -502,6 +504,7 @@ async fn even_a_root_only_member_in_a_unit_repository_requires_full_coverage() -
         platforms: tip.platforms.clone(),
         search: None,
         restart: None,
+        sent: None,
     };
     let (_, jobs) = tip
         .unit_plan(&gate, async |_| Ok(vec![Some(String::new())]))
