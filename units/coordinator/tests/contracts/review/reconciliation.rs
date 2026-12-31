@@ -562,10 +562,9 @@ async fn contradictory_snapshot_after_return_requires_another_push() {
     }
 }
 
-#[tokio::test]
-async fn an_open_and_old_supplement_cannot_reestablish_an_interrupted_visit() {
-    let (_p, ctx, _a) = joined().await;
-    for event in [
+/// The head goes to `NEXT` and comes back, and is Ready again at 13.
+pub(super) fn returned() -> [Message; 7] {
+    [
         bound_push(7, HEAD, 71),
         read_a(8),
         bound_push(9, NEXT, 72),
@@ -573,10 +572,21 @@ async fn an_open_and_old_supplement_cannot_reestablish_an_interrupted_visit() {
         read_a(11),
         tier_two(12, HEAD),
         ready(13, HEAD, None),
-    ] {
-        play(&ctx, &event).await;
+    ]
+}
+
+/// Play the events of [`returned`], up to the candidate that they make.
+pub(super) async fn play_returned(ctx: &Ctx, events: &[Message; 7]) {
+    for event in events {
+        play(ctx, event).await;
     }
-    assert_eq!(one(&ctx).await.choice.unwrap().ready_at, 13);
+    assert_eq!(one(ctx).await.choice.unwrap().ready_at, 13);
+}
+
+#[tokio::test]
+async fn an_open_and_old_supplement_cannot_reestablish_an_interrupted_visit() {
+    let (_p, ctx, _a) = joined().await;
+    play_returned(&ctx, &returned()).await;
     for event in [
         pr(14, "read", NEXT, Some(12)),
         pr(15, "opened-with-files", HEAD, Some(12)),
