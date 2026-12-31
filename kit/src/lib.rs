@@ -32,6 +32,7 @@ pub mod settings;
 #[cfg(target_os = "linux")]
 pub mod slice_record;
 pub mod testing;
+pub mod tuning;
 pub mod way;
 #[cfg(windows)]
 pub mod windows;

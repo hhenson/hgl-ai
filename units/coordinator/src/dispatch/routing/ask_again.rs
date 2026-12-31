@@ -475,7 +475,7 @@ impl Handling<'_> {
         order: &Order,
     ) -> Result<Handled> {
         let i = &order.intent;
-        let row = &mut j.row;
+        let row = &mut *j.row;
         let note = order
             .note(&row.task, self.notes.as_ref())
             .context("missing review note")?;
