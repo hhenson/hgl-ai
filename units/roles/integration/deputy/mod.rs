@@ -522,7 +522,7 @@ fn a_wake_says_what_matters_in_the_thread_of_its_event() {
         ("question", "opens and withdraws no question"),
         ("second", "one message"),
         ("note", "sends no note"),
-        ("act", "an event woke this turn"),
+        ("act", "names no thread to propose in"),
     ] {
         assert!(f.text(file).contains(why), "{file}: {}", f.text(file));
     }
@@ -675,6 +675,60 @@ fn a_wake_writes_in_the_thread_that_its_note_names_where_none_is_of_the_subject(
         prompt.contains("write in the thread c-d775fe92"),
         "{prompt}"
     );
+}
+
+#[test]
+fn a_wake_proposes_after_its_message_in_the_thread_of_its_note_alone() {
+    let named = "c-d775fe92";
+    let mut req = wake(ROLLED_BACK, "https://console.example/deploy");
+    req["notes"][0]["note"]["env"]["about"] = json!({"ask":named});
+    let act = |thread: &str| {
+        format!("act priority --issue demo#12 --thread {thread} --sentence 'It goes first.'")
+    };
+    let f = Fixture::deputy();
+    f.agent(&format!(
+        "{}hgl-ai ask reply {named} --link event --body 'I propose that demo#12 goes first.' >sent\n{}hgl-ai {} >act\n",
+        refused(&act(named), "early"),
+        refused(&act(THREAD), "elsewhere"),
+        act(named),
+    ));
+    let r = f.turn(&req);
+    assert_eq!(r["outcome"], "clean", "{r}");
+    // The message goes out first: it opens the thread that the proposal is recorded on.
+    assert_eq!(kinds(&r), [QUESTION, PROPOSED, USAGE], "{r}");
+    for message in &r["messages"].as_array().unwrap()[..2] {
+        assert_eq!(message["about"], json!({"ask":named}));
+    }
+    let body = &r["messages"][1]["body"];
+    let mut contracts = Contracts::built().unwrap();
+    let errors = contracts.check_value("evt.roles.proposed.v1", body);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(body["act"], "priority");
+    assert!(f.text("act").contains("nothing is done yet"));
+    for (file, why) in [
+        ("early", "only after its message there"),
+        ("elsewhere", "the thread of its note"),
+    ] {
+        assert!(f.text(file).contains(why), "{file}: {}", f.text(file));
+    }
+
+    // The message went to a conversation of the owner's on the subject.
+    let mut hit = contract("owner/find-result.v1.examples/ok/search.json");
+    hit["threads"][0]["title"] = json!("Why does the lander wait?");
+    let f = Fixture::deputy();
+    let r = f.while_held_with(&req, &ARGS, not_yet, |held| {
+        search(&held, "lander", &hit);
+        let body = json!({"type":"message","text":"Look.","links":[{"to":"event"}]});
+        let sent = answer(held.ask(json!({"ask":{"thread":THREAD,"body":body}})));
+        assert!(sent.contains(THREAD), "{sent}");
+        for thread in [THREAD, named] {
+            let act = json!({"thread":thread,"sentence":"It goes first.","replaces":null,
+                "what":{"priority":{"issue":"demo#12","off":false}}});
+            let why = error(held.ask(json!({"act":act})));
+            assert!(why.contains("for another thread"), "{why}");
+        }
+    });
+    assert_eq!(kinds(&r), [QUESTION, USAGE], "{r}");
 }
 
 /// Write in the thread as the run would, where the role first reads its record. The reply.

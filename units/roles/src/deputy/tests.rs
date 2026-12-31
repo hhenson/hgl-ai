@@ -658,6 +658,66 @@ fn a_wake_whose_subject_has_no_thread_writes_in_the_one_that_it_names() {
 }
 
 #[test]
+fn a_wake_proposes_in_the_thread_of_its_note_after_its_message_there() {
+    let said = |thread: &str| {
+        let mut out = Outbox::default();
+        let body = json!({"type":"message","text":"Look."});
+        out.messages
+            .push(json!({"kind":KIND,"about":{"ask":thread},"body":body}));
+        out
+    };
+    let none = Outbox::default();
+    let j = Job::parse(&wake_naming()).unwrap();
+    assert_eq!(noted(&j), Some(NAMED));
+    let why = unproposed(&j, &none).unwrap();
+    assert!(why.contains("only after its message there"), "{why}");
+    // The message went to the owner's own conversation on the subject.
+    let why = unproposed(&j, &said(THREAD)).unwrap();
+    assert!(why.contains("for another thread"), "{why}");
+    assert_eq!(unproposed(&j, &said(NAMED)), None);
+
+    // The event's own thread, which the notifier names in the note too.
+    let mut v = wake_in_thread("event-thread");
+    let j = Job::parse(&v).unwrap();
+    assert_eq!((thread(&j), noted(&j)), (Some(THREAD), Some(THREAD)));
+    assert_eq!(unproposed(&j, &said(THREAD)), None);
+    v["notes"][0]["note"]["env"]["about"]["ask"] = json!(NAMED);
+    let why = unproposed(&Job::parse(&v).unwrap(), &none).unwrap();
+    assert!(why.contains("for another thread"), "{why}");
+
+    // The owner's words need no message first.
+    let j = Job::parse(&request()).unwrap();
+    assert_eq!((noted(&j), unproposed(&j, &none)), (Some(THREAD), None));
+}
+
+#[test]
+fn a_wake_is_told_of_acts_only_where_it_can_propose_one() {
+    let refused = "`hgl-ai act` is refused in this turn too";
+    for (v, own) in [
+        (wake_naming(), NAMED),
+        (wake_in_thread("event-thread"), THREAD),
+    ] {
+        let s = told(&v, None, true);
+        let head = format!("Propose an act in the thread {own}\n");
+        let order = [
+            "What matters in it for the owner?",
+            head.as_str(),
+            "only after your message there",
+            "Each act is `hgl-ai act ACT",
+        ];
+        let at = order.map(|part| s.find(part).unwrap_or_else(|| panic!("{part}: {s}")));
+        assert!(at.is_sorted(), "{at:?} {s}");
+        assert!(!s.contains(refused), "{s}");
+    }
+    let mut apart = wake_in_thread("event-thread");
+    apart["notes"][0]["note"]["env"]["about"]["ask"] = json!(NAMED);
+    for v in [wake("beside"), wake_in_thread("beside"), apart] {
+        let s = told(&v, None, true);
+        assert!(s.contains(refused) && !s.contains("Each act is"), "{s}");
+    }
+}
+
+#[test]
 fn a_wake_takes_the_record_of_the_thread_that_it_names() {
     let mut v = wake_naming();
     let mut kept = request()["owner_thread"].take();

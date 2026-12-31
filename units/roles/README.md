@@ -1027,8 +1027,8 @@ hgl-ai act ACT --thread ID --sentence TEXT [--replaces PROPOSAL] ... [--json]
 `cmd.roles.act.v1` has the acts with their arguments. Each is one `evt.roles.proposed`, which
 the bridge publishes after the turn. Nothing is done before that: unit owner goes by the
 table of powers. The endpoint refuses the command in the turn of any other role, and outside
-a turn it is refused too, both with the code `not-the-deputy`. A wake turn of the deputy
-refuses it as well.
+a turn it is refused too, both with the code `not-the-deputy`. In a wake turn
+it is taken only [after the message](#an-event-that-wakes-it), in the note's thread.
 
 | Checked in the turn | Against |
 | --- | --- |
@@ -1096,6 +1096,15 @@ the unit of a roll-back, else the task or the repository, read from the beginnin
 notifier gives the event's title, as the note has no field for it (#5138). With no subject
 there the run writes in the thread that the note names, or nothing. A unit's name can be a common word, such as `owner`, so whether
 a thread that has it is of the unit is the run's to judge.
+
+**A proposal of a wake goes only to the thread that the note names** (`env.about.ask`,
+#5249), and only once the turn's message is queued for that thread: `hgl-ai act` is refused
+before that. The message goes out first, so it opens the thread where that is not there yet.
+Until the bridge and unit owner have their part of that (#5138), unit owner refuses both in a
+thread that is not there.
+The owner did not ask for the act, so unit owner goes by the column `alone` of the table of
+powers, and with `tap` there it waits for the owner's tap. A run whose message went to
+another thread, or whose note names none, proposes in words alone.
 
 A run that writes nothing is `clean`, and the role says nothing in its place: the event goes
 to the owner by itself. A message of a wake has no link to a message answered, so it answers
