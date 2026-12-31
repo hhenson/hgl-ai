@@ -246,9 +246,10 @@ impl History {
                 &mut self.recovery.pages,
             )
             .await?;
+            let added = found.len() as u64;
             old = self.stage_index(&mut head, changes, &mut created).await?;
-            head.indexed += found.len() as u64;
-            head.facts += found.len() as u64;
+            head.indexed += added;
+            head.facts += added;
         }
         for seq in known {
             self.recovery.candidates.remove(&seq);
