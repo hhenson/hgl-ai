@@ -293,6 +293,7 @@ async fn restore(
         }
     }
     digest::prune_overflow(hub, &keep_digest_overflow).await?;
+    stall::prune_told(hub, old).await?;
     if ledger.is_some() {
         stall::prune_rows_refs(hub, &keep_rows_refs).await?;
     }

@@ -59,8 +59,10 @@ bounded so oversized unknown fields on an event cannot evict active deduplicatio
   hold ends.
 - **Turns at the time limit.** `turns_at_limit` (v6) is one message for a host, with the count,
   the period and the tasks. Its key is the host and `turn`, the turn that reached the number. It
-  is told once for that key and has no reminder: the ledger keeps the last 256 such keys in
-  `told`. A later crossing has another `turn`, and is told.
+  is told once for that key and has no reminder. `doc.notifier.stall-told.<digest>`, private to
+  this unit, records the key for `keep_days`, which is longer than the hub holds an event. A later
+  crossing has another `turn`, and is told. Tasks that do not fit in `title_chars` go whole on a
+  second line, and only those past what a channel takes (4000 bytes) are counted.
 - **Reader checks.** What the v6 schema cannot say is checked here, and an event that breaks it
   is refused ([contracts](../../contracts/README.md)).
 - **Re-notification on ticks.** On each fresh `evt.scheduler.tick.v1` of schedule `watch` (not
@@ -88,8 +90,8 @@ A hub that already has a rules document keeps its own rows. `hgl-ai rules set ur
 The health check `urgent` lists the events of the rows, and those that this version does not
 read.
 
-A title is one line, bounded, with known secrets and home paths masked, since it leaves the
-fleet. No context is sent. The link is the question's thread on the console, or else the
+A title is one line, but for the tasks of `turns_at_limit`. It is bounded, with known secrets
+and home paths masked, since it leaves the fleet. No context is sent. The link is the question's thread on the console, or else the
 issue or pull request, or else the console.
 
 ### A release

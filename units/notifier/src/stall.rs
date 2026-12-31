@@ -7,14 +7,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use hgl_ai_kit::{
     About, Check, Hub, HubError, Message, Place, Revision, Time,
     adaptor::stamp::sha256_hex,
-    clock::compact,
+    clock::{compact, parse_stamp, utc_stamp},
     hub::{self, EVENTS, key_token, nats::MAX_MESSAGE_BYTES},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, to_value};
+use serde_json::{Value, json, to_value};
 
 use crate::{
     item::{Row, StallRef, canonical_token, short, shown},
+    release::MOST_BYTES as MOST_TEXT_BYTES,
     settings::Tuning,
     wake::Hold,
 };
@@ -26,6 +27,8 @@ pub const WATCH_SCHEDULE: &str = "watch";
 pub const RECORD: &str = "doc.notifier.stalls";
 /// Content-addressed exact row-tag sets for stalls whose matching rows exceed `MAX_FIELDS_BYTES`.
 pub const ROWS_PREFIX: &str = "doc.notifier.stall-rows.";
+/// One for each stall that is told once, `{ "key", "at" }`, by the digest of its key.
+pub const TOLD_PREFIX: &str = "doc.notifier.stall-told.";
 
 const KEPT: usize = 256;
 const MOST_BYTES: usize = MAX_MESSAGE_BYTES;
@@ -189,9 +192,6 @@ pub struct Ledger {
     /// Keys of stalls evicted under size pressure (distinguishing eviction from resolution).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub evicted: Vec<String>,
-    /// Keys of the stalls that are told once and never again (`is_told_once`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub told: Vec<String>,
 }
 
 /// What the notifier should do when an `evt.watcher.stall` arrives.
@@ -477,6 +477,27 @@ fn is_told_once(b: &Value) -> bool {
     text(b, "kind") == "turns_at_limit"
 }
 
+fn told_name(key: &str) -> String {
+    format!("{TOLD_PREFIX}{}", sha256_hex(key.as_bytes()))
+}
+
+/// Delete the records of what was told before `old`. As an item does, one outlasts the
+/// events that the hub holds (`keep_days`), so no event that comes again is told anew.
+pub(crate) async fn prune_told(hub: &dyn Hub, old: Time) -> hub::Result<()> {
+    for name in hub.doc_keys(TOLD_PREFIX).await? {
+        let Some(doc) = hub.doc_get(&name).await? else {
+            continue;
+        };
+        if parse_stamp(text(&doc.value, "at")).is_some_and(|at| at < old) {
+            match hub.doc_delete(&name, doc.revision).await {
+                Ok(()) | Err(HubError::Conflict { .. }) => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(())
+}
+
 fn has_new_gate_id(b: &Value, named_ids: &[String]) -> bool {
     let ids = gate_ids(b);
     !ids.is_empty() && ids.iter().any(|id| !named_ids.contains(id))
@@ -494,7 +515,7 @@ pub(crate) async fn decide(
     if ledger.seen_events.contains(&msg.env.id) {
         return Ok((Decision::Duplicate, observation));
     }
-    if ledger.told.contains(&observation.key) {
+    if is_told_once(&msg.body) && hub.doc_get(&told_name(&observation.key)).await?.is_some() {
         return Ok((Decision::Duplicate, observation));
     }
     if !urgent {
@@ -613,17 +634,21 @@ pub async fn record(hub: &dyn Hub, input: RecordInput<'_>) -> hub::Result<()> {
     let msg = input.msg;
     let k = input.key;
     if is_told_once(&msg.body) {
-        let told = change(hub, None, |ledger| {
+        if input.pushed {
+            let value = json!({ "key": k, "at": utc_stamp(hub.clock().now()) });
+            match hub.doc_create(&told_name(k), value).await {
+                Ok(_) | Err(HubError::Conflict { .. }) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let seen = change(hub, None, |ledger| {
             if ledger.seen_events.contains(&msg.env.id) {
                 return false;
             }
             push_capped(&mut ledger.seen_events, msg.env.id.clone(), KEPT);
-            if input.pushed {
-                push_capped(&mut ledger.told, k.to_owned(), KEPT);
-            }
             true
         });
-        return told.await.map(drop);
+        return seen.await.map(drop);
     }
     let reader_wait = ReaderWait::of(&msg.body);
     let target = state_target(&msg.body);
@@ -1628,6 +1653,35 @@ pub fn key(b: &Value) -> String {
 pub fn title(on: &str, b: &Value, repeat: bool) -> String {
     let prefix = if repeat { "stall still open" } else { "stall" };
     format!("{prefix}: {}", detail(on, b))
+}
+
+/// What a channel delivers of a stall: its title within `max` characters. Where the tasks of
+/// `turns_at_limit` do not fit there, they follow whole on a line of their own, as many as a
+/// channel takes above `link`, and the rest is counted.
+pub(crate) fn message(on: &str, b: &Value, repeat: bool, max: usize, link: &str) -> String {
+    let line = title(on, b, repeat);
+    let tasks = b["tasks"].as_array().map(Vec::as_slice).unwrap_or_default();
+    if text(b, "kind") != "turns_at_limit"
+        || tasks.is_empty()
+        || shown(&line, usize::MAX).chars().count() <= max
+    {
+        return shown(&line, max);
+    }
+    let mut bare = b.clone();
+    bare["tasks"] = json!([]);
+    let mut out = shown(&title(on, &bare, repeat), max) + "\nTasks: ";
+    // Room for the count of the rest.
+    let most = MOST_TEXT_BYTES.saturating_sub(link.len() + 40);
+    for (n, task) in tasks.iter().enumerate() {
+        let task = shown(&task_display(task), usize::MAX);
+        let comma = if n == 0 { "" } else { ", " };
+        if out.len() + comma.len() + task.len() > most {
+            out += &format!("{comma}and {} more", tasks.len() - n);
+            break;
+        }
+        out += &format!("{comma}{task}");
+    }
+    out
 }
 
 fn detail(on: &str, b: &Value) -> String {

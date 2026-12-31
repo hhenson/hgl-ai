@@ -1105,3 +1105,47 @@ async fn a_stall_names_the_command_that_gets_past_it() {
         assert!(why.contains("`hgl-ai state override rebuild` of"), "{why}");
     }
 }
+
+#[tokio::test]
+async fn a_rejected_result_copy_returns_the_delivery_and_releases_the_service() {
+    use hgl_ai_kit::hub::memory::Ev;
+    let (bus, clock) = MemoryHub::scripted();
+    let c = Ctx {
+        unit: "state".into(),
+        hub: Arc::new(bus.connect("state")),
+    };
+    let rejecting = rejection::RejectOnce::new(c.hub.clone());
+    let mut service = hgl_ai_state::start(rejecting.clone()).await.unwrap();
+    saved::give(&bus, &mut service, saved::issue(17), 1).await;
+    spoil(&c, THREAD).await;
+    rejecting.refuse(Some("doc.state.rebuild-copy.held"));
+    let req = request(THREAD, "held");
+    let place = bus.inject("req.state.override", serde_json::to_vec(&req).unwrap());
+    bus.until(|h| !h.events(&place).is_empty()).await;
+    let events = bus.events(&place);
+    let [Ev::Nak(delay)] = events.as_slice() else {
+        panic!("{events:?}")
+    };
+    assert!(!delay.is_zero());
+    assert!(
+        c.hub
+            .doc_get("doc.state.override.held")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let journal = get(&c, "rebuild.held").await;
+    assert!(journal["change"]["revision"].is_u64());
+    bus.only("req.*.health", &["operator"]);
+    saved::health(&bus.connect("operator")).await;
+    saved::give(&bus, &mut service, saved::issue(18), 2).await;
+    rejecting.refuse(None);
+    clock.advance(chrono::Duration::from_std(*delay).unwrap());
+    service.wait(|s| s.settled.contains(&place)).await;
+    service.stop().await.unwrap();
+    assert_eq!(get(&c, "override.held").await["outcome"], "done");
+    assert_eq!(
+        get(&c, "rebuild-copy.held").await["change"],
+        journal["change"]
+    );
+}

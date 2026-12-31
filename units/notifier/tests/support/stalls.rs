@@ -286,18 +286,20 @@ async fn reader_wait_after_quiet_cycle(narrow_urgency: bool) {
     up.stop().await;
 }
 
-/// Every `ok` example of `evt.watcher.stall.v2` is accepted and every `bad` example of
-/// `evt.watcher.stall.v2` and `evt.scheduler.tick.v1` is refused.
-#[tokio::test]
-async fn all_v2_stall_examples_are_accepted_and_bad_examples_rejected() {
-    let fleet = Fleet::new(&[]).await;
-    let mut up = fleet.start().await;
-    let mut ok_count = 0_usize;
-    let mut bad_count = 0_usize;
-    for (name, text) in CONTRACTS.iter() {
-        let Some(rest) = name.strip_prefix("watcher/evt.watcher.stall.v2.examples/") else {
-            continue;
-        };
+/// Play each example of the stall contract `version`: an `ok` one is taken, and every other
+/// one is refused and leaves no item. The groups that there are.
+async fn play_stall_examples(fleet: &Fleet, up: &mut Up, version: &str) -> Vec<String> {
+    let prefix = format!("watcher/evt.watcher.stall.{version}.examples/");
+    let mut examples: Vec<_> = CONTRACTS
+        .iter()
+        .filter_map(|(name, text)| {
+            let (group, _) = name.strip_prefix(&prefix)?.split_once('/')?;
+            Some((group, name, text))
+        })
+        .collect();
+    // An `ok` example can share its id with a refused one, and would leave the item of that id.
+    examples.sort_by_key(|(group, ..)| *group == "ok");
+    for (group, name, text) in &examples {
         let value: Value = serde_json::from_str(text).unwrap();
         let place = fleet.inject_stall(&value);
         let status = up
@@ -306,9 +308,8 @@ async fn all_v2_stall_examples_are_accepted_and_bad_examples_rejected() {
             .await;
         let mut found = status.handled.iter();
         let (_, _, outcome) = found.find(|(at, ..)| *at == place).unwrap();
-        if rest.starts_with("ok/") {
+        if *group == "ok" {
             assert_eq!(*outcome, Handled::Done, "{name}");
-            ok_count += 1;
         } else {
             assert!(
                 matches!(outcome, Handled::Refused(_)),
@@ -316,10 +317,22 @@ async fn all_v2_stall_examples_are_accepted_and_bad_examples_rejected() {
             );
             let id = value["env"]["id"].as_str().unwrap_or_default();
             assert_eq!(fleet.item(id).await, None, "{name}");
-            bad_count += 1;
         }
     }
-    assert!(ok_count > 0 && bad_count > 0);
+    let mut groups: Vec<_> = examples.iter().map(|(g, ..)| (*g).to_owned()).collect();
+    groups.sort();
+    groups.dedup();
+    groups
+}
+
+/// Every `ok` example of `evt.watcher.stall.v2` is accepted and every `bad` example of
+/// `evt.watcher.stall.v2` and `evt.scheduler.tick.v1` is refused.
+#[tokio::test]
+async fn all_v2_stall_examples_are_accepted_and_bad_examples_rejected() {
+    let fleet = Fleet::new(&[]).await;
+    let mut up = fleet.start().await;
+    let groups = play_stall_examples(&fleet, &mut up, "v2").await;
+    assert_eq!(groups, ["bad", "ok"]);
     // Every produced item matches `doc.notifier.item.v1`.
     let hub = fleet.notifier();
     let keys = hub.doc_keys("doc.notifier.item.").await.unwrap();
@@ -2500,30 +2513,7 @@ fn v6_example(name: &str) -> Value {
 async fn the_v6_stall_examples_are_taken_or_refused() {
     let fleet = Fleet::new(&[]).await;
     let mut up = fleet.start().await;
-    let mut played = std::collections::BTreeMap::new();
-    for (n, (name, text)) in CONTRACTS.iter().enumerate() {
-        let Some(rest) = name.strip_prefix("watcher/evt.watcher.stall.v6.examples/") else {
-            continue;
-        };
-        // Some examples share an id, and a repeat would not show what became of the second.
-        let mut event: Value = serde_json::from_str(text).unwrap();
-        let id = format!("example-{n}");
-        event["env"]["id"] = json!(id);
-        fleet.inject_stall(&event);
-        let outcome = handled(&mut up, &id).await;
-        let group = rest.split('/').next().unwrap();
-        if group == "ok" {
-            assert_eq!(outcome, Handled::Done, "{name}");
-        } else {
-            assert!(
-                matches!(outcome, Handled::Refused(_)),
-                "{name}: {outcome:?}"
-            );
-            assert_eq!(fleet.item(&id).await, None, "{name}");
-        }
-        *played.entry(group.to_owned()).or_insert(0_usize) += 1;
-    }
-    let groups: Vec<_> = played.keys().map(String::as_str).collect();
+    let groups = play_stall_examples(&fleet, &mut up, "v6").await;
     assert_eq!(groups, ["bad", "ok", "reader-bad"]);
 }
 
@@ -2654,4 +2644,70 @@ async fn turns_at_the_limit_that_were_not_urgent_can_be_told_later() {
     assert_eq!(fleet.item("quiet").await, None);
     assert!(fleet.attempts.recv().await.is_some());
     fleet.settled("told", "sent", "").await;
+}
+
+/// However many crossings came after it, and after a restart: the record of a crossing goes
+/// only when the hub has long dropped its event.
+#[tokio::test]
+async fn a_crossing_stays_told_after_many_others_until_its_record_is_old() {
+    let mut fleet = Fleet::new(&[]).await;
+    let mut up = fleet.start().await;
+    let mut event = v6_example("turns-at-limit");
+    let first = event["body"]["turn"].clone();
+    for n in 0..300 {
+        let id = format!("crossing-{n}");
+        event["env"]["id"] = json!(id);
+        if n > 0 {
+            event["body"]["turn"] = json!(format!("20261231T084500Z-turn-{n}"));
+        }
+        fleet.inject_stall(&event);
+        assert_eq!(handled(&mut up, &id).await, Handled::Done);
+        assert!(fleet.attempts.recv().await.is_some());
+    }
+    event["body"]["turn"] = first;
+    event["env"]["id"] = json!("replay");
+    fleet.inject_stall(&event);
+    assert_eq!(handled(&mut up, "replay").await, Handled::Done);
+    assert_eq!(fleet.item("replay").await, None);
+    up.stop().await;
+
+    let hub = fleet.notifier();
+    for (days, kept) in [(29, 300), (2, 0)] {
+        fleet.after(days * 86_400);
+        fleet.start().await.stop().await;
+        let told = hub.doc_keys(stall::TOLD_PREFIX).await.unwrap();
+        assert_eq!(told.len(), kept);
+    }
+}
+
+/// Tasks that do not fit in the title follow it whole. Past what a channel takes they are
+/// counted.
+#[tokio::test]
+async fn the_tasks_of_turns_at_the_limit_are_not_cut() {
+    let mut fleet = Fleet::new(&[]).await;
+    let _up = fleet.start().await;
+    let mut event = v6_example("turns-at-limit");
+    for (count, listed) in [(2, 2), (60, 36)] {
+        let repo = |n: usize| format!("{n:03}{}", "r".repeat(97));
+        let tasks: Vec<_> = (0..count)
+            .map(|n| json!({ "repo": repo(n), "issue": 7 }))
+            .collect();
+        event["env"]["id"] = json!(format!("tasks-{count}"));
+        event["body"]["turn"] = json!(format!("20261231T084500Z-tasks-{count}"));
+        event["body"]["tasks"] = json!(tasks);
+        fleet.inject_stall(&event);
+        let sent = fleet.attempts.recv().await.unwrap();
+        assert_eq!(
+            sent.headline(),
+            "stall: 3 turn(s) on host-a ended at the time limit within 4h \
+             (number reached 20261231T104500Z)"
+        );
+        let mut want: Vec<_> = (0..listed).map(|n| format!("{}#7", repo(n))).collect();
+        if count > listed {
+            want.push(format!("and {} more", count - listed));
+        }
+        let line = sent.title.lines().nth(1).unwrap();
+        assert_eq!(line, format!("Tasks: {}", want.join(", ")));
+        assert!(sent.title.len() + sent.link.len() <= 4000);
+    }
 }

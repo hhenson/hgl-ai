@@ -193,11 +193,9 @@ impl Item {
         } else if msg.env.kind == stall::KIND {
             let target = stall::about(msg);
             let on = about(target.as_ref());
-            let title = shown(
-                &stall::title(&on, &msg.body, repeat),
-                settings.tuning.title_chars as usize,
-            );
             let link = settings.link(target.as_ref());
+            let max = settings.tuning.title_chars as usize;
+            let title = stall::message(&on, &msg.body, repeat, max, &link);
             (title, Priority::Urgent, link)
         } else {
             let title = title(msg, settings.tuning.title_chars as usize);
