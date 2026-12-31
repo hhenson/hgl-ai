@@ -89,29 +89,31 @@ pub(super) fn staged_cap(host: &Host) -> Result<Option<Cmd>> {
         .transpose()
 }
 
-/// The profiles of a turn and of a worker's step, each with the host file that its cap has.
-pub(super) fn confined_runs(host: &Host) -> Result<Vec<(&'static str, PathBuf)>> {
-    let mut runs = vec![("seat", host.file.clone())];
-    for file in host.worker_files(&host.settings()?) {
+/// The profiles of a turn and of a worker's step, each with the host file of its cap. `files` are
+/// the host file and those of the staged workers, or copies with their names.
+pub(super) fn confined_runs(files: &[PathBuf]) -> Result<Vec<(&'static str, &Path)>> {
+    let (host, workers) = files.split_first().context("no host file")?;
+    let mut runs = vec![("seat", &**host)];
+    for file in workers {
         let tests = file.ends_with("tester.toml");
         runs.push((if tests { "test" } else { "build" }, file));
     }
-    if runs.len() == 1 {
-        runs.push(("build", host.file.clone()));
+    if workers.is_empty() {
+        runs.push(("build", host));
     }
     Ok(runs)
 }
 
 /// By the staged cap, for a turn of a seat and for a step of each worker. A shell says 126 of a
 /// program that it may not start.
-pub(super) fn start_confined(host: &Host, program: &Path) -> Result<bool> {
+pub(super) fn start_confined(host: &Host, program: &Path, files: &[PathBuf]) -> Result<bool> {
     let Some(cap) = staged_cap(host)? else {
         return Ok(true);
     };
     let dir = host.base.join(format!(".check-{}", new_id()));
     host.managed.mkdir(&dir)?;
     let run = || -> Result<bool> {
-        for (profile, file) in confined_runs(host)? {
+        for (profile, file) in confined_runs(files)? {
             let file = file.to_str().context("host file path")?;
             let cmd = cap.clone().env("HGL_AI_HOST_FILE", file).args([
                 "cap",
@@ -216,7 +218,7 @@ fn lacks_places(unit: &Unit, host: &Host) -> Result<bool> {
     Ok(lacks)
 }
 
-/// End a change of the workers' settings by [`with_confined_places`] that was cut off.
+/// End a change of the workers' settings by [`put_places`] that was cut off. Cap had agreed to it.
 fn settle_places(unit: &Unit, host: &mut Host) -> Result<()> {
     let mut known = vec![];
     for (file, table) in cap_files(host)?.into_iter().skip(1) {
@@ -234,49 +236,71 @@ fn settle_places(unit: &Unit, host: &mut Host) -> Result<()> {
     host.settle_settings(&known)
 }
 
-/// Ask the staged cap whether a confined run can start `unit` in its place, with
-/// `cap.unit_places` in each file that it reads. A refusal takes out again what this added.
-fn with_confined_places(unit: &Unit, host: &mut Host, io: &impl Io) -> Result<()> {
-    let root = root_of(unit)?;
-    let texts = |files: &[(PathBuf, toml::Table)]| {
-        let texts = files[1..].iter();
-        let texts = texts.map(|(file, table)| Ok((file.clone(), toml::to_string(table)?)));
-        texts.collect::<Result<Vec<_>>>()
-    };
-    let before = match lacks_places(unit, host)? {
-        true => Some(cap_files(host)?),
-        false => None,
-    };
-    if let Some(before) = &before {
-        let after = before.iter().cloned();
-        let after = after.map(|(file, table)| Ok((file, with_places(table, root)?)));
-        let after = after.collect::<Result<Vec<_>>>()?;
-        host.put_settings(after[0].1.clone(), texts(&after)?)?;
-        for (file, _) in &after {
-            report!("cap.unit_places is {root} in {}", file.display());
-        }
-    }
-    let confined = io.confined(host, &unit.program).and_then(|starts| {
+/// The files that a staged cap reads, with `cap.unit_places` in each.
+type Places = Vec<(PathBuf, toml::Table)>;
+
+/// Ask the staged cap whether a confined run can start `unit` in its place. Where a file that cap
+/// reads lacks `cap.unit_places`, cap gets copies that have it, and [`put_places`] is to write
+/// them afterwards. So no file ever has a setting that cap was not asked with.
+fn confined_places(unit: &Unit, host: &Host, io: &impl Io) -> Result<Option<Places>> {
+    let now = cap_files(host)?;
+    let ask = |files: &[PathBuf]| -> Result<()> {
         ensure!(
-            starts,
+            io.confined(host, &unit.program, files)?,
             "the staged cap does not let a confined turn or step start {}, so {} stays where it \
              is. Stage a cap that does first",
             unit.program.display(),
             unit.name
         );
         Ok(())
-    });
-    if let (Err(why), Some(before)) = (&confined, before) {
-        host.put_settings(before[0].1.clone(), texts(&before)?)
-            .with_context(|| format!("{why:#}. cap.unit_places could not be taken out again"))?;
-        report!("cap.unit_places is taken out again");
+    };
+    if !lacks_places(unit, host)? {
+        let files: Vec<_> = now.into_iter().map(|(file, _)| file).collect();
+        ask(&files)?;
+        return Ok(None);
     }
-    confined
+    let root = root_of(unit)?;
+    let new = now.into_iter();
+    let new = new.map(|(file, table)| Ok((file, with_places(table, root)?)));
+    let new = new.collect::<Result<Places>>()?;
+    let dir = host.base.join(format!(".check-{}", new_id()));
+    host.managed.mkdir(&dir)?;
+    let asked = (|| {
+        let mut copies = vec![];
+        for (file, table) in &new {
+            let copy = dir.join(file.file_name().context("settings file")?);
+            host.managed.write(&copy, &toml::to_string(table)?, None)?;
+            copies.push(copy);
+        }
+        ask(&copies)
+    })();
+    fs::remove_dir_all(&dir)?;
+    asked?;
+    Ok(Some(new))
+}
+
+/// Write what [`confined_places`] has asked cap with.
+fn put_places(unit: &Unit, host: &mut Host, places: Option<Places>) -> Result<()> {
+    let Some(mut workers) = places else {
+        return Ok(());
+    };
+    let (_, tables) = workers.remove(0);
+    let texts = workers.iter();
+    let texts = texts.map(|(file, table)| Ok((file.clone(), toml::to_string(table)?)));
+    host.put_settings(tables, texts.collect::<Result<_>>()?)?;
+    let root = root_of(unit)?;
+    for file in [&host.file]
+        .into_iter()
+        .chain(workers.iter().map(|(f, _)| f))
+    {
+        report!("cap.unit_places is {root} in {}", file.display());
+    }
+    Ok(())
 }
 
 /// The program in its place does what a roll and a turn will ask of it. The staged cap is
-/// asked with the places in the files that it reads. A refusal leaves those as they were.
-fn works(unit: &Unit, host: &mut Host, io: &impl Io) -> Result<()> {
+/// asked with the places in the files that it reads, which are returned where they lack them.
+fn works(unit: &Unit, host: &Host, io: &impl Io) -> Result<Option<Places>> {
     let name = &unit.name;
     ready(unit, io, |_| String::new())?;
     let said = io.health(host, &unit.program);
@@ -288,7 +312,7 @@ fn works(unit: &Unit, host: &mut Host, io: &impl Io) -> Result<()> {
             host_file(host).display()
         )
     })?;
-    with_confined_places(unit, host, io)
+    confined_places(unit, host, io)
 }
 
 /// A pending sign-in has asked the adaptor that is there now what it can do.
@@ -329,7 +353,8 @@ pub(super) fn switch(
         ready(unit, io, |_| String::new())?;
         // Such as one that moved while no cap was staged.
         if lacks {
-            with_confined_places(unit, host, io)?;
+            let places = confined_places(unit, host, io)?;
+            put_places(unit, host, places)?;
         }
         return Ok(());
     }
@@ -337,6 +362,7 @@ pub(super) fn switch(
         whole || launched > 0 || host.is_moving(&settings, &unit.copies, &text),
         "a replacement was interrupted. Repeat its stage first"
     );
+    host.whole_beside(&settings, &unit.copies)?;
     if launched < unit.copies.len() {
         unit.unserved(host, io, "until it runs from its place")?;
     }
@@ -348,8 +374,9 @@ pub(super) fn switch(
     } else {
         unit.same_release(io, release)?;
     }
-    works(unit, host, io)?;
+    let places = works(unit, host, io)?;
     let _held = no_sign_in(host, name)?;
+    put_places(unit, host, places)?;
     host.put_launchers(&unit.copies, &text)?;
     report!("{name} runs from {}", unit.program.display());
     report!("next: give {name} to deploy's agent, in [deploy.agent.units.{name}], and restart it");

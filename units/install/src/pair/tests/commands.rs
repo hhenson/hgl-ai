@@ -71,11 +71,11 @@ impl Io for Played {
     }
 
     /// It takes the staged cap as the real one does, and does not start it.
-    fn confined(&self, host: &Host, program: &Path) -> Result<bool> {
+    fn confined(&self, host: &Host, program: &Path, files: &[PathBuf]) -> Result<bool> {
         assert_eq!(program, self.protected());
         assert_eq!(command::staged_cap(host)?.is_some(), self.name == "cap");
         // Cap reads these files itself.
-        let runs = command::confined_runs(host)?;
+        let runs = command::confined_runs(files)?;
         let profiles: Vec<_> = runs.iter().map(|(profile, _)| *profile).collect();
         assert_eq!(profiles, ["seat", "build", "test"]);
         for (_, file) in runs {
@@ -86,6 +86,8 @@ impl Io for Played {
         Ok(self.confined.get())
     }
 }
+
+const WORKER: &str = "[hub]\nurl = \"nats://x:1\"\n";
 
 fn report(unit: &str, level: &str) -> Output {
     let check = serde_json::json!({"name": "settings", "level": level, "detail": "no host"});
@@ -115,7 +117,7 @@ impl Played {
         }
         host.save(&settings).unwrap();
         let files = host.worker_files(&settings).into_iter();
-        let files = files.map(|file| (file, "[hub]\nurl = \"nats://x:1\"\n".into()));
+        let files = files.map(|file| (file, WORKER.into()));
         host.put_settings(host.tables.clone(), files.collect())
             .unwrap();
         drop(host);
@@ -155,6 +157,25 @@ impl Played {
         let mut found = BTreeMap::new();
         walk(&self.home(), &mut found);
         found
+    }
+    /// The files with `cap.unit_places`.
+    fn with_places(&self) -> Vec<PathBuf> {
+        let files = self.files().into_iter();
+        files
+            .filter(|(_, t)| t.contains("unit_places"))
+            .map(|(p, _)| p)
+            .collect()
+    }
+    /// As it was before any of them had it.
+    fn without_places(&self) {
+        let mut host = self.open();
+        let mut tables = host.tables.clone();
+        tables.remove("cap");
+        let files = host.worker_files(&host.settings().unwrap()).into_iter();
+        let files = files.map(|file| (file, WORKER.into())).collect();
+        host.put_settings(tables, files).unwrap();
+        drop(host);
+        assert!(self.with_places().is_empty());
     }
     /// The files of the login that are the program `text`.
     fn with(&self, text: &str) -> Vec<PathBuf> {
@@ -408,7 +429,7 @@ fn the_first_place_is_written_into_the_host_file_once() {
     host.go(None).unwrap();
     assert_eq!(cap(&host), wanted(&host, ""));
 
-    // The other keys stay, also where a refusal takes this one out again.
+    // The other keys stay, and a refusal writes nothing.
     let own = "total_gib = 64\nrecheck = \"5s\"\n";
     let host = Played::new("tree", false);
     set(&host, own);
@@ -450,6 +471,85 @@ fn the_first_place_is_written_into_the_host_file_once() {
     assert_eq!(host.asked.get(), asked);
     assert_eq!(cap(&host), wanted(&host, own));
     assert_eq!(host.launchers(), copies);
+}
+
+/// A cap that is staged after a cut and refuses the program finds no setting that an asked one
+/// had not agreed to, and gets none.
+#[test]
+fn a_refusal_after_any_stop_adds_no_places() {
+    for moved in [false, true] {
+        let mut partly = 0;
+        for cuts in 0.. {
+            let host = Played::new("tree", false);
+            if moved {
+                host.go(None).unwrap();
+                host.without_places();
+            }
+            let asked = host.asked.get();
+            CUT.set(Some(cuts));
+            let end = host.go(None);
+            CUT.set(None);
+            if end.is_ok() {
+                break;
+            }
+            let at = format!("{moved}, {cuts}");
+            let (places, launchers) = (host.with_places(), host.launchers());
+            assert!(places.is_empty() || host.asked.get() > asked, "{at}");
+            partly += usize::from((1..3).contains(&places.len()));
+
+            host.confined.set(false);
+            let again = host.go(None);
+            // Only a move that had ended, settings and all, is not asked about.
+            assert!(
+                again.is_err() || launchers.len() == 2 && places.len() == 3,
+                "{at}"
+            );
+            assert_eq!(host.with_places(), places, "{at}");
+            assert_eq!(host.launchers(), launchers, "{at}");
+            host.confined.set(true);
+            host.go(None).unwrap();
+            assert_eq!(host.with_places().len(), 3, "{at}");
+        }
+        assert!(partly > 1, "{moved}: {partly}");
+    }
+}
+
+/// Its record has the two digests of that stage alone.
+#[test]
+fn a_worker_file_of_a_stage_that_was_cut_off_is_left_alone() {
+    let mut open = 0;
+    for cuts in 0.. {
+        let host = Played::new("tree", false);
+        host.go(None).unwrap();
+        host.without_places();
+        let mut held = host.open();
+        let file = held.worker_files(&held.settings().unwrap()).remove(0);
+        let other = vec![(file, WORKER.replace("x:1", "x:2"))];
+        let tables = held.tables.clone();
+        CUT.set(Some(cuts));
+        let end = held.put_settings(tables, other.clone());
+        CUT.set(None);
+        drop(held);
+        if end.is_ok() {
+            break;
+        }
+        let settings = host.open().settings().unwrap();
+        if host.open().whole(&settings).is_ok() {
+            continue;
+        }
+        open += 1;
+        let before = host.files();
+        let why = host.go(None).unwrap_err().to_string();
+        assert!(why.contains("Repeat its stage first"), "{cuts}: {why}");
+        let mut held = host.open();
+        let tables = held.tables.clone();
+        let why = held.put_settings(tables, other).unwrap_err().to_string();
+        assert!(why.contains("Repeat its stage first"), "{cuts}: {why}");
+        drop(held);
+        assert!(host.files() == before, "{cuts}");
+        host.open();
+    }
+    assert!(open > 1, "{open}");
 }
 
 #[test]

@@ -2212,7 +2212,8 @@ and nothing to stop. The steps are those above, with these differences:
   The steps of a staged builder or tester have a cap that reads `services/builder.toml` or
   `services/tester.toml`, so these get it too, and a later stage of one keeps it. The other keys
   stay, and so does this one after `--back`. A value that names another directory is refused
-  before anything changes.
+  before anything changes. Cap is asked with copies that have the key, and the files get it only
+  once cap agrees.
 
 It checks two things before it changes a launcher, and a refusal leaves the login as it was:
 

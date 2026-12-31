@@ -54,6 +54,16 @@ impl Host {
         Ok(settings)
     }
 
+    /// Refuse while a replacement of a file other than `files` is cut off.
+    pub fn whole_beside(&self, settings: &Settings, files: &[PathBuf]) -> Result<()> {
+        let open = launch::settle(self, &mut settings.clone())?;
+        ensure!(
+            open.iter().all(|path| files.contains(path)),
+            "a replacement was interrupted. Repeat its stage first"
+        );
+        Ok(())
+    }
+
     /// Whether a move of `files` from or to `launcher` was cut off.
     pub fn is_moving(&self, settings: &Settings, files: &[PathBuf], launcher: &str) -> bool {
         let sha256 = digest(launcher.as_bytes());
@@ -92,13 +102,19 @@ impl Host {
     }
 
     /// Put `tables` into the host file and each text into its staged settings file. If it is cut
-    /// off, [`Host::settle_settings`] has to come before the next change.
+    /// off, [`Host::settle_settings`] has to come before the next change. The record of a file has
+    /// room for one replacement, so one that another command began is refused.
     pub fn put_settings(
         &mut self,
         tables: toml::Table,
         files: Vec<(PathBuf, String)>,
     ) -> Result<()> {
         let mut settings = self.settings()?;
+        let open = launch::settle(self, &mut settings.clone())?;
+        ensure!(
+            !files.iter().any(|(file, _)| open.contains(file)),
+            "a replacement was interrupted. Repeat its stage first"
+        );
         let mut prior = settings.clone();
         let ready = launch::Bundle::settings(files.into_iter())?.check(self, &mut settings)?;
         // The host file goes last, with the new pins.
