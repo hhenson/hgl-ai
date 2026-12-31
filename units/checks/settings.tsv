@@ -2198,15 +2198,15 @@ state	usual.KEPT	50	constant	no	move: operating limit #7628	state/usual:KEPT
 state	usual_durations	50	service	no	move: service policy #7628	state/program:Settings
 tester	after_failure	finish-running	service	file	rules: fallback for tester.after_failure	tester/config:Figures
 tester	after_failure_minutes	5	service	file	rules: fallback for tester.after_failure_minutes	tester/config:Figures
-tester	artifact_tries	3	service	file	rules: fallback for tester.artifact_tries	tester/config:Figures
-tester	artifact_wait_seconds	300	service	file	rules: fallback for tester.artifact_wait_seconds	tester/config:Figures
+tester	artifact_tries	3	service	file	move: service policy #7629	tester/config:Figures
+tester	artifact_wait_seconds	300	service	file	move: service policy #7629	tester/config:Figures
 tester	build.MAX_TRAIN_BASE	64	constant	no	rights: input or resource ceiling	tester/build:MAX_TRAIN_BASE
 tester	build.MAX_WORKTREE_SOURCE	1024	constant	no	rights: input or resource ceiling	tester/build:MAX_WORKTREE_SOURCE
-tester	build_artifacts_gib	16	service	file	rules: fallback for tester.build_artifacts_gib	tester/config:Figures
+tester	build_artifacts_gib	16	service	file	move: service policy #7629	tester/config:Figures
 tester	builder_root	none	service	no	rights: local account or filesystem access	tester/lane:Settings
 tester	client/summary.HUB_MESSAGE	300	constant	no	rights: input or resource ceiling	tester/client/summary:HUB_MESSAGE
 tester	config.MAX_AFTER_FAILURE_MINUTES	1440	constant	no	rights: input or resource ceiling	tester/config:MAX_AFTER_FAILURE_MINUTES
-tester	cpu_weight	100	service	file	rules: fallback for tester.cpu_weight	tester/config:Figures
+tester	cpu_weight	100	service	file	move: service policy #7629	tester/config:Figures
 tester	driver.PARSE_LIMIT	256 << 20	constant	no	move: operating limit #7629	tester/driver:PARSE_LIMIT
 tester	driver/admission.MAX_POOL_BYTES	(u32::MAX as u64) << 30	constant	no	rights: input or resource ceiling	tester/driver/admission:MAX_POOL_BYTES
 tester	driver/admission.REACH_WATCH	Duration::from_secs(30 * 60)	constant	no	move: operating limit #7629	tester/driver/admission:REACH_WATCH
@@ -2221,9 +2221,9 @@ tester	exec/diagnostic.PIPED_LOG_BYTES	64 << 20	constant	no	move: operating limi
 tester	exec/launch.GRACE	Duration::from_secs(5)	constant	no	move: operating limit #7629	tester/exec/launch:GRACE
 tester	exec/mod.ARTIFACT_FILES	100	constant	no	rights: input or resource ceiling	tester/exec/mod:ARTIFACT_FILES
 tester	exec/record.RECORD_BYTES	64 << 10	constant	no	rights: input or resource ceiling	tester/exec/record:RECORD_BYTES
-tester	failed_line_bytes	300	service	file	rules: fallback for tester.failed_line_bytes	tester/config:Failed
-tester	failed_lines	40	service	file	rules: fallback for tester.failed_lines	tester/config:Failed
-tester	failed_tests	10	service	file	rules: fallback for tester.failed_tests	tester/config:Failed
+tester	failed_line_bytes	300	service	file	move: service policy #7629	tester/config:Failed
+tester	failed_lines	40	service	file	move: service policy #7629	tester/config:Failed
+tester	failed_tests	10	service	file	move: service policy #7629	tester/config:Failed
 tester	host	required	service	no	rights: local account or filesystem access	tester/lane:Settings
 tester	lane.CHUNK	64 << 10	constant	no	move: operating limit #7629	tester/lane:CHUNK
 tester	lane.KEPT	100	constant	no	move: operating limit #7629	tester/lane:KEPT
@@ -2237,16 +2237,16 @@ tester	log.MAX	64 << 10	constant	no	move: operating limit #7629	tester/log:MAX
 tester	log.MAX_REDACTION_LINE	4 << 20	constant	no	move: operating limit #7629	tester/log:MAX_REDACTION_LINE
 tester	log.MAX_STATUS	4 << 20	constant	no	rights: input or resource ceiling	tester/log:MAX_STATUS
 tester	parse/mod.MAX_MESSAGE	1000	constant	no	rights: input or resource ceiling	tester/parse/mod:MAX_MESSAGE
-tester	peer_grace_seconds	300	service	file	rules: fallback for tester.peer_grace_seconds	tester/config:Figures
+tester	peer_grace_seconds	300	service	file	move: service policy #7629	tester/config:Figures
 tester	peers	empty	service	file	move: service policy #7629	tester/config:Figures
 tester	peers.*.arch	required	service	file	rights: trusted code or destination	tester/config:Peer
 tester	peers.*.platform	required	service	file	rights: trusted code or destination	tester/config:Peer
 tester	procs/macos.MAX_LISTINGS	8	constant	no	rights: input or resource ceiling	tester/procs/macos:MAX_LISTINGS
-tester	program_names	32	service	file	rules: fallback for tester.program_names	tester/config:Figures
+tester	program_names	32	service	file	move: service policy #7629	tester/config:Figures
 tester	program_slots	2	service	file	move: service policy #7629	tester/config:Figures
-tester	progress_per_minute	4	service	file	rules: fallback for tester.progress_per_minute	tester/config:Figures
-tester	progress_wait_seconds	5	service	file	rules: fallback for tester.progress_wait_seconds	tester/config:Figures
-tester	queue_stall_seconds	180	service	file	rules: fallback for tester.queue_stall_seconds	tester/config:Figures
+tester	progress_per_minute	4	service	file	move: ordinary progress events per minute per run #7629	tester/config:Figures
+tester	progress_wait_seconds	5	service	file	move: service policy #7629	tester/config:Figures
+tester	queue_stall_seconds	180	service	no	move: service policy #7629	tester/lane:Settings
 tester	reason.BLOCK	8	constant	no	move: operating limit #7629	tester/reason:BLOCK
 tester	reason.FIRST	2	constant	no	move: operating limit #7629	tester/reason:FIRST
 tester	reason.MAX	crate::log::MAX	constant	no	move: operating limit #7629	tester/reason:MAX
@@ -2328,25 +2328,25 @@ tester	resources.step_min_jobs	ignored	service	no	retired: compatibility only	te
 tester	resources.step_peak_margin_mib	256	service	file	rules: fallback for tester.step_peak_margin_mib	tester/config:Builder
 tester	resources.step_peak_margin_percent	10	service	file	rules: fallback for tester.step_peak_margin_percent	tester/config:Builder
 tester	resources.step_peak_runs	10	service	file	rules: fallback for tester.step_peak_runs	tester/config:Builder
-tester	resources.step_poll_ms	1000	service	file	rules: fallback for tester.step_poll_ms	tester/config:Builder
+tester	resources.step_poll_ms	1000	service	file	move: no tester polling override #7629	tester/config:Builder
 tester	resources.step_pool_gib	0	service	file	rules: fallback for tester.step_pool_gib	tester/config:Builder
 tester	resources.step_reserve_gib	Linux min(24 GiB,RAM/4), else RAM/8	service	file	rules: fallback for tester.step_reserve_gib	tester/config:Builder
 tester	resources.step_small_mib	1024	service	file	rules: fallback for tester.step_small_mib	tester/config:Builder
 tester	resources.step_unmeasured_gib	32	service	file	rules: fallback for tester.step_unmeasured_gib	tester/config:Builder
-tester	reuse_seconds	604800	service	file	rules: fallback for tester.reuse_seconds	tester/config:Figures
+tester	reuse_seconds	604800	service	no	move: service policy #7629	tester/lane:Settings
 tester	root	required	service	no	rights: local account or filesystem access	tester/lane:Settings
-tester	rules_retry_seconds	30	service	file	rules: fallback for tester.rules_retry_seconds	tester/config:Figures
+tester	rules_retry_seconds	30	service	file	move: service policy #7629	tester/config:Figures
 tester	rustup_home	none	service	file	rights: local account or filesystem access	tester/config:Figures
 tester	scratch	none	service	no	rights: local account or filesystem access	tester/lane:Settings
-tester	scratch_free_gib	2	service	file	rules: fallback for tester.scratch_free_gib	tester/config:Figures
-tester	scratch_memory_gib	0	service	no	rules: fallback for tester.scratch_memory_gib	tester/config:Figures
+tester	scratch_free_gib	2	service	no	move: service policy #7629	tester/lane:Settings
+tester	scratch_memory_gib	0	service	no	move: service policy #7629	tester/lane:Settings
 tester	sdk	empty	service	no	rights: trusted code or destination	tester/lane:Settings
 tester	service.RUN_LIMIT	hgl_ai_kit::hub::nats::MAX_MESSAGE_BYTES - (64 << 10)	constant	no	move: operating limit #7629	tester/service:RUN_LIMIT
 tester	service/gone.BEATS	3	constant	no	move: operating limit #7629	tester/service/gone:BEATS
 tester	service/request.MAX_READS	16	constant	no	move: operating limit #7629	tester/service/request:MAX_READS
 tester	service/resources.REFRESH	10	constant	no	move: operating limit #7629	tester/service/resources:REFRESH
-tester	standby_return_seconds	2	service	file	rules: fallback for tester.standby_return_seconds	tester/config:Figures
-tester	step_artifacts_mib	256	service	file	rules: fallback for tester.step_artifacts_mib	tester/config:Figures
+tester	standby_return_seconds	2	service	file	move: service policy #7629	tester/config:Figures
+tester	step_artifacts_mib	256	service	file	move: service policy #7629	tester/config:Figures
 tester	step_env	RUSTUP_HOME	service	file	rights: local account or filesystem access	tester/config:Figures
 tester	store.RECEIPT_LIMIT	512 << 10	constant	no	move: operating limit #7629	tester/store:RECEIPT_LIMIT
 tester	summary.KEEP	200	constant	no	move: operating limit #7629	tester/summary:KEEP

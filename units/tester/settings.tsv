@@ -1,3 +1,7 @@
+tester	queue_stall_seconds	180	service	file	rules: fallback for tester.queue_stall_seconds	tester/config:Figures
+tester	reuse_seconds	604800	service	file	rules: fallback for tester.reuse_seconds	tester/config:Figures
+tester	scratch_free_gib	2	service	file	rules: fallback for tester.scratch_free_gib	tester/config:Figures
+tester	scratch_memory_gib	0	service	no	rules: fallback for tester.scratch_memory_gib	tester/config:Figures
 tester	tester.artifact_tries	3	rules	yes	rules: doc.rules.v2	doc.rules.v2#tester.artifact_tries
 tester	tester.artifact_tries.*	3	rules	yes	rules: by host	doc.rules.v2#tester.artifact_tries.*
 tester	tester.artifact_wait_seconds	300	rules	yes	rules: doc.rules.v2	doc.rules.v2#tester.artifact_wait_seconds
