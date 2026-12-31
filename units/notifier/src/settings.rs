@@ -30,6 +30,8 @@ pub const MAX_STALL_REPEAT_SECS: u64 = 604_800;
 /// `[notifier.tuning]`, each figure with a default and a range.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Tuning {
+    /// Maximum EVT steps per digest or question read.
+    pub event_batch: u32,
     /// Seconds for one channel's attempt, the secret read included.
     pub attempt_seconds: u32,
     /// Seconds until an item that no channel took is tried again. The wait doubles.
@@ -58,6 +60,7 @@ pub struct Tuning {
 impl Default for Tuning {
     fn default() -> Self {
         Self {
+            event_batch: 256,
             attempt_seconds: 10,
             retry_min_seconds: 30,
             retry_max_seconds: 1800,
@@ -79,7 +82,12 @@ struct Key {
     slot: fn(&mut Tuning) -> &mut u32,
 }
 
-const KEYS: [Key; 11] = [
+const KEYS: [Key; 12] = [
+    Key {
+        name: "event_batch",
+        range: 1..=4096,
+        slot: |t| &mut t.event_batch,
+    },
     Key {
         name: "attempt_seconds",
         range: 1..=120,
@@ -142,6 +150,11 @@ const KEYS: [Key; 11] = [
 ];
 
 impl Tuning {
+    pub(crate) fn batch(self) -> std::num::NonZeroUsize {
+        std::num::NonZeroUsize::new(self.event_batch as usize)
+            .unwrap_or(std::num::NonZeroUsize::MIN)
+    }
+
     /// Take each good value of the table, and the default of each key it leaves out.
     fn apply(&mut self, table: Option<&Value>, bad: &mut Vec<String>) {
         let empty = Table::new();

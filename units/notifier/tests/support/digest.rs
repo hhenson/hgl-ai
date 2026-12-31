@@ -403,17 +403,51 @@ async fn a_stale_digest_tick_does_not_lose_events() {
     fleet
         .question("ask-1", "q-00000031", ask("p2", "Not lost"))
         .await;
-    fleet.schedule_tick("tick-stale", "digest", 1, -1).await;
+    let missed = fleet.schedule_tick("tick-stale", "digest", 1, -1).await;
     assert_eq!(handled(&mut up, "tick-stale").await, Handled::Done);
     assert!(fleet.attempts.try_recv().is_err());
-    assert_eq!(fleet.check("digest").await.0, Level::Ok);
-    assert_eq!(fleet.cursor().await, None);
+    let (level, detail) = fleet.check("digest").await;
+    assert_eq!(level, Level::Warn);
+    assert!(detail.contains(&format!("skipped expired tick at {missed}")));
+    assert_eq!(
+        fleet.cursor().await,
+        Some(json!({"through":0,"missed":missed}))
+    );
 
-    fleet.schedule_tick("tick-fresh", "digest", 2, 300).await;
+    let fresh = fleet.schedule_tick("tick-fresh", "digest", 2, 300).await;
     assert_eq!(handled(&mut up, "tick-fresh").await, Handled::Done);
     let sent = fleet.attempts.recv().await.unwrap();
     assert_eq!(sent.title, "p2 question: Not lost");
     fleet.settled("tick-fresh", "sent", "").await;
+    fleet.once(digest::RECORD, |v| v["through"] == fresh).await;
+    assert_eq!(fleet.check("digest").await.0, Level::Ok);
+    assert_eq!(fleet.cursor().await, Some(json!({"through":fresh})));
+}
+
+#[tokio::test]
+async fn settling_an_older_digest_does_not_clear_a_missed_tick() {
+    let mut fleet = Fleet::new(&[Some("down")]).await;
+    let mut up = fleet.start().await;
+    fleet
+        .question("ask-1", "q-00000031", ask("p2", "Pending"))
+        .await;
+    let first = fleet.schedule_tick("tick-first", "digest", 1, 300).await;
+    assert_eq!(handled(&mut up, "tick-first").await, Handled::Done);
+    fleet.attempts.recv().await.unwrap();
+    fleet.settled("tick-first", "unsent", "down").await;
+    let missed = fleet.schedule_tick("tick-missed", "digest", 2, -1).await;
+    assert_eq!(handled(&mut up, "tick-missed").await, Handled::Done);
+    up.stop().await;
+    let mut up = fleet.start().await;
+    fleet.after(30);
+    fleet.attempts.recv().await.unwrap();
+    let cursor = fleet.once(digest::RECORD, |v| v["through"] == first).await;
+    assert_eq!(cursor["missed"], missed);
+    assert_eq!(fleet.check("digest").await.0, Level::Warn);
+    let fresh = fleet.schedule_tick("tick-empty", "digest", 3, 300).await;
+    assert_eq!(handled(&mut up, "tick-empty").await, Handled::Done);
+    assert_eq!(fleet.cursor().await, Some(json!({"through":fresh})));
+    assert_eq!(fleet.check("digest").await.0, Level::Ok);
 }
 
 /// A queued urgent question answered by `evt.owner.answer` before a channel takes it is

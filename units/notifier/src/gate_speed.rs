@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::to_value;
 
 use crate::{
-    build_speed::{self, Windows},
+    build_speed::{History, Windows},
     item::{Item, ItemState},
     sender::Queue,
     settings::{Live, Settings},
@@ -131,6 +131,10 @@ pub async fn ask(hub: &dyn Hub, due: &str) -> hub::Result<()> {
 
 /// Report each hour that was asked for, in order. `true`: one waits for its gates.
 pub async fn round(hub: &dyn Hub, repos: &[String]) -> hub::Result<bool> {
+    resume(hub, repos, &mut History::default()).await
+}
+
+async fn resume(hub: &dyn Hub, repos: &[String], history: &mut History) -> hub::Result<bool> {
     let Some(state) = state(hub).await? else {
         return Ok(false);
     };
@@ -140,7 +144,7 @@ pub async fn round(hub: &dyn Hub, repos: &[String]) -> hub::Result<bool> {
             // The scheduler's clock is ahead of this one: the hour is not over here.
             return Ok(true);
         }
-        let report = build_speed::read(hub, Windows::hour(end), now, repos).await?;
+        let report = history.read(hub, Windows::hour(end), now, repos).await?;
         if report.awaiting() {
             return Ok(true);
         }
@@ -220,11 +224,15 @@ pub(crate) struct Speed {
 impl Speed {
     pub(crate) async fn run(&self) {
         let clock = self.hub.clock();
+        let mut history = History::default();
         loop {
-            let again = self.once().await.unwrap_or_else(|e| {
+            let again = self.once(&mut history).await.unwrap_or_else(|e| {
                 tracing::warn!("the gate-speed report: {e}; tried again");
                 true
             });
+            if !again {
+                history = History::default();
+            }
             let next = clock.now() + RETRY;
             tokio::select! {
                 () = self.stir.notified() => {}
@@ -233,14 +241,14 @@ impl Speed {
         }
     }
 
-    async fn once(&self) -> hub::Result<bool> {
+    async fn once(&self, history: &mut History) -> hub::Result<bool> {
         let settings = self.live.refresh();
         if settings.gate_speed.is_empty() {
             return Ok(false);
         }
         let hub = self.hub.as_ref();
         // Neither holds the other: a page of an earlier hour goes while a later one waits.
-        let waits = round(hub, &settings.gate_speed).await;
+        let waits = resume(hub, &settings.gate_speed, history).await;
         page(hub, &settings, &self.queue).await?;
         waits
     }
