@@ -19,6 +19,7 @@ pub struct Change {
     recipes: bool,
     /// The branch of a member touches a path that the builder's comparison does not show.
     /// It could leave out a step for that path, so the request has to be for all of them.
+    /// Not set for a unit train, whose requests and evidence are always for all steps.
     hidden: bool,
     /// The recipe can select the nightly trigger for a release cut.
     has_release: bool,
@@ -105,7 +106,6 @@ impl Change {
             ));
         }
         let mut change = Self::from_tests(tests, compared)?;
-        change.hidden = !sides().all(|paths| paths.is_subset(compared));
         // Forge reads the branch too.
         change.recipes |= recipes;
         Ok(change)
@@ -136,7 +136,10 @@ impl Change {
                 format!("the train's comparison with published main omits {path}"),
             ));
         }
-        Self::unit_train(tests, earlier, next, compared)
+        let mut change = Self::unit_train(tests, earlier, next, compared)?;
+        let mut members = earlier.iter().chain([next]);
+        change.hidden = !members.all(|m| m.branch.is_subset(compared));
+        Ok(change)
     }
 
     pub(crate) fn hides_path(&self) -> bool {
