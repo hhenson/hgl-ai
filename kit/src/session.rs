@@ -146,7 +146,7 @@ impl Session {
                 let result = census(
                     leader.pid,
                     &mut known,
-                    imp::list,
+                    imp::lists(),
                     |entry, verifying| member(entry, leader.pid, &mut sent, verifying),
                     || leader.handle.held(leader.pid),
                     |p| {
@@ -182,6 +182,8 @@ struct Entry {
     pid: u32,
     identity: Option<u128>,
     zombie: bool,
+    #[cfg(any(target_os = "macos", test))]
+    before: Option<u128>,
 }
 
 enum Seen<P> {
@@ -297,6 +299,8 @@ fn census<P>(
             pid,
             identity: None,
             zombie: false,
+            #[cfg(any(target_os = "macos", test))]
+            before: None,
         }));
         for (index, entry) in ids.into_iter().enumerate() {
             let Entry { pid, identity, .. } = entry;
@@ -450,6 +454,7 @@ mod tests {
                 pid,
                 identity: Some(pid.into()),
                 zombie: false,
+                before: None,
             })
             .collect()
     }

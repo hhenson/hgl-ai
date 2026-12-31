@@ -148,7 +148,21 @@ impl Handle {
 // Observe identity before checking the SID. Matching it after the next
 // proc_listallpids brackets that enumeration. A zombie may no longer have
 // a task, so use its BSD birth record in a separate namespace.
-pub(super) fn list() -> io::Result<Vec<Entry>> {
+pub(super) fn lists() -> impl FnMut() -> io::Result<Vec<Entry>> {
+    let mut previous = None;
+    move || {
+        // Only the verification pass needs evidence from before the list.
+        let before = previous.and_then(birth_table);
+        let mut entries = list()?;
+        previous = Some(entries.len());
+        if let Some(births) = before {
+            darwin::mark_before(&mut entries, &births);
+        }
+        Ok(entries)
+    }
+}
+
+fn list() -> io::Result<Vec<Entry>> {
     let mut entries: Vec<_> = pids()?
         .into_iter()
         .map(|pid| {
@@ -164,11 +178,14 @@ pub(super) fn list() -> io::Result<Vec<Entry>> {
                 pid,
                 identity,
                 zombie: false,
+                before: None,
             }
         })
         .collect();
-    if entries.iter().any(|e| e.identity.is_none()) {
-        supplement(&mut entries);
+    if entries.iter().any(|e| e.identity.is_none())
+        && let Some(births) = birth_table(entries.len())
+    {
+        darwin::supplement(&mut entries, &births);
     }
     Ok(entries)
 }
@@ -176,14 +193,17 @@ pub(super) fn list() -> io::Result<Vec<Entry>> {
 // Seatbelt permits listpids and sysctl-read but can restrict pidinfo to
 // the same sandbox. Keep the original PID list even on failure: still
 // signal verified members and leave any missing evidence inconclusive.
-fn supplement(entries: &mut [Entry]) {
+fn birth_table(count: usize) -> Option<darwin::Births> {
     let me = std::process::id();
-    let Ok(info) = bsd(me) else { return };
-    let Some(own) = darwin::birth(info.pbi_start_tvsec, info.pbi_start_tvusec) else {
-        return;
-    };
-    let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_ALL, 0];
-    let mut table = vec![0u8; (entries.len() + 64) * darwin::RECORD];
+    let info = bsd(me).ok()?;
+    let own = darwin::birth(info.pbi_start_tvsec, info.pbi_start_tvusec)?;
+    let mut table = vec![0u8; (count + 64) * darwin::RECORD];
+    let bytes = query(libc::KERN_PROC_ALL, 0, &mut table)?;
+    darwin::table_births(bytes, (me, own))
+}
+
+fn query(kind: c_int, pid: c_int, table: &mut [u8]) -> Option<&[u8]> {
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROC, kind, pid];
     let mut size = table.len();
     // SAFETY: mib names a read-only query. The output buffer holds size bytes.
     let rc = unsafe {
@@ -196,19 +216,15 @@ fn supplement(entries: &mut [Entry]) {
             0,
         )
     };
-    if rc == 0
-        && let Some(bytes) = table.get(..size)
-    {
-        darwin::supplement(entries, bytes, (me, own));
-    }
+    if rc == 0 { table.get(..size) } else { None }
 }
 
 pub fn zombie(pid: u32) -> bool {
     bsd(pid).is_ok_and(|b| b.pbi_status == libc::SZOMB)
 }
 
-// proc_listallpids supplies no generation in the list itself. Only an
-// identity observed on both sides of the listing can certify an outsider.
-pub(super) fn unchanged(_: Entry) -> bool {
-    false
+pub(super) fn unchanged(entry: Entry) -> bool {
+    let mut row = [0; darwin::RECORD];
+    query(libc::KERN_PROC_PID, entry.pid as c_int, &mut row)
+        .is_some_and(|after| darwin::unchanged(entry, after))
 }

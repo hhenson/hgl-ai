@@ -17,28 +17,40 @@ pub(super) fn birth(sec: u64, usec: u64) -> Option<u128> {
         .then_some((u128::from(sec) << 64) | u128::from(usec))
 }
 
-pub(super) fn supplement(entries: &mut [Entry], table: &[u8], own: (u32, u128)) {
+pub(super) type Births = HashMap<u32, (Option<u128>, bool)>;
+
+fn record(row: &[u8; RECORD]) -> (u32, Option<u128>, bool) {
+    let pid = u32::from_ne_bytes(row[40..44].try_into().unwrap());
+    let sec = u64::from_ne_bytes(row[..8].try_into().unwrap());
+    let usec = u32::from_ne_bytes(row[8..12].try_into().unwrap());
+    (pid, birth(sec, usec.into()), row[36] == SZOMB)
+}
+
+pub(super) fn table_births(table: &[u8], own: (u32, u128)) -> Option<Births> {
     let mut births = HashMap::new();
     let (rows, remainder) = table.as_chunks::<RECORD>();
     if !remainder.is_empty() {
-        return;
+        return None;
     }
     for row in rows {
-        let pid = u32::from_ne_bytes(row[40..44].try_into().unwrap());
-        let sec = u64::from_ne_bytes(row[..8].try_into().unwrap());
-        let usec = u32::from_ne_bytes(row[8..12].try_into().unwrap());
-        let zombie = row[36] == SZOMB;
-        if pid != 0
-            && births
-                .insert(pid, (birth(sec, usec.into()), zombie))
-                .is_some()
-        {
-            return;
+        let (pid, id, zombie) = record(row);
+        if pid != 0 && births.insert(pid, (id, zombie)).is_some() {
+            return None;
         }
     }
     if births.get(&own.0) != Some(&(Some(own.1), false)) {
-        return;
+        return None;
     }
+    Some(births)
+}
+
+pub(super) fn mark_before(entries: &mut [Entry], births: &Births) {
+    for entry in entries {
+        entry.before = births.get(&entry.pid).and_then(|&(id, _)| id);
+    }
+}
+
+pub(super) fn supplement(entries: &mut [Entry], births: &Births) {
     for entry in entries {
         if entry.identity.is_none()
             && let Some(&(Some(id), zombie)) = births.get(&entry.pid)
@@ -49,10 +61,20 @@ pub(super) fn supplement(entries: &mut [Entry], table: &[u8], own: (u32, u128)) 
     }
 }
 
+// The first birth predates proc_listallpids. The single record is read
+// after getsid, so a match covers both operations, even outside Seatbelt.
+pub(super) fn unchanged(entry: Entry, after: &[u8]) -> bool {
+    let Ok(row) = after.try_into() else {
+        return false;
+    };
+    let (pid, id, _) = record(row);
+    pid == entry.pid && id.is_some() && id == entry.before
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::{Seen, census};
+    use crate::session::{Seen, census, outside};
     use std::collections::HashSet;
 
     fn record(pid: u32, seconds: u64, status: u8) -> [u8; RECORD] {
@@ -69,6 +91,45 @@ mod tests {
             pid,
             identity: None,
             zombie: false,
+            before: None,
+        }
+    }
+
+    #[test]
+    fn launch_between_passes_needs_the_same_birth_after_getsid() {
+        for (pid, sec, sid, empty) in [
+            (9, 3, 2, true),
+            (9, 4, 2, false),
+            (8, 3, 2, false),
+            (9, 3, 9, false),
+        ] {
+            let mut lists =
+                [vec![unknown(7), unknown(8)], vec![unknown(7), unknown(9)]].into_iter();
+            let before = [record(6, 1, 2), record(7, 2, 2), record(9, 3, 2)].concat();
+            let births = table_births(&before, (6, birth(1, 123).unwrap())).unwrap();
+            let result = census(
+                7,
+                &mut HashSet::new(),
+                || {
+                    let mut entries = lists.next().unwrap();
+                    entries[0].identity = Some(42);
+                    if entries[1].pid == 9 {
+                        mark_before(&mut entries, &births);
+                    }
+                    Ok(entries)
+                },
+                |entry, verifying| {
+                    if entry.pid == 7 {
+                        return Ok(Seen::<()>::NewlyDead);
+                    }
+                    Ok(outside(entry.pid, sid, || {
+                        verifying && unchanged(entry, &record(pid, sec, 2))
+                    }))
+                },
+                || Ok(()),
+                |_| panic!("signal to outsider"),
+            );
+            assert_eq!(matches!(result, Ok(true)), empty);
         }
     }
 
@@ -85,6 +146,7 @@ mod tests {
                             pid: 7,
                             identity: Some(42),
                             zombie: false,
+                            before: None,
                         },
                         unknown(8),
                         unknown(9),
@@ -96,7 +158,8 @@ mod tests {
                         record(9, 3, SZOMB),
                     ]
                     .concat();
-                    supplement(&mut entries, &table, (6, birth(1, 123).unwrap()));
+                    let births = table_births(&table, (6, birth(1, 123).unwrap())).unwrap();
+                    supplement(&mut entries, &births);
                     assert_eq!(entries[0].identity, Some(42));
                     assert!(entries[2].zombie);
                     Ok(entries)
@@ -130,7 +193,9 @@ mod tests {
             [ours, record(8, 0, 2)].concat(),
         ] {
             let mut entries = [unknown(8)];
-            supplement(&mut entries, &table, (6, birth(1, 123).unwrap()));
+            if let Some(births) = table_births(&table, (6, birth(1, 123).unwrap())) {
+                supplement(&mut entries, &births);
+            }
             assert!(entries[0].identity.is_none());
         }
     }
