@@ -116,6 +116,29 @@ async fn read(hub: &dyn Hub, prefix: &str, id: &Value) -> Result<Option<Value>> 
 
 const BUILDS: &str = "doc.builder.build.";
 
+/// The builder's record of this build.
+pub(super) async fn build(hub: &dyn Hub, id: &Value) -> Result<Option<Value>> {
+    read(hub, BUILDS, id).await
+}
+
+/// Whether a run at this head passed after this place, and still counts.
+pub(super) async fn passed_since(
+    hub: &dyn Hub,
+    runs: &[Tested],
+    head: &str,
+    since: At,
+) -> Result<bool> {
+    for run in runs.iter().rev() {
+        if run.head == head
+            && run.at().newer(&since)
+            && Box::pin(in_force(hub, run)).await?.is_some()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Whether this build and the one whose work it states stand. A fence replaces
 /// that for its own ask alone: what another ask made from it stands. The rule is
 /// the tester's (`source_replaced` in units/tester/src/lane.rs), also that a

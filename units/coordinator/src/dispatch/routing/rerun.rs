@@ -509,6 +509,13 @@ impl Rerun {
         Ok(folded.map_or(Wait::Hidden, |_| Wait::Stands))
     }
 
+    /// Whether nothing runs for this ask any more: this was the last word on it,
+    /// and nobody has begun it again.
+    pub(super) async fn given_up(&self, hub: &dyn Hub, ask: &Value) -> Result<bool> {
+        let own = ask.is_string() && ask.as_str() == self.ask.as_deref();
+        Ok(own && matches!(self.next, Next::Told) && !self.replaced(hub).await?)
+    }
+
     /// Whether the same ask has newer work on record: the same again, or for a
     /// test run a newer build, whose own tests follow it.
     async fn replaced(&self, hub: &dyn Hub) -> Result<bool> {

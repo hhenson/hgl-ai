@@ -190,6 +190,11 @@ impl OneMore {
         }
     }
 
+    /// The implementor's head, by the newest of its turns that states one.
+    pub(super) fn head(&self) -> Option<&str> {
+        self.head.as_deref()
+    }
+
     /// Whether this worker had such a turn at this head. One that cannot be
     /// read counts as the same.
     fn used(&self, role: &str, head: Option<&str>) -> bool {

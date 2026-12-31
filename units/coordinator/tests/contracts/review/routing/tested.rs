@@ -8,7 +8,12 @@ const RECORD: &str = "The record of the passing Ready run that the Ready names."
 const EARLIER: &str = "The record of an earlier passing Ready run at this head.";
 
 /// The tester's verdict on a Ready build of the task's implementor.
-fn verdict(p: &Player, id: &str, head: &str, edit: impl FnOnce(&mut Message)) -> Message {
+pub(in crate::review::routing) fn verdict(
+    p: &Player,
+    id: &str,
+    head: &str,
+    edit: impl FnOnce(&mut Message),
+) -> Message {
     let mut m = event("tester/evt.tester.verdict.v2.examples/ok/ready-merged", 0);
     m.env.id = format!("run-{id}-v");
     let a = m.env.about.as_mut().unwrap();
@@ -22,13 +27,13 @@ fn verdict(p: &Player, id: &str, head: &str, edit: impl FnOnce(&mut Message)) ->
     m
 }
 
-const RUN: &str = "20261220-020200-cd0001";
+pub(in crate::review::routing) const RUN: &str = "20261220-020200-cd0001";
 
-const BUILD: &str = "20261220-020100-ab0001";
+pub(in crate::review::routing) const BUILD: &str = "20261220-020100-ab0001";
 const MAKER: &str = "20261220-010000-ab0009";
 
 /// The build of that verdict, with its very head, base and tree.
-async fn build(p: &Player, id: &str, edit: impl FnOnce(&mut Value)) {
+pub(in crate::review::routing) async fn build(p: &Player, id: &str, edit: impl FnOnce(&mut Value)) {
     let run = example("tester/evt.tester.verdict.v2.examples/ok/ready-merged.json");
     let mut doc = example("builder/doc.builder.build.v2.examples/ok/ready-worker.json");
     doc["id"] = json!(id);

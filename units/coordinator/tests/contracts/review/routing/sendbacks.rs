@@ -1224,7 +1224,7 @@ mod order;
 mod disputes;
 
 #[path = "tested.rs"]
-mod tested;
+pub(super) mod tested;
 
 #[path = "objection.rs"]
 mod objection;

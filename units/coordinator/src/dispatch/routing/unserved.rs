@@ -242,7 +242,84 @@ enum Handed {
     Waits,
 }
 
+/// The head that the forge has of the worker's branch, by the last turn in its
+/// document that says so. A push that is owed has not moved the branch.
+fn pushed(doc: &Value) -> Option<&str> {
+    let turns = doc["turns"].as_array()?;
+    turns.iter().rev().find_map(|turn| {
+        let done = turn["owed"]["done"]["body"]["end_head"].as_str();
+        let own = turn["body"]["end_head"].as_str();
+        done.or(own.filter(|_| turn["body"]["forge_has"] != false))
+    })
+}
+
 impl Row {
+    /// Whether this refusal is of a head that the branch has left (`moved`), and
+    /// the present head has a Ready build or its release run that is open or has
+    /// passed. Its answer moves the task on, and a turn for the refusal would
+    /// only move the head again (#7316).
+    async fn moved_on(&self, hub: &dyn Hub, back: &HandBack) -> Result<bool> {
+        let refused = self.refused_ready.as_ref();
+        if !refused.is_some_and(|r| r.cause == "moved" && r.ready().is(&back.ready())) {
+            return Ok(false);
+        }
+        let worker = self.task.worker("impl");
+        let Some(doc) = closing::worker_doc(hub, &worker).await? else {
+            return Ok(false);
+        };
+        let now = pushed(&doc).or(self.one_more.head());
+        for ask in doc["asks"].as_array().into_iter().flatten() {
+            if ask["kind"] == "build"
+                && ask["purpose"] == "ready"
+                && self.builds_now(hub, &doc, ask, now, &back.head).await?
+            {
+                return Ok(true);
+            }
+        }
+        let Some(now) = now.filter(|now| *now != back.head) else {
+            return Ok(false);
+        };
+        // The running turn took in the pass, and its Ready is still to come.
+        let matched = doc["turn"]["matched"].as_object();
+        let passed = matched.into_iter().flat_map(|m| m.values()).any(|ask| {
+            ask["purpose"] == "ready"
+                && (ask["head"] == now || ask["result"]["build"]["head"] == now)
+                && ask["result"]["test"]["status"] == "pass"
+        });
+        Ok(passed || tested::passed_since(hub, &self.routing.tested, now, back.ready()).await?)
+    }
+
+    /// Whether this open ask is for the present head and still gets an answer. It
+    /// is open until the bridge takes in the result, so a failed one counts: its
+    /// own note is on the way to the worker.
+    async fn builds_now(
+        &self,
+        hub: &dyn Hub,
+        doc: &Value,
+        ask: &Value,
+        now: Option<&str>,
+        refused: &str,
+    ) -> Result<bool> {
+        let build = tested::build(hub, &ask["ref"]).await?.unwrap_or_default();
+        let Some(head) = ask["head"].as_str().or(build["head"].as_str()) else {
+            return Ok(false);
+        };
+        // A turn asks at the head that it pushed, before its own end is on record.
+        let running = ask["turn"].is_string() && ask["turn"] == doc["turn"]["id"];
+        if head == refused || !running && now.is_some_and(|now| now != head) {
+            return Ok(false);
+        }
+        if build["status"] == "stopped" {
+            return Ok(false);
+        }
+        for rerun in &self.reruns {
+            if rerun.given_up(hub, &ask["id"]).await? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Drop any pending refused-Ready escalation whose decision is already out
     /// once a later turn of the implementor has started.
     pub(super) async fn drop_unserved_escalations(
@@ -368,8 +445,9 @@ impl Handling<'_> {
         Ok(None)
     }
 
-    /// Send what is kept. A newer Ready or the task's end takes back what did
-    /// not go out; a note that did still gets its decision.
+    /// Send what is kept. A newer Ready, the task's end or, for a Ready that the
+    /// branch has left, the Ready work of its present head takes back what did not
+    /// go out; a note that did still gets its decision.
     pub(in crate::dispatch) async fn hand_back(
         &self,
         hub: &dyn Hub,
@@ -380,8 +458,9 @@ impl Handling<'_> {
         let mut at = 0;
         while let Some(back) = j.row.unserved.get(at).cloned() {
             let newest = j.row.review.newest_ready();
-            let current =
-                !j.row.work.ended && newest.is_none_or(|(at, _)| !at.newer(&back.ready()));
+            let current = !j.row.work.ended
+                && newest.is_none_or(|(at, _)| !at.newer(&back.ready()))
+                && !Box::pin(j.row.moved_on(hub, &back)).await?;
             let held = self.landing.followed(&j.row.task.repo) || j.row.held;
             match self.hand(hub, j, &back, current, held).await? {
                 Handed::Unsure => {
