@@ -8,7 +8,7 @@ use super::{
     due::{Due, Job, Trouble},
     figures::Source,
     landings,
-    missed::Missed,
+    missed::{Missed, Which, create},
     ready,
 };
 use crate::{fact::digest, http::Method};
@@ -577,6 +577,10 @@ impl Decisions {
         }
     }
 
+    fn kinds(&self) -> [&Missed; 2] {
+        [&self.decisions, &self.answers]
+    }
+
     fn missed(&self, kind: &str) -> &Missed {
         if kind == DECIDED {
             &self.decisions
@@ -696,6 +700,11 @@ impl Decisions {
         }
     }
 
+    /// How far the read of EVT is, while one runs.
+    pub fn reading(&self) -> Option<String> {
+        self.kinds().into_iter().find_map(Missed::reading)
+    }
+
     pub fn check(&self) -> Check {
         const NAME: &str = "decided";
         let (figures, wrong) = self.figures.now();
@@ -776,7 +785,7 @@ async fn save(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Result<(), Hub
         },
         None => {
             let item = Item::new(hub, msg, false).await?;
-            hub.doc_create(&name, json!(item)).await?;
+            create(hub, &name, json!(item)).await?;
             item
         }
     };
@@ -809,8 +818,17 @@ pub(super) async fn load(ingress: &Ingress) -> crate::Result<()> {
             }
         }
     }
-    for missed in [&decisions.decisions, &decisions.answers] {
-        let mut scan = missed.scan(hub).await.map_err(unread)?;
+    catch_up(ingress, Which::All).await
+}
+
+/// Save each event in EVT since the last one of its kind that was saved.
+pub(super) async fn catch_up(ingress: &Ingress, which: Which) -> crate::Result<()> {
+    let hub = ingress.hub.as_ref();
+    let unread = |_| crate::invalid("could not read the owner's decisions and answers");
+    for missed in ingress.decisions.kinds() {
+        let Some(mut scan) = missed.scan(hub, which).await.map_err(unread)? else {
+            continue;
+        };
         while let Some(msg) = scan.next().await.map_err(unread)? {
             // One that is not valid is refused when it is delivered.
             if valid(&msg) {

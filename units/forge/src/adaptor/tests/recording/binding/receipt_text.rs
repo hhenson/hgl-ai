@@ -337,7 +337,7 @@ async fn the_first_start_leaves_out_what_was_there_and_a_later_one_finds_what_it
     assert_eq!(rig.trouble(), QUIET);
 }
 
-fn designer_read(kind: &str, id: &str, at: u64, said: &str) -> Message {
+pub(super) fn designer_read(kind: &str, id: &str, at: u64, said: &str) -> Message {
     let mut m = example(id, at);
     m.env.kind = kind.into();
     m.env.v = if kind == receipts::BLOCKED { 1 } else { 2 };
@@ -416,7 +416,7 @@ async fn only_a_bridges_designer_contract_read_for_a_ready_repository_is_posted(
     assert!(rig.comments().is_empty());
 }
 
-fn read_draft(m: Message) -> Draft {
+pub(super) fn read_draft(m: Message) -> Draft {
     Draft::new(m.env.kind, m.body)
         .v(m.env.v)
         .id(m.env.id)

@@ -12,6 +12,7 @@ mod close;
 mod debug;
 mod deputy;
 mod distil;
+mod elsewhere;
 mod endpoint;
 mod escalate;
 mod git;

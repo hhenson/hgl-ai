@@ -147,6 +147,8 @@ struct Event<'a> {
     request: Result<Option<requests::Request>, ()>,
     confirmed_ready: Option<PendingReady>,
     moved_comments: Vec<(u64, Task, Task)>,
+    // Progress of a build that is in `Picture::ended_builds`.
+    over: bool,
 }
 impl<'a> Event<'a> {
     fn new(m: &'a Message, at: String) -> Self {
@@ -163,6 +165,7 @@ impl<'a> Event<'a> {
             request: Ok(None),
             confirmed_ready: None,
             moved_comments: Vec::new(),
+            over: false,
         };
         if pipeline::is_result(event.kind) {
             event.request = requests::Request::read(&event);
@@ -722,6 +725,9 @@ struct Picture {
     threads: BTreeMap<Task, Arc<thread::Thread>>,
     #[serde(with = "saved::pairs")]
     running: BTreeMap<(String, String), BTreeSet<Task>>,
+    // The builds that have a result, or whose PR closed while they ran. Progress can
+    // be delivered after that, also once the PR is open again.
+    ended_builds: BTreeSet<String>,
     usual: usual::Usual,
     #[serde(skip)]
     days: days::Days,
@@ -1004,6 +1010,26 @@ impl Picture {
                 }
             }
         }
+        // Work can show a build for a PR that another task owns.
+        if let Some(key) = &pr
+            && self.table.closed(key)
+        {
+            for (t, work) in &self.work {
+                if t.repo != key.0 {
+                    continue;
+                }
+                for id in work.builds_for_pr(key.1) {
+                    self.ended_builds.insert(id.into());
+                    refresh.insert(t.clone());
+                }
+            }
+            if e.kind == "evt.builder.progress" {
+                self.ended_builds.insert(text(&e.b["work"]["id"]).into());
+            }
+        }
+        if e.kind == "evt.builder.progress" {
+            e.over = self.ended_builds.contains(text(&e.b["work"]["id"]));
+        }
         // A completion need only name the work. The earlier progress
         // or start already associated it with the task.
         match e.kind {
@@ -1011,7 +1037,7 @@ impl Picture {
                 let key = (e.unit.into(), text(&e.b["run"]).into());
                 tasks.extend(self.running.remove(&key).into_iter().flatten());
             }
-            "evt.builder.progress" | "evt.tester.progress" | "evt.tester.run" => {
+            "evt.builder.progress" | "evt.tester.progress" | "evt.tester.run" if !e.over => {
                 // A PR can change hands between start, progress and end.
                 // Remember every task that displays this work.
                 let id = if e.kind == "evt.tester.run" {
@@ -1050,6 +1076,9 @@ impl Picture {
                     .into_iter()
                     .filter_map(Value::as_str)
                 {
+                    if e.unit == "builder" {
+                        self.ended_builds.insert(id.into());
+                    }
                     let key = (e.unit.to_owned(), id.to_owned());
                     tasks.extend(self.running.remove(&key).into_iter().flatten());
                 }

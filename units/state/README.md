@@ -96,6 +96,10 @@ decision comes, the report's own reason is shown. `status REPO#N` shows the
 decision's reason in its line. The line of an `escalate`, `block` or `park` has
 its reason too (hgl-ai#5125).
 
+The operator can ask for a build with no seat. Its end ends the task's
+`progress`, and a `not-run` of it starts no wait: no seat waits for it, and no
+later event would settle that wait (hgl-ai#7401).
+
 A control seat's turn whose `can_write` is false, such as the controller's on an
 escalation, is not work on the task: the task keeps its state, `waits` and
 reason until something else changes them. A wait for that turn itself, such as a
@@ -222,9 +226,14 @@ as split in hgl-ai#2391. All paths below are relative to the v2 source tree.
 
 For #2669 the same port keeps the table and pipeline tests. No tests were
 omitted from #2391. Typed requester and ask matching has no v2 source.
-State reads both built majors. A name selects a control seat. Worker and
+State reads built v1 to v4. A name selects a control seat. Worker and
 topic results use the kit's seat parts. Only the request envelope ID
 correlates a result with its ask, within that seat and task.
+A result of any version ends the progress of its build, also progress that is
+delivered after it. A compile-only v3 that passed is `compiled` in the timeline
+and no test verdict. When a pull request closes, builder progress that names it
+ends on every task, and stays ended if the pull request opens again. Other builds
+go on (hgl-ai#7383).
 
 The seat document shows one wait. The newest outstanding retry takes
 precedence, followed by the current bridge wait and then a test handoff.
