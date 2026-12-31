@@ -26,11 +26,33 @@ impl Table {
     }
 }
 
-/// For [`Options::tuning`]: takes the table and leaves it to [`Table::read`], whose
-/// errors name the key.
-pub(super) fn read_apart<'de, D: serde::Deserializer<'de>>(table: D) -> Result<Tuning, D::Error> {
-    serde::de::IgnoredAny::deserialize(table)?;
-    Ok(Tuning::default())
+/// The whole of `[bridge]`, of one parse, with its figures apart for the kit's reader.
+#[derive(Deserialize)]
+#[serde(try_from = "toml::Table")]
+pub(super) struct HostTable {
+    opts: Options,
+    figures: Table,
+}
+
+impl TryFrom<toml::Table> for HostTable {
+    type Error = toml::de::Error;
+
+    fn try_from(mut table: toml::Table) -> Result<Self, Self::Error> {
+        let tuning = table.remove("tuning");
+        Ok(Self {
+            opts: table.try_into()?,
+            figures: Table { tuning },
+        })
+    }
+}
+
+impl HostTable {
+    pub fn read(self) -> kit::settings::Result<Options> {
+        Ok(Options {
+            tuning: self.figures.read()?,
+            ..self.opts
+        })
+    }
 }
 
 /// The figures of the host file for a command, which most hosts run with no
@@ -313,5 +335,30 @@ mod tests {
             assert!(said.contains(key), "{bad}: {said}");
         }
         assert!(read("tuning=3\n").is_err());
+        // A fault elsewhere in `[bridge]` keeps its key and where that is.
+        for (bad, why) in [
+            ("quite=3", "unknown key `quite`"),
+            (
+                "[bridge.logins.main]\nruntime=3",
+                "a value of the wrong type, in `logins.main.runtime`",
+            ),
+        ] {
+            let said = read(&format!("{bad}\n")).unwrap_err().to_string();
+            assert!(said.ends_with(why), "{bad}: {said}");
+        }
+    }
+
+    #[test]
+    fn options_read_by_serde_alone_have_their_figures() {
+        let read = |tuning: Value| {
+            serde_json::from_value::<Options>(json!({
+                "host": "one", "roles": "roles", "data_dir": "d", "tuning": tuning
+            }))
+            .map(|opts| opts.tuning.quiet_beats)
+        };
+        assert_eq!(read(json!({"quiet_beats": 3})).unwrap(), 3);
+        for bad in [json!({"quiet_beats": "x"}), json!({"quite_beats": 3})] {
+            assert!(read(bad).is_err());
+        }
     }
 }
