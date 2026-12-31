@@ -48,9 +48,6 @@ pub struct Tuning {
     /// again after this many beats without a change. Every reader of the event
     /// pays for each.
     pub state_beats: u32,
-    /// What a control seat does now is stated at once when it changes, and again after
-    /// this without a change, at the next beat. Every reader of the event pays for each.
-    pub seat_alive_s: u32,
     /// A late note for a clearing that is not marked yet is looked at again
     /// after this.
     pub late_note_s: u32,
@@ -130,7 +127,6 @@ impl Default for Tuning {
             debt_retry_s: HOUR_S,
             quiet_beats: 10,
             state_beats: 20,
-            seat_alive_s: 600,
             late_note_s: 30,
             hub_retry_s: 2,
             seat_lease_s: LEAST_LEASE_S,
@@ -216,13 +212,12 @@ impl Tuning {
         Err(invalid(&wrong))
     }
 
-    fn rows(&self) -> [(&'static str, u32); 29] {
+    fn rows(&self) -> [(&'static str, u32); 28] {
         [
             ("close_again_s", self.close_again_s),
             ("debt_retry_s", self.debt_retry_s),
             ("quiet_beats", self.quiet_beats),
             ("state_beats", self.state_beats),
-            ("seat_alive_s", self.seat_alive_s),
             ("late_note_s", self.late_note_s),
             ("hub_retry_s", self.hub_retry_s),
             ("seat_lease_s", self.seat_lease_s),
@@ -268,10 +263,6 @@ impl Tuning {
 
     pub fn hub_retry(&self) -> TimeDelta {
         TimeDelta::seconds(self.hub_retry_s.into())
-    }
-
-    pub fn seat_alive(&self) -> TimeDelta {
-        TimeDelta::seconds(self.seat_alive_s.into())
     }
 
     pub fn seat_lease(&self) -> TimeDelta {

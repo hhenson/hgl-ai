@@ -732,8 +732,8 @@ impl SeatRt {
         Ok(())
     }
 
-    /// State what the seat does now, if that changed or was last stated `seat_alive_s`
-    /// ago. This runs at each pass of the loop, which any seat's work causes.
+    /// State what the seat does now, if that changed or was last stated `state_beats`
+    /// beats ago. This runs at each pass of the loop, which any seat's work causes.
     pub async fn beat(&mut self, bus: &Bus, state: &RunState) -> Result<()> {
         let record = bus.record(&self.doc).await?;
         let mut body = json!({"seat":self.cfg.seat(),"role":self.cfg.role,
@@ -808,9 +808,12 @@ impl SeatRt {
             news["turn"] = bound::turn_event(turn);
         }
         let now = bus.hub.clock().now();
+        let again = chrono::Duration::seconds(
+            i64::from(state.tuning.state_beats) * i64::from(kit::tuning::BEAT_S),
+        );
         if let Some((said, at)) = &self.said
             && *said == news
-            && now - *at < state.tuning.seat_alive()
+            && now - *at < again
         {
             return Ok(());
         }

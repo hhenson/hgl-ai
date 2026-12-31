@@ -723,7 +723,7 @@ async fn an_idle_control_seat_is_stated_once_while_another_works() {
     const PASSES: usize = 100;
     let mut h = H::new(json!([])).await;
     h.opts.roles = h.opts.data_dir.join("no-roles");
-    h.opts.tuning.seat_alive_s = 60;
+    h.opts.tuning.state_beats = 2;
     let mut both = rules(json!([]));
     let mut other = both["seat"][0].clone();
     other["name"] = json!("other");
@@ -764,7 +764,7 @@ async fn an_idle_control_seat_is_stated_once_while_another_works() {
     h.check_loop(&mut running).await;
     let after = desk(&h.p.hub);
 
-    // With no change it is stated again once `seat_alive_s` is over, and not at each beat.
+    // With no change it is stated again after `state_beats` beats, and not at each.
     let refreshes = |hub: &MemoryHub| hub.writes().iter().filter(|w| w.name == SEAT).count();
     let written = refreshes(&h.p.hub);
     h.p.clock.advance(chrono::Duration::seconds(31));
