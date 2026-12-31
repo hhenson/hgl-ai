@@ -1521,6 +1521,13 @@ impl Hub for FaultHub {
         }
         Ok(res)
     }
+    async fn doc_delete(
+        &self,
+        name: &str,
+        revision: hgl_ai_kit::Revision,
+    ) -> hgl_ai_kit::hub::Result<()> {
+        self.inner.doc_delete(name, revision).await
+    }
     async fn doc_watch(&self, name: &str) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Revisions> {
         self.inner.doc_watch(name).await
     }
@@ -1604,6 +1611,7 @@ async fn f2_rewrite_retries_hub_errors_after_pending_journal() {
     // Cut on the target write.
     bus.cut(&target, 0);
     let (req1, ov1) = rewrite_req("ov-f2-target", "codex", &r.account, 0.0, "20261218T200000Z");
+    assert!(svc.way_or_later(&ctx, &req1, &ov1).await.is_none());
     assert!(matches!(
         svc.way(&ctx, &req1, &ov1).await,
         hgl_ai_kit::WayOutcome::Done(_)
@@ -1624,6 +1632,7 @@ async fn f2_rewrite_retries_hub_errors_after_pending_journal() {
         5.0,
         "20261218T210000Z",
     );
+    assert!(svc.way_or_later(&ctx, &req2, &ov2).await.is_none());
     assert!(matches!(
         svc.way(&ctx, &req2, &ov2).await,
         hgl_ai_kit::WayOutcome::Done(_)
@@ -1653,6 +1662,7 @@ async fn f2_rewrite_retries_hub_errors_after_pending_journal() {
         12.0,
         "20261218T220000Z",
     );
+    assert!(svc.way_or_later(&fctx, &req3, &ov3).await.is_none());
     assert!(matches!(
         svc.way(&fctx, &req3, &ov3).await,
         hgl_ai_kit::WayOutcome::Done(_)
@@ -1682,6 +1692,7 @@ async fn f2_rewrite_retries_hub_errors_after_pending_journal() {
         18.0,
         "20261218T230000Z",
     );
+    assert!(svc.way_or_later(&fctx2, &req4, &ov4).await.is_none());
     assert!(matches!(
         svc.way(&fctx2, &req4, &ov4).await,
         hgl_ai_kit::WayOutcome::Done(_)
@@ -1722,6 +1733,12 @@ async fn f3_pending_rewrite_after_target_write_never_replays_over_newer_state() 
     hub.doc_update(&target, a_val.clone(), before_rev)
         .await
         .unwrap();
+    hub.doc_create(
+        &format!("doc.usage.rewrite-pending.{target}.ov-f3-a"),
+        json!(true),
+    )
+    .await
+    .unwrap();
     hub.doc_create(
         &rewrite_doc_name("ov-f3-a"),
         json!({
@@ -1769,6 +1786,12 @@ async fn f3_pending_rewrite_after_target_write_never_replays_over_newer_state() 
     hub.doc_update(&target2, c_val.clone(), before2_rev)
         .await
         .unwrap();
+    hub.doc_create(
+        &format!("doc.usage.rewrite-pending.{target2}.ov-f3-c"),
+        json!(true),
+    )
+    .await
+    .unwrap();
     hub.doc_create(
         &rewrite_doc_name("ov-f3-c"),
         json!({
@@ -2037,7 +2060,7 @@ async fn f2_round2_create_lost_ack_and_redelivery_retry_to_done() {
     let base_val = serde_json::to_value(&base).unwrap();
     let base_rev = hub.doc_create(&target, base_val.clone()).await.unwrap();
 
-    // Case 1: create ack lost AND the immediately following re-read fails -> still finishes Done.
+    // Case 1: initial read fails AND the next delivery loses the create ack -> still finishes Done.
     let j1_key = rewrite_doc_name("ov-f2r2-create-lost");
     let fault_create = Arc::new(FaultHub {
         inner: Arc::new(hub.clone()),
@@ -2056,6 +2079,8 @@ async fn f2_round2_create_lost_ack_and_redelivery_retry_to_done() {
         22.0,
         "20261218T200000Z",
     );
+    assert!(svc.way_or_later(&ctx1, &req1, &ov1).await.is_none());
+    assert!(svc.way_or_later(&ctx1, &req1, &ov1).await.is_none());
     assert!(matches!(
         svc.way(&ctx1, &req1, &ov1).await,
         hgl_ai_kit::WayOutcome::Done(_)
@@ -2080,6 +2105,7 @@ async fn f2_round2_create_lost_ack_and_redelivery_retry_to_done() {
         25.0,
         "20261218T203000Z",
     );
+    assert!(svc.way_or_later(&ctx_plain, &req1b, &ov1b).await.is_none());
     assert!(matches!(
         svc.way(&ctx_plain, &req1b, &ov1b).await,
         hgl_ai_kit::WayOutcome::Done(_)
@@ -2126,6 +2152,7 @@ async fn f2_round2_create_lost_ack_and_redelivery_retry_to_done() {
         33.0,
         "20261218T210000Z",
     );
+    assert!(svc.way_or_later(&ctx_plain, &req2, &ov2).await.is_none());
     assert!(matches!(
         svc.way(&ctx_plain, &req2, &ov2).await,
         hgl_ai_kit::WayOutcome::Done(_)
@@ -2146,6 +2173,7 @@ async fn f2_round2_create_lost_ack_and_redelivery_retry_to_done() {
         unit: "usage".into(),
         hub: fault_done,
     };
+    assert!(svc.way_or_later(&ctx3, &req2, &ov2).await.is_none());
     assert!(matches!(
         svc.way(&ctx3, &req2, &ov2).await,
         hgl_ai_kit::WayOutcome::Done(_)

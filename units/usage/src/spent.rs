@@ -8,9 +8,9 @@
 use anyhow::{Result, bail};
 use hgl_ai_kit::clock::parse_stamp;
 use hgl_ai_kit::hub::{is_host, is_seat};
-use hgl_ai_kit::{About, Draft, Hub, Message, Seat};
+use hgl_ai_kit::{About, Draft, EventStep, Hub, HubError, Message, Place, Revision, Seat, Time};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::record::{Runtime, UsageRecord, check_account, check_profile, check_stamp};
@@ -288,6 +288,57 @@ async fn resolve_account(
     Ok(Some((rec.account.clone(), rec.profile.clone())))
 }
 
+/// A pending publication is conditional on the stream still ending at `after`.
+/// Even a sender held beyond the duplicate window can only fill that one slot.
+#[derive(Serialize, Deserialize)]
+struct Receipt {
+    stream: Time,
+    after: u64,
+    sent: bool,
+}
+
+fn receipt_name(id: &str) -> String {
+    format!("doc.usage.spent-receipt.{id}")
+}
+
+/// Import pre-receipt publications once. No index of unrelated event IDs is retained.
+pub(crate) async fn migrate(hub: &dyn Hub) -> Result<()> {
+    const HISTORY: &str = "doc.usage.spent-history";
+    if hub.doc_get(HISTORY).await?.is_some() {
+        return Ok(());
+    }
+    let stream = hub.stream_state(SPENT).await?.created;
+    let mut earlier = crate::task::Earlier::open(hub, &[SPENT]).await?;
+    while let Some(msg) = earlier.next(hub).await? {
+        if !msg.env.id.starts_with("allowance-spent-") {
+            continue;
+        }
+        let receipt = Receipt {
+            stream,
+            after: msg.place.seq - 1,
+            sent: true,
+        };
+        match hub
+            .doc_create(&receipt_name(&msg.env.id), json!(receipt))
+            .await
+        {
+            Ok(_) | Err(HubError::Conflict { .. }) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    anyhow::ensure!(
+        hub.stream_state(SPENT).await?.created == stream,
+        "event stream replaced during spent migration"
+    );
+    match hub
+        .doc_create(HISTORY, json!({"through": earlier.tail.seq}))
+        .await
+    {
+        Ok(_) | Err(HubError::Conflict { .. }) => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// Publish `evt.usage.spent.v1` if `msg` is a validated `evt.bridge.turn` (v2 or v3) ending
 /// on a spent allowance and not yet published. Returns `Ok(true)` when a new event was
 /// published, `Ok(false)` when the turn was not allowance-spent, was already published, or
@@ -297,11 +348,97 @@ pub async fn publish_if_spent(hub: &dyn Hub, msg: &Message) -> Result<bool> {
         return Ok(false);
     };
     let id = event_id(&turn.turn_id, &turn.at);
-    if hub.fetch(&id).await?.is_some() {
-        return Ok(false);
+    let key = receipt_name(&id);
+    let mut published = false;
+    let mut draft = None;
+    loop {
+        let held = hub.doc_get(&key).await?;
+        // Do not depend on today's login to confirm an earlier publication.
+        // Resolve new refusals before sampling the tail for the conditional send.
+        if held.is_none() && draft.is_none() {
+            draft = prepare(hub, &turn, &id).await?;
+            if draft.is_none() {
+                return Ok(false);
+            }
+        }
+        let state = hub.stream_state(SPENT).await?;
+        if let Some(doc) = &held {
+            let receipt: Receipt = serde_json::from_value(doc.value.clone())?;
+            if receipt.stream == state.created {
+                if receipt.sent {
+                    return Ok(published);
+                }
+                if state.last > receipt.after {
+                    let after = Place::new(&state.stream, receipt.after);
+                    let through = Place::new(&state.stream, receipt.after + 1);
+                    match hub
+                        .event_next(&[SPENT.to_owned()], &after, &through)
+                        .await?
+                    {
+                        EventStep::Event(msg) if msg.env.id == id => {
+                            let done = Receipt {
+                                sent: true,
+                                ..receipt
+                            };
+                            if store::put_rev(hub, &key, held.as_ref(), json!(done))
+                                .await?
+                                .is_some()
+                            {
+                                return Ok(published);
+                            }
+                            continue;
+                        }
+                        EventStep::Event(_) | EventStep::Passed(_) => {}
+                        _ => bail!("cannot confirm spent publication {id} at {through}"),
+                    }
+                }
+            }
+        }
+        let Some(event) = &draft else {
+            draft = prepare(hub, &turn, &id).await?;
+            if draft.is_none() {
+                return Ok(false);
+            }
+            continue;
+        };
+        let pending = Receipt {
+            stream: state.created,
+            after: state.last,
+            sent: false,
+        };
+        let Some(rev) = store::put_rev(hub, &key, held.as_ref(), json!(pending)).await? else {
+            continue;
+        };
+        let sent = match hub
+            .publish(event.clone().expected_events_tail(state.last))
+            .await
+        {
+            Ok(sent) => sent,
+            // Reconcile a new reservation that lost the slot. If a recovery
+            // send also loses, let the kit redeliver instead of chasing a busy
+            // event stream under the service lock.
+            Err(HubError::Conflict { .. }) if held.is_none() => continue,
+            Err(e) => return Err(e.into()),
+        };
+        if hub.stream_state(SPENT).await?.created != state.created {
+            continue;
+        }
+        published |= !sent.duplicate;
+        let done = Receipt {
+            sent: true,
+            ..pending
+        };
+        match hub.doc_update(&key, json!(done), Revision(rev)).await {
+            Ok(_) => return Ok(published),
+            Err(HubError::Conflict { .. }) => continue,
+            Err(e) => return Err(e.into()),
+        }
     }
+}
+
+async fn prepare(hub: &dyn Hub, turn: &SpentTurn, id: &str) -> Result<Option<Draft>> {
     let bound = if turn.account.is_none() || turn.model.is_none() {
-        standing_binding(hub, &turn).await?
+        standing_binding(hub, turn).await?
     } else {
         None
     };
@@ -309,38 +446,38 @@ pub async fn publish_if_spent(hub: &dyn Hub, msg: &Message) -> Result<bool> {
     let model = turn.model.clone().or(bound_model);
     let Some(model) = model.filter(|m| !m.is_empty()) else {
         warn_skip(&turn.source_id, &turn.turn_id, "missing model");
-        return Ok(false);
+        return Ok(None);
     };
     let bound_account = bound.as_ref().and_then(|b| b.account.clone());
     let named = turn.account.clone().or(bound_account);
     let Some(named) = named.filter(|a| !a.is_empty()) else {
         warn_skip(&turn.source_id, &turn.turn_id, "missing account");
-        return Ok(false);
+        return Ok(None);
     };
-    let resolved = resolve_account(hub, &turn, &named).await?;
+    let resolved = resolve_account(hub, turn, &named).await?;
     let Some((account, record_profile)) = resolved else {
         warn_skip(
             &turn.source_id,
             &turn.turn_id,
             "12-hex account fingerprint could not be resolved",
         );
-        return Ok(false);
+        return Ok(None);
     };
-    let profile = turn.profile.or(record_profile);
+    let profile = turn.profile.clone().or(record_profile);
     let profile = profile.filter(|p| check_profile(p).is_ok());
     let refusal = QuotaRefusal {
         runtime: turn.runtime,
         profile,
         account,
-        host: turn.host,
+        host: turn.host.clone(),
         seat: seat_name(&turn.seat),
-        family: turn.family,
+        family: turn.family.clone(),
         model,
-        at: turn.at,
+        at: turn.at.clone(),
     };
     if let Err(err) = refusal.validate() {
         warn_skip(&turn.source_id, &turn.turn_id, &err.to_string());
-        return Ok(false);
+        return Ok(None);
     }
     let body = serde_json::to_value(&refusal)?;
     if !schema::accepts("evt.usage.spent.v1", &body) {
@@ -349,16 +486,15 @@ pub async fn publish_if_spent(hub: &dyn Hub, msg: &Message) -> Result<bool> {
             &turn.turn_id,
             "payload does not fit evt.usage.spent.v1",
         );
-        return Ok(false);
+        return Ok(None);
     }
     let mut draft = Draft::new(SPENT, body).id(id);
-    if let Some(task) = turn.task {
+    if let Some(task) = &turn.task {
         draft = draft.about(About {
-            repo: Some(task.repo),
+            repo: Some(task.repo.clone()),
             issue: Some(task.issue),
             ..About::default()
         });
     }
-    hub.publish(draft).await?;
-    Ok(true)
+    Ok(Some(draft))
 }

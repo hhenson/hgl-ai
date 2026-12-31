@@ -1997,7 +1997,29 @@ async fn token_updates_reuse_an_unchanged_completed_leaf() {
         () = gate.reached() => panic!("reread the completed leaf"),
         _ = b.give(run("more")) => {}
     }
+    gate.open();
     let host = b.host_doc("doc.usage.host.host-a").await.unwrap();
     assert_eq!(host["by"][0]["tasks"][0]["task"]["issue"], 41);
     assert_eq!(host["cost"]["input_tokens"], 200);
+
+    // A second instance advances the completed branch. The warm instance must
+    // pick up the new class without reusing rows from the previous revision.
+    let change = b
+        .publish(Send {
+            sender: "forge",
+            kind: "evt.forge.issue",
+            v: 1,
+            id: "new-class",
+            stamp: "20261220T103000Z",
+            about: about_repo("demo"),
+            body: issue_labelled(41, &["complexity:complex"]),
+        })
+        .await;
+    assert_eq!(
+        UsageService::default().handle(&b.ctx, &change).await,
+        Handled::Done
+    );
+    b.give(run("after-change")).await;
+    let host = b.host_doc("doc.usage.host.host-a").await.unwrap();
+    assert_eq!(host["by"][0]["class"], "complex");
 }

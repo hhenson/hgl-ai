@@ -1523,6 +1523,8 @@ async fn failed_corrective_delete_recovers_on_redelivery_and_restart() {
 
     for recover_by_restart in [false, true] {
         let b = bench();
+        // Recovery must work even when the one-time scan has already run.
+        cost::settle_pending(b.ctx.hub.as_ref()).await.unwrap();
         let a40 = about("demo", Some(12), Some(40), Some(HEAD_1));
         let d_open40 = event("evt.forge.pr", 1, "open-40", a40, opened.clone());
         let m_open40 = b.give("forge", at, d_open40).await;
@@ -1578,7 +1580,19 @@ async fn failed_corrective_delete_recovers_on_redelivery_and_restart() {
             let hub = &b.ctx.hub;
             let h = json!({"through": 10});
             hub.doc_create("doc.usage.cost-history", h).await.unwrap();
+            assert!(
+                !hub.doc_keys("doc.usage.cost-pending.")
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
             cost::settle_pending(hub.as_ref()).await.unwrap();
+            assert!(
+                hub.doc_keys("doc.usage.cost-pending.")
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
         } else {
             let fresh = UsageService::default();
             assert_eq!(fresh.handle(&b.ctx, &m_open40_retry).await, Handled::Done);

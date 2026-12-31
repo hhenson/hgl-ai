@@ -1559,6 +1559,62 @@ struct PrTaskLink {
     heads: BTreeSet<String>,
 }
 
+const PENDING: &str = "doc.usage.cost-pending.";
+
+/// Separate overlapping publishers. A stale create can still succeed *after*
+/// another writer has deleted the output and cleared its own marker.
+struct Pending {
+    name: String,
+    revision: Revision,
+}
+
+impl Pending {
+    async fn begin(hub: &dyn Hub, repo: &str, pr: u64) -> Result<Self> {
+        let base = format!(
+            "{PENDING}{}.{pr}",
+            key_token(repo).map_err(anyhow::Error::msg)?
+        );
+        let mut name = base.clone();
+        loop {
+            match hub.doc_create(&name, json!((repo, pr))).await {
+                Ok(revision) => return Ok(Self { name, revision }),
+                Err(HubError::Conflict { .. }) => {
+                    name = format!("{base}.{}", hgl_ai_kit::hub::new_id())
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
+    async fn clear(self, hub: &dyn Hub) -> Result<()> {
+        match hub.doc_delete(&self.name, self.revision).await {
+            Ok(()) | Err(HubError::Conflict { .. }) => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
+fn may_be_empty(state: &PrState) -> bool {
+    state.own_folded().place == 0 && state.active_tasks().is_empty()
+}
+
+/// Journal a possible last-link removal before changing the private state.
+async fn put_pr(hub: &dyn Hub, name: &str, held: Option<&Doc>, state: &PrState) -> Result<bool> {
+    let value = json!(state);
+    if !may_be_empty(state) || held.is_none_or(|doc| doc.value == value) {
+        return put(hub, name, held, value).await;
+    }
+    let marker = Pending::begin(hub, &state.repo, state.pr).await?;
+    let written = put(hub, name, held, value).await?;
+    if written {
+        publish_pr(hub, &state.repo, state.pr)
+            .await?
+            .map_err(anyhow::Error::msg)?;
+    }
+    marker.clear(hub).await?;
+    Ok(written)
+}
+
 async fn link_pr_task(
     hub: &dyn Hub,
     repo: &str,
@@ -1591,7 +1647,7 @@ async fn link_pr_task(
         let permanent_revoke = !state.explicit_tasks.is_empty();
         let inactive_inferred = state.inactive_inferred_tasks();
         let heads = state.heads.clone();
-        if put(hub, &name, doc.as_ref(), json!(state)).await? {
+        if put_pr(hub, &name, doc.as_ref(), &state).await? {
             return Ok(PrTaskLink {
                 is_active,
                 kind,
@@ -1638,7 +1694,7 @@ async fn reconcile_run_pr_link(
         let inactive = state.inactive_inferred_tasks();
         let perm = !state.explicit_tasks.is_empty();
         let heads = state.heads.clone();
-        if put(hub, &name, doc.as_ref(), json!(state)).await? {
+        if put_pr(hub, &name, doc.as_ref(), &state).await? {
             break (inactive, perm, heads);
         }
     };
@@ -1670,7 +1726,7 @@ async fn reconcile_displaced_run_pr_link(
             Vec::new()
         };
         let heads = state.heads.clone();
-        if put(hub, &name, doc.as_ref(), json!(state)).await? {
+        if put_pr(hub, &name, doc.as_ref(), &state).await? {
             break (restore, heads);
         }
     };
@@ -1880,11 +1936,29 @@ async fn inputs_unchanged(
 async fn publish_pr(hub: &dyn Hub, repo: &str, pr: u64) -> Result<Result<(), String>> {
     let pr_key = pr_state_name(repo, pr)?;
     let out_key = cost_doc_name(repo, pr)?;
+    let mut marker = None;
+    let result = publish_snapshot(hub, repo, pr, &pr_key, &out_key, &mut marker).await?;
+    if let Some(marker) = marker
+        && result.is_ok()
+    {
+        marker.clear(hub).await?;
+    }
+    Ok(result)
+}
+
+async fn publish_snapshot(
+    hub: &dyn Hub,
+    repo: &str,
+    pr: u64,
+    pr_key: &str,
+    out_key: &str,
+    marker: &mut Option<Pending>,
+) -> Result<Result<(), String>> {
     loop {
         // Read output revision before private inputs so a concurrent update forces a retry
         // with a fresh snapshot rather than overwriting newer state.
-        let held = hub.doc_get(&out_key).await?;
-        let (pr_doc, pr_state) = load::<PrState>(hub, &pr_key).await?;
+        let held = hub.doc_get(out_key).await?;
+        let (pr_doc, pr_state) = load::<PrState>(hub, pr_key).await?;
         let pr_rev = pr_doc.as_ref().map(|d| d.revision);
         let mut task_revs = Vec::new();
         let body = if pr_state.repo.is_empty() {
@@ -1906,20 +1980,23 @@ async fn publish_pr(hub: &dyn Hub, repo: &str, pr: u64) -> Result<Result<(), Str
         match body {
             Some(body) => {
                 let created = held.is_none();
-                if !put(hub, &out_key, held.as_ref(), body).await? {
+                if created && marker.is_none() {
+                    *marker = Some(Pending::begin(hub, repo, pr).await?);
+                }
+                if !put(hub, out_key, held.as_ref(), body).await? {
                     continue;
                 }
                 // Revalidate private inputs after a create: a concurrent delete can make an
                 // absent key appear reusable (ABA) for a stale snapshot.
-                if !created || inputs_unchanged(hub, &pr_key, pr_rev, &task_revs).await? {
+                if !created || inputs_unchanged(hub, pr_key, pr_rev, &task_revs).await? {
                     return Ok(Ok(()));
                 }
             }
             None => match held {
                 None => return Ok(Ok(())),
-                Some(doc) => match hub.doc_delete(&out_key, doc.revision).await {
+                Some(doc) => match hub.doc_delete(out_key, doc.revision).await {
                     Ok(()) => {
-                        if inputs_unchanged(hub, &pr_key, pr_rev, &task_revs).await? {
+                        if inputs_unchanged(hub, pr_key, pr_rev, &task_revs).await? {
                             return Ok(Ok(()));
                         }
                     }
@@ -2023,7 +2100,7 @@ where
         let inactive_inferred = state.inactive_inferred_tasks();
         let permanent_revoke = !state.explicit_tasks.is_empty();
         let heads = state.heads.clone();
-        if put(hub, &pr_key, doc.as_ref(), json!(state)).await? {
+        if put_pr(hub, &pr_key, doc.as_ref(), &state).await? {
             break (active_issues, inactive_inferred, permanent_revoke, heads);
         }
     };
@@ -2464,10 +2541,12 @@ pub async fn count(hub: &dyn Hub, change: &Change) -> Result<Result<(), String>>
     }
 }
 
-/// Settle any empty `doc.usage.cost-pr.*` projections whose public `doc.usage.cost.*`
-/// document may have been left behind by a failed corrective delete or crash across
-/// deletion. Always runs on start regardless of [`HISTORY`].
-pub async fn settle_pending(hub: &dyn Hub) -> Result<()> {
+/// Import interrupted deletes from before publishers kept markers, once.
+async fn migrate_pending(hub: &dyn Hub) -> Result<()> {
+    const MIGRATED: &str = "doc.usage.cost-pending-migrated";
+    if hub.doc_get(MIGRATED).await?.is_some() {
+        return Ok(());
+    }
     for key in hub.doc_keys(PR_STATE_PREFIX).await? {
         let Some(doc) = hub.doc_get(&key).await? else {
             continue;
@@ -2476,12 +2555,37 @@ pub async fn settle_pending(hub: &dyn Hub) -> Result<()> {
             tracing::warn!(key, "skipping an unreadable cost-pr state during settle");
             continue;
         };
-        if !state.repo.is_empty()
-            && state.own_folded().place == 0
-            && state.active_tasks().is_empty()
-        {
-            let _ = publish_pr(hub, &state.repo, state.pr).await?;
+        if !state.repo.is_empty() && may_be_empty(&state) {
+            publish_pr(hub, &state.repo, state.pr)
+                .await?
+                .map_err(anyhow::Error::msg)?;
         }
+    }
+    match hub.doc_create(MIGRATED, json!(true)).await {
+        Ok(_) | Err(HubError::Conflict { .. }) => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub async fn settle_pending(hub: &dyn Hub) -> Result<()> {
+    migrate_pending(hub).await?;
+    for name in hub.doc_keys(PENDING).await? {
+        let Some(doc) = hub.doc_get(&name).await? else {
+            continue;
+        };
+        let (repo, pr): (String, u64) = serde_json::from_value(doc.value)?;
+        let (_, state) = load::<PrState>(hub, &pr_state_name(&repo, pr)?).await?;
+        if !state.repo.is_empty() && may_be_empty(&state) {
+            publish_pr(hub, &repo, pr)
+                .await?
+                .map_err(anyhow::Error::msg)?;
+        }
+        Pending {
+            name,
+            revision: doc.revision,
+        }
+        .clear(hub)
+        .await?;
     }
     Ok(())
 }

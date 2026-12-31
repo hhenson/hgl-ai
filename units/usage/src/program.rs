@@ -23,6 +23,12 @@ struct Settings {
     /// How many days `doc.usage.seat` shows.
     #[serde(default = "default_seat_days")]
     seat_days: usize,
+    #[serde(default = "default_cache_bytes")]
+    done_cache_bytes: usize,
+}
+
+fn default_cache_bytes() -> usize {
+    crate::rollup::MAX_PUBLIC_BYTES
 }
 
 fn default_seat_days() -> usize {
@@ -232,10 +238,12 @@ impl Command for Usage {
         let Settings {
             hub: cfg,
             seat_days,
+            done_cache_bytes,
         } = if order.is_some() {
             Settings {
                 hub: settings::load_from(&path, "hub")?,
                 seat_days: default_seat_days(),
+                done_cache_bytes: default_cache_bytes(),
             }
         } else {
             settings::load_from(&path, "usage")?
@@ -256,7 +264,7 @@ impl Command for Usage {
                     return order.send(&hub).await;
                 }
                 if serve {
-                    crate::start_with(Arc::new(hub), seat_days)
+                    crate::service::start_cached(Arc::new(hub), seat_days, done_cache_bytes)
                         .await?
                         .join()
                         .await?;

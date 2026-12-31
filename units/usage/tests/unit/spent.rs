@@ -14,19 +14,21 @@ use sha2::{Digest, Sha256};
 use super::tasks::inputs;
 
 struct Bench {
+    clock: hgl_ai_kit::ScriptedClock,
     bus: MemoryHub,
     ctx: Ctx,
     svc: UsageService,
 }
 
 fn bench() -> Bench {
-    let (bus, _) = MemoryHub::scripted();
+    let (bus, clock) = MemoryHub::scripted();
     bus.unit("bridge", "bridge", true);
     let ctx = Ctx {
         unit: "usage".into(),
         hub: Arc::new(bus.connect("usage")),
     };
     Bench {
+        clock,
         bus,
         ctx,
         svc: UsageService::default(),
@@ -564,5 +566,76 @@ async fn a_new_refusal_and_its_replay_need_no_stream_wide_id_lookup() {
     let hub = super::fail_read(&b.ctx, "fetch");
     assert!(spent::publish_if_spent(hub.as_ref(), &msg).await.unwrap());
     assert!(!spent::publish_if_spent(hub.as_ref(), &msg).await.unwrap());
+    assert_eq!(b.spent_events().len(), 1);
+}
+
+#[tokio::test]
+async fn an_uncertain_spent_send_survives_the_window_but_not_stream_replacement() {
+    let b = bench();
+    b.account(
+        "acct-1",
+        "host-a",
+        account_reading("host-a", "claude-a", "5e1f0c2a9b77", None),
+    )
+    .await;
+    let msg = b
+        .publish(
+            "evt.bridge.turn",
+            2,
+            "turn-1",
+            "host-a",
+            spent_worker_turn(Some("claude-a")),
+        )
+        .await;
+    let hub = b.ctx.hub.as_ref();
+    let id = spent::event_id(
+        msg.body["id"].as_str().unwrap(),
+        msg.body["ended_at"].as_str().unwrap(),
+    );
+    let key = format!("doc.usage.spent-receipt.{id}");
+    // The event is stored but the receipt update fails.
+    b.bus.cut(&key, 1);
+    assert!(spent::publish_if_spent(hub, &msg).await.is_err());
+    assert_eq!(b.spent_events().len(), 1);
+    b.clock.advance(chrono::Duration::days(3));
+    assert!(!spent::publish_if_spent(hub, &msg).await.unwrap());
+    assert_eq!(b.spent_events().len(), 1);
+    assert_eq!(
+        hub.doc_get(&key).await.unwrap().unwrap().value["sent"],
+        true
+    );
+    b.bus.remake_stream(hgl_ai_kit::hub::EVENTS);
+    assert!(spent::publish_if_spent(hub, &msg).await.unwrap());
+    assert_eq!(b.spent_events().len(), 1);
+}
+
+#[tokio::test]
+async fn upgrade_imports_a_spent_event_from_before_receipts() {
+    let b = bench();
+    b.account(
+        "acct-1",
+        "host-a",
+        account_reading("host-a", "claude-a", "5e1f0c2a9b77", None),
+    )
+    .await;
+    let msg = b
+        .publish(
+            "evt.bridge.turn",
+            2,
+            "turn-1",
+            "host-a",
+            spent_worker_turn(Some("claude-a")),
+        )
+        .await;
+    let hub = b.ctx.hub.as_ref();
+    assert!(spent::publish_if_spent(hub, &msg).await.unwrap());
+    let key = format!("doc.usage.spent-receipt.{}", b.spent_events()[0].env.id);
+    let receipt = hub.doc_get(&key).await.unwrap().unwrap();
+    hub.doc_delete(&key, receipt.revision).await.unwrap();
+    b.clock.advance(chrono::Duration::days(3));
+    let running = hgl_ai_usage::start(b.ctx.hub.clone()).await.unwrap();
+    running.stop().await.unwrap();
+    assert!(hub.doc_get(&key).await.unwrap().is_some());
+    assert!(!spent::publish_if_spent(hub, &msg).await.unwrap());
     assert_eq!(b.spent_events().len(), 1);
 }
