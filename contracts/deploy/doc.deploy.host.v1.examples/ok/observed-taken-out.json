@@ -1,50 +1,22 @@
 {
   "running_version": "2026.12.5",
-  "pid": 4242,
-  "started_at": "20261218T020000Z",
-  "updated_at": "20261218T020001Z",
-  "active": {},
-  "blocked": "host requires one account per role",
+  "updated_at": "20261218T031000Z",
   "units": {
-    "program": {
-      "installed": null,
-      "last_round": "",
-      "state": "idle",
-      "work": null,
-      "prior": null,
-      "failed": {},
-      "seconds": {},
-      "since_us": 0,
-      "pending": null,
-      "reason": null,
-      "status": null
-    },
     "roles": {
       "installed": null,
       "last_round": "20261218T030000Z",
       "state": "idle",
-      "work": null,
-      "prior": null,
       "failed": {
         "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3": "health: hub check failed"
       },
       "seconds": {},
-      "since_us": 0,
-      "pending": null,
-      "reason": null,
-      "status": null
+      "since_us": 0
     }
   },
-  "boot": "20261218T015500Z",
-  "boot_id": "7d3c1b9e-52a4-4f0d-9c68-1e8f7a2b3c4d",
   "observed": {
     "roles": {
       "version": "c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f7",
-      "where": "/opt/hgl-ai/bin/hgl-ai-roles"
-    },
-    "seat-claude": {
-      "version": "d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708",
-      "where": "/opt/hgl-ai/bin/hgl-ai-seat-claude"
+      "where": "installed commands"
     }
   }
 }
