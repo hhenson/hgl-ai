@@ -118,6 +118,8 @@ const TASK_EVENTS: [&str; 17] = [
     "evt.lander.landed",
 ];
 
+const DECISION_USED: &str = "review decision id already used";
+
 /// An event with its task, as far as one is proved.
 struct Found {
     fact: Fact,
@@ -1475,6 +1477,10 @@ impl Handling<'_> {
     /// Publish the step that a stop can have kept off the record. The forge never
     /// lowers a label, so a tier that the settings have withdrawn since does not go
     /// out: the lower one takes its place. One on record stays as it is.
+    ///
+    /// Another handler can still hold the row with the old tier, and publish it at
+    /// any time. Both use one ID, so the hub keeps the first. If that is the old one,
+    /// the lower tier follows it.
     async fn publish_owed(
         &self,
         hub: &dyn Hub,
@@ -1488,27 +1494,40 @@ impl Handling<'_> {
             j.row.review.recall(now);
             *rev = Some(j.save(hub, *rev).await?);
         }
+        if Self::on_record(hub, &j.row).await? {
+            return Ok(());
+        }
+        ensure!(j.row.review.outrun(), DECISION_USED);
+        *rev = Some(j.save(hub, *rev).await?);
         Self::publish_review(hub, &j.row).await
     }
 
     async fn publish_review(hub: &dyn Hub, row: &Row) -> Result<()> {
-        let Some(step) = &row.review.step else {
-            return Ok(());
-        };
-        let event = step.decision_event();
-        if let Some(m) = hub.fetch(&step.id()).await? {
-            ensure!(
-                m.env.sender == hub.identity()
-                    && m.env.kind == event.kind
-                    && m.env.v == event.v
-                    && m.env.about == event.about
-                    && m.body == event.body,
-                "review decision id already used"
-            );
-        } else {
-            hub.publish(event).await?;
-        }
+        ensure!(Self::on_record(hub, row).await?, DECISION_USED);
         Ok(())
+    }
+
+    /// Publish the step, if nothing has its ID. False: the hub has another decision
+    /// under it.
+    async fn on_record(hub: &dyn Hub, row: &Row) -> Result<bool> {
+        let Some(step) = &row.review.step else {
+            return Ok(true);
+        };
+        let id = step.id();
+        let event = step.decision_event();
+        let mut found = hub.fetch(&id).await?;
+        if found.is_none() {
+            if !hub.publish(step.decision_event()).await?.duplicate {
+                return Ok(true);
+            }
+            found = hub.fetch(&id).await?;
+        }
+        let m = found.context("a review decision is not on record yet")?;
+        Ok(m.env.sender == hub.identity()
+            && m.env.kind == event.kind
+            && m.env.v == event.v
+            && m.env.about == event.about
+            && m.body == event.body)
     }
 
     /// With `offer`, the step is for the room that this event made. Its refusal

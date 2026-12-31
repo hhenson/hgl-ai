@@ -261,6 +261,10 @@ pub struct ReviewDecision {
     // another EVT. One that an earlier version saved keeps the ID that it had.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mark: Option<String>,
+    // The ID of the untold decision that this one took the place of. It goes out
+    // under that same ID, of which the hub keeps one, whoever publishes first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recalled: Option<String>,
 }
 
 /// A stable ID fragment for one task, for IDs shared by a trigger.
@@ -916,16 +920,32 @@ impl History {
         (now.tier < told.assessment.tier).then_some(now)
     }
 
-    /// Put this in place of what the step asks for. Only for a step that is not on
-    /// record: it gets another ID, and still supersedes the last that is.
+    /// Put this in place of what the step asks for, under the same ID. Only for a
+    /// step that is not on record.
     pub fn recall(&mut self, now: Assessment) {
-        if let Some(step) = &mut self.step
-            && let Ok(told) = &mut step.choice
-        {
+        let Some(step) = &mut self.step else {
+            return;
+        };
+        let id = step.id();
+        if let Ok(told) = &mut step.choice {
             told.assessment = now;
+            step.recalled = Some(id);
             step.scope = Some(format!("tier-{}", scope(&step.task)));
-            step.mark = Some(crate::evt::unique());
         }
+    }
+
+    /// The decision that this step was to take the place of is on record after all,
+    /// by an older handler. So this one follows it. False: it took no such place.
+    pub fn outrun(&mut self) -> bool {
+        let Some(step) = &mut self.step else {
+            return false;
+        };
+        let Some(id) = step.recalled.take() else {
+            return false;
+        };
+        step.supersedes = Some(id);
+        step.mark = Some(crate::evt::unique());
+        true
     }
 
     fn plan_item(
@@ -1018,12 +1038,14 @@ impl History {
             supersedes: self.step.as_ref().map(ReviewDecision::id),
             scope,
             mark: Some(crate::evt::unique()),
+            recalled: None,
         });
     }
 
     pub fn close(&mut self, trigger: u64) {
         if let Some(step) = &mut self.step {
             step.supersedes = Some(step.id());
+            step.recalled = None;
             step.trigger = trigger;
             step.scope = None;
             step.mark = Some(crate::evt::unique());
@@ -1040,6 +1062,9 @@ impl History {
 
 impl ReviewDecision {
     pub(crate) fn id(&self) -> String {
+        if let Some(id) = &self.recalled {
+            return id.clone();
+        }
         let mut id = format!("inputs-{}", self.trigger);
         if let Some(scope) = &self.scope {
             id = format!("{id}-{scope}");

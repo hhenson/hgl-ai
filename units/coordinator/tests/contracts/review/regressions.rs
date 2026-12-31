@@ -786,6 +786,44 @@ async fn a_path_listed_while_the_service_runs_raises_the_tier_of_a_ready_change(
         assert_eq!(d.handle(&ctx, &rules(at + 3)).await, Handled::Done);
         assert_eq!(tiers(&p)[before..], [2, 2, 3]);
     }
+    // An older handler still holds the raise as the path leaves the list. The hub
+    // keeps one decision of that ID: the lower tier, or the raise and then the lower.
+    for (at, raise_first) in [(50, false), (60, true)] {
+        let before = tiers(&p).len();
+        list("\"elsewhere/\"");
+        assert_eq!(d.handle(&ctx, &rules(at)).await, Handled::Done);
+        list("\"listed/\"");
+        let raise = p.hub.gate("publish:evt.coordinator.decision");
+        let (older, newer) = (rules(at + 1), rules(at + 2));
+        let (held, ()) = tokio::join!(d.handle(&ctx, &older), async {
+            raise.reached().await;
+            list("\"elsewhere/\"");
+            if raise_first {
+                let lower = p.hub.gate("publish:evt.coordinator.decision");
+                let _ = tokio::join!(d.handle(&ctx, &newer), async {
+                    lower.reached().await;
+                    raise.open();
+                    p.hub.until(|_| tiers(&p).len() == before + 2).await;
+                    lower.open();
+                });
+            } else {
+                assert_eq!(d.handle(&ctx, &newer).await, Handled::Done);
+                raise.open();
+            }
+        });
+        if !raise_first {
+            assert!(matches!(held, Handled::Stuck(_)));
+        }
+        // Either can have lost a write to the other, and then comes again.
+        for m in [&older, &newer] {
+            assert_eq!(d.handle(&ctx, m).await, Handled::Done);
+        }
+        let told: &[u64] = if raise_first { &[2, 3, 2] } else { &[2, 2] };
+        assert_eq!(json!(tiers(&p)[before..]), json!(told));
+        list("\"listed/\"");
+        assert_eq!(d.handle(&ctx, &rules(at + 3)).await, Handled::Done);
+        assert_eq!(tiers(&p).last(), Some(&json!(3)));
+    }
     for pair in candidates(&p).windows(2) {
         assert_eq!(pair[1].body["supersedes"], pair[0].env.id);
     }

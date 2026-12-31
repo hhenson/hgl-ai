@@ -823,9 +823,12 @@ If the file gives a Ready change another tier, its next route publishes the
 candidate anew: at an event of the task, such as the lander's status, or at other
 rules. One that a stop kept off the record goes out at the next route, before any
 newer one. If the file has withdrawn that tier since, the lower one goes out in its
-place, because the forge never lowers a label. A file that cannot be read or parsed changes nothing, and the health
-check `followed` warns of it. Replace the file whole, as `install landing FILE
---policy` does: one cut between two rows can still parse, here and in the lander.
+place, because the forge never lowers a label. It has the same ID, so the hub keeps
+only one of the two when an older handler still publishes the first. If the older one
+is there already, the lower tier follows it. A file that cannot be read or parsed
+changes nothing, and the health check `followed` warns of it. Replace the file whole,
+as `install landing FILE --policy` does: one cut between two rows can still parse,
+here and in the lander.
 
 ## Review routing
 
