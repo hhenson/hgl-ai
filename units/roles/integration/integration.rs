@@ -1192,30 +1192,6 @@ fn a_turn_starts_while_an_unrelated_process_cannot_be_read() {
 }
 
 #[test]
-fn ready_names_the_oversize_review_diff_before_requesting_a_build() {
-    let f = Fixture::implementor();
-    f.host_file("[roles]\n[seat-codex]\nmax_prompt = 10\n");
-    let result = f.while_held_with(
-        &assign(),
-        &prepared::ARGS,
-        |bridge| {
-            let read = relay::Taken::next(bridge);
-            assert_eq!(read.1["read"], json!({"doc":"doc.rules"}));
-            let rules = json!({
-                "accounts":{"a":{"host":"host-a","runtime":"codex"}},
-                "mix":[{"role":"review","class":"complex","models":[{"accounts":["a"]}]}]
-            });
-            read.answer(&json!({"ok":{"revision":7,"value":rules}}).to_string());
-            assert!(prepared::serve(bridge, prepared::accept).is_some());
-        },
-        |_| {},
-    );
-    refused_ready(&f, &result, "The reviewing seat accepts up to 10 bytes");
-    names(&result, "The review diff is", &["Split the change"]);
-    assert!(find(&result, "evt.roles.ready").is_none());
-}
-
-#[test]
 fn only_a_release_pass_at_the_clean_pushed_head_makes_ready_without_a_model() {
     let f = Fixture::new();
     let mut j = assign();

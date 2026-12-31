@@ -249,134 +249,19 @@ fn listed(names: &[String]) -> String {
     out.join(", ")
 }
 
-/// The adaptors bound stdin independently of a runtime's own limit.
-const MAX_PROMPT: u64 = 16 << 20;
-
-fn default_limit(runtime: &str) -> u64 {
-    match runtime {
-        "codex" => 1 << 20,
-        _ => MAX_PROMPT,
-    }
-}
-
-pub fn prompt_limit(env: &crate::Env, runtime: &str) -> Result<u64> {
-    let unit = format!("seat-{runtime}");
-    let table = crate::limits::host_table(env, &unit).map_err(anyhow::Error::msg)?;
-    let Some(value) = table.get("max_prompt") else {
-        return Ok(default_limit(runtime));
-    };
-    value
-        .as_u64()
-        .filter(|n| (1..=MAX_PROMPT).contains(n))
-        .with_context(|| format!("[{unit}] max_prompt must be between 1 and {MAX_PROMPT} bytes"))
-}
-
-/// Ready precedes the coordinator's choice of a binding. A role with several
-/// offers can still review the change if any of its offers can take the diff.
-pub fn ready_limit(
-    env: &crate::Env,
-    rules: &Value,
-    class: Option<&str>,
-    host: &str,
-) -> Result<Option<u64>> {
-    let mut limits = BTreeMap::new();
-    for row in rules["mix"].as_array().into_iter().flatten() {
-        if class.is_some_and(|c| row["class"] != c) {
-            continue;
-        }
-        let Some(role) = row["role"].as_str() else {
-            continue;
-        };
-        if role != "review" && !role.starts_with("review-") {
-            continue;
-        }
-        for offer in row["models"].as_array().into_iter().flatten() {
-            for account in offer["accounts"].as_array().into_iter().flatten() {
-                let Some(name) = account.as_str() else {
-                    continue;
-                };
-                let account = &rules["accounts"][name];
-                let Some(runtime) = account["runtime"].as_str() else {
-                    continue;
-                };
-                // A host's overrides apply only to its own adaptors.
-                let limit = if account["host"] == host {
-                    prompt_limit(env, runtime)?
-                } else {
-                    default_limit(runtime)
-                };
-                let largest = limits.entry(role).or_insert(0);
-                *largest = (*largest).max(limit);
-            }
-        }
-    }
-    Ok(limits.into_values().min())
-}
-
-pub async fn check_review_size(
-    trees: &Trees,
-    head: &str,
-    limit: Result<Option<u64>>,
-    control: &mut crate::soft_limit::Control<'_>,
-) -> Result<()> {
-    let Some(limit) = limit? else { return Ok(()) };
-    let main = control.step(trees.main_tip()).await?;
-    ensure!(control.ended().is_none(), "ended before Ready");
-    let merged = Scope::merged_tree(trees, &main, head)?;
-    let to = merged.as_ref().map_or(head, |(tree, _)| tree);
-    let patch = diff(trees, &main, to, merged.is_none())?;
-    let size = patch.as_file().metadata()?.len();
-    check_diff_size(size, limit)
-}
-
-fn check_diff_size(size: u64, limit: u64) -> Result<()> {
+/// The seat adaptor accepts up to 16 MiB on stdin.
+fn fits(patch: u64, prompt: &str) -> Result<()> {
     ensure!(
-        size <= limit,
-        "The review diff is {size} bytes. The reviewing seat accepts up to {limit} bytes. Split the change before Ready."
-    );
-    Ok(())
-}
-
-fn diff(trees: &Trees, from: &str, to: &str, merge_base: bool) -> Result<tempfile::NamedTempFile> {
-    let file = tempfile::NamedTempFile::new()?;
-    let mut output = std::ffi::OsString::from("--output=");
-    output.push(file.path());
-    let args = [
-        "--no-replace-objects",
-        "diff",
-        "--no-ext-diff",
-        "--no-textconv",
-        "--no-color",
-        "--ignore-submodules=none",
-        "--submodule=short",
-        "--binary",
-    ];
-    let mut argv: Vec<_> = args.into_iter().map(std::ffi::OsStr::new).collect();
-    if merge_base {
-        argv.push("--merge-base".as_ref());
-    }
-    argv.extend([
-        output.as_os_str(),
-        from.as_ref(),
-        to.as_ref(),
-        "--".as_ref(),
-    ]);
-    trees.git.run(&trees.checkout, argv)?;
-    Ok(file)
-}
-
-fn fits(patch: u64, prompt: &str, limit: u64) -> Result<()> {
-    let size = patch + prompt.len() as u64;
-    ensure!(
-        size <= limit,
-        "review prompt with diff is too large at {size} bytes. The reviewing seat accepts {limit} bytes. Split the change."
+        patch + prompt.len() as u64 <= 16 << 20,
+        "review prompt with diff is too large: over 16 MiB. Make the change smaller, or the \
+         operator lands it with `hgl-ai land override merge REPO#PR HEAD --reason TEXT`"
     );
     Ok(())
 }
 
 /// Append the patch. Git writes a text line's bytes as they are, in any encoding, and the
 /// prompt is UTF-8 (hgl-ai#2993).
-fn append_patch(patch: &[u8], prompt: &mut String, limit: u64) -> Result<()> {
+fn append_patch(patch: &[u8], prompt: &mut String) -> Result<()> {
     let text = String::from_utf8_lossy(patch);
     if matches!(text, std::borrow::Cow::Owned(_)) {
         prompt.push_str(&format!(
@@ -384,7 +269,7 @@ fn append_patch(patch: &[u8], prompt: &mut String, limit: u64) -> Result<()> {
             listed(&undecoded(patch))
         ));
     }
-    fits(text.len() as u64, prompt, limit)?;
+    fits(text.len() as u64, prompt)?;
     prompt.push_str(&text);
     Ok(())
 }
@@ -477,7 +362,7 @@ impl Scope {
     /// Which changes are read is the coordinator's to say (hgl-ai#5143).
     fn has_change(&self, trees: &Trees, review: &Review) -> Result<()> {
         // The diff from the merge base still shows a change that landed as another commit.
-        let (tree, conflicts) = Self::merge(trees, &self.main, &review.head)?;
+        let (tree, conflicts) = self.merge(trees, &review.head)?;
         let args = [
             "--no-replace-objects",
             "diff",
@@ -498,7 +383,7 @@ impl Scope {
 
     /// Whether the assigned diff has a file of `contracts/`.
     fn touches_contract(&self, trees: &Trees, review: &Review) -> Result<bool> {
-        let merged = Self::merged_tree(trees, &self.main, &review.head)?;
+        let merged = self.merged_tree(trees, review)?;
         let mut args = vec![
             "--no-replace-objects",
             "diff",
@@ -547,7 +432,7 @@ impl Scope {
         if old == main && bases(earlier)? == bases(head)? {
             return Ok(Some(Delta::Heads));
         }
-        let clean = |head: &str| match Self::merge(trees, &self.main, head) {
+        let clean = |head: &str| match self.merge(trees, head) {
             Ok((tree, None)) => Some(tree),
             _ => None,
         };
@@ -586,13 +471,7 @@ impl Scope {
     // The confined reviewer can read the checkout, but a linked worktree's
     // objects belong to the shared clone. Supply just the assigned patch on
     // stdin. Never silently truncate the diff or execute project diff drivers.
-    pub fn append_diff(
-        &self,
-        trees: &Trees,
-        review: &Review,
-        prompt: &mut String,
-        limit: u64,
-    ) -> Result<()> {
+    pub fn append_diff(&self, trees: &Trees, review: &Review, prompt: &mut String) -> Result<()> {
         let head = &review.head;
         let trees_of = match &self.delta {
             Some(Delta::Merges { from, to, .. }) => Some((from, to)),
@@ -608,14 +487,37 @@ impl Scope {
         // that merged main once its predecessor landed (hgl-ai#2988). `main...head`
         // would pick one and show landed work as this change's.
         let merged = match delta {
-            None => Self::merged_tree(trees, &self.main, head)?,
+            None => self.merged_tree(trees, review)?,
             Some(_) => None,
         };
+        let file = tempfile::NamedTempFile::new()?;
+        let mut output = std::ffi::OsString::from("--output=");
+        output.push(file.path());
+        let args = [
+            "--no-replace-objects",
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--ignore-submodules=none",
+            "--submodule=short",
+            "--binary",
+        ];
         let to = match trees_of {
             Some((_, to)) => to,
             None => merged.as_ref().map_or(head, |(tree, _)| tree),
         };
-        let file = diff(trees, from, to, delta.is_none() && merged.is_none())?;
+        let mut argv: Vec<_> = args.into_iter().map(std::ffi::OsStr::new).collect();
+        if delta.is_none() && merged.is_none() {
+            argv.push("--merge-base".as_ref());
+        }
+        argv.extend([
+            output.as_os_str(),
+            from.as_ref(),
+            to.as_ref(),
+            "--".as_ref(),
+        ]);
+        trees.git.run(&trees.checkout, argv)?;
         let of = match trees_of {
             Some(_) => "between the two merges".to_owned(),
             None => format!("from {from} to {head}"),
@@ -639,26 +541,27 @@ impl Scope {
                 None => "It is empty: the author changed nothing.\n",
             });
         }
-        fits(size, prompt, limit)?;
-        append_patch(&std::fs::read(file.path())?, prompt, limit)
+        fits(size, prompt)?;
+        append_patch(&std::fs::read(file.path())?, prompt)
     }
 
     /// Where main and the head have several merge bases: the tree of their merge, and the
     /// files that conflict in it.
-    fn merged_tree(trees: &Trees, main: &str, head: &str) -> Result<Option<(String, Vec<String>)>> {
+    fn merged_tree(&self, trees: &Trees, review: &Review) -> Result<Option<(String, Vec<String>)>> {
+        let (main, head) = (self.main.as_str(), review.head.as_str());
         let args = ["--no-replace-objects", "merge-base", "--all", main, head];
         let bases = trees.git.output(&trees.checkout, args)?;
         // No base at all is git diff's own error.
         if bases.stdout.lines().count() < 2 {
             return Ok(None);
         }
-        let (tree, conflicts) = Self::merge(trees, main, head)?;
+        let (tree, conflicts) = self.merge(trees, head)?;
         Ok(Some((tree, conflicts.unwrap_or_default())))
     }
 
     /// The tree of the merge of main and `head`, and the conflicted files if it has any
     /// conflict.
-    fn merge(trees: &Trees, main: &str, head: &str) -> Result<(String, Option<Vec<String>>)> {
+    fn merge(&self, trees: &Trees, head: &str) -> Result<(String, Option<Vec<String>>)> {
         let args = [
             "--no-replace-objects",
             "merge-tree",
@@ -666,7 +569,7 @@ impl Scope {
             "-z",
             "--name-only",
             "--no-messages",
-            main,
+            &self.main,
             head,
         ];
         let out = trees.git.output(&trees.checkout, args)?;
@@ -891,14 +794,14 @@ mod tests {
             ["b/new", "a/old", "a/was\u{fffd} b/is\u{fffd}"]
         );
         let mut prompt = String::from("Diff follows.\n");
-        append_patch(patch, &mut prompt, MAX_PROMPT).unwrap();
+        append_patch(patch, &mut prompt).unwrap();
         assert!(
             prompt.contains("as they are, in b/new, a/old, "),
             "{prompt}"
         );
         assert!(prompt.contains("+caf\u{fffd}\n") && prompt.contains("+caf\u{e9}\n"));
         let mut prompt = String::new();
-        append_patch("caf\u{e9}".as_bytes(), &mut prompt, MAX_PROMPT).unwrap();
+        append_patch("caf\u{e9}".as_bytes(), &mut prompt).unwrap();
         assert_eq!(prompt, "caf\u{e9}");
     }
 
@@ -912,50 +815,10 @@ mod tests {
     }
 
     #[test]
-    fn ready_uses_the_largest_offer_for_each_review_role() {
-        let host = crate::limits::HostFile::new();
-        let mut rules = json!({
-            "accounts": {"a":{"runtime":"codex","host":"local"}, "b":{"runtime":"claude","host":"local"}},
-            "mix":[
-                {"role":"impl","class":"simple","models":[{"accounts":["a"]}]},
-                {"role":"review","class":"simple","models":[{"accounts":["a","b"]}]}
-            ]
-        });
-        let limit =
-            |rules: &Value, class| ready_limit(&host.env, rules, Some(class), "local").unwrap();
-        assert_eq!(limit(&rules, "simple"), Some(MAX_PROMPT));
-        rules["mix"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!({"role":"review-final","class":"complex","models":[{"accounts":["a"]}]}));
-        assert_eq!(limit(&rules, "simple"), Some(MAX_PROMPT));
-        assert_eq!(limit(&rules, "complex"), Some(1 << 20));
-        std::fs::write(&host.file, "[seat-codex]\nmax_prompt = 10\n").unwrap();
-        assert_eq!(limit(&rules, "complex"), Some(10));
-        assert_eq!(
-            ready_limit(&host.env, &rules, Some("complex"), "other").unwrap(),
-            Some(1 << 20)
-        );
-        assert!(check_diff_size(10, 10).is_ok());
-        let why = check_diff_size(11, 10).unwrap_err().to_string();
-        assert!(why.contains("11 bytes") && why.contains("10 bytes") && why.contains("Split"));
-    }
-
-    #[test]
-    fn the_complete_prompt_must_fit_the_selected_runtime() {
-        let mut prompt = String::from("abc");
-        append_patch("é".as_bytes(), &mut prompt, 5).unwrap();
-        assert_eq!(prompt, "abcé");
-        let why = append_patch(b"x", &mut prompt, 5).unwrap_err().to_string();
-        assert!(why.contains("6 bytes") && why.contains("5 bytes"));
-        assert_eq!(prompt, "abcé");
-    }
-
-    #[test]
     fn the_prompt_limit_counts_the_converted_patch() {
         let patch = vec![0xff; 6 << 20];
-        assert!(fits(patch.len() as u64, "", MAX_PROMPT).is_ok());
-        let error = append_patch(&patch, &mut String::new(), MAX_PROMPT).unwrap_err();
+        assert!(fits(patch.len() as u64, "").is_ok());
+        let error = append_patch(&patch, &mut String::new()).unwrap_err();
         assert!(error.to_string().contains("too large"), "{error}");
     }
 

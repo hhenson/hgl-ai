@@ -60,7 +60,7 @@ pub enum Merge {
 
 // v2 task_class. An assignment sets the class, a sendback only raises
 // it. A replay in the same stream must not undo a more recent change.
-pub(crate) fn task_class<'a>(job: &'a Job, file: &'a Value) -> Option<&'a str> {
+fn task_class<'a>(job: &'a Job, file: &'a Value) -> Option<&'a str> {
     let mut class = file["class"].as_str();
     let mut at = file["class_seq"].as_u64().map(|seq| {
         (

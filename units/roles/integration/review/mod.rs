@@ -208,21 +208,6 @@ exec run/program "$@"
 }
 
 #[test]
-fn an_oversize_prompt_stops_before_the_review_starts() {
-    let f = Fixture::reviewer();
-    f.host_file("[roles]\n[seat-claude]\nmax_prompt = 10\n");
-    let req = f.review("review", "clean");
-    let result = f.checked_review(&req, "prep-failed");
-    names(
-        &result,
-        "review prompt with diff is too large",
-        &["10 bytes", "Split"],
-    );
-    assert!(f.cap.runs().is_empty());
-    assert!(f.run.runs().is_empty());
-}
-
-#[test]
 fn full_findings_then_same_worker_delta_then_a_fresh_final() {
     let f = Fixture::reviewer();
     let prompt = || fs::read_to_string(f.root.join("prompt")).unwrap();
