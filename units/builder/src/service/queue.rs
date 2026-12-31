@@ -861,7 +861,9 @@ impl Places {
             if writer.is_some() || stale || self.build_writing(id) {
                 return writer;
             }
-            changed.changed().await.expect("places alive");
+            deadline::waiting(changed.changed())
+                .await
+                .expect("places alive");
         }
     }
 
