@@ -1,6 +1,7 @@
 //! Adopt the account and paths prepared by the platform bootstrap. A
 //! reviewed entry point is an input, never a command line from the profile.
 pub(crate) mod build_home;
+pub(crate) mod deploy_setup;
 mod launch;
 mod load;
 pub(crate) mod mac;
@@ -1156,14 +1157,20 @@ impl Host {
     pub fn check_manifests(&self, settings: &Settings) -> Result<()> {
         let staged = launch::Bundle::default();
         staged.reconcile(self, settings)?;
-        ensure!(
-            staged.has_manifests(self, settings),
-            "no archived manifests"
-        );
         for app in launch::READERS {
+            if !settings.program.contains_key(app) {
+                continue;
+            }
             ensure!(
-                !settings.program.contains_key(app) || launch::located(self, app)?,
+                launch::located(self, app)?,
                 "{app} reads its manifests elsewhere"
+            );
+            // It may be empty, but deploy's own health wants it.
+            let archive = self.base.join("manifests");
+            ensure!(
+                self.managed.optional_dir(&archive)?.is_some(),
+                "the archive directory of {app} is missing: {}. A repeated stage of {app} makes it",
+                archive.display()
             );
         }
         Ok(())
@@ -1346,7 +1353,6 @@ impl Host {
         for (name, policy) in &s.skills {
             bundle.skill(self, name, policy)?;
         }
-        // Agents check these when their launchers are added below.
         bundle.manifests(self, &s.manifests)?;
         bundle.reconcile(self, &settings)?;
         if self.role == Role::Hub {
