@@ -1416,10 +1416,13 @@ impl Handling<'_> {
                 let count = rounds.map_or(0, |rounds| rounds.count);
                 let new = rounds.is_none_or(|rounds| named.at.newer(&rounds.last.at));
                 let source = crate::evt::event_at(hub, o.at()).await?;
-                let reason = source
-                    .as_ref()
-                    .and_then(|m| m.body["text"].as_str())
-                    .unwrap_or_else(|| o.text());
+                let whole = source.as_ref().and_then(|m| m.body["text"].as_str());
+                let archived = if whole.is_none() {
+                    crate::proof::objection_text(hub, o.archive.as_deref()).await?
+                } else {
+                    None
+                };
+                let reason = whole.or(archived.as_deref()).unwrap_or_else(|| o.text());
                 let needs_operator = contract_read::needs_operator(reason);
                 if needs_operator || (new && count >= tuning.contract_rounds) {
                     let read = contract_read::read_event(named.at.seq);

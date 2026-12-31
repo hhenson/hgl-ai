@@ -98,7 +98,7 @@ async fn a_withheld_signoff_escalates_after_the_author_round_limit() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn approval_or_an_expired_objection_leaves_allowance_for_the_next_head() {
+async fn archived_objections_are_delivered_and_approval_resets_the_count() {
     for expired in [false, true] {
         let (mut p, unit, ctx, answering) = reviewed().await;
         let file = HostFile::new(&format!("architect-round-reset-{expired}"));
@@ -107,6 +107,10 @@ async fn approval_or_an_expired_objection_leaves_allowance_for_the_next_head() {
         let first = if expired {
             let mut first = against("architect-edits-1");
             first.place.seq = 41;
+            first.body["text"] = json!(format!(
+                "{WHY}\n{}\nLast archived edit.",
+                "More edits.\n".repeat(300)
+            ));
             first
         } else {
             objects(&p, "architect-edits-1")
@@ -114,7 +118,8 @@ async fn approval_or_an_expired_objection_leaves_allowance_for_the_next_head() {
         assert_eq!(d.handle(&ctx, &first).await, Handled::Done);
         let notes = all(&p, "note.sendback");
         assert_eq!(notes.len(), 1);
-        assert_eq!(text(&notes[0]).contains("EVT no longer has"), expired);
+        assert!(!text(&notes[0]).contains("EVT no longer has"));
+        assert_eq!(text(&notes[0]).contains("Last archived edit."), expired);
         if !expired {
             give(&ctx, &signs(&p, "signed")).await;
         }
@@ -130,8 +135,12 @@ async fn approval_or_an_expired_objection_leaves_allowance_for_the_next_head() {
         next.env.about.as_mut().unwrap().head = Some(NEXT.into());
         inject(&p, &mut next);
         assert_eq!(d.handle(&ctx, &next).await, Handled::Done);
-        assert_eq!(all(&p, "note.sendback").len(), 2, "expired={expired}");
-        assert!(all(&p, "note.escalate").is_empty());
+        assert_eq!(all(&p, "note.sendback").len(), if expired { 1 } else { 2 });
+        let escalations = all(&p, "note.escalate");
+        assert_eq!(escalations.len(), usize::from(expired));
+        if let Some(note) = escalations.first() {
+            assert!(text(note).contains("1 author round"));
+        }
         assert!(answering.findings().is_empty());
         assert!(p.check_published(&unit).is_empty());
     }

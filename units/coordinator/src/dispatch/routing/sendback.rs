@@ -383,7 +383,12 @@ async fn text(
                 .filter(|s| !s.trim().is_empty())
         };
         let signs = o.role == ARCHITECT;
-        let source = field(if signs { "text" } else { "evidence" });
+        let archived = if signs && field("text").is_none() {
+            crate::proof::objection_text(hub, o.archive.as_deref()).await?
+        } else {
+            None
+        };
+        let source = field(if signs { "text" } else { "evidence" }).or(archived.as_deref());
         let said = source.unwrap_or(&o.summary);
         let evidence = if signs {
             quoted(said.trim_start(), usize::MAX)
@@ -427,10 +432,20 @@ async fn text(
             if source.is_none() {
                 item.head += "EVT no longer has the full text.\n";
             } else if required > limit {
-                item.head += &format!(
-                    "Ask the operator for the full event ({}).\n",
-                    contract_read::read_event(o.seq)
-                );
+                if let Some(key) = o
+                    .archive
+                    .as_deref()
+                    .and_then(|key| key.strip_prefix("doc.coordinator."))
+                {
+                    item.head += &format!(
+                        "Ask the operator for the retained objection (`nats kv get doc_coordinator {key} --raw`). If it lists parts, remove the `doc.coordinator.` prefix from each key and join their decoded strings in order.\n"
+                    );
+                } else {
+                    item.head += &format!(
+                        "Ask the operator for the full event ({}).\n",
+                        contract_read::read_event(o.seq)
+                    );
+                }
             }
             let budget = (ordinary / 2)
                 .max(encoded(&note) + item_bytes(&item))
