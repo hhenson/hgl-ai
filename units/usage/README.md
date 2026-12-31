@@ -149,7 +149,8 @@ For the tokens of a task, copied and adapted from v2 at `69318a31`:
   and `doc.usage.turn-months.<seat>` the totals of each month. A late event corrects each.
 - `seat_days` in `[usage]` of the host file is how many days it shows, by default 92, at
   most 366. Only days with a turn count. The service loads the setting at startup.
-  The limit controls the published view of the seat's history.
+  For an already initialized seat, the new limit takes effect in its published
+  history when the next event for that seat republishes it.
 - A run joins its turn by `turn` alone. One without it counts in the sums at the top, and
   the turn counts as `unknown`.
 - The model is the end's or, where it names none, the one stamped on the turn's first run.
@@ -237,9 +238,9 @@ effect on this unit (#7631).
 | Setting | Effective value |
 | --- | --- |
 | Seat history shown | `seat_days`, 92 days by default, within 1–366 |
-| Completed task cache | `done_cache_bytes`, 900,000 bytes by default, with 0 disabling the cache |
+| Branch summary and completed task row cache | `done_cache_bytes`, 900,000 bytes by default for serialized entries including keys, with 0 disabling the cache |
 | Spent publication and watch retry | `spent_retry_s`, 30 seconds by default |
-| Public rollup | 900,000 bytes, with a 7,500-row threshold for pruning older branches |
+| Public rollup | 900,000 bytes. At the 7,500-row threshold, rendering can skip reads of older branches |
 | Private rollup leaf page | 128 KiB target when splitting a large leaf |
 | Model names in seat reports | 128 characters |
 | Rewrite reply wait | 5 minutes |
