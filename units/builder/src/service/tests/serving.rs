@@ -3236,7 +3236,6 @@ async fn a_restart_keeps_the_last_good_figures_and_shows_its_own_alone() {
     assert_eq!(row["in_force"]["set"], json!({}));
 }
 
-/// hgl-ai#3897: also on a lane without a step pool, and for the next step that ends.
 #[tokio::test(start_paused = true)]
 async fn operating_rules_change_and_reset_on_the_existing_watch() {
     let site = Site::with("[[step]]\nname='lint'\nrun='true'\n", |_| {}).await;
@@ -3266,7 +3265,10 @@ async fn operating_rules_change_and_reset_on_the_existing_watch() {
     assert_eq!(applied["in_force"]["figures"]["source_cache_bytes"], 0);
     assert_eq!(applied["in_force"]["figures"]["cxx_history_rows"], 20);
     assert_eq!(applied["in_force"]["figures"]["source"]["depth"], 8);
-    assert_eq!(lane.cfg.waits.get().kept_retry, Duration::from_secs(45));
+    assert_eq!(
+        lane.cfg.waits.get().kept_retry,
+        std::time::Duration::from_secs(45)
+    );
     assert!(lane.operating.read().peer_slots.is_empty());
     assert_eq!(lane.operating.read().probe_ms, Some(50));
 
@@ -3282,7 +3284,10 @@ async fn operating_rules_change_and_reset_on_the_existing_watch() {
             .contains("probe_ms")
     );
     assert_eq!(refused["in_force"], applied["in_force"]);
-    assert_eq!(lane.cfg.waits.get().kept_retry, Duration::from_secs(45));
+    assert_eq!(
+        lane.cfg.waits.get().kept_retry,
+        std::time::Duration::from_secs(45)
+    );
 
     rules.doc_update(name, json!({}), revision).await.unwrap();
     let reset = next().await;
@@ -3296,6 +3301,7 @@ async fn operating_rules_change_and_reset_on_the_existing_watch() {
     follow.abort();
 }
 
+/// hgl-ai#3897: also on a lane without a step pool, and for the next step that ends.
 #[tokio::test(start_paused = true)]
 async fn the_rules_document_changes_what_a_step_may_keep() {
     let recipe = "[[step]]\nname='compile'\nartifacts=['$HGL_AI_BUILD_DIR/tests.tar']\n\
