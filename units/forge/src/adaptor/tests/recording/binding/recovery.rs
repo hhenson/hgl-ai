@@ -5,6 +5,7 @@ async fn only_matching_structured_writer_may_write() {
     let (bus, _) = MemoryHub::scripted();
     let state = Arc::new(StdMutex::new(Forge::default()));
     let ingress = start(&bus, &state);
+    let initial = ingress.hub.doc_keys("doc.forge.").await.unwrap();
     for (role, repo, issue) in [
         ("impl", "demo", 11),
         ("impl", "other", 12),
@@ -31,7 +32,7 @@ async fn only_matching_structured_writer_may_write() {
             assert!(
                 saved
                     .iter()
-                    .all(|key| key.starts_with("doc.forge.refused."))
+                    .all(|key| initial.contains(key) || key.starts_with("doc.forge.refused."))
             );
             assert_eq!(state.lock().unwrap().posts, 0);
         }
@@ -299,6 +300,7 @@ async fn whole_comparison_must_fit_after_escaping_before_claim() {
         ..Default::default()
     }));
     let service = start(&bus, &state);
+    let initial = service.hub.doc_keys("doc.forge.").await.unwrap();
     let outcome = ready::handle(&service, service.hub.as_ref(), &ready_note(&service)).await;
     assert!(matches!(outcome,Handled::Refused(reason) if reason.contains("event limit")));
     assert_eq!(state.lock().unwrap().posts, 0);
@@ -306,7 +308,7 @@ async fn whole_comparison_must_fit_after_escaping_before_claim() {
     assert!(
         saved
             .iter()
-            .all(|key| key.starts_with("doc.forge.refused."))
+            .all(|key| initial.contains(key) || key.starts_with("doc.forge.refused."))
     );
 }
 

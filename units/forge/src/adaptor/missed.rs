@@ -4,6 +4,7 @@
 use hgl_ai_kit::{EventStep, Hub, HubError, Message, Place, Revision, hub::EVENTS};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -137,12 +138,15 @@ impl Missed {
     /// None: the kind is not one of `which`.
     pub async fn scan<'a>(
         &'a self,
-        hub: &'a dyn Hub,
+        ingress: &'a super::Ingress,
         which: Which,
-    ) -> Result<Option<Scan<'a>>, HubError> {
-        let state = hub.stream_state(self.kind).await?;
+    ) -> crate::Result<Option<Scan<'a>>> {
+        let hub = ingress.hub.as_ref();
+        let state = ingress
+            .recover("read stream", self.kind, || hub.stream_state(self.kind))
+            .await?;
         let stream = state.created.to_rfc3339();
-        let saved = hub.doc_get(self.through).await?;
+        let saved = ingress.get(self.through).await?;
         if which == Which::New && saved.is_some() {
             return Ok(None);
         }
@@ -156,6 +160,8 @@ impl Missed {
         };
         *self.at.lock().unwrap() = Some((from, state.last));
         Ok(Some(Scan {
+            ingress,
+            renewals: BTreeSet::new(),
             missed: self,
             hub,
             kinds: [self.kind.to_owned()],
@@ -178,6 +184,8 @@ pub(super) async fn create(hub: &dyn Hub, key: &str, value: Value) -> Result<(),
 }
 
 pub(super) struct Scan<'a> {
+    ingress: &'a super::Ingress,
+    renewals: BTreeSet<String>,
     missed: &'a Missed,
     hub: &'a dyn Hub,
     kinds: [String; 1],
@@ -189,12 +197,25 @@ pub(super) struct Scan<'a> {
 }
 
 impl Scan<'_> {
+    /// Ordinary deliveries must renew before acknowledgement. A scan can
+    /// combine all renewals because it commits a single position in finish.
+    pub async fn renew(scan: Option<&mut Self>, hub: &dyn Hub, key: &str) -> Result<(), HubError> {
+        if let Some(scan) = scan {
+            scan.renewals.insert(key.to_owned());
+            Ok(())
+        } else {
+            super::recovery::mark(hub, key).await
+        }
+    }
+
     /// The next event of the kind. None: the end is reached.
-    pub async fn next(&mut self) -> Result<Option<Message>, HubError> {
+    pub async fn next(&mut self) -> crate::Result<Option<Message>> {
         loop {
             let step = self
-                .hub
-                .event_next(&self.kinds, &self.at, &self.tail)
+                .ingress
+                .recover("read next event", self.missed.kind, || {
+                    self.hub.event_next(&self.kinds, &self.at, &self.tail)
+                })
                 .await?;
             let Some(place) = step.place() else {
                 return Ok(None);
@@ -211,6 +232,13 @@ impl Scan<'_> {
 
     /// Once all that it gave is saved: the next start reads on from here.
     pub async fn finish(self) -> Result<(), HubError> {
+        self.ingress
+            .index_batch(
+                self.renewals.iter().map(String::as_str).collect(),
+                super::recovery::Batch::Renew,
+            )
+            .await
+            .map_err(|err| HubError::Invalid(err.to_string()))?;
         if let Some(gone) = self.missed.gone() {
             tracing::warn!("{gone}");
         }
@@ -230,7 +258,11 @@ impl Scan<'_> {
                 // Another adaptor read the kind at the same time and was first. Its place
                 // stands for both, with what it left out.
                 Err(HubError::Conflict { .. }) => {
-                    let saved = self.hub.doc_get(name).await?;
+                    let saved = self
+                        .ingress
+                        .get(name)
+                        .await
+                        .map_err(|err| HubError::Invalid(err.to_string()))?;
                     let saved = saved.and_then(|doc| serde_json::from_value(doc.value).ok());
                     left_out = saved.map_or(0, |through: Through| through.left_out);
                 }

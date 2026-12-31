@@ -399,7 +399,7 @@ impl Lane {
             )?);
             ensure!(
                 recipe.steps.iter().all(|s| !left_out.contains(&s.name)),
-                "compile step omitted"
+                compile::invalid("compile step omitted")
             );
         }
         let without = record["without"].as_str();

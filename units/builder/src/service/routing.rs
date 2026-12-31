@@ -57,6 +57,21 @@ pub(super) enum Placement {
 }
 
 impl Placement {
+    fn invalid_steps(
+        rows: &[BuilderRecord],
+        addressed: impl Fn(&BuilderRecord) -> bool,
+        reason: impl FnOnce(usize) -> String,
+    ) -> Self {
+        let destination = rows.iter().position(|r| r.reachable && addressed(r));
+        if destination.is_none() && rows.iter().any(|r| r.reachable) {
+            return Self::Unsupported;
+        }
+        Self::InvalidSteps(
+            destination.map(|d| rows[d].label.clone()),
+            reason(destination.unwrap_or(0)),
+        )
+    }
+
     pub(super) fn host(self) -> Option<String> {
         match self {
             Self::Run(host) | Self::MissingInputs(host) | Self::AwaitingPackages(host) => {
@@ -415,7 +430,15 @@ impl Worker {
                     recipe.steps.retain(|s| s.on_arch(Some(arch)));
                 }
                 alternate =
-                    crate::lane::compile::select(recipe, b, platform.parse()?, release_cut)?;
+                    match crate::lane::compile::select(recipe, b, platform.parse()?, release_cut) {
+                        Ok(alternate) => alternate,
+                        Err(error) if error.is::<crate::lane::InvalidSteps>() => {
+                            return Ok(Placement::invalid_steps(&rows, addressed, |_| {
+                                error.to_string()
+                            }));
+                        }
+                        Err(error) => return Err(error),
+                    };
             }
             // Like Lane::prepare, the unit runs without path filtering.
             for step in &mut recipe.steps {
@@ -493,14 +516,9 @@ impl Worker {
                     })
                     .collect::<Option<Vec<_>>>();
                 if let Some(errors) = errors {
-                    let destination = rows.iter().position(|r| live(r) && addressed(r));
-                    if destination.is_none() && rows.iter().any(live) {
-                        return Ok(Placement::Unsupported);
-                    }
-                    return Ok(Placement::InvalidSteps(
-                        destination.map(|d| rows[d].label.clone()),
-                        errors[destination.unwrap_or(0)].clone(),
-                    ));
+                    return Ok(Placement::invalid_steps(&rows, addressed, |d| {
+                        errors[d].clone()
+                    }));
                 }
             }
             // A live peer that cannot run the recipe must not hide an away reason.
