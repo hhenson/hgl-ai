@@ -2,7 +2,7 @@
 use super::{Options, elsewhere, scope_exclusion};
 use crate::build::Platform;
 use crate::recipe::{Recipe, Step, StepTrigger};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Why a run has no plan.
 #[derive(Debug, thiserror::Error)]
@@ -36,8 +36,9 @@ pub(crate) fn check_names(
     let mut unknown = Vec::new();
     let mut left_out = Vec::new();
     let mut elsewhere_only = Groups::new();
+    let steps: HashMap<_, _> = recipe.steps.iter().map(|s| (&s.name, s)).collect();
     for name in names {
-        match recipe.steps.iter().find(|s| &s.name == name) {
+        match steps.get(name).copied() {
             None => unknown.push(name.as_str()),
             Some(step) if elsewhere(step, platform).is_some() => {
                 let places = places(step, platform);
@@ -82,9 +83,9 @@ pub(crate) fn check_names(
     })
 }
 
-/// Names by what holds for all of them. Each is then told once and with nothing of its own,
-/// so a reason is no longer than the names of the request and of the recipe, with a few
-/// headings. That is what `plan::NAMES_BYTES` counts on.
+/// Names by what holds for all of them. Each is told once and with nothing of its own, so
+/// that many of them fit a reason. A comma stands between names alone: the run's log has each
+/// name on a line of its own.
 type Groups<'a> = BTreeMap<String, Vec<&'a str>>;
 
 fn told(groups: &Groups<'_>) -> Vec<String> {
@@ -103,7 +104,7 @@ fn places(step: &Step, platform: Platform) -> String {
         return format!(
             "not on {} but on {}",
             std::env::consts::ARCH,
-            arches.join(", ")
+            arches.join(" or ")
         );
     }
     let on: Vec<_> = Platform::ALL
@@ -113,7 +114,7 @@ fn places(step: &Step, platform: Platform) -> String {
         .collect();
     match on.is_empty() {
         true => "on no platform".into(),
-        false => format!("not on {platform} but on {}", on.join(", ")),
+        false => format!("not on {platform} but on {}", on.join(" or ")),
     }
 }
 
@@ -132,5 +133,5 @@ fn triggers(step: &Step) -> String {
     };
     let on: BTreeSet<_> = on.iter().copied().collect();
     let on: Vec<_> = on.into_iter().map(word).collect();
-    format!("only on {}", on.join(", "))
+    format!("only on {}", on.join(" or "))
 }

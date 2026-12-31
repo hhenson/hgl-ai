@@ -81,8 +81,7 @@ fn shorten_failures(run: &mut Value) -> bool {
     more
 }
 
-/// The longest reason that the ended run `r` has room for. One that refuses named tests
-/// fits whole, by what `plan` admits.
+/// The longest reason that the ended run `r` has room for.
 fn reason_room(r: &Value) -> Result<usize> {
     let rest = serde_json::to_vec(r)?.len() + (1 << 10);
     Ok(RUN_LIMIT.saturating_sub(rest).max(HUB_MESSAGE))
@@ -311,7 +310,7 @@ impl Tester {
             }
             "evt.builder.built" => {
                 // Validate the declared version without falling back to an older reader.
-                ensure!(matches!(m.env.v, 1..=3), "unsupported version");
+                ensure!(matches!(m.env.v, 1..=4), "unsupported version");
                 format!("evt.builder.built.v{}", m.env.v)
             }
             kind => format!("{kind}.v1"),
@@ -1152,6 +1151,27 @@ impl Worker {
         self.lane
             .with_roots(|roots| crate::redact::shared(text, roots, max))
     }
+    /// The reason that refuses the named tests of `r`. The asker corrects the request from
+    /// it, so where the record has no room for all of `why`, the run's log has it.
+    fn refusal(&self, r: &Value, why: &str) -> Result<String> {
+        let room = reason_room(r)?;
+        let whole = self.shared(why, usize::MAX);
+        if whole.len() <= room {
+            return Ok(whole);
+        }
+        let id = field(r, "id")?;
+        let rest = match self.lane.keep_refusal(r, why) {
+            Ok(bytes) => format!(
+                "; the whole reason has {bytes} bytes: `hgl-ai test log {id} --bytes 0-{}` and on",
+                crate::log::MAX
+            ),
+            Err(e) => {
+                tracing::warn!(%id, %e, "could not keep the whole reason");
+                String::new()
+            }
+        };
+        Ok(self.shared(why, room.saturating_sub(rest.len())) + &rest)
+    }
     fn check_submission(r: &Value) -> Result<(&str, Option<crate::asker::Asker>)> {
         let id = field(r, "id")?;
         crate::build::check_build_id(id)?;
@@ -1928,8 +1948,7 @@ impl Worker {
                 if s.not_run_cause == Some(NotRunCause::InvalidRequest)
                     && let Some(why) = &s.reason
                 {
-                    // The asker corrects the request from it, so it keeps its names.
-                    r["reason"] = self.shared(why, reason_room(&r)?).into()
+                    r["reason"] = self.refusal(&r, why)?.into()
                 } else if !judged(&r) {
                     r["reason"] = self
                         .shared(
@@ -1948,8 +1967,10 @@ impl Worker {
                 let whole = e.to_string();
                 let refused = e.downcast_ref::<crate::driver::NoPlan>();
                 let refused = refused.is_some_and(|e| e.invalid);
-                let max = if refused { reason_room(&r)? } else { 240 };
-                let reason = self.shared(&crate::recipe::told(e), max);
+                let reason = match refused {
+                    true => self.refusal(&r, &whole)?,
+                    false => self.shared(&crate::recipe::told(e), 240),
+                };
                 let cause = match whole.as_str() {
                     _ if refused => Some("invalid-request"),
                     "ended" | "tester restarted" => Some("ended"),

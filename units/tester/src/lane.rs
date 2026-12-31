@@ -553,8 +553,9 @@ fn add_packed(
     packed: impl Fn(&str) -> bool,
 ) -> Result<BTreeSet<String>> {
     let mut added = BTreeSet::new();
+    let known: BTreeSet<_> = recipe.steps.iter().map(|s| s.name.clone()).collect();
     for name in names {
-        if recipe.steps.iter().any(|s| &s.name == name)
+        if known.contains(name)
             || !crate::recipe::name_ok(name)
             || !(packed(name) || (cfg!(windows) && packed(&format!("{name}.exe"))))
         {
@@ -1366,6 +1367,28 @@ impl Lane {
         let dir = self.attempt_dir(r)?.context("missing run directory")?;
         let (host, step) = (&self.cfg.host, body["step"].as_str());
         crate::log::saved_redacted(&dir, id, host, step, body["bytes"].as_str())
+    }
+    /// Keep `why`, which refuses the named tests of `r`, as the one log of the run, with a
+    /// name on each line. Its length is returned.
+    pub(crate) fn keep_refusal(&self, r: &Value, why: &str) -> Result<usize> {
+        const STEP: &str = "refusal";
+        let dir = self.attempt_dir(r)?.context("missing run directory")?;
+        let text = why
+            .replace("; ", "\n")
+            .replace(": ", ":\n")
+            .replace(", ", "\n")
+            + "\n";
+        let path = dir.join(format!("{STEP}.log"));
+        fs::write(&path, &text)?;
+        let mut row = crate::build::StepSummary::new(STEP, crate::build::StepStatus::NotRun);
+        row.log = Some(path.display().to_string());
+        row.log_bytes = text.len() as u64;
+        let status = json!({"v":r["v"],"id":r["id"],"repo":r["repo"],"host":self.cfg.host,
+            "platform":r["platform"],"executor":"local","status":"not-run",
+            "started_at":r["started_at"],"log_dir":dir.display().to_string(),"steps":[row]});
+        // The result itself has no such step, so only what finds a log names it.
+        crate::store::write_status(&dir, &serde_json::from_value(status)?)?;
+        Ok(text.len())
     }
     pub(crate) fn attach_failure_logs(&self, r: &Value, body: &mut Value) {
         if let Ok(Some(dir)) = self.attempt_dir(r)

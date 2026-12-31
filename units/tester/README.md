@@ -85,6 +85,12 @@ head, as a probe on top of it. An event that does not, that names a test
 twice or none, whose build record is missing or invalid, or that leaves no
 space for a result in a hub message, is refused: it starts no run and holds
 up no later event.
+A Ready merged onto main comes as `evt.builder.built.v4`. The run and
+`evt.tester.verdict.v2` keep its `head`, `base_sha` and `tree`. A Ready of the
+head alone, and every other purpose, keeps verdict v1.
+Keep the builder's `waits.ready_mode` at `head` until the readers that
+contracts/README.md names under "Ready on current main" are deployed: this
+tester, state (hgl-ai#7392), release and deploy (hgl-ai#7506).
 While the build record cannot be reached, the kit gives the event again
 and takes requests. The start event names the asker. A completed run
 sends `note.test` once, as `test-RUN` with the original ask in
@@ -96,9 +102,10 @@ A run whose named tests cannot run ends as not run with the cause
 (hgl-ai#7431). That is so if a name is no step and no packed program, if its
 step is for another platform or processor, or if the run's trigger leaves out
 every named step. The reason names each step that gets no run and why, and
-lists the steps of this platform and processor. A request whose names take more
-than 32 KiB as JSON is refused, so that the reason is never cut. The tester
-reads the recipe first, so a run with a wrong name fetches no other file.
+lists the steps of this platform and processor. Where the run's record has no
+room for all of it, the reason is cut and ends with the `hgl-ai test log`
+command that shows the whole, one name on each line. The tester reads the recipe
+first, so a run with a wrong name fetches no other file.
 
 Failed test notes carry redacted excerpts from available failed step logs.
 Set `HGL_AI_FAILURE_LOG_BYTES` in the tester service environment to change

@@ -200,8 +200,8 @@ async fn a_replaced_build_under_test_gives_its_asker_no_result() {
 /// recipe tells what is wrong, so nothing else is fetched, of the build under test neither.
 #[tokio::test]
 async fn a_wrong_test_name_ends_the_run_as_an_invalid_request_that_names_it() {
-    // The second request and its recipe are as long as a run takes.
-    for (count, steps) in [(200, 1), (761, 16_000)] {
+    // The record has room for the first two reasons, and the log has the third.
+    for (count, steps, fits) in [(200, 1, true), (761, 16_000, true), (4_000, 16_000, false)] {
         let names: Vec<_> = (0..count).map(|n| format!("{n:x>40}")).collect();
         let known: Vec<_> = (0..steps).map(|n| format!("{n:0>40}")).collect();
         let rows: Vec<_> = known
@@ -231,8 +231,37 @@ async fn a_wrong_test_name_ends_the_run_as_an_invalid_request_that_names_it() {
             std::env::consts::ARCH,
             known.join(", ")
         );
-        assert!(ended[0].body["reason"] == want, "{count} of {steps}");
-        for fetched in events(&p, "req.builder.artifact") {
+        let reason = ended[0].body["reason"].as_str().unwrap();
+        if fits {
+            assert!(reason == want, "{count} of {steps}");
+        } else {
+            let id = ended[0].body["id"].as_str().unwrap();
+            let (h, name) = (p.connect("tester"), format!("doc.tester.run.{id}"));
+            let record = h.doc_get(&name).await.unwrap().unwrap().value;
+            let (told, whole) = reason.split_once("…; the whole reason has ").unwrap();
+            assert!(want.starts_with(told), "{count} of {steps}");
+            let (bytes, command) = whole.split_once(" bytes: ").unwrap();
+            assert_eq!(
+                command,
+                format!("`hgl-ai test log {id} --bytes 0-65536` and on")
+            );
+            let bytes: usize = bytes.parse().unwrap();
+            let mut log = Vec::new();
+            while log.len() < bytes {
+                let range = format!("{}-{}", log.len(), log.len() + 65536);
+                let part = w.lane.log(&record, &json!({"bytes":range})).unwrap();
+                assert!(!part.is_empty());
+                log.extend(part);
+            }
+            let lines: Vec<_> = want.split("; ").flat_map(|s| s.split(": ")).collect();
+            let lines: Vec<_> = lines.iter().flat_map(|s| s.split(", ")).collect();
+            let log = String::from_utf8(log).unwrap();
+            let got = log.lines().map(|line| line.trim_end_matches(':'));
+            assert!(got.eq(lines), "{count} of {steps}");
+        }
+        let fetched = events(&p, "req.builder.artifact");
+        assert!(!fetched.is_empty());
+        for fetched in fetched {
             assert_eq!(fetched.body["id"], CARRIER);
             assert_eq!(fetched.body["step"], "artifacts/pack/tests.toml");
         }

@@ -156,7 +156,7 @@ fn a_named_step_for_another_processor_or_platform_is_refused() {
         (arch.as_str(), format!("not on {this} but on {OTHER_ARCH}")),
         (
             "platforms = ['macos', 'windows']",
-            "not on linux but on macos, windows".into(),
+            "not on linux but on macos or windows".into(),
         ),
     ] {
         let s = named(line, Trigger::Full);
