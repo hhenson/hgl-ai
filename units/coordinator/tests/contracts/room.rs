@@ -383,21 +383,24 @@ async fn a_turn_that_ends_under_a_hold_gives_its_review_place_away() {
 }
 
 /// The first task's pull request at this head.
-fn first_pull(seq: u64, kind: &str, head: &str) -> Message {
+fn first_pull(seq: u64, kind: &str, head: &str, push: Option<u64>) -> Message {
     let mut m = example(&format!("forge/evt.forge.pr.v1.examples/ok/{kind}.json"));
     m["env"]["id"] = json!(format!("pull-{seq}"));
     m["env"]["about"] = json!({"repo":"hgl-ai","issue":FIRST,"pr":40,"head":head});
+    if let Some(push) = push {
+        m["body"]["push"] = json!(push);
+    }
     let m = serde_json::to_vec(&m).unwrap();
     Message::decode(&m, Place::new("EVT", seq)).unwrap()
 }
 
 /// A Ready can come before the forge states its push. One that the pull request has
-/// moved on from asks for nothing.
+/// moved on from asks for nothing, also where an update of the old head comes late.
 #[tokio::test]
 async fn a_ready_keeps_its_review_place_until_the_forge_states_its_push() {
     const OLD: &str = "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f";
     const NEW: &str = "7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b";
-    for moved_on in [false, true] {
+    for (moved_on, late) in [(false, false), (true, false), (true, true)] {
         let (p, unit, ctx, m) = one_review_place().await;
         first_seat(&p, json!({})).await;
         assign_over(&p).await;
@@ -407,19 +410,22 @@ async fn a_ready_keeps_its_review_place_until_the_forge_states_its_push() {
         ready["env"]["about"] = json!({"repo":"hgl-ai","issue":FIRST,"pr":40,"head":head});
         let ready = serde_json::to_vec(&ready).unwrap();
         let mut events = vec![
-            first_pull(2, "opened", OLD),
+            first_pull(2, "opened", OLD, None),
             Message::decode(&ready, Place::new("EVT", 3)).unwrap(),
         ];
         if moved_on {
-            events.push(first_pull(4, "synchronized", NEW));
+            events.push(first_pull(4, "synchronized", NEW, Some(9)));
+        }
+        if late {
+            events.push(first_pull(5, "synchronized", OLD, Some(8)));
         }
         for m in &events {
             assert_eq!(dispatch().handle(&ctx, m).await, Handled::Done);
         }
-        let next = label(&p, &m, 5, ("hgl-ai", 77)).await;
+        let next = label(&p, &m, 6, ("hgl-ai", 77)).await;
         assert_eq!(dispatch().handle(&ctx, &next).await, Handled::Done);
         if moved_on {
-            assert_eq!(assigned(&p), [FIRST, 77]);
+            assert_eq!(assigned(&p), [FIRST, 77], "{late}");
         } else {
             assert_eq!(assigned(&p), [FIRST]);
             let why = last_park(&p);
