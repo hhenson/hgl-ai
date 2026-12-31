@@ -16,15 +16,11 @@ pub struct Observed {
 }
 
 /// The commit in the answer of `PROGRAM --json health` (`health.v1`). `None`: the program
-/// states none. An error: this is no answer of that unit.
-fn stated(unit: &str, health: &Value) -> Result<Option<String>> {
+/// states none. An error: this is no answer of that unit. A failed check is one.
+fn stated(schemas: &Schemas, unit: &str, health: &Value) -> Result<Option<String>> {
+    schemas.check("health.v1", health)?;
     ensure!(health["unit"] == unit, "no health of {unit}");
-    let commit = &health["running_commit"];
-    if commit.is_null() {
-        return Ok(None);
-    }
-    let commit = commit.as_str().filter(|s| hgl_ai_kit::hub::is_head(s));
-    Ok(Some(commit.context("invalid running_commit")?.into()))
+    Ok(health["running_commit"].as_str().map(String::from))
 }
 
 /// What each program said. It is asked again only once another file has its place.
@@ -38,10 +34,11 @@ impl Observer {
         &mut self,
         cfg: &local::Config,
         p: &Plan,
+        schemas: &Schemas,
         limits: &limits::Limits,
     ) -> Map<String, Observed> {
         let most = limits.command_health();
-        self.look_by(cfg, p, |_, program| program.health(most))
+        self.look_by(cfg, p, schemas, |_, program| program.health(most))
             .await
     }
 
@@ -49,6 +46,7 @@ impl Observer {
         &mut self,
         cfg: &'c local::Config,
         p: &Plan,
+        schemas: &Schemas,
         ask: impl Fn(&'c str, &'c Watched) -> F,
     ) -> Map<String, Observed> {
         let watched = cfg.observed.iter();
@@ -61,7 +59,7 @@ impl Observer {
                 if let Some(said) = known.get(unit).filter(|(of, _)| *of == id) {
                     return Ok(said.clone());
                 }
-                let commit = stated(unit, &ask(unit, program).await?)?;
+                let commit = stated(schemas, unit, &ask(unit, program).await?)?;
                 ensure!(
                     BinaryId::of(&program.binary)? == id,
                     "the program was replaced meanwhile"
@@ -135,6 +133,7 @@ mod tests {
         let mut p = Plan::default();
         let heads = p.heads.entry("roles".into()).or_default();
         heads.insert(COMMIT.into(), LANDING.into());
+        let schemas = Schemas::built().unwrap();
         let mut observer = Observer::default();
         let asked = Mutex::new(0);
         let says = |commit: Option<&'static str>| {
@@ -147,7 +146,9 @@ mod tests {
         // The stamp is the version, or the landing that it was built at.
         for (stamp, size) in [(COMMIT, 10), (LANDING, 11)] {
             for _ in 0..2 {
-                let found = observer.look_by(&cfg, &p, says(Some(stamp))).await;
+                let found = observer
+                    .look_by(&cfg, &p, &schemas, says(Some(stamp)))
+                    .await;
                 let want = json!({"roles": {"version": COMMIT, "where": "program hgl-ai-roles"}});
                 assert_eq!(json!(found), want);
             }
@@ -156,7 +157,8 @@ mod tests {
         assert_eq!(*asked.lock().unwrap(), 2);
         // The new one states no commit, so nobody can tell: the last version is not kept.
         for _ in 0..2 {
-            assert!(observer.look_by(&cfg, &p, says(None)).await.is_empty());
+            let found = observer.look_by(&cfg, &p, &schemas, says(None)).await;
+            assert!(found.is_empty());
         }
         assert_eq!(*asked.lock().unwrap(), 3);
     }
@@ -165,15 +167,22 @@ mod tests {
     async fn only_an_answer_of_that_very_program_tells_a_version() {
         let dir = tempfile::tempdir().unwrap();
         let units = [
-            "cap", "deploy", "gone", "other", "refused", "replaced", "short",
+            "bare", "cap", "deploy", "failed", "gone", "other", "refused", "replaced", "short",
         ];
         let cfg = config(dir.path(), &units);
         std::fs::remove_file(&cfg.observed["gone"].binary).unwrap();
+        let schemas = Schemas::built().unwrap();
         let mut observer = Observer::default();
         let asked = Mutex::new(Vec::new());
         let answer = |unit: &str, program: &Watched| {
             asked.lock().unwrap().push(unit.to_owned());
             std::future::ready(match unit {
+                "bare" => Ok(json!({"unit": unit, "running_commit": COMMIT})),
+                "failed" => {
+                    let mut value = health(unit, Some(COMMIT));
+                    value["checks"] = json!([{"name": "hub", "level": "fail"}]);
+                    Ok(value)
+                }
                 "other" => Ok(health("tree", Some(COMMIT))),
                 "refused" => Err(anyhow::anyhow!("no answer")),
                 "replaced" => {
@@ -187,14 +196,17 @@ mod tests {
             })
         };
         for _ in 0..2 {
-            let found = observer.look_by(&cfg, &Plan::default(), answer).await;
-            assert!(found.keys().eq(["cap"]), "{found:?}");
+            let found = observer
+                .look_by(&cfg, &Plan::default(), &schemas, answer)
+                .await;
+            assert!(found.keys().eq(["cap", "failed"]), "{found:?}");
         }
         // What failed is asked again at the next pass. The agent rolls `deploy` itself.
         let asked = asked.lock().unwrap();
         let times = |unit: &str| asked.iter().filter(|a| *a == unit).count();
-        assert_eq!((times("cap"), times("deploy"), times("gone")), (1, 0, 0));
-        for unit in ["other", "refused", "replaced", "short"] {
+        assert_eq!((times("cap"), times("failed")), (1, 1));
+        assert_eq!((times("deploy"), times("gone")), (0, 0));
+        for unit in ["bare", "other", "refused", "replaced", "short"] {
             assert_eq!(times(unit), 2, "{unit}");
         }
     }

@@ -156,6 +156,20 @@ impl<'h> Store<'h> {
         }
         Ok(())
     }
+    /// Look at the observed units, by the figures that the host file has now. No save comes
+    /// between the two, as it would give the last look a new time.
+    async fn observe(
+        &mut self,
+        options: &Options,
+        look: impl AsyncFnOnce(limits::Limits) -> Map<String, Observed>,
+    ) -> Result<()> {
+        let changed = take_limits(&mut self.host, options, &self.live);
+        self.host.observed = look(self.host.limits.values).await;
+        if changed {
+            self.save().await?;
+        }
+        Ok(())
+    }
     async fn save(&mut self) -> Result<()> {
         self.host.updated_at = stamp(self.hub);
         for record in self.host.units.values_mut() {
@@ -304,6 +318,11 @@ pub async fn serve(h: Arc<dyn Hub>, options: &Options, boot: &restart::Boot) -> 
     let units = units.map(|(unit, l)| (unit.as_str(), (l.service, l as &dyn Helper)));
     host.take_units(&units.collect(), &options.host, &plan)
         .await?;
+    // Before the first save: another program can have come while no agent ran, and a unit
+    // that left `units` above can be observed from now on.
+    let mut observer = Observer::default();
+    let limits = host.limits.values;
+    host.observed = observer.look(cfg, &plan, &schemas, &limits).await;
     // An older agent leaves the marker, and a crash of this one must not go by it.
     let marker = Marker::beside(&cfg.lock);
     if host.own_is_idle() {
@@ -328,7 +347,6 @@ pub async fn serve(h: Arc<dyn Hub>, options: &Options, boot: &restart::Boot) -> 
     let clock = h.clock();
     let mut ready = std::pin::pin!(tell_ready(clock.as_ref()));
     let mut told = false;
-    let mut observer = Observer::default();
     // The same for the guard that runs this agent on a Mac.
     crate::mac::guard::tell_ready();
     loop {
@@ -347,8 +365,8 @@ pub async fn serve(h: Arc<dyn Hub>, options: &Options, boot: &restart::Boot) -> 
         // Each turn without an order for this host saves the report.
         let held = |unit: &str| cfg.units.contains_key(unit);
         store.host.forget_left(held, &options.host, &p);
-        let limits = store.host.limits.values;
-        store.host.observed = observer.look(cfg, &p, &limits).await;
+        let look = async |limits| observer.look(cfg, &p, &schemas, &limits).await;
+        store.observe(options, look).await?;
         let turn = store.turn(&p, options, &schemas, |unit| {
             cfg.units.get(unit).map(|local| local as &dyn Helper)
         });
@@ -1577,6 +1595,44 @@ mod tests {
             assert_eq!(body["running_version"], env!("CARGO_PKG_VERSION"));
             assert_eq!(body.get("running_commit"), commit.map(Value::from).as_ref());
         }
+    }
+    /// The look has the figures of the file as it is now, and the one save after it has
+    /// both.
+    #[tokio::test(start_paused = true)]
+    async fn observed_units_are_looked_at_by_the_new_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("host.toml");
+        let mut options: Options = serde_json::from_value(json!({
+            "repo": "hgl-ai", "host": "demo", "hub": "", "credential": "",
+        }))
+        .unwrap();
+        options.file = Some(file.clone());
+        let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+        let hub = hub.connect("deploy");
+        let seen = |version: &str| {
+            let (version, place) = (version.repeat(40), "program hgl-ai-roles".into());
+            Map::from([("roles".to_owned(), Observed { version, place })])
+        };
+        let host = Host {
+            observed: seen("1"),
+            ..Host::default()
+        };
+        let key = host_key("demo");
+        let first = hub.doc_create(&key, json!(host)).await.unwrap();
+        let mut store = Store::load(&hub, "demo").await.unwrap();
+        let limits = "[deploy]\nhost = 'demo'\n[deploy.limits]\ncommand_health_seconds = 77\n";
+        std::fs::write(&file, limits).unwrap();
+        let look = async |limits: limits::Limits| {
+            assert_eq!(limits.command_health_seconds, 77);
+            // Nothing was saved before it.
+            let doc = hub.doc_get(&key).await.unwrap().unwrap();
+            assert_eq!(doc.revision, first);
+            seen("2")
+        };
+        store.observe(&options, look).await.unwrap();
+        let report = hub.doc_get(&key).await.unwrap().unwrap().value;
+        assert_eq!(report["limits"]["command_health_seconds"], 77);
+        assert_eq!(report["observed"], json!(seen("2")));
     }
     #[test]
     fn competing_local_installers_cannot_change_the_selection_together() {

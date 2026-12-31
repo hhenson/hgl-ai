@@ -18,6 +18,8 @@ use serde_json::json;
 use std::{env, path::PathBuf, process::Command, sync::Arc};
 
 const COMMIT: &str = "1111111111111111111111111111111111111111";
+const OLD: &str = "2222222222222222222222222222222222222222";
+const BOOT: &str = "20261218T020000Z";
 
 #[derive(serde::Deserialize)]
 struct Probe {
@@ -58,36 +60,47 @@ async fn main() -> Result<()> {
             let agent = options.agent.as_mut().unwrap();
             let health = agent.units["probe"].command_health().await?;
             assert_eq!(health["unit"], "probe");
-            // From now on it only observes that program.
+            // While no agent ran, the unit left its settings and another program came.
             agent.units.clear();
             let probe: Probe = settings::load_from(file.as_ref(), "probe")?;
             std::fs::write(probe.directory.join("fail"), "")?;
+            let program = probe.directory.join("hgl-ai-probe");
+            std::fs::copy(env::current_exe()?, &program)?;
+            agent.observed.get_mut("probe").unwrap().binary = program.clone();
             let (memory, _) = MemoryHub::scripted();
-            // The agent has a pass once one of the documents is there.
-            let rules = memory.connect("rules");
-            rules.doc_create("doc.rules.rules", json!({})).await?;
             let hub = Arc::new(memory.connect("deploy"));
-            let mut reports = hub.doc_watch("doc.deploy.host.demo").await?;
-            let boot = "20261218T020000Z".to_owned().into();
-            let seen = async {
-                loop {
-                    let report = reports.next().await.unwrap().unwrap().value;
-                    if !report["observed"].is_null() {
-                        return report;
-                    }
-                }
+            let name = "doc.deploy.host.demo";
+            let seen =
+                |version| json!({"probe": {"version": version, "where": "program hgl-ai-probe"}});
+            let last = json!({
+                "running_version": "1", "updated_at": BOOT, "observed": seen(OLD),
+                "units": {"probe": {
+                    "installed": OLD, "build": "20261218-160000-000000", "state": "idle",
+                    "last_round": BOOT, "failed": {}, "seconds": {}, "since_us": 0
+                }}
+            });
+            hub.doc_create(name, last).await?;
+            let mut reports = hub.doc_watch(name).await?;
+            reports.next().await.unwrap()?;
+            let boot = BOOT.to_owned().into();
+            // Each next report is there or the agent has ended, so nothing is waited for
+            // that a wrong report would leave out.
+            let story = async {
+                let first = reports.next().await.unwrap()?.value;
+                assert_eq!(first["observed"], seen(COMMIT));
+                assert!(first["units"]["probe"]["installed"].is_null());
+                // One of the documents that give the agent a pass.
+                std::fs::remove_file(&program)?;
+                let rules = memory.connect("rules");
+                rules.doc_create("doc.rules.rules", json!({})).await?;
+                let next = reports.next().await.unwrap()?.value;
+                assert!(next["observed"].is_null(), "{next}");
+                anyhow::Ok(())
             };
-            let report = tokio::select! {
+            tokio::select! {
                 ended = serve(hub.clone(), &options, &boot) => panic!("the agent ended: {ended:?}"),
-                report = seen => report,
-            };
-            let place = format!(
-                "program {}",
-                env::current_exe()?.file_name().unwrap().display()
-            );
-            let want = json!({"probe": {"version": COMMIT, "where": place}});
-            assert_eq!(report["observed"], want);
-            assert_eq!(report["units"], json!({}));
+                told = story => told?,
+            }
         }
         _ => {
             let dir = tempfile::tempdir()?;

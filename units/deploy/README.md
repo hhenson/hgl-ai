@@ -469,9 +469,10 @@ binary = "PATH"
 The agent runs `PROGRAM --json health`, as the health command of a unit that it rolls and
 within `command_health_seconds`, and takes `running_commit` of the answer (`health.v1`).
 That is the commit that the builder stamps into the program. A failed check does not
-matter, but `unit` must be this unit. The agent looks at each of its passes, so at each
-tick, and runs the program again only once another file has its place or the last try gave
-no answer. The report has the version in `observed`, with the program's name in `where`.
+matter, but the answer must be a valid one of this unit. The agent looks before the first
+report of its start and at each of its passes, so at each tick. It runs the program again
+only once another file has its place or the last try gave no such answer. The report has
+the version in `observed`, with the program's name in `where`.
 
 - It never gets an order on this host, also not by an override or a rollback, whatever is
   wanted. It is not `behind`.
