@@ -10,8 +10,33 @@ async fn iterate_resolves_a_lost_create_before_answering() {
     let h = Faulty::at(&site.h, "create", &key(FIRST), Fault::Lost, 1);
     let result = site.worker.submit(h, row.clone()).await;
     assert_eq!(site.saved(FIRST).await["asked"], row["asked"]);
-    assert_eq!(result.unwrap().value.unwrap()["id"], FIRST);
+    let reply = result.unwrap();
+    assert!(!reply.repeated);
+    assert_eq!(reply.value.unwrap()["id"], FIRST);
+    assert!(
+        site.worker
+            .submit(site.h.clone(), row)
+            .await
+            .unwrap()
+            .repeated
+    );
     assert!(site.worker.active.lock().unwrap().contains_key(FIRST));
+    site.worker.quiesce();
+    site.worker.drained().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn lost_create_and_readback_still_answer_the_first_delivery() {
+    let site = Site::new("").await;
+    let h = Faulty::at(&site.h, "create", &key(FIRST), Fault::Lost, 1);
+    let h = Faulty::at(&h, "get", &key(FIRST), Fault::Away, 1);
+    let mut submit = Box::pin(site.worker.submit(h, site.ask(FIRST)));
+    assert!(submit.as_mut().now_or_never().is_none());
+    assert_eq!(site.saved(FIRST).await["status"], "queued");
+    site.clock.advance(
+        chrono::Duration::from_std(site.worker.lane.cfg.waits.get().result_retry).unwrap(),
+    );
+    assert!(!submit.await.unwrap().repeated);
     site.worker.quiesce();
     site.worker.drained().await;
 }
@@ -40,6 +65,58 @@ async fn a_queued_build_survives_a_failed_id_check() {
     assert!(site.worker.active.lock().unwrap().contains_key(FIRST));
     site.worker.quiesce();
     site.worker.drained().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn fresh_marked_after_takeover_reaches_the_new_owner() {
+    for collision in [false, true] {
+        let site = Site::new("").await;
+        let first = site.worker.start(site.h.clone()).await.unwrap();
+        let mut old = site.ask(FIRST);
+        old["status"] = "fail".into();
+        old["published"] = true.into();
+        site.h.doc_create(&key(FIRST), old.clone()).await.unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let next = worker(root.path()).await;
+        let _slot = next.slots.acquire().await.unwrap();
+        let mark = site.memory.gate(&format!("put:{}", key(FIRST)));
+        let ask = message(&json!({"way":"fresh","item":{"id":FIRST},"reason":"retry"}));
+        let by = next_id(&ask, "fresh");
+        let takeover = async {
+            mark.reached().await;
+            let ownership = next.start(site.h.clone()).await.unwrap();
+            assert_eq!(
+                first.await.unwrap().unwrap_err().to_string(),
+                "successor took over"
+            );
+            assert!(site.saved(FIRST).await["replaced"].is_null());
+            if collision {
+                site.h
+                    .doc_create(&key(&by), record(&by, "pass"))
+                    .await
+                    .unwrap();
+            }
+            mark.open();
+            ownership
+        };
+        let fresh = site.worker.again(site.h.clone(), &ask, &old, "fresh");
+        let (reply, ownership) = tokio::join!(fresh, takeover);
+        let answer = reply.unwrap().value.unwrap();
+        let id = field(&answer, "id").unwrap();
+        assert_eq!(id != by, collision);
+        assert_eq!(site.saved(FIRST).await["replaced"]["by"], id);
+        assert_eq!(site.saved(id).await["replaces"], FIRST);
+        assert!(site.worker.active.lock().unwrap().is_empty());
+        let owner = next.generation.load(std::sync::atomic::Ordering::SeqCst);
+        let changes = site.h.doc_watch(&key(id)).await.unwrap();
+        assert!(
+            changes
+                .any(|doc| std::future::ready(doc.unwrap().value["owner"] == owner))
+                .await
+        );
+        assert!(next.active.lock().unwrap().contains_key(id));
+        ownership.abort();
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -140,16 +217,17 @@ async fn pruning_refreshes_one_hold_and_sees_new_alias_pins() {
 async fn release_checks_do_not_rescan_history_for_each_unmarked_build() {
     let site = Site::new("").await;
     let rows = [FIRST, SECOND, THIRD].map(|id| record(id, "pass"));
-    let rows = rows.iter().collect::<Vec<_>>();
-    landing::ID_VISITS.set(0);
+    let visits = std::cell::Cell::new(0);
+    let history = rows.iter().inspect(|_| visits.set(visits.get() + 1));
     assert!(
         site.worker
-            .replaced_among(site.h.as_ref(), rows[0], &rows)
+            .replaced_among(site.h.as_ref(), &rows[0], history)
             .await
             .unwrap()
             .is_none()
     );
-    assert!(landing::ID_VISITS.get() <= rows.len());
+    // At most one pass for the index and one for the local builds.
+    assert!((rows.len()..=2 * rows.len()).contains(&visits.get()));
 }
 
 #[tokio::test(start_paused = true)]

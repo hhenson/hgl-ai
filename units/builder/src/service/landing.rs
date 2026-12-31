@@ -2,8 +2,6 @@
 //! Join both halves by the landing's place. A closed task has no builds to wait for.
 //! The same row remembers a place held for unpushed work across a restart.
 use super::*;
-#[cfg(test)]
-thread_local! { pub(super) static ID_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
 pub(crate) const CLAIMS: &str = "doc.builder.artifact-owner.";
 pub(super) const WAKE: &str = "doc.builder.artifact-change";
@@ -487,11 +485,9 @@ pub(super) struct Replacement {
     saved: Option<(String, Value)>,
 }
 
-fn by_id<'a>(rows: &[&'a Value]) -> HashMap<&'a str, &'a Value> {
-    let mut index = HashMap::with_capacity(rows.len());
-    for &row in rows {
-        #[cfg(test)]
-        ID_VISITS.set(ID_VISITS.get() + 1);
+fn by_id<'a>(rows: impl Iterator<Item = &'a Value>) -> HashMap<&'a str, &'a Value> {
+    let mut index = HashMap::with_capacity(rows.size_hint().0);
+    for row in rows {
         if let Some(id) = row["id"].as_str() {
             index.insert(id, row);
         }
@@ -881,7 +877,7 @@ impl Worker {
         rows: &[&Value],
     ) -> Result<bool> {
         let platform = format!("{}-{}", field(body, "platform")?, field(body, "arch")?);
-        let submitted = by_id(rows);
+        let submitted = by_id(rows.iter().copied());
         for row in rows {
             if pending(row) && self.can_supply(h, body, packages, &platform, row).await? {
                 return Ok(true);
@@ -916,37 +912,31 @@ impl Worker {
         r: &Value,
     ) -> Result<Option<Replacement>> {
         let history = self.history(h).await?;
-        self.replaced_among(h, r, &values(&history)).await
+        self.replaced_among(h, r, history.values().map(|doc| &doc.value))
+            .await
     }
 
     /// [`Self::replaced_input`] by the records `rows`.
-    pub(super) async fn replaced_among(
+    pub(super) async fn replaced_among<'a>(
         &self,
         h: &dyn Hub,
         r: &Value,
-        rows: &[&Value],
+        rows: impl Iterator<Item = &'a Value> + Clone,
     ) -> Result<Option<Replacement>> {
-        let index = by_id(rows);
+        let index = by_id(rows.clone());
         let (os, arch) = (field(r, "platform")?, field(r, "arch")?);
         let platform = format!("{os}-{arch}");
         let packed = |unit: &Value, version: &Value| {
             version.is_string()
-                && rows.iter().any(|v| {
+                && rows.clone().any(|v| {
                     v["unit"] == *unit
                         && v["version"] == *version
-                        && package_available(
-                            rows.iter().copied(),
-                            v,
-                            r,
-                            &self.lane.cfg.host,
-                            os,
-                            arch,
-                        )
+                        && package_available(rows.clone(), v, r, &self.lane.cfg.host, os, arch)
                         && self.has_package(work(v))
                 })
         };
         let mut packages = None;
-        for &old in rows {
+        for old in rows.clone() {
             if old["host"] != r["host"] {
                 continue;
             }

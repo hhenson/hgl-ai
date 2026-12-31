@@ -300,7 +300,7 @@ impl Worker {
                 if let Err(error) = replaces.await {
                     // Each of the two writes can have taken effect. A refusal leaves neither,
                     // and otherwise the note stays until the replacement is submitted.
-                    let took = self.insist(h.as_ref(), &id, || async {
+                    let took = self.finish_submission(h.as_ref(), &id, async || {
                         settle_fresh(h.as_ref(), field(old, "id")?).await?;
                         let work = get(h.as_ref(), work(old)).await?.value;
                         Ok(work["replaced"]["override"] == m.env.id)
@@ -343,8 +343,10 @@ impl Worker {
             let reply = self.submit_replacement(&h, &of, r).await;
             // Now, as the ID was not reserved and could change.
             let old = field(old, "id")?;
-            self.insist(h.as_ref(), old, || settle_fresh(h.as_ref(), old))
-                .await?;
+            self.finish_submission(h.as_ref(), old, async || {
+                settle_fresh(h.as_ref(), old).await
+            })
+            .await?;
             return reply;
         }
         self.submit(h, r).await

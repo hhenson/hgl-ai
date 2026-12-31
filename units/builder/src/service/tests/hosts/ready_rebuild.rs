@@ -171,6 +171,33 @@ async fn a_draining_builder_rebuilds_nothing_and_holds_up_no_peer() {
     assert_eq!(f.now(&by).await["host"], LINUX);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_failed_successor_create_returns_to_placement() {
+    let f = Fenced::new(|_, _| {}).await;
+    let by = f.link().await;
+    offer(&f.memory, LINUX, json!(["demo"]), 0).await;
+    let cut = Faulty::at(&f.site.h, "create", &key(&by), Fault::Away, 1);
+    let name = format!("{RUNS}{}", id(&f.run));
+    let attempt = f.site.worker.rebuild_ready(&cut, &name);
+    let (result, _) = tokio::join!(attempt, answer(&f.memory, LINUX));
+    assert!(is_away(&result.unwrap_err()));
+    assert!(!f.has(&by).await);
+
+    f.site.control("draining").await;
+    assert!(!f.rebuild(&f.run).await.unwrap());
+    assert!(!f.has(&by).await);
+    let peer = Site::new(&f.memory, MAC).await;
+    peer.worker.admit();
+    let _busy = peer.worker.slots.acquire().await.unwrap();
+    offer(&f.memory, MAC, json!(["demo"]), 0).await;
+    let (result, _) = tokio::join!(
+        peer.worker.rebuild_ready(&peer.h, &name),
+        answer(&f.memory, MAC)
+    );
+    assert!(result.unwrap());
+    assert_eq!(f.now(&by).await["host"], MAC);
+}
+
 /// The ID is of the successor before the link names it.
 #[tokio::test(start_paused = true)]
 async fn no_other_build_gets_the_id_of_a_linked_successor() {

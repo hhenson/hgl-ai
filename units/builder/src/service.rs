@@ -291,6 +291,13 @@ impl Unit for Builder {
     }
 }
 
+#[derive(PartialEq)]
+enum Creation {
+    New,
+    Uncertain,
+    Saved,
+}
+
 #[derive(Clone)]
 pub struct Worker {
     lane: Arc<Lane>,
@@ -476,23 +483,47 @@ impl Worker {
         r["admitted"] = json!({"evt":evt.created,"seen":evt.last});
         Ok(())
     }
-    /// A create can commit just before handover. Even a fenced worker must
-    /// resolve it and wake the successor before it can answer the request.
-    async fn submit(&self, h: Bus, mut r: Value) -> Result<Reply> {
-        let mut created = false;
+    /// The successor may already have scanned the queue before a create,
+    /// replacement mark or renumber commits. Finish the submission even
+    /// across a fence. Only start_queued decides which owner runs it.
+    async fn finish_submission<T>(
+        &self,
+        h: &dyn Hub,
+        id: &str,
+        mut step: impl AsyncFnMut() -> Result<T>,
+    ) -> Result<T> {
         loop {
-            match self.submit_once(&h, &mut r, &mut created).await {
+            match step().await {
                 Err(error) if is_away(&error) => {
-                    tracing::warn!(id=%r["id"], %error, "retrying build submission");
-                    self.result_pause(h.as_ref()).await;
+                    tracing::warn!(%id, %error, "retrying build submission");
+                    self.result_pause(h).await;
                 }
                 result => return result,
             }
         }
     }
 
-    async fn submit_once(&self, h: &Bus, r: &mut Value, created: &mut bool) -> Result<Reply> {
-        let creating = if !*created && r["reservation_parent"].is_string() {
+    async fn submit(&self, h: Bus, mut r: Value) -> Result<Reply> {
+        let id = field(&r, "id")?.to_owned();
+        let mut creation = Creation::New;
+        self.finish_submission(h.as_ref(), &id, async || {
+            self.submit_once(&h, &mut r, &mut creation).await
+        })
+        .await
+    }
+
+    async fn submit_once(&self, h: &Bus, r: &mut Value, creation: &mut Creation) -> Result<Reply> {
+        let hub = h.as_ref();
+        let saved = if *creation == Creation::Uncertain {
+            let saved = hub.doc_get(&key(field(r, "id")?)).await?;
+            if saved.is_none() {
+                *creation = Creation::New;
+            }
+            saved
+        } else {
+            None
+        };
+        let creating = if *creation == Creation::New && r["reservation_parent"].is_string() {
             let guard = self.pack_changes.lock().await;
             self.inherit_end(h.as_ref(), r).await?;
             Some(guard)
@@ -501,8 +532,9 @@ impl Worker {
         };
         let id = field(r, "id")?;
         crate::build::check_build_id(id)?;
-        let hub = h.as_ref();
-        let existing = if *created {
+        let existing = if saved.is_some() {
+            saved
+        } else if *creation == Creation::Saved {
             // Recheck the record after a failed ID check or wake. It may have moved.
             Some(get(hub, id).await?)
         } else if creating.is_none()
@@ -515,12 +547,13 @@ impl Worker {
             drop(creating);
             match write {
                 Ok(_) => {
-                    *created = true;
+                    *creation = Creation::Saved;
                     None
                 }
                 Err(HubError::Conflict { .. }) => Some(get(hub, id).await?),
                 Err(error @ HubError::Unreachable { .. }) => {
-                    // Resolve an uncertain write before handing retry back to the caller.
+                    // Remember the write even if the readback also loses its reply.
+                    *creation = Creation::Uncertain;
                     Some(hub.doc_get(&key(id)).await?.ok_or(error)?)
                 }
                 Err(error) => return Err(error.into()),
@@ -529,6 +562,17 @@ impl Worker {
         let row = existing.as_ref().map_or(&*r, |d| &d.value);
         if existing.is_some() && (row["id"] != id || !same_build(row, r, &self.lane.cfg.host)) {
             return Err(IdTaken.into());
+        }
+        if *creation == Creation::Uncertain {
+            // A replay can match same_build while carrying a new envelope.
+            *creation = if ["asked", "started_at", "admitted"]
+                .iter()
+                .all(|k| row[*k] == r[*k])
+            {
+                Creation::Saved
+            } else {
+                Creation::New
+            };
         }
         if row["reservation_parent"].is_string() && row["status"] == "queued" {
             self.reconcile_retry(hub, id).await?;
@@ -548,7 +592,7 @@ impl Worker {
         self.end_older(hub, r).await;
         Ok(Reply {
             value: Some(json!({"id":id})),
-            repeated: !*created,
+            repeated: *creation != Creation::Saved,
             ..Reply::accepted()
         })
     }
@@ -745,7 +789,7 @@ impl Worker {
                         r["landing_seq"] = m.place.seq.into();
                         // The event service owns retries and must be able to
                         // mark the landing stuck for skip and unskip.
-                        let mut created = false;
+                        let mut created = Creation::New;
                         self.submit_once(&h, &mut r, &mut created).await?;
                     }
                     builds.push(id);
