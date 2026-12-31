@@ -381,9 +381,10 @@ async fn a_note_in_hand_stays_the_roles_and_is_sent_by_nobody_again() {
 
 #[tokio::test]
 async fn a_move_that_was_cut_is_told_after_a_restart_and_once() {
-    for point in ["evt.coordinator.place", "note.control.controller"] {
+    // Before the event, and after the note but before the document says so.
+    for (point, after) in [("evt.coordinator.place", 0), (ARCHITECT, 1)] {
         let mut rig = Rig::new().await;
-        rig.restarted_after_a_cut(point, |_| ()).await;
+        rig.restarted_after_a_cut(point, after, |_| ()).await;
         assert_eq!(rig.at(ARCHITECT).await, is(B.0, 2, "spent"), "{point}");
         rig.clean();
     }
@@ -693,8 +694,13 @@ impl Rig {
 
     /// The architect moves, and the hub goes away at this point of telling it. The watcher
     /// starts again with these rules, and tells it once.
-    async fn restarted_after_a_cut(&mut self, point: &str, edit: impl FnOnce(&mut Value)) {
-        self.p.hub.cut(point, 0);
+    async fn restarted_after_a_cut(
+        &mut self,
+        point: &str,
+        after: usize,
+        edit: impl FnOnce(&mut Value),
+    ) {
+        self.p.hub.cut(point, after);
         self.next_look(self.used(A, 100.0, 10.0, None)).await;
         self.p.hub.until(|hub| numbered(hub, ARCHITECT, 2)).await;
         self.stop();
@@ -923,7 +929,7 @@ async fn a_move_is_told_after_its_row_is_gone() {
     let gone = |r: &mut Value| {
         r["seat"].as_array_mut().unwrap().remove(0);
     };
-    rig.restarted_after_a_cut("evt.coordinator.place", gone)
+    rig.restarted_after_a_cut("evt.coordinator.place", 0, gone)
         .await;
     rig.clean();
 }
@@ -1105,10 +1111,12 @@ async fn a_look_with_older_rules_tells_no_controller_of_before() {
         seats.push(json!({"name":"lead","role":"controller","account":B.0,"model":OPUS}));
     })
     .await;
-    rig.p.hub.cut("note.control.lead", 0);
+    rig.p.hub.cut("evt.coordinator.place", 0);
     done(rig.way(&pin("ov-1", C.0, GPT)).await);
     assert_eq!(rig.doc(ARCHITECT).await["untold"], json!(["moved"]));
     gate.open();
+    // The look that reads the rules again reads the place twice.
+    rig.looked(async {}).await;
     rig.looked(async {}).await;
     let notes = rig.sent("note.place");
     assert_eq!(notes.len(), 1);
