@@ -357,6 +357,9 @@ pub(super) struct Work {
     blocked_note: Option<BlockedNote>,
     stopped: Option<Stopped>,
     done: bool,
+    // The task's number is a pull request's, and that is closed. It is apart from
+    // `done`, whose causes a reopening of the pull request does not undo.
+    pull_closed: bool,
     // The queue entry that the last label event allows, kept while the
     // issue is closed: a reopen with the same labels has no label event.
     #[serde(with = "saved::one")]
@@ -387,8 +390,14 @@ impl Work {
             }
         }
     }
+    fn is_done(&self) -> bool {
+        self.done || self.pull_closed
+    }
     fn finish(&mut self) {
         self.done = true;
+        self.settle();
+    }
+    fn settle(&mut self) {
         self.landing = None;
         self.ready_at = None;
         self.blocked_note = None;
@@ -456,8 +465,10 @@ impl Work {
         let a = self.pending.entry(seq).or_default();
         if a.row.is_null() {
             a.row = json!({"seat":seat,"seq":seq});
-            a.ended =
-                evidence.ended || seq <= self.closed_through || self.row.get("closed_at").is_some();
+            a.ended = evidence.ended
+                || seq <= self.closed_through
+                || self.pull_closed
+                || self.row.get("closed_at").is_some();
             if !a.ended {
                 self.done = false;
                 if self.row.get("slot").is_none() {
@@ -627,6 +638,9 @@ impl Work {
             .iter()
             .filter(move |((unit, _), p)| unit == "builder" && p.pr == Some(number))
             .map(|((_, id), _)| id.as_str())
+    }
+    pub fn shows_build(&self, id: &str) -> bool {
+        self.progress.contains_key(&("builder".into(), id.into()))
     }
     fn block(&mut self, e: &Event, on: &str, detail: &str, fleet: &Fleet) {
         let place = e.msg.place.seq;
@@ -1246,7 +1260,7 @@ impl Work {
                         queue["bundle"] = json!(true);
                     }
                     match &self.claimable {
-                        Some(queue) if !self.done => {
+                        Some(queue) if !self.is_done() => {
                             if !self.row["queue"].is_object() {
                                 self.admit_from = e.msg.place.seq;
                             }
@@ -1566,7 +1580,7 @@ impl Work {
         })
     }
     fn state(&self) -> (&str, &str, &str, bool) {
-        if self.done {
+        if self.is_done() {
             return ("DONE", "", "", false);
         }
         if self.landing.is_some() {
@@ -1718,7 +1732,7 @@ impl Work {
             wait["since"] = state["since"].clone();
             legacy = Some(wait);
         }
-        if !self.done {
+        if !self.is_done() {
             if let Some(since) = &self.landing {
                 open.push(OpenWait::new("landing", "", since).value());
             }
@@ -1752,7 +1766,21 @@ impl Work {
         }
         self.row["open_waits"] = json!(open);
     }
+    // Whether the task's number is that of a pull request which closed or opened
+    // again since. No issue event tells of either.
+    fn follow_own_pull(&mut self, t: &Task, table: &Table) -> bool {
+        let closed = table.closed(&(t.repo.clone(), t.issue));
+        if closed == self.pull_closed {
+            return false;
+        }
+        self.pull_closed = closed;
+        if closed {
+            self.settle();
+        }
+        true
+    }
     fn update_pr(&mut self, t: &Task, e: &Event, table: &Table) -> bool {
+        let own = self.follow_own_pull(t, table);
         let current = table.task_pr(t);
         if !self.had_pr {
             self.had_pr = current.is_some() || table.closed_for(t, e);
@@ -1772,7 +1800,7 @@ impl Work {
             }
             _ => true,
         });
-        let retired = self.waiting.len() != prior_count || self.progress.len() != shown;
+        let retired = own || self.waiting.len() != prior_count || self.progress.len() != shown;
         // The PR fold already handles replacement, held bases and fresh
         // attempts with new IDs. Follow its active platform even on the
         // same PR and head, independently of non-gate work waits.
@@ -1834,6 +1862,19 @@ impl Work {
         if !self.update_pr(t, e, table) {
             return None;
         }
+        self.publish(t, e, fleet, false, out)
+    }
+    // A build ended, and no event of it says so. `e` is the last one before that,
+    // with the time of the end.
+    pub fn end_build(
+        &mut self,
+        t: &Task,
+        id: &str,
+        e: &Event,
+        fleet: &Fleet,
+        out: &mut BTreeMap<String, Value>,
+    ) -> Option<Step> {
+        self.progress.remove(&("builder".into(), id.into()))?;
         self.publish(t, e, fleet, false, out)
     }
     // The step that the event ended, if it ended one.
@@ -2042,7 +2083,7 @@ impl Work {
         }
         self.first["parts"] = json!(self.part + 1);
         self.first["folded"] = e.folded.clone();
-        if self.done {
+        if self.is_done() {
             if self.first.get("done_at").is_none() {
                 self.first["done_at"] = json!(e.at);
             }

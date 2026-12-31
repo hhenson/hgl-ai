@@ -98,7 +98,15 @@ its reason too (hgl-ai#5125).
 
 The operator can ask for a build with no seat. Its end ends the task's
 `progress`, and a `not-run` of it starts no wait: no seat waits for it, and no
-later event would settle that wait (hgl-ai#7401).
+later event would settle that wait (hgl-ai#7401). While it runs the task is
+`BUILDING`, also where nobody works on it: `evt.builder.progress` does not say who
+asked or why. After it the task is as before, `QUEUED` with no `queue` where it
+was not in work.
+
+Such a build can be of a pull request that has no issue. Its task then has the
+number of the pull request. The forge states no `evt.forge.issue` for that number,
+so the task is `DONE` while the pull request is closed, merged or landed. Its opening
+again undoes that alone: a task that also ended otherwise stays `DONE` (hgl-ai#7432).
 
 A control seat's turn whose `can_write` is false, such as the controller's on an
 escalation, is not work on the task: the task keeps its state, `waits` and
@@ -328,6 +336,30 @@ a full fold, and the saved picture stays. If the picture was saved in between, i
 is saved again. With no copy, such as after a restart, the saved picture serves in
 the same way if it is from before those events.
 
+A result that a build of state refused is not in the index, so nothing there ends the
+build. At the end of a full read by the writer, state looks at each build that still runs
+by the index (hgl-ai#7432). `doc.builder.build.<id>` says whether it has ended, and EVT
+has its result by the ID `result-<id>`:
+- A result that state takes now gets its entry at its own place. At the end of EVT it must
+  be one that state's consumer has acknowledged: any other is still to be delivered.
+- Where state refuses the result again, or EVT has none and the record says that the build
+  has ended, there is no entry. The end is then folded after the last event before it, and
+  keeps its own time: the hub's time of the result, or `ended_at` of the record. A record
+  without `ended_at` counts from when it was last written. Progress after the end is late
+  and does not move it. Ends after the same event are folded in the order of their times.
+- A result or a record that names another build counts as none. With no result and no
+  record that says that it ended, the build goes on.
+- A result that a skip leaves out does not end the build, and then its record does not
+  either. An unskip gives the result again.
+
+The history is then folded once more from memory. After a new entry the saved picture of
+another fold does not fit the index, so a way back reads everything once.
+
+A start from a saved picture looks too, and reads everything if a build has ended. With no
+result in EVT it does so only 14 days after the end, as long as EVT keeps an event: until
+then the builder can still publish it. A reading beside the writer does not look, so the
+start that takes its picture over does.
+
 A full read of the index takes minutes. State does one when
 
 - its fold has no saved picture: a roll that changes the fold still reads
@@ -343,6 +375,7 @@ A full read of the index takes minutes. State does one when
   has not read everything since its start: the old task can have documents
   that only a full read finds;
 - a turn, a decision or a notice after a late link contradicts the notes known;
+- a build has ended that the saved picture has running, as said above;
 - the saved picture does not fit: a part of it is missing, or the index has
   another event in what it covers;
 - a `rebuild` was asked for: it reads everything, and so does the next event, or
