@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+pub(super) mod anchors;
 mod order;
 pub(super) use order::{Observation, begin_claim, observe_cursor, published, saved_origin};
 
@@ -919,6 +920,7 @@ async fn drain(
     recovering: bool,
 ) -> Outcome<Revision> {
     while !value.is_null() {
+        order::discard_legacy_anchor(&mut value);
         let Ok(pending) = serde_json::from_value::<Pending>(value.clone()) else {
             reject(hub, value).await?;
             return put(hub, key, Value::Null, Some(revision)).await;

@@ -184,6 +184,11 @@ that of a main tree. Where no removal is on record, `--salvage` answers `no-plac
 plain remove says `gone` there too: at a task's end no place is what the caller wants.
 Either form still marks a task whose place was never made.
 
+Each remote Git command has a deadline of 600 seconds. Set
+`HGL_TREE_GIT_TIMEOUT_SECS` to a positive number of seconds to change it.
+On expiry tree kills the process group and reaps Git. A failed forge lookup
+at `free` warns and clears the proof before releasing the user.
+
 Files directly in the place, or directly in a task, test or debug tree beside
 `src`, are in no Git. A removal copies them to `salvage/files-<task>-*` unless
 the task's work landed, that is, `main` on the forge has both the commit that
@@ -196,6 +201,10 @@ is absent if there was no such file or the work landed. Where it takes more than
 1 MiB; the task's mark has the lists. Everything else outside
 Git is lost with the place: files that are `left`, `tmp`, `build`, other
 directories and the gate tree. The removal of a legacy tree copies none.
+
+Copies stay temporary until the place is renamed. Before deletion a retry
+checks each copy against the name and byte count in the journal. A missing
+or truncated copy stops deletion. Use `--salvage` to keep the retired place.
 
 The mark refuses `make` and `copy` for that task from then on. It keeps the
 life of the task that ended: `life` in the request, the place in EVT at which

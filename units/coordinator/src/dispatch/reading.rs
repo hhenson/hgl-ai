@@ -330,6 +330,18 @@ impl Reading {
         Ok(state.step)
     }
 
+    /// Reservations for a read-only decision from the rows in hand.
+    pub(super) async fn reservations(&self, hub: &dyn Hub) -> Result<Option<Journal>> {
+        let doc = hub.doc_get(KEY).await?.context("missing task pool")?;
+        if lock(&self.state).pool != Some(doc.revision) {
+            // Let Journal::load refresh the reading and the rows together.
+            return Ok(None);
+        }
+        let mut journal: Journal = crate::evidence::decode(hub, doc.value).await?;
+        journal.reading = self.clone();
+        Ok(Some(journal))
+    }
+
     /// This message saved the pool.
     pub(super) fn saved(&self, before: Option<Revision>, at: Revision, row: Box<Row>) {
         lock(&self.state).pool = Some(at);

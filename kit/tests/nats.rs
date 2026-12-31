@@ -755,6 +755,65 @@ fn copy_all(from: &Path, to: &Path) {
     }
 }
 
+async fn restore(f: &mut Nats, kept: &OwnedDir) {
+    f.hub
+        .while_stopped(|store| {
+            std::fs::remove_dir_all(store).unwrap();
+            copy_all(kept.path(), store);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn a_watch_ends_when_restored_files_reuse_its_last_revision() {
+    let mut f = Nats::start().await;
+    let hub = f.connect("watch").await;
+    let name = "doc.watch.back";
+    let base = hub.doc_create(name, json!(0)).await.unwrap();
+    let kept = OwnedDir::new("kit-store").unwrap();
+    f.hub
+        .while_stopped(|store| copy_all(store, kept.path()))
+        .await;
+    let old = hub.doc_update(name, json!(1), base).await.unwrap();
+    let mut watch = hub.doc_watch(name).await.unwrap();
+    assert_eq!(watch.next().await.unwrap().unwrap().revision, old);
+
+    restore(&mut f, &kept).await;
+    let new = hub.doc_update(name, json!(2), base).await.unwrap();
+    assert_eq!(new, old);
+    // Give even a reader that skipped the replacement something to return.
+    hub.doc_update(name, json!(3), new).await.unwrap();
+    let next = watch.next().await;
+    assert!(matches!(&next, Some(Err(HubError::Invalid(_)))), "{next:?}");
+    assert!(watch.next().await.is_none());
+}
+
+#[tokio::test]
+async fn a_fetch_finds_a_new_id_at_a_place_reused_after_restore() {
+    let mut f = Nats::start().await;
+    let hub = f.connect("fetch").await;
+    let send = async |id: &str| {
+        hub.publish(Draft::new("evt.fetch.x", json!({})).id(id))
+            .await
+            .unwrap()
+            .place
+    };
+    send("base").await;
+    let kept = OwnedDir::new("kit-store").unwrap();
+    f.hub
+        .while_stopped(|store| copy_all(store, kept.path()))
+        .await;
+    let old = send("old").await;
+    assert_eq!(hub.fetch("old").await.unwrap().unwrap().place, old);
+
+    restore(&mut f, &kept).await;
+    let new = send("new").await;
+    assert_eq!(new.seq, old.seq);
+    let message = hub.read_at(&new).await.unwrap().unwrap();
+    assert_eq!(message.env.id, "new");
+    assert_eq!(hub.fetch("new").await.unwrap(), Some(message));
+}
+
 /// So too where the files of an older store were put back. The bucket then has its creation
 /// time, the last message that the set was given and as many keys as the set knows: only the
 /// connection, which was made again, shows that one key came back and another is gone.
@@ -787,12 +846,7 @@ async fn a_held_set_reads_a_bucket_whose_files_were_put_back_anew() {
         .await;
     purge(&f, "a").await;
     assert_eq!(names().await, ["b", "z"]);
-    f.hub
-        .while_stopped(|store| {
-            std::fs::remove_dir_all(store).unwrap();
-            copy_all(kept.path(), store);
-        })
-        .await;
+    restore(&mut f, &kept).await;
     let is = hub.stream_state("doc.shelf.>").await.unwrap();
     assert_eq!((is.created, is.last), (was.created, was.last));
     purge(&f, "b").await;

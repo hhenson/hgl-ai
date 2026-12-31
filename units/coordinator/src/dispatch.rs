@@ -41,6 +41,7 @@ mod join;
 mod landing;
 mod reading;
 mod refill;
+mod room;
 mod routing;
 mod seat_failures;
 mod seats;
@@ -1462,6 +1463,11 @@ impl Handling<'_> {
         let reads = self.tuning.get().history_reads;
         let mut open = Vec::new();
         for row in &rows {
+            // A queued start without a review step cannot contribute an
+            // input. Recover its writers when the task itself needs them.
+            if row.review.step.is_none() {
+                continue;
+            }
             let mut review = row.review.clone();
             review.writers.recover(hub, &row.task, None, reads).await?;
             open.push((&row.task, review));
@@ -2542,12 +2548,26 @@ impl Handling<'_> {
             let rev = rev.context("missing task pool")?;
             self.park(hub, &mut j, rev).await?;
         }
+        let mut room = None;
         for (.., task) in waiting {
+            if refused.is_none()
+                && let Some(at_limit) =
+                    boxed(|| self.still_waiting(hub, &doc, &task, trigger, &mut room)).await?
+            {
+                full |= at_limit;
+                if at_limit && !causes {
+                    break;
+                }
+                continue;
+            }
             // A due retry no longer appears in held(). Its bind still
             // belongs to #3908 until the retry handler resolves it.
             if recovery && again::lists(&BIND, hub, &task).await? {
                 continue;
             }
+            // Loading and finishing a step can change the reservations
+            // or end the shared reading.
+            room = None;
             let (mut j, rev) = Journal::load(hub, &self.reading, &task, None, reads).await?;
             let mut rev = rev.context("missing task pool")?;
             let retry = j.row.pending.is_some();
