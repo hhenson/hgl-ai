@@ -40,7 +40,7 @@ cp -p program private/a/new
 manifest '' > private/a/new/digests
 printf 'install %s over %s\nrollback %s over %s\n' "$new" "$old" "$old" "$new" > private/a/journal
 mkdir private/a/old
-cp -p private/a/new/* private/a/old/
+cp -p private/a/new/program private/a/new/digests private/a/old/
 echo complete > private/a/phase
 ln -s a private/live
 

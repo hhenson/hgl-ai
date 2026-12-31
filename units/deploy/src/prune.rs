@@ -26,6 +26,9 @@ pub struct Fences {
     // older holds whose answer is still to come.
     drains: Map<String, u64>,
     awaited: Map<String, Set<u64>>,
+    // A missing report retires only a host that has reported before.
+    #[serde(skip_serializing_if = "Set::is_empty")]
+    reported: Set<String>,
     // Unit to the newest build ID dropped with no known landing.
     unlanded: Map<String, String>,
     #[serde(skip_serializing_if = "Map::is_empty")]
@@ -1018,13 +1021,36 @@ impl Proof<'_> {
         self.walk(p, &mut walk).await?;
         let mut holds = Map::new();
         if let Some(rules) = self.hub.doc_get(RULES).await? {
-            for host in hosts.keys() {
+            for host in hosts
+                .keys()
+                .chain(p.up.keys().filter(|h| !hosts.contains_key(*h)))
+            {
                 holds.insert(host.clone(), restart::holds(&rules.value, host)?);
             }
         }
 
         // Nothing below can fail, so the plan is never left half pruned.
         let mut fences = p.fences.take().unwrap_or_default();
+        // Keep early up events until the first report. A missing host can
+        // still owe a signed order, its recovery, or a restart.
+        let ordered: Set<_> = p
+            .asks
+            .values()
+            .filter_map(|r| r.signed.as_ref().map(|s| &s.order.operation.host))
+            .chain(p.flight.iter().map(|f| &f.op().host))
+            .chain(p.ended.keys())
+            .collect();
+        fences.reported.retain(|host| {
+            if hosts.contains_key(host) {
+                return true;
+            }
+            if ordered.contains(host) || holds.get(host).is_some_and(|ids| !ids.is_empty()) {
+                return true;
+            }
+            p.up.remove(host);
+            false
+        });
+        fences.reported.extend(hosts.keys().cloned());
         fences
             .displaced
             .retain(|build, _| walk.keep.contains(build));
@@ -1948,7 +1974,7 @@ mod tests {
             },
         };
         let mut p = plan();
-        for name in ["early", "gone", "held"] {
+        for name in ["early", "gone", "held", "ordered"] {
             p.up.insert(
                 name.into(),
                 Map::from([("builder".into(), json!({"seq":1}))]),
@@ -1957,17 +1983,31 @@ mod tests {
         let hosts = Map::from([
             ("gone".into(), Host::default()),
             ("held".into(), Host::default()),
+            ("ordered".into(), Host::default()),
         ]);
         proof.prune(&mut p, &hosts).await.unwrap();
-        assert_eq!(p.up.len(), 3);
+        assert_eq!(p.up.len(), 4);
         let mut p: Plan = serde_json::from_value(serde_json::to_value(p).unwrap()).unwrap();
+        let mut request = roll();
+        request.signed = Some(
+            serde_json::from_value(json!({"order":{
+                "id":"pending","host":"ordered","unit":"builder","version":request.version,
+                "prior":"1".repeat(40),"build":"20261218-160000-000000"
+            }}))
+            .unwrap(),
+        );
+        p.asks.insert("pending".into(), request);
         proof.prune(&mut p, &Map::new()).await.unwrap();
         assert!(!p.up.contains_key("gone"));
         assert!(p.up.contains_key("held"));
+        assert!(p.up.contains_key("ordered"));
+        p.asks.clear();
         rules.doc_update(RULES, json!({}), rev).await.unwrap();
         proof.prune(&mut p, &Map::new()).await.unwrap();
         assert!(!p.up.contains_key("held"));
+        assert!(!p.up.contains_key("ordered"));
         assert!(p.up.contains_key("early"));
+        assert!(p.fences.unwrap().reported.is_empty());
     }
 
     #[tokio::test(start_paused = true)]

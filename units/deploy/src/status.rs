@@ -548,11 +548,17 @@ async fn fetch_raw(h: &dyn Hub, filter: &StatusFilter) -> Result<Value> {
         }
     }
     // Not every reader of the status can read the rules.
-    let rules_doc = h.doc_get(RULES).await.ok().flatten();
-    let rules = rules_doc.map(|d| d.value).unwrap_or_default();
-    let restarts = ways::restarts(&rules, &hosts);
+    let rules = h.doc_get(RULES).await;
     let set = h.doc_get(SET).await?.map(|d| d.value);
-    Ok(json!({"set": set, "hosts": hosts, "restarts": restarts}))
+    match rules {
+        Ok(doc) => {
+            let rules = doc.map(|d| d.value).unwrap_or_default();
+            let restarts = ways::restarts(&rules, &hosts);
+            Ok(json!({"set": set, "hosts": hosts, "restarts": restarts}))
+        }
+        Err(error) => Ok(json!({"set": set, "hosts": hosts, "restarts": null,
+            "restarts_error": format!("cannot read {RULES}: {error}")})),
+    }
 }
 
 pub async fn query(h: &dyn Hub, filter: &StatusFilter) -> Result<Value> {
@@ -2558,6 +2564,13 @@ pub fn apply_filter(value: &mut Value, filter: &StatusFilter) {
             true
         });
     }
+    if let Some(reported) = set
+        .get_mut("fences")
+        .and_then(|fences| fences.get_mut("reported"))
+        .and_then(Value::as_array_mut)
+    {
+        reported.retain(|host| host.as_str().is_some_and(host_in_scope));
+    }
     if let Some(drains) = set.get_mut("drains").and_then(Value::as_object_mut) {
         drains.retain(|host, _| host_in_scope(host));
     }
@@ -2952,9 +2965,12 @@ fn render_with_context(value: &Value, raw: Option<&RawContext>) -> String {
     }
 
     let restarts = restart_rows(value);
-    if restarts.is_empty() {
+    if let Some(error) = value["restarts_error"].as_str() {
+        sections.push(format!("Restarts: unknown ({})", escape_cell(error)));
+    } else if restarts.is_empty() {
         sections.push("Restarts: none".into());
-    } else {
+    }
+    if !restarts.is_empty() {
         let table = format_table(RESTART_HEADERS, &restarts);
         sections.push(format!("Restarts:\n{}", table.trim_end()));
     }

@@ -51,7 +51,6 @@ impl Watched {
     pub(crate) async fn health(&self) -> Result<Value> {
         ensure!(self.binary.is_absolute(), "`binary` must be absolute");
         let out = ask_health(&self.binary, &self.host_file).await?;
-        ensure!(out.stdout.len() < LIMIT as usize, "too long an answer");
         serde_json::from_slice(&out.stdout).context("no health answer")
     }
 }
@@ -276,11 +275,39 @@ pub(crate) async fn invoke(
     supervised(verb, out)
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct CommandFailure(String);
+
+// Only fixed helper messages may be logged. Other stderr can contain
+// paths, command arguments or private output from a service manager.
+fn diagnostic(stderr: &str) -> &str {
+    match stderr.trim() {
+        s @ ("deploy: busy"
+        | "deploy: check required"
+        | "deploy: standby busy"
+        | "deploy: incomplete transaction"
+        | "deploy: executable reservation required"
+        | "deploy: digest mismatch or incomplete deployment"
+        | "deploy: no install to roll back") => s,
+        "" => "no diagnostic",
+        s if s.contains("No space left on device") => "no space left on device",
+        s if s.contains("Permission denied") => "permission denied",
+        _ => "diagnostic redacted",
+    }
+}
+
 fn supervised(verb: &str, out: sys::Output) -> Result<String> {
-    ensure!(
-        out.ok() && !out.stdout_invalid && !out.timed_out && out.stdout.len() < LIMIT as usize,
-        "deploy command failed"
-    );
+    if out.timed_out || !out.ok() || out.stdout_invalid || out.stdout.len() >= LIMIT as usize {
+        let reason = match (out.timed_out, out.code) {
+            (true, _) => format!("{verb} timed out"),
+            (_, None) => format!("{verb} terminated by signal"),
+            (_, Some(0)) => format!("{verb} returned invalid output"),
+            (_, Some(code)) => format!("{verb} exited with code {code}"),
+        };
+        tracing::warn!(%verb, %reason, diagnostic = diagnostic(&out.stderr), "deploy command failed");
+        return Err(CommandFailure(reason).into());
+    }
     if matches!(verb, "status" | "check") {
         ensure!(
             out.stderr.lines().any(|s| s == "deploy: supervised"),
@@ -288,6 +315,26 @@ fn supervised(verb: &str, out: sys::Output) -> Result<String> {
         );
     }
     Ok(out.stdout)
+}
+
+/// Only add a cause whose text we control, and only if the journal
+/// confirms failure. An error can follow a successful switch.
+pub(crate) fn switch_reason(verb: &str, summary: &str, result: Result<()>) -> String {
+    let Err(error) = result else {
+        return summary.into();
+    };
+    if let Some(cause) = error.downcast_ref::<CommandFailure>() {
+        return format!("{summary}: {cause}");
+    }
+    if let Some(io) = error.downcast_ref::<std::io::Error>() {
+        tracing::warn!(%verb, kind = ?io.kind(), "deploy command error");
+        if io.kind() == std::io::ErrorKind::TimedOut {
+            return format!("{summary}: {verb} timed out");
+        }
+        return format!("{summary}: {verb} I/O error ({:?})", io.kind());
+    }
+    tracing::warn!(%verb, "deploy command failed, diagnostic redacted");
+    summary.into()
 }
 
 /// The host that keeps the artifacts of a verified build: that of the work it states, where
@@ -312,8 +359,22 @@ impl Local {
         );
         Ok(())
     }
+    // The agent holds the host lock. Unlink first so even a stale hard
+    // link cannot cause a write to the published file.
+    fn staging_file(&self, name: &str) -> Result<tempfile::NamedTempFile> {
+        let next = format!("{name}.next");
+        match std::fs::remove_file(self.stage.join(&next)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        Ok(tempfile::Builder::new()
+            .prefix(&next)
+            .rand_bytes(0)
+            .tempfile_in(&self.stage)?)
+    }
     fn note_proved(&self, pid: u32) -> Result<()> {
-        let mut file = tempfile::NamedTempFile::new_in(&self.stage)?;
+        let mut file = self.staging_file(PROVED)?;
         writeln!(file, "{pid}")?;
         file.persist(self.stage.join(PROVED))?;
         Ok(())
@@ -379,7 +440,7 @@ impl Local {
             "missing program artifact"
         );
         let host = artifact_host(build)?;
-        let mut file = tempfile::NamedTempFile::new_in(&self.stage)?;
+        let mut file = self.staging_file("program")?;
         let mut offset = 0;
         let mut size = None;
         let mut taken: Option<String> = None;
@@ -412,7 +473,7 @@ impl Local {
         }
         file.as_file().sync_all()?;
         file.persist(self.stage.join("program"))?;
-        let mut ticket = tempfile::NamedTempFile::new_in(&self.stage)?;
+        let mut ticket = self.staging_file("commit")?;
         writeln!(ticket, "{}", main.stamp())?;
         ticket.persist(self.stage.join("commit"))?;
         Ok(hex::encode(hash.finalize()))
@@ -542,18 +603,16 @@ impl Helper for Local {
         let most = self.live.get().command_health();
         let answer = ask_health(&self.binary, &self.host_file);
         let out = tokio::time::timeout(most, answer).await??;
-        ensure!(
-            out.status.success() && out.stdout.len() < LIMIT as usize,
-            "command health failed"
-        );
+        ensure!(out.status.success(), "command health failed");
         Ok(serde_json::from_slice(&out.stdout)?)
     }
 }
 
 /// `PROGRAM --json health`, with this host file and only the lookup variables. It is
 /// ended once nobody waits for it.
-async fn ask_health(program: &Path, host_file: &Path) -> std::io::Result<std::process::Output> {
-    Command::new(program)
+async fn ask_health(program: &Path, host_file: &Path) -> Result<std::process::Output> {
+    use std::process::Stdio;
+    let mut child = Command::new(program)
         .args(["--json", "health"])
         .env_clear()
         .env(hgl_ai_kit::settings::HOST_FILE_ENV, host_file)
@@ -563,8 +622,31 @@ async fn ask_health(program: &Path, host_file: &Path) -> std::io::Result<std::pr
                 .filter_map(|key| std::env::var_os(key).map(|value| (key, value))),
         )
         .kill_on_drop(true)
-        .output()
-        .await
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let pipe = child.stdout.take().context("missing health pipe")?;
+    let stdout = match health_answer(pipe).await {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            child.kill().await?;
+            return Err(error);
+        }
+    };
+    Ok(std::process::Output {
+        status: child.wait().await?,
+        stdout,
+        stderr: Vec::new(),
+    })
+}
+
+async fn health_answer(pipe: impl tokio::io::AsyncRead + Unpin) -> Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let mut bytes = Vec::new();
+    pipe.take(LIMIT).read_to_end(&mut bytes).await?;
+    ensure!(bytes.len() < LIMIT as usize, "too long an answer");
+    Ok(bytes)
 }
 
 pub async fn reboot(path: &Path, limits: &Limits) -> Result<()> {
@@ -576,6 +658,15 @@ pub async fn reboot(path: &Path, limits: &Limits) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn an_oversized_answer_is_rejected_without_reading_the_rest() {
+        let data = vec![b'x'; LIMIT as usize + 1];
+        let mut pipe = data.as_slice();
+        assert!(health_answer(&mut pipe).await.is_err());
+        assert_eq!(pipe, b"x");
+        assert_eq!(health_answer(pipe).await.unwrap(), b"x");
+    }
     const A: &str = "1111111111111111111111111111111111111111.20261218-160000-000000";
     const B: &str = "2222222222222222222222222222222222222222.20261218-160001-000001";
     fn status(text: String) -> sys::Output {
@@ -750,10 +841,15 @@ mod tests {
     async fn a_fetch_reclaims_the_partial_program_of_a_killed_agent() {
         let stage = tempfile::tempdir().unwrap();
         let partial = stage.path().join("program.next");
-        std::fs::write(&partial, b"interrupted fetch").unwrap();
+        let prior = stage.path().join("prior");
+        std::fs::write(&prior, b"prior").unwrap();
+        std::fs::hard_link(&prior, &partial).unwrap();
+        std::fs::write(stage.path().join("commit.next"), b"interrupted ticket").unwrap();
         let fetched = fetch_into(&built(json!({"host":"host-a"})), &[], stage).await;
         check_whole(&fetched);
         assert!(!partial.exists());
+        assert_eq!(std::fs::read(prior).unwrap(), b"prior");
+        assert!(!fetched.stage.path().join("commit.next").exists());
     }
 
     /// A fetch has no limit of its own, so the report can be saved between its parts.
@@ -849,8 +945,21 @@ mod tests {
                 stderr: "failed at /stage/program".into(),
                 ..Default::default()
             };
-            assert_eq!(supervised(verb, out).unwrap_err().to_string(), why);
+            let error = supervised(verb, out).unwrap_err();
+            assert_eq!(error.to_string(), why);
+            assert_eq!(
+                switch_reason(verb, "failed", Err(error)),
+                format!("failed: {why}")
+            );
         }
+        assert_eq!(
+            diagnostic("failed at /stage/program"),
+            "diagnostic redacted"
+        );
+        assert_eq!(
+            diagnostic("/stage/program: No space left on device"),
+            "no space left on device"
+        );
     }
 
     #[test]

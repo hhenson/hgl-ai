@@ -679,7 +679,7 @@ impl Deployer<'_, '_> {
                     return Ok(());
                 }
                 self.record.state = State::Installing;
-                return self.reconcile(false).await;
+                return self.reconcile(None).await;
             }
             return self.mend().await;
         }
@@ -695,7 +695,7 @@ impl Deployer<'_, '_> {
                 self.record.order.is_some() || taken == Some(op),
                 "different active order"
             );
-            return self.reconcile(false).await;
+            return self.reconcile(None).await;
         }
         if self.ended {
             return self.cancel(ENDED, false).await;
@@ -779,7 +779,7 @@ impl Deployer<'_, '_> {
         if interrupted {
             // The privileged journal survived a lost report. Only repair
             // the exact signed pair, never issue a new install over it.
-            return self.reconcile(false).await;
+            return self.reconcile(None).await;
         }
         let (build, staged) = match self.verify().await {
             Ok(v) => v,
@@ -813,8 +813,9 @@ impl Deployer<'_, '_> {
                 .cancel(&format!("cannot note the roll: {e}"), false)
                 .await;
         }
-        let _ = self.local.install().await;
-        self.reconcile(true).await
+        let result = self.local.install().await;
+        let reason = local::switch_reason("install", "install did not commit", result);
+        self.reconcile(Some(&reason)).await
     }
 
     /// Why this unit does not begin the order now. A later one was taken since: the set was
@@ -1043,7 +1044,8 @@ impl Deployer<'_, '_> {
         Ok(found.await)
     }
 
-    async fn reconcile(&mut self, just_invoked: bool) -> Result<()> {
+    async fn reconcile(&mut self, install_failure: Option<&str>) -> Result<()> {
+        let just_invoked = install_failure.is_some();
         let (main, base) = self.change();
         if self.record.state == State::Installing && self.local.install_in_flight()? {
             if self.in_stage() < self.install_limit() {
@@ -1181,11 +1183,7 @@ impl Deployer<'_, '_> {
                 }
                 return self
                     .cancel(
-                        if just_invoked {
-                            "install did not commit"
-                        } else {
-                            "interrupted ticket"
-                        },
+                        install_failure.unwrap_or("interrupted ticket"),
                         !just_invoked,
                     )
                     .await;
@@ -1202,6 +1200,7 @@ impl Deployer<'_, '_> {
 
     async fn restore(&mut self, already_restored: bool) -> Result<()> {
         let (main, base) = self.change();
+        let mut rollback = Ok(());
         if !already_restored {
             if self.record.state != State::RollingBack {
                 self.record.switch_seq = Plan::load(self.proof.hub).await?.0.seq;
@@ -1214,7 +1213,7 @@ impl Deployer<'_, '_> {
                 self.enter(State::RollingBack).await?;
             }
             self.before_wait().await?;
-            let _ = self.local.rollback().await;
+            rollback = self.local.rollback().await;
         }
         let Some(Inspection::Complete {
             installed,
@@ -1222,10 +1221,12 @@ impl Deployer<'_, '_> {
         }) = self.inspect().await?
         else {
             self.record.installed = None;
-            return self.halt("rollback status failed").await;
+            let reason = local::switch_reason("rollback", "rollback status failed", rollback);
+            return self.halt(&reason).await;
         };
         if installed != base || previous.as_ref() != Some(&main) {
-            return self.halt("rollback failed").await;
+            let reason = local::switch_reason("rollback", "rollback failed", rollback);
+            return self.halt(&reason).await;
         }
         if self.record.state != State::Restoring {
             if self.record.build != base.build {
