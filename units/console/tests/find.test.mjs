@@ -298,6 +298,23 @@ test("a thread opens at its place, and older and newer messages are put on their
   assert.equal(find.edge({ messages: [{ at: "x" }] }, "older"), null);
 });
 
+test("a late older reply joins an adjacent one-message window and exposes gaps", () => {
+  const message = (id) => ({ id, body: id });
+  const window = (id, older) => ({ messages: [message(id)], older });
+  const before = find.joined(null, window("a", 1));
+  const reply = { messages: [message("first"), message("a")], older: 0, newer: 1 };
+  const history = find.grown(before, reply, "a", "older");
+  const adjacent = find.joined(history, window("b", 2));
+  assert.deepEqual(adjacent.messages.map((m) => m.id), ["first", "a", "b"]);
+  assert.equal(adjacent.newer, 0);
+  const gap = find.joined(history, window("c", 3));
+  assert.deepEqual(gap.messages, history.messages);
+  assert.equal(gap.newer, 2);
+  assert.equal(find.edge(gap, "newer"), "a");
+  const next = find.grown(gap, { messages: [message("a"), message("b")], newer: 1 }, "a", "newer");
+  assert.deepEqual(find.joined(next, window("c", 3)).messages.map((m) => m.id), ["first", "a", "b", "c"]);
+});
+
 test("a card stands between the messages by its time, and comes with those around it", () => {
   const message = (id, minute) => ({ id, at: stamp(at(2026, 11, 23, 10, minute)) });
   const cards = [["a", 0], ["b", 15], ["c", 20], ["d", 40]].map(([id, minute]) => ({ id, at: at(2026, 11, 23, 10, minute) }));

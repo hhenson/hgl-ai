@@ -219,6 +219,28 @@ test("pictures, light, dark and on a phone", { skip: options.skip || (process.en
   }
 });
 
+test("a failed first history read still follows a one-message thread window through retry", options, async (t) => {
+  const key = "doc.owner.thread." + LONG;
+  const one = (n) => ({ ...docs[key], seq: n, older: n - 1, messages: [docs[key].messages.find((m) => m.id === `m-${n}`)] });
+  const full = one(30);
+  const { page, played } = await shown(t, "#thread/" + LONG, { thread: () => full }, { [key]: one(29) });
+  played.lost = true;
+  await page.run(async () => {
+    await until(() => document.querySelector('[data-read="older"]'));
+    press('[data-read="older"]');
+    await until(() => document.querySelector("[data-retry]"));
+  });
+  page.say(update({ [key]: { ...full, messages: full.messages.map(({ body, ...m }) => m) } }));
+  await page.run(() => until(() => document.querySelector('[data-row="m-30"]')));
+  played.lost = false;
+  await page.run(async () => {
+    press("[data-retry]");
+    await until(() => document.querySelector('[data-row="m-24"]'));
+  });
+  assert.deepEqual(await page.run(() => all("#messages > li").map((e) => e.dataset.row)),
+    ["m-24", "m-25", "m-26", "m-27", "m-28", "m-29", "m-30"]);
+});
+
 test("older messages keep their anchor when a new summary arrives before the reply", options, async (t) => {
   const key = "doc.owner.thread." + LONG;
   const full = { ...docs[key], seq: 2, messages: [...docs[key].messages, { ...docs[key].messages.at(-1), id: "m-31" }] };

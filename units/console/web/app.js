@@ -1512,7 +1512,7 @@ function opened(id, goal) {
   const doc = ownDoc(id);
   const words = loadWords(id);
   if (words) {
-    t.shown = threads.joined(t.read, null);
+    t.shown = threads.joined(t.pending ?? t.read, null);
     return { t, doc, words, shown: t.shown };
   }
   const has = doc && !doc.cut && (!goal || doc.messages?.some((m) => m.id === goal));
@@ -1528,7 +1528,9 @@ function opened(id, goal) {
 
 /** Read the messages around `message`, or those on one side of it. */
 async function readPlace(t, message, way = null, before = null) {
-  Object.assign(t, { busy: way ?? "all", why: null, failed: null });
+  // Keep the anchor visible while the document's words load. Only a successful
+  // reply commits history, so a failed first read still follows the live document.
+  Object.assign(t, { busy: way ?? "all", pending: before, why: null, failed: null });
   try {
     const got = await ask(threads.place(t.id, message, way));
     t.read = way ? threads.grown(before, got, message, way) : got;
@@ -1539,6 +1541,7 @@ async function readPlace(t, message, way = null, before = null) {
     t.why = String(e.message ?? e);
     t.failed = [message, way, before];
   }
+  t.pending = null;
   t.busy = null;
   if (state.thread !== t) return;
   if (way === "older") drawAbove();
@@ -1547,10 +1550,8 @@ async function readPlace(t, message, way = null, before = null) {
 
 function readOn(way) {
   const t = state.thread;
-  // Keep the displayed anchor while the next summary and its words arrive.
   const from = t.shown && threads.edge(t.shown, way);
   if (t.busy || !from) return;
-  t.read = t.shown;
   readPlace(t, from, way, t.shown);
   draw(true);
 }

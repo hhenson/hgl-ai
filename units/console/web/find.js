@@ -323,7 +323,16 @@ export function joined(read, doc) {
   if (!doc || (read.newer && doc.cut)) return read;
   const id = read.messages.at(-1)?.id;
   const at = id ? (doc.messages ?? []).findIndex((m) => m.id === id) : -1;
-  return at < 0 ? read : { ...read, messages: [...read.messages, ...doc.messages.slice(at + 1)], newer: 0 };
+  if (at >= 0) return { ...read, messages: [...read.messages, ...doc.messages.slice(at + 1)], newer: 0 };
+  // With one message kept, even the next reply displaces the anchor. Both
+  // windows count from the start of the thread. Never splice across a gap.
+  const start = doc.older ?? 0;
+  const end = read.older + read.messages.length;
+  if (!doc.messages?.length || start < end) return read;
+  if (start === end && !doc.cut) {
+    return { ...read, messages: [...read.messages, ...doc.messages], newer: 0 };
+  }
+  return { ...read, newer: Math.max(read.newer, start + doc.messages.length - end) };
 }
 
 /** The message from which more is read, `older` or `newer`: the outermost that has an id. */
