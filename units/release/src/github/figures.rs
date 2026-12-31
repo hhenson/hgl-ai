@@ -40,6 +40,10 @@ struct Table {
     max_bytes: Option<usize>,
     max_message: Option<usize>,
     max_tag_depth: Option<usize>,
+    index_base: Option<String>,
+    market_base: Option<String>,
+    file_wait: Option<String>,
+    max_file: Option<usize>,
 }
 
 /// What is in force.
@@ -72,6 +76,13 @@ pub struct Public {
     pub max_message: usize,
     /// Objects that are looked at under a ref to find its commit: a tag can be of a tag.
     pub max_tag_depth: usize,
+    /// Where the package index answers for `PACKAGE/VERSION/json`, and where the Marketplace
+    /// is. Without the one that a release needs it gets no tag.
+    pub index_base: Option<String>,
+    pub market_base: Option<String>,
+    /// How long a published file may take to read, and the most bytes of one.
+    pub file_wait: Duration,
+    pub max_file: usize,
 }
 
 impl Default for Public {
@@ -93,6 +104,10 @@ impl Default for Public {
             max_bytes: 16 << 20,
             max_message: 300,
             max_tag_depth: 8,
+            index_base: None,
+            market_base: None,
+            file_wait: Duration::minutes(10),
+            max_file: 2 << 30,
         }
     }
 }
@@ -164,6 +179,10 @@ impl Kept for Public {
             max_bytes: count("max_bytes", of.max_bytes, d.max_bytes, 1 << 30)?,
             max_message: count("max_message", of.max_message, d.max_message, 2000)?,
             max_tag_depth: count("max_tag_depth", of.max_tag_depth, d.max_tag_depth, 100)?,
+            index_base: address("index_base", of.index_base)?,
+            market_base: address("market_base", of.market_base)?,
+            file_wait: wait("file_wait", of.file_wait, d.file_wait)?,
+            max_file: count("max_file", of.max_file, d.max_file, 1 << 40)?,
         })
     }
 
@@ -172,7 +191,8 @@ impl Kept for Public {
         format!(
             "App {}; owner {}; api_base {}; web_base {}; answer_wait {}s, git_wait {}s, \
              renew_before {}s, min_life {}s, clock_skew {}s, poll_every {}s, run_wait {}s, \
-             page_size {}, max_pages {}, max_bytes {}, max_message {}, max_tag_depth {}",
+             page_size {}, max_pages {}, max_bytes {}, max_message {}, max_tag_depth {}; index_base \
+             {}; market_base {}; file_wait {}s, max_file {}",
             self.app.app_id,
             or(&self.owner),
             or(&self.api_base),
@@ -189,6 +209,10 @@ impl Kept for Public {
             self.max_bytes,
             self.max_message,
             self.max_tag_depth,
+            or(&self.index_base),
+            or(&self.market_base),
+            self.file_wait.num_seconds(),
+            self.max_file,
         )
     }
 }

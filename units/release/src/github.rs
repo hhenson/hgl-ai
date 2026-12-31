@@ -11,6 +11,7 @@ pub mod app;
 pub mod figures;
 pub mod http;
 pub mod intake;
+pub mod outcome;
 pub mod proof;
 pub mod sync;
 
@@ -35,9 +36,11 @@ use self::{
 use crate::{
     figures::{Kept as _, Live},
     git::{Git, Remote},
-    list::{From, List},
+    list::{Entry, From, List},
+    published::{IndexFile, Indexed, Page, Sum},
     redact::line,
     sources::{Answered, Github, Opened, Publisher, Tagged, Unanswered, WorkflowRun, wrong},
+    tap::{Changed, Checked, Pull},
 };
 
 /// What a token is for. The rights are those that GitHub's documentation names for the
@@ -1080,9 +1083,9 @@ impl Session<'_> {
         let merged = async || -> Result<bool> {
             let pull = self.get(&["pulls", &id], &[]).await?;
             let pull = pull.with_context(|| format!("GitHub has no pull request {number}"))?;
-            if pull["head"]["sha"] != head {
+            if pull["head"]["sha"] != head || pull["base"]["ref"] != "main" {
                 return Err(wrong(format!(
-                    "GitHub's pull request {number} is not at {head}: it is not merged"
+                    "GitHub's pull request {number} is not at {head} for main: it is not merged"
                 )));
             }
             match (pull["merged"].as_bool(), pull["state"].as_str()) {
@@ -1303,6 +1306,51 @@ impl Publisher for Client {
     async fn rerun_failed(&self, repo: &str, run: u64, until: Option<Time>) -> Result<()> {
         let start = self.step(repo, Step::Start).await?;
         start.rerun_failed(run, until).await
+    }
+
+    fn can_check(&self, r: &Entry) -> Result<()> {
+        self.has_places(r)
+    }
+
+    async fn released(&self, repo: &str, tag: &str) -> Result<Option<Page>> {
+        self.step(repo, Step::Read).await?.released(tag).await
+    }
+
+    async fn file(&self, repo: &str, id: u64) -> Result<Sum> {
+        self.step(repo, Step::Read).await?.file(id).await
+    }
+
+    async fn indexed(&self, package: &str, version: &str) -> Result<Option<Indexed>> {
+        self.at_index(package, version).await
+    }
+
+    async fn index_file(&self, file: &IndexFile) -> Result<Sum> {
+        self.from_index(file).await
+    }
+
+    async fn marketed(&self, plugin: &str, version: &str) -> Result<Option<String>> {
+        self.at_market(plugin, version).await
+    }
+
+    async fn pulls(&self, tap: &str, branch: &str) -> Result<Vec<Pull>> {
+        self.step(tap, Step::Tap).await?.pulls(branch).await
+    }
+
+    async fn changed(&self, tap: &str, pull: &Pull) -> Result<Vec<Changed>> {
+        self.step(tap, Step::Tap).await?.changed(pull).await
+    }
+
+    async fn text(&self, tap: &str, path: &str, at: &str) -> Result<Option<String>> {
+        self.step(tap, Step::Read).await?.text(path, at).await
+    }
+
+    async fn checked(&self, tap: &str, head: &str) -> Result<Vec<Checked>> {
+        self.step(tap, Step::Watch).await?.checked(head).await
+    }
+
+    async fn merge(&self, tap: &str, number: u64, head: &str) -> Result<()> {
+        let merge = self.step(tap, Step::Tap).await?;
+        merge.merge(number, head).await.map(drop)
     }
 }
 

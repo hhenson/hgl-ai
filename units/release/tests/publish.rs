@@ -1,7 +1,9 @@
 //! What a release does once it was let out (hgl-ai#4355): the tag, the dry run on it, the release
 //! page and the wait for the workflows, on the kit's hub in memory with a scripted forge and
 //! GitHub. Time is the scripted clock's. How the client does each on GitHub is in `github.rs`;
-//! what lets a run out is in `approval.rs`.
+//! what lets a run out is in `approval.rs`, and what comes after the workflows in `outcome.rs`.
+
+use std::collections::BTreeMap;
 
 use chrono::Duration;
 use hgl_ai_kit::{Hub, Running, hub::new_id};
@@ -156,14 +158,95 @@ async fn the_cut_is_tagged_once_and_its_workflow_is_waited_for() {
     let run = case.after(1).await;
     assert_eq!(step(&run, "workflow")["state"], "done");
     assert_eq!(run["state"], "publishing");
+    // The package index does not have the version yet.
+    assert_eq!(step(&run, "check-pypi")["tries"], 1);
+    case.out(|out| out.index = index());
+    let run = case.after(1).await;
+    assert_eq!(run["state"], "published", "{run}");
     assert_eq!(case.calls(), [case.tagged()]);
-    // The rest is a later version's, and the operator is told once.
-    let text = shown(&case.bench).await;
-    assert!(text.contains("stop at check-pypi: "), "{text}");
-    assert!(text.contains("hgl-ai#4356"), "{text}");
-    case.after(15).await;
-    case.after(15).await;
-    assert_eq!(case.bench.causes(), ["not_served check-pypi"]);
+    // The tag on the forge is last, and nothing is told but that the release is out.
+    let tagged = format!("hgraph {NEXT} {}", case.cut);
+    assert_eq!(case.bench.world.synced(), [tagged]);
+    assert!(case.bench.causes().is_empty());
+    let body = released(&case.bench);
+    assert_eq!(body["approval"], "none");
+    assert!(body.get("answer").is_none());
+    let links = body["links"].as_array().unwrap();
+    // There is no release page here.
+    assert_eq!(links.len(), 5);
+    let first = json!({
+        "name": "PyPI: hgraph", "url": format!("https://index.example/hgraph/{NEXT}"),
+    });
+    assert_eq!(links[0], first);
+}
+
+/// Each package of `hgraph` with each of its files.
+fn index() -> BTreeMap<String, Vec<(String, String)>> {
+    let ends = [
+        ".tar.gz",
+        "-cp312-abi3-manylinux_2_28_x86_64.whl",
+        "-cp312-abi3-macosx_26_0_arm64.whl",
+        "-cp312-abi3-win_amd64.whl",
+    ];
+    let packages = ["", "-analytics", "-kafka", "-persistence", "-web"];
+    let package = |more: &str| {
+        let name = format!("hgraph{more}");
+        let file = |end: &str| {
+            let file = format!("{}-{NEXT}{end}", name.replace('-', "_"));
+            (file.clone(), file)
+        };
+        (name.clone(), ends.map(file).into())
+    };
+    packages.map(package).into()
+}
+
+/// The one event that says that a release is out.
+fn released(bench: &Bench) -> Value {
+    let stored = bench.bus.stored().into_iter();
+    let mut stored = stored.filter(|m| m.subject == "evt.release.published");
+    let body = stored.next().unwrap().decode().unwrap().body;
+    assert!(stored.next().is_none());
+    body
+}
+
+#[tokio::test]
+async fn a_package_that_is_not_whole_stops_the_release_at_the_limit() {
+    let case = Case::new("none").await;
+    case.out(|out| {
+        out.ends = vec!["success"];
+        out.index = index();
+        out.index.get_mut("hgraph-web").unwrap().pop();
+    });
+    let run = case.look().await;
+    assert_eq!(step(&run, "check-pypi")["state"], "open");
+    let run = case.after(60).await;
+    assert_eq!(run["stop"]["step"], "check-pypi");
+    assert_eq!(run["stop"]["command"], "hgl-ai release again hgraph");
+    assert!(why(&run).contains("*win_amd64.whl"), "{}", why(&run));
+    assert!(case.bench.world.synced().is_empty());
+    case.out(|out| out.index = index());
+    acts(&case.bench, "hgraph", Act::Again).await;
+    assert_eq!(case.look().await["state"], "published");
+}
+
+/// The event has the owner's answer, where there was one.
+#[tokio::test]
+async fn the_event_of_a_release_has_the_owners_yes() {
+    let case = Case::new("owner").await;
+    case.out(|out| {
+        out.ends = vec!["success"];
+        out.index = index();
+    });
+    let asked = case.look().await;
+    case.answers(json!({ "session": "ses-1" })).await;
+    let run = case.look().await;
+    assert_eq!(run["state"], "published", "{run}");
+    let body = released(&case.bench);
+    assert_eq!(body["approval"], "owner");
+    let answer = json!({
+        "id": run["answer"]["id"], "thread": asked["question"]["id"], "at": run["answer"]["at"],
+    });
+    assert_eq!(body["answer"], answer);
 }
 
 /// The hub goes away at any write of the unit: each change on GitHub is made once.

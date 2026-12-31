@@ -101,6 +101,15 @@ pub struct Waits {
     /// The workflows that the release waits for once its tag is there.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub awaited: Vec<Awaited>,
+    /// The head of the tap's pull request whose checks are waited for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tap: Option<TapHead>,
+    /// Where each package is to be seen that a check found, for the event of the release.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<Link>,
+    /// The event that says that the release is out, so a restart sends the same one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published: Option<Announced>,
     /// The question of this run that was asked of the owner, so a restart sends it under the
     /// same id and withdraws it once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -110,6 +119,28 @@ pub struct Waits {
     /// one is closed before the tag, it is promoted to a closed blocker cause (#4524 point A).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub unverified_blockers: BTreeSet<u64>,
+}
+
+/// A head of the tap's pull request, and since when its checks are waited for.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct TapHead {
+    pub head: String,
+    pub since: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Link {
+    /// The step that found it.
+    pub step: String,
+    pub name: String,
+    pub url: String,
+}
+
+/// `evt.release.published`, written before it goes out.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Announced {
+    pub event: String,
+    pub body: serde_json::Value,
 }
 
 /// The question that this run asked, written before its event goes out and after it.

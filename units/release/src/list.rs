@@ -98,7 +98,7 @@ pub struct Sync {
 }
 
 /// What hgl-ai#4343 added to a `[[release]]`. The rest of the entry is v2's.
-const ADDED: [&str; 11] = [
+const ADDED: [&str; 12] = [
     "repo",
     "cut",
     "note",
@@ -108,6 +108,7 @@ const ADDED: [&str; 11] = [
     "rehearsal",
     "github_release",
     "pypi",
+    "pypi_files",
     "platform",
     "package",
 ];
@@ -124,6 +125,7 @@ struct Added {
     rehearsal: Option<Rehearsal>,
     github_release: bool,
     pypi: Vec<String>,
+    pypi_files: Vec<String>,
     /// Read by the builder and by deploy; the schema has checked them.
     #[serde(rename = "platform")]
     _platform: Vec<toml::Value>,
@@ -143,6 +145,8 @@ pub struct Entry {
     pub rehearsal: Rehearsal,
     pub github_release: bool,
     pub pypi: Vec<String>,
+    /// The files that each of those packages has to have, as patterns with `{version}` and `*`.
+    pub pypi_files: Vec<String>,
     pub how: How,
 }
 
@@ -323,6 +327,7 @@ impl Entry {
             }),
             github_release: added.github_release,
             pypi: added.pypi,
+            pypi_files: added.pypi_files,
             how,
         };
         entry.check().with_context(|| entry.repo.clone())?;
@@ -380,6 +385,15 @@ impl Entry {
             self.pypi.iter().map(String::as_str),
             component,
             "PyPI packages",
+        )?;
+        ensure!(
+            self.pypi_files.is_empty() || !self.pypi.is_empty(),
+            "`pypi_files` is of the packages in `pypi`, and there are none"
+        );
+        unique(
+            self.pypi_files.iter().map(String::as_str),
+            |file| file.matches("{version}").count() == 1 && text(file),
+            "patterns of PyPI files",
         )
     }
 }
