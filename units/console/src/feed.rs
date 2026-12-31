@@ -439,6 +439,7 @@ struct State {
     refused: BTreeSet<String>,
     lost: Option<Time>,
     shown: Settings,
+    limits: Limits,
     /// When any of the four fields before this one last changed.
     status_at: u64,
     /// When the landed window last grew, so older tasks can be sent to open pages.
@@ -451,13 +452,14 @@ struct State {
 
 impl State {
     fn set_rules(&mut self, live: &Live, console: Value, at: u64) -> bool {
-        live.set_rules(console);
-        let settings = live.now();
-        if self.shown.limits.first_days != settings.limits.first_days {
+        let (settings, limits) = live.set_rules(console);
+        let first_days_changed = self.limits.first_days != limits.first_days;
+        if first_days_changed {
             self.firsts_at = at;
         }
+        self.limits = limits;
         if self.shown == settings {
-            return false;
+            return first_days_changed;
         }
         if self.shown.tuning.landed_hours < settings.tuning.landed_hours {
             self.landed_at = at;
@@ -564,8 +566,8 @@ impl Feed {
             });
         }
         if let Some(firsts) = state.firsts.as_ref().filter(|_| state.firsts_at > from) {
-            let old = now
-                .checked_sub_signed(chrono::Duration::days(state.shown.limits.first_days.into()));
+            let old =
+                now.checked_sub_signed(chrono::Duration::days(state.limits.first_days.into()));
             let rows = firsts
                 .iter()
                 .filter(|f| f.at.is_none_or(|at| old.is_none_or(|old| at > old)))
@@ -1030,7 +1032,7 @@ mod tests {
         assert_eq!(good.port, Some(8080));
         assert!(good.sign_in.dir.is_none());
         assert_eq!(
-            good.limits,
+            live.limits(),
             Limits {
                 first_days: 3,
                 reads: 4,
@@ -1049,6 +1051,7 @@ mod tests {
             }}),
         );
         assert_eq!(live.now(), good);
+        assert_eq!(live.limits().first_days, 3);
         assert!(feed.check().detail.contains(RULES));
 
         put(3, json!({"console": {"reads": 2, "landed_hours": 240}}));
@@ -1056,7 +1059,7 @@ mod tests {
         assert_eq!(effective.tuning.draw_ms, 200);
         assert_eq!(effective.sign_in.figures.session_days, 30);
         assert_eq!(
-            effective.limits,
+            live.limits(),
             Limits {
                 reads: 2,
                 ..Limits::default()
@@ -1068,7 +1071,7 @@ mod tests {
         assert!(page["docs"][landed].is_object());
 
         put(0, Value::Null);
-        assert_eq!(live.now().limits, Limits::default());
+        assert_eq!(live.limits(), Limits::default());
     }
 
     #[test]

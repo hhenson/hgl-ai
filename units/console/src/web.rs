@@ -150,7 +150,7 @@ async fn turns(State(app): State<Arc<App>>, Path(key): Path<String>) -> Response
     };
     match app
         .turns
-        .count(app.hub.as_ref(), &rows, app.live.now().limits)
+        .count(app.hub.as_ref(), &rows, app.live.limits())
         .await
     {
         Ok(count) => Json(count).into_response(),

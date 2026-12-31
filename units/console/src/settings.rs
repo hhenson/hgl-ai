@@ -222,7 +222,6 @@ pub struct Settings {
     /// Where a pull request is read, with `{repo}` and `{n}`.
     pub pr_url: Option<String>,
     pub tuning: Tuning,
-    pub limits: Limits,
     /// Who may sign in, and how.
     pub sign_in: SignIn,
 }
@@ -306,7 +305,7 @@ impl Settings {
         bad
     }
 
-    fn shown(&self) -> String {
+    fn shown(&self, limits: Limits) -> String {
         let url = |v: &Option<String>| v.clone().unwrap_or_else(|| "none".into());
         format!(
             "port {}, url {}, issue_url {}, pr_url {}, {}, {}, first_days {} (default 8), reads {} (default 16), kept {} (default 20000)",
@@ -316,9 +315,9 @@ impl Settings {
             url(&self.pr_url),
             self.tuning.shown(),
             self.sign_in.shown(),
-            self.limits.first_days,
-            self.limits.reads,
-            self.limits.kept,
+            limits.first_days,
+            limits.reads,
+            limits.kept,
         )
     }
 }
@@ -353,7 +352,11 @@ impl InForce {
             .sign_in
             .figures
             .override_with(&self.rules["sign_in"]["figures"]);
-        let limits = &mut settings.limits;
+        settings
+    }
+
+    fn limits(&self) -> Limits {
+        let mut limits = Limits::default();
         if let Some(value) = number(&self.rules, "first_days") {
             limits.first_days = value;
         }
@@ -363,7 +366,7 @@ impl InForce {
         if let Some(value) = number(&self.rules, "kept") {
             limits.kept = value as usize;
         }
-        settings
+        limits
     }
 }
 
@@ -408,8 +411,14 @@ impl Live {
     }
 
     /// Take the console section of an already checked rules revision.
-    pub(crate) fn set_rules(&self, console: RulesValue) {
-        self.state().rules = console;
+    pub(crate) fn set_rules(&self, console: RulesValue) -> (Settings, Limits) {
+        let mut state = self.state();
+        state.rules = console;
+        (state.effective(), state.limits())
+    }
+
+    pub(crate) fn limits(&self) -> Limits {
+        self.state().limits()
     }
 
     /// The values in force, with rules overriding the local figures.
@@ -443,8 +452,9 @@ impl Live {
 
     /// The values in force, and what the file asks for in vain.
     pub fn check(&self) -> Check {
-        let shown = self.refresh().shown();
+        self.refresh();
         let state = self.state();
+        let shown = state.effective().shown(state.limits());
         match &state.bad[..] {
             [] => Check::ok("settings", shown),
             bad => Check::warn(
