@@ -13,7 +13,8 @@ seat-codex health --json
 
 In the host file, `[seat-codex]` accepts `program` (default `codex`),
 `logins` (default `.config/hgl-ai/seat-codex/logins` under the home directory), `host` (default
-host name), `max_line` (16 MiB), `max_prompt` (1,048,576 bytes), `usage_timeout` (`2m` for the version probe;
+host name), `max_line` (16 MiB), `max_prompt` (16 MiB), `max_prompt_chars` (1,048,576),
+`usage_timeout` (`2m` for the version probe;
 the read of the current limits has 30 s of it at most), `login_timeout` (`15m`, for device
 sign-in), `cleanup_timeout` (`5s`, for the CLI's killed process group to go), `drain_timeout`
 (`2s`, for output still open after the CLI's exit) and `keep_transcripts` (`14d`). A bad or
@@ -54,10 +55,12 @@ Each run, fresh and resumed, passes `-c project_doc_max_bytes=0` (#5112) so the 
 not load `AGENTS.md` from the working directory on top of the project's layer that roles
 gives it. The stand-in refuses a run without it.
 
-The prompt may have up to `max_prompt` UTF-8 bytes, from 1 to 16 MiB. The default
-uses Codex's 1,048,576-character limit as a byte budget. A larger prompt gets
-`cannot-start` with both sizes before the CLI starts. If the CLI fails before
-its first answer, the result gives its error in up to three lines and 500 characters.
+The prompt may have up to `max_prompt` UTF-8 bytes and `max_prompt_chars` Unicode
+scalar values. Each setting accepts 1 to 16,777,216. The character default is
+Codex's published limit. Exceeding either gives `cannot-start` with the size and
+limit in that unit. An early failure reports up to three recognized diagnostic
+lines and 500 characters. Unknown text can contain the prompt or login data,
+so it gives a generic failure instead.
 
 A result is `refused`, with the provider's message in `error`, where the provider refused
 the content, also after work (#3278), or rejected the turn before any work. Another failure

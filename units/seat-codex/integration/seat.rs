@@ -411,6 +411,23 @@ fn the_configured_prompt_limit_is_checked_before_starting_codex() {
 }
 
 #[test]
+fn the_runtime_limit_counts_characters_even_when_their_bytes_differ() {
+    let h = Host::new();
+    h.signed_in("codex-a");
+    h.set("max_prompt_chars = 2");
+    let over = h.run("codex-a", 1, MODEL, None, "éé!");
+    assert_eq!(kinds(&over), ["result"]);
+    assert_eq!(over.result()["ended"]["kind"], "cannot-start");
+    assert_eq!(
+        over.result()["error"],
+        "Codex prompt is 3 characters, over the max_prompt_chars limit of 2 characters"
+    );
+    let at = h.run("codex-a", 1, MODEL, None, "éé");
+    assert_eq!(at.code, 0, "{}", at.stdout);
+    assert_eq!(at.lines[0]["line"], "started");
+}
+
+#[test]
 fn a_cli_failure_before_the_first_answer_reports_only_the_error() {
     let h = Host::new();
     h.signed_in("codex-a");
@@ -423,6 +440,38 @@ fn a_cli_failure_before_the_first_answer_reports_only_the_error() {
         assert!(!output.contains("early-error"));
         assert!(!output.contains("acct-fixture-0001"));
     }
+}
+
+#[test]
+fn a_terminal_multiline_error_takes_precedence_over_a_warning() {
+    let h = Host::new();
+    h.signed_in("codex-a");
+    let out = h.run("codex-a", 1, MODEL, None, "multiline-error");
+    let error = "failed to start turn\nnetwork error\nconnection refused";
+    assert_eq!(out.result()["error"], error);
+    assert!(out.stderr.contains(error));
+}
+
+#[test]
+fn quoted_input_in_an_error_stays_out_of_both_outputs() {
+    let h = Host::new();
+    h.signed_in("codex-a");
+    let out = h.run("codex-a", 1, MODEL, None, "confidential-project");
+    assert_eq!(out.code, 1);
+    assert!(!out.stdout.contains("confidential-project"));
+    assert!(!out.stderr.contains("confidential-project"));
+}
+
+#[test]
+fn a_content_refusal_survives_a_short_prompt_and_a_missing_login_copy() {
+    let h = Host::new();
+    h.signed_in("codex-a");
+    let out = h.run("codex-a", 1, MODEL, None, ".");
+    assert_eq!(out.result()["refused"], true);
+    assert_eq!(
+        out.result()["error"],
+        "This content was flagged for possible cybersecurity risk."
+    );
 }
 
 #[test]

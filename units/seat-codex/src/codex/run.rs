@@ -23,10 +23,14 @@ use hgl_ai_kit::adaptor::turn::{Parsed, ended};
 
 /// The adaptor's allocation bound, independent of the CLI's input limit.
 pub const MAX_PROMPT: usize = 16 << 20;
-/// Codex's MAX_USER_INPUT_TEXT_CHARS, applied conservatively to UTF-8 bytes.
-pub const DEFAULT_PROMPT: usize = 1 << 20;
+/// Codex counts Unicode scalar values in MAX_USER_INPUT_TEXT_CHARS.
+pub const DEFAULT_PROMPT_CHARS: usize = 1 << 20;
 
-pub fn read_prompt(stdin: &mut dyn std::io::BufRead, limit: usize) -> Result<Vec<u8>, String> {
+pub fn read_prompt(
+    stdin: &mut dyn std::io::BufRead,
+    limit: usize,
+    char_limit: usize,
+) -> Result<Vec<u8>, String> {
     use std::io::Read;
     let mut prompt = Vec::new();
     stdin
@@ -42,6 +46,13 @@ pub fn read_prompt(stdin: &mut dyn std::io::BufRead, limit: usize) -> Result<Vec
         return Err(format!(
             "Codex prompt is {bound}{} bytes, over the max_prompt limit of {limit} bytes",
             prompt.len()
+        ));
+    }
+    let text = std::str::from_utf8(&prompt).map_err(|_| "Codex needs a UTF-8 prompt")?;
+    let count = text.chars().count();
+    if count > char_limit {
+        return Err(format!(
+            "Codex prompt is {count} characters, over the max_prompt_chars limit of {char_limit} characters"
         ));
     }
     Ok(prompt)
@@ -253,7 +264,8 @@ pub async fn run(
     };
     let mut spec = command(&cfg.program, &input, &cfg.env);
     spec.env.push((super::VARIABLE.into(), dir.clone().into()));
-    let masker = proc::launch_masker(&spec, SECRET_KEYS);
+    let mut masker = proc::launch_masker(&spec, SECRET_KEYS);
+    mask_login(&mut masker, &dir);
     let marker = format!("seat-codex-{}", uuid::Uuid::new_v4());
 
     // The tag names the session that this binding continues next. It is written before
@@ -311,11 +323,26 @@ pub async fn run(
 
     let answered = parser.answered();
     let mut parsed = parser.finish(ran.ended.success(), &ran.stderr_tail);
-    if !parsed.success(ran.ended.success()) && !answered && parsed.error.is_none() {
-        parsed.error = startup_error(&ran.stderr_tail).map(str::to_owned);
-    }
-    if let Some(message) = parsed.error.take() {
-        parsed.error = diagnostic(&message, prompt, &dir);
+    if parsed.success(ran.ended.success()) {
+        // A warning that the CLI recovered from is not a terminal error.
+        parsed.error = None;
+    } else {
+        // A refresh can replace auth.json while the CLI is running. Keep the
+        // launch values registered even if the file has since disappeared.
+        mask_login(&mut masker, &dir);
+        let structured = parsed
+            .error
+            .take()
+            .and_then(|message| diagnostic(&masker.line(&message)));
+        let terminal = if !answered && (parsed.result_ok.is_none() || structured.is_none()) {
+            diagnostic(&masker.line(&ran.stderr_tail))
+        } else {
+            None
+        };
+        parsed.error = terminal.or(structured);
+        if !answered && parsed.error.is_none() {
+            parsed.error = Some("Codex stopped before its first answer".into());
+        }
     }
     if let Some(e) = tag_error {
         // The CLI ran. Preserve its exit status but give roles no session proof.
@@ -342,28 +369,13 @@ pub async fn run(
     (success, Value::Object(result))
 }
 
-/// Codex prints the prompt and its configuration on stderr too. Take the last
-/// explicit error, never the preceding transcript.
-fn startup_error(stderr: &str) -> Option<&str> {
-    let lines: Vec<_> = stderr
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with("Reading additional input"))
-        .collect();
-    match lines.as_slice() {
-        [only] => Some(only),
-        _ => lines.into_iter().rev().find(|line| {
-            line.starts_with("Error:") || line.starts_with("ERROR:") || line.starts_with("error:")
-        }),
-    }
-}
-
-/// The launch masker covers environment secrets. The CLI also reads its private
-/// login file. Remove those values and echoed input before cutting the message.
-fn diagnostic(message: &str, prompt: &[u8], dir: &Path) -> Option<String> {
-    let login = super::auth::credentials(dir).ok()??;
-    let login: Value = serde_json::from_slice(&login).ok()?;
-    let mut text = message.to_owned();
+fn mask_login(masker: &mut proc::Masker, dir: &Path) {
+    let Ok(Some(bytes)) = super::auth::credentials(dir) else {
+        return;
+    };
+    let Ok(login) = serde_json::from_slice::<Value>(&bytes) else {
+        return;
+    };
     for value in [
         &login["OPENAI_API_KEY"],
         &login["tokens"]["access_token"],
@@ -371,29 +383,68 @@ fn diagnostic(message: &str, prompt: &[u8], dir: &Path) -> Option<String> {
         &login["tokens"]["id_token"],
         &login["tokens"]["account_id"],
     ] {
-        if let Some(secret) = value.as_str().filter(|s| !s.is_empty()) {
-            text = text.replace(secret, "[redacted]");
+        if let Some(secret) = value.as_str() {
+            masker.add(secret.as_bytes());
         }
     }
-    let prompt = String::from_utf8_lossy(prompt);
-    let text = hgl_ai_kit::redact::redact(&text);
-    let lines: Vec<_> = text
-        .lines()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .take(3)
-        .collect();
-    if lines.iter().any(|line| prompt.contains(line))
-        || prompt.lines().map(str::trim).any(|line| {
-            !line.is_empty()
-                && text.contains(line)
-                && (line.contains(char::is_whitespace) || lines.iter().any(|s| s.ends_with(line)))
-        })
-    {
-        return None;
+}
+
+/// Both stderr and JSON error messages can include arbitrary input. Only
+/// publish complete, recognized messages, never a slice of an unknown line.
+fn diagnostic(message: &str) -> Option<String> {
+    let mut lines = Vec::new();
+    for line in message.lines().map(str::trim).filter(|s| !s.is_empty()) {
+        if !runtime_line(line) {
+            lines.clear();
+        } else if lines.len() < 3 {
+            lines.push(line);
+        }
     }
-    let text = lines.join("\n");
-    (!text.is_empty()).then(|| text.chars().take(500).collect())
+    (!lines.is_empty()).then(|| lines.join("\n").chars().take(500).collect())
+}
+
+fn runtime_line(line: &str) -> bool {
+    let reason = line
+        .strip_prefix("Error: ")
+        .or_else(|| line.strip_prefix("ERROR: "))
+        .or_else(|| line.strip_prefix("error: "))
+        .unwrap_or(line);
+    let reason = reason.strip_prefix("turn/start: ").unwrap_or(reason);
+    let reason = reason.strip_prefix("turn/start failed: ").unwrap_or(reason);
+    if let Some(count) = reason
+        .strip_prefix("Input exceeds the maximum length of ")
+        .and_then(|s| s.strip_suffix(" characters."))
+    {
+        return count.len() <= 8
+            && count.bytes().all(|b| b.is_ascii_digit())
+            && count
+                .parse::<usize>()
+                .is_ok_and(|n| (1..=MAX_PROMPT).contains(&n));
+    }
+    matches!(
+        reason,
+        "input rejected"
+            | "failed to start turn"
+            | "connection refused"
+            | "connection timed out"
+            | "network error"
+            | "permission denied"
+            | "model unavailable"
+            | "stream disconnected"
+            | "stream disconnected before completion"
+            | "Invalid request."
+            | "Request declined."
+            | "Request blocked by policy."
+            | "Request blocked by policy. This does not count toward your usage limit."
+            | "Request blocked by policy, not by a rate limit."
+            | "This content was flagged for possible cybersecurity risk."
+            | "This content was flagged for possible biological risk."
+            | "This content was flagged for possible cybersecurity risk. This does not count toward your usage limit."
+            | "You hit your usage limit."
+            | "You've hit your usage limit."
+            | "Rate limit reached."
+            | "too many requests"
+    )
 }
 
 /// A run whose processes could not be verified to have ended is no success, whatever
@@ -469,33 +520,62 @@ mod tests {
     #[test]
     fn the_input_limit_counts_bytes_and_includes_the_boundary() {
         let root = tempfile::tempdir().unwrap();
-        assert_eq!(config(root.path()).max_prompt, 1_048_576);
+        let cfg = config(root.path());
+        assert_eq!(cfg.max_prompt_chars, 1_048_576);
+        assert_eq!(cfg.max_prompt, MAX_PROMPT);
+        let text = "é".repeat(600_000);
+        assert!(read_prompt(&mut text.as_bytes(), cfg.max_prompt, cfg.max_prompt_chars).is_ok());
+        let text = "é".repeat(cfg.max_prompt_chars);
+        assert!(read_prompt(&mut text.as_bytes(), cfg.max_prompt, cfg.max_prompt_chars).is_ok());
+        let over = format!("{text}!");
+        assert_eq!(
+            read_prompt(&mut over.as_bytes(), cfg.max_prompt, cfg.max_prompt_chars).unwrap_err(),
+            "Codex prompt is 1048577 characters, over the max_prompt_chars limit of 1048576 characters"
+        );
         let mut at = "é".as_bytes();
-        assert_eq!(read_prompt(&mut at, 2).unwrap(), "é".as_bytes());
+        assert_eq!(read_prompt(&mut at, 2, 1).unwrap(), "é".as_bytes());
         let mut over = "é!".as_bytes();
         assert_eq!(
-            read_prompt(&mut over, 2).unwrap_err(),
+            read_prompt(&mut over, 2, 1).unwrap_err(),
             "Codex prompt is 3 bytes, over the max_prompt limit of 2 bytes"
         );
     }
 
     #[test]
-    fn diagnostics_keep_only_a_few_lines_and_hide_login_and_input() {
+    fn login_masking_keeps_both_generations_and_matches_the_longest_value() {
         let root = tempfile::tempdir().unwrap();
         let (cfg, _) = setup(root.path());
         let login = cfg.logins.checked("codex-a").unwrap();
-        let message = "failed\na-token-for-tests\nretry later\nextra";
+        let mut masker = proc::Masker::default();
+        mask_login(&mut masker, &login);
+        std::fs::write(
+            login.join("auth.json"),
+            r#"{"tokens":{"access_token":"a-token-for-tests-new","refresh_token":"another-token"}}"#,
+        ).unwrap();
+        mask_login(&mut masker, &login);
         assert_eq!(
-            diagnostic(message, b"private", &login).unwrap(),
-            "failed\n[redacted]\nretry later"
+            masker.line("a-token-for-tests a-token-for-tests-new another-token"),
+            "[redacted] [redacted] [redacted]"
         );
-        assert!(diagnostic("Error: private prompt", b"private prompt", &login).is_none());
+    }
+
+    #[test]
+    fn diagnostics_only_publish_recognized_lines() {
+        for echo in [
+            "Error: invalid input 'confidential-project'",
+            "Error: invalid input 'confidential-proj",
+            r#"Error: invalid input "confidential\u002dproject""#,
+            "Error: permission denied: confidential-project",
+            "Error: turn/start failed: input rejected 'confidential-project'",
+        ] {
+            assert_eq!(diagnostic(echo), None);
+        }
+        let limit =
+            "Error: turn/start failed: Input exceeds the maximum length of 1048576 characters.";
+        assert_eq!(diagnostic(limit).as_deref(), Some(limit));
         assert_eq!(
-            diagnostic(&"é".repeat(501), b"private", &login)
-                .unwrap()
-                .chars()
-                .count(),
-            500
+            diagnostic("user\nprivate prompt\nfailed to start turn\nnetwork error\nconnection refused\npermission denied").unwrap(),
+            "failed to start turn\nnetwork error\nconnection refused"
         );
     }
 

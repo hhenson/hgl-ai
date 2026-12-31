@@ -163,7 +163,8 @@ impl SeatCodex {
             .config(ctx)
             .map_err(|e| cannot_start(format!("{e:#}")))?;
         let ready = run::check(&cfg, &args).map_err(cannot_start)?;
-        let prompt = run::read_prompt(stdin, cfg.max_prompt).map_err(cannot_start)?;
+        let prompt =
+            run::read_prompt(stdin, cfg.max_prompt, cfg.max_prompt_chars).map_err(cannot_start)?;
 
         // Finish the run and reap its process tree even after a reader goes away.
         let mut written = Ok(());
