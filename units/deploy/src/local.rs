@@ -534,6 +534,7 @@ impl Helper for Local {
             }
             Selection::Starting(_) | Selection::Switching(_) => {}
             Selection::Legacy => bail!("unpaired service"),
+            Selection::Failed(_) => bail!("invalid slot journal"),
         }
         Ok(())
     }

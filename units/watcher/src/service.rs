@@ -373,10 +373,13 @@ impl Unit for Watcher {
         if msg.env.v != 1 || !schema::accepts("evt.scheduler.tick.v1", &msg.body) {
             return Handled::Refused("not evt.scheduler.tick.v1".into());
         }
-        match self.run_tick(ctx, &msg.body).await {
-            Ok(()) => Handled::Done,
-            Err(HubError::Conflict { .. }) => Handled::Stuck("ledger revision conflict".into()),
-            Err(e) => Handled::Stuck(e.to_string()),
+        loop {
+            return match self.run_tick(ctx, &msg.body).await {
+                Ok(()) => Handled::Done,
+                // Another instance wrote the ledger first: again, from what it wrote.
+                Err(HubError::Conflict { .. }) => continue,
+                Err(e) => Handled::Stuck(e.to_string()),
+            };
         }
     }
 }
