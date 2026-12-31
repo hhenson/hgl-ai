@@ -642,7 +642,7 @@ console	tuning.turn_minutes	120	service	file	move: service policy #7616	console/
 console	tuning.weekday_days	6	service	file	move: service policy #7616	console/settings:Tuning
 console	url	none	service	file	rights: trusted code or destination	console/settings:Settings
 console	way.WAIT	Duration::minutes(5)	constant	no	move: operating limit #7616	console/way:WAIT
-coordinator	bind_seconds	required	service	yes	rules coordinator.bind_seconds	coordinator/dispatch:Settings
+coordinator	bind_seconds	required	service	no	move: service policy #7617	coordinator/dispatch:Settings
 coordinator	blocked.READS	64	constant	no	move: operating limit #7617	coordinator/blocked:READS
 coordinator	caps	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#caps
 coordinator	caps.*	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#caps.*
@@ -713,9 +713,9 @@ coordinator	flow.*.when.class	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#
 coordinator	flow.*.when.labels	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#flow.*.when.labels
 coordinator	flow.*.when.repo	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#flow.*.when.repo
 coordinator	flow.*.when.risk	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#flow.*.when.risk
-coordinator	follow	empty	service	yes	rules coordinator.follow	coordinator/dispatch:Settings
-coordinator	follow.*.enabled	false	service	yes	rules coordinator.follow.*.enabled	coordinator/dispatch/follow:Follow
-coordinator	follow.*.interval_seconds	600	service	yes	rules coordinator.follow.*.interval_seconds	coordinator/dispatch/follow:Follow
+coordinator	follow	empty	service	file	move: service policy #7617	coordinator/dispatch:Settings
+coordinator	follow.*.enabled	false	service	file	move: service policy #7617	coordinator/dispatch/follow:Follow
+coordinator	follow.*.interval_seconds	600	service	file	move: service policy #7617	coordinator/dispatch/follow:Follow
 coordinator	github	required	service	no	rights: reviewed landing requirements	coordinator/tier:LandingSettings
 coordinator	github.gate	required	service	no	rights: reviewed landing requirements	coordinator/tier:Github
 coordinator	github.gate.*.bar	architect	service	no	rights: reviewed landing requirements	coordinator/tier:Gate
@@ -830,39 +830,39 @@ coordinator	triage.repos	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#triag
 coordinator	triage.schedule	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#triage.schedule
 coordinator	tuning	type default	service	file	move: service policy #7617	coordinator/dispatch:Settings
 coordinator	tuning	type default	service	file	move: service policy #7617	coordinator/tuning:Own
-coordinator	tuning.account_wait_seconds	1800	service	yes	rules coordinator.account_wait_seconds	coordinator/tuning:Tuning
-coordinator	tuning.accounts_look_seconds	5	service	yes	rules coordinator.accounts_look_seconds	coordinator/tuning:Tuning
+coordinator	tuning.account_wait_seconds	1800	service	file	move: service policy #7617	coordinator/tuning:Tuning
+coordinator	tuning.accounts_look_seconds	5	service	file	move: service policy #7617	coordinator/tuning:Tuning
 coordinator	tuning.again_request_seconds	70	service	file	move: service policy #7617	coordinator/tuning:Tuning
-coordinator	tuning.document_reads	64	service	yes	rules coordinator.document_reads	coordinator/tuning:Tuning
-coordinator	tuning.escalation_bytes	1024	service	yes	rules coordinator.escalation_bytes	coordinator/tuning:Tuning
-coordinator	tuning.failed_turn_tries	3	service	yes	rules coordinator.failed_turn_tries	coordinator/tuning:Tuning
-coordinator	tuning.forge_conflicts	0	service	yes	rules coordinator.forge_conflicts	coordinator/tuning:Tuning
-coordinator	tuning.history_reads	64	service	yes	rules coordinator.history_reads	coordinator/tuning:Tuning
-coordinator	tuning.land_ask_seconds	30	service	yes	rules coordinator.land_ask_seconds	coordinator/tuning:Tuning
-coordinator	tuning.land_retry_seconds	300	service	yes	rules coordinator.land_retry_seconds	coordinator/tuning:Tuning
-coordinator	tuning.land_valid_seconds	1209600	service	yes	rules coordinator.land_valid_seconds	coordinator/tuning:Tuning
-coordinator	tuning.lander_text_bytes	1024	service	yes	rules coordinator.lander_text_bytes	coordinator/tuning:Tuning
+coordinator	tuning.document_reads	64	service	file	move: service policy #7617	coordinator/tuning:Tuning
+coordinator	tuning.escalation_bytes	1024	service	file	move: service policy #7617	coordinator/tuning:Tuning
+coordinator	tuning.failed_turn_tries	3	service	file	move: service policy #7617	coordinator/tuning:Tuning
+coordinator	tuning.forge_conflicts	0	service	file	move: service policy #7617	coordinator/tuning:Tuning
+coordinator	tuning.history_reads	64	service	file	move: service policy #7617	coordinator/tuning:Tuning
+coordinator	tuning.land_ask_seconds	30	service	file	move: service policy #7617	coordinator/tuning:Tuning
+coordinator	tuning.land_retry_seconds	300	service	file	move: service policy #7617	coordinator/tuning:Tuning
+coordinator	tuning.land_valid_seconds	1209600	service	file	move: service policy #7617	coordinator/tuning:Tuning
+coordinator	tuning.lander_text_bytes	1024	service	file	move: service policy #7617	coordinator/tuning:Tuning
 coordinator	tuning.not_run_tries	3	service	file	move: service policy #7617	coordinator/tuning:Tuning
 coordinator	tuning.not_run_wait_seconds	60	service	file	move: service policy #7617	coordinator/tuning:Tuning
 coordinator	tuning.override_request_seconds	300	service	file	move: service policy #7617	coordinator/tuning:Tuning
-coordinator	tuning.policy_error_bytes	512	service	yes	rules coordinator.policy_error_bytes	coordinator/tuning:Tuning
-coordinator	tuning.policy_id_bytes	80	service	yes	rules coordinator.policy_id_bytes	coordinator/tuning:Tuning
-coordinator	tuning.ready_linux_weight	1	service	yes	rules coordinator.ready_linux_weight	coordinator/tuning:Tuning
-coordinator	tuning.ready_macos_weight	1	service	yes	rules coordinator.ready_macos_weight	coordinator/tuning:Tuning
-coordinator	tuning.refill_files	200	service	yes	rules coordinator.refill_files	coordinator/tuning:Tuning
-coordinator	tuning.review_reason_bytes	256	service	yes	rules coordinator.review_reason_bytes	coordinator/tuning:Tuning
-coordinator	tuning.review_search_limit	100000	service	yes	rules coordinator.review_search_limit	coordinator/tuning:Tuning
-coordinator	tuning.review_value_bytes	128	service	yes	rules coordinator.review_value_bytes	coordinator/tuning:Tuning
-coordinator	tuning.round_evidence_bytes	1200	service	yes	rules coordinator.round_evidence_bytes	coordinator/tuning:Tuning
-coordinator	tuning.seat_failure_threshold	3	service	yes	rules coordinator.seat_failure_threshold	coordinator/tuning:Tuning
-coordinator	tuning.seat_repeat_s	300	service	yes	rules coordinator.seat_repeat_s	coordinator/tuning:Tuning
-coordinator	tuning.sendback_evidence_bytes	16384	service	yes	rules coordinator.sendback_evidence_bytes	coordinator/tuning:Tuning
-coordinator	tuning.sendback_note_bytes	262144	service	yes	rules coordinator.sendback_note_bytes	coordinator/tuning:Tuning
-coordinator	tuning.step_reason_bytes	4096	service	yes	rules coordinator.step_reason_bytes	coordinator/tuning:Tuning
-coordinator	tuning.step_retry_seconds	300	service	yes	rules coordinator.step_retry_seconds	coordinator/tuning:Tuning
-coordinator	tuning.step_tries	3	service	yes	rules coordinator.step_tries	coordinator/tuning:Tuning
-coordinator	tuning.triage_retry_seconds	600	service	yes	rules coordinator.triage_retry_seconds	coordinator/tuning:Tuning
-coordinator	tuning.worker_stop_reminder_seconds	86400	service	yes	rules coordinator.worker_stop_reminder_seconds	coordinator/tuning:Tuning
+coordinator	tuning.policy_error_bytes	512	service	file	move: service policy #7617	coordinator/tuning:Tuning
+coordinator	tuning.policy_id_bytes	80	service	file	move: service policy #7617	coordinator/tuning:Tuning
+coordinator	tuning.ready_linux_weight	1	service	file	move: service policy #7617	coordinator/tuning:Tuning
+coordinator	tuning.ready_macos_weight	1	service	file	move: service policy #7617	coordinator/tuning:Tuning
+coordinator	tuning.refill_files	200	service	file	move: service policy #7617	coordinator/tuning:Tuning
+coordinator	tuning.review_reason_bytes	256	service	file	move: service policy #7617	coordinator/tuning:Tuning
+coordinator	tuning.review_search_limit	100000	service	file	move: service policy #7617	coordinator/tuning:Tuning
+coordinator	tuning.review_value_bytes	128	service	file	move: service policy #7617	coordinator/tuning:Tuning
+coordinator	tuning.round_evidence_bytes	1200	service	file	move: service policy #7617	coordinator/tuning:Tuning
+coordinator	tuning.seat_failure_threshold	3	service	file	move: service policy #7617	coordinator/tuning:Tuning
+coordinator	tuning.seat_repeat_s	300	service	file	move: service policy #7617	coordinator/tuning:Tuning
+coordinator	tuning.sendback_evidence_bytes	16384	service	file	move: service policy #7617	coordinator/tuning:Tuning
+coordinator	tuning.sendback_note_bytes	262144	service	file	move: service policy #7617	coordinator/tuning:Tuning
+coordinator	tuning.step_reason_bytes	4096	service	file	move: service policy #7617	coordinator/tuning:Tuning
+coordinator	tuning.step_retry_seconds	300	service	file	move: service policy #7617	coordinator/tuning:Tuning
+coordinator	tuning.step_tries	3	service	file	move: service policy #7617	coordinator/tuning:Tuning
+coordinator	tuning.triage_retry_seconds	600	service	file	move: service policy #7617	coordinator/tuning:Tuning
+coordinator	tuning.worker_stop_reminder_seconds	86400	service	file	move: service policy #7617	coordinator/tuning:Tuning
 coordinator	unrun.LONGEST	31_536_000	constant	no	move: operating limit #7617	coordinator/unrun:LONGEST
 coordinator	usage_dispatch	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#usage_dispatch
 coordinator	usage_dispatch.guards	required in row	rules	yes	rules: doc.rules.v2	doc.rules.v2#usage_dispatch.guards
