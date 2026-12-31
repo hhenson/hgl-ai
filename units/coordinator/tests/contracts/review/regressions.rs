@@ -750,24 +750,27 @@ async fn a_path_listed_while_the_service_runs_raises_the_tier_of_a_ready_change(
     let about = told.env.about.unwrap();
     assert_eq!((about.pr, about.head.as_deref()), (Some(40), Some(HEAD)));
 
-    // One that is still untold when the list changes again goes out first.
-    list("\"elsewhere/\"");
-    p.hub.cut("evt.coordinator.decision", 0);
-    assert!(matches!(
-        d.handle(&ctx, &rules(11)).await,
-        Handled::Stuck(_)
-    ));
-    list("\"listed/\"");
-    assert_eq!(d.handle(&ctx, &rules(12)).await, Handled::Done);
-    assert_eq!(tiers(&p), [2, 3, 2, 3]);
+    // One that is still untold when the list changes again goes out first, and the
+    // list of now is judged all the same: at another event, and at the same one again.
+    for (cut, next) in [(11, 12), (13, 13)] {
+        let before = tiers(&p).len();
+        list("\"elsewhere/\"");
+        p.hub.cut("evt.coordinator.decision", 0);
+        let m = rules(cut);
+        assert!(matches!(d.handle(&ctx, &m).await, Handled::Stuck(_)));
+        assert_eq!(tiers(&p).len(), before);
+        list("\"listed/\"");
+        assert_eq!(d.handle(&ctx, &rules(next)).await, Handled::Done);
+        assert_eq!(tiers(&p)[before..], [2, 3]);
+    }
     for pair in candidates(&p).windows(2) {
         assert_eq!(pair[1].body["supersedes"], pair[0].env.id);
     }
 
     // It is said once, and a file that does not parse changes nothing.
     std::fs::write(&landing, "[github.gate.demo").unwrap();
-    assert_eq!(d.handle(&ctx, &rules(13)).await, Handled::Done);
-    assert_eq!(tiers(&p), [2, 3, 2, 3]);
+    assert_eq!(d.handle(&ctx, &rules(14)).await, Handled::Done);
+    assert_eq!(tiers(&p), [2, 3, 2, 3, 2, 3]);
     let checks = d.checks(&ctx).await;
     let check = checks.iter().find(|c| c.name == "followed").unwrap();
     assert_eq!(check.level, hgl_ai_kit::way::Level::Warn);

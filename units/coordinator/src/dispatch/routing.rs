@@ -1334,7 +1334,7 @@ impl Handling<'_> {
         if !j.row.followed {
             return Ok(());
         }
-        self.judge_anew(hub, j, rev, trigger, "served", |_, _, _| true)
+        self.judge_anew(hub, j, rev, trigger, "served", true)
             .await?;
         j.row.followed = false;
         *rev = j.save(hub, Some(*rev)).await?;
@@ -1350,15 +1350,12 @@ impl Handling<'_> {
         rev: &mut Revision,
         trigger: u64,
     ) -> Result<()> {
-        self.judge_anew(hub, j, rev, trigger, "tier", |row, rules, landing| {
-            row.review.retiered(&row.task, rules, landing)
-        })
-        .await
+        self.judge_anew(hub, j, rev, trigger, "tier", false).await
     }
 
-    /// Judge the change by the settings of now, if it is `due`, and publish that.
-    /// `why` names the reason in the step's scope. A stop can come between the save
-    /// and the publication, so any later route sends what is saved and not out yet.
+    /// Judge the change by the settings of now where they give it another tier, and
+    /// publish that. With `moved`, judge it once for this trigger in any case. `why`
+    /// names the reason in the step's scope.
     async fn judge_anew(
         &self,
         hub: &dyn Hub,
@@ -1366,7 +1363,7 @@ impl Handling<'_> {
         rev: &mut Revision,
         trigger: u64,
         why: &str,
-        due: fn(&Row, &Rules, &crate::LandingSettings) -> bool,
+        moved: bool,
     ) -> Result<()> {
         let row = &*j.row;
         if row.work.ended || row.closing.replay.is_some() || !row.review.active() {
@@ -1375,21 +1372,27 @@ impl Handling<'_> {
         let scope = Some(format!("{why}-{}", crate::review::scope(&row.task)));
         let step = row.review.step.as_ref();
         let saved = step.is_some_and(|s| s.scope == scope);
-        // This trigger made it, and it can be out already, under the same ID.
         let made = saved && step.is_some_and(|s| s.trigger == trigger);
-        if !made {
-            let rules = rules(hub).await?;
-            if due(row, &rules, &self.landing) {
-                // The new step names the one that it supersedes, so that goes out first.
-                Self::publish_review(hub, row).await?;
-                let row = &mut *j.row;
-                row.review
-                    .refresh(&row.task, trigger, scope, &rules, &self.landing);
-                *rev = j.save(hub, Some(*rev)).await?;
-            } else if !saved {
-                return Ok(());
-            }
+        // A stop can have come between the save and the publication. What is saved
+        // goes out as it is, by any trigger, before anything is judged.
+        if saved {
+            Self::publish_review(hub, row).await?;
         }
+        let rules = rules(hub).await?;
+        let retiered = row.review.retiered(&row.task, &rules, &self.landing);
+        if !retiered && (!moved || made) {
+            return Ok(());
+        }
+        // The new step names the one that it supersedes, so that has to be out too.
+        if !saved {
+            Self::publish_review(hub, row).await?;
+        }
+        // Each refresh that changes the step gives it an ID of its own, also for the
+        // same trigger.
+        let row = &mut *j.row;
+        row.review
+            .refresh(&row.task, trigger, scope, &rules, &self.landing);
+        *rev = j.save(hub, Some(*rev)).await?;
         Self::publish_review(hub, &j.row).await
     }
 

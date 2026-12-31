@@ -92,7 +92,7 @@ fn recipe() {
     }
 }
 
-/// The plans that this unit holds (README.md).
+/// The plans that this unit holds (docs/recipes.md).
 #[test]
 fn reviewed_plans() {
     let e = examples::Examples::new();
