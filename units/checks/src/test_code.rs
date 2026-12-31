@@ -697,13 +697,15 @@ fn eval_cfg_with(
 // Unknown feature flags cannot prove that a binding hides a fallback.
 pub(crate) const ALL_PRODUCTION_TARGETS: u64 = (1 << (TARGETS.len() + 1)) - 1;
 
-pub(crate) fn production_targets(expr: &str) -> u64 {
+pub(crate) fn production_targets(expr: &str, unknown: bool) -> u64 {
     TARGETS
         .iter()
         .copied()
         .chain([("windows", "x86_64")])
         .enumerate()
-        .filter(|(_, (os, arch))| eval_cfg_with(expr, false, &|_| None, os, arch) == Some(true))
+        .filter(|(_, (os, arch))| {
+            eval_cfg_with(expr, false, &|_| None, os, arch).unwrap_or(unknown)
+        })
         .fold(0, |mask, (i, _)| mask | (1 << i))
 }
 

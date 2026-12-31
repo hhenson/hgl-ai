@@ -107,17 +107,17 @@ pub(super) fn join(prefix: &str, key: &str) -> String {
 
 #[derive(Default)]
 pub(super) struct Records {
-    items: BTreeMap<String, Vec<Item>>,
+    items: BTreeMap<String, Vec<(u64, Item)>>,
     paths: Readers,
-    constants: Readers,
-    associated: Readers,
+    constants: BTreeMap<String, Matches>,
+    associated: BTreeMap<String, Matches>,
     // A conditional binding only hides outer names where it exists.
-    coverage: BTreeMap<(String, String), u64>,
-    imports: BTreeMap<(String, String), BTreeSet<String>>,
+    coverage: BTreeMap<(String, String), Targets>,
+    imports: BTreeMap<(String, String), Vec<(String, Targets)>>,
     pub collisions: BTreeSet<String>,
     index: BTreeMap<(String, String), BTreeSet<String>>,
     stack: BTreeSet<String>,
-    visited: BTreeSet<(String, String)>,
+    visited: BTreeSet<(String, String, u64)>,
 }
 
 // Keep file spellings in the inventory, but look up Rust paths by module.
@@ -148,43 +148,84 @@ impl Kind {
     }
 }
 
-fn coverage(attrs: &[Attribute]) -> u64 {
-    attrs
-        .iter()
-        .fold(ALL_PRODUCTION_TARGETS, |mask, attr| match &attr.meta {
-            Meta::List(list) if list.path.is_ident("cfg") => {
-                mask & crate::test_code::production_targets(&list.tokens.to_string())
+type Matches = BTreeMap<String, u64>;
+
+// Unknown features allow a binding but cannot rule out a fallback.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Targets {
+    pub possible: u64,
+    certain: u64,
+}
+
+impl Targets {
+    pub const ALL: Self = Self {
+        possible: ALL_PRODUCTION_TARGETS,
+        certain: ALL_PRODUCTION_TARGETS,
+    };
+
+    pub fn with(mut self, attrs: &[Attribute]) -> Self {
+        for attr in attrs {
+            if let Meta::List(list) = &attr.meta
+                && list.path.is_ident("cfg")
+            {
+                let expr = list.tokens.to_string();
+                self.possible &= crate::test_code::production_targets(&expr, true);
+                self.certain &= crate::test_code::production_targets(&expr, false);
             }
-            _ => mask,
-        })
+        }
+        self
+    }
+
+    fn include(&mut self, other: Self) {
+        self.possible |= other.possible;
+        self.certain |= other.certain;
+    }
+
+    fn intersect(self, other: Self) -> Self {
+        Self {
+            possible: self.possible & other.possible,
+            certain: self.certain & other.certain,
+        }
+    }
+
+    fn collect(self, active: u64, id: String, found: &mut Matches) -> u64 {
+        if active & self.possible != 0 {
+            *found.entry(id).or_default() |= active & self.possible;
+        }
+        active & self.certain
+    }
 }
 
 impl Records {
-    pub fn binding(&mut self, scope: &str, name: &syn::Ident, attrs: &[Attribute]) {
-        self.cover(scope, &name.to_string(), coverage(attrs));
+    pub fn binding(&mut self, scope: &str, name: &syn::Ident, targets: Targets) {
+        self.coverage
+            .entry((scope.into(), name.to_string()))
+            .or_default()
+            .include(targets);
     }
 
-    fn cover(&mut self, scope: &str, name: &str, targets: u64) {
-        *self
-            .coverage
-            .entry((scope.into(), name.into()))
-            .or_default() |= targets;
-    }
-
-    fn definite(&self, scope: &str, name: &str) -> bool {
+    fn available(&self, scope: &str, name: &str) -> Targets {
         self.coverage
             .get(&(scope.into(), name.into()))
-            .is_none_or(|mask| *mask == ALL_PRODUCTION_TARGETS)
+            .copied()
+            .unwrap_or(Targets::ALL)
     }
 
-    pub fn associated_constant(&mut self, scope: &str, id: &syn::Ident, key: String) {
-        self.associated
+    fn declaration_targets(&self, id: &str) -> Targets {
+        let (scope, name) = id.rsplit_once(':').unwrap();
+        self.available(scope, name.trim_start_matches('@'))
+    }
+
+    pub fn associated_constant(&mut self, scope: &str, id: &syn::Ident, key: String, active: u64) {
+        *self
+            .associated
             .entry(Kind::Constant.id(scope, &id.to_string()))
             .or_default()
-            .insert(key);
+            .entry(key)
+            .or_default() |= active;
     }
 
-    pub fn constant(&mut self, scope: &str, id: &syn::Ident, key: String) {
+    pub fn constant(&mut self, scope: &str, id: &syn::Ident, key: String, active: u64) {
         let name = id.to_string();
         let binding = Kind::Constant.id(scope, &name);
         if !scope.contains('#') {
@@ -193,10 +234,15 @@ impl Records {
                 .or_default()
                 .insert(binding.clone());
         }
-        self.constants.entry(binding).or_default().insert(key);
+        *self
+            .constants
+            .entry(binding)
+            .or_default()
+            .entry(key)
+            .or_default() |= active;
     }
 
-    pub fn keys(&mut self, scope: &str, path: &syn::Path) -> BTreeSet<String> {
+    pub fn keys(&mut self, scope: &str, path: &syn::Path, active: u64) -> BTreeSet<String> {
         // Associated constants are not visible as bare names in methods.
         if path.segments.len() == 2 {
             let owner = &path.segments[0].ident;
@@ -209,7 +255,11 @@ impl Records {
                     format!("{current}#{owner}")
                 };
                 if let Some(values) = self.associated.get(&Kind::Constant.id(&target, &name)) {
-                    return values.clone();
+                    return values
+                        .iter()
+                        .filter(|(_, mask)| **mask & active != 0)
+                        .map(|(key, _)| key.clone())
+                        .collect();
                 }
                 let Some((outer, _)) = current.rsplit_once('#') else {
                     break;
@@ -217,13 +267,21 @@ impl Records {
                 current = outer;
             }
         }
-        self.lookup(scope, path, Kind::Constant)
+        self.lookup(scope, path, Kind::Constant, active)
             .into_iter()
-            .flat_map(|id| self.constants.get(&id).into_iter().flatten().cloned())
+            .flat_map(|(id, mask)| {
+                self.constants
+                    .get(&id)
+                    .into_iter()
+                    .flatten()
+                    .filter(move |(_, m)| **m & mask != 0)
+                    .map(|(k, _)| k.clone())
+            })
             .collect()
     }
 
-    pub fn add(&mut self, module: &str, id: &syn::Ident, item: &Item) {
+    pub fn add(&mut self, module: &str, id: &syn::Ident, item: &Item, targets: Targets) {
+        self.binding(module, id, targets);
         let reader = format!("{module}:{id}");
         if !module.contains('#') {
             let unit = module.split('/').next().unwrap();
@@ -236,16 +294,25 @@ impl Records {
                 .or_default()
                 .insert(reader.clone());
         }
-        self.items.entry(reader).or_default().push(item.clone());
+        self.items
+            .entry(reader)
+            .or_default()
+            .push((targets.possible, item.clone()));
     }
 
     // Store import targets in Rust module coordinates. Keep the lexical
     // scope separately so a function's imports do not affect its siblings.
-    pub fn import(&mut self, scope: &str, item: &syn::ItemUse) {
-        self.use_tree(scope, None, &item.tree, coverage(&item.attrs));
+    pub fn import(&mut self, scope: &str, item: &syn::ItemUse, targets: Targets) {
+        self.use_tree(scope, None, &item.tree, targets);
     }
 
-    fn use_tree(&mut self, scope: &str, prefix: Option<&str>, tree: &syn::UseTree, targets: u64) {
+    fn use_tree(
+        &mut self,
+        scope: &str,
+        prefix: Option<&str>,
+        tree: &syn::UseTree,
+        targets: Targets,
+    ) {
         use syn::UseTree;
         let root = scope.split('/').next().unwrap();
         let base = prefix.unwrap_or(root);
@@ -284,11 +351,11 @@ impl Records {
             ),
             UseTree::Glob(_) => ("*".into(), base.into()),
         };
-        self.cover(scope, &alias, targets);
+
         self.imports
             .entry((scope.into(), alias))
             .or_default()
-            .insert(target);
+            .push((target, targets));
     }
 
     fn select(&mut self, scope: &str, path: &str, kind: Kind) -> Option<String> {
@@ -324,22 +391,28 @@ impl Records {
         alias: &str,
         suffix: &[String],
         kind: Kind,
-    ) -> BTreeSet<String> {
+        active: u64,
+        found: &mut Matches,
+    ) -> u64 {
         let Some(bases) = self.imports.get(&(scope.into(), alias.into())).cloned() else {
-            return BTreeSet::new();
+            return 0;
         };
-        // A single alias can name different readers on different targets.
-        bases
-            .into_iter()
-            .filter_map(|base| {
-                let target = if suffix.is_empty() {
-                    base
-                } else {
-                    format!("{base}/{}", suffix.join("/"))
-                };
-                self.select(scope, &target, kind)
-            })
-            .collect()
+        let mut covered = 0;
+        for (mut base, targets) in bases {
+            if targets.possible & active == 0 {
+                continue;
+            }
+            for part in suffix {
+                base.push('/');
+                base.push_str(part);
+            }
+            if let Some(id) = self.select(scope, &base, kind) {
+                covered |= targets
+                    .intersect(self.declaration_targets(&id))
+                    .collect(active, id, found);
+            }
+        }
+        covered
     }
 
     pub fn registered(&self, reader: &str) -> Option<String> {
@@ -356,10 +429,10 @@ impl Records {
 
     // Search one lexical scope at a time. An inner import can shadow an
     // enclosing declaration, and a local module wins over a glob import.
-    fn lookup(&mut self, module: &str, path: &syn::Path, kind: Kind) -> BTreeSet<String> {
+    fn lookup(&mut self, module: &str, path: &syn::Path, kind: Kind, mut active: u64) -> Matches {
         let parts: Vec<_> = path.segments.iter().map(|p| p.ident.to_string()).collect();
         let Some((first, rest)) = parts.split_first() else {
-            return BTreeSet::new();
+            return Matches::new();
         };
         let unit = module.split('/').next().unwrap();
         let mut scope = module;
@@ -371,44 +444,50 @@ impl Records {
                     "self" => (),
                     "super" => {
                         let Some((parent, _)) = base.rsplit_once('/') else {
-                            return BTreeSet::new();
+                            return Matches::new();
                         };
                         base = parent.into()
                     }
                     other => base = format!("{base}/{other}"),
                 }
             }
-            return self.select(module, &base, kind).into_iter().collect();
+            return self
+                .select(module, &base, kind)
+                .map(|id| (id, active))
+                .into_iter()
+                .collect();
         }
-        let mut found = BTreeSet::new();
+        let mut found = Matches::new();
         loop {
-            let mut direct = self.imported(scope, first, rest, kind);
-            if rest.is_empty() {
+            let mut covered = self.imported(scope, first, rest, kind, active, &mut found);
+            let local = if rest.is_empty() {
                 let id = kind.id(scope, first);
-                if match kind {
+                let exists = match kind {
                     Kind::Record => self.items.contains_key(&id),
                     Kind::Constant => self.constants.contains_key(&id),
-                } {
-                    direct.insert(id);
-                }
+                };
+                exists.then_some(id)
             } else if !scope.contains('#') {
-                let target = format!("{}/{}", logical(scope), parts.join("/"));
-                if let Some(local) = self.select(scope, &target, kind) {
-                    direct.insert(local);
-                }
+                self.select(
+                    scope,
+                    &format!("{}/{}", logical(scope), parts.join("/")),
+                    kind,
+                )
+            } else {
+                None
+            };
+            if let Some(id) = local {
+                covered |= self
+                    .available(scope, first)
+                    .intersect(self.declaration_targets(&id))
+                    .collect(active, id, &mut found);
             }
-            if !direct.is_empty() {
-                found.extend(direct);
-                if self.definite(scope, first) {
-                    return found;
-                }
+            active &= !covered;
+            if active != 0 {
+                active &= !self.imported(scope, "*", &parts, kind, active, &mut found);
             }
-            let glob = self.imported(scope, "*", &parts, kind);
-            if !glob.is_empty() {
-                found.extend(glob);
-                if self.definite(scope, "*") {
-                    return found;
-                }
+            if active == 0 {
+                return found;
             }
             let Some((outer, _)) = scope.rsplit_once('#') else {
                 break;
@@ -421,30 +500,36 @@ impl Records {
             && let Some(targets) = self.index.get(&(unit.into(), first.clone()))
             && targets.len() == 1
         {
-            return targets.clone();
+            return targets.iter().map(|id| (id.clone(), active)).collect();
         }
         found
     }
 
-    pub fn resolve(&mut self, module: &str, ty: &Type, prefix: &mut String) -> BTreeSet<String> {
+    pub fn resolve(
+        &mut self,
+        module: &str,
+        ty: &Type,
+        prefix: &mut String,
+        active: u64,
+    ) -> Matches {
         let Type::Path(t) = ty else {
-            return BTreeSet::new();
+            return Matches::new();
         };
         let Some(last) = t.path.segments.last() else {
-            return BTreeSet::new();
+            return Matches::new();
         };
         if let PathArguments::AngleBracketed(args) = &last.arguments {
             match last.ident.to_string().as_str() {
                 "Vec" | "Map" | "BTreeMap" | "HashMap" => *prefix = join(prefix, "*"),
                 "Box" | "Option" | "Arc" => (),
-                _ => return BTreeSet::new(),
+                _ => return Matches::new(),
             }
             let Some(GenericArgument::Type(inner)) = args.args.last() else {
-                return BTreeSet::new();
+                return Matches::new();
             };
-            return self.resolve(module, inner, prefix);
+            return self.resolve(module, inner, prefix, active);
         }
-        self.lookup(module, &t.path, Kind::Record)
+        self.lookup(module, &t.path, Kind::Record, active)
     }
 
     fn fields(
@@ -452,11 +537,16 @@ impl Records {
         reader: &str,
         prefix: &str,
         fields: &Fields,
+        active: u64,
         rule: Option<&str>,
         actual: &mut Readers,
     ) -> syn::Result<()> {
         let module = reader.split_once(':').unwrap().0;
         for field in fields {
+            let active = active & Targets::ALL.with(&field.attrs).possible;
+            if active == 0 {
+                continue;
+            }
             let info = serde(&field.attrs)?;
             if info.skip || super::test_only(&field.attrs) {
                 continue;
@@ -477,18 +567,24 @@ impl Records {
                 }
             }
             for mut path in paths {
-                for child in self.resolve(module, &field.ty, &mut path) {
+                for (child, mask) in self.resolve(module, &field.ty, &mut path, active) {
                     let suffix = reader.find('[').map_or("", |at| &reader[at..]);
-                    self.walk(&format!("{child}{suffix}"), &path, actual)?;
+                    self.walk(&format!("{child}{suffix}"), &path, actual, mask)?;
                 }
             }
         }
         Ok(())
     }
 
-    pub fn walk(&mut self, reader: &str, prefix: &str, actual: &mut Readers) -> syn::Result<()> {
+    pub fn walk(
+        &mut self,
+        reader: &str,
+        prefix: &str,
+        actual: &mut Readers,
+        active: u64,
+    ) -> syn::Result<()> {
         let id = reader.split('[').next().unwrap();
-        if self.stack.contains(id) || !self.visited.insert((reader.into(), prefix.into())) {
+        if self.stack.contains(id) || !self.visited.insert((reader.into(), prefix.into(), active)) {
             return Ok(());
         }
         self.stack.insert(id.into());
@@ -497,8 +593,10 @@ impl Records {
             self.collisions
                 .insert(format!("ambiguous local service reader {id}"));
         }
-        for record in records {
-            self.declaration(reader, prefix, actual, record)?;
+        for (mask, record) in records {
+            if active & mask != 0 {
+                self.declaration(reader, prefix, actual, record, active & mask)?;
+            }
         }
         self.stack.remove(id);
         Ok(())
@@ -510,6 +608,7 @@ impl Records {
         prefix: &str,
         actual: &mut Readers,
         record: Item,
+        active: u64,
     ) -> syn::Result<()> {
         let info = match &record {
             Item::Struct(s) => serde(&s.attrs)?,
@@ -519,8 +618,14 @@ impl Records {
         if let Some(ty) = info.from {
             let id = reader.split('[').next().unwrap();
             let mut path = prefix.to_string();
-            for child in self.resolve(id.split_once(':').unwrap().0, &ty, &mut path) {
-                self.walk(&format!("{child}{}", &reader[id.len()..]), &path, actual)?;
+            for (child, mask) in self.resolve(id.split_once(':').unwrap().0, &ty, &mut path, active)
+            {
+                self.walk(
+                    &format!("{child}{}", &reader[id.len()..]),
+                    &path,
+                    actual,
+                    mask,
+                )?;
             }
             return Ok(());
         }
@@ -529,6 +634,7 @@ impl Records {
                 reader,
                 prefix,
                 &s.fields,
+                active,
                 info.rename_all.as_deref(),
                 actual,
             )?,
@@ -540,6 +646,10 @@ impl Records {
                         .insert(join(prefix, tag));
                 }
                 for v in e.variants {
+                    let active = active & Targets::ALL.with(&v.attrs).possible;
+                    if active == 0 {
+                        continue;
+                    }
                     let attr = serde(&v.attrs)?;
                     if attr.skip || super::test_only(&v.attrs) {
                         continue;
@@ -565,6 +675,7 @@ impl Records {
                         &branch,
                         &path,
                         &v.fields,
+                        active,
                         attr.rename_all
                             .as_deref()
                             .or(info.rename_all_fields.as_deref()),

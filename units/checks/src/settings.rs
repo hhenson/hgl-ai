@@ -97,6 +97,7 @@ fn discover(head: &dyn Source, paths: &[String], out: &mut Report) -> Result<Rea
     // Follow out-of-line test modules even when their files sort before the parent.
     let tests = crate::test_code::test_only_modules(&files);
     let mut calls = Calls {
+        targets: records::Targets::ALL,
         matched: &mut matched,
         scope: String::new(),
         manual: &manual,
@@ -137,6 +138,7 @@ fn discover(head: &dyn Source, paths: &[String], out: &mut Report) -> Result<Rea
         if test_only(&file.attrs) {
             continue;
         }
+        calls.targets = records::Targets::ALL.with(&file.attrs);
         calls.scope = module;
         calls.visit_file(&file);
     }
@@ -148,18 +150,18 @@ fn discover(head: &dyn Source, paths: &[String], out: &mut Report) -> Result<Rea
                 continue;
             }
         } else if let Some(id) = records.registered(&reader) {
-            resolved.insert((id, prefix));
+            resolved.insert((id, prefix, records::Targets::ALL.possible));
             continue;
         }
         out.push(Finding::new(RULE, path, format!("unresolved service reader {reader}")).at(line));
     }
-    for (scope, ty, mut prefix) in roots {
-        for id in records.resolve(&scope, &ty, &mut prefix) {
-            resolved.insert((id, prefix.clone()));
+    for (scope, ty, mut prefix, active) in roots {
+        for (id, mask) in records.resolve(&scope, &ty, &mut prefix, active) {
+            resolved.insert((id, prefix.clone(), mask));
         }
     }
-    for (reader, prefix) in resolved {
-        if let Err(e) = records.walk(&reader, &prefix, &mut actual) {
+    for (reader, prefix, active) in resolved {
+        if let Err(e) = records.walk(&reader, &prefix, &mut actual, active) {
             out.push(Finding::new(
                 RULE,
                 LIST,
@@ -979,6 +981,8 @@ mod tests {
                 .contains("main/worker:Worker field parent ")
         );
         assert!(registered(roots, source, &format!("{child}\n{parent}")).is_empty());
+        let unix_field = source.replace("#[serde(flatten)]", "#[cfg(unix)] #[serde(flatten)]");
+        assert!(registered(roots, &unix_field, &child).is_empty());
         // With a local binding on every target, the parent is hidden.
         let covered = source.replace(
             "#[cfg(unix)]",
@@ -986,6 +990,33 @@ mod tests {
              #[cfg(unix)]",
         );
         assert!(registered(roots, &covered, &child).is_empty());
+    }
+
+    #[test]
+    fn complementary_imports_hide_the_outer_key() {
+        let result = registered(
+            "",
+            r#"
+            const KEY: &str = "outer";
+            mod one { pub const KEY: &str = "first"; }
+            mod two { pub const KEY: &str = "second"; }
+            fn read() {
+                #[cfg(unix)] use crate::one::KEY;
+                #[cfg(windows)] use crate::two::*;
+                Every::new(file, KEY, 1, 5);
+                #[cfg(windows)] Count::new(file, KEY, 1, 5);
+            }
+        "#,
+            "",
+        );
+        for key in [
+            "Every field first ",
+            "Every field second ",
+            "Count field second ",
+        ] {
+            assert!(result.iter().any(|f| f.message.contains(key)), "{key}");
+        }
+        assert_eq!(result.len(), 3);
     }
 
     #[test]

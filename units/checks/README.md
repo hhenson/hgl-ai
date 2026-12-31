@@ -202,7 +202,8 @@ variant suffix on the reader.
 Each use of a record contributes its full paths, including nested records
 in maps and lists. The check looks in each scope from the inside out.
 Local declarations and explicit imports take precedence over glob imports
-on the platforms where they apply. A bare key uses lexical bindings.
+only on platforms where they apply. Each field or call needs rows for
+the bindings it can reach on its own platforms. A bare key uses lexical bindings.
 `Self::KEY` looks up the associated constant.
 Each platform's reader needs rows, even when imports share a name.
 Test-only modules are excluded. Rename colliding function-local readers

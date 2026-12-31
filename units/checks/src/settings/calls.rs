@@ -1,10 +1,11 @@
 //! Settings accessed through calls and named descriptors.
-use super::records::{Records, join};
+use super::records::{Records, Targets, join};
 use super::{Readers, literal, test_only};
 use std::collections::BTreeSet;
 use syn::{Expr, visit::Visit};
 
 pub(super) struct KeyUse {
+    active: u64,
     scope: String,
     reader: String,
     path: syn::Path,
@@ -14,16 +15,26 @@ pub(super) struct KeyUse {
 // Manual tables use key constants and literal lookups instead of serde.
 pub(super) struct Calls<'a> {
     pub matched: &'a mut BTreeSet<String>,
+    pub targets: Targets,
     pub scope: String,
     pub manual: &'a Readers,
     pub pending: Vec<KeyUse>,
     pub block: Option<usize>,
     pub records: &'a mut Records,
     pub actual: &'a mut Readers,
-    pub roots: &'a mut Vec<(String, syn::Type, String)>,
+    pub roots: &'a mut Vec<(String, syn::Type, String, u64)>,
 }
 
 impl Calls<'_> {
+    fn within(&mut self, attrs: &[syn::Attribute], visit: impl FnOnce(&mut Self)) {
+        let outer = self.targets;
+        self.targets = outer.with(attrs);
+        if self.targets.possible != 0 && !test_only(attrs) {
+            visit(self);
+        }
+        self.targets = outer;
+    }
+
     fn module(&self) -> &str {
         self.scope.split('#').next().unwrap()
     }
@@ -31,9 +42,11 @@ impl Calls<'_> {
     fn constant(&mut self, id: &syn::Ident, ty: &syn::Type, expr: &Expr, associated: bool) {
         if let Some(key) = literal(expr) {
             if associated {
-                self.records.associated_constant(&self.scope, id, key);
+                self.records
+                    .associated_constant(&self.scope, id, key, self.targets.possible);
             } else {
-                self.records.constant(&self.scope, id, key);
+                self.records
+                    .constant(&self.scope, id, key, self.targets.possible);
             }
         }
         if let Some(name) = setting_name(expr)
@@ -69,12 +82,18 @@ impl Calls<'_> {
         } else {
             table
         };
-        self.roots.push((self.scope.clone(), ty.clone(), prefix));
+        self.roots.push((
+            self.scope.clone(),
+            ty.clone(),
+            prefix,
+            self.targets.possible,
+        ));
     }
 
     fn key(&mut self, reader: &str, expr: &Expr, receiver: &str) {
         if let Expr::Path(p) = expr {
             self.pending.push(KeyUse {
+                active: self.targets.possible,
                 scope: self.scope.clone(),
                 reader: reader.into(),
                 path: p.path.clone(),
@@ -89,7 +108,7 @@ impl Calls<'_> {
     pub fn finish(mut self) {
         for usage in std::mem::take(&mut self.pending) {
             self.scope = usage.scope;
-            for key in self.records.keys(&self.scope, &usage.path) {
+            for key in self.records.keys(&self.scope, &usage.path, usage.active) {
                 self.record(&usage.reader, &key, &usage.receiver);
             }
         }
@@ -127,6 +146,10 @@ impl Calls<'_> {
 }
 
 impl<'ast> Visit<'ast> for Calls<'_> {
+    fn visit_expr_block(&mut self, expr: &'ast syn::ExprBlock) {
+        self.within(&expr.attrs, |this| syn::visit::visit_expr_block(this, expr));
+    }
+
     fn visit_block(&mut self, block: &'ast syn::Block) {
         // The function body already has a scope. Keep nested imports and
         // constant shadows from affecting calls in sibling blocks.
@@ -150,151 +173,155 @@ impl<'ast> Visit<'ast> for Calls<'_> {
     }
 
     fn visit_local(&mut self, local: &'ast syn::Local) {
-        if let syn::Pat::Type(pat) = &local.pat
-            && let Some(init) = &local.init
-        {
-            let mut expr = init.expr.as_ref();
-            loop {
-                expr = match expr {
-                    Expr::Try(t) => &t.expr,
-                    Expr::MethodCall(m) => &m.receiver,
-                    Expr::Call(c)
-                        if let Expr::Path(p) = &*c.func
-                            && p.path
-                                .segments
-                                .last()
-                                .is_some_and(|s| s.ident == "load_from") =>
-                    {
-                        self.loaded(c, &pat.ty);
-                        break;
+        self.within(&local.attrs, |this| {
+            if let syn::Pat::Type(pat) = &local.pat
+                && let Some(init) = &local.init
+            {
+                let mut expr = init.expr.as_ref();
+                loop {
+                    expr = match expr {
+                        Expr::Try(t) => &t.expr,
+                        Expr::MethodCall(m) => &m.receiver,
+                        Expr::Call(c)
+                            if let Expr::Path(p) = &*c.func
+                                && p.path
+                                    .segments
+                                    .last()
+                                    .is_some_and(|s| s.ident == "load_from") =>
+                        {
+                            this.loaded(c, &pat.ty);
+                            break;
+                        }
+                        _ => break,
                     }
-                    _ => break,
                 }
             }
-        }
-        syn::visit::visit_local(self, local);
+            syn::visit::visit_local(this, local);
+        });
     }
 
     fn visit_item(&mut self, item: &'ast syn::Item) {
         use syn::Item;
         match item {
-            Item::Struct(s) if !test_only(&s.attrs) => {
-                self.records.binding(&self.scope, &s.ident, &s.attrs);
-                self.records.add(&self.scope, &s.ident, item)
-            }
-            Item::Enum(e) if !test_only(&e.attrs) => {
-                self.records.binding(&self.scope, &e.ident, &e.attrs);
-                self.records.add(&self.scope, &e.ident, item)
-            }
-            Item::Use(u) if !test_only(&u.attrs) => self.records.import(&self.scope, u),
-            Item::Mod(m) if !test_only(&m.attrs) => {
-                self.records.binding(&self.scope, &m.ident, &m.attrs);
-                self.enter('/', &m.ident, |v| syn::visit::visit_item_mod(v, m));
-            }
-            Item::Fn(f) if !test_only(&f.attrs) => {
-                self.enter('#', &f.sig.ident, |v| syn::visit::visit_item_fn(v, f))
-            }
-            Item::Impl(i) if !test_only(&i.attrs) => {
+            Item::Struct(s) => self.within(&s.attrs, |v| {
+                v.records.add(&v.scope, &s.ident, item, v.targets)
+            }),
+            Item::Enum(e) => self.within(&e.attrs, |v| {
+                v.records.add(&v.scope, &e.ident, item, v.targets)
+            }),
+            Item::Use(u) => self.within(&u.attrs, |v| v.records.import(&v.scope, u, v.targets)),
+            Item::Mod(m) => self.within(&m.attrs, |v| {
+                v.records.binding(&v.scope, &m.ident, v.targets);
+                v.enter('/', &m.ident, |v| syn::visit::visit_item_mod(v, m));
+            }),
+            Item::Fn(f) => self.within(&f.attrs, |v| {
+                v.enter('#', &f.sig.ident, |v| syn::visit::visit_item_fn(v, f))
+            }),
+            Item::Impl(i) => self.within(&i.attrs, |v| {
                 if let syn::Type::Path(ty) = &*i.self_ty
                     && let Some(segment) = ty.path.segments.last()
                 {
-                    self.enter('#', &segment.ident, |v| syn::visit::visit_item_impl(v, i));
+                    v.enter('#', &segment.ident, |v| syn::visit::visit_item_impl(v, i));
                 } else {
-                    syn::visit::visit_item_impl(self, i)
+                    syn::visit::visit_item_impl(v, i)
                 }
-            }
-            Item::Const(c) if !test_only(&c.attrs) => self.visit_item_const(c),
-            Item::Trait(t) if !test_only(&t.attrs) => {
-                self.enter('#', &t.ident, |v| syn::visit::visit_item_trait(v, t))
-            }
-            Item::Static(s) if !test_only(&s.attrs) => syn::visit::visit_item_static(self, s),
+            }),
+            Item::Const(c) => self.within(&c.attrs, |v| v.visit_item_const(c)),
+            Item::Trait(t) => self.within(&t.attrs, |v| {
+                v.enter('#', &t.ident, |v| syn::visit::visit_item_trait(v, t))
+            }),
+            Item::Static(s) => self.within(&s.attrs, |v| syn::visit::visit_item_static(v, s)),
             _ => (),
         }
     }
 
     fn visit_impl_item(&mut self, item: &'ast syn::ImplItem) {
         match item {
-            syn::ImplItem::Fn(f) if !test_only(&f.attrs) => {
-                self.enter('#', &f.sig.ident, |v| syn::visit::visit_impl_item_fn(v, f))
-            }
-            syn::ImplItem::Const(c) if !test_only(&c.attrs) => {
-                self.constant(&c.ident, &c.ty, &c.expr, true);
-                syn::visit::visit_impl_item_const(self, c)
-            }
+            syn::ImplItem::Fn(f) => self.within(&f.attrs, |v| {
+                v.enter('#', &f.sig.ident, |v| syn::visit::visit_impl_item_fn(v, f))
+            }),
+            syn::ImplItem::Const(c) => self.within(&c.attrs, |v| {
+                v.constant(&c.ident, &c.ty, &c.expr, true);
+                syn::visit::visit_impl_item_const(v, c)
+            }),
             _ => (),
         }
     }
 
     fn visit_trait_item_const(&mut self, c: &'ast syn::TraitItemConst) {
-        if !test_only(&c.attrs)
-            && let Some((_, expr)) = &c.default
-        {
-            self.constant(&c.ident, &c.ty, expr, true);
-            syn::visit::visit_trait_item_const(self, c);
-        }
+        self.within(&c.attrs, |this| {
+            if let Some((_, expr)) = &c.default {
+                this.constant(&c.ident, &c.ty, expr, true);
+                syn::visit::visit_trait_item_const(this, c);
+            }
+        });
     }
 
     fn visit_trait_item_fn(&mut self, f: &'ast syn::TraitItemFn) {
-        if !test_only(&f.attrs) {
-            self.enter('#', &f.sig.ident, |v| syn::visit::visit_trait_item_fn(v, f));
-        }
+        self.within(&f.attrs, |this| {
+            this.enter('#', &f.sig.ident, |v| syn::visit::visit_trait_item_fn(v, f));
+        });
     }
 
     fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
-        if let Expr::Path(p) = &*call.func {
-            let mut parts = p.path.segments.iter().rev();
-            match (parts.next(), parts.next()) {
-                (Some(f), _) if f.ident == "load_from" => {
-                    if let syn::PathArguments::AngleBracketed(args) = &f.arguments
-                        && let Some(syn::GenericArgument::Type(ty)) = args.args.first()
+        self.within(&call.attrs, |this| {
+            if let Expr::Path(p) = &*call.func {
+                let mut parts = p.path.segments.iter().rev();
+                match (parts.next(), parts.next()) {
+                    (Some(f), _) if f.ident == "load_from" => {
+                        if let syn::PathArguments::AngleBracketed(args) = &f.arguments
+                            && let Some(syn::GenericArgument::Type(ty)) = args.args.first()
+                        {
+                            this.loaded(call, ty);
+                        }
+                    }
+                    (Some(f), Some(t))
+                        if f.ident == "new" && (t.ident == "Every" || t.ident == "Count") =>
                     {
-                        self.loaded(call, ty);
+                        if let Some(arg) = call.args.get(1) {
+                            this.key(&t.ident.to_string(), arg, "");
+                        }
                     }
-                }
-                (Some(f), Some(t))
-                    if f.ident == "new" && (t.ident == "Every" || t.ident == "Count") =>
-                {
-                    if let Some(arg) = call.args.get(1) {
-                        self.key(&t.ident.to_string(), arg, "");
+                    (Some(f), _)
+                        if f.ident == "hint"
+                            && this.manual.contains_key(&format!("{}:@", this.module())) =>
+                    {
+                        if let Some(arg) = call.args.first() {
+                            this.key("hint", arg, "");
+                        }
                     }
+                    _ => (),
                 }
-                (Some(f), _)
-                    if f.ident == "hint"
-                        && self.manual.contains_key(&format!("{}:@", self.module())) =>
-                {
-                    if let Some(arg) = call.args.first() {
-                        self.key("hint", arg, "");
-                    }
-                }
-                _ => (),
             }
-        }
-        syn::visit::visit_expr_call(self, call);
+            syn::visit::visit_expr_call(this, call);
+        });
     }
 
     fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
-        if (call.method == "get" || call.method == "remove")
-            && let Expr::Path(p) = &*call.receiver
-            && let Some(id) = p.path.get_ident()
-            && let Some(arg) = call.args.first()
-        {
-            let receiver = if id == "table" {
-                String::new()
-            } else {
-                id.to_string()
-            };
-            if self
-                .manual
-                .contains_key(&format!("{}:@{receiver}", self.module()))
+        self.within(&call.attrs, |this| {
+            if (call.method == "get" || call.method == "remove")
+                && let Expr::Path(p) = &*call.receiver
+                && let Some(id) = p.path.get_ident()
+                && let Some(arg) = call.args.first()
             {
-                self.key(&call.method.to_string(), arg, &receiver);
+                let receiver = if id == "table" {
+                    String::new()
+                } else {
+                    id.to_string()
+                };
+                if this
+                    .manual
+                    .contains_key(&format!("{}:@{receiver}", this.module()))
+                {
+                    this.key(&call.method.to_string(), arg, &receiver);
+                }
             }
-        }
-        syn::visit::visit_expr_method_call(self, call);
+            syn::visit::visit_expr_method_call(this, call);
+        });
     }
 
     fn visit_item_const(&mut self, c: &'ast syn::ItemConst) {
-        self.records.binding(&self.scope, &c.ident, &c.attrs);
+        self.records.binding(&self.scope, &c.ident, self.targets);
         self.constant(&c.ident, &c.ty, &c.expr, false);
         syn::visit::visit_item_const(self, c);
     }
