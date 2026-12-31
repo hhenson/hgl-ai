@@ -70,7 +70,7 @@ starts. It then reaches every terminal of its account
 The settings are `[roles]` of the host file, read again whenever one
 acts. A bad table is refused whole, the last good one stays in force, and
 the message of what a wait ended names the value. All are durations but
-`merge_main`, the two numbers of `bundle_*`, which triage's prompt shows,
+`merge_main`, `author_cargo`, the two numbers of `bundle_*`, which triage's prompt shows,
 `comment_bytes` and `since_bytes`, which a prompt shows where it cuts, `run_poll_ms`,
 `git_busy_tries`, `diagnostic_bytes`, `turn_gib`, `cargo_build_jobs`, `rust_test_threads`,
 `clone_url`, `record_repos`, `record_bytes`, `skill_bytes`, `ask_words` and `merge_lost_lines`.
@@ -94,6 +94,7 @@ the host, or cannot be read, the host file's holds. `roles health` shows the hos
 | `checkout_git` | `5m` | 0 s to 1 h | for another Git process in the checkout to end, before the commit is given up; `0s` tries once |
 | `checkout_git_retry` | `2s` | 1 s to 60 s | between two tries of that commit |
 | `merge_main` | `true` | `true`, `false` | whether the role brings the task's branch up to date with `main` |
+| `author_cargo` | `{}` | a table: a repository's name, `true` or `false` | whether the authors of that repository compile in their own turns on this host; one that is not named does |
 | `bundle_least` | `4` | 2 to 50, at most `bundle_most` | the smallest usual size of a bundle, in issues |
 | `bundle_most` | `8` | 2 to 50 | the largest size of a bundle, in issues |
 | `comment_bytes` | `65536` | 1024 to 8388608 | the bytes of a task's comments that one prompt has at most, and so of its reviews, and of their findings |
@@ -345,7 +346,43 @@ the round end would commit it. Where the merge conflicts, the journal keeps
 what was ignored before it. The round end is refused, with the names, while
 the settled `.gitignore` bares any of that, and a checkpoint leaves it out.
 
+## Builds that an author asks for
+
+`hgl-ai roles run-build [--unit U] [--platform P] [--tests A,B [--times N]]` in an implementor's turn asks for a build of its change before the work is done (#7356).
+The turn ends with it, as with a Ready, and has one of the two.
+After the push the role sends one `req.builder.run` with purpose `iterate` for the pushed head.
+It is no Ready: no Ready follows from its result, and `note.build` or `note.test` starts the next turn of the model.
+
+- `--unit` and `--platform` choose as for a Ready. Of the platforms one is asked for, without alternatives.
+- `--tests` names steps of the unit's `tests.toml`. A name that is not there, or whose step does not run on the platform and processor asked for, is refused, as the tester would give no result for it.
+- Without `--tests` the request names each step of the unit's `recipe.toml` that runs on the platform: the builder refuses an author's `iterate` build that names nothing. Both files of `kit`, `contracts` and a unit that has none yet are those of its plan, `units/builder/plans/REPO/UNIT/`, as the checkout has it.
+- For the unit `repository` the builder chooses the host. The request names this host's platform where it names build steps or the steps differ by platform, and a processor where they differ by that: the one that alone runs all that is asked for on that platform. Where both do, the builder chooses. A recipe with steps for each processor gets this host's. For another platform it is refused then, as nothing here says which processor a builder there has.
+- The command looks in the checkout, so that a wrong name can be corrected, and the round end again at the pushed commit, which decides.
+- A refused push, or a run that failed, asks for nothing.
+- The journal has the last ask in `build`: its ID, head, request and turn and, once a turn brought it, the status. An answer is matched by the turn that asked, since a build that is made again has another ID.
+- A task has one such build at a time. While the seat waits for one, no other is asked for, also not at a new head. To end the older one for the newer is the builder's (#7372).
+- The same ask at the same head is refused once it is answered. Where the seat waits for nothing and no answer came, the builder refused the ask or the wait was ended, so it goes again.
+- Where the rules give no builder a place for the repository (`builder.test_slots.HOST.REPO`), the command is refused, since the build would stay in the queue. The prompt says so. Rules that could not be read refuse nothing.
+
+A build that did not run gives no note (`evt.builder.not_run`, note.build.v1), so the author goes on waiting.
+The coordinator asks for it again a number of times, or not at all where the request is invalid, and then tells the controller.
+#7373 is to give the author the reason.
+
+`[roles] author_cargo` switches a repository of a host from compiling in the turn to these builds:
+
+```toml
+[roles]
+author_cargo = { hgl-ai = false }
+```
+
+It is read once for each turn, for the prompt and the sandbox alike.
+Then the author gets no Cargo directories, and its prompt does not have the local checks below. Each implementor's prompt has `skills/build-and-test.md` where a builder has a place, and with a compiler in the turn it says that either way will do. Without a place it names the compiler of the turn alone, or neither: then the author still runs the checks that need no compiler, and says in Ready what it checked and what could not run.
+Set `builder.test_slots.HOST.REPO` of the rules first (units/builder/docs/shares.md).
+Directories that a task has already stay until tree removes the task.
+
 ## Local checks before Ready
+
+This holds where `author_cargo` is on for the repository, as it is by default.
 
 Before each Ready the implementor runs the changed crates' test programs,
 the project's list checks and the cases the issue names (#6517). It fixes
