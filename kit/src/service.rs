@@ -250,6 +250,7 @@ pub struct Service {
     version: String,
     hub: Arc<dyn Hub>,
     filters: Vec<String>,
+    start_back: Option<crate::StartBack>,
     ways: Vec<String>,
     read_only: Vec<String>,
     addressed_only: bool,
@@ -271,6 +272,7 @@ impl Service {
             version: version.to_owned(),
             hub,
             filters: Vec::new(),
+            start_back: None,
             ways: Vec::new(),
             read_only: Vec::new(),
             addressed_only: false,
@@ -289,6 +291,13 @@ impl Service {
     /// The events and notes the unit reads, under the durable name of the unit.
     pub fn consume(mut self, filters: &[&str]) -> Self {
         self.filters = filters.iter().map(|f| (*f).to_owned()).collect();
+        self
+    }
+
+    /// Bound initial event replay when a configured peer on this platform
+    /// already has a reader. Without this setting a new name reads all events.
+    pub fn start_back(mut self, start: crate::StartBack) -> Self {
+        self.start_back = Some(start);
         self
     }
 
@@ -389,7 +398,11 @@ impl Service {
         let messages = match self.filters.is_empty() {
             true => futures::stream::pending().boxed(),
             false => {
-                let opened = self.hub.consume(&self.unit, &self.filters);
+                let opened = self.hub.consume_with_start(
+                    &self.unit,
+                    &self.filters,
+                    self.start_back.as_ref(),
+                );
                 former.of(opened).await?
             }
         };
@@ -2496,6 +2509,14 @@ impl Fence {
             ))),
         }
     }
+
+    /// [`Self::open`] where `filters` open a note reader; a reader of events alone is a read.
+    fn open_notes(&self, durable: &str, filters: &[String]) -> Result<()> {
+        match filters.iter().any(|f| f.starts_with("note.")) {
+            true => self.open(durable),
+            false => Ok(()),
+        }
+    }
 }
 
 #[async_trait]
@@ -2557,10 +2578,18 @@ impl Hub for Fence {
     }
 
     async fn consume(&self, durable: &str, filters: &[String]) -> Result<Deliveries> {
-        if filters.iter().any(|f| f.starts_with("note.")) {
-            self.open(durable)?;
-        }
+        self.open_notes(durable, filters)?;
         self.hub.consume(durable, filters).await
+    }
+
+    async fn consume_with_start(
+        &self,
+        durable: &str,
+        filters: &[String],
+        start: Option<&crate::StartBack>,
+    ) -> Result<Deliveries> {
+        self.open_notes(durable, filters)?;
+        self.hub.consume_with_start(durable, filters, start).await
     }
 
     async fn note_inbox(&self, durable: &str, seat: &Seat) -> Result<crate::NoteInbox> {
@@ -3117,12 +3146,13 @@ mod tests {
                 fence.expiring_note_inbox("c", &seat, idle).await.map(drop),
                 (fence.expiring_control_inbox("d", "desk", idle).await).map(drop),
                 fence.consume("e", &notes).await.map(drop),
+                (fence.consume_with_start("f", &notes, None).await).map(drop),
                 fence.retire_note_reader("a", idle, false).await.map(drop),
             ]
         };
-        assert_eq!(calls().await, [const { Ok(()) }; 6]);
+        assert_eq!(calls().await, [const { Ok(()) }; 7]);
         let before = hub.note_readers().await.unwrap();
-        assert_eq!(before.len(), 5);
+        assert_eq!(before.len(), 6);
         fence.close();
         for refused in calls().await {
             assert!(matches!(refused, Err(HubError::Invalid(why)) if why.contains("unskip")));
@@ -3130,6 +3160,8 @@ mod tests {
         // Reads go on.
         assert_eq!(fence.note_readers().await.unwrap(), before);
         fence.consume("events", &events).await.map(drop).unwrap();
+        let started = fence.consume_with_start("events", &events, None).await;
+        started.map(drop).unwrap();
     }
 
     /// A request that is refused as late, the refusal held at the hub while it is asked

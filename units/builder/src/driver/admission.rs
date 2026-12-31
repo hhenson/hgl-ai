@@ -481,6 +481,8 @@ pub struct Host {
     known: std::sync::Condvar,
     #[cfg(test)]
     pub(crate) blocked: tokio::sync::Notify,
+    #[cfg(test)]
+    pub(crate) idle: tokio::sync::Notify,
 }
 
 // The cap command owns the cgroup name. The private record nonce
@@ -633,6 +635,20 @@ impl Rules {
 }
 
 impl Host {
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, State> {
+        if let Ok(state) = self.state.try_lock() {
+            return state;
+        }
+        let _idle = crate::service::suspend_budget();
+        self.state.lock().unwrap()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hold_gate(&self) -> (crate::lock::FileLock, &tokio::sync::Notify) {
+        let ledger = self.ledger.as_ref().unwrap();
+        (ledger.gate().unwrap(), &ledger.contended)
+    }
+
     pub(crate) fn check_jobs(
         &self,
         recipe: &crate::Recipe,
@@ -816,6 +832,8 @@ impl Host {
             known: Default::default(),
             #[cfg(test)]
             blocked: Default::default(),
+            #[cfg(test)]
+            idle: Default::default(),
         })
     }
 
@@ -846,7 +864,7 @@ impl Host {
                 gib(*bytes)
             ));
         }
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.lock_state();
         let old = std::mem::replace(&mut *self.rules.write().unwrap(), rules.clone());
         if old == rules {
             return Ok(());
@@ -1122,7 +1140,7 @@ impl Host {
         let Some(ledger) = &self.ledger else {
             return Ok(());
         };
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.lock_state();
         let stale = ledger.stale.load(std::sync::atomic::Ordering::SeqCst);
         #[cfg(target_os = "macos")]
         let check_profiles = self.records.is_some();
@@ -1164,7 +1182,7 @@ impl Host {
     /// Give the lane's other process the peaks that it does not have yet. False when that
     /// failed: each later check tries again, and the lane does before its process ends.
     pub(crate) fn share_peaks(&self) -> bool {
-        self.publish_peaks(&mut self.state.lock().unwrap())
+        self.publish_peaks(&mut self.lock_state())
     }
 
     fn publish_peaks(&self, state: &mut State) -> bool {
@@ -1191,7 +1209,7 @@ impl Host {
 
     // The outgoing heartbeat stops before its last worker drains.
     pub(super) fn retry_waiter(&self) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.lock_state();
         self.publish_dirty_waiter(&mut state);
         self.publish_peaks(&mut state);
     }
@@ -1264,7 +1282,7 @@ impl Host {
     }
 
     pub(super) fn record(&self, scope: &str, id: &str, step: &crate::build::StepSummary) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.lock_state();
         if state.peaks.record(scope, id, step) {
             self.publish_peaks(&mut state);
             state.refresh_waiters(&self.rules(), self.processors);
@@ -1278,7 +1296,7 @@ impl Host {
         builds: impl IntoIterator<Item = &'a serde_json::Value>,
         host: &str,
     ) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.lock_state();
         state.peaks.learn(builds, host);
         state.refresh_waiters(&self.rules(), self.processors);
         state.notify();
@@ -1286,7 +1304,7 @@ impl Host {
 
     /// Promote only local work. A follower of an outgoing leader waits for it.
     pub(crate) fn gate_attached(&self, run: &str, attached: bool) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.lock_state();
         if attached {
             state.attached.insert(run.to_owned());
         } else {
@@ -1382,7 +1400,7 @@ impl BuildAdmission {
             wait.check()?;
             // The installer has its own client. It holds the permit until it ends, and once
             // it is launched it is charged as a step is.
-            let mut state = self.host.state.lock().unwrap();
+            let mut state = self.host.lock_state();
             let permit = if bytes > self.host.rules().total {
                 if !client.awaits_pool(&mut state, 0, bytes) {
                     return Err("SDK provisioning exceeds the builder memory pool".into());
@@ -1414,7 +1432,7 @@ impl BuildAdmission {
     }
 
     pub(super) fn client(&self, wake: impl Fn() + Send + Sync + 'static) -> Client {
-        let mut state = self.host.state.lock().unwrap();
+        let mut state = self.host.lock_state();
         let id = state.next_id;
         state.next_id += 1;
         let wake: Wake = Arc::new(wake);
@@ -1477,7 +1495,7 @@ impl Client {
     }
 
     pub(super) fn end_wait(&self, index: usize) -> Option<u64> {
-        let mut state = self.host.state.lock().unwrap();
+        let mut state = self.host.lock_state();
         let key = (self.id, index);
         self.host.remove_waiters(&mut state, |k| k == key);
         state
@@ -1490,7 +1508,7 @@ impl Client {
     /// Withdraw only this build's ineligible requests, including from the
     /// handover ledger. Continuously ready steps keep their queue age.
     pub(super) fn withdraw(&self, blocked: impl Fn(usize) -> bool) {
-        let mut state = self.host.state.lock().unwrap();
+        let mut state = self.host.lock_state();
         self.host
             .remove_waiters(&mut state, |(id, index)| id == self.id && blocked(index));
     }
@@ -1498,7 +1516,7 @@ impl Client {
     /// The build runs all the steps its width allows, perhaps since a figure lowered
     /// it: none of its requests can be granted, so none may hold back another build.
     pub(super) fn withdraw_all(&self) {
-        let mut state = self.host.state.lock().unwrap();
+        let mut state = self.host.lock_state();
         self.host
             .remove_waiters(&mut state, |(id, _)| id == self.id);
     }
@@ -1546,7 +1564,7 @@ impl Client {
     ) -> Result<Admission, HostError> {
         self.holders.lock().unwrap().clear();
         let attempted = self.host.now(monotonic);
-        let mut state = self.host.state.lock().unwrap();
+        let mut state = self.host.lock_state();
         if let Some(reason) = self.host.fence.get() {
             return Err(HostError::Unreachable(reason.clone()));
         }
@@ -1590,7 +1608,7 @@ impl Client {
     #[cfg(test)]
     pub(super) fn take(&self, bytes: u64, queue: bool) -> Option<Permit> {
         self.request(
-            &mut self.host.state.lock().unwrap(),
+            &mut self.host.lock_state(),
             bytes as usize,
             bytes,
             || Duration::ZERO,
@@ -1974,7 +1992,7 @@ impl SliceRegistration {
 
 impl Drop for Client {
     fn drop(&mut self) {
-        let mut state = self.host.state.lock().unwrap();
+        let mut state = self.host.lock_state();
         state.builds.remove(&self.id);
         state.wakes.remove(&self.id);
         self.host.remove_waiters(&mut state, |k| k.0 == self.id);
@@ -2014,7 +2032,7 @@ impl Permit {
 
 impl Drop for Permit {
     fn drop(&mut self) {
-        let mut state = self.host.state.lock().unwrap();
+        let mut state = self.host.lock_state();
         state.release(self.id);
         self.host.wake_weights();
         if let Some(ledger) = &self.host.ledger {
@@ -2075,6 +2093,8 @@ pub(crate) struct Ledger {
     /// Gets the path of each peer's file once it is listed, before this pool looks at it.
     #[cfg(test)]
     listed: Option<Listed>,
+    #[cfg(test)]
+    contended: tokio::sync::Notify,
 }
 
 #[cfg(test)]
@@ -2146,12 +2166,19 @@ impl Ledger {
             fail_writes: Default::default(),
             #[cfg(test)]
             listed: None,
+            #[cfg(test)]
+            contended: Default::default(),
         })
     }
 
     /// Order a check and its reservation against the other pools'.
     fn gate(&self) -> std::io::Result<crate::lock::FileLock> {
-        crate::lock::FileLock::lock(&self.dir.join(LEDGER_GATE))
+        crate::lock::FileLock::lock_waiting(&self.dir.join(LEDGER_GATE), || {
+            let idle = crate::service::suspend_budget();
+            #[cfg(test)]
+            self.contended.notify_one();
+            idle
+        })
     }
 
     fn publish_waiter(&self, state: &mut State) -> std::io::Result<()> {

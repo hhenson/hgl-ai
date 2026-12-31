@@ -1147,6 +1147,64 @@ fn conflict_text(key: &str, expected: u64) -> String {
 
 pub type Result<T, E = HubError> = std::result::Result<T, E>;
 
+/// Optional start for a new host's EVT durable. All its subjects share one cursor.
+#[derive(Clone, Debug)]
+pub struct StartBack {
+    peers: Vec<String>,
+    window: chrono::Duration,
+}
+
+impl StartBack {
+    /// Compare the full platform (OS and architecture) from the service's settings.
+    pub fn new<'a, P: PartialEq>(here: P, peers: impl IntoIterator<Item = (&'a str, P)>) -> Self {
+        Self {
+            peers: peers
+                .into_iter()
+                .filter(|(_, platform)| platform == &here)
+                .map(|(host, _)| host.to_owned())
+                .collect(),
+            window: chrono::Duration::hours(2),
+        }
+    }
+
+    /// Override the two-hour window. A negative or unrepresentable offset
+    /// falls back to the whole stream.
+    pub fn window(mut self, window: chrono::Duration) -> Self {
+        self.window = window;
+        self
+    }
+
+    async fn cutoff(&self, hub: &dyn Hub, durable: &str) -> Option<Time> {
+        let host = hub.host()?;
+        let identity = hub.identity().strip_suffix(host)?.strip_suffix('.')?;
+        if self.window < chrono::Duration::zero()
+            || hub
+                .reader_state(hub.identity(), durable, EVENTS)
+                .await
+                .ok()?
+                .is_some()
+        {
+            return None;
+        }
+        let since = hub.clock().now().checked_sub_signed(self.window)?;
+        for peer in &self.peers {
+            if peer == host || !is_host(peer) {
+                continue;
+            }
+            let other = format!("{identity}.{peer}");
+            if hub
+                .reader_state(&other, durable, EVENTS)
+                .await
+                .ok()?
+                .is_some()
+            {
+                return Some(since);
+            }
+        }
+        None
+    }
+}
+
 /// The hub, as one identity has connected to it. Each implementation is one of these:
 /// [`memory::MemoryHub`] for the unit tier and the hub on NATS for the rest.
 /// A write that returns [`HubError::Unreachable`] may still take effect. Retry an
@@ -1232,6 +1290,17 @@ pub trait Hub: Send + Sync {
     /// from the start of their streams, under the durable name `durable`: what was
     /// acknowledged is not given again to that name.
     async fn consume(&self, durable: &str, filters: &[String]) -> Result<Deliveries>;
+
+    /// Like [Self::consume], with an optional lookback for a new EVT reader.
+    /// Wrappers that cannot forward the setting safely retain full replay.
+    async fn consume_with_start(
+        &self,
+        durable: &str,
+        filters: &[String],
+        _start: Option<&StartBack>,
+    ) -> Result<Deliveries> {
+        self.consume(durable, filters).await
+    }
 
     /// Open the bridge's durable on exactly this seat's note subjects. Later
     /// notes can arrive with earlier deliveries still outstanding. Use one
@@ -1439,7 +1508,7 @@ pub struct ReaderState {
     /// Compare progress only while this creation time stays the same.
     pub created: Time,
     /// Stream sequence at the acknowledgement floor. A new reader starts
-    /// just before the first retained message, or at the tail of an empty stream.
+    /// just before its first eligible sequence, or at the tail if none qualifies.
     pub settled: u64,
     /// Matching messages still to deliver plus outstanding deliveries.
     pub waiting: u64,
