@@ -23,6 +23,11 @@ impl Bridge {
     /// bad one does not get there. `bridge` is that table of the host file.
     pub(super) fn over(&self, bridge: Option<&toml::Value>) -> Result<(toml::Value, Tuning)> {
         ensure!(!self.tuning.is_empty(), "[bridge.tuning] names no figure");
+        // The kit takes it from an older host file alone, where it stays.
+        ensure!(
+            !self.tuning.contains_key("held_notes"),
+            "held_notes of [bridge.tuning] has no effect any more: leave it out"
+        );
         let mut all = match bridge.and_then(|b| b.get("tuning")) {
             Some(now) => now
                 .as_table()
@@ -91,6 +96,8 @@ mod tests {
             ("quiet_beats=0", "quiet_beats"),
             ("quiet_beats='1'", "quiet_beats"),
             ("quite_beats=3", "quite_beats"),
+            ("held_notes=1", "no effect"),
+            ("quiet_beats=3\nheld_notes=1", "no effect"),
             ("", "names no figure"),
         ] {
             let said = over(bad, "").unwrap_err().to_string();
