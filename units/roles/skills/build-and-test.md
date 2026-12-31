@@ -1,0 +1,11 @@
+- Compile and test with `hgl-ai roles run-build`, not with a compiler of your own in this turn. The builder and the tester have the compiled code of the farm at hand, and no turn waits for them.
+- Make the change whole and read it through. Then ask once, with the tests that it touches. Do not ask for each line.
+- Example: `hgl-ai roles run-build --unit UNIT --tests unit,contracts`. UNIT is as for a Ready below, and a repository without units has none. `--platform linux|macos|windows` picks another platform. Without `--tests` it compiles and runs the checks of the build recipe alone.
+- `--tests` takes names of steps in `tests.toml`: the step for changed tests where there is one, and what the issue names. `--times N` runs each N times, for a failure that comes and goes.
+- The answer `deferred` is no result. End the turn: the role commits and pushes your work, and asks for the build at that commit. A refused push asks for none. The build is no Ready, and nobody reviews it.
+- The result starts the next turn as a `note.build` or a `note.test`. Read its summary first: it names what failed, with the text of the failure. Then read the log of the failed step where you need more, and not the whole log.
+- `hgl-ai build log BUILD` and `hgl-ai test log RUN` print the end of that step.
+- The same ask at the same commit is refused: change the work or name other tests.
+- When the build and the tests that you named have passed at your head, ask for Ready.
+- The few checks that need no compiler stay in this turn, such as the format and the lists that a script checks.
+- No test writer can be started yet: `hgl-ai note send --kind write-tests` is refused at once.

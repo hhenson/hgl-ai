@@ -178,7 +178,7 @@ impl Choice {
             } else {
                 format!("units/{unit}/unit.toml")
             };
-            format!("no Ready build of {unit}: there is no {missing}")
+            format!("no build of {unit}: there is no {missing}")
         })?;
         let os = self.os.as_deref();
         let target = if area {
@@ -187,7 +187,7 @@ impl Choice {
             select(&text, os, local)
         };
         let (target, alternatives) = target
-            .with_context(|| format!("no Ready build of {unit}"))
+            .with_context(|| format!("no build of {unit}"))
             .map_err(|e| anyhow::anyhow!("{e:#}"))?;
         body["platform"] = json!(target.os);
         body["arch"] = json!(target.arch());
@@ -221,6 +221,123 @@ impl Choice {
             &Platform::local(),
         )
     }
+}
+
+impl Choice {
+    /// The build that an author asks for before the work is done, as the checkout would give
+    /// it now (hgl-ai#7356).
+    pub fn trial(&self, trees: &Trees, tests: &[String]) -> Result<Value> {
+        let checkout = &trees.checkout;
+        self.trial_of(
+            checkout_has_units(checkout)?,
+            |unit| in_checkout(checkout, unit),
+            |path| file_in_checkout(checkout, path),
+            &Platform::local(),
+            tests,
+        )
+    }
+
+    /// The same at `head`.
+    pub fn trial_at(&self, trees: &Trees, head: &str, tests: &[String]) -> Result<Value> {
+        self.trial_of(
+            !units_at(trees, head)?.is_empty(),
+            |unit| in_commit(trees, head, unit),
+            |path| file_in_commit(trees, head, path),
+            &Platform::local(),
+            tests,
+        )
+    }
+
+    /// Without `tests` it names each build step of the platform, as the builder refuses an
+    /// `iterate` build of an author that names nothing. `file` reads a path of the repository.
+    fn trial_of(
+        &self,
+        units: bool,
+        read: impl FnOnce(&str) -> Result<Option<String>>,
+        file: impl FnOnce(&str) -> Result<Option<String>>,
+        local: &Platform,
+        tests: &[String],
+    ) -> Result<Value> {
+        let mut body = self.build(units, read, local)?;
+        // Those are for a Ready alone.
+        body.as_object_mut().unwrap().remove("ready_alternatives");
+        let unit = body["unit"].as_str().unwrap_or_default().to_owned();
+        let compiles = tests.is_empty();
+        let path = |name: &str| match unit.as_str() {
+            REPOSITORY => name.to_owned(),
+            unit => format!("units/{unit}/{name}"),
+        };
+        if is_area(&unit) {
+            ensure!(
+                !compiles,
+                "name the tests of {unit} with --tests: the builder has the steps of its build"
+            );
+            return Ok(body);
+        }
+        if !compiles {
+            // A name that the tester does not know would end in no result.
+            let path = path("tests.toml");
+            let text = file(&path)?;
+            let text = text.with_context(|| format!("there is no {path} to name tests of"))?;
+            let known: Vec<_> = steps(&text, &path)?.into_iter().map(|s| s.name).collect();
+            if let Some(test) = tests.iter().find(|t| !known.contains(t)) {
+                bail!("{path} has no step {test}, only: {}", known.join(", "));
+            }
+            return Ok(body);
+        }
+        if body["platform"].is_null() {
+            body["platform"] = json!(local.os);
+        }
+        let path = path("recipe.toml");
+        let text = file(&path)?;
+        let text = text.with_context(|| {
+            format!("there is no {path} with the steps of the build: name tests with --tests")
+        })?;
+        let os = body["platform"].as_str().unwrap_or_default();
+        let arch = body["arch"].as_str();
+        let named: Vec<_> = steps(&text, &path)?
+            .into_iter()
+            .filter(|step| step.runs_on(os, arch))
+            .map(|step| step.name)
+            .collect();
+        ensure!(!named.is_empty(), "{path} has no step for {os}");
+        body["steps"] = json!(named);
+        Ok(body)
+    }
+}
+
+/// What a build or test recipe says of where a step runs. The rest is the builder's.
+#[derive(serde::Deserialize)]
+struct Step {
+    name: String,
+    run: toml::Value,
+    platforms: Option<Vec<String>>,
+    arch: Option<Vec<String>>,
+}
+
+impl Step {
+    fn runs_on(&self, os: &str, arch: Option<&str>) -> bool {
+        let has = |list: &Option<Vec<String>>, one: &str| {
+            list.as_ref().is_none_or(|all| all.iter().any(|s| s == one))
+        };
+        let command = match &self.run {
+            toml::Value::Table(by) => by.contains_key(os) || by.contains_key("default"),
+            _ => true,
+        };
+        command && has(&self.platforms, os) && arch.is_none_or(|arch| has(&self.arch, arch))
+    }
+}
+
+fn steps(text: &str, path: &str) -> Result<Vec<Step>> {
+    #[derive(serde::Deserialize)]
+    struct Recipe {
+        step: Vec<Step>,
+    }
+    // The parser's own error quotes the file.
+    let recipe: Recipe = toml::from_str(text)
+        .ok()
+        .with_context(|| format!("{path} is no list of steps"))?;
+    Ok(recipe.step)
 }
 
 /// Whether the checkout has a `units/*/unit.toml`, as a commit of it would.
@@ -277,28 +394,33 @@ fn in_checkout(checkout: &Path, unit: &str) -> Result<Option<String>> {
         let found = checkout.join(unit).symlink_metadata();
         return Ok(found.is_ok_and(|at| at.is_dir()).then(String::new));
     }
+    file_in_checkout(checkout, &format!("units/{unit}/unit.toml"))
+}
+
+fn file_in_checkout(checkout: &Path, path: &str) -> Result<Option<String>> {
     use rustix::{
         fs::{Mode, OFlags, open, openat},
         io::Errno,
     };
     let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
     let mut at = open(checkout, flags | OFlags::DIRECTORY, Mode::empty())?;
-    for (name, kind) in [
-        ("units", OFlags::DIRECTORY),
-        (unit, OFlags::DIRECTORY),
-        ("unit.toml", OFlags::empty()),
-    ] {
+    let mut names = path.split('/').peekable();
+    while let Some(name) = names.next() {
+        let kind = match names.peek() {
+            Some(_) => OFlags::DIRECTORY,
+            None => OFlags::empty(),
+        };
         at = match openat(&at, name, flags | kind, Mode::empty()) {
             Ok(next) => next,
             Err(Errno::NOENT) => return Ok(None),
-            Err(e) => bail!("cannot read units/{unit}/unit.toml: {e}"),
+            Err(e) => bail!("cannot read {path}: {e}"),
         };
     }
     let file = std::fs::File::from(at);
     let meta = file.metadata()?;
     ensure!(
         meta.is_file() && meta.len() <= MAX,
-        "units/{unit}/unit.toml is not a plain small file"
+        "{path} is not a plain small file"
     );
     let mut text = String::new();
     file.take(MAX).read_to_string(&mut text)?;
@@ -312,10 +434,13 @@ fn in_commit(trees: &Trees, head: &str, unit: &str) -> Result<Option<String>> {
             .run(&trees.checkout, ["ls-tree", head, "--", unit])?;
         return Ok(row.starts_with("040000 tree ").then(String::new));
     }
-    let path = format!("units/{unit}/unit.toml");
+    file_in_commit(trees, head, &format!("units/{unit}/unit.toml"))
+}
+
+fn file_in_commit(trees: &Trees, head: &str, path: &str) -> Result<Option<String>> {
     let row = trees
         .git
-        .run(&trees.checkout, ["ls-tree", "-l", head, "--", &path])?;
+        .run(&trees.checkout, ["ls-tree", "-l", head, "--", path])?;
     let fields: Vec<_> = row.split_whitespace().collect();
     let [mode, _, blob, size, _] = fields[..] else {
         ensure!(fields.is_empty(), "cannot read {path} at {head}");
@@ -492,6 +617,76 @@ mod tests {
             Ok(body) => body,
             Err(e) => json!(e.to_string()),
         }
+    }
+
+    #[test]
+    fn a_trial_names_the_steps_of_its_platform_or_known_tests() {
+        const RECIPE: &str = "[[step]]\nname = 'fmt'\nrun = 'a'\n\
+            [[step]]\nname = 'mac'\nrun = 'a'\nplatforms = ['macos']\n\
+            [[step]]\nname = 'arm'\nrun = 'a'\narch = ['aarch64']\n\
+            [[step]]\nname = 'pack'\nrun.windows = 'a'\n\
+            [[step]]\nname = 'compile'\nrun = {linux = 'a', macos = 'b'}\n";
+        const TESTS: &str = "[[step]]\nname = 'unit'\nrun = 'a'\n";
+        let read = |path: &str| {
+            let text = match path {
+                "units/demo/recipe.toml" | "recipe.toml" => Some(RECIPE),
+                "units/demo/tests.toml" => Some(TESTS),
+                _ => None,
+            };
+            Ok(text.map(str::to_owned))
+        };
+        let trial = |unit: Option<&str>, os: Option<&str>, tests: &[&str]| {
+            let choice = Choice::new(unit.map(Into::into), os.map(Into::into)).unwrap();
+            let tests: Vec<_> = tests.iter().map(|t| (*t).to_owned()).collect();
+            let local = Platform::parse("linux-x86_64").unwrap();
+            let unit = |_: &str| Ok(Some(BOTH.to_owned()));
+            choice
+                .trial_of(true, unit, read, &local, &tests)
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(
+            trial(Some("demo"), None, &[]).unwrap(),
+            json!({"unit":"demo","platform":"linux","arch":"x86_64","steps":["fmt","compile"]})
+        );
+        assert_eq!(
+            trial(Some("demo"), Some("macos"), &[]).unwrap()["steps"],
+            json!(["fmt", "mac", "arm", "compile"])
+        );
+        assert_eq!(
+            trial(Some("demo"), None, &["unit"]).unwrap(),
+            json!({"unit":"demo","platform":"linux","arch":"x86_64"})
+        );
+        // The builder places the rest of the repository. Without its processor here, a step
+        // that one processor alone runs is named too.
+        assert_eq!(
+            trial(Some("repository"), None, &[]).unwrap(),
+            json!({"unit":"repository","platform":"linux","steps":["fmt","arm","compile"]})
+        );
+        assert_eq!(
+            trial(Some("kit"), None, &["any"]).unwrap(),
+            json!({"unit":"kit","platform":"linux","arch":"x86_64"})
+        );
+        for (unit, tests, why) in [
+            (
+                Some("demo"),
+                &["other"][..],
+                "has no step other, only: unit",
+            ),
+            (Some("other"), &[], "there is no units/other/recipe.toml"),
+            (
+                Some("other"),
+                &["unit"],
+                "there is no units/other/tests.toml",
+            ),
+            (Some("kit"), &[], "name the tests of kit"),
+            (None, &[], "name the build unit"),
+        ] {
+            let got = trial(unit, None, tests).unwrap_err();
+            assert!(got.contains(why), "{why}: {got}");
+        }
+        assert!(
+            steps("s3cret = [", "recipe.toml").is_err_and(|e| !e.to_string().contains("s3cret"))
+        );
     }
 
     #[test]

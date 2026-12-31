@@ -218,7 +218,7 @@ fn cap(
     }
     cmd.arg("--writable").arg(session);
     // The seat adaptor identifies the binding by the second writable grant.
-    if j.role == "implementor" {
+    if j.role == "implementor" && limits.author_cargo(j.repo()) {
         author::grant(&mut cmd, env, j, &limits, dir, cwd)?;
     }
     if let Some(dir) = reads {

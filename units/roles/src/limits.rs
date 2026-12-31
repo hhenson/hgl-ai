@@ -288,7 +288,19 @@ fn names_repos(value: &Value) -> bool {
     value.as_array().is_some_and(|repos| repos.iter().all(name))
 }
 
-/// Seconds of a wait, a count, a switch's boolean, the forge's address, or the repositories.
+/// Whether the authors of a repository compile on this host in their own turns, by its name
+/// (hgl-ai#7356). One that is not named does.
+const AUTHOR_CARGO: &str = "author_cargo";
+
+fn by_repo(value: &Value) -> bool {
+    let row = |(repo, on): (&String, &Value)| {
+        crate::job::matches(repo, crate::lines::REPO) && on.is_boolean()
+    };
+    value.as_object().is_some_and(|rows| rows.iter().all(row))
+}
+
+/// Seconds of a wait, a count, a switch's boolean, the forge's address, the repositories, or
+/// a boolean for each of some.
 type Set = BTreeMap<String, Value>;
 
 /// The settings in force now.
@@ -380,6 +392,13 @@ impl Limits {
         repos.into_iter().flatten().filter_map(Value::as_str)
     }
 
+    /// Whether an author of `repo` has Cargo directories of its own.
+    pub fn author_cargo(&self, repo: &str) -> bool {
+        let rows = self.set.get(AUTHOR_CARGO);
+        rows.and_then(|rows| rows.get(repo)?.as_bool())
+            .unwrap_or(true)
+    }
+
     /// The numbers on bundles in force, for the prompt that has them.
     pub fn counts(&self) -> String {
         self.shown_counts(&BUNDLES)
@@ -425,6 +444,12 @@ impl Limits {
             parts.push(format!("{}={}", count.name, self.count(count)));
         }
         parts.push(format!("merge_main={}", self.off(&MERGE_MAIN).is_none()));
+        let rows = self.set.get(AUTHOR_CARGO).and_then(Value::as_object);
+        let off = rows.into_iter().flatten().filter(|(_, on)| **on == false);
+        let off: Vec<_> = off.map(|(repo, _)| repo.as_str()).collect();
+        if !off.is_empty() {
+            parts.push(format!("author_cargo=off:{}", off.join(",")));
+        }
         let clone_url = if self.forge().is_some() {
             "set"
         } else {
@@ -615,6 +640,15 @@ fn of(table: &BTreeMap<String, Value>) -> Result<Set, String> {
             set.insert(key.clone(), value.clone());
             continue;
         }
+        if key == AUTHOR_CARGO {
+            if !by_repo(value) {
+                return Err(format!(
+                    "{key} is not a table with true or false for each repository"
+                ));
+            }
+            set.insert(key.clone(), value.clone());
+            continue;
+        }
         if key == RECORD_REPOS {
             if !names_repos(value) {
                 return Err(format!("{key} is not a list of names of repositories"));
@@ -679,6 +713,7 @@ impl Kept {
                 key == MERGE_MAIN.name && value.is_boolean()
                     || key == CLONE_URL && names_repo(value)
                     || key == RECORD_REPOS && names_repos(value)
+                    || key == AUTHOR_CARGO && by_repo(value)
             }
         };
         (set.iter().all(fits) && sizes(&set).is_ok()).then_some(set)
@@ -865,6 +900,47 @@ mod tests {
             assert_eq!(now(&format!("record_repos = {bad}")), "demo rules", "{bad}");
         }
         assert_eq!(now("record_repos = []"), "");
+    }
+
+    #[test]
+    fn an_author_compiles_in_its_turn_unless_its_repository_is_switched_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("host.toml");
+        let env: Env = [
+            ("HGL_AI_HOST_FILE".into(), file.clone().into()),
+            ("XDG_STATE_HOME".into(), dir.path().into()),
+        ]
+        .into();
+        let now = |table: &str| {
+            std::fs::write(&file, format!("[roles]\n{table}\n")).unwrap();
+            let limits = Limits::read(&env);
+            (limits.author_cargo("demo"), limits.author_cargo("other"))
+        };
+        assert_eq!(now(""), (true, true));
+        assert_eq!(now("author_cargo = { demo = false }"), (false, true));
+        assert!(
+            Limits::read(&env)
+                .summary()
+                .contains("author_cargo=off:demo")
+        );
+        // The last good table stays in force.
+        for bad in [
+            "false",
+            "{ demo = \"no\" }",
+            "{ \"../demo\" = false }",
+            "[\"demo\"]",
+        ] {
+            assert_eq!(
+                now(&format!("author_cargo = {bad}")),
+                (false, true),
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            now("author_cargo = { demo = true, other = false }"),
+            (true, false)
+        );
+        assert_eq!(now(""), (true, true));
     }
 
     #[test]
