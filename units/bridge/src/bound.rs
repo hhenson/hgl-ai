@@ -61,7 +61,6 @@ enum Maintenance {
     Recover,
     Open,
     Resume,
-    Report,
 }
 
 type Verdict = (Vec<Value>, Vec<Value>);
@@ -173,7 +172,17 @@ struct Statement {
     send: futures::future::BoxFuture<'static, Result<()>>,
 }
 
+// Keep the durable snapshot and its outstanding reads together. No delivery
+// can enter through this reader until the opening count has been reconciled.
+struct Opening {
+    inbox: kit::Deliveries,
+    owed: held::Owed,
+    checks: VecDeque<futures::future::BoxFuture<'static, Result<Option<u64>>>>,
+}
+
 pub(super) struct Bound {
+    opening: Option<Opening>,
+    pub(super) reports: unreported::Lookups,
     statement: Option<Statement>,
     maintenance: Maintenance,
     pub name: String,
@@ -199,7 +208,7 @@ pub(super) struct Bound {
     /// Its inbox was closed by a failure, or never opened for one: notes can have come
     /// meanwhile that are not here.
     aside: bool,
-    pending: VecDeque<Delivery>,
+    pub(super) pending: VecDeque<Delivery>,
     verification: resume::Verification,
     known: passed::Known,
     /// Why the seat was set aside, for health, until a step of it goes well.
@@ -410,6 +419,9 @@ impl Leases {
     pub(super) fn renewed(&self, beat: Time) {
         *self.next.lock().unwrap() = beat;
         *self.expiry.lock().unwrap() = Self::cutoff(beat);
+    }
+    pub(super) fn due(&self) -> Time {
+        *self.next.lock().unwrap()
     }
     pub(super) fn expiry(&self) -> Time {
         *self.expiry.lock().unwrap()
@@ -886,6 +898,8 @@ impl Bound {
             at,
             watch: None,
             inbox: None,
+            opening: None,
+            reports: Default::default(),
             lock: None,
             elsewhere: false,
             activity: Activity::default(),
@@ -926,7 +940,7 @@ impl Bound {
     }
 
     pub(super) fn verifying(&self) -> bool {
-        !matches!(self.maintenance, Maintenance::Beat | Maintenance::Report)
+        self.maintenance != Maintenance::Beat
     }
 
     pub fn idle_for_follow(&self, now: Time) -> bool {
@@ -950,15 +964,9 @@ impl Bound {
         (self.running.is_some() && !lost) || self.chore == chores::Chore::Runs
     }
 
-    /// The notes of a worker served here that wait for its turn, once all that
-    /// were given before a restart, or came while it was set aside, are here. None:
-    /// another host's, or too soon.
-    pub(super) fn asks_here(
-        &self,
-        host: &str,
-        now: Time,
-    ) -> Option<std::collections::vec_deque::Iter<'_, Delivery>> {
-        (self.worker() && self.serves(host) && self.owed.current(now)).then(|| self.pending.iter())
+    /// Have the notes given before restart or while set aside arrived here?
+    pub(super) fn asks_here(&self, host: &str, now: Time) -> bool {
+        self.worker() && self.serves(host) && self.owed.current(now)
     }
 
     fn cleared(&self) -> bool {
@@ -1043,6 +1051,8 @@ impl Bound {
         if let Some(unread) = seat::Unread::of(error) {
             self.unread = Some(unread.clone());
         }
+        self.opening = None;
+        self.reports.clear();
         self.inbox = None;
         self.aside = true;
         self.watch = None;
@@ -1214,6 +1224,7 @@ impl Bound {
             self.maintenance = Maintenance::Observe;
         }
         if self.maintenance == Maintenance::Observe {
+            self.opening = None;
             self.statement = None;
             if self.watch.is_none() {
                 self.watch = Some(bus.hub.doc_watch(&seat::document(&self.name)).await?);
@@ -1274,30 +1285,42 @@ impl Bound {
     async fn open_inbox(&mut self, bus: &Bus, idle: std::time::Duration) -> Result<()> {
         // The durable is scoped to this host's identity: a new host reads the
         // notes again, and each one's document says whether it is over.
-        let durable = durable(&self.name);
-        let inbox = bus
-            .hub
-            .expiring_note_inbox(&durable, &self.seat, idle)
-            .await?;
-        let now = bus.hub.clock().now();
-        let mut owed = held::Owed::open(&inbox, now);
-        // The inbox counts what was kept here while the seat was set aside, and does
-        // not give it again. One that the hub has dropped is not in that count: taken
-        // for one, it would hide another that is still to come.
-        let settling = self.settling.iter().map(|(_, d)| d);
-        for d in self.pending.iter().chain(settling) {
-            if !owed.out(now) {
-                break;
-            }
-            if let Some(seq) = self.known.stored(bus, d).await? {
-                owed.here(seq);
-            }
+        if self.opening.is_none() {
+            let durable = durable(&self.name);
+            let inbox = bus
+                .hub
+                .expiring_note_inbox(&durable, &self.seat, idle)
+                .await?;
+            let owed = held::Owed::open(&inbox, bus.hub.clock().now());
+            let settling = self.settling.iter().map(|(_, d)| d);
+            let checks = self
+                .pending
+                .iter()
+                .chain(settling)
+                .map(|d| self.known.stored(bus, d))
+                .collect();
+            self.opening = Some(Opening {
+                inbox: inbox.deliveries,
+                owed,
+                checks,
+            });
         }
-        self.owed = owed;
+        let opening = self.opening.as_mut().unwrap();
+        // A held delivery the hub dropped must not hide another still to come.
+        while opening.owed.out(bus.hub.clock().now())
+            && let Some(read) = opening.checks.front_mut()
+        {
+            if let Some(seq) = read.await? {
+                opening.owed.here(seq);
+            }
+            opening.checks.pop_front();
+        }
+        let opening = self.opening.take().unwrap();
+        self.owed = opening.owed;
         if std::mem::take(&mut self.aside) {
             self.owed.resumed(bus.hub.clock().now());
         }
-        self.inbox = Some(inbox.deliveries);
+        self.inbox = Some(opening.inbox);
         self.quiet = 0;
         Ok(())
     }
@@ -1355,6 +1378,8 @@ impl Bound {
     /// The next host's bridge reads the same notes. Give it at once what this
     /// one took and did not start.
     async fn leave(&mut self, bus: &Bus) -> Result<()> {
+        self.opening = None;
+        self.reports.clear();
         self.verification = Default::default();
         for d in self.pending.drain(..) {
             d.nak(std::time::Duration::ZERO).await?;
@@ -1465,6 +1490,8 @@ impl Bound {
         .await?;
         drop(doc);
         self.look(bus).await?;
+        self.opening = None;
+        self.reports.clear();
         self.inbox = None;
         self.retire_reader(bus, false).await;
         self.loosen();
@@ -1518,6 +1545,8 @@ impl Bound {
     /// Close the inbox for a stop, and give the deliveries that no running turn has.
     pub fn close(&mut self) -> Vec<Delivery> {
         self.leaving = true;
+        self.opening = None;
+        self.reports.clear();
         self.inbox = None;
         let settling = self.settling.drain(..).map(|(_, d)| d);
         self.pending.drain(..).chain(settling).collect()
@@ -2619,15 +2648,9 @@ impl Bridge {
                     bound.beat(&self.bus, &self.state.tuning).await?;
                     bound.maintenance = Maintenance::Observe;
                 }
-                if bound.maintenance == Maintenance::Report {
-                    // A report carried over to this beat needs a live owner.
-                    bound.look(&self.bus).await?;
-                } else {
-                    bound
-                        .continue_take(&self.bus, &self.opts, &self.state.rules)
-                        .await?;
-                }
-                Ok::<_, anyhow::Error>(())
+                bound
+                    .continue_take(&self.bus, &self.opts, &self.state.rules)
+                    .await
             };
             if let Err(error) = step.await {
                 bound.set_aside(&error).await;
@@ -2636,12 +2659,8 @@ impl Bridge {
             self.astray.remove(name);
             self.state.unread.remove(name);
         }
-        if let Some(bound) = self.bound.get_mut(name) {
-            bound.maintenance = Maintenance::Report;
-            if !self.state.leaving {
-                self.tell_worker(name).await;
-            }
-            self.bound.get_mut(name).unwrap().maintenance = Maintenance::Beat;
+        if !self.state.leaving && self.bound.contains_key(name) {
+            self.tell_worker(name).await;
         }
     }
 
@@ -3604,6 +3623,64 @@ mod tests {
                 assert!(present(bus.hub.note_readers().await.unwrap()));
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reopening_keeps_the_same_debt_and_the_partial_read_across_beats() {
+        use futures::FutureExt;
+        use kit::Clock;
+        let (bridge, p) = service::tests::maintenance().await;
+        let mut worker = Bound::open(&bridge.bus, "worker.impl.demo.12", json!({}), Revision(1));
+        let inbox = kit::hub::NoteInbox {
+            opened_pending: 3,
+            opened_through: 3,
+            deliveries: futures::stream::pending().boxed(),
+        };
+        let owed = held::Owed::open(&inbox, p.clock.now());
+        let mut checks = VecDeque::new();
+        for seq in 1..=3 {
+            let mut message = note(&format!("held-{seq}"));
+            message.place = kit::Place::new("notes", seq);
+            worker.pending.push_back(Delivery::detached(message));
+            let clock = p.clock.clone();
+            checks.push_back(
+                async move {
+                    clock
+                        .until(clock.now() + chrono::Duration::seconds(10))
+                        .await;
+                    Ok(Some(seq))
+                }
+                .boxed(),
+            );
+        }
+        worker.opening = Some(Opening {
+            inbox: inbox.deliveries,
+            owed,
+            checks,
+        });
+        let idle = bridge.opts.tuning.note_reader_idle();
+        {
+            let open = worker.open_inbox(&bridge.bus, idle);
+            tokio::pin!(open);
+            for seconds in [10, 10, 8] {
+                assert!(futures::poll!(&mut open).is_pending());
+                p.clock.advance(chrono::Duration::seconds(seconds));
+            }
+            assert!(futures::poll!(&mut open).is_pending());
+        }
+        assert!(worker.inbox.is_none());
+        assert_eq!(worker.opening.as_ref().unwrap().checks.len(), 1);
+        p.clock.advance(chrono::Duration::seconds(2));
+        {
+            let open = worker.open_inbox(&bridge.bus, idle);
+            tokio::pin!(open);
+            assert!(matches!(
+                futures::poll!(&mut open),
+                std::task::Poll::Ready(Ok(()))
+            ));
+        }
+        assert!(worker.inbox.is_some());
+        assert!(worker.owed.current(p.clock.now()));
     }
 
     fn note(id: &str) -> Message {

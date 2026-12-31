@@ -1275,6 +1275,33 @@ async fn start_controls(h: &H, count: usize) -> Running {
 }
 
 #[tokio::test(start_paused = true)]
+async fn full_beat_writes_still_let_the_loop_read_rules() {
+    let _tree = scope::shared(&contracts(), false);
+    let mut h = H::new(json!([])).await;
+    let running = start_controls(&h, 1).await;
+    let hub = &h.p.hub;
+    let writes: Vec<_> = (0..4).map(|_| hub.gate(&format!("put:{SEAT}"))).collect();
+    h.p.clock.advance(chrono::Duration::seconds(30));
+    writes[0].reached().await;
+    let read = hub.gate(&format!("get:{RULES}"));
+    let next = hub.gate(&format!("put:{SEAT}"));
+    for gate in writes {
+        gate.reached().await;
+        h.p.clock.advance(chrono::Duration::seconds(30));
+        gate.open();
+    }
+    tokio::select! {
+        biased;
+        ()=read.reached()=>{},
+        ()=next.reached()=>panic!("reconciliation lost its whole allowance"),
+    }
+    read.open();
+    next.open();
+    running.stop().await.unwrap();
+    h.check();
+}
+
+#[tokio::test(start_paused = true)]
 async fn the_next_renewal_runs_while_the_rules_read_is_still_pending() {
     let _tree = scope::shared(&contracts(), false);
     let mut h = H::new(json!([])).await;

@@ -925,16 +925,16 @@ impl Bridge {
         // Renewal can extend the lease, but a stuck pass or rules read
         // must give the loop back to completions and the next full beat.
         let clock = bus.hub.clock();
-        let until = clock.now() + tuning::beat();
         let valid = !self.state.invalid;
         let revision = self.state.revision;
         let carried = rules.read.is_some() && rules.revision == revision;
         let before = leases.map(bound::Leases::expiry);
         let check = async {
+            let until = clock.now() + tuning::beat();
             let pass = tokio::select! {
                 biased;
-                () = clock.until(until), if leases.is_some() => return Ok(None),
                 pass = waiting.pass() => pass,
+                () = clock.until(until), if leases.is_some() => return Ok(None),
             };
             let current = valid && rules.current(&bus, revision, leases.map(|_| until)).await?;
             Ok(Some((pass, current)))
@@ -979,22 +979,27 @@ impl Bridge {
         }
         // The watch may still be behind a clear that followed a parked
         // reply. A stopped decision, unlike a turn, has no later rollback.
-        // Limit this fresh read to the cutoff we have now, even if renewed.
+        // Poll the final read continuously. Reserve a beat for the next write.
         if current
             && restarting
             && let Some(leases) = leases
             && (carried || Some(leases.expiry()) != before)
         {
-            let cutoff = leases.expiry();
-            current = self
-                .with_renewals(Some(leases), async {
+            let due = leases.due();
+            current = tokio::select! {
+                biased;
+                () = clock.until(due) => {
+                    // Drop the interrupted read and check again after the write.
+                    self.renew_due(Some(leases)).await?;
+                    let until = leases.expiry() - tuning::beat();
                     tokio::select! {
                         biased;
-                        () = clock.until(cutoff) => Ok(false),
-                        result = dispatch::current(&bus, revision) => result,
+                        () = clock.until(until) => false,
+                        result = dispatch::current(&bus, revision) => result?,
                     }
-                })
-                .await?;
+                },
+                result = dispatch::current(&bus, revision) => result?,
+            };
         }
         // Invalid rules block new decisions, never replay of a durable one.
         self.drain(current).await?;
@@ -1496,47 +1501,76 @@ pub(super) mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_carried_rules_reply_cannot_stop_after_a_clear_before_the_watch() {
-        let (mut bridge, p) = maintenance().await;
-        let dir = tempfile::tempdir().unwrap();
-        bridge.opts.data_dir = dir.path().into();
-        let writer = p.connect("rules");
-        let holds = json!([{"id":7,"host":bridge.opts.host,"restart":true,"reason":"restart"}]);
-        let first = writer
-            .doc_create(RULES, json!({"dispatch_hold":{"holds":holds}}))
-            .await
-            .unwrap();
-        bridge.state.revision = first.0;
-        bridge.state.holds = serde_json::from_value(holds).unwrap();
-        bridge.remember_holds().await.unwrap();
-        let beat = p.clock.now() + tuning::beat();
-        let leases = bound::Leases::new(beat, bound::Leases::cutoff(beat));
-        let mut check = RulesCheck::default();
-        let gate = p.hub.gate(&format!("get:{RULES}"));
-        {
-            let pass = bridge.reconcile_with(Some(&leases), &mut check);
-            tokio::pin!(pass);
-            tokio::select! {
-                () = gate.reached() => {},
-                _ = &mut pass => panic!("missed rules read"),
+        for during in [false, true] {
+            let (mut bridge, p) = maintenance().await;
+            let dir = tempfile::tempdir().unwrap();
+            bridge.opts.data_dir = dir.path().into();
+            let writer = p.connect("rules");
+            let holds = json!([{"id":7,"host":bridge.opts.host,"restart":true,"reason":"restart"}]);
+            let first = writer
+                .doc_create(RULES, json!({"dispatch_hold":{"holds":holds}}))
+                .await
+                .unwrap();
+            bridge.state.revision = first.0;
+            bridge.state.holds = serde_json::from_value(holds).unwrap();
+            bridge.remember_holds().await.unwrap();
+            let beat = p.clock.now() + tuning::beat();
+            let leases = bound::Leases::new(beat, bound::Leases::cutoff(beat));
+            let mut check = RulesCheck::default();
+            let gate = p.hub.gate(&format!("get:{RULES}"));
+            {
+                let pass = bridge.reconcile_with(Some(&leases), &mut check);
+                tokio::pin!(pass);
+                tokio::select! {
+                    () = gate.reached() => {},
+                    _ = &mut pass => panic!("missed rules read"),
+                }
+                p.clock.set(beat);
+                pass.await.unwrap();
             }
-            p.clock.set(beat);
-            pass.await.unwrap();
+            gate.open();
+            let cleared = if during {
+                let desk = control(&bridge, "desk").await;
+                bridge.seats.insert("desk".into(), desk);
+                let next = p.clock.now() + chrono::Duration::seconds(1);
+                let leases = bound::Leases::new(next, bound::Leases::cutoff(next));
+                let read = p.hub.gate(&format!("get:{RULES}"));
+                let write = p.hub.gate(&format!("put:{}", seat::document("desk")));
+                let pass = bridge.reconcile_with(Some(&leases), &mut check);
+                tokio::pin!(pass);
+                tokio::select! {
+                    ()=read.reached()=>{},
+                    _=&mut pass=>panic!("missing final hold check"),
+                }
+                p.clock.set(next);
+                tokio::select! {
+                    ()=write.reached()=>{},
+                    _=&mut pass=>panic!("missed renewal"),
+                }
+                read.open();
+                let cleared = writer.doc_update(RULES, json!({}), first).await.unwrap();
+                p.clock.advance(chrono::Duration::seconds(29));
+                write.open();
+                pass.await.unwrap();
+                cleared
+            } else {
+                let cleared = writer.doc_update(RULES, json!({}), first).await.unwrap();
+                bridge
+                    .reconcile_with(Some(&leases), &mut check)
+                    .await
+                    .unwrap();
+                cleared
+            };
+            assert!(!bridge.state.stopped);
+            assert!(bridge.drain.rows[&7]["body"].get("outcome").is_none());
+            bridge.state.revision = cleared.0;
+            bridge.state.holds.clear();
+            bridge
+                .reconcile_with(Some(&leases), &mut check)
+                .await
+                .unwrap();
+            assert_eq!(bridge.drain.rows[&7]["body"]["outcome"], "not-stopped");
         }
-        gate.open();
-        let cleared = writer.doc_update(RULES, json!({}), first).await.unwrap();
-        bridge
-            .reconcile_with(Some(&leases), &mut check)
-            .await
-            .unwrap();
-        assert!(!bridge.state.stopped);
-        assert!(bridge.drain.rows[&7]["body"].get("outcome").is_none());
-        bridge.state.revision = cleared.0;
-        bridge.state.holds.clear();
-        bridge
-            .reconcile_with(Some(&leases), &mut check)
-            .await
-            .unwrap();
-        assert_eq!(bridge.drain.rows[&7]["body"]["outcome"], "not-stopped");
     }
 
     #[tokio::test(start_paused = true)]
@@ -1840,8 +1874,32 @@ pub(super) mod tests {
         }
         assert!(bridge.bound[name].serves(PLAYED_HOST));
         assert!(!bridge.state.told.contains("missing"));
+        // The helper still has not answered. Ordinary maintenance runs
+        // again and the same lookup remains pending across this beat.
+        let reload = p.hub.gate(&format!("get:{key}"));
+        let repeated = p
+            .hub
+            .gate(&format!("get:{}", seat::document("worker.debug.demo.12")));
+        let until = p.clock.now() + tuning::beat();
+        {
+            let pass = bridge.beat_bound(until);
+            tokio::pin!(pass);
+            tokio::select! {
+                ()=reload.reached()=>{},
+                ()=&mut pass=>panic!("missing worker refresh"),
+            }
+            p.clock.advance(chrono::Duration::seconds(15));
+            reload.open();
+            assert!(futures::poll!(&mut pass).is_pending());
+            p.clock.set(until);
+            pass.await;
+        }
         gate.open();
-        bridge.beat_bound(p.clock.now() + tuning::beat()).await;
+        tokio::select! {
+            biased;
+            ()=repeated.reached()=>panic!("restarted the helper lookup"),
+            ()=bridge.beat_bound(p.clock.now()+tuning::beat())=>{},
+        }
         assert!(bridge.state.told.contains("missing"));
     }
 
@@ -2768,9 +2826,9 @@ pub(super) mod tests {
         assert!(bridge.astray.is_empty());
         let now = hub.clock().now();
         let worker = &bridge.bound[name];
-        assert!(worker.serves(PLAYED_HOST) && worker.asks_here(PLAYED_HOST, now).is_none());
+        assert!(worker.serves(PLAYED_HOST) && !worker.asks_here(PLAYED_HOST, now));
         let later = now + kit::hub::nats::ACK_WAIT;
-        assert!(worker.asks_here(PLAYED_HOST, later).is_some());
+        assert!(worker.asks_here(PLAYED_HOST, later));
         let handover = cfg("handover");
         let returning = cfg("returning");
         bridge

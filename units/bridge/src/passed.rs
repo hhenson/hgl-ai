@@ -202,17 +202,29 @@ impl Known {
     /// The sequence at which the hub still holds what brought `d` here: the note
     /// itself, or the `moved` note that it came by. Read after an inbox was opened,
     /// one that is there was there at the opening.
-    pub async fn stored(&self, bus: &Bus, d: &Delivery) -> Result<Option<u64>> {
-        let Some(id) = id_of(d) else {
-            return Ok(None);
-        };
-        let place = self.moved.get(id).unwrap_or_else(|| d.place());
-        // A stream that was made again can have another record there.
-        let found = bus.hub.read_at(place).await?.filter(|m| {
-            let of = m.env.about.as_ref().and_then(|a| a.note.as_deref());
-            m.env.id == id || (m.env.kind == ways::MOVED && of == Some(id))
+    pub fn stored(
+        &self,
+        bus: &Bus,
+        d: &Delivery,
+    ) -> futures::future::BoxFuture<'static, Result<Option<u64>>> {
+        let source = id_of(d).map(|id| {
+            (
+                id.to_owned(),
+                self.moved.get(id).unwrap_or_else(|| d.place()).clone(),
+            )
         });
-        Ok(found.map(|_| place.seq))
+        let hub = bus.hub.clone();
+        Box::pin(async move {
+            let Some((id, place)) = source else {
+                return Ok(None);
+            };
+            // A stream that was made again can have another record there.
+            let found = hub.read_at(&place).await?.filter(|m| {
+                let of = m.env.about.as_ref().and_then(|a| a.note.as_deref());
+                m.env.id == id || (m.env.kind == ways::MOVED && of == Some(id.as_str()))
+            });
+            Ok(found.map(|_| place.seq))
+        })
     }
 
     /// The note of `held` came again: by its own redelivery, which replaces the

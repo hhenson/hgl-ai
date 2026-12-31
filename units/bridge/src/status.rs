@@ -268,7 +268,7 @@ fn asks(value: &Value) -> impl Iterator<Item = &Value> {
 /// A worker with a waiting note also needs the seats that can hold
 /// its tree. A control seat can wait on any task. Only keep a desk
 /// with a matching ask or one serving a topic on this task.
-async fn blockers(bus: &Bus, worker: &Seat, docs: &mut Vec<Doc>) -> Result<()> {
+async fn blockers(bus: &Bus, worker: &Seat, docs: &mut Vec<Doc>) -> Result<BTreeSet<String>> {
     let hub = &*bus.hub;
     let task = seat::task(worker);
     let keys = hub.doc_keys(seat::SEATS).await?;
@@ -305,10 +305,13 @@ async fn blockers(bus: &Bus, worker: &Seat, docs: &mut Vec<Doc>) -> Result<()> {
             || asks(replies::scoped(bus, &doc.value).await?.as_ref())
                 .any(|ask| dispatch::ask_task(&doc.value, ask) == task)
         {
+            if !seat::is_bound(name) {
+                desks.insert(name.to_owned());
+            }
             docs.push(doc);
         }
     }
-    Ok(())
+    Ok(desks)
 }
 
 impl View {
@@ -326,7 +329,11 @@ impl View {
             let mut docs = Vec::new();
             docs.extend(hub.doc_get(&seat::document(&key)).await?);
             if matches!(seat, Seat::Worker { .. }) && open.iter().any(|o| &o.seat == seat) {
-                blockers(bus, seat, &mut docs).await?;
+                for name in blockers(bus, seat, &mut docs).await? {
+                    if let Some(key) = place::document(&name) {
+                        places.extend(hub.doc_get(&key).await?);
+                    }
+                }
             }
             let desk = match seat {
                 Seat::Control { name } => Some(name),
@@ -1599,14 +1606,7 @@ mod tests {
             json!({"seat":desk,"serving":"one","asks":[]}),
         )
         .await;
-        let place = json!({"seat":"desk","role":"designer","number":3,
-            "place":{"account":"login","model":"model-a","effort":"high","host":"one"},
-            "cause":"spent","reason":"other: 5h is spent","since":"20261219T110000Z","rules":1,
-            "wait":1,"waits":{"since":"20261219T113000Z","reason":"both are spent",
-                "first":{"account":"other","model":"model-b","until":"20261219T160000Z"}}});
-        let coordinator = rig.p.connect("coordinator");
-        let name = "doc.coordinator.place.desk";
-        coordinator.doc_create(name, place).await.unwrap();
+        full_place(&rig).await;
         let held = json!({"host":"one","seat":desk,"role":"designer","state":"held",
             "held":{"reason":"no place has room","queued":1}});
         let held = Draft::new("evt.bridge.seat", held);
@@ -1629,6 +1629,17 @@ mod tests {
             let done = rig.look_args(&args).await;
             assert_eq!(done.text.contains("desk serves at"), shown, "{args:?}");
         }
+    }
+
+    async fn full_place(rig: &Rig) {
+        let place = json!({"seat":"desk","role":"designer","number":3,
+            "place":{"account":"login","model":"model-a","effort":"high","host":"one"},
+            "cause":"spent","reason":"other: 5h is spent","since":"20261219T110000Z","rules":1,
+            "wait":1,"waits":{"since":"20261219T113000Z","reason":"both are spent",
+                "first":{"account":"other","model":"model-b","until":"20261219T160000Z"}}});
+        let coordinator = rig.p.connect("coordinator");
+        let name = "doc.coordinator.place.desk";
+        coordinator.doc_create(name, place).await.unwrap();
     }
 
     fn placed(seat: &str, number: u64, host: &str) -> Value {
@@ -2178,6 +2189,11 @@ mod tests {
             assert!(text.contains("`hgl-ai hold clear 11`"), "{text}");
             assert!(text.contains(deliver), "{text}");
         }
+        full_place(&rig).await;
+        let done = rig.look().await;
+        let selected = rig.look_args(&["--seat", "worker.impl.demo.21"]).await;
+        assert!(text_of(&done, "tree").contains("a place of it needs room"));
+        assert_eq!(note(&selected, "tree"), note(&done, "tree"));
     }
 
     /// The desk has an older ask of the task. The topic's reply passes it, and another note

@@ -31,6 +31,16 @@ fn began(ask: &Value) -> Option<Time> {
     kit::clock::parse_stamp(ask["turn"].as_str()?.get(..16)?)
 }
 
+// Only the independent reads survive a maintenance deadline. Check the
+// live ask and pending replies again before consuming them or sending.
+type Answers = (Result<Option<Time>>, kit::hub::Result<bool>, Result<bool>);
+pub(super) struct Lookup {
+    ask: Value,
+    task: Value,
+    read: futures::future::BoxFuture<'static, Answers>,
+}
+pub(super) type Lookups = BTreeMap<String, Lookup>;
+
 /// Send the word for each overdue ask of the seat document `value`, whose notes
 /// not yet taken are `pending`. `told` holds the asks that need no other look.
 async fn tell<'a>(
@@ -39,7 +49,13 @@ async fn tell<'a>(
     pending: impl Iterator<Item = &'a Delivery> + Clone,
     limit_s: u32,
     told: &mut BTreeSet<String>,
+    lookups: &mut Lookups,
 ) -> Result<()> {
+    lookups.retain(|id, lookup| {
+        !told.contains(id)
+            && list(value, "asks").contains(&lookup.ask)
+            && dispatch::ask_task(value, &lookup.ask) == lookup.task
+    });
     let overdue =
         |at: Time| bus.hub.clock().now() - at >= chrono::Duration::seconds(limit_s.into());
     for ask in list(value, "asks") {
@@ -70,15 +86,31 @@ async fn tell<'a>(
         let note = format!("no-report-{digest:x}");
         // Independent reads for a possibly overdue ask share one round trip.
         let task = dispatch::ask_task(value, ask);
-        let (asked, sent, assigned) = tokio::join!(
-            asked_at(bus, ask, id),
-            bus.hub.fetch(&note),
-            bound(bus, role, &task)
-        );
+        let lookup = lookups.entry(id.into()).or_insert_with(|| {
+            let bus = bus.clone();
+            let ask = ask.clone();
+            let task = task.clone();
+            let note = note.clone();
+            let id = id.to_owned();
+            Lookup {
+                ask: ask.clone(),
+                task: task.clone(),
+                read: Box::pin(async move {
+                    let (asked, sent, assigned) = tokio::join!(
+                        asked_at(&bus, &ask, &id),
+                        bus.hub.fetch(&note),
+                        bound(&bus, role, &task)
+                    );
+                    (asked, sent.map(|m| m.is_some()), assigned)
+                }),
+            }
+        });
+        let (asked, sent, assigned) = (&mut lookup.read).await;
+        lookups.remove(id);
         if asked?.is_some_and(|at| !overdue(at)) {
             continue;
         }
-        if sent?.is_none() {
+        if !sent? {
             let mut text = format!(
                 "No report came from a {title} within {limit_s} s of the ask, so the wait for \
                  it is over."
@@ -140,14 +172,15 @@ impl Bridge {
     pub(super) async fn tell_worker(&mut self, name: &str) {
         let worker = self.bound.get_mut(name).unwrap();
         let now = self.bus.hub.clock().now();
-        if let Some(pending) = worker.asks_here(&self.opts.host, now)
+        if worker.asks_here(&self.opts.host, now)
             && open(&worker.seen)
             && let Err(error) = tell(
                 &self.bus,
                 &worker.seen,
-                pending,
+                worker.pending.iter(),
                 self.state.tuning.helper_report_s,
                 &mut self.state.told,
+                &mut worker.reports,
             )
             .await
         {
@@ -193,7 +226,15 @@ impl Bridge {
                     doc.value.clone()
                 };
                 if open(&value)
-                    && let Err(error) = tell(bus, &value, seat.pending.iter(), limit, told).await
+                    && let Err(error) = tell(
+                        bus,
+                        &value,
+                        seat.pending.iter(),
+                        limit,
+                        told,
+                        &mut Lookups::new(),
+                    )
+                    .await
                 {
                     tracing::warn!("{name} is told later that no report came: {error:#}");
                 }
@@ -256,7 +297,9 @@ mod tests {
     }
 
     async fn look(bus: &Bus, value: &Value, pending: &[Delivery], told: &mut BTreeSet<String>) {
-        tell(bus, value, pending.iter(), LIMIT, told).await.unwrap();
+        tell(bus, value, pending.iter(), LIMIT, told, &mut Lookups::new())
+            .await
+            .unwrap();
     }
 
     /// Each kind of seat is told once, at the limit and not before, also by a
