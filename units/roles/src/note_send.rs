@@ -4,7 +4,7 @@ use crate::{
     Trees,
     endpoint::{self, ENDPOINT_ENV, TOKEN_ENV},
     job::{Item, Job, build_id},
-    redact::{cut, redact, single_line},
+    redact::{redact, single_line},
     review::Kind,
     target::Choice,
     utc_now_stamp,
@@ -755,12 +755,10 @@ pub(crate) fn work_result(item: &Item) -> String {
     text
 }
 
-/// The bytes that the journal keeps of one passing run.
-const PASSED: usize = 16 << 10;
-
-/// The record of a passing run for the author's later turns (hgl-ai#7200). `build` is the
-/// builder's document, null where it was not read. The bridge's match has no time of a
-/// step, so the times come from there, if it is the build that was tested.
+/// The record of a passing run for the author's later turns (hgl-ai#7200). It is as whole as
+/// the note that it is from. The bridge's match states no time of the build, so that comes
+/// from `build`, the builder's document, if it is the build that was tested. Every other
+/// field stays the match's.
 pub(crate) fn passed(pass: &Item, build: &Value) -> String {
     let run = &pass.note["body"];
     let same = |key: &str| run[key] == build[key];
@@ -768,51 +766,24 @@ pub(crate) fn passed(pass: &Item, build: &Value) -> String {
         && build["id"] == run["build"]
         && ["repo", "head", "base_sha"].into_iter().all(same)
         && (run["tree"].is_null() || same("tree"));
-    let mut matched = pass.matched.clone().unwrap_or_else(|| json!({}));
-    if tested {
-        let own = &mut matched["result"]["build"];
-        // The bridge passes on the reasons that hold no private text, so they stay its own.
-        let known = own["steps"].take();
-        let reason = |name: &Value| {
-            let mut rows = known.as_array().into_iter().flatten();
-            rows.find(|row| row["name"] == *name)
-                .and_then(|row| row.get("reason"))
-        };
-        let picked = |from: &Value, keys: &[&str]| {
-            let stated = keys
-                .iter()
-                .filter_map(|k| Some(((*k).to_owned(), from.get(*k)?.clone())));
-            Value::Object(stated.collect())
-        };
-        let steps = build["steps"].as_array().into_iter().flatten().map(|step| {
-            let keys = [
-                "name",
-                "status",
-                "wall_ms",
-                "selection",
-                "trigger_skip",
-                "left_for",
-            ];
-            let mut row = picked(step, &keys);
-            if let Some(reason) = reason(&step["name"]) {
-                row["reason"] = reason.clone();
+    let mut matched = pass.matched.clone().unwrap_or_default();
+    if tested && let Some(own) = matched.pointer_mut("/result/build") {
+        for key in ["wall_ms", "tree", "base_sha"] {
+            own[key] = build[key].clone();
+        }
+        for row in own["steps"].as_array_mut().into_iter().flatten() {
+            let mut steps = build["steps"].as_array().into_iter().flatten();
+            if let Some(step) = steps.find(|step| step["name"] == row["name"]) {
+                row["wall_ms"] = step["wall_ms"].clone();
             }
-            row
-        });
-        let steps: Vec<_> = steps.collect();
-        let keys = [
-            "id", "platform", "arch", "host", "status", "wall_ms", "tree", "base_sha",
-        ];
-        *own = picked(build, &keys);
-        own["steps"] = json!(steps);
+        }
     }
-    let whole = Item {
+    work_result(&Item {
         seq: pass.seq,
         delivery: pass.delivery,
         note: pass.note.clone(),
         matched: Some(matched),
-    };
-    cut(work_result(&whole), PASSED)
+    })
 }
 
 /// `branch` is the remote branch that has `head`. A first Ready has no pull request. The
@@ -993,6 +964,20 @@ mod tests {
             assert!(text.contains(&part), "{part}: {text}");
         }
         assert!(!text.contains("private"), "{text}");
+
+        // A row that the record lacks stays, and a long build hides nothing of the run.
+        let mut long = pass.matched.clone().unwrap();
+        let rows = long["result"]["build"]["steps"].as_array_mut().unwrap();
+        rows.extend((0..2000).map(|n| json!({"name":format!("step-{n}"),"status":"pass"})));
+        let long = Item {
+            seq: 1,
+            delivery: 1,
+            note: pass.note.clone(),
+            matched: Some(long),
+        };
+        let text = passed(&long, &build);
+        assert!(text.contains("- step-1999 pass\n"));
+        assert!(text.contains("Test run run-1 (pass)") && text.contains("- unit pass, 12.3 s"));
 
         // Of another build nothing is taken, and without a record the bridge's match stands.
         let mut other = build.clone();

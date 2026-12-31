@@ -96,7 +96,7 @@ the host, or cannot be read, the host file's holds. `roles health` shows the hos
 | `merge_main` | `true` | `true`, `false` | whether the role brings the task's branch up to date with `main` |
 | `bundle_least` | `4` | 2 to 50, at most `bundle_most` | the smallest usual size of a bundle, in issues |
 | `bundle_most` | `8` | 2 to 50 | the largest size of a bundle, in issues |
-| `comment_bytes` | `65536` | 1024 to 8388608 | the bytes of a task's comments that one prompt has at most, and of the reviews that a saved session is shown |
+| `comment_bytes` | `65536` | 1024 to 8388608 | the bytes of a task's comments that one prompt has at most, and so of its reviews, and of their findings |
 | `since_bytes` | `32768` | 1024 to 1048576 | the bytes that the deputy's prompt has at most of what was done since its last turn |
 | `run_poll_ms` | `50` | 10 to 1000 | the milliseconds between two looks at whether a run that outlived its role is gone |
 | `git_busy_tries` | `200` | 1 to 10000 | how often a Git program that another process has open for writing is started |
@@ -380,8 +380,9 @@ without one.
 The turn that a pass starts runs no model, so it keeps the record of the run in
 the journal (`passed`, #7200): head, tree, base, the run and the build with their
 hosts, each step with its result and wall time, and why a step was skipped. The
-times of the build's steps are from `doc.builder.build.<id>`. If that cannot be
-read or is of another build, they are left out. Each later prompt of the author at
+times of the build and its steps are from `doc.builder.build.<id>`, and all else is
+from the note and the bridge's match. If that document cannot be read or is of
+another build, they are left out. Nothing is cut. Each later prompt of the author at
 that head shows the record, so a send-back for missing evidence can be answered.
 It is as it was at the pass: a run that was replaced since is still in it.
 
@@ -683,12 +684,20 @@ comment that a prompt showed the session. It is written after a run that ended w
 and removed before a new session. Where it has nothing of the session, all the
 comments are shown, and the prompt says so. Over `comment_bytes` the newest that fit
 are kept (#4107). The prompt then says how many are left out and names the
-newest ten of those. Where the run has a relay, `hgl-ai issues show` reads them
-(#5160). The next turn of the session has them again, as far as they fit then.
-A saved session gets the reviews of the pull request in the same way (#7200), after
-the comments and with a `comment_bytes` of their own: a text posted on the forge
-as a review is no comment in `doc.state.thread`. That record does not say which
-comment is on the pull request, so the prompt says that some are.
+newest ten of those. The next turn of the session has them again, as far as they
+fit then.
+
+The reviews of the pull request and their findings are shown in the same way to a
+new session and a saved one (#7200): a text posted on the forge as a review is no
+comment in `doc.state.thread`. Each of the three kinds has a `comment_bytes` of its
+own, and a finding is apart from its review, so long findings hide no review. The
+thread does not say which comment is on the pull request, so the prompt says that
+some are.
+
+`hgl-ai roles text NAME` prints one of these texts whole, by the name that the
+prompt gives it: `comment-ID`, `review-ID` or `finding-ID`. Without a name it lists
+them all. It reads the thread that the turn was started with, so it needs no relay.
+`hgl-ai issues show` (#5160) has the comments as they are now, and no review.
 
 Triage's rule on bundles is `skills/triage.md` (#4061), from ROLE-28 of
 `docs/roles.md` at `8d2e0a130`. `relay::commands` gives it to the role triage
