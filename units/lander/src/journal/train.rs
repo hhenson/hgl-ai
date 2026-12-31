@@ -791,6 +791,7 @@ impl Journal {
         );
         let mut kept = self.kept.clone();
         let mut next = gate.clone();
+        next.sent = None;
         match decision {
             Ok(search) => next.search = Some(search),
             Err((ask, body, aside)) => {

@@ -13,7 +13,18 @@ the same `main`, passed. For the first member that is its own build.
 - **One member goes back for each search**, with `build_failed`: the failed step, what the
   record of the build or test says of it, and the earlier changes, with which alone the same
   passes. If the fault takes two changes together, it is the later one.
-- **Nothing lands from a probe.** What is left always gets a whole gate at its own tip.
+- **A member that leaves ends the search** (#7313), by a drop, a new head, a hold or another
+  line that fails. The probe is stopped, and neither its end nor the builder's reply is
+  waited for: the rest gets its gate in the same round. Where nobody is left the search ends
+  too. A line that is only missing can be back at the next look, so that waits for the
+  probe. The probe is kept where it is also the next step of the rest: all members up to the
+  red tip are still there and the search goes on, or the probe's own stack is all that is
+  left and its build counts for the whole gate. A member that joins changes no search, and a
+  gate that is no search is still waited for.
+- **Nothing lands from a probe alone.** What is left needs the proof of each unit and platform
+  of its whole gate, at its own tip. A kept probe of that same tip is the proof for the unit
+  and platform that it built, and the others are asked for. The same tree at another commit
+  is none, as Forge takes only a gate of the exact tip.
 - **Once for each Ready.** `doc.lander.aside.<repo>.<pr>.<visit digest>` follows from the
   decision in the dispatch document, which the lease fences. It is written before the refusal
   is stated, with the place in EVT, also where that ask is dropped before. A later one is
