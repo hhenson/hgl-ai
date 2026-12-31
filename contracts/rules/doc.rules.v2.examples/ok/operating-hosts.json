@@ -1,0 +1,113 @@
+{
+  "builder": {
+    "waits": {
+      "build-a": {
+        "ready_placement": true,
+        "ready_mode": {
+          "demo": "merged"
+        },
+        "build_limit": 0,
+        "alive_every": 1800,
+        "alive_for": 3600,
+        "remote_grace": 6,
+        "cap_grace": 21
+      }
+    },
+    "peer_slots": {
+      "build-a": {
+        "build-b": 2
+      }
+    },
+    "probe_ms": {
+      "build-a": 50
+    }
+  },
+  "tester": {
+    "step_poll_ms": {
+      "test-a": 100,
+      "test-b": 60000
+    },
+    "scratch_memory_gib": {
+      "test-a": 0,
+      "test-b": 4
+    },
+    "scratch_free_gib": {
+      "test-b": 2
+    },
+    "cpu_weight": {
+      "test-a": 100
+    },
+    "failed_line_bytes": {
+      "test-a": 40
+    }
+  },
+  "cap": {
+    "author_cpu_weight": {
+      "build-a": 1,
+      "build-b": 10000
+    },
+    "author_weight_recheck": {
+      "build-a": 10
+    },
+    "census_limit": {
+      "build-b": 0
+    }
+  },
+  "roles": {
+    "turn_gib": {
+      "build-a": 16
+    },
+    "merge_main": {
+      "build-a": false
+    }
+  },
+  "bridge": {
+    "load_every_s": {
+      "build-a": 1
+    }
+  },
+  "tree": {
+    "stale_after": {
+      "build-a": 3600
+    }
+  },
+  "seat_agy": {
+    "max_line": {
+      "build-a": 65536
+    }
+  },
+  "seat_claude": {
+    "renew_before": {
+      "build-b": 1800
+    }
+  },
+  "seat_codex": {
+    "keep_transcripts": {
+      "build-b": 0
+    }
+  },
+  "deploy": {
+    "windows": {
+      "build-c": {
+        "ask_seconds": 60
+      }
+    },
+    "limits": {
+      "warn": 0.8,
+      "pressure": 0.9,
+      "retire": 0.7,
+      "rest": 0.6
+    }
+  },
+  "install": {
+    "client": {
+      "build-a": {
+        "pair": {
+          "wait_seconds": 120
+        },
+        "store_warn_percent": 60,
+        "store_fail_percent": 85
+      }
+    }
+  }
+}
