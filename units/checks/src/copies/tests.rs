@@ -36,7 +36,7 @@ fn a_copy_names_both_places_and_the_function() {
     assert_eq!((file.as_str(), *line, *advisory), (B, 2, false));
     assert!(
         message.starts_with(
-            "12 lines, 2 to 13 (`decide`), also stand at units/tree/src/a.rs:2 to 13 (`judge`)"
+            "12 lines of Rust, 2 to 13 (`decide`), also stand at units/tree/src/a.rs:2 to 13 (`judge`)"
         ),
         "{message}"
     );
@@ -76,7 +76,10 @@ fn spacing_comments_imports_attributes_and_brackets_do_not_hide_a_copy() {
     new.push('}');
     let found = found(&[(A, &old)], &[(A, &old), (B, &new)]);
     assert_eq!(found.len(), 1, "{found:?}");
-    assert!(found[0].3.starts_with("10 lines, 2 to "), "{found:?}");
+    assert!(
+        found[0].3.starts_with("10 lines of Rust, 2 to "),
+        "{found:?}"
+    );
     // They are no lines of a run either.
     let imports: String = (0..12)
         .map(|n| format!("use std::{{\n    a{n},\n}};\n// {n}\n#[a{n}]\n}}\n\n"))
@@ -231,7 +234,7 @@ fn whole_parts_that_are_put_together_are_moved_and_cut_ones_are_not() {
     let base = [(A, whole.as_str()), (B, &parts)];
     let told = found(&base, &[(A, &whole), (C, &whole)]);
     assert_eq!(told.len(), 1, "{told:?}");
-    assert!(told[0].3.starts_with("11 lines"), "{told:?}");
+    assert!(told[0].3.starts_with("11 lines of Rust"), "{told:?}");
 }
 
 #[test]

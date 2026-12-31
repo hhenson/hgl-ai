@@ -4,7 +4,7 @@
 //! Only lines that say something count (`lines.rs`): no blank line, comment, `use`,
 //! attribute or lone bracket, and spacing is left out. A run is new where each of its lines
 //! is added (`kept.rs`). It is moved where text that the change takes away gives all of it
-//! (`pieces.rs`). The rule reads Rust, as the count of hgl-ai#5724 does for this repository.
+//! (`pieces.rs`). The rule reads Rust alone; scripts are hgl-ai#7251.
 
 mod kept;
 mod lines;
@@ -598,7 +598,7 @@ impl Tree {
             }
         };
         let lines = copy.lines;
-        let message = format!("{lines} lines, {here}, also stand at {of}:{there}. {what}");
+        let message = format!("{lines} lines of Rust, {here}, also stand at {of}:{there}. {what}");
         let finding = Finding::new(RULE, path, message).at(first);
         if copy.weight == Weight::Fails {
             finding
