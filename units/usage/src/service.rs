@@ -56,7 +56,8 @@ enum RewriteJournal {
     },
 }
 
-/// Single-writer usage service over `hgl_ai_kit::Hub`.
+/// The usage service over `hgl_ai_kit::Hub`. One instance does one thing at a time; what
+/// another one writes meanwhile is met by revision (hgl-ai#7296).
 pub struct UsageService {
     write_lock: Mutex<()>,
     /// How many days `doc.usage.seat` shows.
@@ -206,6 +207,12 @@ impl UsageService {
         self.settle_pending(hub, Some(&name)).await?;
         let (outcome, written_record) = loop {
             let current = store::load_record(hub, &name).await?;
+            // Another instance can have made a rewrite since and stopped before its journal
+            // says so. This reading may end its hold, the only other sign that it was made
+            // (hgl-ai#7296).
+            if current.as_ref().is_some_and(|(r, _)| r.operator.is_some()) {
+                self.settle_pending(hub, Some(&name)).await?;
+            }
             let forgotten = store::read_forgotten_for(hub, &reading.account).await?;
             let is_prev_forgotten = current
                 .as_ref()
@@ -255,7 +262,7 @@ impl UsageService {
         };
         // Held to the event's end, so that no older figure is stated after a newer one.
         let _guard = self.write_lock.lock().await;
-        match task::count(hub, &task, &change).await {
+        match task::count(hub, &task, &change, &msg.env.id).await {
             Ok(Ok(())) => Handled::Done,
             Ok(Err(why)) => Handled::Refused(why),
             Err(e) => Handled::Stuck(format!("{e:#}")),

@@ -643,6 +643,44 @@ if [ "$1" = builder ]; then checks change; fi
         Ok(settings)
     }
 
+    // One rename with the file system's own times. The text is an hour older than the file's last
+    // change, so its age alone would call this agent up to date. The unit case has the start
+    // between the two (`a_program_waits_for_an_agent_that_has_not_read_its_settings`).
+    #[test]
+    fn a_renamed_settings_file_counts_from_its_change_and_not_from_its_text() -> Result<()> {
+        use crate::pair::times;
+        let dir = OwnedDir::new("rename")?;
+        let host = shared_host(&dir)?;
+        let services = host.base.join("services");
+        files::directory(&services, true)?;
+        let path = services.join("deploy-agent.toml");
+        host.managed.write(&path, "", None)?;
+        let asked = |since: std::time::SystemTime| {
+            let since = hgl_ai_kit::clock::Time::from(since);
+            let since = since.format("%a %Y-%m-%d %H:%M:%S%.6f UTC").to_string();
+            let control = move |args: &[&str]| {
+                let start = args.contains(&"ExecMainStartTimestamp");
+                Ok(if start { since.as_str() } else { "active" }.to_owned())
+            };
+            host.agent_knows_its_units(control, times)
+        };
+        let draft = services.join("draft");
+        host.managed.write(&draft, "# new\n", None)?;
+        let [text, _] = times(&draft)?;
+        let text = text - std::time::Duration::from_secs(3600);
+        File::options()
+            .write(true)
+            .open(&draft)?
+            .set_modified(text)?;
+        let [_, before] = times(&draft)?;
+        fs::rename(&draft, &path)?;
+        let [kept, named] = times(&path)?;
+        assert!(kept == text && named >= before);
+        let why = asked(before).unwrap_err().to_string();
+        assert!(why.contains("since before its settings changed"), "{why}");
+        asked(named + std::time::Duration::from_millis(15))
+    }
+
     #[test]
     fn linux_tester_launcher_omits_macos_ramdisk_commands() -> Result<()> {
         let dir = OwnedDir::new("linux-scratch")?;
