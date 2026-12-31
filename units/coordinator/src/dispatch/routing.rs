@@ -35,6 +35,7 @@ mod quota;
 mod report;
 mod rerun;
 mod sendback;
+pub(super) mod tested;
 mod train;
 mod unbuilt;
 mod unserved;
@@ -2219,7 +2220,9 @@ impl Handling<'_> {
                 if let Some(i) = &mut want
                     && i.action == "review"
                 {
-                    i.words = Some(dispute::words(hub, said_at, &i.head, &tuning).await?);
+                    let words = dispute::words(hub, said_at, &i.head, &tuning).await?;
+                    let record = tested::record(hub, &j.row.tested, &i.head).await?;
+                    i.words = Some(words + &record);
                 }
                 if let Some(i) = &mut want
                     && i.action == "signoff"

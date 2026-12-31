@@ -1200,6 +1200,21 @@ masked, quoted and cut at `sendback_evidence_bytes`. If EVT no longer has it,
 the note says so. The text does not make a request new: a second Ready at a head
 under review asks for no second review.
 
+The record of the passing Ready run follows (#7199, `routing/tested.rs`). It is the
+coordinator's, not the author's, and says so:
+
+- `evt.tester.verdict` of a passing Ready release run of a worker is kept in the task's
+  row by its EVT place, the newest four. It moves nothing: the Ready does.
+- The request takes the newest at its head: head, tree, base, run and build with their
+  hosts, each test and build step with its result and wall time, the skipped steps by
+  their reason, and the counts of the cases. The steps of the build come from
+  `doc.builder.build.<id>`. A verdict that EVT no longer has is read from
+  `doc.tester.run.<id>`, and a run that a `fresh` replaced does not count.
+- It has at most 4 KiB as JSON. The last line counts the steps that are left out.
+- With no such run, as after an override or by a rule without tests, it says that.
+- The verdict has no names of passed cases and no number for each step, so neither
+  has the record. A sign-off request and the review of a landed head have no record.
+
 ### An architect's objection
 
 An `evt.roles.blocked` of an architect that names the current head is an objection

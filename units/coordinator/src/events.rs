@@ -62,6 +62,24 @@ impl NotRun {
     }
 }
 
+/// A passing release run of a worker's Ready build, by the tester's verdict.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Tested {
+    pub run: String,
+    pub head: String,
+    /// The verdict's EVT place.
+    pub seq: u64,
+    /// The EVT that `seq` is of, once dispatch has read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<Origin>,
+}
+
+impl Tested {
+    pub fn at(&self) -> At {
+        At::of(self.seq, self.origin)
+    }
+}
+
 /// The designer's word on one step of this unit (#2693): done, or blocked.
 pub(crate) struct Said {
     pub id: String,
@@ -172,6 +190,8 @@ pub(crate) enum Fact {
     Withheld(Option<Task>, Box<crate::proof::Withheld>),
     // A worker's own build or test run was not run.
     NotRun(Box<NotRun>),
+    /// The release tests of a worker's Ready build passed.
+    Tested(Task, Tested),
     /// The designer's answer to a contract read.
     Said(Task, Box<Said>),
     WriterConflict(Task),
@@ -216,7 +236,8 @@ impl Fact {
             | Self::StepAgain(t)
             | Self::BindAgain(t)
             | Self::Answered(t)
-            | Self::Asked(t) => Some(t),
+            | Self::Asked(t)
+            | Self::Tested(t, _) => Some(t),
             Self::Receipt(t, _) => Some(t),
             Self::Said(t, _) => Some(t),
             Self::Withheld(t, _) => t.as_ref(),
@@ -773,6 +794,41 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
                 ready: !test && b["purpose"] == "ready",
                 reason: text("reason").unwrap_or_default(),
             })))
+        }
+        ("evt.tester.verdict", v @ (1 | 2)) => {
+            let sender = m.env.sender.strip_prefix("tester");
+            ensure!(
+                sender.is_some_and(
+                    |rest| rest.is_empty() || rest.strip_prefix('.').is_some_and(is_host)
+                ) && crate::schema::accepts(&format!("evt.tester.verdict.v{v}"), b),
+                "invalid verdict"
+            );
+            // Only what a worker's Ready rests on. A gate names no worker.
+            if b["purpose"] != "ready"
+                || b["status"] != "pass"
+                || b["notify_parts"]["kind"] != "worker"
+            {
+                return Ok(Fact::Other);
+            }
+            let worker: Worker = serde_json::from_value(b["notify_parts"].clone())?;
+            let a = about()?;
+            let t = task(a.issue)?;
+            let head = b["head"].as_str().filter(|h| commit(h));
+            ensure!(
+                t == worker.task && b["repo"] == t.repo.as_str(),
+                "verdict for another task"
+            );
+            ensure!(
+                a.head.is_none() || a.head.as_deref() == head,
+                "verdict for another head"
+            );
+            let run = Tested {
+                run: b["id"].as_str().context("missing id")?.to_owned(),
+                head: head.context("missing head")?.to_owned(),
+                seq: m.place.seq,
+                origin: None,
+            };
+            Ok(Fact::Tested(t, run))
         }
         ("evt.roles.done", 2) => {
             ensure!(

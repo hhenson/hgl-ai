@@ -90,7 +90,7 @@ async fn publish_pending(
 
 /// What others say of a task. The rules, the readings of accounts and the
 /// coordinator's own decisions are of none.
-const TASK_EVENTS: [&str; 16] = [
+const TASK_EVENTS: [&str; 17] = [
     "evt.forge.issue",
     "evt.roles.ready",
     "evt.roles.receipt",
@@ -101,6 +101,7 @@ const TASK_EVENTS: [&str; 16] = [
     "evt.lander.override",
     "evt.builder.not_run",
     "evt.tester.not_run",
+    "evt.tester.verdict",
     "evt.forge.pr",
     "evt.forge.refused",
     "evt.bridge.turn",
@@ -340,6 +341,10 @@ struct Row {
     // Workers' builds and test runs that were not run, by the first ask.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     reruns: Vec<routing::Rerun>,
+    // The newest passing runs of the author's Ready builds, for the review
+    // request (#7199).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tested: Vec<crate::events::Tested>,
     // The implementor's turn ran out of allowance or failed, until its request
     // is out again or another turn starts (#4135, #3645).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -494,6 +499,7 @@ impl Row {
             unassigned: None,
             reports: Vec::new(),
             reruns: Vec::new(),
+            tested: Vec::new(),
             spent: None,
             unjudged: Vec::new(),
             failures: BTreeMap::new(),
@@ -2771,6 +2777,7 @@ impl Handling<'_> {
             Fact::Withheld(_, said) => Some(&mut said.origin),
             Fact::Pull(o) => Some(&mut o.origin),
             Fact::Said(_, said) => Some(&mut said.origin),
+            Fact::Tested(_, run) => Some(&mut run.origin),
             _ => None,
         };
         if let Some(origin) = origin {
@@ -3053,9 +3060,14 @@ impl Handling<'_> {
         let opened = matches!(fact, Fact::Reopened(_));
         let answered = matches!(fact, Fact::Done(..));
         let receipt = matches!(fact, Fact::Receipt(..));
+        let tested = matches!(fact, Fact::Tested(..));
         let result = Box::pin(self.fold(hub, m, fact, task.clone(), staged)).await?;
         // Any event of the task can finish the reading of a new lifetime.
         let (ended, began) = self.ended_or_began(hub, &task, m.place.seq).await?;
+        // It is only kept: the Ready that follows is what moves the task.
+        if tested && !ended && !began {
+            return Ok(result);
+        }
         // The bridge wrote a bind that had no answer.
         if let Some(seat) = &seat
             && !began
@@ -3498,6 +3510,12 @@ impl Handling<'_> {
             Fact::NotRun(work) => {
                 Box::pin(self.not_run(hub, row, at, *work)).await?;
                 false
+            }
+            Fact::Tested(_, run) => {
+                if routing::tested::keep(&mut row.tested, run) {
+                    journal.save(hub, revision).await?;
+                }
+                return Ok(Handled::Done);
             }
             Fact::Said(_, said) => {
                 row.routing.said(*said, tuning.escalation_bytes);
