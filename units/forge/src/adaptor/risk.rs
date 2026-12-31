@@ -4,7 +4,7 @@
 //! that makes every attempt: it writes `refreshing`, reads the forge, and commits
 //! what it read at that revision. A document is current only after that second write.
 use super::{ForgejoForge, Ingress, figures::Source, read::pause, read::transient_lookup, ready};
-use crate::{MAX_JSON, invalid};
+use crate::MAX_JSON;
 use chrono::SecondsFormat;
 pub(super) use evidence::closes;
 use evidence::{Evidence, IssueRef, Seen, Visit};
@@ -36,18 +36,19 @@ type Target = (String, u64);
 
 /// Every issue and pull request that a risk document watches, by the full names
 /// of their repositories. The receiver reads the same ones (#7131).
+#[cfg(target_os = "linux")]
 pub(crate) fn watched(doc: &Value) -> impl Iterator<Item = Target> {
     let known = memory::known(doc).into_iter();
     known.map(|issue| (issue.full_repo, issue.number))
 }
 
-const UNACCOUNTED: &str =
-    "the history does not account for this subject's first label in seen when whole";
+const UNACCOUNTED: &str = "the history does not account for this subject's first label in seen";
 
 /// The writer puts the unexplained label first among its subject's rows.
 /// Only a committed read has that order. A webhook can rewrite it afterwards.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn missing_label(doc: &Value) -> Option<String> {
-    if doc["state"] != "read" || doc["seen"]["whole"] != true {
+    if doc["state"] != "read" {
         return None;
     }
     let subject = doc["read"]["subjects"]
@@ -266,7 +267,15 @@ pub(super) struct Fence<'a> {
 impl Fence<'_> {
     async fn write(&self, hub: &dyn Hub, sighting: &Sighting) -> Result<(), HubError> {
         for target in &self.targets {
-            keep(hub, self.queue.kind, target, sighting, Some(self.cause)).await?;
+            keep(
+                hub,
+                self.queue.kind,
+                target,
+                sighting,
+                Some(self.cause),
+                None,
+            )
+            .await?;
         }
         Ok(())
     }
@@ -916,14 +925,12 @@ pub(super) fn see(doc: &mut Value, who: &Value, label: &str) {
         who["full_repo"].as_str().unwrap(),
         who["number"].as_u64().unwrap(),
     );
-    Sighting::shown(&who, &[json!(label)]).write(doc);
+    Sighting::shown(&who, &[json!(label)]).write(doc, false);
 }
 
 /// Before the first event is published: which issues each document has.
 pub(super) async fn load(ingress: &Ingress) -> crate::Result<()> {
-    let hub = ingress.hub.as_ref();
-    let unread = |_| invalid("could not read the retained documents");
-    for (full, pr, issue) in ready::bindings(hub).await? {
+    for (full, pr, issue) in ready::indexed(ingress).await? {
         // Another owner's repository can have the same bare name.
         if let Some(repo) = ingress.repos.get(&full.to_ascii_lowercase()) {
             for queue in ingress.docs.all() {
@@ -933,8 +940,8 @@ pub(super) async fn load(ingress: &Ingress) -> crate::Result<()> {
         }
     }
     for queue in ingress.docs.all() {
-        for key in hub.doc_keys(queue.kind.prefix()).await.map_err(unread)? {
-            let Some(doc) = hub.doc_get(&key).await.map_err(unread)? else {
+        for key in ingress.list(queue.kind.prefix()).await? {
+            let Some(doc) = ingress.get(&key).await? else {
                 continue;
             };
             // Also one of a repository that is no longer configured: it must not
@@ -953,8 +960,8 @@ pub(super) async fn load(ingress: &Ingress) -> crate::Result<()> {
 /// Before the first request is answered: no document from before the stop is
 /// current any more. The worker then makes the attempts.
 pub(super) async fn start(ingress: &Ingress) -> crate::Result<()> {
-    let hub = ingress.hub.as_ref();
-    let unread = |_| invalid("could not begin the refreshes");
+    let hub = &super::later::ServiceHub::startup(ingress);
+    let unread = |_| hub.failure("could not begin the refreshes");
     let causes = BTreeSet::from([Cause::Start]);
     for queue in ingress.docs.all() {
         let targets = {
@@ -1106,7 +1113,16 @@ async fn attempt(ingress: &Ingress, queue: &Queue, target: &Target, taken: &mut 
     if sighting.is_empty() {
         return outcome;
     }
-    while let Err(e) = keep(hub, queue.kind, target, &sighting, None).await {
+    while let Err(e) = keep(
+        hub,
+        queue.kind,
+        target,
+        &sighting,
+        None,
+        Some(begun.revision),
+    )
+    .await
+    {
         if !transient_lookup(&e) {
             return Outcome::Failed(HUB);
         }
@@ -1193,6 +1209,7 @@ async fn keep(
     target: &Target,
     sighting: &Sighting,
     cause: Option<Cause>,
+    began: Option<Revision>,
 ) -> Result<(), HubError> {
     let name = kind.name(target)?;
     loop {
@@ -1207,7 +1224,10 @@ async fn keep(
             value["refreshing"] = refresh(hub, &causes).await?;
             value["state"] = json!("refreshing");
         }
-        sighting.write(&mut value);
+        // Recheck after every conflict. A webhook may have added the
+        // same label without an order since the attempt began.
+        let unchanged = doc.as_ref().is_some_and(|d| Some(d.revision) == began);
+        sighting.write(&mut value, unchanged);
         let written = match doc {
             Some(doc) if doc.value == value => return Ok(()),
             Some(doc) => hub.doc_update(&name, value, doc.revision).await,

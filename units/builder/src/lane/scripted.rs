@@ -260,6 +260,7 @@ impl Executor for Script {
         let recipe = crate::unit::path(unit, "recipe.toml");
         let recipe_suffix = format!(":{recipe}");
         let head_recipe = format!("HEAD:{recipe}");
+        let head_pack = format!("HEAD:{}", crate::unit::path(unit, "pack.sh"));
         let unit_tree = format!("040000 tree {unit}\t{dir}");
         let change = format!("A\0{}\0", self.changed_path());
         let train = *self.train.lock().unwrap();
@@ -277,7 +278,7 @@ impl Executor for Script {
         const FIRST_MERGE: &str = "1111111111111111111111111111111111111111";
         const ONE: &str = "2222222222222222222222222222222222222222";
         const TWO: &str = "3333333333333333333333333333333333333333";
-        let tests;
+        let file;
         let text = match args {
             [
                 "--no-replace-objects",
@@ -428,10 +429,10 @@ impl Executor for Script {
             ["cat-file", "blob", RECIPE] => &self.recipe,
             ["show", path] if *path == head_recipe && changed => merged_recipe.as_deref().unwrap(),
             ["show", path] if *path == head_recipe => &self.recipe,
-            ["show", "HEAD:tests.toml"] => {
-                tests = fs::read_to_string(Path::new(src).join("tests.toml"))
+            ["show", path] if *path == "HEAD:tests.toml" || *path == head_pack => {
+                file = fs::read_to_string(Path::new(src).join(path.trim_start_matches("HEAD:")))
                     .map_err(|error| HostError::Failed(error.to_string()))?;
-                &tests
+                &file
             }
             ["--literal-pathspecs", "ls-tree", _, "--", path] if *path == dir => &unit_tree,
             ["--no-replace-objects", "diff-tree", ..] => &change,

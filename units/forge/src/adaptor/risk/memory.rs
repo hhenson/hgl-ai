@@ -462,17 +462,19 @@ impl Memory {
             whole => whole,
         };
         rows.write(value, whole, most);
-        // The fixed reason identifies the first label of this subject.
-        // Keep other subjects in their original order.
-        if let Some((who, label)) = &self.missing
-            && let Some(labels) = value["seen"]["labels"].as_array_mut()
-        {
+        let Some((who, label)) = &self.missing else {
+            return;
+        };
+        // Only the presence of this particular row matters. Other rows
+        // may have been left out, even on a much earlier write.
+        if let Some(labels) = value["seen"]["labels"].as_array_mut() {
             let mut own = labels
                 .iter()
                 .enumerate()
                 .filter(|(_, r)| r["full_repo"] == who.full_repo && r["number"] == who.number)
-                .map(|(at, _)| at);
-            if let Some(first) = own.next()
+                .map(|(at, _)| at)
+                .peekable();
+            if let Some(&first) = own.peek()
                 && let Some(at) = own.find(|&at| {
                     labels[at]["label"]
                         .as_str()
@@ -480,7 +482,19 @@ impl Memory {
                 })
             {
                 labels.swap(first, at);
+                return;
             }
+        }
+        // The row itself did not fit. Never point at a different label.
+        if let Some(subject) = value["read"]["subjects"]
+            .as_array_mut()
+            .and_then(|subjects| {
+                subjects
+                    .iter_mut()
+                    .find(|s| s["transitions"]["reason"] == super::UNACCOUNTED)
+            })
+        {
+            subject["transitions"]["reason"] = json!("the unexplained label did not fit in seen");
         }
     }
 
@@ -511,7 +525,7 @@ impl Sighting {
         self.0.of.is_empty() && self.0.last.is_empty()
     }
 
-    pub fn write(&self, value: &mut Value) {
+    pub fn write(&self, value: &mut Value, unchanged: bool) {
         let mut all = Rows::read(&value["seen"]);
         for (who, names) in &self.0.names {
             for name in names {
@@ -522,9 +536,36 @@ impl Sighting {
             all.reached(who, *last);
         }
         for (key, row) in &self.0.of {
+            // This attempt already merged the row at begin. Reapplying
+            // its unordered copy would erase the order we just learned.
+            if unchanged {
+                all.of.remove(key);
+            }
             all.merge(key.clone(), row.clone());
         }
         let whole = whole(&value["seen"]);
         all.write(value, whole, LIMIT);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_concurrent_sighting_keeps_its_unknown_order_on_retry() {
+        let who = IssueRef::new("owner/demo", 40);
+        let mut doc = json!({});
+        let event = Sighting::shown(&who, &[json!("tier-2")]);
+        event.write(&mut doc, false);
+        let mut memory = Memory::of(&doc);
+        memory.see(&who, "tier-2");
+        memory.removed_between(&who, "tier-2", 243259);
+        memory.place(&who, 243259);
+        let retry = memory.unread();
+        event.write(&mut doc, false);
+        retry.write(&mut doc, false);
+        assert!(doc["seen"]["labels"][0].get("from").is_none());
+        assert_eq!(doc["seen"]["timelines"][0]["last"], 243259);
     }
 }

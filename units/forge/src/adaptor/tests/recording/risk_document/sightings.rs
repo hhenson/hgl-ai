@@ -345,6 +345,19 @@ async fn only_a_new_removal_between_name_reads_accounts_for_the_sighting() {
 async fn the_pr_retry_keeps_the_order_when_its_timeline_changed() {
     let rig = Rig::new().await;
     rig.idle().await;
+    // A webhook recorded the label before the attempt took its revision.
+    let mut doc = rig.doc().await.unwrap();
+    risk::see(
+        &mut doc.value,
+        &json!({"full_repo":HERE,"number":40}),
+        "tier-2",
+    );
+    assert_eq!(seen(&doc.value), [(40, "tier-2".into(), None)]);
+    rig.bus
+        .connect(ROLE)
+        .doc_update(DOC, doc.value, doc.revision)
+        .await
+        .unwrap();
     rig.world(|w| {
         w.item(40).labels = vec!["tier-2".into()];
         w.pull["labels"] = json!([{"id":2,"name":"tier-2"}]);
@@ -368,4 +381,65 @@ async fn the_pr_retry_keeps_the_order_when_its_timeline_changed() {
         json!(["tier-3"])
     );
     assert!(seen(&doc).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_owner_removal_seen_in_a_doubtful_read_is_never_new_again() {
+    let rig = Rig::new().await;
+    rig.idle().await;
+    rig.world(|w| {
+        // Only the binding names the task. No closing lookup sees the ID.
+        w.edit("", DATE);
+        w.item(12)
+            .timeline
+            .extend([event(243259, false, "tier-2", DATE, owner()), Value::Null]);
+        w.at("issues/12/timeline?page=0", 2, |w| {
+            w.item(12).timeline.pop();
+        });
+    });
+    let doc = asked(&rig, "doubt").await;
+    assert_eq!(state(&doc, 12), "unknown");
+    assert!(
+        reached(&doc)
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["number"] == 12 && row["last"] == 243259)
+    );
+    rig.world(|w| {
+        w.item(12).labels = vec!["tier-2".into()];
+        w.at("issues/12/labels", 2, |w| w.item(12).labels.clear());
+    });
+    for id in ["changed", "stable"] {
+        let doc = asked(&rig, id).await;
+        assert_eq!(state(&doc, 12), "unknown");
+        assert_eq!(seen(&doc), [(12, "tier-2".into(), Some(243260))]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_earlier_omission_does_not_hide_the_retained_unexplained_label() {
+    let rig = Rig::new().await;
+    rig.idle().await;
+    let mut doc = rig.doc().await.unwrap();
+    doc.value["seen"] = json!({"whole":false,"from":242,"labels":[
+        {"full_repo":HERE,"number":41,"label":"tier-2","from":243260}
+    ]});
+    rig.bus
+        .connect(ROLE)
+        .doc_update(DOC, doc.value, doc.revision)
+        .await
+        .unwrap();
+    rig.world(|w| {
+        w.item(41).timeline.extend([
+            event(243258, true, "tier-3", DATE, dev()),
+            event(243259, false, "tier-2", DATE, owner()),
+        ]);
+        w.item(41).labels = vec!["tier-3".into()];
+    });
+    for id in ["first", "second"] {
+        let doc = asked(&rig, id).await;
+        assert_eq!(doc["seen"]["whole"], false);
+        assert!(risk::missing_label(&doc).unwrap().contains("tier-2"));
+    }
 }

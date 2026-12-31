@@ -713,6 +713,14 @@ async fn subject(
         }
         memory.place(who, last)
     });
+    // Even a doubtful read proves an ID was already visible. It cannot
+    // place sightings, but the next read must not treat that ID as new.
+    if last.is_none()
+        && let Ok((rows, _)) = &read
+        && let Some(id) = rows.iter().filter_map(|r| r["id"].as_u64()).max()
+    {
+        memory.reach(who, id);
+    }
     remember(&history, who, memory);
     for name in now.iter().flatten() {
         memory.see(who, name);
