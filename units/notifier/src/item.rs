@@ -193,7 +193,11 @@ impl Item {
         } else if msg.env.kind == stall::KIND {
             let target = stall::about(msg);
             let on = about(target.as_ref());
-            let link = settings.link(target.as_ref());
+            let mut link = settings.link(target.as_ref());
+            // As in a digest: the tasks and the deputy's message have to fit beside it.
+            if stall::is_told_once(&msg.body) && link.len() > release::LINK_BYTES {
+                link.clear();
+            }
             let max = settings.tuning.title_chars as usize;
             let title = stall::message(&on, &msg.body, repeat, max, &link);
             (title, Priority::Urgent, link)

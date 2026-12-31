@@ -2653,6 +2653,7 @@ async fn a_crossing_stays_told_after_many_others_until_its_record_is_old() {
     let mut fleet = Fleet::new(&[]).await;
     let mut up = fleet.start().await;
     let mut event = v6_example("turns-at-limit");
+    event["body"]["since"] = json!("20261218T000000Z");
     let first = event["body"]["turn"].clone();
     for n in 0..300 {
         let id = format!("crossing-{n}");
@@ -2672,8 +2673,7 @@ async fn a_crossing_stays_told_after_many_others_until_its_record_is_old() {
     up.stop().await;
 
     let hub = fleet.notifier();
-    // `keep_days`, and the 14 days for which the hub holds an event.
-    for (days, kept) in [(43, 300), (2, 0)] {
+    for (days, kept) in [(27, 300), (2, 0)] {
         fleet.after(days * 86_400);
         fleet.start().await.stop().await;
         let told = hub.doc_keys(stall::TOLD_PREFIX).await.unwrap();
@@ -2681,42 +2681,46 @@ async fn a_crossing_stays_told_after_many_others_until_its_record_is_old() {
     }
 }
 
-/// A replay on a late day renews the record, so it still finds it when it is delivered again
-/// after a stop. So does one that came late and was not read before the stop.
+/// A replay is not told, however late it comes and is read. Up to 14 days after the crossing
+/// its record is there for as long as the hub holds the replay. After that it is too late.
 #[tokio::test]
-async fn a_replay_that_is_read_again_after_a_stop_is_not_told() {
-    let mut tuned = settings();
-    tuned.tuning.keep_days = 15;
-    let mut fleet = Fleet::new(&[]).await;
-    fleet.live = Arc::new(Live::fixed(tuned));
+async fn a_replay_that_is_read_after_a_long_stop_is_not_told() {
+    // The days after the crossing on which the replay comes, and on which the unit starts.
+    for (comes, starts, kept) in [(14, 27, 1), (15, 28, 1), (28, 30, 0), (60, 60, 0)] {
+        let mut fleet = Fleet::new(&[]).await;
+        let mut up = fleet.start().await;
+        let mut event = v6_example("turns-at-limit");
+        event["env"]["id"] = json!("first");
+        event["body"]["since"] = json!("20261218T000000Z");
+        fleet.inject_stall(&event);
+        assert!(fleet.attempts.recv().await.is_some());
+        assert_eq!(handled(&mut up, "first").await, Handled::Done);
+        up.stop().await;
+
+        fleet.after(comes * 86_400);
+        event["env"]["id"] = json!("replay");
+        fleet.inject_stall(&event);
+        fleet.after((starts - comes) * 86_400);
+        let mut up = fleet.start().await;
+        assert_eq!(handled(&mut up, "replay").await, Handled::Done);
+        let told = fleet.notifier().doc_keys(stall::TOLD_PREFIX).await.unwrap();
+        assert_eq!(told.len(), kept, "{comes} {starts}");
+        assert_eq!(fleet.item("replay").await, None, "{comes} {starts}");
+        assert!(fleet.attempts.try_recv().is_err());
+        up.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn turns_at_the_limit_since_no_time_are_refused() {
+    let fleet = Fleet::new(&[]).await;
     let mut up = fleet.start().await;
     let mut event = v6_example("turns-at-limit");
+    event["env"]["id"] = json!("no-time");
+    event["body"]["since"] = json!("20261399T000000Z");
     fleet.inject_stall(&event);
-    assert!(fleet.attempts.recv().await.is_some());
-    let first = event["env"]["id"].as_str().unwrap().to_owned();
-    assert_eq!(handled(&mut up, &first).await, Handled::Done);
-
-    let hub = fleet.notifier();
-    let name = hub.doc_keys(stall::TOLD_PREFIX).await.unwrap().remove(0);
-    fleet.after(14 * 86_400);
-    event["env"]["id"] = json!("late-replay");
-    fleet.inject_stall(&event);
-    assert_eq!(handled(&mut up, "late-replay").await, Handled::Done);
-    let record = hub.doc_get(&name).await.unwrap().unwrap().value;
-    assert_eq!(record["at"], "20270101T000000Z");
-    up.stop().await;
-
-    // Not read before the stop, and past `keep_days` of the record at the start.
-    fleet.after(14 * 86_400);
-    event["env"]["id"] = json!("unread-replay");
-    fleet.inject_stall(&event);
-    fleet.after(13 * 86_400);
-    let mut up = fleet.start().await;
-    assert_eq!(handled(&mut up, "unread-replay").await, Handled::Done);
-    for id in ["late-replay", "unread-replay"] {
-        assert_eq!(fleet.item(id).await, None);
-    }
-    assert!(fleet.attempts.try_recv().is_err());
+    let outcome = handled(&mut up, "no-time").await;
+    assert!(matches!(outcome, Handled::Refused(_)), "{outcome:?}");
 }
 
 /// `turns-at-limit` with `count` tasks of the longest repository names, and how each is shown.

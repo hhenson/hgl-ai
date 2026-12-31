@@ -485,25 +485,34 @@ async fn a_retry_at_the_end_of_the_wait_is_not_held_again() {
     assert_eq!(item["said"]["id"], "m-1");
 }
 
-/// However many tasks the event has, the longest message of the deputy goes out above them.
+/// However many tasks the event has, and however long the link would be, the longest message
+/// of the deputy goes out above them.
 #[tokio::test]
 async fn a_long_message_of_the_deputy_fits_above_many_tasks() {
     let row = json!({ "event": stall::KIND, "stage": "instead", "minutes": 10, "per_day": 10 });
-    let mut fleet = Fleet::waking(json!([row]), 5).await;
-    let mut up = fleet.start().await;
-    let (event, _) = with_long_tasks(60);
-    fleet.inject_stall(&event);
-    assert_eq!(handled(&mut up, "tasks-60").await, Handled::Done);
-    fleet.after(300);
-    let note = fleet.noted(1).await[0].env.id.clone();
-    fleet
-        .once("doc.notifier.item.tasks-60", |v| v["wake"] == note)
-        .await;
-    let text = "d".repeat(1500);
-    let body = json!({ "type": "message", "text": text, "note": note });
-    fleet.says(&mut up, "deputy", "m-1", body).await;
-    let sent = fleet.attempts.recv().await.unwrap();
-    assert_eq!(sent.said, Some(text));
-    assert!(sent.title.contains("more, see hgl-ai notifier tasks "));
-    assert!(sent.text().len() + sent.link.len() <= 4000);
+    for (link, shown) in [(30, 30), (1000, 1000), (1001, 0), (3800, 0)] {
+        let mut fleet = Fleet::waking(json!([row]), 5).await;
+        let mut tuned = settings();
+        // The link is the address and a slash.
+        tuned.console_url = Some(format!("{:c<1$}", "https://console.example/", link - 1));
+        fleet.live = Arc::new(Live::fixed(tuned));
+        let mut up = fleet.start().await;
+        let (event, _) = with_long_tasks(60);
+        fleet.inject_stall(&event);
+        assert_eq!(handled(&mut up, "tasks-60").await, Handled::Done);
+        fleet.after(300);
+        let note = fleet.noted(1).await[0].env.id.clone();
+        fleet
+            .once("doc.notifier.item.tasks-60", |v| v["wake"] == note)
+            .await;
+        let text = "d".repeat(1500);
+        let body = json!({ "type": "message", "text": text, "note": note });
+        fleet.says(&mut up, "deputy", "m-1", body).await;
+        let sent = fleet.attempts.recv().await.unwrap();
+        assert_eq!(sent.said, Some(text));
+        assert_eq!(sent.link.len(), shown);
+        assert!(sent.title.contains("more, see hgl-ai notifier tasks "));
+        assert!(sent.text().len() + sent.link.len() <= 4000);
+        up.stop().await;
+    }
 }

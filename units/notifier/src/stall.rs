@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use chrono::Duration;
 use hgl_ai_kit::{
     About, Check, Hub, HubError, Message, Place, Revision, Time,
     adaptor::stamp::sha256_hex,
@@ -29,7 +30,7 @@ pub const RECORD: &str = "doc.notifier.stalls";
 /// Content-addressed exact row-tag sets for stalls whose matching rows exceed `MAX_FIELDS_BYTES`.
 pub const ROWS_PREFIX: &str = "doc.notifier.stall-rows.";
 /// One for each stall that is told once, `{ "key", "at", "tasks" }`, by the digest of its key.
-/// `at` is when an event last named it.
+/// `at` is when it was told.
 pub const TOLD_PREFIX: &str = "doc.notifier.stall-told.";
 /// Days for which the hub holds an event.
 const HUB_DAYS: i64 = 14;
@@ -202,7 +203,7 @@ pub struct Ledger {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Decision {
     /// This exact event id was already committed to the ledger, or its stall is told once
-    /// and the owner has it.
+    /// and the owner has it, or it comes too late to be told.
     Duplicate,
     /// Do not push to the owner (not urgent, or active within its repeat wait).
     Suppress,
@@ -278,7 +279,7 @@ fn push_capped(list: &mut Vec<String>, id: String, limit: usize) {
     }
 }
 
-fn add_wait(at: Time, wait: chrono::Duration) -> Time {
+fn add_wait(at: Time, wait: Duration) -> Time {
     at.checked_add_signed(wait).unwrap_or(at)
 }
 
@@ -469,6 +470,9 @@ pub(crate) fn reader_check(msg: &Message) -> Result<(), &'static str> {
             if tasks.len() != rows("tasks").len() {
                 return Err("a task is named twice");
             }
+            if parse_stamp(text(b, "since")).is_none() {
+                return Err("since is no time");
+            }
         }
         _ => {}
     }
@@ -477,7 +481,7 @@ pub(crate) fn reader_check(msg: &Message) -> Result<(), &'static str> {
 
 /// A count that was reached is no state that lasts: it is told once for its key, and has no
 /// reminder. The watcher reports it again under another key, after it was below the number.
-fn is_told_once(b: &Value) -> bool {
+pub(crate) fn is_told_once(b: &Value) -> bool {
     text(b, "kind") == "turns_at_limit"
 }
 
@@ -485,37 +489,32 @@ fn told_id(key: &str) -> String {
     sha256_hex(key.as_bytes())[..16].to_owned()
 }
 
-/// Whether the stall `key` was told. Each event that finds its record renews it before it is
-/// acknowledged, so the record outlasts that event too.
-async fn was_told(hub: &dyn Hub, key: &str) -> hub::Result<bool> {
-    let name = format!("{TOLD_PREFIX}{}", told_id(key));
-    loop {
-        let Some(mut doc) = hub.doc_get(&name).await? else {
-            return Ok(false);
-        };
-        doc.value["at"] = json!(utc_stamp(hub.clock().now()));
-        match hub.doc_update(&name, doc.value, doc.revision).await {
-            Ok(_) => return Ok(true),
-            Err(HubError::Conflict { .. }) => {}
-            Err(e) => return Err(e),
-        }
-    }
+fn told_name(key: &str) -> String {
+    format!("{TOLD_PREFIX}{}", told_id(key))
+}
+
+/// Whether an event that the hub took at `at` is too late to be told: the hub no longer holds
+/// the end of the turn that it is about. So no event of a crossing is told that comes after
+/// this, and a record has to outlast only those that came before ([`prune_told`]).
+fn is_late(b: &Value, at: Time) -> bool {
+    parse_stamp(text(b, "since")).is_none_or(|since| at - since > Duration::days(HUB_DAYS))
 }
 
 async fn record_told(hub: &dyn Hub, key: &str, body: &Value) -> hub::Result<()> {
-    let name = format!("{TOLD_PREFIX}{}", told_id(key));
-    let at = utc_stamp(hub.clock().now());
-    let value = json!({ "key": key, "at": at, "tasks": body["tasks"] });
-    match hub.doc_create(&name, value).await {
+    let now = hub.clock().now();
+    // Never before `since`, by which `is_late` judges.
+    let at = parse_stamp(text(body, "since")).map_or(now, |since| since.max(now));
+    let value = json!({ "key": key, "at": utc_stamp(at), "tasks": body["tasks"] });
+    match hub.doc_create(&told_name(key), value).await {
         Ok(_) | Err(HubError::Conflict { .. }) => Ok(()),
         Err(e) => Err(e),
     }
 }
 
-/// Delete the records that no event named since `old`, less the days for which the hub holds
-/// an event: one that came before `old` and is not read yet still finds its record.
-pub(crate) async fn prune_told(hub: &dyn Hub, old: Time) -> hub::Result<()> {
-    let old = old - chrono::Duration::days(HUB_DAYS);
+/// Delete the records that no event can need. One that is not late came at most `HUB_DAYS`
+/// after `at`, and the hub holds it for as long again, read or not.
+pub(crate) async fn prune_told(hub: &dyn Hub) -> hub::Result<()> {
+    let old = hub.clock().now() - Duration::days(2 * HUB_DAYS);
     for name in hub.doc_keys(TOLD_PREFIX).await? {
         let Some(doc) = hub.doc_get(&name).await? else {
             continue;
@@ -563,7 +562,9 @@ pub(crate) async fn decide(
 ) -> hub::Result<(Decision, Observation)> {
     let (ledger, _) = load(hub).await?;
     let observation = ledger.observation(msg, urgent);
-    if is_told_once(&msg.body) && was_told(hub, &observation.key).await? {
+    if is_told_once(&msg.body)
+        && (is_late(&msg.body, at) || hub.doc_get(&told_name(&observation.key)).await?.is_some())
+    {
         return Ok((Decision::Duplicate, observation));
     }
     if ledger.seen_events.contains(&msg.env.id) {
@@ -2240,7 +2241,7 @@ mod tests {
         let start: Time = "2026-12-18T00:00:00Z".parse().unwrap();
         let mut ledger = Ledger::default();
         for n in 0..10_i64 {
-            let at = start + chrono::Duration::minutes(n);
+            let at = start + Duration::minutes(n);
             ledger.active.insert(
                 format!("k-{n:02}"),
                 ActiveStall {
@@ -2265,7 +2266,7 @@ mod tests {
                     seen_in_cycle: true,
                     pushed: 1,
                     last_pushed: at,
-                    next_push: at + chrono::Duration::hours(1),
+                    next_push: at + Duration::hours(1),
                 },
             );
         }
