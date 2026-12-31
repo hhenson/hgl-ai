@@ -1,0 +1,57 @@
+//! The unit's own documents as the hub has them, whichever instance of the unit wrote them. While
+//! one instance is exchanged for the next there are two, so what is held in memory never goes by
+//! this one's writes alone.
+
+use hgl_ai_kit::{Held, HeldDocs, Hub, HubError, hub};
+use tokio::sync::OnceCell;
+
+use crate::{gate::PROPOSED, store::THREAD};
+
+/// The documents under one prefix, in one copy for all who read them here.
+pub(crate) struct Kept {
+    prefix: &'static str,
+    held: OnceCell<Held>,
+}
+
+/// The threads' records, and the proposals.
+pub(crate) struct Records {
+    pub threads: Kept,
+    pub proposals: Kept,
+}
+
+impl Default for Records {
+    fn default() -> Self {
+        let of = |prefix| Kept {
+            prefix,
+            held: OnceCell::new(),
+        };
+        Self {
+            threads: of(THREAD),
+            proposals: of(PROPOSED),
+        }
+    }
+}
+
+impl Kept {
+    /// The keys written or deleted since `seen`, which is then what the hub has now.
+    pub async fn news(&self, hub: &dyn Hub, seen: &mut HeldDocs) -> hub::Result<Vec<String>> {
+        let held = self.held.get_or_try_init(|| hub.doc_hold(self.prefix));
+        let key = |name: &String| name.strip_prefix(self.prefix).map(str::to_owned);
+        let now = match held.await?.newest().await {
+            Ok(now) => now,
+            // One that is no JSON hides what else was written, so each is read again.
+            Err(HubError::Invalid(why)) => {
+                tracing::warn!(%why, "every document under {} is read again", self.prefix);
+                let names = hub.doc_keys(self.prefix).await?;
+                return Ok(names.iter().filter_map(key).collect());
+            }
+            Err(e) => return Err(e),
+        };
+        let at = |docs: &HeldDocs, name: &str| docs.get(name).map(|doc| doc.revision);
+        let new = now.keys().filter(|name| at(seen, name) != at(&now, name));
+        let gone = seen.keys().filter(|name| !now.contains_key(*name));
+        let news = new.chain(gone).filter_map(key).collect();
+        *seen = now;
+        Ok(news)
+    }
+}

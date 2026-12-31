@@ -1,7 +1,8 @@
 //! The texts that a search reads, in memory (design/v3/9-chat.md, "Search"): every thread
 //! whole and the lines of the day. They are read at the start. A thread that the unit
-//! writes is read again before the next search ([`Noted`]), and the days, which unit state
-//! writes, are followed by a watch.
+//! writes is read again before the next search ([`Noted`]), also one that another instance of
+//! the unit wrote ([`Index::refresh`]), and the days, which unit state writes, are followed by a
+//! watch.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -15,13 +16,14 @@ use std::{
 use async_trait::async_trait;
 use futures::StreamExt;
 use hgl_ai_kit::{
-    Answer, Check, Clock, Deliveries, Doc, Draft, EventStep, Hub, HubError, Message, Place,
-    Revision, Seat, SendReceipt, Time, hub,
+    Answer, Check, Clock, Deliveries, Doc, Draft, EventStep, Held as HeldSet, HeldDocs, Hub,
+    HubError, Message, Place, Revision, Seat, SendReceipt, Time, hub,
 };
 use serde_json::{Value, json};
 
 use crate::{
     acts::Acts,
+    kept::Records,
     model::{Thread, check_id, day_title, derived, message_id},
     schema,
     settings::Live,
@@ -134,6 +136,8 @@ pub struct Held {
     pub days: BTreeMap<String, Vec<Line>>,
     /// Written since they were read.
     touched: BTreeSet<String>,
+    /// The records as they were at the last [`Index::refresh`].
+    seen: HeldDocs,
     /// The threads and days that cannot be read, with why.
     unread: BTreeMap<String, String>,
     /// Why the days are not followed.
@@ -146,6 +150,7 @@ pub struct Index {
     /// Of this start of the unit: a search does not go on in the next.
     pub boot: String,
     held: Mutex<Held>,
+    records: Arc<Records>,
     /// The cards of the same threads, which are read for themselves.
     pub(crate) acts: Acts,
     /// The days read so far, for a test to wait on.
@@ -157,10 +162,12 @@ impl Index {
         static STARTS: AtomicU64 = AtomicU64::new(0);
         let n = STARTS.fetch_add(1, Ordering::Relaxed);
         let start = format!("{}.{}.{n}", now.timestamp_micros(), std::process::id());
+        let records = Arc::<Records>::default();
         Self {
             boot: derived("start", &start)[..8].to_owned(),
             held: Mutex::default(),
-            acts: Acts::default(),
+            acts: Acts::new(records.clone()),
+            records,
             days: tokio::sync::watch::Sender::new(0),
         }
     }
@@ -177,7 +184,20 @@ impl Index {
         self.catch_up(hub).await
     }
 
-    /// Read again the threads that were written since. One that the hub does not give is
+    /// Read again each thread whose record was written since, by whichever instance of the unit,
+    /// and what [`Self::catch_up`] reads.
+    pub async fn refresh(&self, hub: &dyn Hub) -> store::Result<()> {
+        let mut seen = self.held().seen.clone();
+        let news = self.records.threads.news(hub, &mut seen).await?;
+        {
+            let mut held = self.held();
+            held.touched.extend(news);
+            held.seen = seen;
+        }
+        self.catch_up(hub).await
+    }
+
+    /// Read again the threads that this instance has written since. One that the hub does not give is
     /// read the next time.
     pub async fn catch_up(&self, hub: &dyn Hub) -> store::Result<()> {
         loop {
@@ -472,6 +492,10 @@ impl Hub for Noted<'_> {
 
     async fn doc_watch_all(&self, prefix: &str) -> hub::Result<hgl_ai_kit::Revisions> {
         self.hub.doc_watch_all(prefix).await
+    }
+
+    async fn doc_hold(&self, prefix: &str) -> hub::Result<HeldSet> {
+        self.hub.doc_hold(prefix).await
     }
 
     async fn doc_keys(&self, prefix: &str) -> hub::Result<Vec<String>> {

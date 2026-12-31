@@ -11,8 +11,8 @@ use std::{
 
 use async_trait::async_trait;
 use hgl_ai_kit::{
-    Changed, Check, Ctx, Handled, Hub, HubError, Message, Override, Reply, Running, Service, Unit,
-    WayOutcome, clock::utc_stamp, hub,
+    Changed, Check, Ctx, Handled, Hub, HubError, Message, Override, Reply, Running, Service, Time,
+    Unit, WayOutcome, clock::utc_stamp, hub,
 };
 use serde_json::{Value, json};
 
@@ -64,6 +64,7 @@ struct Owner {
     _days: Following,
     _acts: Following,
     _cards: Following,
+    _left: Following,
 }
 
 /// The reply to what is recorded.
@@ -91,8 +92,27 @@ fn stuck(id: &str, e: &HubError) -> Handled {
     })
 }
 
+/// Go on, every `act_wait_seconds` from `at`, with what another instance of the unit left as it
+/// ended: an input that it had taken off the hub, an act on its way, a count of the cards. Each step
+/// is done once, so it does no harm where that one is still at it.
+async fn take_over(hub: &dyn Hub, live: &Live, index: &Arc<Index>, work: &Work, mut at: Time) {
+    let hub = &Noted { hub, index };
+    let clock = hub.clock();
+    loop {
+        clock.until(at).await;
+        let tuning = live.refresh();
+        let done = store::resume(hub, &tuning.limits(), live.console().as_deref()).await;
+        if let Err(e) = done {
+            tracing::warn!("an input is not finished: {e}");
+        }
+        work.wake();
+        index.acts.wake();
+        at = clock.now() + tuning.act_wait();
+    }
+}
+
 /// A task beside the service: the one that follows the lines of the day, the one that
-/// sends the acts, and the one that counts their cards.
+/// sends the acts, the one that counts their cards, and the one that takes over what is left.
 struct Following(tokio::task::JoinHandle<()>);
 
 impl Drop for Following {
@@ -107,8 +127,7 @@ pub async fn start(hub: Arc<dyn Hub>, live: Arc<Live>) -> hub::Result<Running> {
         let limits = live.refresh().limits();
         store::resume(hub.as_ref(), &limits, live.console().as_deref()).await?;
         store::find_projects(hub.as_ref()).await?;
-        index.load(hub.as_ref()).await?;
-        index.acts.load(hub.as_ref()).await
+        index.refresh(hub.as_ref()).await
     };
     match ready.await {
         Ok(()) => {}
@@ -132,6 +151,11 @@ pub async fn start(hub: Arc<dyn Hub>, live: Arc<Live>) -> hub::Result<Running> {
         let (hub, live, index) = (hub.clone(), live.clone(), index.clone());
         tokio::spawn(async move { index.acts.run(hub.as_ref(), &live).await })
     };
+    let left = {
+        let (hub, live, index, work) = (hub.clone(), live.clone(), index.clone(), work.clone());
+        let at = hub.clock().now() + live.refresh().act_wait();
+        tokio::spawn(async move { take_over(hub.as_ref(), &live, &index, &work, at).await })
+    };
     let unit = Owner {
         live,
         unfinished: AtomicBool::new(false),
@@ -140,6 +164,7 @@ pub async fn start(hub: Arc<dyn Hub>, live: Arc<Live>) -> hub::Result<Running> {
         _days: Following(days),
         _acts: Following(acts),
         _cards: Following(cards),
+        _left: Following(left),
     };
     // Its own events too: each is sent to its seat as a note, and tried again until it is.
     Service::new("owner", env!("CARGO_PKG_VERSION"), hub)
@@ -177,7 +202,7 @@ impl Owner {
         let limits = self.live.refresh().limits();
         let done = async {
             // The texts say which thread has a decision.
-            self.index.catch_up(hub).await?;
+            self.index.refresh(hub).await?;
             let has = |id: &str| self.index.held().decided_in(id);
             import::take(hub, &msg.body, has, &limits).await
         };
@@ -190,11 +215,11 @@ impl Owner {
         }
     }
 
-    /// Answered from memory. The hub is asked only for the threads that the unit has
-    /// written since the last search.
+    /// Answered from memory. The hub is asked only for the threads that were written since the
+    /// last search.
     async fn find(&self, hub: &dyn Hub, body: &Value) -> Reply {
         let began = Instant::now();
-        let reply = match self.index.catch_up(hub).await {
+        let reply = match self.index.refresh(hub).await {
             Ok(()) => {
                 let bounds = self.live.refresh().found();
                 find::find(&self.index.held(), &self.index.boot, body, &bounds)
@@ -246,7 +271,7 @@ impl Unit for Owner {
             ),
         };
         // What was mended since is not told of any more.
-        let read = self.index.catch_up(hub).await;
+        let read = self.index.refresh(hub).await;
         let [search, mut texts] = self.index.checks(self.live.refresh().slow());
         if let Err(e) = read {
             texts = Check::warn(

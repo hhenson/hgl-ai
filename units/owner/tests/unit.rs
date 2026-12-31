@@ -27,6 +27,8 @@ use inputs::CONTRACTS;
 mod import;
 #[path = "support/links.rs"]
 mod links;
+#[path = "support/pair.rs"]
+mod pair;
 #[path = "support/release.rs"]
 mod release;
 #[path = "support/rules.rs"]
