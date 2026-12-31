@@ -523,14 +523,34 @@ impl Checkout {
             }
         }
     }
-    fn review_limits(
+    async fn review_limits(
         &self,
         env: &Env,
         j: &Job,
-        rules: &Value,
+        rules: &Result<Value, String>,
+        control: &mut Control<'_>,
     ) -> Result<crate::review::ReviewLimits> {
+        // A direct invocation has no farm rules or coordinator to send Ready to.
+        let Some(bridge) = control.bridge.clone() else {
+            return Ok(crate::review::ReviewLimits::default());
+        };
+        let rules = rules
+            .as_ref()
+            .map_err(|why| anyhow::anyhow!("Cannot check review size for Ready: {why}"))?;
+        ensure!(control.ended().is_none(), "ended before Ready");
+        let state = if crate::review::needs_review_labels(rules) {
+            let token = hgl_ai_kit::hub::key_token(j.repo()).map_err(anyhow::Error::msg)?;
+            let key = format!("doc.state.task.{token}.{}", j.issue());
+            control
+                .step(document(&bridge, &key))
+                .await
+                .unwrap_or_default()
+        } else {
+            Value::Null
+        };
+        let labels = state["labels"].as_array().map(Vec::as_slice);
         let class = prompt::task_class(j, &self.meta);
-        crate::review::ready_limits(env, rules, class, &j.binding.host)
+        crate::review::ready_limits(env, rules, j.repo(), class, &j.binding.host, labels)
     }
 
     async fn check_ready(
@@ -1417,14 +1437,11 @@ async fn run_held(
             _ => None,
         };
         let review_size = if fits.is_ok() && waiting.is_empty() && ck.file.branch.is_some() {
-            let rules = crate::lines::rules(control).await.unwrap_or_default();
-            crate::review::check_review_size(
-                &ck.trees,
-                &start,
-                ck.review_limits(env, j, &rules),
-                control,
-            )
-            .await
+            let rules = crate::lines::rules(control)
+                .await
+                .map_err(|e| e.to_string());
+            let limits = ck.review_limits(env, j, &rules, control).await;
+            crate::review::check_review_size(&ck.trees, &start, limits, control).await
         } else {
             Ok(())
         };
@@ -1478,7 +1495,7 @@ async fn run_held(
     }
     // Only a read, so it waits for no leave, and an end meanwhile leaves no debt.
     let rules = base::read_rules(env, j, control).await;
-    let limit = ck.review_limits(env, j, rules.as_ref().unwrap_or(&Value::Null));
+    let limit = ck.review_limits(env, j, &rules, control).await;
     let base = base::load(env, j, rules, &[], control).await;
     let elsewhere = ck.elsewhere(j, control).await;
     if control.ended().is_some() {
@@ -1733,14 +1750,11 @@ async fn unsent_turn(
     }
     let end = json!({"head":start,"branch":"task","pushed":true,"commits":[]});
     draft.round_end(&end, true);
-    let rules = crate::lines::rules(control).await.unwrap_or_default();
-    let checked = crate::review::check_review_size(
-        &ck.trees,
-        &start,
-        ck.review_limits(env, j, &rules),
-        control,
-    )
-    .await;
+    let rules = crate::lines::rules(control)
+        .await
+        .map_err(|e| e.to_string());
+    let limits = ck.review_limits(env, j, &rules, control).await;
+    let checked = crate::review::check_review_size(&ck.trees, &start, limits, control).await;
     if let Some((why, ending)) = control.ended() {
         fail(j, &mut result, &why, Some(ending));
     } else {

@@ -324,17 +324,146 @@ pub(crate) fn prompt_limit(env: &crate::Env, runtime: &str) -> Result<PromptLimi
     })
 }
 
-pub(crate) type ReviewLimits = BTreeMap<String, BTreeSet<PromptLimit>>;
+#[derive(Default)]
+struct Offers {
+    limits: BTreeSet<PromptLimit>,
+    invalid: BTreeSet<String>,
+}
 
-/// Ready precedes the coordinator's choice of binding. Each review role in the
-/// task class needs an offer that meets both limits on that same seat.
+#[derive(Default)]
+pub(crate) struct ReviewLimits {
+    paths: Vec<Vec<String>>,
+    offers: BTreeMap<String, Offers>,
+}
+
+fn matches_any(patterns: &Value, text: &str) -> bool {
+    patterns
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .any(|pattern| hgl_ai_kit::glob(pattern, text))
+}
+
+/// Keep the first matching rule and earlier rules that might match. The
+/// coordinator has the complete author history when it assigns reviewers.
+fn review_paths(
+    rules: &Value,
+    repo: &str,
+    class: Option<&str>,
+    labels: Option<&[Value]>,
+) -> Result<Option<Vec<Vec<String>>>> {
+    let Some(policy) = rules.get("review") else {
+        return Ok(None);
+    };
+    let rows = policy["rule"]
+        .as_array()
+        .context("review policy has no rules")?;
+    let risk = labels.and_then(|labels| {
+        let mut grades = labels.iter().filter_map(|label| {
+            let (scope, grade) = label.as_str()?.split_once(':')?;
+            scope.eq_ignore_ascii_case("risk").then_some(grade)
+        });
+        let grade = grades.next()?;
+        (["low", "ordinary", "sensitive"]
+            .iter()
+            .any(|v| grade.eq_ignore_ascii_case(v))
+            && grades.all(|other| grade.eq_ignore_ascii_case(other)))
+        .then(|| grade.to_ascii_lowercase())
+    });
+    let mut paths = Vec::new();
+    'rows: for row in rows {
+        let when = &row["when"];
+        let mut uncertain =
+            when.get("authors_within").is_some() || when.get("authors_include").is_some();
+        for (key, fact) in [
+            ("repo", Some(repo)),
+            ("class", class),
+            ("risk", risk.as_deref()),
+        ] {
+            if let Some(patterns) = when.get(key) {
+                match fact {
+                    Some(text) if !matches_any(patterns, text) => continue 'rows,
+                    Some(_) => {}
+                    None => {
+                        uncertain |= !patterns
+                            .as_array()
+                            .is_some_and(|p| p.iter().any(|v| v == "unknown"))
+                    }
+                }
+            }
+        }
+        if let Some(patterns) = when.get("labels") {
+            match labels {
+                Some(labels)
+                    if !labels
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .any(|l| matches_any(patterns, l)) =>
+                {
+                    continue 'rows;
+                }
+                Some(_) => {}
+                None => uncertain = true,
+            }
+        }
+        for path in row["path"].as_array().context("review rule has no paths")? {
+            let stages = path["stage"]
+                .as_array()
+                .context("review path has no stages")?;
+            ensure!(!stages.is_empty(), "review path has no stages");
+            let roles = stages
+                .iter()
+                .enumerate()
+                .map(|(index, stage)| {
+                    if index == 0 {
+                        Ok("review".into())
+                    } else {
+                        let id = stage["id"].as_str().context("review stage has no id")?;
+                        Ok(format!("review-{id}"))
+                    }
+                })
+                .collect::<Result<Vec<_>>>()?;
+            paths.push(roles);
+        }
+        if !uncertain {
+            break;
+        }
+    }
+    ensure!(
+        !paths.is_empty(),
+        "no review policy path applies to the task"
+    );
+    Ok(Some(paths))
+}
+
+pub(crate) fn needs_review_labels(rules: &Value) -> bool {
+    rules["review"]["rule"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|rule| {
+            let when = &rule["when"];
+            when.get("labels").is_some() || when.get("risk").is_some()
+        })
+}
+
+/// Ready precedes the coordinator's choice of binding. A path fits if every
+/// stage has an offer meeting both limits on that same seat.
 pub(crate) fn ready_limits(
     env: &crate::Env,
     rules: &Value,
+    repo: &str,
     class: Option<&str>,
     host: &str,
+    labels: Option<&[Value]>,
 ) -> Result<ReviewLimits> {
-    let mut limits = ReviewLimits::new();
+    ensure!(
+        rules.is_object(),
+        "the rules document is missing or invalid"
+    );
+    let paths = review_paths(rules, repo, class, labels)?;
+    let mut offers = BTreeMap::<String, Offers>::new();
     for row in rules["mix"].as_array().into_iter().flatten() {
         if class.is_some_and(|c| row["class"] != c) {
             continue;
@@ -342,10 +471,14 @@ pub(crate) fn ready_limits(
         let Some(role) = row["role"].as_str() else {
             continue;
         };
-        if role != "review" && !role.starts_with("review-") {
+        let required = paths.as_ref().map_or_else(
+            || role == "review" || role.starts_with("review-"),
+            |paths| paths.iter().flatten().any(|r| r == role),
+        );
+        if !required {
             continue;
         }
-        let offered = limits.entry(role.to_owned()).or_default();
+        let offered = offers.entry(role.to_owned()).or_default();
         for offer in row["models"].as_array().into_iter().flatten() {
             for account in offer["accounts"].as_array().into_iter().flatten() {
                 let Some(name) = account.as_str() else {
@@ -356,15 +489,74 @@ pub(crate) fn ready_limits(
                     continue;
                 };
                 let limit = if account["host"] == host {
-                    prompt_limit(env, runtime)?
+                    prompt_limit(env, runtime)
                 } else {
-                    PromptLimit::default_for(runtime)
+                    Ok(PromptLimit::default_for(runtime))
                 };
-                offered.insert(limit);
+                match limit {
+                    Ok(limit) => {
+                        offered.limits.insert(limit);
+                    }
+                    Err(e) => {
+                        offered.invalid.insert(e.to_string());
+                    }
+                }
             }
         }
     }
-    Ok(limits)
+    let paths = paths.unwrap_or_else(|| {
+        if offers.is_empty() {
+            vec![]
+        } else {
+            vec![offers.keys().cloned().collect()]
+        }
+    });
+    Ok(ReviewLimits { paths, offers })
+}
+
+impl ReviewLimits {
+    fn check(
+        &self,
+        actual: Option<PromptSize>,
+        description: &impl std::fmt::Display,
+    ) -> Result<()> {
+        let mut failures = Vec::new();
+        for path in &self.paths {
+            let mut failure = None;
+            for role in path {
+                let Some(offers) = self.offers.get(role) else {
+                    failure = Some(format!(
+                        "No review seat is offered for {role} in the task class."
+                    ));
+                    break;
+                };
+                if actual.is_some_and(|size| offers.limits.iter().any(|limit| limit.accepts(size)))
+                {
+                    continue;
+                }
+                let mut why = if offers.limits.is_empty() {
+                    format!("No usable review seat is offered for {role} in the task class.")
+                } else {
+                    diff_too_large(description, role, &offers.limits).to_string()
+                };
+                if let Some(error) = offers.invalid.first() {
+                    why.push_str(&format!(" Local seat configuration: {error}"));
+                }
+                failure = Some(why);
+                break;
+            }
+            match failure {
+                None => return Ok(()),
+                Some(why) => {
+                    if !failures.contains(&why) {
+                        failures.push(why);
+                    }
+                }
+            }
+        }
+        ensure!(failures.is_empty(), "{}", failures.join(" "));
+        Ok(())
+    }
 }
 
 pub(crate) async fn check_review_size(
@@ -374,15 +566,10 @@ pub(crate) async fn check_review_size(
     control: &mut crate::soft_limit::Control<'_>,
 ) -> Result<()> {
     let limits = limits?;
-    let Some((role, offers)) = limits.first_key_value() else {
+    if limits.paths.is_empty() {
         return Ok(());
-    };
-    for (role, offers) in &limits {
-        ensure!(
-            !offers.is_empty(),
-            "No review seat is offered for {role} in the task class."
-        );
     }
+    ensure!(control.ended().is_none(), "ended before Ready");
     let main = control.step(trees.main_tip()).await?;
     ensure!(control.ended().is_none(), "ended before Ready");
     let merged = Scope::merged_tree(trees, &main, head)?;
@@ -390,20 +577,11 @@ pub(crate) async fn check_review_size(
     let patch = diff(trees, &main, to, merged.is_none())?;
     let bytes = patch.as_file().metadata()?.len();
     if bytes > MAX_PROMPT {
-        return Err(diff_too_large(
-            &format_args!("at least {bytes} bytes"),
-            role,
-            offers,
-        ));
+        return limits.check(None, &format_args!("at least {bytes} bytes"));
     }
     let patch = std::fs::read(patch.path())?;
     let size = PromptSize::of(&String::from_utf8_lossy(&patch));
-    for (role, offers) in &limits {
-        if !offers.iter().any(|limit| limit.accepts(size)) {
-            return Err(diff_too_large(&size, role, offers));
-        }
-    }
-    Ok(())
+    limits.check(Some(size), &size)
 }
 
 fn diff_too_large(
@@ -1018,7 +1196,9 @@ mod tests {
                 {"role":"review","class":"complex","models":[{"accounts":["other"]}]}
             ]
         });
-        let limits = ready_limits(&host.env, &rules, Some("standard"), "here").unwrap();
+        let limits =
+            ready_limits(&host.env, &rules, "demo", Some("standard"), "here", None).unwrap();
+        let limits = &limits.offers;
         let local = PromptLimit {
             bytes: 10,
             chars: Some(2_000_000),
@@ -1027,15 +1207,21 @@ mod tests {
             bytes: 16_777_216,
             chars: Some(1_048_576),
         };
-        assert_eq!(limits["review"], BTreeSet::from([local, remote]));
+        assert_eq!(limits["review"].limits, BTreeSet::from([local, remote]));
         assert_eq!(
-            limits["review-final"],
+            limits["review-final"].limits,
             BTreeSet::from([PromptLimit::default_for("claude")])
         );
         let size = PromptSize::of(&"é".repeat(1_048_577));
-        assert!(!limits["review"].iter().any(|offer| offer.accepts(size)));
+        assert!(
+            !limits["review"]
+                .limits
+                .iter()
+                .any(|offer| offer.accepts(size))
+        );
         assert!(
             limits["review-final"]
+                .limits
                 .iter()
                 .any(|offer| offer.accepts(size))
         );
@@ -1043,12 +1229,85 @@ mod tests {
         assert!(
             limits
                 .values()
-                .all(|offers| offers.iter().any(|offer| offer.accepts(size)))
+                .all(|offers| offers.limits.iter().any(|offer| offer.accepts(size)))
         );
-        let why = diff_too_large(&size, "review", &limits["review"]).to_string();
+        let why = diff_too_large(&size, "review", &limits["review"].limits).to_string();
         assert!(why.contains("2097152 bytes and 1048576 characters"));
         assert!(why.contains("10 bytes and 2000000 characters"));
         assert!(why.contains("16777216 bytes and 1048576 characters"));
+    }
+
+    #[test]
+    fn only_stages_of_a_complete_applicable_path_have_to_fit() {
+        let host = crate::limits::HostFile::new();
+        std::fs::write(&host.file, "[seat-codex]\nmax_prompt = 10\n").unwrap();
+        let mut rules = json!({
+            "accounts": {
+                "small":{"runtime":"codex","host":"here"},
+                "large":{"runtime":"claude","host":"away"}
+            },
+            "mix":[
+                {"role":"review","class":"standard","models":[{"accounts":["large"]}]},
+                {"role":"review-final","class":"standard","models":[{"accounts":["small"]}]}
+            ],
+            "review":{"rule":[
+                {"when":{"repo":["demo"],"risk":["sensitive"]},"path":[
+                    {"stage":[{"id":"review"},{"id":"final"}]}
+                ]},
+                {"path":[{"stage":[{"id":"review"}]}]}
+            ]}
+        });
+        let text = "é".repeat(10);
+        let check = |rules: &Value, labels: &[Value]| {
+            ready_limits(
+                &host.env,
+                rules,
+                "demo",
+                Some("standard"),
+                "here",
+                Some(labels),
+            )
+            .unwrap()
+            .check(Some(PromptSize::of(&text)), &"20 bytes")
+        };
+        assert!(check(&rules, &[json!("risk:ordinary")]).is_ok());
+        let why = check(&rules, &[json!("risk:sensitive")])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            why.contains("review-final") && why.contains("10 bytes"),
+            "{why}"
+        );
+        rules["review"]["rule"][0]["path"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"stage":[{"id":"review"}]}));
+        assert!(check(&rules, &[json!("risk:sensitive")]).is_ok());
+    }
+
+    #[test]
+    fn an_invalid_local_offer_matters_only_if_no_other_offer_fits() {
+        let host = crate::limits::HostFile::new();
+        std::fs::write(&host.file, "[seat-codex]\nmax_prompt_chars = 0\n").unwrap();
+        let mut rules = json!({
+            "accounts": {
+                "invalid":{"runtime":"codex","host":"here"},
+                "remote":{"runtime":"claude","host":"away"}
+            },
+            "mix":[{"role":"review","class":"standard","models":[{"accounts":["invalid","remote"]}]}]
+        });
+        let check = |rules: &Value| {
+            ready_limits(&host.env, rules, "demo", Some("standard"), "here", None)
+                .unwrap()
+                .check(Some(PromptSize::of("é")), &"2 bytes")
+        };
+        assert!(check(&rules).is_ok());
+        rules["mix"][0]["models"][0]["accounts"] = json!(["invalid"]);
+        let why = check(&rules).unwrap_err().to_string();
+        assert!(
+            why.contains("No usable review seat") && why.contains("max_prompt_chars"),
+            "{why}"
+        );
     }
 
     #[test]
