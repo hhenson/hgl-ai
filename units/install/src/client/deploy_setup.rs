@@ -1,10 +1,17 @@
 //! `install deploy-setup`: what switches deploy on (hgl-ai#7285). It makes the key that signs
 //! deploy's orders, once, and prints the stage table of deploy and its agent from what is on
 //! this host: root's directories of `install pairs`, the pairs in use, and what is staged.
-use super::{Host, Role, Settings, digest, image, keep_secret, launch, platform, programs, secret};
+//!
+//! A Mac has the agent alone, and it is staged before root makes those directories
+//! (hgl-ai#7306). So its table comes from the staged services of both homes, and the public
+//! half of the key from the hub's host.
+use super::{
+    Host, Role, Settings, digest, image, keep_secret, launch, mac, platform, programs, secret,
+};
 use crate::{
-    hub::{AGENT, APPLICATIONS, DEPLOY},
-    pair,
+    hub::{AGENT, APPLICATIONS, DEPLOY, agent_on},
+    mac_pairs, pair,
+    requests::WORKERS,
 };
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::hub::{cred::Credential, is_id};
@@ -22,14 +29,18 @@ const LOCK: &str = "deploy-agent.lock";
 const REBOOT: &str = "/usr/bin/systemctl";
 
 #[derive(Default)]
-struct Given {
+pub(super) struct Given {
     repo: Option<String>,
     root: Option<PathBuf>,
     units: Option<PathBuf>,
+    /// On a Mac: the public half of the key that signs deploy's orders.
+    key: Option<String>,
+    /// On a Mac: what `install mac-pairs --build` printed in the build home.
+    build: Option<PathBuf>,
 }
 
 impl Given {
-    fn read(mut args: &[&str]) -> Result<Self> {
+    pub(super) fn read(mut args: &[&str]) -> Result<Self> {
         let mut given = Self::default();
         while let [name, rest @ ..] = args {
             let [value, more @ ..] = rest else {
@@ -43,6 +54,8 @@ impl Given {
                 "--repo" => given.repo.replace((*value).into()).is_some(),
                 "--root" => given.root.replace(value.into()).is_some(),
                 "--units" => given.units.replace(value.into()).is_some(),
+                "--key" => given.key.replace((*value).into()).is_some(),
+                "--build" => given.build.replace(value.into()).is_some(),
                 _ => anyhow::bail!("unknown argument {name}, see help install"),
             };
             ensure!(!before, "repeated {name}");
@@ -136,8 +149,16 @@ fn place(name: &str, dir: &Path) -> Result<toml::Table> {
             "artifact".to_owned(),
             format!("artifacts/pack/bin/hgl-ai-{name}").into(),
         ),
-        ("service".to_owned(), (name != pair::ALONE).into()),
+        ("service".to_owned(), pair::slotted(name).into()),
     ]))
+}
+
+/// Whether deploy can roll the unit from here on.
+fn ready(host: &Host, settings: &Settings, name: &str, dir: &Path) -> Result<bool> {
+    if pair::COMMANDS.contains(&name) {
+        return pair::in_place(host, settings, name, &dir.join("bin").join(name));
+    }
+    Ok(paired(host, settings, name))
 }
 
 /// Whether every service of the unit is staged and runs as its pair, and no move is open. Of
@@ -185,10 +206,214 @@ fn allow(table: &mut toml::Table, key: &str) -> Result<()> {
     Ok(())
 }
 
-fn render(host: &Host, settings: &Settings, machine: &str, given: &Given) -> Result<String> {
+/// The repository that is named, or else the staged one.
+fn repo<'a>(given: &'a Given, known: Option<&'a str>) -> Result<&'a str> {
+    let repo = given.repo.as_deref().or(known);
+    let repo = repo.context("name the repository whose landings deploy rolls: --repo NAME")?;
+    ensure!(is_id(repo), "--repo is the name of a repository");
+    Ok(repo)
+}
+
+/// The host's part of the agent's settings, and in it the units that it rolls. Both are taken out.
+fn take_units(agent: &mut toml::Table) -> Result<(toml::Table, toml::Table)> {
+    let mut local = match agent.remove("agent") {
+        Some(toml::Value::Table(local)) => local,
+        None => toml::Table::new(),
+        _ => anyhow::bail!("the staged agent of deploy has invalid settings"),
+    };
+    let rolled = match local.remove("units") {
+        Some(toml::Value::Table(rolled)) => rolled,
+        None => toml::Table::new(),
+        _ => anyhow::bail!("the staged agent of deploy has invalid units"),
+    };
+    Ok((local, rolled))
+}
+
+/// Put the units back into the host's part. One that the agent rolls is no longer one that it
+/// only observes, or its health fails.
+fn put_units(local: &mut toml::Table, rolled: toml::Table) {
+    if let Some(toml::Value::Table(observed)) = local.get_mut("observed") {
+        observed.retain(|name, _| !rolled.contains_key(name));
+    }
+    local.insert("units".into(), rolled.into());
+}
+
+/// A file of deploy in the unpacked release.
+fn released(given: &Given, name: &str) -> Result<PathBuf> {
+    let root = match &given.root {
+        Some(root) => root.clone(),
+        None => programs::package_root(&std::env::current_exe()?)?,
+    };
+    let path = root.join("units").join(DEPLOY).join(name);
+    path.canonicalize().with_context(|| {
+        format!(
+            "{} is not there. Name the unpacked release: --root DIR",
+            path.display()
+        )
+    })
+}
+
+fn own_manifest(path: &Path) -> Result<()> {
+    super::own_manifest(DEPLOY, &fs::read_to_string(path)?)
+        .with_context(|| path.display().to_string())
+}
+
+/// The program of deploy as stage takes it.
+fn program(settings: &Settings, path: &Path, manifest: &Path, staged: bool) -> Result<toml::Table> {
+    let bytes = image(path, Some(settings.limits.program_mib))
+        .with_context(|| path.display().to_string())?;
+    let mut table = toml::Table::from_iter([
+        ("path".to_owned(), plain(path)?),
+        ("sha256".to_owned(), digest(&bytes).into()),
+        ("manifest".to_owned(), plain(manifest)?),
+    ]);
+    if staged {
+        table.insert("replace".into(), true.into());
+    }
+    Ok(table)
+}
+
+fn stage_table(settings: &Settings, machine: &str, programs: toml::Table) -> Result<String> {
+    let stage = toml::Table::from_iter([
+        ("host".to_owned(), settings.host.clone().into()),
+        ("machine".to_owned(), machine.into()),
+        ("user".to_owned(), settings.user.clone().into()),
+        ("endpoint".to_owned(), settings.endpoint.clone().into()),
+        ("program".to_owned(), programs.into()),
+    ]);
+    Ok(toml::to_string(&stage)?)
+}
+
+pub(super) fn render(
+    host: &Host,
+    settings: &Settings,
+    machine: &str,
+    given: &Given,
+) -> Result<String> {
+    match host.role {
+        Role::Hub => render_hub(host, settings, machine, given),
+        Role::Seat => render_mac(host, settings, machine, given),
+        Role::Build | Role::Single => anyhow::bail!(
+            "deploy's agent runs on the hub's host and in the seat home of a Mac, not in this home"
+        ),
+    }
+}
+
+/// The agent of a Mac. Its home has no signer and makes no key.
+fn render_mac(host: &Host, settings: &Settings, machine: &str, given: &Given) -> Result<String> {
     ensure!(
-        host.role == Role::Hub,
-        "this is for the hub's host. For a Mac see \"The deploy agent of a Mac\" in the README"
+        given.units.is_none(),
+        "--units is for the hub's host. On a Mac the units are beside the home"
+    );
+    host.whole(settings)?;
+    let units = mac::units(&host.home)?;
+    let old = staged(host, settings, DEPLOY)?;
+    let is_staged = old.is_some();
+    let mut agent = old.unwrap_or_default();
+    let repo = repo(given, text(&agent, "repo"))?.to_owned();
+    let (mut local, mut rolled) = take_units(&mut agent)?;
+
+    let mut known = vec![];
+    if settings.program.contains_key("bridge") {
+        known.push("bridge".to_owned());
+    }
+    if let Some(file) = &given.build {
+        let part = fs::read_to_string(file).with_context(|| file.display().to_string())?;
+        known.extend(
+            mac_pairs::staged_workers(host, settings, &part)
+                .with_context(|| file.display().to_string())?,
+        );
+    }
+    // Root's step made the helpers and rights of just the units that the agent had then.
+    let handed_over = mac::handed_over(host, DEPLOY)?;
+    let mut notes = String::new();
+    for name in mac_pairs::SERVICES {
+        if rolled.contains_key(name) {
+            continue;
+        }
+        let is_known = known.iter().any(|k| k == name);
+        if is_known && !handed_over {
+            rolled.insert(name.into(), place(name, &units.join(name))?.into());
+            continue;
+        }
+        let worker = WORKERS.contains(&name);
+        let why = match (is_known, worker) {
+            (true, _) => "root's step was without it",
+            (false, true) => "not known to be staged in the build home",
+            (false, false) => "not staged in this home",
+        };
+        let back = if handed_over {
+            "go back first (install mac-pairs, back), then "
+        } else {
+            ""
+        };
+        let stage = match (is_known, worker) {
+            (true, _) => "",
+            (false, true) => "stage it there and ",
+            (false, false) => "stage it and ",
+        };
+        let build = if worker {
+            " with --build FILE, what install mac-pairs --build prints in the build home"
+        } else {
+            ""
+        };
+        notes += &format!(
+            "# Left out: {name}, {why}. To have it rolled, {back}{stage}run this again{build}.\n"
+        );
+    }
+    if !handed_over && !rolled.contains_key(DEPLOY) {
+        rolled.insert(DEPLOY.into(), place(DEPLOY, &units.join(DEPLOY))?.into());
+    }
+    put_units(&mut local, rolled);
+    for (key, value) in [
+        ("platform", platform().into()),
+        ("lock", plain(&host.base.join(LOCK))?),
+    ] {
+        local.entry(key).or_insert(value);
+    }
+    // Root's step and its sudo rule are for this helper alone, so another one is put right.
+    let reboot = mac_pairs::reboot_helper(units.to_str().context("a path is not UTF-8")?);
+    if let Some(old) = local.insert("reboot".into(), reboot.clone().into())
+        && old.as_str() != Some(&reboot)
+    {
+        notes += &format!(
+            "# Changed: agent.reboot was {:?}. Root's step allows its own helper alone.\n",
+            old.as_str().unwrap_or_default()
+        );
+    }
+    agent.insert("agent".into(), local.into());
+    agent.insert("repo".into(), repo.into());
+    if let Some(key) = &given.key {
+        allow(&mut agent, key)?;
+    }
+    ensure!(
+        agent.contains_key("keys"),
+        "name the public half of the key that signs deploy's orders: --key KEY. On the hub's \
+         host install deploy-setup prints it, as keys.install"
+    );
+    launch::agent_units(&agent, platform())?;
+    let whole = toml::Table::from_iter([(DEPLOY.to_owned(), agent.clone().into())]);
+    // Root's step refuses other places than its own.
+    mac_pairs::places(host, &whole)?;
+
+    // Stage keeps no manifest of the agent, so it is the release's each time.
+    let manifest = released(given, "unit.toml")?;
+    own_manifest(&manifest)?;
+    let path = if is_staged {
+        host.base.join("services/bin").join(DEPLOY)
+    } else {
+        released(given, "bin/hgl-ai-deploy")?
+    };
+    let mut table = program(settings, &path, &manifest, is_staged)?;
+    table.insert("settings".into(), agent.into());
+    let programs = toml::Table::from_iter([(agent_on(&settings.host), table.into())]);
+    Ok(notes + &stage_table(settings, machine, programs)?)
+}
+
+fn render_hub(host: &Host, settings: &Settings, machine: &str, given: &Given) -> Result<String> {
+    ensure!(
+        given.key.is_none() && given.build.is_none(),
+        "--key and --build are for a Mac"
     );
     host.whole(settings)?;
     let units = given.units.as_deref().unwrap_or(Path::new(pair::ROOT));
@@ -201,22 +426,11 @@ fn render(host: &Host, settings: &Settings, machine: &str, given: &Given) -> Res
     let [mut service, mut agent] = old.clone().map(Option::unwrap_or_default);
 
     let known = old.iter().flatten().find_map(|t| text(t, "repo"));
-    let repo = given.repo.as_deref().or(known);
-    let repo = repo.context("name the repository whose landings deploy rolls: --repo NAME")?;
-    ensure!(is_id(repo), "--repo is the name of a repository");
+    let repo = repo(given, known)?.to_owned();
 
     // The agent would roll a unit that is no pair yet, and `install pair` refuses one that the
     // agent has. One that it has already stays: its order can be under way.
-    let mut local = match agent.remove("agent") {
-        Some(toml::Value::Table(local)) => local,
-        None => toml::Table::new(),
-        _ => anyhow::bail!("the staged {AGENT} has invalid settings"),
-    };
-    let mut rolled = match local.remove("units") {
-        Some(toml::Value::Table(rolled)) => rolled,
-        None => toml::Table::new(),
-        _ => anyhow::bail!("the staged {AGENT} has invalid units"),
-    };
+    let (mut local, mut rolled) = take_units(&mut agent)?;
     let mut notes = String::new();
     for name in rolled.keys() {
         ensure!(
@@ -229,7 +443,7 @@ fn render(host: &Host, settings: &Settings, machine: &str, given: &Given) -> Res
         if rolled.contains_key(name) {
             continue;
         }
-        if paired(host, settings, name) {
+        if ready(host, settings, name, dir)? {
             rolled.insert(name.clone(), place(name, dir)?.into());
         } else {
             let first = if name == DEPLOY && old.iter().any(Option::is_none) {
@@ -237,12 +451,17 @@ fn render(host: &Host, settings: &Settings, machine: &str, given: &Given) -> Res
             } else {
                 ""
             };
+            let not = if pair::COMMANDS.contains(&name.as_str()) {
+                "does not run from its place"
+            } else {
+                "is no pair"
+            };
             notes += &format!(
-                "# Left out: {name} is no pair yet. For it: {first}install pair {name}, and this again.\n"
+                "# Left out: {name} {not} yet. For it: {first}install pair {name}, and this again.\n"
             );
         }
     }
-    local.insert("units".into(), rolled.into());
+    put_units(&mut local, rolled);
     for (key, value) in [
         ("platform", platform().into()),
         ("lock", plain(&host.base.join(LOCK))?),
@@ -256,7 +475,7 @@ fn render(host: &Host, settings: &Settings, machine: &str, given: &Given) -> Res
     let mine = |app: &str| host.base.join("services/bin").join(app);
     let is_staged = |app: &&str| settings.program.contains_key(*app);
     let sibling = [DEPLOY, AGENT].into_iter().find(is_staged);
-    let program = |app: &str| match sibling {
+    let path_of = |app: &str| match sibling {
         Some(_) if is_staged(&app) => mine(app),
         Some(other) => mine(other),
         None => places[DEPLOY].join("bin").join(DEPLOY),
@@ -265,40 +484,19 @@ fn render(host: &Host, settings: &Settings, machine: &str, given: &Given) -> Res
     let manifest = if is_staged(&DEPLOY) && own.exists() {
         own
     } else {
-        let root = match &given.root {
-            Some(root) => root.clone(),
-            None => programs::package_root(&std::env::current_exe()?)?,
-        };
-        let path = root.join("units").join(DEPLOY).join("unit.toml");
-        path.canonicalize().with_context(|| {
-            format!(
-                "{} is not there. Name the unpacked release: --root DIR",
-                path.display()
-            )
-        })?
+        released(given, "unit.toml")?
     };
-    super::own_manifest(DEPLOY, &fs::read_to_string(&manifest)?)
-        .with_context(|| manifest.display().to_string())?;
+    own_manifest(&manifest)?;
     let mut programs = toml::Table::new();
     for app in [DEPLOY, AGENT] {
-        let path = program(app);
-        let bytes = image(&path, Some(settings.limits.program_mib))
-            .with_context(|| path.display().to_string())?;
-        let mut table = toml::Table::from_iter([
-            ("path".to_owned(), plain(&path)?),
-            ("sha256".to_owned(), digest(&bytes).into()),
-            ("manifest".to_owned(), plain(&manifest)?),
-        ]);
-        if is_staged(&app) {
-            table.insert("replace".into(), true.into());
-        }
+        let table = program(settings, &path_of(app), &manifest, is_staged(&app))?;
         programs.insert(app.into(), table.into());
     }
 
     let (path, key, new) = signer(host, text(&service, "signer"))?;
     service.insert("signer".into(), plain(&path)?);
     for table in [&mut service, &mut agent] {
-        table.insert("repo".into(), repo.into());
+        table.insert("repo".into(), repo.clone().into());
         allow(table, &key)?;
     }
     launch::check_deploy(&service)?;
@@ -307,14 +505,7 @@ fn render(host: &Host, settings: &Settings, machine: &str, given: &Given) -> Res
         let program = programs[app].as_table_mut().expect("made above");
         program.insert("settings".into(), table.into());
     }
-    let stage = toml::Table::from_iter([
-        ("host".to_owned(), settings.host.clone().into()),
-        ("machine".to_owned(), machine.into()),
-        ("user".to_owned(), settings.user.clone().into()),
-        ("endpoint".to_owned(), settings.endpoint.clone().into()),
-        ("program".to_owned(), programs.into()),
-    ]);
-    let table = notes + &toml::to_string(&stage)?;
+    let table = notes + &stage_table(settings, machine, programs)?;
     // Last, so that a refusal leaves no key.
     if let Some(text) = new {
         keep_secret(&host.home, &path, &text, false)?;
@@ -383,6 +574,7 @@ mod tests {
                     repo: Some("demo".into()),
                     root: Some(release),
                     units: Some(root),
+                    ..Given::default()
                 },
             }
         }
@@ -513,6 +705,106 @@ mod tests {
         fs::remove_file(p.wants("hgl-v3-rules.service")).unwrap();
         let after = self::units(&parsed(&p.print().unwrap()));
         assert_eq!(after.keys().collect::<Vec<_>>(), ["lander", "rules"]);
+    }
+
+    /// hgl-ai#7287
+    #[test]
+    fn a_unit_without_a_service_is_the_agents_once_it_runs_from_its_place() {
+        let mut p = Place::new(&["deploy", "tree"]);
+        write(
+            &p.host.base.join("nats/nats.conf"),
+            "http: \"127.0.0.1:1\"\n",
+            0o600,
+        );
+        p.host.user = || Ok("svc".into());
+        let settings = Settings::bootstrap("one", "svc", "nats://127.0.0.1:4222");
+        p.host.save(&settings).unwrap();
+        let staged = p.host.home.join("tree");
+        write(&staged, "program", 0o700);
+        p.host.stage_command("tree", &staged).unwrap();
+        let left_out = |p: &mut Place, why: &str| {
+            p.settings = p.host.settings().unwrap();
+            let text = p.print().unwrap();
+            assert!(units(&parsed(&text)).is_empty(), "{why}: {text}");
+            let note =
+                "# Left out: tree does not run from its place yet. For it: install pair tree,";
+            assert!(text.contains(note), "{why}: {text}");
+        };
+        left_out(&mut p, "a program");
+
+        let copies = p.settings.copies(&p.host, "tree");
+        assert!(copies.len() > 1);
+        let root = p.given.units.clone().unwrap();
+        let launcher = |root: &Path| {
+            let program = root.join("tree/bin/tree");
+            let program = crate::sys::shell_quote(program.to_str().unwrap());
+            format!("#!/bin/sh\n# Written by hgl-ai install pair\nset -eu\nexec {program} \"$@\"\n")
+        };
+        let head = "#!/bin/sh\n# Written by hgl-ai install pair\n";
+        p.host.put_launchers(&copies, head).unwrap();
+        left_out(&mut p, "a launcher of nothing");
+        // The agent would roll these places, and each call would start the one in others.
+        let other = launcher(Path::new(pair::ROOT));
+        p.host.put_launchers(&copies, &other).unwrap();
+        left_out(&mut p, "a launcher of another place");
+        p.host
+            .put_launchers(&copies[..1], &launcher(&root))
+            .unwrap();
+        left_out(&mut p, "one of its launchers");
+        p.host.put_launchers(&copies, &launcher(&root)).unwrap();
+        p.settings = p.host.settings().unwrap();
+        let tree = units(&parsed(&p.print().unwrap()))["tree"].clone();
+        assert_eq!(tree["service"].as_bool(), Some(false));
+        assert_eq!(
+            tree["artifact"].as_str(),
+            Some("artifacts/pack/bin/hgl-ai-tree")
+        );
+    }
+
+    /// Deploy's health fails with a unit in both tables.
+    #[test]
+    fn a_unit_that_the_agent_gets_is_no_longer_one_that_it_observes() {
+        let mut p = Place::new(&["deploy", "lander", "rules"]);
+        let first = parsed(&p.print().unwrap());
+        let mut agent = first.program[AGENT].settings.clone();
+        let observed = "[lander]\nbinary = '/x/lander'\n[rules]\nbinary = '/x/rules'\n";
+        let observed: toml::Table = observed.parse().unwrap();
+        let local = agent["agent"].as_table_mut().unwrap();
+        local.insert("observed".into(), observed.clone().into());
+        p.staged(DEPLOY, &first.program[DEPLOY].settings);
+        p.staged(AGENT, &agent);
+        let now = |p: &Place| {
+            let stage = parsed(&p.print().unwrap());
+            let agent = &stage.program[AGENT].settings["agent"];
+            (units(&stage), agent["observed"].as_table().unwrap().clone())
+        };
+        assert_eq!(now(&p), (toml::Table::new(), observed.clone()));
+        p.enable("hgl-v3-lander-a.service");
+        let (rolled, left) = now(&p);
+        assert_eq!(rolled.keys().collect::<Vec<_>>(), ["lander"]);
+        assert_eq!(left.keys().collect::<Vec<_>>(), ["rules"]);
+        assert_eq!(left["rules"], observed["rules"]);
+    }
+
+    /// The agent asks tree for its health with its own file (hgl-ai#7287).
+    #[test]
+    fn the_agents_file_has_the_table_of_tree() {
+        let mut p = Place::new(&["deploy"]);
+        let stage = parsed(&p.print().unwrap());
+        let tree = toml::Table::from_iter([("host".to_owned(), "one".into())]);
+        p.host.tables.insert("tree".into(), tree.clone().into());
+        for app in [DEPLOY, AGENT] {
+            let mut bundle = launch::Bundle::default();
+            let program = &stage.program[app];
+            let settings = &mut p.settings;
+            let staged = bundle.service(&p.host, &stage, app, DEPLOY, program, settings);
+            staged.unwrap();
+            let ready = bundle.check(&p.host, settings).unwrap();
+            ready.publish(&p.host).unwrap();
+            let file = launch::reader_settings(&p.host, app).unwrap();
+            let has = file.get("tree").and_then(|t| t.as_table());
+            assert_eq!(has, (app == AGENT).then_some(&tree), "{app}");
+        }
     }
 
     #[test]
@@ -648,6 +940,15 @@ mod tests {
         p.staged(AGENT, &agent);
         refused(&p, "agent platform is not");
 
+        for given in [
+            Given::read(&["--key", "U"]).unwrap(),
+            Given::read(&["--build", "x"]).unwrap(),
+        ] {
+            let mut p = Place::new(&["deploy"]);
+            p.given = given;
+            refused(&p, "are for a Mac");
+        }
+
         for (args, part) in [
             (&["--repo"][..], "needs a value"),
             (&["--repo", "--root"], "needs a value"),
@@ -657,5 +958,239 @@ mod tests {
             let why = Given::read(args).err().unwrap().to_string();
             assert!(why.contains(part), "{why}");
         }
+    }
+
+    /// The seat home of a Mac before root's step, with a release beside it.
+    struct Mac {
+        home: mac::home::Home,
+        host: Host,
+        settings: Settings,
+        given: Given,
+    }
+
+    impl Mac {
+        fn new(staged: &[&str]) -> Self {
+            let home = mac::home::Home::new(mac::home::SEAT_DIRS).unwrap();
+            let release = home.path.with_file_name("release/units/deploy");
+            let manifest = format!("name='deploy'\njob='x'\nplatforms=['{}']\n", platform());
+            write(&release.join("unit.toml"), &manifest, 0o644);
+            write(&release.join("bin/hgl-ai-deploy"), "of the release", 0o755);
+            let host = home.open().unwrap();
+            let mut settings = Settings::bootstrap("one", "_seat", "nats://hub.invalid:4222");
+            for name in staged {
+                settings.program.insert((*name).into(), "x".into());
+            }
+            let given = Given {
+                repo: Some("demo".into()),
+                root: Some(home.path.with_file_name("release")),
+                key: Some(Credential::generate("signer").unwrap().public_key()),
+                ..Given::default()
+            };
+            Self {
+                home,
+                host,
+                settings,
+                given,
+            }
+        }
+
+        fn units(&self) -> PathBuf {
+            self.home.path.with_file_name("units")
+        }
+
+        /// What the build home prints, with these programs.
+        fn build(&mut self, programs: &[&str]) {
+            let home = self.home.path.with_file_name("build");
+            let uid = unsafe { libc::geteuid() } + 1;
+            let mut text = format!(
+                "[build]\nuser='_build'\nuid={uid}\nhome='{}'\n[build.programs]\n",
+                home.display()
+            );
+            for name in programs {
+                text += &format!("{name}='{}'\n", digest(name.as_bytes()));
+            }
+            let file = self.home.path.with_file_name("build.toml");
+            write(&file, &text, 0o644);
+            self.given.build = Some(file);
+        }
+
+        fn print(&self) -> Result<String> {
+            render(&self.host, &self.settings, "machine", &self.given)
+        }
+
+        /// The agent as stage leaves it.
+        fn stage(&mut self, table: &str) {
+            let mut settings = agent_of(table).settings;
+            for key in launch::RESERVED {
+                settings.insert(key.into(), "by stage".into());
+            }
+            let archive = self.host.base.join("manifests");
+            settings.insert("manifests".into(), plain(&archive).unwrap());
+            let file = toml::Table::from_iter([(DEPLOY.to_owned(), settings.into())]);
+            let services = self.host.base.join("services");
+            let text = toml::to_string(&file).unwrap();
+            write(&services.join("deploy.toml"), &text, 0o600);
+            write(&services.join("bin/deploy"), "staged", 0o700);
+            self.settings.program.insert(DEPLOY.into(), "x".into());
+        }
+    }
+
+    fn agent_of(text: &str) -> crate::client::Program {
+        let mut stage = parsed(text);
+        assert_eq!(stage.program.len(), 1, "{text}");
+        stage.program.remove("deploy-agent.one").unwrap()
+    }
+
+    fn rolled(text: &str) -> Vec<String> {
+        let units = agent_of(text).settings["agent"]["units"].clone();
+        units.as_table().unwrap().keys().cloned().collect()
+    }
+
+    #[test]
+    fn a_mac_gets_the_agent_of_the_services_staged_in_both_homes() {
+        let mut p = Mac::new(&["bridge", "bridge.one"]);
+        p.build(&["builder", "tester"]);
+        // Root has made nothing yet, and the table needs none of it.
+        assert!(!p.units().exists());
+        let text = p.print().unwrap();
+        assert!(!text.contains("# Left out"), "{text}");
+        assert_eq!(rolled(&text), ["bridge", "builder", "deploy", "tester"]);
+        let agent = agent_of(&text);
+        let release = p.home.path.with_file_name("release/units/deploy");
+        assert_eq!(agent.path, release.join("bin/hgl-ai-deploy"));
+        assert_eq!(agent.manifest, release.join("unit.toml"));
+        assert_eq!(agent.sha256, digest(b"of the release"));
+        assert!(!agent.replace);
+        let settings = &agent.settings;
+        let key = p.given.key.clone().unwrap();
+        assert_eq!(
+            settings["keys"]["install"].as_array().unwrap(),
+            &[key.into()]
+        );
+        for (key, wanted) in [
+            ("lock", p.home.path.join(LOCK)),
+            ("reboot", p.units().join("deploy/hgl-ai-reboot")),
+        ] {
+            assert_eq!(settings["agent"][key].as_str(), wanted.to_str());
+        }
+        for (name, service) in [("tester", true), ("deploy", false)] {
+            let unit = &settings["agent"]["units"][name];
+            let dir = p.units().join(name);
+            assert_eq!(unit["helper"].as_str(), dir.join("hgl-ai-deploy").to_str());
+            assert_eq!(unit["service"].as_bool(), Some(service));
+        }
+        // The key that signs stays on the hub's host.
+        assert!(!settings.contains_key("signer") && !p.home.path.join("deploy").exists());
+    }
+
+    #[test]
+    fn a_mac_names_what_it_leaves_out_and_takes_it_until_roots_step() {
+        let mut p = Mac::new(&["bridge"]);
+        let first = p.print().unwrap();
+        assert_eq!(rolled(&first), ["bridge", "deploy"]);
+        for name in WORKERS {
+            assert!(
+                first.contains(&format!("# Left out: {name}, not known")),
+                "{first}"
+            );
+        }
+        p.stage(&first);
+        let key = p.given.key.take();
+        p.given.repo = None;
+        p.build(&["builder"]);
+        let next = p.print().unwrap();
+        assert_eq!(rolled(&next), ["bridge", "builder", "deploy"]);
+        assert!(next.contains("# Left out: tester"), "{next}");
+        let agent = agent_of(&next);
+        assert!(agent.replace);
+        assert_eq!(agent.path, p.host.base.join("services/bin/deploy"));
+        assert_eq!(agent.sha256, digest(b"staged"));
+        let keys = &agent.settings["keys"]["install"];
+        assert_eq!(keys.as_array().unwrap(), &[key.unwrap().into()]);
+
+        // From root's step on the units stay, as stage refuses any other.
+        make(&p.units().join("deploy"));
+        let last = p.print().unwrap();
+        assert_eq!(rolled(&last), ["bridge", "deploy"]);
+        assert!(
+            last.contains("# Left out: builder, root's step was without it"),
+            "{last}"
+        );
+        // Each with the way back first, also where nothing is known of it.
+        assert!(last.contains("# Left out: tester, not known"), "{last}");
+        assert_eq!(last.matches("rolled, go back first").count(), 2, "{last}");
+        p.given.build = None;
+        p.stage(&next);
+        let kept = p.print().unwrap();
+        assert_eq!(rolled(&kept), ["bridge", "builder", "deploy"]);
+        assert_eq!(kept.matches("# Left out").count(), 1, "{kept}");
+        assert!(kept.contains("# Left out: tester"), "{kept}");
+        p.settings.program.remove("bridge");
+        let kept = p.print().unwrap();
+        assert!(!kept.contains("# Left out: bridge"), "{kept}");
+    }
+
+    #[test]
+    fn a_mac_agent_staged_by_hand_gets_the_reboot_helper_of_roots_step() {
+        let mut p = Mac::new(&["bridge"]);
+        let first = p.print().unwrap();
+        assert!(!first.contains("# Changed"), "{first}");
+        let own = p.units().join("deploy/hgl-ai-reboot");
+        let own = own.to_str().unwrap();
+        p.stage(&first.replace(own, "/fixture/reboot"));
+        let next = p.print().unwrap();
+        assert!(
+            next.contains("# Changed: agent.reboot was \"/fixture/reboot\"."),
+            "{next}"
+        );
+        let settings = agent_of(&next).settings;
+        assert_eq!(settings["agent"]["reboot"].as_str(), Some(own));
+        let whole = toml::Table::from_iter([(DEPLOY.to_owned(), settings.into())]);
+        mac_pairs::calls_reboot(&whole, p.units().to_str().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_mac_is_refused_what_its_agent_cannot_have() {
+        let refused = |p: &Mac, part: &str| {
+            let why = format!("{:#}", p.print().unwrap_err());
+            assert!(why.contains(part), "{part}: {why}");
+        };
+        let mut p = Mac::new(&["bridge"]);
+        p.given.key = None;
+        refused(&p, "--key KEY");
+        // The seed instead of its public half, which the refusal does not repeat.
+        let seed = Credential::generate("signer").unwrap().render();
+        let seed = seed.split("seed = \"").nth(1).unwrap();
+        let seed = seed.split('"').next().unwrap().to_owned();
+        p.given.key = Some(seed.clone());
+        refused(&p, "public user keys");
+        assert!(!format!("{:#}", p.print().unwrap_err()).contains(&seed));
+
+        let mut p = Mac::new(&["bridge"]);
+        p.given.repo = None;
+        refused(&p, "--repo NAME");
+        let mut p = Mac::new(&["bridge"]);
+        p.given.units = Some("/elsewhere".into());
+        refused(&p, "--units is for the hub's host");
+        let mut p = Mac::new(&["bridge"]);
+        p.given.root = Some("/nowhere".into());
+        refused(&p, "--root DIR");
+
+        let mut p = Mac::new(&["bridge"]);
+        p.build(&["bridge"]);
+        refused(&p, "not of the build home");
+        p.build(&["builder"]);
+        let file = p.given.build.clone().unwrap();
+        let text = fs::read_to_string(&file).unwrap();
+        fs::write(&file, text.replace(&digest(b"builder"), "x")).unwrap();
+        refused(&p, "builder.sha256 must be 64 lowercase hex digits");
+        fs::write(&file, text.replace("/build'", "/elsewhere/build'")).unwrap();
+        refused(&p, "with its home beside this one");
+        fs::write(&file, "builder='x'\n").unwrap();
+        refused(&p, "mac-pairs --build");
+
+        let home = mac::home::Home::new(mac::home::BUILD_DIRS).unwrap();
+        p.host = home.open().unwrap();
+        refused(&p, "not in this home");
     }
 }

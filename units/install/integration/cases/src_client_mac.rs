@@ -1061,6 +1061,75 @@ echo serving
         Ok(())
     }
 
+    // Before root has made a directory, with the services in two homes and no signer here.
+    #[test]
+    fn the_agent_table_of_deploy_setup_passes_the_stage_of_a_mac() -> Result<()> {
+        use crate::client::deploy_setup::{Given, render};
+        let f = agent_home()?;
+        let layout = crate::hub::workers(true)?;
+        let home = &f.home.path;
+        f.stage(
+            &layout,
+            &f.table("bridge.one", "#!/bin/sh\nexit 0\n", "")?,
+            true,
+        )?;
+
+        let beside = |name: &str| home.with_file_name(name);
+        let release = beside("release/units/deploy");
+        fs::create_dir_all(release.join("bin"))?;
+        let platforms = format!("platforms=['{}']", platform());
+        let manifest = format!("name='deploy'\njob='x'\n{platforms}\ncommands=['deploy']\n");
+        put(&release.join("unit.toml"), &manifest, 0o644)?;
+        put(&release.join("bin/hgl-ai-deploy"), AGENT, 0o755)?;
+        let sha = digest(b"x");
+        let part = format!(
+            "[build]\nuser='_build'\nuid={}\nhome='{}'\n[build.programs]\nbuilder='{sha}'\ntester='{sha}'\n",
+            unsafe { libc::geteuid() } + 1,
+            beside("build").display()
+        );
+        put(&beside("build.toml"), &part, 0o644)?;
+        let print = |args: &[&str]| -> Result<String> {
+            let host = f.home.open()?;
+            let machine = identity("uname", "-n")?;
+            render(&host, &host.settings()?, &machine, &Given::read(args)?)
+        };
+        let (root, build) = (beside("release"), beside("build.toml"));
+        let key = nkeys::KeyPair::new_user().public_key();
+        let root = ["--root", root.to_str().unwrap()];
+        let first = [
+            &["--repo", "example", "--key", &key][..],
+            &["--build", build.to_str().unwrap()],
+            &root,
+        ]
+        .concat();
+        let table = print(&first)?;
+        assert!(
+            !units(home)?.exists() && !table.contains("signer"),
+            "{table}"
+        );
+        let stage = |table: &str| {
+            f.home
+                .open()?
+                .stage_on(&layout, toml::from_str(table)?, |_, _| false)
+        };
+        stage(&table)?;
+        f.launch("deploy", SYSTEM_PATH)?;
+        let host = f.home.open()?;
+        let file = fs::read_to_string(home.join("services/deploy.toml"))?;
+        let (_, services) = crate::mac_pairs::places(&host, &toml::from_str(&file)?)?;
+        assert_eq!(services, ["bridge", "builder", "tester"]);
+        host.check_manifests(&host.settings()?)?;
+        drop(host);
+
+        // Again, also once root has its directories.
+        let state = f.state()?;
+        stage(&print(&root)?)?;
+        fs::create_dir_all(units(home)?.join("deploy"))?;
+        stage(&print(&root)?)?;
+        assert_eq!(f.state()?, state);
+        Ok(())
+    }
+
     /// launchd with one answer for the bridge's job.
     struct Launchd(Output);
     impl System for Launchd {

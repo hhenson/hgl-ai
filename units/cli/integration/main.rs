@@ -147,6 +147,25 @@ fn the_binary_discovers_a_new_unit_beside_its_bin_directory() {
     assert_eq!(output.status.code(), Some(3));
 }
 
+/// As deploy asks a version that it has just put in its place.
+#[test]
+fn the_binary_answers_health_where_deploy_starts_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("cli/bin");
+    fs::create_dir_all(&bin).unwrap();
+    let path = bin.join("cli");
+    copy(&binary(), &path);
+    let output = Command::new(path)
+        .env_clear()
+        .args(["--json", "health"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let health: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(health["unit"], "cli");
+    assert_eq!(health["checks"][0]["level"], "ok");
+}
+
 #[test]
 fn no_program_or_two_owners_runs_nothing() {
     let dir = tempfile::tempdir().unwrap();

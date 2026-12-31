@@ -48,6 +48,16 @@ pub(crate) struct TrainGate {
     /// A new admission or discarded search starts a distinct set of requests.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restart: Option<String>,
+    /// Members left, and the probe under way is also the next step of the rest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent: Option<SentAs>,
+}
+
+/// What the requests of a kept probe were made of. Their IDs follow from it.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SentAs {
+    pub request: String,
+    pub after: u64,
 }
 
 /// Prefix lengths. The first incompatible member lies after `good` and
@@ -227,7 +237,12 @@ impl Journal {
         kept.train = train;
         kept.review_wait = reviews;
         if kept.train_gate != gate {
-            kept.replace_gate(gate);
+            match gate {
+                Some(next) if next.keeps_work_of(kept.train_gate.as_ref())? => {
+                    kept.carry_gate(next);
+                }
+                gate => kept.replace_gate(gate),
+            }
         }
         self.save(kept).await
     }

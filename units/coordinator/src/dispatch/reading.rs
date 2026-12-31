@@ -256,6 +256,7 @@ struct Once {
     questions: OnceCell<Arc<Questions>>,
     texts: Mutex<BTreeMap<Task, Arc<Text>>>,
     usage: OnceCell<Vec<crate::UsageRecord>>,
+    served: OnceCell<BTreeMap<String, allowance::Offered>>,
     review_policy: OnceCell<Result<crate::review_policy::PolicyDoc, String>>,
 }
 
@@ -357,7 +358,14 @@ impl Reading {
     /// not cleared, and of the named ones. A cleared worker of another task takes no
     /// place, and is left out.
     pub(super) async fn seats(&self, hub: &dyn Hub, named: &[&Task]) -> Result<Snapshot> {
-        Ok(self.seat_documents(hub).await?.seats.snapshot(named))
+        let mut s = self.seat_documents(hub).await?.seats.snapshot(named);
+        let once = self.once();
+        let read = once.served.get_or_try_init(|| async {
+            let (served, _) = self.kept.sets.served.newest(hub).await?;
+            anyhow::Ok(served.seats())
+        });
+        s.serves.clone_from(read.await?);
+        Ok(s)
     }
 
     /// The tasks that the bridges show with a worker that is not cleared.

@@ -1,16 +1,14 @@
 //! A move to the pair and back, cut off after each thing that it does (hgl-ai#4069). It is
 //! asked each time: what runs now, what does a boot start, and who can end the move.
 use super::*;
-use crate::managed::{CUT, cut};
-use hgl_ai_kit::testing::hub_process::OwnedDir;
+use crate::{
+    managed::{CUT, cut},
+    weight::tests::WEIGHT,
+};
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
-    os::unix::fs::{DirBuilderExt, PermissionsExt, symlink},
 };
-
-const OLD: &str = "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a.20261218-161000-2b3c4d";
-const NEW: &str = "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b.20261219-161000-2b3c4d";
 
 /// The lock in the agent's settings. A service takes few characters in its path, and the
 /// directory of a test can have others, so the note beside it is played: [`Played::note`].
@@ -19,8 +17,7 @@ const LOCK: &str = "/played/agent.lock";
 /// A hub's host with one unit staged and its protected directory. Its systemd and its helper
 /// do what they are told until the run is cut off.
 struct Played {
-    dir: OwnedDir,
-    name: &'static str,
+    place: Place,
     apps: Vec<&'static str>,
     simulation: Simulation,
 }
@@ -43,6 +40,17 @@ struct Simulation {
     journal: RefCell<String>,
     /// Since when the agent runs.
     since: Cell<&'static str>,
+    /// The services that systemd has read.
+    known: RefCell<BTreeSet<String>>,
+    /// A drop-in of a service in another place than beside it.
+    elsewhere: RefCell<BTreeMap<String, &'static str>>,
+}
+
+impl std::ops::Deref for Played {
+    type Target = Place;
+    fn deref(&self) -> &Place {
+        &self.place
+    }
 }
 
 impl Io for Played {
@@ -70,6 +78,7 @@ impl Io for Played {
                     "ActiveEnterTimestampMonotonic={ready}\nInactiveExitTimestampMonotonic=5"
                 ));
             }
+            "show" if args.contains(&"DropInPaths") => return Ok(self.drop_ins(&service)),
             "show" => return Ok(self.is(&service).into()),
             "enable" => {
                 if !enabled(&self.home(), &service) {
@@ -107,7 +116,12 @@ impl Io for Played {
                 self.simulation.state.borrow_mut().remove(&service);
                 self.simulation.killed.set(self.simulation.killed.get() + 1);
             }
-            "reset-failed" | "daemon-reload" => (),
+            "daemon-reload" => {
+                let files = fs::read_dir(self.units())?;
+                let names = files.map(|f| f.unwrap().file_name().into_string().unwrap());
+                *self.simulation.known.borrow_mut() = names.collect();
+            }
+            "reset-failed" => (),
             _ => panic!("{args:?}"),
         }
         Ok(String::new())
@@ -167,6 +181,14 @@ impl Io for Played {
             }
             _ => panic!("{verb}"),
         })
+    }
+
+    fn health(&self, _: &Host, _: &Path) -> Result<Output> {
+        panic!("a service answers over the hub")
+    }
+
+    fn confined(&self, _: &Host, _: &Path) -> Result<bool> {
+        panic!("no turn starts a service")
     }
 
     fn noted(&self, path: &Path) -> bool {
@@ -253,18 +275,12 @@ impl Checkpoint {
     }
 }
 
-fn put(path: PathBuf, text: &str) {
-    fs::write(&path, text).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-}
-
 impl Played {
     /// The single service runs the program that root installed.
     fn new(name: &'static str) -> Self {
         let new = Self {
             // As in a task's directory (hgl-ai#6570).
-            dir: OwnedDir::new("repo#1-move").unwrap(),
-            name,
+            place: Place::new("repo#1-move", name),
             apps: match name {
                 ALONE => vec![ALONE, AGENT],
                 _ => vec![name],
@@ -279,35 +295,14 @@ impl Played {
                 refused: Default::default(),
                 journal: RefCell::new(format!("installed {OLD}")),
                 since: Cell::new("Fri 2100-01-01 00:00:00.000000 UTC"),
+                known: Default::default(),
+                elsewhere: Default::default(),
             },
         };
-        let (base, dir) = (new.base(), new.root().join(name));
-        for dir in [
-            new.wants(),
-            base.join("bin"),
-            base.join("logins"),
-            base.join("bridge"),
-            base.join("nats"),
-            base.join("services"),
-            dir.join("bin"),
-            dir.join("stage"),
-        ] {
-            let mut make = fs::DirBuilder::new();
-            make.recursive(true).mode(0o700).create(dir).unwrap();
-        }
-        let conf = "server_name: hgl-v3-1\nhttp: \"127.0.0.1:8323\"\n";
-        put(base.join("nats/nats.conf"), conf);
+        make(&new.wants());
         new.agent("");
-        put(new.protected(), "one");
-        let user = crate::client::identity("id", "-un").unwrap();
-        let profile = format!(
-            "deploy_user {user}\nbinary {}\nstage {}\n",
-            new.protected().display(),
-            dir.join("stage").display()
-        );
-        put(dir.join("profile"), &profile);
 
-        let mut settings = crate::client::Settings::bootstrap("one", &user, "nats://x:1");
+        let mut settings = crate::client::Settings::bootstrap("one", USER, "nats://x:1");
         for app in &new.apps {
             put(
                 new.units().join(single(app)),
@@ -331,6 +326,20 @@ impl Played {
         ensure!(!this, "{word} {service} is refused");
         Ok(())
     }
+    /// Of a service that systemd has not read it says none.
+    fn drop_ins(&self, service: &str) -> String {
+        if !self.simulation.known.borrow().contains(service) {
+            return String::new();
+        }
+        let own = self.units().join(service).with_extension("service.d");
+        let own = fs::read_dir(own).into_iter().flatten();
+        let mut paths: Vec<_> = own
+            .map(|f| f.unwrap().path().into_os_string().into_string().unwrap())
+            .collect();
+        let elsewhere = self.simulation.elsewhere.borrow();
+        paths.extend(elsewhere.get(service).map(|p| p.to_string()));
+        paths.join(" ")
+    }
     /// The agent's settings.
     fn agent(&self, more: &str) {
         let text = format!("[deploy.agent]\nlock={LOCK:?}\n{more}");
@@ -340,35 +349,19 @@ impl Played {
         let path = self.dir.path().join("staged");
         put(path.clone(), program);
         let sha = digest(program.as_bytes());
-        self.open().adopt_program(&self.apps, &path, &sha).unwrap();
-    }
-    fn top(&self) -> PathBuf {
-        self.dir.path().canonicalize().unwrap()
+        let dir = self.base().join("services/bin");
+        let places: Vec<_> = self.apps.iter().map(|app| dir.join(app)).collect();
+        self.open().adopt_program(&places, &path, &sha).unwrap();
     }
     /// Where the agent's note of an order is here.
     fn note(&self) -> PathBuf {
         self.top().join("agent.lock.rolling")
-    }
-    fn home(&self) -> PathBuf {
-        self.top().join("svc")
-    }
-    fn base(&self) -> PathBuf {
-        self.home().join(".local/share/hgl-v3")
-    }
-    fn root(&self) -> PathBuf {
-        self.top().join("units")
-    }
-    fn protected(&self) -> PathBuf {
-        self.root().join(self.name).join("bin").join(self.name)
     }
     fn units(&self) -> PathBuf {
         unit_dir(&self.home())
     }
     fn wants(&self) -> PathBuf {
         self.units().join("default.target.wants")
-    }
-    fn open(&self) -> Host {
-        Host::open_at(self.home(), false).unwrap()
     }
     fn is(&self, service: &str) -> &'static str {
         self.simulation
@@ -428,7 +421,7 @@ impl Played {
     }
     fn go(&self, to: Side, release: Option<&str>) -> Result<()> {
         match to {
-            Side::Slot => switch(&self.root(), &self.open(), self.name, release, self),
+            Side::Slot => switch(&self.root(), &mut self.open(), self.name, release, self),
             Side::Single => crate::pair::back(&self.root(), &mut self.open(), self.name, self),
         }
     }
@@ -780,4 +773,118 @@ fn deploy_does_not_move_while_its_agent_has_an_order_for_it() {
     host.simulation.since.set("");
     host.go(Side::Slot, None).unwrap();
     assert!(host.all(Side::Slot));
+}
+
+/// Give `service` the drop-in `weight.conf` with `text`.
+fn weigh(host: &Played, service: &str, text: &str) -> PathBuf {
+    let own = host.units().join(service).with_extension("service.d");
+    let mut make = fs::DirBuilder::new();
+    make.recursive(true).mode(0o700).create(&own).unwrap();
+    let file = own.join("weight.conf");
+    put(file.clone(), text);
+    file
+}
+
+/// hgl-ai#7286
+#[test]
+fn the_cpu_weight_of_a_pair_outlasts_a_roll_and_the_way_back() {
+    for name in ["lander", ALONE] {
+        let host = Played::new(name);
+        let services = host.apps.iter();
+        let services = services.flat_map(|app| slots(name).iter().map(|s| slot(app, s)));
+        let files: Vec<_> = services.map(|s| weigh(&host, &s, WEIGHT)).collect();
+        let kept = || {
+            let is = |f: &PathBuf| fs::read_to_string(f).is_ok_and(|text| text == WEIGHT);
+            assert!(files.iter().all(is), "{name}");
+        };
+        host.go(Side::Slot, None).unwrap();
+        assert!(host.all(Side::Slot));
+        kept();
+        // Deploy has rolled it since, and the pair is brought up to date.
+        put(host.protected(), "two");
+        *host.simulation.journal.borrow_mut() = format!("installed {NEW}");
+        host.go(Side::Slot, None).unwrap();
+        kept();
+        host.go(Side::Single, None).unwrap();
+        assert!(host.all(Side::Single));
+        kept();
+        host.go(Side::Slot, None).unwrap();
+        assert!(host.all(Side::Slot));
+        kept();
+    }
+}
+
+/// hgl-ai#7286
+#[test]
+fn a_pair_takes_only_a_cpu_weight_that_both_slots_have() {
+    let host = Played::new("lander");
+    let [a, b] = SLOTS.map(|s| slot("lander", s));
+    let files = || {
+        let mut found = BTreeMap::new();
+        tree(&host.top(), &mut found);
+        found
+    };
+    let refused = |word: &str| {
+        let before = files();
+        let why = format!("{:#}", host.go(Side::Slot, None).unwrap_err());
+        assert!(why.contains(word), "{why}");
+        assert!(before == files(), "{word}: a refusal changed a file");
+        assert!(host.all(Side::Single));
+    };
+    weigh(&host, &a, WEIGHT);
+    refused("differ");
+    let file = weigh(&host, &b, "[Service]\nCPUWeight=300\n");
+    refused("differ");
+    // The same in both, and more than a weight.
+    for service in [&a, &b] {
+        weigh(&host, service, "[Service]\nCPUWeight=200\nNice=5\n");
+    }
+    refused("nothing else");
+    for service in [&a, &b] {
+        weigh(&host, service, WEIGHT);
+    }
+    // The name decides which of two files counts.
+    let other = file.with_file_name("other.conf");
+    fs::rename(&file, &other).unwrap();
+    refused("differ");
+    fs::rename(&other, &file).unwrap();
+    host.go(Side::Slot, None).unwrap();
+    assert!(host.all(Side::Slot));
+}
+
+/// Such as one of `systemctl --user --runtime set-property`. It outranks the files beside the
+/// slot, and a first move knows of it only once the slot is written (hgl-ai#7286).
+#[test]
+fn an_override_in_another_place_is_refused_before_a_service_changes() {
+    for name in ["lander", ALONE] {
+        let host = Played::new(name);
+        let app = host.apps.last().unwrap();
+        for s in slots(name) {
+            weigh(&host, &slot(app, s), WEIGHT);
+        }
+        let last = slot(app, slots(name).last().unwrap());
+        let refused = |side: Side| {
+            for path in [
+                "/run/user/7/systemd/user.control/x.service.d/50-CPUWeight.conf",
+                "/etc/systemd/user/service.d/weight.conf",
+            ] {
+                let mut elsewhere = host.simulation.elsewhere.borrow_mut();
+                elsewhere.insert(last.clone(), path);
+                drop(elsewhere);
+                let state = host.simulation.state.borrow().clone();
+                let ready = host.simulation.ready.borrow().clone();
+                let why = host.go(Side::Slot, None).unwrap_err().to_string();
+                assert!(why.contains(&last) && why.ends_with(path), "{why}");
+                assert!(host.all(side));
+                assert_eq!(*host.simulation.state.borrow(), state);
+                assert_eq!(*host.simulation.ready.borrow(), ready);
+            }
+            host.simulation.elsewhere.borrow_mut().clear();
+        };
+        refused(Side::Single);
+        host.go(Side::Slot, None).unwrap();
+        assert!(host.all(Side::Slot));
+        refused(Side::Slot);
+        host.go(Side::Slot, None).unwrap();
+    }
 }

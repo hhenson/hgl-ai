@@ -9,6 +9,7 @@ use crate::{
     past::AskedOn,
     plan::Told,
     queue::{self, Accepted, LandAsk, Newest, NotNow, Past, Queue, Spent, Withdrawal, in_part},
+    redact::redact,
     review_judge::{Judgement, Outcome},
     review_policy::{MAX_STAGES, is_id},
     risk::Proof,
@@ -17,6 +18,7 @@ use crate::{
     unread::{self, Mended},
 };
 use anyhow::{Context, Result, ensure};
+use futures::StreamExt;
 use hgl_ai_kit::{
     Doc, Draft, Hub, HubError, Lease, LeaseError, LockRecord, Message, Revision, Time,
     fenced_write, hub, lock_acquire, lock_get, lock_take_over,
@@ -194,7 +196,45 @@ impl TrainGate {
 
     pub(crate) fn restart(&mut self) {
         self.search = None;
+        self.sent = None;
         self.restart = Some(hub::new_id());
+    }
+
+    /// Take over the probe of `old`, which members left, if it is also the next step of this
+    /// group: the search goes on where all up to its red tip are here, and where this group is
+    /// the probe's own prefix, its work is a part of the whole gate. `current`: the evidence of
+    /// that search still holds.
+    pub(crate) fn take_probe(
+        &mut self,
+        old: &TrainGate,
+        jobs: &TrainJobs,
+        current: bool,
+    ) -> Result<bool> {
+        let Some(search) = &old.search else {
+            return Ok(false);
+        };
+        let begins = |n: usize| self.members.get(..n) == Some(&old.members[..n]);
+        let goes_on = current && begins(search.bad);
+        let width = old.width();
+        let whole = self.members.len() == width && begins(width) && !jobs.is_empty();
+        if self.platforms != old.platforms || !(goes_on || whole) {
+            return Ok(false);
+        }
+        self.search = goes_on.then(|| search.clone());
+        self.restart.clone_from(&old.restart);
+        self.sent = Some(SentAs {
+            request: old.request()?,
+            after: old.after(),
+        });
+        Ok(true)
+    }
+
+    /// Whether the jobs of `old` are those of this gate too.
+    pub(crate) fn keeps_work_of(&self, old: Option<&TrainGate>) -> Result<bool> {
+        let (Some(sent), Some(old)) = (&self.sent, old) else {
+            return Ok(false);
+        };
+        Ok(sent.request == old.request()? && self.tip() == old.tip())
     }
 
     /// How many members the gate of now has. Any member can be at fault, as checks read the
@@ -214,6 +254,9 @@ impl TrainGate {
     }
 
     pub(crate) fn after(&self) -> u64 {
+        if let Some(sent) = &self.sent {
+            return sent.after;
+        }
         self.members
             .iter()
             .map(|m| m.after)
@@ -238,6 +281,9 @@ impl TrainGate {
     // The stable request includes *all* visits, merges and platforms.
     pub(crate) fn request(&self) -> Result<String> {
         use sha2::{Digest, Sha256};
+        if let Some(sent) = &self.sent {
+            return Ok(sent.request.clone());
+        }
         Ok(format!(
             "train-{:x}",
             Sha256::digest(serde_json::to_vec(self)?)
@@ -893,6 +939,15 @@ impl Kept {
         self.train_answers.clear();
     }
 
+    /// The same work goes on for fewer members, so its cost stays with this gate.
+    fn carry_gate(&mut self, gate: TrainGate) {
+        if let Some(red) = &mut self.train_red {
+            red.go_on(&gate, &self.queue);
+        }
+        self.review_wait.since = None;
+        self.train_gate = Some(gate);
+    }
+
     /// The extra builds before the gate of now, and whether all of its own are. Those of a
     /// search are, also where an earlier lander saved it without a count.
     fn spent(&self) -> (usize, bool) {
@@ -1198,6 +1253,30 @@ impl Journal {
         Ok(lock_get(hub, &name).await?.map(|r| r.until))
     }
 
+    /// Ends once no holder has the lease, as after a release. Where the document cannot be
+    /// watched it never ends: the caller also waits for the lease's own end.
+    pub(crate) async fn given_back(hub: &dyn Hub, repo: &str) {
+        let watched = async {
+            let name = format!("doc.lander.dispatch.{}", queue::token(repo)?);
+            // The document as it is now comes first, so no release is missed.
+            let mut writes = hub.doc_watch(&name).await?;
+            while let Some(doc) = writes.next().await {
+                doc?;
+                // Read again: a later write can have the lease once more.
+                if lock_get(hub, &name).await?.is_none() {
+                    return Ok(());
+                }
+            }
+            anyhow::bail!("the watch of {name} ended")
+        };
+        let watched: Result<()> = watched.await;
+        if let Err(e) = watched {
+            let why = redact(&format!("{e:#}"));
+            tracing::warn!(repo, %why, "a release of the lease is not seen");
+            std::future::pending().await
+        }
+    }
+
     /// The revision that the last write was sent at, also of one that failed.
     pub fn revision(&self) -> Revision {
         self.lease.revision()
@@ -1377,8 +1456,8 @@ impl Journal {
     pub fn until(&self) -> Time {
         self.lease.record().until
     }
-    /// Which lease this is. A save can give up the lease and take another one
-    /// ([Self::save_if]), and a holder can have come between.
+    /// Which lease this is. A save can replace the lease by a new one
+    /// ([Self::save_if]), and where it ran out before that, a holder can have come between.
     pub(crate) fn lease_token(&self) -> &str {
         &self.lease.record().token
     }
@@ -1573,7 +1652,8 @@ impl Journal {
     /// [Self::save], where `allowed` is asked last before the journal is written. The kit's
     /// fenced write confirms the lease by a read of the hub, and the settings can change
     /// during that. So the lease is confirmed here, before `allowed`. Then one write at its
-    /// revision saves and gives up the lease, which is taken again after it. What the hub's
+    /// revision saves, and a new lease is taken over from this one. The document names a holder
+    /// all along, so a lander that waits for a release sees none (hgl-ai#7299). What the hub's
     /// own update reads first, and the way of the write, still come after `allowed`.
     async fn save_if(&mut self, mut kept: Kept, allowed: &Allowed<'_>) -> Result<()> {
         let value = self.document(&mut kept).await?;
@@ -1592,9 +1672,12 @@ impl Journal {
             return Err(lost().into());
         }
         allowed()?;
-        self.hub.doc_update(&name, value.clone(), token).await?;
+        let mut saved = value.clone();
+        saved["_lease"] = json!(record);
+        self.hub.doc_update(&name, saved, token).await?;
         // After an error here it is saved, and the next request finds its answer.
-        self.lease = lock_acquire(self.hub.clone(), &name, &record.holder, self.ttl).await?;
+        let hub = self.hub.clone();
+        self.lease = lock_take_over(hub, &name, &record.holder, self.ttl, &record).await?;
         if self.lease.value() != &value {
             // Another holder came between.
             return Err(lost().into());

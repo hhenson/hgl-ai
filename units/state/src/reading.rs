@@ -1,7 +1,7 @@
 //! How far the first read of the history is, for health, and the gate that
 //! keeps the events and the unit's `up` back until it ends. Requests are
 //! answered meanwhile.
-use crate::{Projector, late, usual::Shown};
+use crate::{Projector, late, saved::Fold, usual::Shown};
 use async_trait::async_trait;
 use futures::{StreamExt, stream};
 use hgl_ai_kit::{
@@ -37,12 +37,20 @@ pub(super) struct Reading {
     now: Mutex<Now>,
     /// A setting, and no progress: it is here since every fold has the reading.
     pub shown: Shown,
+    /// Another setting: whose saved picture is read and written.
+    pub fold: Fold,
 }
 
 impl Reading {
     pub fn showing(shown: Shown) -> Self {
         Self {
             shown,
+            ..Self::default()
+        }
+    }
+    pub fn of(fold: Fold) -> Self {
+        Self {
+            fold,
             ..Self::default()
         }
     }

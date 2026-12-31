@@ -3,7 +3,7 @@
 //! program and the first line of its journal, and lets the service login use fixed words
 //! of the helper. It touches no service. `install pair UNIT` does the rest as the login.
 use super::{console::User, *};
-use crate::pair::{ALONE, HANDS_OVER, ROOT, SLOTS, is_release, known, slot};
+use crate::pair::{HANDS_OVER, ROOT, SLOTS, is_release, known, slot, slotted};
 use std::os::unix::fs::{chown, symlink};
 
 /// Of `units/deploy/helper`, in the order of the digest.
@@ -89,8 +89,8 @@ impl Plan {
                 "unit.{name}.release must be COMMIT.BUILD, 40 hex digits and the builder's ID"
             );
             ensure!(
-                name != ALONE || unit.hands_over.is_none(),
-                "{ALONE} is no pair, so it has no hands_over"
+                slotted(name) || unit.hands_over.is_none(),
+                "{name} is no pair, so it has no hands_over"
             );
         }
         Ok(plan)
@@ -119,7 +119,7 @@ impl Plan {
 fn profile(account: &str, name: &str, hands_over: bool) -> String {
     let dir = format!("{ROOT}/{name}");
     let mut text = format!("deploy_user {account}\nbinary {dir}/bin/{name}\nstage {dir}/stage\n");
-    if name != ALONE {
+    if slotted(name) {
         text += &format!("manager {dir}/systemd-user-pair\n");
         if hands_over {
             text += "hands_over yes\n";
@@ -133,7 +133,7 @@ fn profile(account: &str, name: &str, hands_over: bool) -> String {
 fn rules(uid: u32, units: &BTreeSet<String>) -> String {
     let mut text = MARK.to_owned();
     for name in units {
-        let own: &[&str] = if name == ALONE {
+        let own: &[&str] = if !slotted(name) {
             &["status"]
         } else {
             &[
@@ -207,7 +207,7 @@ impl Owner<'_> {
             );
             let stage = root.join(&name).join("stage");
             let of = self.at(&stage).symlink_metadata()?.uid();
-            let same = name == ALONE
+            let same = !slotted(&name)
                 || self.there(&root.join(&name).join("service-user"))?
                     == Some(service_user(account, user.uid).into_bytes());
             ensure!(
@@ -249,12 +249,12 @@ impl Owner<'_> {
             directory(&tmp.join(dir), mode)?;
         }
         for (file, mode, bytes) in helper {
-            if name != ALONE || ["common.sh", "hgl-ai-deploy"].contains(file) {
+            if slotted(name) || ["common.sh", "hgl-ai-deploy"].contains(file) {
                 write(&tmp.join(file), bytes, *mode)?;
             }
         }
         write(&tmp.join("profile"), profile.as_bytes(), 0o644)?;
-        if name != ALONE {
+        if slotted(name) {
             let labels = SLOTS.map(|s| slot(name, s)).join(" ") + "\n";
             write(&tmp.join("labels"), labels.as_bytes(), 0o644)?;
             let user = service_user(&plan.account, user.uid);
@@ -296,7 +296,7 @@ impl Owner<'_> {
         let dir = Path::new(ROOT).join(name);
         let seconds = format!("{}\n", plan.manager_seconds).into_bytes();
         let mut files: Vec<_> = helper.iter().map(|(f, m, b)| (*f, *m, b)).collect();
-        if name == ALONE {
+        if !slotted(name) {
             files.truncate(2);
         } else {
             files.push(("manager_seconds", 0o644, &seconds));
@@ -417,7 +417,7 @@ impl Owner<'_> {
                 let said = self.run(status, &format!("the helper of {name}"))?;
                 let state = said.lines().next().unwrap_or_default().to_owned();
                 // The login has its rights, by a word that changes nothing.
-                let word = if name == ALONE { "status" } else { "selection" };
+                let word = if slotted(name) { "selection" } else { "status" };
                 let ask = self
                     .as_user(account, None, text(&user.home)?)
                     .args(["/usr/bin/sudo", "-n", "--", &helper, word])
@@ -650,6 +650,43 @@ mod tests {
         assert!(!ran.iter().any(|l| l.contains("systemctl")));
     }
 
+    /// hgl-ai#7287
+    #[test]
+    fn a_unit_without_a_service_has_no_manager_and_no_word_of_a_pair() {
+        let host = Host::new();
+        fs::write(host.file("tree"), "tree 1").unwrap();
+        host.run(&["tree", "deploy"], "").unwrap();
+        assert_eq!(
+            host.read("tree/profile"),
+            "deploy_user svc\nbinary /opt/hgl-v3/units/tree/bin/tree\n\
+             stage /opt/hgl-v3/units/tree/stage\n"
+        );
+        for file in ["labels", "service-user", "systemd-user-pair", "pair.sh"] {
+            assert!(!host.unit("tree").join(file).exists(), "{file}");
+        }
+        assert_eq!(host.read("tree/bin/tree"), "tree 1");
+        let rules = fs::read_to_string(host.at(RULES)).unwrap();
+        let words = |unit: &str| -> Vec<String> {
+            let helper = format!("{ROOT}/{unit}/hgl-ai-deploy ");
+            let lines = rules.lines().filter_map(|l| l.split_once(&helper));
+            lines.map(|(_, word)| word.to_owned()).collect()
+        };
+        assert_eq!(words("tree").len(), 6);
+        assert_eq!(words("tree"), words("deploy"));
+
+        // A later run renews its helper too, and it takes no other way to end its work.
+        host.helper("2");
+        host.run(&[], "").unwrap();
+        assert_eq!(host.read("tree/hgl-ai-deploy"), "hgl-ai-deploy 2");
+        assert!(!host.unit("tree/pair.sh").exists());
+        let text = format!(
+            "account='svc'\n[helper]\npath='/x'\nsha256='x'\n[unit.tree]\npath='/x'\n\
+             sha256='x'\nrelease='{RELEASE}'\nhands_over=false\n"
+        );
+        let why = host.give(&text).unwrap_err();
+        assert!(why.contains("tree is no pair"), "{why}");
+    }
+
     #[test]
     fn a_later_run_adds_units_and_renews_the_helper_and_no_program() {
         let host = Host::new();
@@ -701,7 +738,7 @@ mod tests {
         };
         let none = |_: &Host| ();
         refused(&none, &["console"], "", "a login of its own");
-        refused(&none, &["deploy-agent"], "", "no unit with a service");
+        refused(&none, &["deploy-agent"], "", "no unit that deploy can roll");
         refused(&none, &[], "", "names no unit");
         refused(&none, &["bridge"], "manager_seconds = 0", "from 1 to 99999");
         refused(&none, &["bridge"], "step_wait = 'soon'", "is not a wait");

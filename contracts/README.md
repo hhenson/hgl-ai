@@ -709,6 +709,38 @@ object with one key, its kind. One of each:
   without that, it still holds the task, and the coordinator tells the controller once.
 - An event without `waits_for` means what it meant before the field came.
 
+## Version drift, idle test queues and disk use
+
+`evt.watcher.stall.v5` (hgl-ai#7244) adds two kinds and more evidence for a third. All
+else is as in v4, save that a `not_run_wait` of a build or a run now refuses a top-level
+`repo`: `task.repo` and `parts.repo` name its repository. The kinds of v4 stand in v5 by
+reference, so v4's schema stays as long as v5 does.
+
+| Kind | Evidence from | Limit |
+| --- | --- | --- |
+| `version_drift` | `units` of each `doc.state.host.v2` | `stall_limits.version_drift` in `doc.rules.v2` |
+| `test_queue_idle` | `doc.tester.resources.v1` of the host | `queue_stall_seconds` of that row |
+| `disk`: `largest`, `over_budget` | `trees` of the `doc.state.host.v2` | `stall_limits.target_budget_gb`, held against `build_bytes` alone |
+
+The schema cannot say these, so the reader checks them: a drift names each host once, at
+least two hosts and at least two versions, and a tree in `over_budget` has more
+`build_bytes` than the budget. The `reader-bad` examples show each.
+
+Zero turns each of the three limits off, so no event has it. A version counts for drift
+only where the unit's entry has the same `boot` as its host's row. An entry of an earlier
+boot, or one without that evidence, is no running version.
+
+**Rollout.** In order:
+
+1. State and the notifier read v5. State provides `doc.state.host.v2`. No unit does yet,
+   and the `trees` of v1 leave out a v3 task tree that nobody uses, so a list made from it
+   would look complete and be wrong.
+2. The watcher consumes `doc.state.host.v2` and `doc.tester.resources.v1`. Only then does
+   it fill `largest` and `over_budget` and report `version_drift` and `test_queue_idle`.
+
+Until then the watcher keeps v2 and v4, and both stay for the readers and the stored
+events that have them.
+
 ## Rights follow the names
 
 A unit publishes `evt.<unit>.>`, writes `doc.<unit>.>`, and nothing else.
