@@ -26,6 +26,9 @@ impl Script {
             actual.contains(&expected),
             "expected {expected}, got {actual}"
         );
+        if code == 0 && expected == WORKTREE_ADD {
+            lay_out_worktree(args);
+        }
         std::process::Output {
             status: std::process::ExitStatus::from_raw(code << 8),
             stdout: out.into(),
@@ -53,6 +56,20 @@ impl Script {
     pub(crate) fn done(&self) {
         assert!(self.0.lock().unwrap().is_empty());
     }
+}
+
+const WORKTREE_ADD: &str = "worktree add";
+
+/// What `git --git-dir CLONE worktree add ... SRC FROM` leaves for the checks of a checkout.
+fn lay_out_worktree(args: &[std::ffi::OsString]) {
+    let (clone, src) = (Path::new(&args[1]), Path::new(&args[args.len() - 2]));
+    let git_dir = clone.join("worktrees/src");
+    let link = src.join(".git");
+    std::fs::create_dir_all(&git_dir).unwrap();
+    std::fs::create_dir_all(src).unwrap();
+    std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/topic\n").unwrap();
+    std::fs::write(git_dir.join("gitdir"), format!("{}\n", link.display())).unwrap();
+    std::fs::write(&link, format!("gitdir: {}\n", git_dir.display())).unwrap();
 }
 
 pub(crate) struct Fixture {
@@ -115,25 +132,96 @@ fn a_fetch_retries_a_moved_ref_and_succeeds() {
 const OLD_VALUE: &str =
     "error: fetching ref refs/remotes/origin/other failed: incorrect old value provided";
 
-#[test]
-fn a_clone_is_ready_after_its_fetch_met_another_one() {
-    for met in [1, 2] {
-        let f = fixture();
-        let clone = f.trees.layout.clone_dir(&f.file.repo).unwrap();
-        std::fs::create_dir_all(&clone).unwrap();
-        std::fs::write(clone.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+/// A turn asks for its tree, and the fetch of the clone fails `met` times.
+fn make_after(met: usize) -> (Fixture, Result<serde_json::Value>) {
+    let f = fixture();
+    let head = "b".repeat(40);
+    let hooks = f.trees.layout.clone_dir("demo").unwrap().join("hooks");
+    let hook = hooks.join("reference-transaction");
+    f.script.expect(&[
+        ("init --quiet --bare", 0, ""),
+        ("config --type=bool --get core.bare", 0, "true"),
+        ("remote get-url origin", 1, ""),
+        ("remote add origin", 0, ""),
+    ]);
+    for _ in 0..met {
+        f.script.expect_failure(FETCH, 1, OLD_VALUE);
+    }
+    if met <= 3 {
         f.script.expect(&[
-            ("config --type=bool --get core.bare", 0, "true\n"),
-            ("remote get-url origin", 0, ""),
-            ("remote set-url origin", 0, ""),
+            (FETCH, 0, ""),
+            ("worktree prune", 0, ""),
+            ("ls-remote --heads origin", 0, ""),
+            (
+                "rev-parse --verify --quiet refs/remotes/origin/main",
+                0,
+                &head,
+            ),
+            ("worktree list --porcelain -z", 0, ""),
+            ("show-ref --exists refs/heads/topic", 2, ""),
+            (WORKTREE_ADD, 0, ""),
+            ("rev-parse --verify HEAD", 0, &head),
+            ("rev-parse --verify origin/main", 0, &head),
+            ("config --local --get extensions.refStorage", 1, ""),
+            ("config --type=path -z --get-all core.hooksPath", 1, ""),
+            (
+                "config --local --get core.hooksPath",
+                0,
+                hooks.to_str().unwrap(),
+            ),
+            (
+                "rev-parse --path-format=absolute --git-path hooks/",
+                0,
+                hook.to_str().unwrap(),
+            ),
+            ("ls-files --stage -z", 0, ""),
         ]);
-        for _ in 0..met {
-            f.script.expect_failure(FETCH, 1, OLD_VALUE);
-        }
-        f.script.expect(&[(FETCH, 0, "")]);
-        assert_eq!(f.trees.ensure_clone(&f.file.repo).unwrap(), clone);
+    }
+    let made = f.trees.take(
+        &serde_json::json!({
+            "task": {"repo": "demo", "issue": 8},
+            "create": {"kind": "implement", "title": "Topic", "branch": "topic", "base": "main"},
+            "user": {"kind": "turn", "turn": "20261231T110000Z-turn",
+                "seat": {"kind": "worker", "role": "impl", "repo": "demo", "issue": 8}},
+        }),
+        false,
+    );
+    (f, made)
+}
+
+#[test]
+fn a_turn_gets_its_tree_after_the_fetch_met_another_one() {
+    for met in [1, 2, 3] {
+        let (f, made) = make_after(met);
+        let made = made.unwrap();
+        assert_eq!(made["file"]["branch"], "topic");
+        let dir = Path::new(made["dir"].as_str().unwrap());
+        assert!(dir.join(TASK_FILE).is_file() && dir.join("user.json").is_file());
         f.script.done();
     }
+}
+
+/// The new words get the tries of the older ones, and no more.
+#[test]
+fn a_turn_gets_no_tree_when_each_try_met_another_fetch() {
+    let (f, made) = make_after(4);
+    let error = made.unwrap_err();
+    assert!(
+        matches!(&error, TreeError::Git { code: Some(1), stderr, .. } if stderr == OLD_VALUE),
+        "{error:?}"
+    );
+    let dir = (f.trees.layout)
+        .task_dir(
+            &Seat::default(),
+            &TaskKey {
+                issue: 8,
+                ..f.file.task()
+            },
+            false,
+        )
+        .unwrap();
+    assert!(!dir.join(TASK_FILE).exists() && !dir.join("user.json").exists());
+    f.script.done();
 }
 
 #[test]
