@@ -2074,6 +2074,7 @@ keep_sweep         1m
 kept_bytes         68719476736
 kept_retry         30s
 left_look          10m
+left_measure       6h
 look_retry         30s
 owner_retry        30s
 ready_ask          30s

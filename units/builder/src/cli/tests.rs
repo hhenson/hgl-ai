@@ -467,6 +467,13 @@ async fn control_turns_list_and_show_only_public_builds() {
             .unwrap_err();
         assert_eq!(why.to_string(), "unknown build");
     }
+    // The left places are the operator's (hgl-ai#7349).
+    let bulk = ["tree-remove", "--left", "host-a", "--reason", "full"];
+    for (cmd, args) in [("status", &[][..]), ("left", &[]), ("override", &bulk)] {
+        let args: Vec<_> = args.iter().map(|s| s.to_string()).collect();
+        let why = client(relay.as_ref(), cmd, &args, None).await.unwrap_err();
+        assert!(why.to_string().contains("is for the operator"), "{why}");
+    }
 }
 
 #[tokio::test]
@@ -1767,7 +1774,7 @@ async fn the_left_places_of_a_host_are_shown_and_asked_for_one_by_one() {
     let place = |issue: u64, size: Value| {
         json!({"place":format!("host-a=demo={issue}"),"repo":"demo","issue":issue,
             "reason":"nothing proves it","since":format!("202612{issue}T000000Z"),
-            "size_bytes":size,"in_use":issue == 13})
+            "size_bytes":size,"in_use":issue == 13,"ask":format!("left-{issue}-0")})
     };
     let places = [
         place(12, json!(5u64 << 30)),
@@ -1817,6 +1824,7 @@ async fn the_left_places_of_a_host_are_shown_and_asked_for_one_by_one() {
             assert_eq!(m.env.host.as_deref(), Some("host-a"));
             assert_eq!(m.body["item"], json!({"id":place,"host":"host-a"}));
             assert_eq!(m.body["reason"], "full");
+            assert!(m.env.id.starts_with("left-1"), "{}", m.env.id);
             let journal = json!({"key":place,"answer":{"salvage":"the/patch"}});
             let name = format!("doc.builder.salvage.{}", m.env.id);
             builder.doc_create(&name, journal).await.unwrap();
@@ -1843,7 +1851,13 @@ async fn the_left_places_of_a_host_are_shown_and_asked_for_one_by_one() {
             .contains("stays  host-a=demo=14  its task is open")
     );
 
-    // A builder that does not answer is asked once.
+    // A builder that does not answer is asked once, and asked again it is the same request.
+    let hidden = json!({"place":"host-a=demo=11","repo":"demo","issue":11,"hold":"not closed"});
+    let more =
+        json!({"host":"host-a","places":[hidden, place(15, Value::Null), place(16, Value::Null)]});
+    crate::service::replace(builder.as_ref(), &format!("{LEFT}host-a"), more)
+        .await
+        .unwrap();
     let before = hub.stored().len();
     let time = async {
         hub.until(|h| h.stored().len() > before).await;
@@ -1857,7 +1871,10 @@ async fn the_left_places_of_a_host_are_shown_and_asked_for_one_by_one() {
     let told = error
         .downcast_ref::<hgl_ai_kit::command::WithValue>()
         .unwrap();
-    assert_eq!(told.value[0]["state"], "not known");
-    assert_eq!(told.value[1]["state"], "not asked");
+    assert_eq!(told.value[0]["why"], "not closed");
+    assert_eq!(told.value[1]["state"], "not known");
+    assert_eq!(told.value[2]["state"], "not asked");
     assert_eq!(hub.stored().len(), before + 1);
+    let request = hub.stored().last().unwrap().decode().unwrap();
+    assert_eq!(request.env.id, "left-15-0");
 }

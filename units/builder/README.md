@@ -82,7 +82,7 @@ the full figures and refusal details.
 `status BUILD` prints a human-readable summary of the build (identity, commits, step
 outcomes and any `way_out` command hint) without `--json`, and the full build record
 (including `way_out` and any artifact `files`) with `--json`.
-`status` alone and `left [HOST]` show the places of finished tasks that no end removes any more, and `override tree-remove --left HOST` removes them ([Left places](docs/task-end.md#left-places)).
+`status` alone and `left [HOST]` show the places of finished tasks that no end removes any more, and `override tree-remove --left HOST` removes them, for the operator alone, as a turn's relay does not give them ([Left places](docs/task-end.md#left-places)).
 `build --help` lists the commands and reads no setting. In a turn, where
 `HGL_AI_RELAY` is set, the commands that ask or read go to the turn's relay and
 read no host file. An override that names a host is refused there. `serve`,

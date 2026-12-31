@@ -128,6 +128,9 @@ impl Worker {
             if let Err(error) = worker.insist(h.as_ref(), &request.env.id, save).await {
                 tracing::error!(%name, %error, "could not save tree override result");
             }
+            if action.way == "tree-remove" {
+                worker.left_changed();
+            }
             outcome
         });
         let job = Pending {
@@ -211,6 +214,7 @@ impl Worker {
                 let lane = self.lane.clone();
                 let place = key.to_owned();
                 let fence = self.on_checkout(move || Ok(lane.fence(&place))).await?;
+                self.check_left(h, key, id).await?;
                 let mut plan = json!({"key":key});
                 if let Some(issue) = issue {
                     let history = self.history(h).await?;
@@ -266,7 +270,6 @@ impl Worker {
             bail!("{reason}");
         }
         let result = plan.get("answer").with_context(missing)?;
-        self.left_changed();
         if let Some(issue) = issue {
             let handled = self
                 .finish_salvage(h, repo, issue, &plan["target"], id)

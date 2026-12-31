@@ -82,26 +82,32 @@ It writes them to `doc.builder.left.<host>`, each with its reason, its size, whe
 `hgl-ai build left [HOST]` lists the places.
 The `left places` check of `health` warns while there is one.
 
-A place is on the list if State does not have its task open, and one of these holds:
+A place is on the list if State does not have its task open, no build of the task that has it here is to end yet, and one of these holds:
 
 - the task's record has `left` or `waiting_for_salvage`;
 - the record says `done`, and the place still stands;
 - a build of the task had the place here, no end of the task is on record for this host, and State has the task closed.
-  So it is with a place from before builders removed places by their opening (#6654), and where the end never came here.
 
-A place whose removal is still owed is not on it, nor one with a build that has not ended.
+A place whose removal is still owed is not on it.
 This list proves no end, and the builder removes nothing by it.
 
 The size is the length of the files, a file with several names once.
 Where files are compressed or share blocks as clones, as on APFS, a removal frees less.
-A place is measured once, when it is found.
-With a remote executor no size is known.
+The size of an idle place counts for `waits.left_measure`, and one in use is measured at each look.
+Where a directory cannot be read, or with a remote executor, the place is told as not measured.
 
-`hgl-ai build override tree-remove --left HOST --reason TEXT` asks for each place on the list as `override tree-remove PLACE` does, one after the other, and tells what came of each.
-Each has its own request and record, and tree saves what is not on the forge and refuses a place in use.
-Right before each request the command reads State again: the place of a task that is open by then stays.
-A task that is opened again between that read and tree's removal can lose its idle place, as with the override for one place; its work is saved.
-After a request without an answer the command asks for no more. Run it again for the rest.
+`hgl-ai build override tree-remove --left HOST --reason TEXT` asks for each place on the list by an `override tree-remove` of its own, one after the other, and tells what came of each.
+Tree saves what is not on the forge and refuses a place in use.
+The builder gives each listed place the ID of its request (`ask`), made of the place, its life, its trees and the end on record.
+With such a request, once it holds the cleanup lock and the fence of the place, the builder judges the place again.
+It refuses if the list would not give that place that ID any more: the task was opened again, a build is to use the place, or the place is another one.
+A place whose task State does not have as closed gets no ID, and `hold` says so. Name it in `override tree-remove PLACE` if it is to go.
+State follows the forge: an opening that State has not read yet is not seen. Its idle place can go then, with its work saved.
+
+After a request without an answer the command asks for no more.
+The same command goes on with that request under its ID, and then asks for the rest.
+A refused place gets another ID at the next look.
+One whose request has no recorded answer from tree gets none: check it by hand, as above.
 
 If tree reports `not-on-forge`, the builder acknowledges the event and saves the pending
 cleanup. The task's logs and artifacts remain available across restarts,

@@ -105,6 +105,9 @@ pub struct Waits {
     /// beside the look after each change.
     #[serde(with = "text")]
     pub left_look: Duration,
+    /// How long the size of such a place counts while nothing uses the place.
+    #[serde(with = "text")]
+    pub left_measure: Duration,
     /// How long the copy of an artifact is tried again after a fault of the host. 0: once.
     #[serde(with = "text")]
     pub artifact_copy: Duration,
@@ -156,6 +159,7 @@ impl Default for Waits {
             // A release waits for the builds of its packages first.
             claim_late: Duration::from_secs(3600),
             left_look: Duration::from_secs(600),
+            left_measure: Duration::from_secs(6 * 3600),
             artifact_copy: Duration::from_secs(60),
             artifact_retry: Duration::from_secs(5),
             fault_known: Duration::from_secs(7 * 86400),
@@ -226,6 +230,7 @@ impl Waits {
                 "claim_look" => &mut waits.claim_look,
                 "claim_late" => &mut waits.claim_late,
                 "left_look" => &mut waits.left_look,
+                "left_measure" => &mut waits.left_measure,
                 "artifact_copy" => &mut waits.artifact_copy,
                 "artifact_retry" => &mut waits.artifact_retry,
                 "fault_known" => &mut waits.fault_known,
@@ -290,6 +295,7 @@ impl Waits {
         within("claim_look", self.claim_look, 1, 3600)?;
         within("claim_late", self.claim_late, 60, 7 * 86400)?;
         within("left_look", self.left_look, 60, 86400)?;
+        within("left_measure", self.left_measure, 60, 30 * 86400)?;
         within("artifact_copy", self.artifact_copy, 0, 600)?;
         within("artifact_retry", self.artifact_retry, 1, 60)?;
         within("fault_known", self.fault_known, 3600, 90 * 86400)?;

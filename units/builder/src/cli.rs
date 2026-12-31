@@ -160,7 +160,8 @@ run --purpose iterate --repo REPO --issue N --head SHA --unit UNIT --steps A,B
                                        TEST only the named build steps
 again BUILD                            ask again for a build that did not run
 status BUILD                           its record, and the command that gets past its state
-status                                 the places of finished tasks that each builder left
+status                                 for the operator: the places of finished tasks that
+                                       each builder left
 left [HOST]                            each of these places, with its size and reason
 status --salvage ID                    the recorded tree answer for a tree-remove request
 show BUILD                             the same record, including any kept pack
@@ -1187,18 +1188,34 @@ async fn left_hosts(h: &dyn Hub, host: Option<&str>) -> Result<Vec<Value>> {
     }
     Ok(rows)
 }
+/// Send `draft` and wait for its reply. `Err`: the ID of a request that nobody answered.
+async fn ask(h: &dyn Hub, draft: Draft) -> Result<std::result::Result<Reply, String>> {
+    let until = h.clock().now() + chrono::Duration::minutes(5);
+    Ok(match h.request(draft, until).await? {
+        Answer::Reply(m) => Ok(Reply::of(&m.body).context("invalid reply")?.1),
+        Answer::NoAnswer { id } => Err(id),
+    })
+}
+/// The operator's alone: a turn's relay gives only the builds.
+fn not_in_turn(h: &dyn Hub, what: &str) -> Result<()> {
+    ensure!(
+        !in_turn(h),
+        "{what} is for the operator: a turn's relay does not give the left places"
+    );
+    Ok(())
+}
 /// What came of one place of [`remove_left`].
 enum Removal {
     /// With the path of the work that tree saved first.
     Removed(Option<String>),
-    /// Its task is open.
-    Stays,
+    /// The builder does not let it be asked for by the list, or its task is open by now.
+    Stays(String),
     Refused(String),
     /// The builder, or the hub, does not answer: the next one would wait as long.
     Silent(String),
 }
-/// Ask for the left place `row` of `host` as `override tree-remove PLACE` does. Whether its
-/// task is open is read right before.
+/// Ask for the left place `row` of `host` under the ID that its builder gave it. The builder
+/// judges under its own lock whether the place is still as listed.
 async fn remove_one(h: &dyn Hub, host: &str, row: &Value, args: &[String]) -> Result<Removal> {
     let repo = row["repo"]
         .as_str()
@@ -1206,21 +1223,20 @@ async fn remove_one(h: &dyn Hub, host: &str, row: &Value, args: &[String]) -> Re
     let issue = row["issue"]
         .as_u64()
         .context("a left place without its issue")?;
+    let Some(id) = row["ask"].as_str() else {
+        let why = row["hold"].as_str().unwrap_or("its builder gives no ID");
+        return Ok(Removal::Stays(why.into()));
+    };
     if left::task(h, repo, issue).await? == left::Task::Open {
-        return Ok(Removal::Stays);
+        return Ok(Removal::Stays("its task is open".into()));
     }
     let (body, _) = override_body(args)?;
-    let draft = Draft::new("req.builder.override", body).v(3).host(host);
-    let draft = draft.id(override_id(Some(host)));
-    let until = h.clock().now() + chrono::Duration::minutes(5);
-    let (id, reply) = match h.request(draft, until).await? {
-        Answer::Reply(m) => Reply::of(&m.body).context("invalid reply")?,
-        Answer::NoAnswer { id } => {
-            return Ok(Removal::Silent(unanswered(
-                "override",
-                "tree-remove",
-                &id,
-                "",
+    let draft = Draft::new("req.builder.override", body).v(3);
+    let reply = match ask(h, draft.host(host).id(id)).await? {
+        Ok(reply) => reply,
+        Err(id) => {
+            return Ok(Removal::Silent(format!(
+                "no answer to {id}: the same command goes on with this request"
             )));
         }
     };
@@ -1234,6 +1250,7 @@ async fn remove_one(h: &dyn Hub, host: &str, row: &Value, args: &[String]) -> Re
 /// `override tree-remove --left HOST`: [`remove_one`] for each left place of the host, one
 /// after the other, and what came of each.
 async fn remove_left(h: &dyn Hub, host: &str, rest: &[String]) -> Result<Done> {
+    not_in_turn(h, "override tree-remove --left")?;
     ensure!(
         !rest.iter().any(|arg| arg == "--id"),
         "each place is a request of its own: with --id name the PLACE"
@@ -1261,7 +1278,7 @@ async fn remove_left(h: &dyn Hub, host: &str, rest: &[String]) -> Result<Done> {
                 Removal::Removed(saved) => {
                     ("removed", saved.map(|path| format!("work saved in {path}")))
                 }
-                Removal::Stays => ("stays", Some("its task is open".into())),
+                Removal::Stays(why) => ("stays", Some(why)),
                 Removal::Refused(why) => ("refused", Some(why)),
                 Removal::Silent(why) => {
                     silent = true;
@@ -1423,6 +1440,7 @@ pub(crate) async fn client(
             Ok(Done::new(rows.into(), text))
         }
         "left" => {
+            not_in_turn(h, "build left")?;
             let host = match args {
                 [] => None,
                 [host] => Some(host.as_str()),
@@ -1432,7 +1450,8 @@ pub(crate) async fn client(
             let text = render::left(&rows);
             Ok(Done::new(rows.into(), text))
         }
-        "status" if args.is_empty() && !in_turn(h) => {
+        "status" if args.is_empty() => {
+            not_in_turn(h, "build status without a BUILD")?;
             let mut rows = left_hosts(h, None).await?;
             let text = render::left_hosts(&rows);
             for row in rows.iter_mut().filter_map(Value::as_object_mut) {
@@ -1614,12 +1633,9 @@ pub(crate) async fn client(
                 }
                 return display(log.value);
             }
-            let reply = match h
-                .request(draft, h.clock().now() + chrono::Duration::minutes(5))
-                .await?
-            {
-                Answer::Reply(m) => Reply::of(&m.body).context("invalid reply")?.1,
-                Answer::NoAnswer { id } => {
+            let reply = match ask(h, draft).await? {
+                Ok(reply) => reply,
+                Err(id) => {
                     // In a turn it is not the ID of the draft.
                     let sent = matches!(&*way, "end" | "fresh" | "without");
                     let same = match &to {

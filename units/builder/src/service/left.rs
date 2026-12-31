@@ -12,6 +12,9 @@ const CHECK: &str = "left places";
 const UNPUSHED: &str = "it has work that is not on the forge";
 const DONE: &str = "the end of the task is done on record, and the place still stands";
 const NO_END: &str = "no end of the task is on record for this host";
+const NOT_CLOSED: &str = "State does not have its task as closed";
+/// How the ID of a request for a listed place begins. See [`Worker::check_left`].
+const ASK: &str = "left-";
 
 /// What State says of a task.
 #[derive(Debug, PartialEq, Eq)]
@@ -47,6 +50,8 @@ struct Standing {
     created_at: String,
     life: Value,
     in_use: bool,
+    /// Each tree with the time at which it was made.
+    trees: BTreeSet<String>,
 }
 
 /// The places of tasks on `host` in tree's list `rows`. The pool's are of no task.
@@ -70,6 +75,7 @@ fn standing(rows: &Value, host: &str) -> Result<BTreeMap<(String, u64), Standing
         let found = places.entry((repo.to_owned(), issue)).or_default();
         found.dirs.extend(row["path"].as_str().map(PathBuf::from));
         let created = row["created_at"].as_str().unwrap_or_default();
+        found.trees.insert(format!("{key} {created}"));
         if found.created_at.is_empty() || created < found.created_at.as_str() {
             found.created_at = created.into();
         }
@@ -81,24 +87,30 @@ fn standing(rows: &Value, host: &str) -> Result<BTreeMap<(String, u64), Standing
     Ok(places)
 }
 
-/// The bytes of the files below `dirs`, each file once however many names it has. It follows no link. `None`: `stop` said so first.
+/// The bytes of the files below `dirs`, each file once however many names it has. It follows
+/// no link. `None`: `stop` said so first, or a directory cannot be read.
 fn room(dirs: &[PathBuf], stop: impl Fn() -> bool) -> Option<u64> {
+    let gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
     let mut seen = BTreeSet::new();
     let mut total = 0;
-    let mut open: Vec<PathBuf> = dirs.to_vec();
-    while let Some(dir) = open.pop() {
+    let mut open: Vec<_> = dirs.iter().map(|dir| (dir.clone(), true)).collect();
+    while let Some((dir, top)) = open.pop() {
         if stop() {
             return None;
         }
-        // What goes away meanwhile takes no room.
-        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
-            let Ok(meta) = entry.metadata() else {
-                continue;
-            };
-            if meta.is_dir() {
-                open.push(entry.path());
-            } else {
-                total += bytes(&meta, &mut seen);
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            // What goes away meanwhile takes no room, but a tree itself has to be there.
+            Err(e) if gone(&e) && !top => continue,
+            Err(_) => return None,
+        };
+        for entry in entries {
+            let entry = entry.ok()?;
+            match entry.metadata() {
+                Ok(meta) if meta.is_dir() => open.push((entry.path(), false)),
+                Ok(meta) => total += bytes(&meta, &mut seen),
+                Err(e) if gone(&e) => {}
+                Err(_) => return None,
             }
         }
     }
@@ -186,45 +198,99 @@ impl Worker {
         }
     }
 
-    /// Tell the left places of this host. The list comes before the sizes that are not known
-    /// yet, as their walk can take minutes. A place keeps the size that it was found with.
+    /// Tell the left places of this host. The list comes before the sizes that are due, as
+    /// their walk can take minutes. An idle place keeps its size for `waits.left_measure`.
     pub(super) async fn look_at_left(&self, h: &dyn Hub) -> Result<()> {
         let name = format!("{LEFT}{}", self.lane.cfg.host);
         let last = h.doc_get(&name).await?.map(|d| d.value);
-        let found = self.left_places(h).await?;
+        let now = h.clock().now();
+        let fresh = self.lane.cfg.waits.get().left_measure;
         let mut rows = Vec::new();
-        let mut unknown = Vec::new();
-        for (mut row, dirs) in found {
-            let known = last.iter().flat_map(|d| d["places"].as_array()).flatten();
-            let known = known.filter(|old| {
-                ["place", "created_at", "life"]
+        let mut due = Vec::new();
+        for (mut row, dirs) in self.left_places(h, None).await? {
+            let mut known = last.iter().flat_map(|d| d["places"].as_array()).flatten();
+            let same = |old: &&Value| {
+                ["place", "life", "trees"]
                     .iter()
                     .all(|k| old[*k] == row[*k])
-            });
-            row["size_bytes"] = known
-                .map(|old| old["size_bytes"].clone())
-                .next()
-                .unwrap_or_default();
+            };
+            let old = known.find(same).cloned().unwrap_or_default();
+            for k in ["size_bytes", "measured_at"] {
+                row[k] = old[k].clone();
+            }
+            let at = old["measured_at"].as_str().and_then(parse_stamp);
+            let holds = !old["size_bytes"].is_null()
+                && old["in_use"] == false
+                && row["in_use"] == false
+                && at.is_some_and(|at| (now - at).to_std().is_ok_and(|age| age < fresh));
             // The paths of a remote executor are not of this host.
-            if row["size_bytes"].is_null() && self.lane.cfg.remote.is_none() {
-                unknown.push((rows.len(), dirs));
+            if !holds && self.lane.cfg.remote.is_none() {
+                due.push((rows.len(), dirs));
             }
             rows.push(row);
         }
         self.tell_left(h, &name, rows.clone()).await?;
-        if unknown.is_empty() {
+        if due.is_empty() {
             return Ok(());
         }
         let (closing, shutdown) = (self.closing.clone(), self.shutdown.clone());
+        let stop = move || closing.is_cancelled() || shutdown.is_cancelled();
+        let stopped = stop.clone();
         let sizes = tokio::task::spawn_blocking(move || {
-            let stop = || closing.is_cancelled() || shutdown.is_cancelled();
-            let sizes = unknown.into_iter().map(|(n, dirs)| (n, room(&dirs, stop)));
+            let sizes = due.into_iter().map(|(n, dirs)| (n, room(&dirs, &stop)));
             sizes.collect::<Vec<_>>()
         });
-        for (n, size) in sizes.await? {
+        let sizes = sizes.await?;
+        if stopped() {
+            return Ok(());
+        }
+        for (n, size) in sizes {
             rows[n]["size_bytes"] = json!(size);
+            rows[n]["measured_at"] = utc_stamp(now).into();
         }
         self.tell_left(h, &name, rows).await
+    }
+
+    /// Refuse the request `id` for `place` if it came from the list and the place is not as it
+    /// was listed. The caller holds the cleanup lock and the fence of the place, so what is
+    /// found here holds for every build of this host until tree has answered.
+    pub(super) async fn check_left(&self, h: &dyn Hub, place: &str, id: &str) -> Result<()> {
+        if !id.starts_with(ASK) {
+            return Ok(());
+        }
+        let found = self.left_places(h, Some(place)).await?;
+        ensure!(
+            found.iter().any(|(row, _)| row["ask"] == id),
+            "{place} is no longer as it was listed: its task was opened again, a build is to \
+             use it, or it changed. Look at `hgl-ai build left {}`",
+            self.lane.cfg.host
+        );
+        Ok(())
+    }
+
+    /// The ID under which `row`, whose place and end are `of`, is to be asked for. The same
+    /// place gets the same one until its request was refused, so asking again after a lost
+    /// answer goes on with that request. `Err`: why nobody may ask for it by the list.
+    async fn ask_id(&self, h: &dyn Hub, of: &Value) -> Result<std::result::Result<String, String>> {
+        use sha2::{Digest, Sha256};
+        let digest = hex::encode(Sha256::digest(of.to_string()));
+        for n in 0.. {
+            let id = format!("{ASK}{}-{n}", &digest[..32]);
+            let plan = h.doc_get(&format!("doc.builder.salvage.{id}")).await?;
+            let result = h.doc_get(&format!("doc.builder.tree-result.{id}")).await?;
+            match (plan, result) {
+                (_, None) => return Ok(Ok(id)),
+                (Some(plan), Some(_))
+                    if plan.value["answer"].is_null() && plan.value["refused"].is_null() =>
+                {
+                    return Ok(Err(format!(
+                        "request {id} has no recorded answer from tree: check the place by hand"
+                    )));
+                }
+                _ => {}
+            }
+        }
+        unreachable!("the numbers do not end")
     }
 
     async fn tell_left(&self, h: &dyn Hub, name: &str, rows: Vec<Value>) -> Result<()> {
@@ -237,7 +303,13 @@ impl Worker {
     /// Each left place of this host, with the directories of its trees. A place whose removal
     /// is still owed is none, nor is that of an open task, nor one without a decision that
     /// ended its task and without a build here: such a one is the bridge's to clear.
-    async fn left_places(&self, h: &dyn Hub) -> Result<Vec<(Value, Vec<PathBuf>)>> {
+    ///
+    /// `only`: that place alone.
+    async fn left_places(
+        &self,
+        h: &dyn Hub,
+        only: Option<&str>,
+    ) -> Result<Vec<(Value, Vec<PathBuf>)>> {
         let host = self.lane.cfg.host.as_str();
         let lane = self.lane.clone();
         let list = tokio::task::spawn_blocking(move || lane.listed()).await??;
@@ -257,6 +329,11 @@ impl Worker {
         let mut left = Vec::new();
         for (of, place) in standing(&list, host)? {
             let (repo, issue) = (&of.0, of.1);
+            let key = format!("{host}={repo}={issue}");
+            // A build that is to end yet can be of a later life than any end on record.
+            if only.is_some_and(|only| only != key) || builds.get(&of) == Some(&true) {
+                continue;
+            }
             let row = h.doc_get(&landing::landing(h, repo, issue)).await?;
             let row = row.map(|d| d.value).unwrap_or_default();
             let task = task(h, repo, issue).await?;
@@ -267,7 +344,7 @@ impl Worker {
             } else if row["waiting_for_salvage"] == true {
                 UNPUSHED
             } else if task == Task::Unknown
-                || builds.get(&of) != Some(&false)
+                || !builds.contains_key(&of)
                 || row["ended"] == true && !landing::settled(&row)
             {
                 continue;
@@ -276,16 +353,37 @@ impl Worker {
             } else {
                 NO_END
             };
+            let closed_now = matches!(task, Task::Closed(_));
             let closed = match task {
                 Task::Closed(at) => at,
                 _ => None,
             };
             let ended = row["ended_at"].as_str().and_then(|at| at.parse().ok());
             let since = ended.or(closed).or_else(|| parse_stamp(&place.created_at));
+            // What the operator is shown and asks for: another life, tree or end is another.
+            let ask = match closed_now {
+                true => {
+                    let of = json!([
+                        key,
+                        place.life,
+                        place.trees,
+                        closed,
+                        row["ended_by"],
+                        row["left_by"],
+                        reason
+                    ]);
+                    self.ask_id(h, &of).await?
+                }
+                false => Err(NOT_CLOSED.into()),
+            };
+            let (ask, hold) = match ask {
+                Ok(id) => (Some(id), None),
+                Err(why) => (None, Some(why)),
+            };
             left.push((
-                json!({"place":format!("{host}={repo}={issue}"),"repo":repo,"issue":issue,
-                    "reason":reason,"since":since.map(utc_stamp),"created_at":place.created_at,
-                    "life":place.life,"in_use":place.in_use}),
+                json!({"place":key,"repo":repo,"issue":issue,"reason":reason,
+                    "since":since.map(utc_stamp),"created_at":place.created_at,"life":place.life,"trees":place.trees,
+                    "in_use":place.in_use,"ask":ask,"hold":hold}),
                 place.dirs,
             ));
         }
@@ -315,6 +413,8 @@ mod tests {
         let with_links = room(&dirs, || false).unwrap();
         assert!(with_links < 2 << 20, "{with_links}");
         assert_eq!(room(&dirs, || true), None);
-        assert_eq!(room(&[root.path().join("gone")], || false), Some(0));
+        // A tree that is not there, or that is no directory, has no size: not one of zero.
+        assert_eq!(room(&[root.path().join("gone")], || false), None);
+        assert_eq!(room(&[place.join("two")], || false), None);
     }
 }
