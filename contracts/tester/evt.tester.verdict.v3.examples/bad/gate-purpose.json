@@ -1,0 +1,43 @@
+{
+  "env": {
+    "kind": "evt.tester.verdict",
+    "v": 3,
+    "sender": "tester.test-a",
+    "id": "main-tested",
+    "time": "20261231T192000Z"
+  },
+  "body": {
+    "purpose": "gate",
+    "batch": "main-20261231-01",
+    "repo": "demo",
+    "head": "1111111111111111111111111111111111111111",
+    "unit": "cli",
+    "platform": "linux",
+    "arch": "x86_64",
+    "id": "20261231-193000-bb0001",
+    "kind": "main",
+    "build": "20261231-192000-aa0001",
+    "builder": "build-a",
+    "host": "test-a",
+    "ask": "ask-main-linux",
+    "tree": "2222222222222222222222222222222222222222",
+    "steps": [
+      {
+        "name": "unit",
+        "status": "pass"
+      },
+      {
+        "name": "nightly",
+        "status": "skipped",
+        "reason": "requires nightly trigger"
+      }
+    ],
+    "status": "pass",
+    "recipe_rev": 3,
+    "tests": {
+      "passed": 1,
+      "failed": 0,
+      "skipped": 0
+    }
+  }
+}

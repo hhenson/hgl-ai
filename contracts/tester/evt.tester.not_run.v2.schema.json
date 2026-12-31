@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Level: the task's. Main tests that could not run or were stopped. Host names the reporting tester, including when no tester could take the pair.",
+  "$ref": "main-test.v1.schema.json",
+  "properties": {
+    "status": {
+      "enum": [
+        "not-run",
+        "stopped"
+      ]
+    }
+  },
+  "required": [
+    "status",
+    "reason"
+  ]
+}

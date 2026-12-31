@@ -765,6 +765,55 @@ boot, or one without that evidence, is no running version.
 Until then the watcher keeps v2 and v4, and both stay for the readers and the stored
 events that have them.
 
+## Full runs of a fixed main
+
+The operator sends `req.builder.run.v4` once per recipe platform, with a common
+`batch`, repository and full commit SHA. Use the configured platform pairs for the
+recipe at that SHA, including the repository recipe where applicable. The caller
+keeps one build ID per (unit, platform, arch) in the batch. A replay preserves
+the envelope and build IDs. A host may take a pair only if it can run that pair.
+Wire `aarch64` is recipe platform suffix `arm64`.
+
+The builder requires the hub-authenticated `operator` identity, and verifies that
+the requested head is the tip or an ancestor of the configured primary's
+`refs/heads/main` at admission. Refuse if identity or membership cannot be verified.
+Acceptance replies with the build ID. Copy the observed tip into `main_head`.
+Check out exactly `head` on every host and take the build recipe and test recipe
+from that commit even if main moves. Where envelope `about` is present, its
+repository and head must agree if given. Reject issue and PR scope in both body
+and envelope. Match persisted request and result identities, including the
+platform pair, before acting on them.
+
+Run all steps applicable to main and the requested OS and architecture, in
+recipe order with dependencies. An absent trigger includes main. Honor
+platform exclusions declared by the recipe and bypass changed-path filters.
+Record one row per recipe step, with reasons for trigger and platform skips
+and for work blocked by a dependency or an earlier failure. Use the same rules
+for the complete main test plan. Run each applicable test step once, or hand off
+an empty plan if the recipe defines no test steps. A planned step that fails to
+execute cannot count as passed. Main work carries no merge, gate, compile-only
+reservation, reuse claim or release authority.
+
+The builder persists `doc.builder.build.v5`, publishes `evt.builder.built.v5`
+after pass or fail and uses `evt.builder.not_run.v2` for work that cannot run
+or is stopped. On pass it reserves one tester run ID, records the full test
+plan, and keeps the matching artifact pack available through the test run.
+Fail and not-run give no tester handoff. The tester validates the event sender,
+build ID, fixed head, tree and pair against the persisted build and uses the
+reserved ID to deduplicate event delivery. Its `doc.tester.run.v3` retains the
+passing event. It emits `evt.tester.run.v2` for lifecycle, `evt.tester.verdict.v3`
+after pass, fail or a plan with no applicable tests, and `evt.tester.not_run.v2`
+when tests cannot run or are stopped. A plan with no applicable tests ends as
+`skipped` with its reason and any recipe skip rows. The platform's outcome
+includes both build and test state where a handoff exists.
+
+Deploy readers of these main-only versions before enabling the operator request
+and builder event writers. The tester consumes the new built event and writes
+the new run record and outcomes together. `req.tester.run.v1` remains a direct
+request for its existing kinds. Existing writers retain their versions for
+their existing purposes. Landing and release readers exclude main runs from
+proof. Scheduling, reporting and monitoring belong to hgl-ai#7595.
+
 ## Rights follow the names
 
 A unit publishes `evt.<unit>.>`, writes `doc.<unit>.>`, and nothing else.

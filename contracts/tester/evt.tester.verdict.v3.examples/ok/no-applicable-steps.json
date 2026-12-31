@@ -1,0 +1,40 @@
+{
+  "env": {
+    "kind": "evt.tester.verdict",
+    "v": 3,
+    "sender": "tester.test-a",
+    "id": "main-test-skipped",
+    "time": "20261231T192000Z"
+  },
+  "body": {
+    "purpose": "main",
+    "batch": "main-20261231-05",
+    "repo": "demo",
+    "head": "1111111111111111111111111111111111111111",
+    "unit": "cli",
+    "platform": "linux",
+    "arch": "x86_64",
+    "id": "20261231-193000-bb0004",
+    "kind": "main",
+    "build": "20261231-192000-aa0006",
+    "builder": "build-a",
+    "host": "test-a",
+    "ask": "ask-main-test-skipped",
+    "tree": "2222222222222222222222222222222222222222",
+    "steps": [
+      {
+        "name": "nightly",
+        "status": "skipped",
+        "reason": "requires nightly trigger"
+      }
+    ],
+    "status": "skipped",
+    "recipe_rev": 3,
+    "tests": {
+      "passed": 0,
+      "failed": 0,
+      "skipped": 0
+    },
+    "reason": "no test steps apply to main"
+  }
+}

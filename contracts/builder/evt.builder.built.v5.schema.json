@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Level: the task's. Terminal main build outcome. Only pass offers the pinned artifacts and the complete test plan under the reserved run id.",
+  "$ref": "main-build.v1.schema.json",
+  "oneOf": [
+    {
+      "properties": {
+        "status": {
+          "const": "pass"
+        }
+      },
+      "required": [
+        "status",
+        "checkout_sha",
+        "tree",
+        "recipe_rev",
+        "handoff"
+      ]
+    },
+    {
+      "properties": {
+        "status": {
+          "const": "fail"
+        },
+        "handoff": {
+          "enum": []
+        }
+      },
+      "required": [
+        "status",
+        "checkout_sha",
+        "tree",
+        "recipe_rev",
+        "reason"
+      ]
+    }
+  ]
+}

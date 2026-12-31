@@ -1,0 +1,137 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Level: the task's. Persisted main build at doc.builder.build.<id>. Keep the authenticated original ask through placement and restart. Write terminal state before publishing its outcome.",
+  "type": "object",
+  "properties": {
+    "asked": {
+      "type": "object",
+      "properties": {
+        "request": {
+          "type": "object",
+          "properties": {
+            "env": {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "const": "req.builder.run"
+                },
+                "v": {
+                  "const": 4
+                },
+                "sender": {
+                  "const": "operator"
+                },
+                "about": {
+                  "type": "object",
+                  "properties": {
+                    "issue": {
+                      "enum": []
+                    },
+                    "pr": {
+                      "enum": []
+                    }
+                  }
+                },
+                "seat": {
+                  "enum": []
+                },
+                "seat_parts": {
+                  "enum": []
+                },
+                "role": {
+                  "enum": []
+                }
+              },
+              "$ref": "../common/envelope.v1.schema.json",
+              "required": [
+                "reply",
+                "until"
+              ]
+            },
+            "body": {
+              "$ref": "req.builder.run.v4.schema.json"
+            }
+          },
+          "required": [
+            "env",
+            "body"
+          ]
+        }
+      },
+      "required": [
+        "request"
+      ]
+    }
+  },
+  "required": [
+    "asked"
+  ],
+  "$ref": "main-build.v1.schema.json",
+  "oneOf": [
+    {
+      "properties": {
+        "status": {
+          "enum": [
+            "queued",
+            "paused",
+            "running"
+          ]
+        },
+        "handoff": {
+          "enum": []
+        }
+      },
+      "required": [
+        "status"
+      ]
+    },
+    {
+      "properties": {
+        "status": {
+          "const": "pass"
+        }
+      },
+      "required": [
+        "status",
+        "checkout_sha",
+        "tree",
+        "recipe_rev",
+        "handoff"
+      ]
+    },
+    {
+      "properties": {
+        "status": {
+          "const": "fail"
+        },
+        "handoff": {
+          "enum": []
+        }
+      },
+      "required": [
+        "status",
+        "checkout_sha",
+        "tree",
+        "recipe_rev",
+        "reason"
+      ]
+    },
+    {
+      "properties": {
+        "status": {
+          "enum": [
+            "not-run",
+            "stopped"
+          ]
+        },
+        "handoff": {
+          "enum": []
+        }
+      },
+      "required": [
+        "status",
+        "reason"
+      ]
+    }
+  ]
+}

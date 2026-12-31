@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Level: the task's. Terminal main test verdict, scoped to the fixed head, recipe platform and reserved run.",
+  "$ref": "main-test.v1.schema.json",
+  "oneOf": [
+    {
+      "properties": {
+        "status": {
+          "const": "pass"
+        }
+      },
+      "required": [
+        "status",
+        "recipe_rev"
+      ]
+    },
+    {
+      "properties": {
+        "status": {
+          "const": "fail"
+        }
+      },
+      "required": [
+        "status",
+        "recipe_rev",
+        "reason"
+      ]
+    },
+    {
+      "properties": {
+        "status": {
+          "const": "skipped"
+        }
+      },
+      "required": [
+        "status",
+        "reason"
+      ]
+    }
+  ]
+}

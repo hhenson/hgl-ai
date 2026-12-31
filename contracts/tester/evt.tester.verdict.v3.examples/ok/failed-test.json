@@ -1,0 +1,44 @@
+{
+  "env": {
+    "kind": "evt.tester.verdict",
+    "v": 3,
+    "sender": "tester.test-a",
+    "id": "main-test-failed",
+    "time": "20261231T192000Z"
+  },
+  "body": {
+    "purpose": "main",
+    "batch": "main-20261231-03",
+    "repo": "demo",
+    "head": "1111111111111111111111111111111111111111",
+    "unit": "cli",
+    "platform": "linux",
+    "arch": "x86_64",
+    "id": "20261231-193000-bb0002",
+    "kind": "main",
+    "build": "20261231-192000-aa0004",
+    "builder": "build-a",
+    "host": "test-a",
+    "ask": "ask-main-test-failed",
+    "tree": "2222222222222222222222222222222222222222",
+    "steps": [
+      {
+        "name": "unit",
+        "status": "fail"
+      },
+      {
+        "name": "nightly",
+        "status": "skipped",
+        "reason": "requires nightly trigger"
+      }
+    ],
+    "status": "fail",
+    "recipe_rev": 3,
+    "tests": {
+      "passed": 0,
+      "failed": 1,
+      "skipped": 0
+    },
+    "reason": "unit failed"
+  }
+}
