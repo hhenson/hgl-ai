@@ -11,14 +11,14 @@ use std::{
     num::NonZeroU64,
 };
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct LandingSettings {
     github: Github,
     #[serde(rename = "landing")]
     _landing: Landing,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 struct Landing {
     #[serde(default)]
     revoked: Vec<Revocation>,
@@ -28,7 +28,7 @@ struct Landing {
 
 /// A row of `landing.revoked`, refused unless it is exact. A row read loosely
 /// would revoke nothing, or all that its host ever sent.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Revocation {
     identity: String,
     through_seq: Option<NonZeroU64>,
@@ -81,12 +81,12 @@ impl<'de> Deserialize<'de> for Revocation {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 struct Github {
     gate: BTreeMap<String, Gate>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 struct Gate {
     #[serde(deserialize_with = "tier3_paths")]
@@ -131,7 +131,7 @@ fn prefixes<'de, D: Deserializer<'de>>(input: D, empty: &str) -> Result<Vec<Stri
     Ok(paths)
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(try_from = "bool")]
 struct Disabled;
 impl TryFrom<bool> for Disabled {
@@ -141,14 +141,14 @@ impl TryFrom<bool> for Disabled {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Hosted {
     Required,
     Advisory,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 struct Unit {
     verdicts: Vec<Platform>,
     #[serde(default, rename = "left_out")]
@@ -242,7 +242,7 @@ impl Gate {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(try_from = "String")]
 struct Platform;
 impl TryFrom<String> for Platform {
@@ -255,7 +255,7 @@ impl TryFrom<String> for Platform {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 struct Tier {
     review_receipt: Option<bool>,
 }
@@ -298,6 +298,14 @@ impl Area {
     pub(crate) fn needs_read(&self) -> bool {
         self.contracts || self.read
     }
+}
+
+const NO_SETTINGS: &str = "missing landing settings";
+const NO_PATHS: &str = "unresolved tier3_paths defaults";
+
+/// Whether a change waits for the landing settings alone to name its tier.
+pub(crate) fn unsettled(why: &str) -> bool {
+    matches!(why, NO_SETTINGS | NO_PATHS)
 }
 
 const TIER_LABELS: [(u8, &str); 3] = [(3, "tier-3"), (2, "tier-2"), (1, "tier-1")];
@@ -385,7 +393,7 @@ impl LandingSettings {
     pub(crate) fn area(&self, repo: &str, files: &[String]) -> Area {
         let Some(gate) = self.github.gate.get(repo) else {
             return Area {
-                unserved: Some("missing landing settings".into()),
+                unserved: Some(NO_SETTINGS.into()),
                 ..Area::default()
             };
         };
@@ -405,18 +413,11 @@ impl LandingSettings {
         pr: &[String],
         class: Requirement,
     ) -> Result<Assessment, &'static str> {
-        let gate = self
-            .github
-            .gate
-            .get(repo)
-            .ok_or("missing landing settings")?;
+        let gate = self.github.gate.get(repo).ok_or(NO_SETTINGS)?;
         let risk_high = [issue, pr]
             .iter()
             .any(|labels| has_label(labels, "risk-high"));
-        let prefixes = gate
-            .tier3_paths
-            .as_deref()
-            .ok_or("unresolved tier3_paths defaults")?;
+        let prefixes = gate.tier3_paths.as_deref().ok_or(NO_PATHS)?;
         let mut tier = classify_diff(prefixes, files, risk_high)
             .max(highest_tier(pr).unwrap_or(0))
             .max(highest_tier(issue).unwrap_or(0));

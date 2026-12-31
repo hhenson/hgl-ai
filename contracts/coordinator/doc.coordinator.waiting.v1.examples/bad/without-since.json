@@ -1,0 +1,7 @@
+{
+  "task": {"repo": "demo", "issue": 12},
+  "waits_for": [
+    {"thread": "q-0a1b2c3d"}
+  ],
+  "said": {"event": "evt-0021-7c1e", "sender": "bridge.host-a"}
+}
