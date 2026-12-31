@@ -101,6 +101,8 @@ struct Forge {
     unrelated: usize,
     /// Later pages of the feed fail.
     feed_pages: usize,
+    growing: Option<usize>,
+    growing_push: Option<usize>,
     pull_unavailable: bool,
     posts: usize,
     rejected: Option<crate::Result<Reply>>,
@@ -174,6 +176,8 @@ impl Default for Forge {
             late_branch: false,
             unrelated: 0,
             feed_pages: usize::MAX,
+            growing: None,
+            growing_push: None,
             pull_unavailable: false,
             posts: 0,
             rejected: None,
@@ -546,6 +550,26 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
                     return Ok(Reply::new(503, ""));
                 }
                 let feed = activities(&f);
+                if let Some(total) = f.growing {
+                    f.growing = Some(total + 1);
+                    let offset = (page - 1) * 50;
+                    let rows: Vec<_> = (offset..total.min(offset + 50))
+                        .map(|i| {
+                            let index = total - i;
+                            if f.growing_push == Some(index) {
+                                let mut push = feed[0].clone();
+                                push["id"] = json!(index + 100);
+                                push
+                            } else if index <= 2 {
+                                feed[feed.len() - index].clone()
+                            } else {
+                                json!({"id":index + 100,"op_type":"comment_issue"})
+                            }
+                        })
+                        .collect();
+                    return Ok(Reply::new(200, json!(rows).to_string())
+                        .with_header("x-total-count", total.to_string()));
+                }
                 // A short feed still takes two pages.
                 let size = 50.min(feed.len() - 1).max(1);
                 let page = feed.chunks(size).nth(page - 1).unwrap();

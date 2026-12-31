@@ -2,27 +2,48 @@
 //! worker in hand, and pipes and connections for each turn that runs. The soft limit that a
 //! service gets, 256 from launchd, runs out long before the host's hard one.
 //!
-//! The limits and the clamp are those of `units/cap/src/nofile.rs`. The programs that the
-//! bridge starts keep the soft limit that the bridge was given ([`keep`]).
+//! A hard limit is not always one that the kernel takes as a soft one: launchd states an
+//! infinite one, and macOS refuses more than its own ceiling. So the kernel is asked by
+//! trying ([`climb`]), on each platform alike. The programs that the bridge starts keep the
+//! soft limit that the bridge was given ([`keep`]).
 use std::{io, sync::OnceLock};
 
-/// The limits that this process was given, once [`raise`] has changed them.
+/// The limits that this process was given, once [`raise`] was to change them.
 static GIVEN: OnceLock<Limits> = OnceLock::new();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Limits {
-    soft: libc::rlim_t,
-    hard: libc::rlim_t,
+pub(super) struct Limits {
+    pub soft: libc::rlim_t,
+    pub hard: libc::rlim_t,
 }
 
-/// The soft limit to set: the hard limit, clamped by the platform's ceiling, and `None`
-/// where the soft limit is already there or above.
-fn target(at: Limits, ceiling: Option<libc::rlim_t>) -> Option<libc::rlim_t> {
-    let want = ceiling.map_or(at.hard, |c| at.hard.min(c));
-    (want > at.soft).then_some(want)
+/// Raise the soft limit from `given` to the highest that `set` takes, and give that. A
+/// limit that is too high is `EINVAL`, and leaves the last one that was taken.
+fn climb(given: Limits, mut set: impl FnMut(Limits) -> io::Result<()>) -> io::Result<libc::rlim_t> {
+    let mut takes = |soft| match set(Limits { soft, ..given }) {
+        Ok(()) => Ok(true),
+        Err(error) if error.raw_os_error() == Some(libc::EINVAL) => Ok(false),
+        Err(error) => Err(error),
+    };
+    if given.soft >= given.hard {
+        return Ok(given.soft);
+    }
+    if takes(given.hard)? {
+        return Ok(given.hard);
+    }
+    let (mut taken, mut refused) = (given.soft, given.hard);
+    while refused - taken > 1 {
+        let soft = taken + (refused - taken) / 2;
+        if takes(soft)? {
+            taken = soft;
+        } else {
+            refused = soft;
+        }
+    }
+    Ok(taken)
 }
 
-fn limits() -> io::Result<Limits> {
+pub(super) fn limits() -> io::Result<Limits> {
     let mut now = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
@@ -38,7 +59,7 @@ fn limits() -> io::Result<Limits> {
 }
 
 /// Async-signal-safe: [`keep`] calls it between fork and exec.
-fn set(to: Limits) -> io::Result<()> {
+pub(super) fn set(to: Limits) -> io::Result<()> {
     let to = libc::rlimit {
         rlim_cur: to.soft,
         rlim_max: to.hard,
@@ -53,12 +74,9 @@ fn set(to: Limits) -> io::Result<()> {
 /// Raise this process's soft limit to what the host allows. The hard limit stays.
 fn raise() -> io::Result<()> {
     let given = limits()?;
-    let Some(soft) = target(given, ceiling()) else {
-        return Ok(());
-    };
-    set(Limits { soft, ..given })?;
+    // Before the first try: also a raise that fails half-way is not for the programs.
     let _ = GIVEN.set(given);
-    Ok(())
+    climb(given, set).map(|_| ())
 }
 
 /// Raise the limit, and give the start line of the log with the one then in force. A
@@ -89,51 +107,44 @@ pub(super) fn keep(command: &mut tokio::process::Command) {
     unsafe { command.pre_exec(move || set(given)) };
 }
 
-/// The kernel's ceiling on a process's open files. macOS reports an infinite hard limit
-/// and refuses a soft one above this.
-#[cfg(target_os = "macos")]
-fn ceiling() -> Option<libc::rlim_t> {
-    let mut value: libc::c_int = 0;
-    let mut len: libc::size_t = std::mem::size_of_val(&value);
-    // SAFETY: the name is NUL-terminated; `value` and `len` are valid for the call.
-    let rc = unsafe {
-        libc::sysctlbyname(
-            c"kern.maxfilesperproc".as_ptr(),
-            (&raw mut value).cast(),
-            &mut len,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    let value = libc::rlim_t::try_from(value).ok();
-    value.filter(|v| rc == 0 && *v > 0).or_else(|| {
-        // SAFETY: sysconf reads a fixed kernel value and is thread-safe.
-        let most = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
-        libc::rlim_t::try_from(most).ok().filter(|v| *v > 0)
-    })
-}
-
-/// Linux takes the hard limit itself.
-#[cfg(not(target_os = "macos"))]
-fn ceiling() -> Option<libc::rlim_t> {
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn the_soft_limit_rises_to_what_the_host_allows_and_never_drops() {
-        let to = |soft, hard, ceiling| target(Limits { soft, hard }, ceiling);
-        assert_eq!(to(1024, 524_288, None), Some(524_288));
-        assert_eq!(to(524_288, 524_288, None), None);
-        // macOS: an infinite hard limit, of which the kernel takes no more than its ceiling.
+        // The kernel takes a soft limit up to `ceiling`, as macOS does.
+        let climbs = |soft, hard, ceiling| {
+            let mut now = soft;
+            let mut tries = 0;
+            let most = climb(Limits { soft, hard }, |to| {
+                tries += 1;
+                assert_eq!(to.hard, hard);
+                assert!(to.soft > now, "a try below what was taken");
+                if to.soft > ceiling {
+                    return Err(io::Error::from_raw_os_error(libc::EINVAL));
+                }
+                now = to.soft;
+                Ok(())
+            });
+            assert_eq!(most.unwrap(), now);
+            assert!(tries <= 65, "{tries}");
+            now
+        };
         let infinite = libc::RLIM_INFINITY;
-        assert_eq!(to(256, infinite, Some(245_760)), Some(245_760));
-        assert_eq!(to(245_760, infinite, Some(245_760)), None);
-        assert_eq!(to(infinite, infinite, Some(245_760)), None);
-        assert_eq!(to(256, 10_240, Some(245_760)), Some(10_240));
+        assert_eq!(climbs(1024, 524_288, infinite), 524_288);
+        assert_eq!(climbs(524_288, 524_288, infinite), 524_288);
+        assert_eq!(climbs(256, infinite, 245_760), 245_760);
+        assert_eq!(climbs(245_760, infinite, 245_760), 245_760);
+        assert_eq!(climbs(256, 10_240, 245_760), 10_240);
+        assert_eq!(climbs(infinite, infinite, 245_760), infinite);
+
+        let given = Limits {
+            soft: 256,
+            hard: 1024,
+        };
+        let refused = climb(given, |_| Err(io::Error::from_raw_os_error(libc::EPERM)));
+        assert_eq!(refused.unwrap_err().raw_os_error(), Some(libc::EPERM));
     }
 
     #[test]

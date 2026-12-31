@@ -29,7 +29,7 @@ pub(super) struct Link {
     logins: accounts::Shown,
     seats: Arc<watch::Sender<SeatLoop>>,
     /// Set by a stop: no call is made again from then on, unless a turn runs.
-    stopping: Arc<AtomicBool>,
+    stopping: Arc<watch::Sender<bool>>,
     /// The seat loop has a turn. A stop lets it end, so its seat outlives an outage.
     runs: Arc<AtomicBool>,
     /// Set by the second stop, which waits for no turn.
@@ -75,7 +75,7 @@ impl Bus {
     /// Whether this bridge was told to stop. The loop can still be at a step then, and no
     /// turn starts in what is left of it.
     pub fn stopping(&self) -> bool {
-        let stops = |link: &Link| link.stopping.load(Ordering::Relaxed);
+        let stops = |link: &Link| *link.stopping.borrow();
         self.link.as_ref().is_some_and(stops)
     }
 
@@ -115,7 +115,7 @@ impl Link {
             shown,
             logins: Default::default(),
             seats: Arc::new(watch::Sender::new(SeatLoop::Starts)),
-            stopping: Default::default(),
+            stopping: Arc::new(watch::Sender::new(false)),
             runs: Default::default(),
             cut: Default::default(),
             gave_up: Default::default(),
@@ -172,7 +172,14 @@ impl Link {
 
     /// The loop is to end for a stop, which an outage must not hold up where no turn runs.
     pub fn stop(&self) {
-        self.stopping.store(true, Ordering::Relaxed);
+        self.stopping.send_replace(true);
+    }
+
+    /// Return once this bridge was told to stop.
+    pub async fn stopped(&self) {
+        let mut stopping = self.stopping.subscribe();
+        // The sender lives as long as `self`, so the wait ends only at the stop.
+        let _ = stopping.wait_for(|stops| *stops).await;
     }
 
     /// The loop is to end now, whatever runs.
@@ -193,7 +200,7 @@ impl Link {
 
     fn gives_up(&self) -> bool {
         let set = |flag: &AtomicBool| flag.load(Ordering::Relaxed);
-        set(&self.cut) || (set(&self.stopping) && !set(&self.runs))
+        set(&self.cut) || (*self.stopping.borrow() && !set(&self.runs))
     }
 
     /// From here on seats are held, and an outage is waited out.

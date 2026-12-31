@@ -30,9 +30,10 @@ At its start the bridge raises its own soft limit on open files to what the host
 Its first line on standard error names the limit in force, and says so where the raise failed; the service goes on.
 Every program that the bridge starts keeps the limit that the bridge was given.
 
-Where the host has no open file or process left (`EMFILE`, `ENFILE`, `EAGAIN`), a turn whose command cannot start waits and tries again every 10 s, in every kind of seat.
-It keeps its notes and its tree, and nothing counts as a failure of the task.
+Where the host has no open file or process left (`EMFILE`, `ENFILE`, `EAGAIN`), a turn whose command cannot start waits and makes the whole start again every 10 s, in every kind of seat.
+Meanwhile it keeps its notes and its tree and no open file of the failed start, and nothing counts as a failure of the task.
 `bridge end turn` ends such a turn too.
+A stop ends it at once as a `restart`, as one that a restart cuts short, and what follows is the same.
 The health check `starts` warns while a turn waits so.
 Any other cause ends the turn as `failed`, with the reason in `error`.
 

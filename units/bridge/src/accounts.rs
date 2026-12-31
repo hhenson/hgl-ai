@@ -154,11 +154,11 @@ impl Program {
         Self::local(opts, "hgl-ai".into(), vec!["tree".into()])
     }
 
-    pub fn roles(opts: &Options) -> Command {
-        Self::local(opts, opts.roles.clone(), Vec::new()).command(&[])
+    pub fn roles(opts: &Options) -> Self {
+        Self::local(opts, opts.roles.clone(), Vec::new())
     }
 
-    fn command(&self, words: &[&str]) -> Command {
+    pub fn command(&self, words: &[&str]) -> Command {
         let mut cmd = Command::new(&self.executable);
         cmd.args(&self.args).args(words);
         if let Some(path) = &self.host_file {
