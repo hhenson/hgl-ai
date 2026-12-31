@@ -173,13 +173,13 @@ pub struct Wanted {
     /// The files of the bottles that have to be there, and of those that may be.
     pub bottles: Vec<String>,
     pub optional: Vec<String>,
-    /// The files of the targets whose check was set aside: nothing is said of them.
+    /// The files that only targets name whose check was set aside: nothing is said of them.
     pub aside: BTreeSet<String>,
 }
 
 /// `None`: the list has no release page to check. `is_aside`: whether the check of the target of
-/// this name was set aside. That is of its own files alone. With no other target `targets` is
-/// empty.
+/// this name was set aside. That is of the files that no other target names. With no other target
+/// `targets` is empty.
 pub fn wanted(r: &Entry, version: &str, is_aside: impl Fn(&str) -> bool) -> Result<Option<Wanted>> {
     let mut wanted = Wanted::default();
     let mut has_page = false;
@@ -223,6 +223,11 @@ pub fn wanted(r: &Entry, version: &str, is_aside: impl Fn(&str) -> bool) -> Resu
             }
         }
     }
+    // What another target or a formula names too is still asked for.
+    let kept = wanted.archives.iter().flat_map(named);
+    let kept = kept.chain(wanted.bottles.iter().chain(&wanted.optional).cloned());
+    let kept: BTreeSet<String> = kept.collect();
+    wanted.aside.retain(|name| !kept.contains(name));
     Ok(has_page.then_some(wanted))
 }
 
@@ -540,6 +545,40 @@ pub(crate) mod tests {
             more.push((name, "x"));
             assert_eq!(unlisted(&wanted, &page(&more)), [name]);
         }
+    }
+
+    /// Both name one archive and one companion, and each has a companion of its own.
+    #[test]
+    fn a_file_that_an_active_target_names_too_is_not_set_aside() {
+        let target = |name: &str, own: &str| {
+            format!(
+                "[[release.target]]\nname = \"{name}\"\nkind = \"github-release\"\n\
+                 assets = [\"a-{{version}}.zip\", \"{name}-{{version}}.zip\"]\n\
+                 companions = [\"both\", \"{own}\"]\nchecksums = \"sha256\"\n"
+            )
+        };
+        let text = format!(
+            "[[release]]\nrepo = \"demo\"\n[release.version]\nscheme = \"semver\"\n\
+             tag = \"{{version}}\"\nnext = \"tag\"\nsources = []\n[release.trigger]\n\
+             kind = \"none\"\ntimeout = \"1m\"\n{}{}",
+            target("one", "x"),
+            target("two", "y")
+        );
+        let list = List::parse(&text, "holder").unwrap();
+        let r = list.release("demo").unwrap();
+        let of = wanted(r, "1", |name| name == "one").unwrap().unwrap();
+        assert_eq!(of.targets, ["two"]);
+        let aside: Vec<_> = of.aside.iter().map(String::as_str).collect();
+        let own = [
+            "a-1.zip.x",
+            "one-1.zip",
+            "one-1.zip.both",
+            "one-1.zip.sha256",
+            "one-1.zip.x",
+        ];
+        assert_eq!(aside, own);
+        let none = wanted(r, "1", |_| true).unwrap().unwrap();
+        assert!(none.targets.is_empty() && none.aside.contains("a-1.zip"));
     }
 
     #[test]

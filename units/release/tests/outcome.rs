@@ -741,31 +741,31 @@ async fn set_aside(case: &Case, target: &str) {
 /// Of two targets on one page, and of two formulae.
 #[tokio::test]
 async fn a_check_that_is_set_aside_leaves_every_other_one() {
-    let from =
-        "assets = [\"hgl-{version}-{target}.tar.gz\", \"hgl-debug-{version}-{target}.tar.gz\"]\n";
-    let to = "assets = [\"hgl-{version}-{target}.tar.gz\"]\n\
-              targets = [\"macos-arm64\", \"linux-x86_64\"]\nchecksums = \"sha256\"\n\n\
-              [[release.target]]\nname = \"debug\"\nkind = \"github-release\"\n\
-              assets = [\"hgl-debug-{version}-{target}.tar.gz\"]\n";
-    for name in ["hgl", "hgl-debug"] {
-        let mut case = Case::new().await;
-        case.bench.list = changed_list(from, to);
-        set_aside(&case, "assets").await;
-        let side = format!("{name}-{V}-linux-x86_64.tar.gz.sha256");
-        case.page(|out| out.files.insert(side.clone(), ("wrong".into(), false)));
-        let run = case.look().await;
-        match name {
-            "hgl" => {
-                assert_eq!(run["state"], "published", "{run}");
-                let events = case.events();
-                let body = events.values().next().unwrap();
-                let aside = json!([{ "step": "check-assets", "override": "settle-1" }]);
-                assert_eq!(body["set_aside"], aside);
-            }
-            _ => {
+    let first = "assets = [\"hgl-{version}-{target}.tar.gz\"]\n";
+    let both = "assets = [\"hgl-{version}-{target}.tar.gz\", \
+                \"hgl-debug-{version}-{target}.tar.gz\"]\n";
+    let second = "targets = [\"macos-arm64\", \"linux-x86_64\"]\nchecksums = \"sha256\"\n\n\
+                  [[release.target]]\nname = \"debug\"\nkind = \"github-release\"\n\
+                  assets = [\"hgl-debug-{version}-{target}.tar.gz\"]\n";
+    // In the second list the target that is set aside names the files of the other one too.
+    for assets in [first, both] {
+        for name in ["hgl", "hgl-debug"] {
+            let mut case = Case::new().await;
+            case.bench.list = changed_list(both, &format!("{assets}{second}"));
+            set_aside(&case, "assets").await;
+            let side = format!("{name}-{V}-linux-x86_64.tar.gz.sha256");
+            case.page(|out| out.files.insert(side.clone(), ("wrong".into(), false)));
+            let run = case.look().await;
+            if name == "hgl-debug" {
                 case.stopped(&run, "check-debug", &side);
                 case.nothing_was_done();
+                continue;
             }
+            assert_eq!(run["state"], "published", "{run}");
+            let events = case.events();
+            let body = events.values().next().unwrap();
+            let aside = json!([{ "step": "check-assets", "override": "settle-1" }]);
+            assert_eq!(body["set_aside"], aside);
         }
     }
 

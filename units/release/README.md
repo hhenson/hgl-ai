@@ -359,8 +359,8 @@ Once the workflows ended well, the run goes on to its end by these steps, in thi
   came or was replaced since is read whole too, with all that belongs to it, and the formulae on the
   tap's `main` have to be those of the files that are there then. The forge's tap is brought to that
   commit before the tag. Which files have to be there is asked of the list each time.
-- **A check that was set aside** is that of one target. The files of another one, and the formula of
-  another one, are looked at all the same, also right before the tag.
+- **A check that was set aside** is that of one target. The files that another one names, also where
+  both name them, and the formula of another one are looked at all the same, also right before the tag.
 - **A signature** is not checked here. That its bundle is there is, and the workflow verifies it
   before it publishes.
 - **A formula** is Ruby that Homebrew runs. A line that names an address or a checksum in another
