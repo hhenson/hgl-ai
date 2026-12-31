@@ -316,9 +316,9 @@ async fn cleanup_until(
     }
 }
 
-async fn retry_scans(
+async fn retry_scans<F: Future<Output = std::io::Result<bool>> + Send>(
     clock: &dyn kit::Clock,
-    mut scan: impl AsyncFnMut() -> std::io::Result<bool>,
+    mut scan: impl FnMut() -> F + Send,
 ) -> Result<()> {
     let mut retry = false;
     loop {
@@ -338,6 +338,27 @@ async fn retry_scans(
 
 type Leader = Arc<tokio::sync::Mutex<tokio::process::Child>>;
 
+// Each scan owns its handle so it can finish even if the deadline
+// cancels the caller while the blocking task still pins the leader.
+async fn scan_session(leader: Leader) -> std::io::Result<bool> {
+    let mut held = leader.lock_owned().await;
+    let Some(id) = held.id() else {
+        return Ok(false);
+    };
+    if let Err(error) = held.start_kill()
+        && error.raw_os_error() != Some(libc::ESRCH)
+    {
+        return Err(error);
+    }
+    tokio::task::spawn_blocking(move || {
+        let result = signal_session(id as i32);
+        drop(held);
+        result
+    })
+    .await
+    .map_err(std::io::Error::other)?
+}
+
 /// Keep the unreaped leader across cleanup deadlines. A follow-check
 /// must finish the push's cleanup before it can inspect its claim.
 #[derive(Default)]
@@ -353,25 +374,7 @@ impl Sessions {
         let pending = self.0.lock().unwrap().get(key).cloned();
         let Some(leader) = pending else { return Ok(()) };
         cleanup_until(clock, clock.now() + limit.min(tuning::beat()), async {
-            retry_scans(clock, async || {
-                let mut held = leader.clone().lock_owned().await;
-                let Some(id) = held.id() else {
-                    return Ok(false);
-                };
-                if let Err(error) = held.start_kill()
-                    && error.raw_os_error() != Some(libc::ESRCH)
-                {
-                    return Err(error);
-                }
-                tokio::task::spawn_blocking(move || {
-                    let result = signal_session(id as i32);
-                    drop(held);
-                    result
-                })
-                .await
-                .map_err(std::io::Error::other)?
-            })
-            .await?;
+            retry_scans(clock, || scan_session(leader.clone())).await?;
             leader.lock().await.wait().await?;
             Ok(())
         })
@@ -422,8 +425,8 @@ pub(super) async fn request_json(
         json!(["follow", request["repo"], request["issue"]])
     }
     .to_string();
-    let sessions = &bus.bound.sessions;
-    sessions.retry(&key, &*clock, limit).await?;
+    let documents = bus.bound.clone();
+    documents.sessions.retry(&key, &*clock, limit).await?;
     let until = clock.now() + limit;
     let child = session(program)
         .args(args)
@@ -455,7 +458,12 @@ pub(super) async fn request_json(
             ensure!(child.as_mut().unwrap().wait().await?.success(), "{failure}");
             Ok(serde_json::from_slice(&bytes)?)
         },
-        async |child| sessions.terminate(&key, child, &*clock, limit).await,
+        async |child| {
+            documents
+                .sessions
+                .terminate(&key, child, &*clock, limit)
+                .await
+        },
     )
     .await
 }
@@ -634,13 +642,13 @@ mod deadline_tests {
     #[tokio::test(start_paused = true)]
     async fn a_full_listing_is_retried_before_releasing_the_claim() {
         let mut tries = 0;
-        retry_scans(&kit::ScriptedClock::at_epoch(), async || {
+        retry_scans(&kit::ScriptedClock::at_epoch(), || {
             tries += 1;
-            if tries == 1 {
+            std::future::ready(if tries == 1 {
                 Err(std::io::Error::other("incomplete listing"))
             } else {
                 Ok(false)
-            }
+            })
         })
         .await
         .unwrap();
