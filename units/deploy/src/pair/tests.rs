@@ -2,7 +2,7 @@ use super::Mark::{Fresh, Proved, Rejected};
 use super::*;
 use crate::slots::retired;
 use Health::{Bad, Good, Unknown};
-use Selection::{Active, Starting, Switching};
+use Selection::{Active, Failed, Starting, Switching};
 use Service::{Runs, Stopped, Stopping};
 use Slot::{A, B};
 use Step::*;
@@ -119,6 +119,7 @@ impl World {
             Active(slot) => slot.letter().to_owned(),
             Starting(slot) => format!("start {}", slot.letter()),
             Switching(slot) => format!("switch {}", slot.letter()),
+            Failed(slot) => format!("fail {}", slot.letter()),
         };
         for at in [A, B] {
             let found = self.slot(at);
@@ -183,9 +184,9 @@ fn a_roll_retires_the_old_slot_once_the_new_one_is_healthy() {
         Healthy(B),
         Boots(B, true),
         Journal(Switching(B)),
-        Boots(A, false),
         Stop(A),
         Journal(Active(B)),
+        Boots(A, false),
         Mark(B, Proved),
     ];
     assert_eq!(steps, want);
@@ -340,13 +341,23 @@ fn no_mend_starts_a_first_version_again_that_failed_in_the_switch() {
         found.bad.push("v3");
         found.seen.b.health = Bad;
         let steps = mend(&found.seen).unwrap();
-        assert_eq!(steps[0], Journal(Starting(B)), "{cut}");
+        assert_eq!(steps[0], Journal(Failed(B)), "{cut}");
         for (again, found) in cuts(&found, &steps) {
+            if again.starts_with("restart") {
+                assert_eq!(found.seen.b.service, Stopped, "{cut}, {again}");
+            }
             let steps = mend(&found.seen).unwrap_or_default();
             assert!(
                 !steps.iter().any(|s| matches!(s, Start(_) | Copy(_))),
                 "{again}"
             );
+            for (third, found) in cuts(&found, &steps) {
+                if third.starts_with("restart") {
+                    assert_eq!(found.seen.b.service, Stopped, "{again}, {third}");
+                }
+                let after = found.mended();
+                assert_eq!((&after.a.release, &after.b.release), (&None, &None));
+            }
             let after = found.mended();
             assert_eq!((&after.a.release, &after.b.release), (&None, &None));
         }
@@ -395,12 +406,15 @@ fn a_new_slot_that_fails_in_the_switch_goes_and_the_old_one_serves_again() {
         found.bad.push("v3");
         found.seen.b.health = Bad;
         let steps = mend(&found.seen).unwrap();
+        assert_eq!(steps[0], Journal(Failed(B)), "{cut}");
         for (again, found) in cuts(&found, &steps) {
-            // Once the old slot may serve again, a restart starts it, and not only the bad one.
-            let selected = found.seen.journal != Some(Switching(B));
-            if again.starts_with("restart") && selected {
-                assert_eq!(found.seen.a.service, Runs, "{cut}, {again}");
+            // From the first step on a restart starts the old slot, and not the bad one.
+            if again.starts_with("restart") {
+                let services = (found.seen.a.service, found.seen.b.service);
+                assert_eq!(services, (Runs, Stopped), "{cut}, {again}");
             }
+            let next = mend(&found.seen).unwrap();
+            assert!(!next.contains(&Start(B)), "{cut}, {again}");
             let after = found.mended();
             assert_eq!(after.journal, Some(Active(A)), "{cut}, {again}");
             assert_eq!(after.a.release.as_deref(), Some("v2"), "{cut}, {again}");
@@ -409,6 +423,43 @@ fn a_new_slot_that_fails_in_the_switch_goes_and_the_old_one_serves_again() {
         }
     }
     assert!(seen > 0);
+}
+
+/// `back` to a version that was proved, which fails in the switch. It stays proved.
+#[test]
+fn a_failure_in_the_switch_does_not_cost_a_version_its_proof() {
+    // Also where the slot in charge did not start at boot before.
+    for boots in [true, false] {
+        let start = rest_but(|s| s.a.boots = boots);
+        let world = World::new(start.clone(), &[]);
+        let mut seen = 0;
+        for (cut, mut found) in cuts(&world, &back(&start).unwrap()) {
+            if found.seen.journal != Some(Switching(B)) {
+                continue;
+            }
+            seen += 1;
+            found.bad.push("v1");
+            found.seen.b.health = Bad;
+            let steps = mend(&found.seen).unwrap();
+            assert_eq!(steps[0], Journal(Failed(B)), "{cut}");
+            for (again, found) in cuts(&found, &steps) {
+                if again.starts_with("restart") {
+                    let services = (found.seen.a.service, found.seen.b.service);
+                    assert_eq!(services, (Runs, Stopped), "{cut}, {again}");
+                }
+                let after = found.mended();
+                assert_eq!(after.journal, Some(Active(A)), "{cut}, {again}");
+                // After a restart nobody has asked for its health yet.
+                let a = Found {
+                    health: Good,
+                    ..after.a
+                };
+                assert_eq!(a, rest().a, "{cut}, {again}");
+                assert_eq!(after.b, rest().b, "{cut}, {again}");
+            }
+        }
+        assert!(seen > 0);
+    }
 }
 
 #[test]
@@ -521,7 +572,7 @@ fn mend_settles_whatever_is_found_and_a_roll_is_possible_then() {
             }
         }
     }
-    let journals = [A, B].map(|slot| [Active(slot), Starting(slot), Switching(slot)]);
+    let journals = [A, B].map(|slot| [Active(slot), Starting(slot), Switching(slot), Failed(slot)]);
     for journal in journals.into_iter().flatten().map(Some) {
         for (a, b) in slots.iter().flat_map(|a| slots.iter().map(move |b| (a, b))) {
             let (a, b) = (a.clone(), b.clone());

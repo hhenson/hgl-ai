@@ -209,7 +209,7 @@ pub fn mend(seen: &Seen) -> Result<Vec<Step>, Refused> {
     let (new, switching) = match seen.journal {
         None | Some(Selection::Legacy) => return Err(Refused::Journal),
         Some(Selection::Active(slot)) => return settle(seen, slot),
-        Some(Selection::Starting(new)) => (new, false),
+        Some(Selection::Starting(new) | Selection::Failed(new)) => (new, false),
         Some(Selection::Switching(new)) => (new, true),
     };
     let found = seen.at(new);
@@ -261,18 +261,31 @@ fn way_back(seen: &Seen) -> Result<(Slot, &str), Refused> {
 }
 
 /// The new slot is healthy. It starts at boot before the journal selects it, and the old one
-/// until after that. So a boot at any moment starts a slot that may serve. Its mark comes last:
-/// a version that fails in the switch is none to go back to.
+/// until the switch is over. So a boot at any moment starts a slot that may serve, and
+/// `take_back` needs one write of the journal to change which one. The mark of the new slot
+/// comes last: a version that fails in the switch is none to go back to.
 fn take_over(seen: &Seen, new: Slot, proved: bool) -> Vec<Step> {
+    let old = new.other();
+    let old_found = seen.at(old);
+    let mut old_boots = old_found.boots;
     let mut steps = vec![];
     if !seen.at(new).boots {
         steps.push(Step::Boots(new, true));
     }
     if seen.journal != Some(Selection::Switching(new)) {
+        if !old_boots && old_found.release.is_some() {
+            steps.push(Step::Boots(old, true));
+            old_boots = true;
+        }
         steps.push(Step::Journal(Selection::Switching(new)));
     }
-    steps.extend(retire(seen, new.other()));
+    if old_found.service == Service::Runs {
+        steps.push(Step::Stop(old));
+    }
     steps.push(Step::Journal(Selection::Active(new)));
+    if old_boots {
+        steps.push(Step::Boots(old, false));
+    }
     if !proved {
         steps.push(Step::Mark(new, Mark::Proved));
     }
@@ -280,21 +293,21 @@ fn take_over(seen: &Seen, new: Slot, proved: bool) -> Vec<Step> {
 }
 
 /// The new slot goes, and the old one is in charge, also of a pair that had no program: it has
-/// none again. The new program goes too, unless it was proved. Once
-/// the journal says `start`, no repeat of this starts the new slot. A boot still can, until
-/// `Boots(new, false)`.
+/// none again. The new program goes too, unless it was proved. Once the journal says `fail`,
+/// neither a repeat of this nor a boot starts the new slot.
 fn take_back(seen: &Seen, new: Slot) -> Vec<Step> {
     let old = new.other();
     let (old_found, found) = (seen.at(old), seen.at(new));
     let empty = old_found.release.is_none();
     let mut steps = vec![];
-    // Before the journal lets it serve again, so that a boot then starts it.
+    // Before the journal lets it serve again, so that a boot then starts it. `take_over` left
+    // it on, so after a switch this is only for a change by hand.
     if !old_found.boots && !empty {
         steps.push(Step::Boots(old, true));
     }
-    if seen.journal != Some(Selection::Starting(new)) {
-        // By this a repeat knows that the new slot failed.
-        steps.push(Step::Journal(Selection::Starting(new)));
+    if seen.journal != Some(Selection::Failed(new)) {
+        // One write: a repeat knows that the new slot failed, and a boot starts the old one.
+        steps.push(Step::Journal(Selection::Failed(new)));
     }
     if found.boots {
         steps.push(Step::Boots(new, false));

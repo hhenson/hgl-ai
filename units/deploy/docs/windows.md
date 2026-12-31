@@ -26,13 +26,16 @@ Only where the slot in charge is unhealthy, a `roll` may follow at once.
 | --- | --- |
 | `start b` | `b` was not healthy yet: it is ended, and `a` stays in charge or starts again. |
 | `switch b` | `b` was healthy: it takes over. If it is unhealthy by now, it goes as above. |
+| `fail b` | `b` failed: it goes as above. A restart of the host starts `a` and not `b`. |
 | `a` | `a` starts again if it is down, and is proved if it was not. If it is `rejected`, it gets the version of `b`. `b` is told to stop if it runs. |
 | missing or unreadable | It refuses. Write `a` or `b` into it by hand. |
 
 - A `mend` that is cut off is repeated.
 - A restart of the host at any moment starts a slot that may serve, if one of the two had a program before the `roll`.
 - On an empty pair, with no program in either slot, nothing served before the `roll`. A restart starts nothing until the new version is healthy and set to start at boot. A `mend` before the journal says `switch` leaves the pair empty: `roll` again.
-- Once the journal says `start`, `mend` itself does not start the new version again. A restart of the host still can, until `mend` has turned off its start at boot. The next `mend` ends it.
+- Where the new version has to go, `mend` first writes `fail`. From then on neither a restart of the host nor another `mend` starts that version, and one that was proved stays proved.
+- A failure that no `mend` has written down yet is not known after a restart. If the journal says `switch`, the new version then starts and is checked once more.
+- The old slot keeps its start at boot until the switch is over. So that one word is enough to let it serve again.
 - A new version that was not proved is removed. The version before stays on the host until a `roll` has put another one in its place.
 - A slot in charge without a program gets the one of the other slot. If there is none, `look` says `roll`.
 - `roll` and `back` do not need a healthy slot in charge, as they can be the way out.
