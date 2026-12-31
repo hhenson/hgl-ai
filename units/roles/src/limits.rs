@@ -108,7 +108,14 @@ pub const RECORD_ANSWER: Wait = Wait {
     least: 5,
     most: 600,
 };
-const ALL: [&Wait; 11] = [
+/// For `hgl-ai help`, which reads the install alone. Without it the prompt names less.
+pub const HELP_ANSWER: Wait = Wait {
+    name: "help_answer",
+    default: 10,
+    least: 1,
+    most: 60,
+};
+const ALL: [&Wait; 12] = [
     &RUN_GRACE,
     &RUN_KILL_WAIT,
     &FORGE_ANSWER,
@@ -120,6 +127,7 @@ const ALL: [&Wait; 11] = [
     &CHECKOUT_GIT,
     &CHECKOUT_GIT_RETRY,
     &RECORD_ANSWER,
+    &HELP_ANSWER,
 ];
 
 /// A number that is no wait.

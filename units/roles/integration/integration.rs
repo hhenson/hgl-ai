@@ -184,6 +184,13 @@ impl Fixture {
         let run = player("run", "cmd.seat.run.v1", "codex-ok.json");
         fs::create_dir(root.join("bin")).unwrap();
         std::os::unix::fs::symlink(program(), root.join("bin/roles")).unwrap();
+        for unit in ["builder", "forge", "tester"] {
+            fs::create_dir_all(root.join(format!("units/{unit}/bin"))).unwrap();
+            script(
+                &root.join(format!("units/{unit}/bin/hgl-ai-{unit}")),
+                "exit 2",
+            );
+        }
         script(
             &root.join("bin/hgl-ai"),
             &format!(
@@ -229,8 +236,10 @@ tree)
     fi ;;
 note|ask|act|roles|issue|record) exec roles "$@" ;;
 help)
+    # Hold it until roles stops it, or answer as the test has it.
+    if [ -p help-hold ]; then exec cat help-hold; fi
     if [ -f help-answer ]; then cat help-answer; exit 1; fi
-    echo '{"groups":[{"group":"build"},{"group":"issues"},{"group":"test"}],"conflicts":[]}' ;;
+    echo '{"groups":[{"group":"build","unit":"builder"},{"group":"issues","unit":"forge"},{"group":"test","unit":"tester"}],"conflicts":[]}' ;;
 cap)
     # Play cap's own failures and kills, including a truncated stream.
     cap/program "$@" </dev/null >cap-record || {

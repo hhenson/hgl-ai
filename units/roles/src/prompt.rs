@@ -1797,8 +1797,12 @@ mod tests {
     fn without(name: &str, lacks: &[&str]) -> Job {
         let job = Job::parse(&example(name)).unwrap();
         let rows = NAMED.iter().filter(|group| !lacks.contains(group));
-        let rows: Vec<_> = rows.map(|group| json!({"group":group})).collect();
-        let _ = job.groups.set(Groups::of(Ok(json!({"groups":rows}))));
+        let rows: Vec<_> = rows
+            .map(|group| json!({"group":group,"unit":group}))
+            .collect();
+        let _ = job
+            .groups
+            .set(Groups::of(Ok(json!({"groups":rows})), |_| true));
         job
     }
 
