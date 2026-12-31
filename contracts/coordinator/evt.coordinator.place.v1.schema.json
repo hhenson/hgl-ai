@@ -61,29 +61,8 @@
       "description": "waits, room: when the wait began."
     },
     "first": {
-      "type": "object",
-      "description": "The place that has room first, by the times that are known. Of two with one time, the earlier in the list.",
-      "properties": {
-        "account": {
-          "type": "string",
-          "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
-          "description": "Its account."
-        },
-        "model": {
-          "type": "string",
-          "pattern": "^[A-Za-z0-9._:/+-]{1,128}$",
-          "description": "Its model."
-        },
-        "until": {
-          "type": "string",
-          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
-          "description": "When it has room: as `until` of doc.coordinator.accounts. Absent: nothing states a time for any place, so a new reading or a person ends the wait. Then the place is the first of the list, or the pinned one."
-        }
-      },
-      "required": [
-        "account",
-        "model"
-      ]
+      "$ref": "./standing-first.v1.schema.json",
+      "description": "The place that has room first."
     }
   },
   "required": [

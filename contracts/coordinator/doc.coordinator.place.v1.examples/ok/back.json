@@ -16,5 +16,6 @@
     "account": "codex-b",
     "model": "model-b",
     "host": "host-b"
-  }
+  },
+  "told": true
 }

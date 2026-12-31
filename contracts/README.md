@@ -587,7 +587,8 @@ no row: its menu in `deputy` has its accounts in order already.
 
 **Who decides.** The coordinator, by rule and with no model, as for workers. It does not
 need the controller's account, so it moves the controller too. A move never writes
-`doc.rules`.
+`doc.rules`. The first document names the row's own place, with number 1 and the cause
+`start`, whatever room it has. Leaving it is a move like any other.
 
 **Room.** A place has room by what `doc.coordinator.accounts` is decided by: the login is
 signed in, no hold on the account or its host and no reservation bars it, a limit of
@@ -628,7 +629,9 @@ handover.
 
 **A pin** holds the role at one place of its list, with room or without. Rules and the
 controller's asks do not move it, but it follows the account to another host. It ends by
-`release-seat`, or when the row loses the place, and then the rule chooses again.
+`release-seat`, or when the row loses the place, and then the rule chooses again. Where the
+role is there already, the pin sets the cause `pin` with its reason and `request`, with the
+same `number` and no event. A release changes none of the three unless the role then moves.
 
 **No place has room.** The role waits and says so once, with the place that has room first
 and its time where one is known. Once a place gets room it goes there. If that is where
@@ -645,8 +648,11 @@ coordinator writes the copy in the document again where it differs:
   and the cause `rules`, since another bridge takes over. A pin or an ask stays.
 
 **Order.** The coordinator writes the document, then publishes the event, then sends the
-note. Both are made from the document, and it is not written anew before they are on the
-hub. So after a restart the coordinator publishes what is missing, under the same ids.
+note, then marks the document `told`. Both are made from the document, and nothing else is
+written there before the mark. A write with something new to tell (a move, a wait, the end
+of a wait) leaves the mark out. Any other keeps it. After a restart the coordinator looks
+the two up by their ids and publishes what is missing, only where the mark is absent. So a
+move that the hub no longer keeps is not told again.
 
 The examples follow one architect with three places: `standing-second-provider` in
 `doc.rules.v2`, then `moved-same-provider`, `moved-second-provider`, `all-full` and `back`
