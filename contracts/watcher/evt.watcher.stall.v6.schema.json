@@ -1,0 +1,427 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "evt.watcher.stall: one thing past its limit. Version 5 (hgl-ai#7244), which this one replaces, took each kind of v4 by reference and said only what differs. It added version_drift and test_queue_idle, both timed stalls, and optional tree sizes and budget overruns to disk. Its four not_run_wait branches of a seat's build or run refuse the gate's top-level `repo`, as they refuse `pr`. Version 6 (hgl-ai#7400) keeps all of that and adds turns_at_limit, a count within a period. What v4 says of its kinds holds here. Level: the task's.",
+  "oneOf": [
+    {
+      "$ref": "evt.watcher.stall.v4.schema.json#/oneOf/0",
+      "description": "nightly as in v4."
+    },
+    {
+      "$ref": "evt.watcher.stall.v4.schema.json#/oneOf/1",
+      "description": "missing_bridge as in v4."
+    },
+    {
+      "$ref": "evt.watcher.stall.v4.schema.json#/oneOf/2",
+      "description": "stale_bridge as in v4."
+    },
+    {
+      "$ref": "evt.watcher.stall.v4.schema.json#/oneOf/3",
+      "description": "stuck_bridge as in v4."
+    },
+    {
+      "$ref": "evt.watcher.stall.v4.schema.json#/oneOf/4",
+      "description": "unreachable_builder as in v4."
+    },
+    {
+      "$ref": "evt.watcher.stall.v4.schema.json#/oneOf/5",
+      "description": "non_active_builder as in v4."
+    },
+    {
+      "$ref": "evt.watcher.stall.v4.schema.json#/oneOf/6",
+      "description": "builder_restarts as in v4."
+    },
+    {
+      "$ref": "evt.watcher.stall.v4.schema.json#/oneOf/7",
+      "description": "shutdown_requeues as in v4."
+    },
+    {
+      "$ref": "evt.watcher.stall.v4.schema.json#/oneOf/8",
+      "description": "queued_build as in v4."
+    },
+    {
+      "$ref": "evt.watcher.stall.v4.schema.json#/oneOf/9",
+      "description": "overdue_build as in v4."
+    },
+    {
+      "$ref": "evt.watcher.stall.v4.schema.json#/oneOf/10",
+      "description": "idle_priority_seat as in v4."
+    },
+    {
+      "$ref": "evt.watcher.stall.v4.schema.json#/oneOf/11",
+      "description": "dispatch_idle as in v4."
+    },
+    {
+      "$ref": "evt.watcher.stall.v4.schema.json#/oneOf/12",
+      "description": "priority_activity_unknown as in v4."
+    },
+    {
+      "$ref": "evt.watcher.stall.v4.schema.json#/oneOf/13",
+      "description": "priority_evidence_unavailable as in v4."
+    },
+    {
+      "$ref": "evt.watcher.stall.v4.schema.json#/oneOf/14",
+      "description": "disk as in v4. Version 5 adds the trees behind it, all optional: a reader that finds none says only how much is free.",
+      "properties": {
+        "largest": {
+          "type": "array",
+          "description": "The largest trees of the host by whole size, largest first. The watcher cuts the list. Absent: not known.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "tree": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200,
+                "pattern": "^[^/\\\\]+$",
+                "description": "Which tree: its `key` in doc.state.host.v2 trees, or for a v2 row without a key `<repo>#<issue> (<seat>)`, or `<repo>#<issue> (<seat>, review)` where its `review` is true. Never its path."
+              },
+              "size_bytes": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "The whole tree: size_bytes of its row. It does not count toward the budget."
+              }
+            },
+            "required": [
+              "tree",
+              "size_bytes"
+            ]
+          }
+        },
+        "over_budget": {
+          "type": "array",
+          "description": "The trees whose build directory is over target_budget_gb, largest first. The watcher cuts the list. Empty: none is over. Absent: not known. A row whose build_bytes is null is never here.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "tree": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200,
+                "pattern": "^[^/\\\\]+$",
+                "description": "Which tree: its `key` in doc.state.host.v2 trees, or for a v2 row without a key `<repo>#<issue> (<seat>)`, or `<repo>#<issue> (<seat>, review)` where its `review` is true. Never its path."
+              },
+              "build_bytes": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "The build directory alone: build_bytes of the tree's row, more than target_budget_gb decimal GB (reader check)."
+              }
+            },
+            "required": [
+              "tree",
+              "build_bytes"
+            ]
+          }
+        },
+        "target_budget_gb": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The budget that over_budget was judged by: doc.rules stall_limits target_budget_gb, in decimal GB. Only build_bytes counts toward it. A budget of 0 there turns the check off, and then both fields are absent."
+        }
+      },
+      "oneOf": [
+        {
+          "description": "The budget was not judged: neither field.",
+          "properties": {
+            "over_budget": {
+              "enum": [],
+              "description": "Absent (no value passes an empty enum)."
+            },
+            "target_budget_gb": {
+              "enum": [],
+              "description": "Absent (no value passes an empty enum)."
+            }
+          }
+        },
+        {
+          "description": "The budget was judged: both fields.",
+          "required": [
+            "over_budget",
+            "target_budget_gb"
+          ]
+        }
+      ]
+    },
+    {
+      "$ref": "evt.watcher.stall.v4.schema.json#/oneOf/15",
+      "description": "ready_stalled as in v4."
+    },
+    {
+      "$ref": "evt.watcher.stall.v4.schema.json#/oneOf/16",
+      "description": "unread_inbox as in v4."
+    },
+    {
+      "$ref": "evt.watcher.stall.v4.schema.json#/oneOf/17",
+      "description": "schedule_missed as in v4."
+    },
+    {
+      "$ref": "evt.watcher.stall.v4.schema.json#/oneOf/18",
+      "description": "scheduler_stale as in v4."
+    },
+    {
+      "$ref": "evt.watcher.stall.v4.schema.json#/oneOf/19",
+      "description": "restart_hold as in v4."
+    },
+    {
+      "$ref": "evt.watcher.stall.v4.schema.json#/oneOf/20",
+      "description": "reboot_pending as in v4."
+    },
+    {
+      "$ref": "evt.watcher.stall.v4.schema.json#/oneOf/21",
+      "description": "not_run_wait of a build as in v4, without a top-level `repo`.",
+      "properties": {
+        "repo": {
+          "enum": [],
+          "description": "Absent: the gate's field (no value passes an empty enum). The repository of this wait is in `task`."
+        }
+      }
+    },
+    {
+      "$ref": "evt.watcher.stall.v4.schema.json#/oneOf/22",
+      "description": "not_run_wait of a run as in v4, without a top-level `repo`.",
+      "properties": {
+        "repo": {
+          "enum": [],
+          "description": "Absent: the gate's field (no value passes an empty enum). The repository of this wait is in `task`."
+        }
+      }
+    },
+    {
+      "$ref": "evt.watcher.stall.v4.schema.json#/oneOf/23",
+      "description": "not_run_wait of a build as in v4, without a top-level `repo`.",
+      "properties": {
+        "repo": {
+          "enum": [],
+          "description": "Absent: the gate's field (no value passes an empty enum). The repository of this wait is in `task` and `parts`."
+        }
+      }
+    },
+    {
+      "$ref": "evt.watcher.stall.v4.schema.json#/oneOf/24",
+      "description": "not_run_wait of a run as in v4, without a top-level `repo`.",
+      "properties": {
+        "repo": {
+          "enum": [],
+          "description": "Absent: the gate's field (no value passes an empty enum). The repository of this wait is in `task` and `parts`."
+        }
+      }
+    },
+    {
+      "$ref": "evt.watcher.stall.v4.schema.json#/oneOf/25",
+      "description": "not_run_wait of a gate as in v4."
+    },
+    {
+      "$ref": "evt.watcher.stall.v4.schema.json#/oneOf/26",
+      "description": "forge_aside as in v4."
+    },
+    {
+      "$ref": "evt.watcher.stall.v4.schema.json#/oneOf/27",
+      "description": "unbound_work as in v4."
+    },
+    {
+      "$ref": "evt.watcher.stall.v4.schema.json#/oneOf/28",
+      "description": "bound_after_task as in v4."
+    },
+    {
+      "$ref": "evt.watcher.stall.v4.schema.json#/oneOf/29",
+      "description": "handover_open as in v4."
+    },
+    {
+      "$ref": "evt.watcher.stall.v4.schema.json#/oneOf/30",
+      "description": "round_end_owed as in v4."
+    },
+    {
+      "$ref": "evt.watcher.stall.v4.schema.json#/oneOf/31",
+      "description": "places_empty as in v4."
+    },
+    {
+      "$ref": "evt.watcher.stall.v4.schema.json#/oneOf/32",
+      "description": "reader_stopped as in v4."
+    },
+    {
+      "type": "object",
+      "description": "Added in version 5 (hgl-ai#7243): hosts that are present run different versions of one unit for longer than the limit. Source: the unit's row in `units` of each doc.state.host.v2. A host that is asleep, whose heartbeat is stale or that has no row for the unit is not present and is not listed. So is one whose entry for the unit is not of the host's present boot: the entry counts only where it and the row both have `boot` and the two are equal. State drops the entries of an earlier boot when it takes the first up of a new one, and the watcher checks all the same. Where either `boot` is missing, the version is not known. The key is unit and since. The wait ends when all present hosts run one version. A roll that leaves them different does not start it again, so a host that is left behind is reported however often the others move.",
+      "properties": {
+        "kind": {
+          "const": "version_drift"
+        },
+        "unit": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9-]{0,31}$",
+          "description": "The unit whose versions differ, such as `bridge`."
+        },
+        "hosts": {
+          "type": "array",
+          "description": "Every present host with the version it runs, by host name. At least two hosts and two versions, and each host once (reader check).",
+          "oneOf": [
+            {
+              "const": [],
+              "description": "Refused: an empty list is both this branch and the next, so it matches two of the oneOf."
+            },
+            {
+              "type": "array",
+              "description": "A list with at least one item."
+            }
+          ],
+          "items": {
+            "type": "object",
+            "properties": {
+              "host": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+                "description": "`host` of the row."
+              },
+              "version": {
+                "type": "string",
+                "minLength": 1,
+                "description": "`version` of the unit's entry in the row."
+              }
+            },
+            "required": [
+              "host",
+              "version"
+            ]
+          }
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "When the watcher first saw in these rows that the versions differ."
+        },
+        "limit": {
+          "$ref": "evt.watcher.stall.v2.schema.json#/oneOf/0/properties/limit",
+          "properties": {
+            "name": {
+              "const": "version_drift",
+              "description": "The limit's row: doc.rules stall_limits version_drift, the one row of this kind. `seconds` is its value at the report, and is required. A row of zero turns the check off, so none is reported."
+            }
+          },
+          "required": [
+            "name",
+            "seconds"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "unit",
+        "hosts",
+        "since",
+        "limit"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "Added in version 5 (hgl-ai#6292): test runs wait on a host that has free slots, and no step has started for longer than the limit. Source: doc.tester.resources.v1 of the host. The key is host and since. A step start, an empty queue or a full host ends the wait.",
+      "properties": {
+        "kind": {
+          "const": "test_queue_idle"
+        },
+        "host": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+          "description": "`host` of the row: the tester's."
+        },
+        "waiting": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "`waiting` of the row: the runs that wait."
+        },
+        "free": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The slots in force less `used` of the row."
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "`idle_since` of the row: since when runs wait beside a free slot with no step start."
+        },
+        "limit": {
+          "$ref": "evt.watcher.stall.v2.schema.json#/oneOf/0/properties/limit",
+          "properties": {
+            "name": {
+              "const": "queue_stall_seconds",
+              "description": "The limit's name: queue_stall_seconds of the row, from the host's own `[tester]` settings. It is no row of doc.rules, so `seconds` is required."
+            }
+          },
+          "required": [
+            "name",
+            "seconds"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "host",
+        "waiting",
+        "free",
+        "since",
+        "limit"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "Added in version 6 (hgl-ai#7400): as many turns of one host as the limit names ended at their time limit within its period. Source: evt.bridge.turn (v2 and v3) of phase `ended` or `failed`, with `ending.kind` `limit` and `ending.limit` `time`. No other phase counts, whatever its `ending`, and neither does an end at the memory limit. A turn counts once by its `id`, at the time at which the hub first took its end; no host's clock decides. The watcher keeps the `id` of each such end at least for the period and for as long as the hub keeps the event, also while the check is off, and another end under an `id` on record adds nothing. A turn whose first report is no longer on record may be counted again when its host reports it a second time (ruling on hgl-ai#7400). The key is host and turn. It is reported once, and again only after the count was below the number.",
+      "properties": {
+        "kind": {
+          "const": "turns_at_limit"
+        },
+        "host": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+          "description": "`host` of the turns: the host of the bridge that ran them. evt.bridge.turn holds it loosely, but a bridge's host has this form in binding.v1 and in its hub identity `bridge.<host>`. A record with any other names no host and does not count."
+        },
+        "turns": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The count: the turns of the host that ended at the time limit within the period. At least `limit.turns` (reader check)."
+        },
+        "tasks": {
+          "type": "array",
+          "description": "The tasks of the counted turns, each once (reader check), by repository and issue. A turn without a task, such as a control seat's, adds none, so the list may be empty and may be shorter than `turns`.",
+          "items": {
+            "$ref": "evt.watcher.stall.v4.schema.json#/oneOf/27/properties/task"
+          }
+        },
+        "turn": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9_-]{1,143}$",
+          "description": "The `id` of the turn whose end brought the count to the number. It stays the same until the count was below the number, and a later crossing has another."
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "The time at which the hub took the end of `turn`. It is for the reader to show, and no key: two crossings can fall in one second."
+        },
+        "limit": {
+          "$ref": "evt.watcher.stall.v2.schema.json#/oneOf/0/properties/limit",
+          "properties": {
+            "name": {
+              "const": "turns_at_limit",
+              "description": "The limit's row: doc.rules stall_limits turns_at_limit, the one row of this kind. `seconds` is the period, the row turns_at_limit_period, and is required."
+            },
+            "turns": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "The number of turns: the value of turns_at_limit at the report."
+            }
+          },
+          "required": [
+            "name",
+            "seconds",
+            "turns"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "host",
+        "turns",
+        "tasks",
+        "turn",
+        "since",
+        "limit"
+      ]
+    }
+  ]
+}

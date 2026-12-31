@@ -1579,6 +1579,7 @@ impl Local {
     /// checkout or a removal, until the lock is dropped.
     pub(super) fn lock_clone(&self, clone: &str) -> Result<crate::lock::FileLock, HostError> {
         // A file beside the clone: across processes (a builder and `build shell`).
+        let _idle = crate::service::suspend_budget();
         crate::lock::FileLock::lock(Path::new(&format!("{clone}.lock")))
             .map_err(|e| HostError::Failed(format!("locking {clone}: {e}")))
     }

@@ -274,6 +274,7 @@ impl ResourceWait {
 
     #[cfg(test)]
     pub(crate) fn notified(&self) {
+        let _idle = crate::service::suspend_budget();
         self.rx.recv().expect("the wait owns a sender");
     }
 
@@ -295,6 +296,7 @@ impl ResourceWait {
     }
 
     pub fn again(&self) -> Result<(), String> {
+        let _idle = crate::service::suspend_budget();
         let _ = self.rx.recv_timeout(Duration::from_millis(250));
         self.check()
     }
