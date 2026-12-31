@@ -19,6 +19,12 @@ Only HUB has an operator key.
        sudo -H -u BUILD sh BUILDHOME/golive/macbridge.sh pack SET |
          sudo -H -u SEAT sh SEATHOME/golive/macbridge.sh put set NAME
 
+   The seat's set includes the `builder` and `tester` programs, for `hgl-ai build log` and
+   `hgl-ai test log` in a turn. `build` takes them from SET if they are in its
+   `bin`, else it builds them, and then `VERSIONS` must name them. The seat
+   gets no service, setting or credential of either, and the relay serves a
+   worker the logs of its own task alone. A set without one of them is refused with its name.
+
 3. On a **new** seat only, pipe the bridge credential from HUB directly to
    `sh macbridge.sh put cred` as SEAT. Feed a read-only Git configuration with
    the forge HTTP extraHeader to `sh macbridge.sh put forge` on stdin. Keep
@@ -126,7 +132,9 @@ For a new Mac set, repeat build, pack and put set under a fresh name. HUB holds,
 SEAT runs `sh macbridge.sh stop`, then `sh macbridge.sh add sets/NEW codex`
 with an installed CLI. Check both registrations before HUB releases.
 Both sign-ins survive. Roll back the same way with a set containing both
-adaptors. Include the stopped bridge in `SKIP_READERS` for `roll.sh`.
+adaptors, `builder` and `tester`. This `account.sh` refuses an older set
+without the two. To go back to one, put its own `account.sh` back first.
+Include the stopped bridge in `SKIP_READERS` for `roll.sh`.
 Use `check` for missing inputs, launch state and health, or `doctor` for
 installer diagnostics. A stop refuses a running adaptor. Repeat stop to
 wait again. Tune `JOBS`, `START_SECONDS`, `STABLE_SECONDS`, `STOP_SECONDS`,
@@ -140,7 +148,9 @@ CARGO_TARGET_DIR, run `hgl-ai cap 16G --time 30m -- sh golive/bench-macbridge.sh
 The bench builds real units with optimizations off, stages and signs in
 with the installer, runs bridge health, rolls and checks Agy and two Codex logins.
 It plays launchd, Git transport, the Linux installer, operator and vendor
-CLIs. It checks review and coding work and the final seat result for each.
+CLIs. It checks the help of `build` and `test` on the seat, and that a set without
+either is refused. No log is fetched: that needs a real turn after the roll.
+It checks review and coding work and the final seat result for each.
 No live provider, forge push, NATS or coordinator receipt is involved.
 
 Use `BENCH_INHERITED=1` only inside an existing Seatbelt seat. When cap

@@ -488,7 +488,9 @@ export COPYFILE_DISABLE=1
 shared='cap tree checks install'
 required=$(catalog | awk '$10=="yes" {print "seat-" $1}')
 extras=$(catalog | awk '$10=="no" {print "seat-" $1}')
-own="bridge roles cli $required"
+# A seat gets their log commands alone: no service, no credential.
+clients='builder tester'
+own="bridge roles cli $clients $required"
 sums() { (cd "$1" && shasum -a 256 -c SHA256SUMS >/dev/null 2>&1) || no "bad checksums in $1"; }
 seat_set() {
     sums "$1"
@@ -525,6 +527,15 @@ build|pack)
     mkdir -p "$seat/bin"
     rm -f "$seat/SHA256SUMS"
     for u in $own; do
+        # A build host's set can have the clients already.
+        case " $clients " in *" $u "*)
+            if [ -e "$set_/bin/$u" ]; then
+                sealed "$set_" "bin/$u"
+                install -m 700 "$set_/bin/$u" "$seat/bin/$u"
+                echo "took $u of the set"
+                continue
+            fi ;;
+        esac
         v=$(sed -n "s/^$u //p" "$set_/VERSIONS")
         [ -n "$v" ] || no "VERSIONS has no $u"
         # Take the artifact of this build only. Two units can call their binary hgl-ai.
@@ -588,7 +599,7 @@ need_set() {
 table() {
     printf "host = '%s'\nmachine = '%s'\nuser = '%s'\nendpoint = '%s'\n" "$HOST" "$(uname -n)" "$(id -un)" "$ENDPOINT"
     printf "\n[tree]\nclone_url = '%s'\n%s\n" "$CLONE_URL" "${BRANCH_PREFIX:+branch_prefix = '$BRANCH_PREFIX'}"
-    for u in cap tree checks cli roles $required; do program "$u" "$u"; done
+    for u in cap tree checks cli $clients roles $required; do program "$u" "$u"; done
     for u in $extras; do
         [ ! -x "$set_/bin/$u" ] || program "$u" "$u"
     done

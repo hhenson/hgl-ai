@@ -22,12 +22,13 @@ done
 ln -s "$root" "$set_/src"
 ln -s "$(rustc --print sysroot)" "$builder/toolchain"
 echo "$HGL_AI_BUILD_COMMIT" >"$set_/COMMIT"
-for unit in cap tree checks install bridge cli roles seat-agy seat-codex seat-claude; do
+for unit in cap tree checks install bridge cli roles builder tester seat-agy seat-codex seat-claude; do
     echo "$unit $HGL_AI_BUILD_COMMIT" >>"$set_/VERSIONS"
 done
 
 # Shared inputs of mac.sh. Save cap before building cli (both are called hgl-ai).
-for unit in cap tree checks install; do
+# This set has the tester and not the builder, so one is taken and one is built.
+for unit in cap tree checks install tester; do
     cargo build --locked -j "${JOBS:-4}" --manifest-path "units/$unit/Cargo.toml" --bins \
         --config 'profile.dev.package.sha2.opt-level=3'
     case $unit in cap) exe=hgl-ai ;; tree) exe=tree ;; *) exe=hgl-ai-$unit ;; esac
@@ -86,7 +87,10 @@ build() { HOME=$builder sh "$builder/golive/macbridge.sh" "$@"; }
 mac() { HOME=$seat sh "$kit/macbridge.sh" "$@"; }
 account() { HOME=$seat sh "$kit/account.sh" "$@"; }
 refuses() { if "$@" >"$b/refused" 2>&1; then echo "unexpected success $1 $2" >&2; exit 1; fi; }
-build build "$set_"
+build build "$set_" | tee "$b/build"
+grep -qx 'took tester of the set' "$b/build"
+grep -qx "built builder at $HGL_AI_BUILD_COMMIT" "$b/build"
+cmp "$set_/bin/tester" "$set_/seat/bin/tester"
 build pack "$set_" >"$b/set.tar"
 mac put set first <"$b/set.tar"
 first=$kit/sets/first
@@ -94,11 +98,37 @@ cp "$first/manifests/seat-codex/unit.toml" "$b/manifest"
 echo changed >>"$first/manifests/seat-codex/unit.toml"
 refuses mac check "$first"
 cp "$b/manifest" "$first/manifests/seat-codex/unit.toml"
+cp "$first/SHA256SUMS" "$b/seat-sums"
+for unit in builder tester; do
+    mv "$first/bin/$unit" "$b/client"
+    awk -v p="bin/$unit" '$2!=p' "$b/seat-sums" >"$first/SHA256SUMS"
+    refuses mac check "$first"
+    grep -qxF "STOP: missing $unit" "$b/refused"
+    mv "$b/client" "$first/bin/$unit"
+done
+cp "$b/seat-sums" "$first/SHA256SUMS"
 mac put cred <"$b/key.cred"
 printf '[http "https://forge.invalid/"]\nextraHeader = X-Bench: fixture\n' | mac put forge
 mac put agy <units/seat-agy/tests/stand-in/agy
 mac add "$first" agy >"$b/add-agy"
 grep -q 'install login agy-mac192 --runtime agy .* --pasted$' "$b/add-agy"
+# The log commands of both, with no service or credential of theirs.
+clients() {
+    for group in build test; do
+        front() { env -i HOME="$seat" PATH=/usr/bin:/bin "$seat/.local/bin/v3/bin/hgl-ai" "$group" "$@"; }
+        front help >"$b/help"
+        grep -q 'log ID' "$b/help"
+        refuses front list
+        grep -q 'Only status and log' "$b/refused"
+    done
+    for unit in builder tester; do
+        [ ! -e "$seat/services/$unit.toml" ]
+        [ ! -e "$seat/services/bin/$unit" ]
+    done
+    [ "$(ls "$seat/credentials")" = bridge.bench.cred ]
+}
+clients
+echo "PASS help of build and test on the seat, a set without either refused"
 sign() {
     env -i HOME="$seat" TMPDIR="$b" PATH="$seat/.local/bin:/usr/bin:/bin" \
         "$first/bin/install" install login "$1" --runtime "$2" --user "$(id -un)" ${3:+"$3"} 2>"$b/login.log"
@@ -150,6 +180,7 @@ mac put set next <"$b/next.tar"
 account codex codex-h-hn-mac192 add "$kit/sets/next" >"$b/roll"
 cmp "$seat/bin/seat-codex" "$CARGO_TARGET_DIR/debug/seat-codex"
 grep -q 'already registered' "$b/roll"
+clients
 for name in agy-mac192 codex-h-hn-mac192 codex-another; do
     grep -qxF "[bridge.logins.$name]" "$seat/host.toml"
     grep -qxF "[install.logins.$name]" "$seat/host.toml"
