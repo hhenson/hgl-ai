@@ -312,17 +312,33 @@ fn in_commit(trees: &Trees, head: &str, unit: &str) -> Result<Option<String>> {
             .run(&trees.checkout, ["ls-tree", head, "--", unit])?;
         return Ok(row.starts_with("040000 tree ").then(String::new));
     }
-    let path = format!("units/{unit}/unit.toml");
+    blob(trees, head, &format!("units/{unit}/unit.toml"), MAX)
+}
+
+/// The tests that a Ready build of `unit` runs, as `head` has them. None for an area: the
+/// builder's reviewed plan has its tests.
+pub(crate) fn tests_at(trees: &Trees, head: &str, unit: &str) -> Result<Option<String>> {
+    let path = match unit {
+        REPOSITORY => "tests.toml".to_owned(),
+        unit if is_unit(unit) && !is_area(unit) => format!("units/{unit}/tests.toml"),
+        _ => return Ok(None),
+    };
+    let max = hgl_ai_kit::command::MAX_REQUEST_BYTES as u64;
+    blob(trees, head, &path, max)
+}
+
+/// A plain file of at most `max` bytes in `head`. None: it has none at `path`.
+fn blob(trees: &Trees, head: &str, path: &str, max: u64) -> Result<Option<String>> {
     let row = trees
         .git
-        .run(&trees.checkout, ["ls-tree", "-l", head, "--", &path])?;
+        .run(&trees.checkout, ["ls-tree", "-l", head, "--", path])?;
     let fields: Vec<_> = row.split_whitespace().collect();
     let [mode, _, blob, size, _] = fields[..] else {
         ensure!(fields.is_empty(), "cannot read {path} at {head}");
         return Ok(None);
     };
     ensure!(
-        mode.starts_with("100") && size.parse::<u64>().is_ok_and(|n| n <= MAX),
+        mode.starts_with("100") && size.parse::<u64>().is_ok_and(|n| n <= max),
         "{path} is not a plain small file"
     );
     Ok(Some(

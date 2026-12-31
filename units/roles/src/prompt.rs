@@ -27,6 +27,8 @@ pub struct Context<'a> {
     pub format_errors: Option<&'a str>,
     /// The record of the passing Ready run at this head.
     pub passed: Option<&'a str>,
+    /// The steps that the platform of the Ready's test run left out, as a line for its note.
+    pub elsewhere: Option<&'a str>,
     pub merge: Option<&'a Merge>,
     pub ready: &'a Ask,
     /// What the saved session was given of the comments, where that is known.
@@ -162,7 +164,7 @@ pub fn build(c: Context<'_>) -> String {
     if j.resume().is_some() {
         new_comments(j, c.given, c.limits, &mut s);
     }
-    context(j, c.limits, &mut s);
+    context_with(j, c.limits, c.elsewhere, &mut s);
     s
 }
 
@@ -1301,6 +1303,11 @@ fn review_rounds(s: &mut String, review: &Review, scope: &Scope) {
 }
 
 fn context(j: &Job, limits: &Limits, s: &mut String) {
+    context_with(j, limits, None, s);
+}
+
+/// `elsewhere` goes with the result of the Ready's tests.
+fn context_with(j: &Job, limits: &Limits, elsewhere: Option<&str>, s: &mut String) {
     if let Some(mode) = &j.mode {
         let _ = writeln!(s, "State mode is {mode}.");
     }
@@ -1345,6 +1352,9 @@ fn context(j: &Job, limits: &Limits, s: &mut String) {
         if matches!(e["kind"].as_str(), Some("note.build" | "note.test")) && item.matched.is_some()
         {
             let _ = writeln!(s, "{}", crate::note_send::work_result(item));
+            if let Some(line) = elsewhere.filter(|_| crate::elsewhere::is_result(item)) {
+                let _ = writeln!(s, "{line}");
+            }
         }
         let mut body = item.note["body"].clone();
         if matches!(e["kind"].as_str(), Some("note.build" | "note.test"))
@@ -1434,6 +1444,7 @@ mod tests {
                 formatted: None,
                 format_errors: None,
                 passed: None,
+                elsewhere: None,
                 merge: None,
                 ready: &Ask::Plain,
                 given: None,
@@ -1502,6 +1513,7 @@ mod tests {
             formatted: None,
             format_errors: None,
             passed: None,
+            elsewhere: None,
             merge: None,
             ready: &Ask::Plain,
             given,
@@ -1716,6 +1728,7 @@ mod tests {
                 formatted: None,
                 format_errors: None,
                 passed,
+                elsewhere: None,
                 merge: None,
                 ready: &Ask::Plain,
                 given: None,
@@ -1730,6 +1743,35 @@ mod tests {
             "{s}"
         );
         assert!(!show(None).contains(head));
+    }
+
+    #[test]
+    fn a_ready_can_choose_its_platform_and_its_result_names_what_did_not_run() {
+        let mut v = example("assign");
+        v["notes"][0]["note"]["env"]["kind"] = "note.test".into();
+        v["notes"][0]["note"]["body"] = json!({"kind":"release","status":"fail"});
+        v["notes"][0]["matched"] = json!({"kind":"build","purpose":"ready"});
+        let mut job = Job::parse(&example("assign")).unwrap();
+        job.notes = serde_json::from_value(v["notes"].take()).unwrap();
+        let line = "Not run here: check-lists-pins, linux.";
+        let s = build(Context {
+            job: &job,
+            file: &json!({}),
+            held: None,
+            refresh: None,
+            formatted: None,
+            format_errors: None,
+            passed: None,
+            elsewhere: Some(line),
+            merge: None,
+            ready: &Ask::Plain,
+            given: None,
+            limits: &Limits::default(),
+            relay: false,
+        });
+        assert!(s.contains("--platform linux|macos|windows"), "{s}");
+        let result = s.find("Release tests failed").unwrap();
+        assert!(s.find(line).unwrap() > result, "{s}");
     }
 
     #[test]
@@ -1758,6 +1800,7 @@ mod tests {
                 formatted: None,
                 format_errors: None,
                 passed: None,
+                elsewhere: None,
                 merge: None,
                 ready: &Ask::Plain,
                 given: None,
@@ -1813,6 +1856,7 @@ mod tests {
                 formatted: None,
                 format_errors: None,
                 passed: None,
+                elsewhere: None,
                 merge: None,
                 ready: &Ask::Plain,
                 given: None,
@@ -1864,6 +1908,7 @@ mod tests {
                 formatted: None,
                 format_errors: None,
                 passed: None,
+                elsewhere: None,
                 merge: None,
                 ready: &Ask::Plain,
                 given: None,

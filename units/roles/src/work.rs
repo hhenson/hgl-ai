@@ -147,6 +147,9 @@ pub struct WorkRecord {
     /// program before this field and the one after read each other's journal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub headline: Option<(String, String)>,
+    /// The unit of that Ready's build, by the same head. A result does not state it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready_unit: Option<(String, String)>,
     /// The last passing Ready run by its head, as the author's later turns are shown it
     /// (hgl-ai#7200). The turn that the pass starts runs no model.
     #[serde(default, skip_serializing_if = "Option::is_none")]

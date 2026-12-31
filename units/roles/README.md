@@ -389,6 +389,14 @@ free text of a `reason`. Nothing is cut. Each later prompt of the author at
 that head shows the record, so a send-back for missing evidence can be answered.
 It is as it was at the pass: a run that was replaced since is still in it.
 
+The tester gives no row for a step that is not for the OS of its run. So the result of
+a Ready's tests ends with a line such as `Not run here: check-lists-pins, linux.`
+(#7376), in the author's note, in the kept record and in the Ready. The role reads the
+`tests.toml` of the tested head, at the root or in the unit that the journal has for
+that Ready (`ready_unit`). It leaves out a step that no Ready runs, by its `on`. The
+line is missing where that file cannot be read, and for `kit` and `contracts`, whose
+tests are in the builder's reviewed plans.
+
 For merges from main on the task branch's first-parent history after its
 starting commit, Ready checks files changed by both sides or involved in a
 conflict. It counts extra main lines missing from a resolution only when the

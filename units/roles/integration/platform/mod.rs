@@ -19,6 +19,14 @@ fn agent(script_text: &str) -> Fixture {
     f
 }
 
+/// Shell for the agent: the unit's tests have a step for macOS alone.
+const TESTS: &str = r#"cat >work/demo-12/src/units/coordinator/tests.toml <<'END'
+[[step]]
+name = "notary"
+run = "notary"
+platforms = ["macos"]
+END"#;
+
 /// Shell for the agent: it writes the unit's file with these platforms.
 fn unit(platforms: &str) -> String {
     format!(
@@ -165,7 +173,7 @@ fn a_unit_that_lost_the_platform_by_the_round_end_gets_no_build() {
 #[test]
 fn a_followup_names_the_unit_and_only_the_built_processor_makes_ready() {
     let f = agent(&format!(
-        "{}\nhgl-ai note send --kind ready --headline Sooner. --unit {UNIT} --body done --json >ack",
+        "{}\n{TESTS}\nhgl-ai note send --kind ready --headline Sooner. --unit {UNIT} --body done --json >ack",
         unit(r#""linux-x86_64""#)
     ));
     let first = f.turn(&assign());
@@ -183,7 +191,11 @@ fn a_followup_names_the_unit_and_only_the_built_processor_makes_ready() {
         let output = f.command(&bad).output().unwrap();
         assert!(!output.status.success(), "{key}: {output:?}");
     }
-    assert!(find(&f.turn(&pass), "evt.roles.ready").is_some());
+    let left_out = "Not run here: notary, macos.";
+    let r = f.turn(&pass);
+    let ready = find(&r, "evt.roles.ready").unwrap();
+    let text = ready["body"]["text"].as_str().unwrap();
+    assert!(text.contains(left_out), "{text}");
     assert_eq!(f.run.runs().len(), 1);
 
     let mut next = assign();
@@ -194,7 +206,8 @@ fn a_followup_names_the_unit_and_only_the_built_processor_makes_ready() {
     assert!(
         text.contains("Your branch changes the unit `coordinator`")
             && text.contains("--unit coordinator --body-file -")
-            && text.contains("The default is linux-x86_64"),
+            && text.contains("The default is linux-x86_64")
+            && text.contains(left_out),
         "{text}"
     );
 }

@@ -3,6 +3,7 @@ use crate::pin::Want;
 use crate::{
     Env, Git, TaskFile, TreeError, Trees, ask, base, check_head,
     distil::document,
+    elsewhere,
     job::{Item, Job},
     launch::{self, Run},
     limits::{Limits, MERGE_MAIN},
@@ -416,7 +417,14 @@ impl Checkout {
     }
     /// Keep the record of the pass for the author, whose session never sees this turn.
     /// Without the build's own record its steps have no time.
-    async fn keep_pass(&self, pass: &Item, head: &str, control: &mut Control<'_>) {
+    /// `elsewhere` is the line on the steps that its platform left out.
+    async fn keep_pass(
+        &self,
+        pass: &Item,
+        head: &str,
+        elsewhere: Option<&str>,
+        control: &mut Control<'_>,
+    ) {
         let mut build = Value::Null;
         if let (Some(bridge), Some(id)) =
             (control.bridge.clone(), pass.note["body"]["build"].as_str())
@@ -427,7 +435,10 @@ impl Checkout {
                 Err(e) => tracing::warn!("the build's times are not kept for the author: {e}"),
             }
         }
-        let text = note_send::passed(pass, &build);
+        let mut text = note_send::passed(pass, &build);
+        if let Some(line) = elsewhere {
+            text = format!("{text}\n{line}");
+        }
         if let Err(e) = self.journal(|rec| rec.passed = Some((head.to_owned(), text))) {
             tracing::warn!("the author is not shown the passing run: {e}");
         }
@@ -528,6 +539,11 @@ impl Checkout {
             }
             rec.ready = Some((head.to_owned(), text.clone()));
             rec.headline = Some((head.to_owned(), said.headline.clone()));
+            rec.ready_unit = match &ready {
+                ReadyAtHead::Build(build) => build["unit"].as_str(),
+                ReadyAtHead::Pushed(_) => None,
+            }
+            .map(|unit| (head.to_owned(), unit.to_owned()));
             (warnings, text, rec.pr)
         })?;
         match ready {
@@ -1272,6 +1288,7 @@ async fn run_held(
     {
         return unsent_turn(j, &ck, (start, checkpoint), ready, (result, draft), control).await;
     }
+    let elsewhere = elsewhere::of(&ck.trees, j.items(), kept.ready_unit.as_ref());
     // This is a read-only turn. A stale pass must never publish edits it
     // discovered, or push a head to make its own precondition true.
     let over = j.ready.as_ref();
@@ -1332,7 +1349,8 @@ async fn run_held(
             }
         };
         if let (Ok(()), Cause::Pass(pass)) = (&fits, &cause) {
-            ck.keep_pass(pass, &start, control).await;
+            ck.keep_pass(pass, &start, elsewhere.as_deref(), control)
+                .await;
         }
         match (fits, &ck.file.branch) {
             (Err(e), _) => fail(j, &mut result, &e.to_string(), None),
@@ -1360,8 +1378,12 @@ async fn run_held(
                     (Some((why, ending)), _) => fail(j, &mut result, &why, Some(ending)),
                     (None, Err(why)) => fail(j, &mut result, &why.to_string(), None),
                     (None, Ok(remarks)) => {
-                        let ready =
+                        let mut ready =
                             note_send::stamp_ready(j, &cause, branch, &start, said, headline);
+                        if let (Cause::Pass(_), Some(line)) = (&cause, &elsewhere) {
+                            let text = ready["body"]["text"].as_str().unwrap_or_default();
+                            ready["body"]["text"] = json!(format!("{text}\n{line}"));
+                        }
                         result["messages"] = json!([with_merge_remarks(ready, &remarks)]);
                     }
                 }
@@ -1431,6 +1453,7 @@ async fn run_held(
                 formatted: kept.formatted.as_deref(),
                 format_errors: kept.format_errors(&start),
                 passed: kept.passed(&start),
+                elsewhere: elsewhere.as_deref(),
                 merge: merge.as_ref(),
                 ready: &ready,
                 given: kept.given.get(&j.session_name()),
