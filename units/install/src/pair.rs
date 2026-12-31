@@ -545,15 +545,22 @@ impl Unit {
         Ok(files)
     }
 
+    /// The operator's CPU weights are the only drop-ins that the services may have. They are
+    /// read and never written, so they outlast a roll and the way back.
+    fn weights(&self, host: &Host) -> Result<()> {
+        for app in &self.apps {
+            let path = |s: &&str| unit_dir(&self.home).join(slot(app, s));
+            let slots: Vec<_> = self.slots().iter().map(path).collect();
+            crate::weight::same(&host.managed, &slots)?;
+        }
+        Ok(())
+    }
+
     /// Write what differs. True if anything did.
     fn write(&self, host: &Host, limits: &Limits) -> Result<bool> {
         let mut changed = false;
         for (name, text) in self.files(host, limits)? {
             let path = unit_dir(&self.home).join(&name);
-            ensure!(
-                !there(path.with_extension("service.d")),
-                "{name} has overrides, which this command does not know"
-            );
             let old = host.managed.read(&path)?;
             if old.as_ref() != Some(&text) {
                 host.managed.write(&path, &text, old.as_deref())?;
@@ -959,6 +966,7 @@ pub fn switch(
     );
     let unit = Unit::open(root, host, name)?;
     unit.no_order(host, io)?;
+    unit.weights(host)?;
     let limits = host.limits().pair;
     report!("{name}: {}", limits.shown());
     let home = &host.home;

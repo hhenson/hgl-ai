@@ -3,6 +3,7 @@ use crate::{files, managed::Managed};
 use anyhow::{Context, Result, ensure};
 use rustix::fs::Dir;
 use std::{
+    collections::BTreeMap,
     fs::File,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
@@ -15,25 +16,48 @@ const LIMIT: u64 = 16 * 1024;
 /// not a plain file that sets only a CPU weight, or if another user could change it.
 pub fn drop_ins(managed: &Managed, unit: &Path) -> Result<Vec<PathBuf>> {
     let path = unit.with_extension("service.d");
-    let Some(dir) = managed.optional_dir(&path)? else {
-        return Ok(vec![]);
+    let found = read(managed, &path)?;
+    Ok(found.keys().map(|name| path.join(name)).collect())
+}
+
+/// The slots of a pair take turns, so each must have the drop-ins of the first one: the same
+/// names with the same text.
+pub fn same(managed: &Managed, slots: &[PathBuf]) -> Result<()> {
+    let mut first = None;
+    for unit in slots {
+        let path = unit.with_extension("service.d");
+        let has = read(managed, &path)?;
+        let (other, wanted) = first.get_or_insert_with(|| (path.clone(), has.clone()));
+        ensure!(
+            has == *wanted,
+            "{} and {} differ: both slots of a pair need the same CPU weight files",
+            other.display(),
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+/// The text of each drop-in in the directory `path` by its name, if all of them pass.
+fn read(managed: &Managed, path: &Path) -> Result<BTreeMap<String, String>> {
+    let Some(dir) = managed.optional_dir(path)? else {
+        return Ok(BTreeMap::new());
     };
-    let mut found = vec![];
+    let mut found = BTreeMap::new();
     for entry in Dir::read_from(&dir)? {
         let entry = entry?;
         let name = entry.file_name().to_str().context("unreadable name")?;
         if matches!(name, "." | "..") {
             continue;
         }
-        let file = path.join(name);
-        check(&dir, name, managed.uid())
-            .with_context(|| format!("cannot take {}", file.display()))?;
-        found.push(file);
+        let text = check(&dir, name, managed.uid())
+            .with_context(|| format!("cannot take {}", path.join(name).display()))?;
+        found.insert(name.into(), text);
     }
     Ok(found)
 }
 
-fn check(dir: &File, name: &str, uid: u32) -> Result<()> {
+fn check(dir: &File, name: &str, uid: u32) -> Result<String> {
     ensure!(
         plain_name(name),
         "its name must end in .conf and have only letters, digits, '.', '_' and '-'"
@@ -46,11 +70,12 @@ fn check(dir: &File, name: &str, uid: u32) -> Result<()> {
     );
     ensure!(m.nlink() == 1, "it has another hard link");
     let bytes = files::read_bounded(file, LIMIT)?.context("it is too large")?;
+    let text = String::from_utf8(bytes)?;
     ensure!(
-        only_weight(std::str::from_utf8(&bytes)?),
+        only_weight(&text),
         "it must set CPUWeight in [Service] and nothing else"
     );
-    Ok(())
+    Ok(text)
 }
 
 /// The user manager lists its drop-ins in one line with a space between them, so a name

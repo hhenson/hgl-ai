@@ -1,7 +1,10 @@
 //! A move to the pair and back, cut off after each thing that it does (hgl-ai#4069). It is
 //! asked each time: what runs now, what does a boot start, and who can end the move.
 use super::*;
-use crate::managed::{CUT, cut};
+use crate::{
+    managed::{CUT, cut},
+    weight::tests::WEIGHT,
+};
 use hgl_ai_kit::testing::hub_process::OwnedDir;
 use std::{
     cell::{Cell, RefCell},
@@ -778,6 +781,83 @@ fn deploy_does_not_move_while_its_agent_has_an_order_for_it() {
     let host = Played::new("lander");
     put(host.note(), NEW);
     host.simulation.since.set("");
+    host.go(Side::Slot, None).unwrap();
+    assert!(host.all(Side::Slot));
+}
+
+/// Give `service` the drop-in `weight.conf` with `text`.
+fn weigh(host: &Played, service: &str, text: &str) -> PathBuf {
+    let own = host.units().join(service).with_extension("service.d");
+    let mut make = fs::DirBuilder::new();
+    make.recursive(true).mode(0o700).create(&own).unwrap();
+    let file = own.join("weight.conf");
+    put(file.clone(), text);
+    file
+}
+
+/// hgl-ai#7286
+#[test]
+fn the_cpu_weight_of_a_pair_outlasts_a_roll_and_the_way_back() {
+    for name in ["lander", ALONE] {
+        let host = Played::new(name);
+        let services = host.apps.iter();
+        let services = services.flat_map(|app| slots(name).iter().map(|s| slot(app, s)));
+        let files: Vec<_> = services.map(|s| weigh(&host, &s, WEIGHT)).collect();
+        let kept = || {
+            let is = |f: &PathBuf| fs::read_to_string(f).is_ok_and(|text| text == WEIGHT);
+            assert!(files.iter().all(is), "{name}");
+        };
+        host.go(Side::Slot, None).unwrap();
+        assert!(host.all(Side::Slot));
+        kept();
+        // Deploy has rolled it since, and the pair is brought up to date.
+        put(host.protected(), "two");
+        *host.simulation.journal.borrow_mut() = format!("installed {NEW}");
+        host.go(Side::Slot, None).unwrap();
+        kept();
+        host.go(Side::Single, None).unwrap();
+        assert!(host.all(Side::Single));
+        kept();
+        host.go(Side::Slot, None).unwrap();
+        assert!(host.all(Side::Slot));
+        kept();
+    }
+}
+
+/// hgl-ai#7286
+#[test]
+fn a_pair_takes_only_a_cpu_weight_that_both_slots_have() {
+    let host = Played::new("lander");
+    let [a, b] = SLOTS.map(|s| slot("lander", s));
+    let files = || {
+        let mut found = BTreeMap::new();
+        tree(&host.top(), &mut found);
+        found
+    };
+    let refused = |word: &str| {
+        let before = files();
+        let why = format!("{:#}", host.go(Side::Slot, None).unwrap_err());
+        assert!(why.contains(word), "{why}");
+        assert!(before == files(), "{word}: a refusal changed a file");
+        assert!(host.all(Side::Single));
+    };
+    weigh(&host, &a, WEIGHT);
+    refused("differ");
+    let file = weigh(&host, &b, "[Service]\nCPUWeight=300\n");
+    refused("differ");
+    // The same in both, and more than a weight.
+    for service in [&a, &b] {
+        weigh(&host, service, "[Service]\nCPUWeight=200\nNice=5\n");
+    }
+    refused("nothing else");
+    for service in [&a, &b] {
+        weigh(&host, service, WEIGHT);
+    }
+    // The name decides which of two files counts.
+    let other = file.with_file_name("other.conf");
+    fs::rename(&file, &other).unwrap();
+    refused("differ");
+    fs::rename(&other, &file).unwrap();
     host.go(Side::Slot, None).unwrap();
     assert!(host.all(Side::Slot));
 }
