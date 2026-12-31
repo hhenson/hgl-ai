@@ -439,16 +439,15 @@ async fn tell(
 
 pub(super) const RUNS: &str = "doc.tester.run.";
 
-/// The newest record of this kind that `ours` takes, made in the second of the
-/// work `since` or later. The bridge keeps the first reference of an ask while
-/// other attempts take over, so the records alone say which one is active.
-async fn newest_try(
+/// The records of this kind that `ours` takes, made in the second of the work
+/// `since` or later.
+pub(super) async fn made_since(
     hub: &dyn Hub,
     prefix: &str,
     since: &str,
     ours: impl Fn(&Value) -> bool,
-) -> Result<Option<Value>> {
-    let mut tries = Vec::new();
+) -> Result<Vec<Value>> {
+    let mut found = Vec::new();
     for key in hub.doc_keys(prefix).await? {
         let id = key.strip_prefix(prefix).unwrap_or_default();
         if id.get(..15) >= since.get(..15)
@@ -456,44 +455,59 @@ async fn newest_try(
             && doc.value["id"] == id
             && ours(&doc.value)
         {
-            tries.push(doc.value);
+            found.push(doc.value);
         }
     }
-    // The links order attempts made in the same second.
+    Ok(found)
+}
+
+/// The attempt that no other one follows. The links order those made in the same
+/// second: `again_of` of a Ready build, `retry_of` of a test run.
+fn newest_try(tries: &[Value]) -> Option<&Value> {
     let over = |old: &Value| {
-        let by = &old["replaced"]["by"];
         tries.iter().any(|r| {
+            let links = [&r["again_of"], &r["retry_of"], &r["replaces"]];
             r["id"] != old["id"]
-                && (r["retry_of"] == old["id"] || r["replaces"] == old["id"] || r["id"] == *by)
+                && (links.contains(&&old["id"]) || r["id"] == old["replaced"]["by"])
         })
     };
     let last = tries.iter().filter(|r| !over(r));
-    Ok(last.max_by_key(|r| r["id"].as_str()).cloned())
+    last.max_by_key(|r| r["id"].as_str())
 }
 
 /// The head of a Ready build that this open ask still waits for, by its active
-/// attempt. None if that one was stopped, or its release run was. One that failed
+/// attempt: the bridge keeps the first reference while others take over. None if
+/// that attempt or its release run was stopped or given up. One that failed
 /// counts: its own note is on the way to the worker.
-pub(super) async fn builds_at(hub: &dyn Hub, ask: &Value) -> Result<Option<String>> {
+pub(super) async fn builds_at(
+    hub: &dyn Hub,
+    ask: &Value,
+    reruns: &[Rerun],
+) -> Result<Option<String>> {
     let (Some(id), Some(first)) = (ask["id"].as_str(), ask["ref"].as_str()) else {
         return Ok(None);
     };
     let ours = |b: &Value| b["asked"]["request"]["env"]["id"] == id;
-    let build = newest_try(hub, "doc.builder.build.", first, ours).await?;
-    let build = build.unwrap_or_default();
-    let mut stopped = build["status"] == "stopped";
-    if build["status"] == "pass"
-        && let Some(made) = build["id"].as_str()
+    let builds = made_since(hub, "doc.builder.build.", first, ours).await?;
+    let build = newest_try(&builds);
+    let mut over = build.is_some_and(|b| b["status"] == "stopped")
+        || reruns.iter().any(|r| r.given_up(false, id, build));
+    if let Some(made) = build.filter(|b| b["status"] == "pass")
+        && let Some(made) = made["id"].as_str()
     {
         let ours = |r: &Value| {
             let event = &r["asked"]["event"];
             event["ask"] == id && event["build"] == made
         };
-        let run = newest_try(hub, RUNS, made, ours).await?;
-        stopped = run.is_some_and(|run| run["status"] == "stopped");
+        let runs = made_since(hub, RUNS, made, ours).await?;
+        if let Some(run) = newest_try(&runs) {
+            over |= run["status"] == "stopped"
+                || reruns.iter().any(|r| r.given_up(true, id, Some(run)));
+        }
     }
-    let head = ask["head"].as_str().or(build["head"].as_str());
-    Ok(head.filter(|_| !stopped).map(str::to_owned))
+    let head = ask["head"].as_str();
+    let head = head.or_else(|| build?["head"].as_str());
+    Ok(head.filter(|_| !over).map(str::to_owned))
 }
 
 /// The EVT of the event that says of this build or test run that it was not run,
@@ -566,11 +580,13 @@ impl Rerun {
         Ok(folded.map_or(Wait::Hidden, |_| Wait::Stands))
     }
 
-    /// Whether nothing runs for this ask any more: this was the last word on it,
-    /// and nobody has begun it again.
-    pub(super) async fn given_up(&self, hub: &dyn Hub, ask: &Value) -> Result<bool> {
-        let own = ask.is_string() && ask.as_str() == self.ask.as_deref();
-        Ok(own && matches!(self.next, Next::Told) && !self.replaced(hub).await?)
+    /// Whether this was the last word on the active attempt at this ask. Without
+    /// a record of any attempt it is of the ask.
+    fn given_up(&self, test: bool, ask: &str, active: Option<&Value>) -> bool {
+        self.test == test
+            && self.ask.as_deref() == Some(ask)
+            && matches!(self.next, Next::Told)
+            && active.is_none_or(|active| active["id"] == self.id.as_str())
     }
 
     /// Whether the same ask has newer work on record: the same again, or for a

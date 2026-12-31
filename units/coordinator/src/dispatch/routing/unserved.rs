@@ -299,20 +299,12 @@ impl Row {
         now: Option<&str>,
         refused: &str,
     ) -> Result<bool> {
-        let Some(head) = rerun::builds_at(hub, ask).await? else {
+        let Some(head) = rerun::builds_at(hub, ask, &self.reruns).await? else {
             return Ok(false);
         };
         // A turn asks at the head that it pushed, before its own end is on record.
         let running = ask["turn"].is_string() && ask["turn"] == doc["turn"]["id"];
-        if head == refused || !running && now != Some(head.as_str()) {
-            return Ok(false);
-        }
-        for rerun in &self.reruns {
-            if rerun.given_up(hub, &ask["id"]).await? {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+        Ok(head != refused && (running || now == Some(head.as_str())))
     }
 
     /// Drop any pending refused-Ready escalation whose decision is already out

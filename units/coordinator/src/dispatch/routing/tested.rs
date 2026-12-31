@@ -2,7 +2,7 @@
 //! tester's verdict comes before the Ready that it makes, so its place is in
 //! the row when the request goes out. What the request says is read from the
 //! verdict and from the builder's document: the author states none of it.
-use super::rerun::RUNS;
+use super::rerun::{RUNS, made_since};
 use super::sendback::encoded;
 use super::*;
 use crate::{
@@ -182,6 +182,18 @@ async fn in_force(hub: &dyn Hub, run: &Tested) -> Result<Option<(Value, Option<V
     Ok(build.map(|build| (said, build)))
 }
 
+/// Whether the tester fenced a run of this build. That can be another retry than
+/// the one that passed, and it comes before the builder links the new build. It
+/// voids each result of the build, which is of one ask alone. The rule is the
+/// bridge's (`fenced` in units/bridge/src/replies.rs).
+async fn fenced(hub: &dyn Hub, build: &Value) -> Result<bool> {
+    let Some(id) = build.as_str().filter(|id| is_id(id)) else {
+        return Ok(false);
+    };
+    let ours = |r: &Value| r["asked"]["event"]["build"] == id && r["ready_rebuild"] == true;
+    Ok(!made_since(hub, RUNS, id, ours).await?.is_empty())
+}
+
 /// The build that this run tested, if it is on record, where what the run says of
 /// this head still stands. None where it does not.
 async fn stands(hub: &dyn Hub, said: &Value, head: &str) -> Result<Option<Option<Value>>> {
@@ -189,6 +201,7 @@ async fn stands(hub: &dyn Hub, said: &Value, head: &str) -> Result<Option<Option
     if said["head"] != head
         || build.as_ref().is_some_and(|b| !pair(said, b))
         || !build_stands(hub, build.as_ref()).await?
+        || fenced(hub, &said["build"]).await?
     {
         return Ok(None);
     }

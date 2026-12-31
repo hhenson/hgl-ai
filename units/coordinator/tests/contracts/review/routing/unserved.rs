@@ -653,6 +653,8 @@ async fn attempt(p: &Player, id: &str, status: &str, edit: impl FnOnce(&mut Valu
 }
 
 const RETRY: &str = "20261220-030100-ab0002";
+/// Made in the second of `BUILD`, with an ID that sorts before it.
+const AT_ONCE: &str = "20261220-020100-aa0000";
 
 /// A later end of the worker, with this in its body.
 fn later(d: &mut Value, body: Value) {
@@ -668,18 +670,22 @@ fn later(d: &mut Value, body: Value) {
 #[tokio::test]
 async fn a_ready_that_the_branch_has_left_is_not_handed_back_while_its_new_head_builds() {
     // The head is in the ask, in the build's record, or that of a running turn.
-    for case in ["ask", "record", "running", "owed", "probe", "retried"] {
+    for case in [
+        "ask", "record", "running", "owed", "probe", "retried", "at-once",
+    ] {
         let (p, _, ctx) = coding().await;
         let ready = sent(&p, &ctx, "ready-1").await;
         // The bridge keeps the reference to an attempt that was stopped.
-        let first = if case == "retried" {
-            "stopped"
-        } else {
-            "running"
+        let first = match case {
+            "retried" | "at-once" => "stopped",
+            _ => "running",
         };
         attempt(&p, BUILD, first, |_| ()).await;
-        if case == "retried" {
-            attempt(&p, RETRY, "running", |_| ()).await;
+        let again = |b: &mut Value| b["again_of"] = json!(BUILD);
+        match case {
+            "retried" => attempt(&p, RETRY, "running", again).await,
+            "at-once" => attempt(&p, AT_ONCE, "running", again).await,
+            _ => (),
         }
         asked(&p, NEXT, |d| match case {
             "record" => drop(d["asks"][0].as_object_mut().unwrap().remove("head")),
@@ -721,6 +727,7 @@ async fn a_ready_that_the_branch_has_left_is_handed_back_without_ready_work_at_i
         "iterate",
         "stopped",
         "retry-stopped",
+        "at-once-stopped",
         "run-stopped",
         "outside",
         "debug",
@@ -729,15 +736,15 @@ async fn a_ready_that_the_branch_has_left_is_handed_back_without_ready_work_at_i
         let ready = sent(&p, &ctx, "ready-1").await;
         let status = match case {
             "stopped" => "stopped",
-            "retry-stopped" => "not-run",
+            "retry-stopped" | "at-once-stopped" => "not-run",
             "run-stopped" => "pass",
             _ => "running",
         };
         attempt(&p, BUILD, status, |_| ()).await;
+        let again = |b: &mut Value| b["again_of"] = json!(BUILD);
         match case {
-            "retry-stopped" => {
-                attempt(&p, RETRY, "stopped", |_| ()).await;
-            }
+            "retry-stopped" => attempt(&p, RETRY, "stopped", again).await,
+            "at-once-stopped" => attempt(&p, AT_ONCE, "stopped", again).await,
             "run-stopped" => {
                 run_doc(&p, RUN, |r| {
                     r["head"] = json!(NEXT);
@@ -787,6 +794,9 @@ async fn a_pass_at_the_present_head_takes_back_the_refusal_of_the_old_one() {
         ("replaced", 1),
         ("admitted-replaced", 1),
         ("admitted-fenced", 1),
+        // The fence is on another retry, and no build is linked yet.
+        ("admitted-pair-fenced", 1),
+        ("pair-fenced", 1),
         // The branch is back at a head that passed before.
         ("older", 0),
         ("other-head", 1),
@@ -805,7 +815,7 @@ async fn a_pass_at_the_present_head_takes_back_the_refusal_of_the_old_one() {
         })
         .await;
         match case {
-            "verdict" | "replaced" => play(&ctx, &run(NEXT)).await,
+            "verdict" | "replaced" | "pair-fenced" => play(&ctx, &run(NEXT)).await,
             "other-head" => play(&ctx, &run(MAIN)).await,
             _ => (),
         }
@@ -823,6 +833,16 @@ async fn a_pass_at_the_present_head_takes_back_the_refusal_of_the_old_one() {
                     "admitted-fenced" => r["ready_rebuild"] = json!(true),
                     _ => (),
                 }
+            })
+            .await;
+        }
+        if case.ends_with("pair-fenced") {
+            run_doc(&p, "20261220-030200-cd0003", |r| {
+                r["head"] = json!(NEXT);
+                r["status"] = json!("not-run");
+                r["build"] = json!(BUILD);
+                r["asked"]["event"]["build"] = json!(BUILD);
+                r["ready_rebuild"] = json!(true);
             })
             .await;
         }
@@ -888,7 +908,8 @@ async fn a_send_back_that_is_out_keeps_its_decision_when_the_new_head_builds() {
 /// The coordinator has given the build up, and nobody has begun it again.
 #[tokio::test]
 async fn a_build_that_was_given_up_does_not_hold_the_refusal_back() {
-    for again in [false, true] {
+    // `at-once`: the attempt before it was made in the same second.
+    for (case, times) in [("unrecorded", 1), ("last", 1), ("at-once", 1), ("again", 0)] {
         let (p, _, ctx) = coding().await;
         let ready = sent(&p, &ctx, "ready-1").await;
         asked(&p, NEXT, |_| ()).await;
@@ -897,17 +918,27 @@ async fn a_build_that_was_given_up_does_not_hold_the_refusal_back() {
             m.body["purpose"] = json!("iterate");
             m.body["not_run_cause"] = json!("invalid-request");
         });
-        play(&ctx, &end.await).await;
-        if again {
-            build(&p, "20261220-100500-ab0007", |b| {
-                b["head"] = json!(NEXT);
-                b["status"] = json!("running");
-                b["asked"]["request"]["env"]["id"] = json!("ask-1");
+        let end = end.await;
+        play(&ctx, &end).await;
+        let given_up = end.body["id"].as_str().unwrap();
+        let before = "20261220-100100-ff0000";
+        if case != "unrecorded" {
+            attempt(&p, given_up, "not-run", |b| {
+                if case == "at-once" {
+                    b["again_of"] = json!(before);
+                }
             })
             .await;
         }
+        match case {
+            "at-once" => attempt(&p, before, "not-run", |_| ()).await,
+            "again" => {
+                let again = |b: &mut Value| b["again_of"] = json!(given_up);
+                attempt(&p, "20261220-100500-ab0007", "running", again).await;
+            }
+            _ => (),
+        }
         play(&ctx, &left(&p, &ready)).await;
-        let times = usize::from(!again);
-        assert_eq!(all(&p, "note.sendback").len(), times, "{again}");
+        assert_eq!(all(&p, "note.sendback").len(), times, "{case}");
     }
 }
