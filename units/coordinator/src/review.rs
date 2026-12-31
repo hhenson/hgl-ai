@@ -922,6 +922,21 @@ impl History {
         })
     }
 
+    /// Whether the tier on record is not the one of these settings. They can
+    /// change with no event of the task.
+    pub fn retiered(&self, task: &Task, rules: &Rules, settings: &LandingSettings) -> bool {
+        let Some(step) = &self.step else {
+            return false;
+        };
+        let Ok(now) = self.plan_item(task, rules, settings) else {
+            return false;
+        };
+        match &step.choice {
+            Ok(told) => told.assessment.tier != now.assessment.tier,
+            Err(why) => crate::tier::unsettled(why),
+        }
+    }
+
     pub fn refresh(
         &mut self,
         task: &Task,

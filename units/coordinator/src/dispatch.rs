@@ -168,6 +168,7 @@ impl Notes for Inbox {
 
 pub struct Dispatch {
     pub notes: std::sync::Arc<dyn Notes>,
+    /// As read at the start. What `tuning` has read since goes before it.
     pub landing: crate::LandingSettings,
     pub bind_seconds: u32,
     pub tuning: crate::Live,
@@ -179,6 +180,8 @@ pub struct Dispatch {
 /// The dispatch of one message, with what that message has read.
 struct Handling<'a> {
     dispatch: &'a Dispatch,
+    // One reading for the whole message. It hides the field of `dispatch`.
+    landing: crate::LandingSettings,
     reading: Reading,
     // The message itself, once it is known which copy counts.
     given: Mutex<Option<Message>>,
@@ -192,6 +195,7 @@ impl<'a> Handling<'a> {
     fn new(dispatch: &'a Dispatch) -> Self {
         Self {
             dispatch,
+            landing: dispatch.landing_now(),
             reading: Reading::new(&dispatch.kept, dispatch.tuning.get()),
             given: Mutex::new(None),
             folded: AtomicBool::new(false),
@@ -1378,6 +1382,27 @@ async fn unmoved(hub: &dyn Hub, read: Revision) -> Result<()> {
 }
 
 impl Dispatch {
+    /// The landing settings in force. The lander reads the file at each check,
+    /// so a tier by older ones can be below the one that it asks for (#7249).
+    fn landing_now(&self) -> crate::LandingSettings {
+        self.tuning
+            .landing()
+            .unwrap_or_else(|| self.landing.clone())
+    }
+
+    fn check_followed(&self) -> Check {
+        self.tuning.refresh();
+        let shown = self.landing_now().shown();
+        if self.tuning.landing_unread() {
+            return Check::warn(
+                "followed",
+                format!("{shown}; the landing settings cannot be read, so the last good ones hold"),
+                "correct the file that coordinator.landing names in the host file",
+            );
+        }
+        Check::ok("followed", shown)
+    }
+
     /// The review inputs of every task. Routing fences the bind separately.
     pub async fn review_inputs(&self, hub: &dyn Hub) -> Result<Vec<crate::ReviewDecision>> {
         Handling::new(self).review_inputs(hub).await
@@ -3725,7 +3750,7 @@ impl Unit for Dispatch {
             check,
             Check::ok("writer-family", writers),
             Check::ok("start-labels", starts),
-            Check::ok("followed", self.landing.shown()),
+            self.check_followed(),
             self.tuning.check(),
             crate::wake::check(ctx.hub.as_ref()).await,
             crate::again::check(&crate::again::LAND, ctx.hub.as_ref()).await,

@@ -362,7 +362,7 @@ no review input is published, and an operator's step but `closed` and the contro
 more turn are refused. Without the line
 it is served. The health check `followed` names each repository of the settings
 as `followed` or `served`, so a mistyped line shows as `served`. The settings are
-read at the start of the service.
+read again for each message (see "Review inputs").
 
 If they stop serving a repository, a bind, a note or an operator's step that is
 already under way is still finished, and a worker in hand keeps its binding until
@@ -817,6 +817,13 @@ resolved settings in the landing file. Ordinary files keep the
 tier-2 floor. No line counts or configured tier-1 path list are available
 for a discount.
 
+The coordinator reads the landing file again for each message, as the lander
+does at each check, so both take the tier from the same `tier3_paths` (#7249).
+If the file gives a Ready change another tier, its next route publishes the
+candidate anew: at an event of the task, such as the lander's status, or at other
+rules. A file that cannot be read whole changes nothing, and the health check
+`followed` warns of it.
+
 ## Review routing
 
 Slice 3 adapts `crates/gh/src/routing.rs` and `routing/stamp.rs` from
@@ -1057,7 +1064,7 @@ nothing, line 1 of its `evt.lander.status` is `missing` with `no packed inputs
 for the release unit`, and no `escalate` follows here. Without the row the
 `area-unserved` above tells the controller.
 
-The settings are read at the start, so restart the coordinator after a change.
+The settings are read again for each message, so a change needs no restart.
 
 ## Send-backs
 

@@ -1352,6 +1352,35 @@ impl Handling<'_> {
         Ok(())
     }
 
+    /// The landing settings can raise the tier of a change that is Ready already.
+    /// The forge sets its label by the decision alone, so that goes out anew.
+    async fn tell_tier(
+        &self,
+        hub: &dyn Hub,
+        j: &mut Journal,
+        rev: &mut Revision,
+        trigger: u64,
+    ) -> Result<()> {
+        let row = &mut *j.row;
+        if row.work.ended || row.closing.replay.is_some() || !row.review.active() {
+            return Ok(());
+        }
+        let scope = Some(format!("tier-{}", crate::review::scope(&row.task)));
+        let rules = rules(hub).await?;
+        if row.review.retiered(&row.task, &rules, &self.landing) {
+            row.review
+                .refresh(&row.task, trigger, scope, &rules, &self.landing);
+            *rev = j.save(hub, Some(*rev)).await?;
+        } else {
+            // A cut one was saved, and can have stayed untold.
+            let step = row.review.step.as_ref();
+            if !step.is_some_and(|s| s.trigger == trigger && s.scope == scope) {
+                return Ok(());
+            }
+        }
+        Self::publish_review(hub, &j.row).await
+    }
+
     pub(super) async fn route(&self, hub: &dyn Hub, task: &Task, trigger: u64) -> Result<()> {
         let routed = async {
             loop {
@@ -1504,6 +1533,7 @@ impl Handling<'_> {
             return Ok(ControlFlow::Break(None));
         }
         boxed(|| self.resume_served(hub, &mut j, &mut rev, trigger)).await?;
+        boxed(|| self.tell_tier(hub, &mut j, &mut rev, trigger)).await?;
         // A Ready that can dispute the send-back is kept until its change is
         // judged below. Any other waits for a new head. Say so once for each,
         // so that none vanishes.

@@ -701,6 +701,63 @@ async fn a_risk_high_after_the_landing_ask_publishes_the_candidate_at_tier_three
     assert_eq!(told[1].body["supersedes"], told[0].env.id);
 }
 
+// hgl-ai#7249. The lander reads its file at each check. A coordinator that kept the
+// list of its start named tier 2, and the change waited for a label set by hand.
+#[tokio::test]
+async fn a_path_listed_while_the_service_runs_raises_the_tier_of_a_ready_change() {
+    let dir = OwnedDir::new("coordinator-tier").unwrap();
+    let landing = dir.path().join("landing.toml");
+    let list = |paths: &str| {
+        let text = format!(
+            "[landing]\noverriders = []\n[github.gate.demo]\ntier3_paths = [{paths}]\n\
+             review_receipt = false\n\
+             [github.gate.demo.units.repository]\nverdicts = [\"linux-x86_64\"]\n"
+        );
+        std::fs::write(&landing, text).unwrap();
+    };
+    list("\"elsewhere/\"");
+    let host = HostFile(dir.path().join("host.toml"));
+    host.write(&format!(
+        "[coordinator]\nlanding = {landing:?}\nbind_seconds = 30\n\
+         hub = {{ url = \"nats://hub:4222\", credential = \"hub.nk\" }}\n"
+    ));
+    let (p, ctx, _a) = joined().await;
+    // One service, which is not started again.
+    let d = host.start(service());
+    let mut open = pr(7, "opened-with-files", HEAD, Some(12));
+    open.body["files"] = json!(["listed/a.json"]);
+    let rules = |seq| event("rules/evt.rules.changed.v1.examples/ok/set", seq);
+    let tiers = |p: &Player| -> Vec<Value> {
+        let told = candidates(p).into_iter();
+        told.map(|m| m.body["tier"].clone()).collect()
+    };
+    for m in [open, rules(8)] {
+        assert_eq!(d.handle(&ctx, &m).await, Handled::Done);
+    }
+    // A path that is not of the list keeps the level.
+    assert_eq!(tiers(&p), [2]);
+
+    list("\"listed/\"");
+    p.hub.cut("evt.coordinator.decision", 0);
+    let m = rules(9);
+    assert!(matches!(d.handle(&ctx, &m).await, Handled::Stuck(_)));
+    assert_eq!(d.handle(&ctx, &m).await, Handled::Done);
+    assert_eq!(tiers(&p), [2, 3]);
+    let told = candidates(&p).pop().unwrap();
+    assert_eq!(told.body["state"], "applied");
+    let about = told.env.about.unwrap();
+    assert_eq!((about.pr, about.head.as_deref()), (Some(40), Some(HEAD)));
+
+    // It is said once, and a file half written changes nothing.
+    std::fs::write(&landing, "[github.gate.demo").unwrap();
+    assert_eq!(d.handle(&ctx, &rules(10)).await, Handled::Done);
+    assert_eq!(tiers(&p), [2, 3]);
+    let checks = d.checks(&ctx).await;
+    let check = checks.iter().find(|c| c.name == "followed").unwrap();
+    assert_eq!(check.level, hgl_ai_kit::way::Level::Warn);
+    assert!(check.detail.contains("demo: served"), "{}", check.detail);
+}
+
 // The label that the adaptor sets comes back as an event. It decides nothing new.
 #[tokio::test]
 async fn the_adaptors_own_label_publishes_no_second_candidate() {
