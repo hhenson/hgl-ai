@@ -1053,6 +1053,60 @@ async fn a_clean_review_that_the_stage_refuses_answers_no_finding() {
 }
 
 #[tokio::test]
+async fn moving_the_architect_after_saving_asking_invalidates_the_signoff() {
+    for runtime in [false, true] {
+        let (p, unit, ctx, ready) = setup_route(14, true, true).await;
+        let mut signoff = arch(42, HEAD);
+        let key = "doc.rules.rules";
+        if runtime {
+            revise(&p, "rules", key, |r| {
+                r["seat"][1] = json!({"name":"arch","role":"architect","runtime":"claude",
+                    "profile":"architect-profile","family":"claude","tier":"frontier"});
+                r["fleet"]["bridge_hosts"] = json!({"host-a":["arch"]});
+            })
+            .await;
+            signoff.env.account = Some("architect-profile".into());
+            signoff.env.model = Some("claude-opus-5-5".into());
+        }
+        let answering = p.answer_requests(&unit).await;
+        give(&ctx, &ready).await;
+        give(&ctx, &receipt(&asks(&p)[0], 41, NEON, "clean")).await;
+        let rules = p.connect("rules");
+        let original = rules.doc_get(key).await.unwrap().unwrap();
+        let mut moved = original.value.clone();
+        if runtime {
+            moved["fleet"]["bridge_hosts"] = json!({"host-b":["arch"]});
+        } else {
+            moved["accounts"]["claude-a"]["host"] = json!("host-b");
+        }
+        let raced = during(
+            &ctx,
+            |_, value| value["row"]["routing"]["land"]["state"] == "Asking",
+            Box::pin(async move {
+                rules
+                    .doc_update(key, moved, original.revision)
+                    .await
+                    .unwrap();
+            }),
+        );
+        give(&raced, &signoff).await;
+        assert_ne!(
+            ctx.hub.doc_get(key).await.unwrap().unwrap().revision,
+            original.revision
+        );
+        assert!(decisions(&p, "land").is_empty());
+        assert!(asked(&p).is_empty());
+
+        // The saved ask can go out once the original signoff counts again.
+        revise(&p, "rules", key, |r| *r = original.value).await;
+        give(&ctx, &changed(43)).await;
+        assert_eq!(decisions(&p, "land").len(), 1);
+        assert_eq!(asked(&p).len(), 1);
+        assert!(answering.findings().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn landing_rechecks_its_join_requirements_and_ignores_the_task_cap() {
     // The rules were judged before the queue is read and the step saved.
     let queue_read = |name: &str, _: &Value| name == "doc.lander.queue.demo";
@@ -1810,7 +1864,7 @@ async fn a_waiver_after_a_console_refusal_starts_one_first_ask() {
     }
 }
 
-fn waive_join(r: &mut Value, need: &str) {
+pub(super) fn waive_join(r: &mut Value, need: &str) {
     r["waivers"] = json!({"once":{"repo":"demo","issue":12,"head":HEAD,
         "proof":need,"until":"20991230T120000Z",
         "set":{"rev":42,"at":"20261220T090000Z","by":"operator","reason":"urgent"}}});

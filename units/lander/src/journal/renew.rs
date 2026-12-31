@@ -1528,6 +1528,14 @@ impl Sorter<'_> {
             Ok(None) => {}
             Err(e) => dropped.push(format!("train_answers: {e:#}")),
         }
+        kept.unstage = part(raw, "unstage")
+            .unwrap_or_else(|e| {
+                dropped.push(format!(
+                    "unstage: {e:#}. Staged refs may remain on the mirror"
+                ));
+                None
+            })
+            .unwrap_or_default();
         kept.train_refusals = part(raw, "train_refusals")
             .unwrap_or_else(|e| {
                 dropped.push(format!("train_refusals: {e:#}. The count begins anew"));

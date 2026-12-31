@@ -549,11 +549,17 @@ async fn fetch_raw(h: &dyn Hub, filter: &StatusFilter) -> Result<Value> {
         }
     }
     // Not every reader of the status can read the rules.
-    let rules_doc = h.doc_get(RULES).await.ok().flatten();
-    let rules = rules_doc.map(|d| d.value).unwrap_or_default();
-    let restarts = ways::restarts(&rules, &hosts);
+    let rules = h.doc_get(RULES).await;
     let set = h.doc_get(SET).await?.map(|d| d.value);
-    Ok(json!({"set": set, "hosts": hosts, "restarts": restarts}))
+    match rules {
+        Ok(doc) => {
+            let rules = doc.map(|d| d.value).unwrap_or_default();
+            let restarts = ways::restarts(&rules, &hosts);
+            Ok(json!({"set": set, "hosts": hosts, "restarts": restarts}))
+        }
+        Err(error) => Ok(json!({"set": set, "hosts": hosts, "restarts": null,
+            "restarts_error": format!("cannot read {RULES}: {error}")})),
+    }
 }
 
 pub async fn query(h: &dyn Hub, filter: &StatusFilter) -> Result<Value> {
@@ -2563,6 +2569,16 @@ pub fn apply_filter(value: &mut Value, filter: &StatusFilter) {
             true
         });
     }
+    if let Some(fences) = set.get_mut("fences") {
+        for key in ["reported", "restarting"] {
+            if let Some(names) = fences.get_mut(key).and_then(Value::as_array_mut) {
+                names.retain(|host| host.as_str().is_some_and(host_in_scope));
+            }
+        }
+        if let Some(retired) = fences.get_mut("retired_up").and_then(Value::as_object_mut) {
+            retired.retain(|host, _| host_in_scope(host));
+        }
+    }
     if let Some(drains) = set.get_mut("drains").and_then(Value::as_object_mut) {
         drains.retain(|host, _| host_in_scope(host));
     }
@@ -3005,9 +3021,12 @@ fn render_with_context(value: &Value, raw: Option<&RawContext>) -> String {
     }
 
     let restarts = restart_rows(value);
-    if restarts.is_empty() {
+    if let Some(error) = value["restarts_error"].as_str() {
+        sections.push(format!("Restarts: unknown ({})", escape_cell(error)));
+    } else if restarts.is_empty() {
         sections.push("Restarts: none".into());
-    } else {
+    }
+    if !restarts.is_empty() {
         let table = format_table(RESTART_HEADERS, &restarts);
         sections.push(format!("Restarts:\n{}", table.trim_end()));
     }
@@ -3394,6 +3413,33 @@ mod tests {
             let err = command(&client, &words(&full)).await.unwrap_err();
             assert_eq!(exit_code_for(&err), EXIT_USAGE, "{flags:?}: {err:#}");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unreadable_rules_leave_restart_holds_unknown_even_without_a_report() {
+        let (hub, _) = MemoryHub::scripted();
+        seed_sample(&hub).await;
+        let client = hub.connect("deploy");
+        let flags = ["--host", "host-c"];
+        let known = status(&client, &flags).await;
+        assert!(
+            known["restarts"]["host-c"][0]
+                .as_str()
+                .unwrap()
+                .contains("clear 8")
+        );
+        hub.reads("deploy", &[]);
+        let partial = status(&client, &flags).await;
+        assert_eq!(partial["set"], known["set"]);
+        assert_eq!(partial["restarts"], Value::Null);
+        let error = partial["restarts_error"].as_str().unwrap();
+        assert!(error.contains(RULES), "{error}");
+        let text = render(&partial);
+        assert!(
+            text.contains("Restarts: unknown") && text.contains(error),
+            "{text}"
+        );
+        assert!(!text.contains("Restarts: none"));
     }
 
     #[tokio::test(start_paused = true)]

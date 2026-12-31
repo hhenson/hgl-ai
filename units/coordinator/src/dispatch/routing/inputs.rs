@@ -37,6 +37,7 @@ impl std::error::Error for Changed {}
 
 pub(in crate::dispatch) enum Step {
     Pick(BTreeSet<String>),
+    AreaUnserved,
     Landing,
     Designer,
 }
@@ -113,6 +114,35 @@ fn waivers<'a>(rules: &'a Value, task: &'a Task) -> impl Iterator<Item = &'a Val
         .filter(move |w| w["repo"] == task.repo && w["issue"] == task.issue)
 }
 
+fn architect_hosts<'a>(rules: &'a Value, seat: &'a Value) -> impl Iterator<Item = &'a String> {
+    rules["fleet"]["bridge_hosts"]
+        .as_object()
+        .into_iter()
+        .flat_map(|map| map.iter())
+        .filter(|(_, seats)| seats.as_array().is_some_and(|names| names.contains(seat)))
+        .map(|(host, _)| host)
+}
+
+/// The seat rows already agree. Check the placement that Seen::architect
+/// uses to credit the bridge's signoff, including its family as a signer.
+fn architect_placement(a: &Value, b: &Value) -> Option<&'static str> {
+    let mut architects = a["seat"]
+        .as_array()?
+        .iter()
+        .filter(|seat| seat["role"] == "architect");
+    let seat = architects.next()?;
+    if architects.next().is_some() {
+        return None;
+    }
+    if let Some(login) = seat["account"].as_str() {
+        return (a["accounts"][login]["host"] != b["accounts"][login]["host"])
+            .then_some("accounts (architect host)");
+    }
+    let name = &seat["name"];
+    (seat["runtime"].is_string() && architect_hosts(a, name).ne(architect_hosts(b, name)))
+        .then_some("fleet.bridge_hosts (architect)")
+}
+
 fn changed(a: &Value, b: &Value, task: &Task, step: &Step) -> Option<&'static str> {
     let repo = &task.repo;
     for key in ["models", "seat"] {
@@ -122,6 +152,9 @@ fn changed(a: &Value, b: &Value, task: &Task, step: &Step) -> Option<&'static st
     }
     if matches!(step, Step::Designer) {
         return None;
+    }
+    if let Some(part) = architect_placement(a, b) {
+        return Some(part);
     }
     if matches!(step, Step::Pick(_)) {
         for key in ["mix", "accounts", "dispatch_hold", "usage_dispatch"] {
@@ -139,14 +172,14 @@ fn changed(a: &Value, b: &Value, task: &Task, step: &Step) -> Option<&'static st
             return Some("review");
         }
     }
-    if !matches!(step, Step::Landing) {
+    if !matches!(step, Step::Landing | Step::AreaUnserved) {
         return None;
     }
     for (key, name) in [
         ("not_run_wait", "stall_limits.not_run_wait"),
         ("not_run_tries", "stall_limits.not_run_tries"),
     ] {
-        if a["stall_limits"][key] != b["stall_limits"][key] {
+        if matches!(step, Step::Landing) && a["stall_limits"][key] != b["stall_limits"][key] {
             return Some(name);
         }
     }
@@ -196,6 +229,30 @@ pub(in crate::dispatch) async fn check(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn join_ignores_other_logins_and_runtime_seats() {
+        let task = Task {
+            repo: "demo".into(),
+            issue: 12,
+        };
+        for seat in [
+            json!({"role":"architect","name":"arch","account":"one"}),
+            json!({"role":"architect","name":"arch","runtime":"claude"}),
+        ] {
+            let before = json!({
+                "seat":[seat],
+                "accounts":{"one":{"host":"first"},"two":{"host":"second"}},
+                "fleet":{"bridge_hosts":{"first":["arch","designer"]}}
+            });
+            let mut after = before.clone();
+            after["accounts"]["two"]["host"] = json!("first");
+            after["fleet"]["bridge_hosts"] = json!({"first":["arch"],"second":["designer"]});
+            for step in [Step::Landing, Step::AreaUnserved] {
+                assert_eq!(changed(&before, &after, &task, &step), None);
+            }
+        }
+    }
 
     #[test]
     fn only_rows_for_this_repository_and_task_intervene() {

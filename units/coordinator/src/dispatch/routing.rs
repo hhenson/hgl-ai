@@ -50,6 +50,8 @@ pub(super) use rerun::Rerun;
 pub(super) use unbuilt::{RefusedBuilds, Unbuilt};
 pub(super) use unserved::{HandBack, RefusedReady};
 
+const AREA_UNSERVED: &str = "area-unserved";
+
 enum Delivery {
     Sent,
     Pending,
@@ -2085,7 +2087,7 @@ impl Handling<'_> {
                 evidence = None;
                 let why = format!("no landing is asked for: {why}").into();
                 let mut stop = Intent::escalate(c, &rules, why, tuning.escalation_bytes);
-                stop.rule = Some("area-unserved".into());
+                stop.rule = Some(AREA_UNSERVED.into());
                 review = Some(stop);
             }
             // Any account that is back can help, also where a full one is the
@@ -2389,10 +2391,13 @@ impl Handling<'_> {
                 j.row.routing.told_controller();
             }
             rev = j.save(hub, Some(rev)).await?;
-            let step = if slot == Slot::Alert {
-                inputs::Step::Landing
-            } else {
-                inputs::Step::pick(&snapshot)
+            let step = match slot {
+                Slot::Alert => inputs::Step::Landing,
+                // This takes the place of a land ask once join is allowed.
+                Slot::Review if order.intent.rule.as_deref() == Some(AREA_UNSERVED) => {
+                    inputs::Step::AreaUnserved
+                }
+                _ => inputs::Step::pick(&snapshot),
             };
             let by = (rules_doc.revision, &step);
             let done = boxed(|| self.deliver(hub, &mut j, &order, &mut rev, by, same)).await?;
