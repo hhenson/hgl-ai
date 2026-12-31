@@ -981,20 +981,77 @@ async fn a_build_outlives_a_step_that_its_record_does_not_take() {
 #[tokio::test(start_paused = true)]
 async fn a_build_outlives_the_progress_that_the_hub_does_not_take() {
     let progress = "evt.builder.progress";
-    for all in [false, true] {
-        let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
-        if all {
-            (0..64).for_each(|_| site.memory.cut(progress, 0));
-        } else {
-            site.memory.cut(progress, 1);
+    let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    site.memory.cut(progress, 0);
+    site.submit(FIRST).await;
+    let row = site.ended(FIRST).await;
+    assert_eq!(row["status"], "pass", "{row}");
+    site.worker.drained().await;
+    let events: Vec<_> = site
+        .memory
+        .stored()
+        .into_iter()
+        .filter(|m| m.subject == progress)
+        .map(|m| m.decode().unwrap())
+        .filter(|m| m.body["fields"][0]["value"] == m.body["fields"][0]["total"])
+        .collect();
+    let steps = row["steps"].as_array().unwrap().len();
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        events[0].body["fields"][0],
+        json!({"name":"steps","value":steps,"total":steps})
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn final_progress_retries_before_publishing_the_result() {
+    let mut site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    let memory = site.memory.clone();
+    let name = key(FIRST);
+    let h = Faulty::picked(&site.h, move |call, doc, value| {
+        if call == "put" && doc == name && value["status"] == "pass" && value["published"] != true {
+            memory.cut("evt.builder.progress", 0);
         }
-        site.submit(FIRST).await;
-        let row = site.ended(FIRST).await;
-        assert_eq!(row["status"], "pass", "{row}");
-        site.worker.drained().await;
-        let sent = site.memory.stored();
-        assert_eq!(sent.iter().any(|s| s.subject == progress), !all);
+        Fault::No
+    });
+    site.worker.submit(h, site.ask(FIRST)).await.unwrap();
+    let ended = site.ended(FIRST).await;
+    assert_eq!(ended["status"], "pass");
+    assert!(ended["final_progress"].is_object());
+    let retry = chrono::Duration::from_std(crate::waits::Waits::default().result_retry).unwrap();
+    let clock = &site.clock;
+    let armed = &mut site.armed;
+    let mut retried = false;
+    let advance = async {
+        while let Some(wait) = armed.recv().await {
+            if wait == retry {
+                retried = true;
+                clock.advance(retry);
+            }
+        }
+    };
+    tokio::select! {
+        () = site.worker.drained() => {},
+        () = advance => unreachable!("the site has the clock"),
     }
+    assert!(retried);
+
+    let events: Vec<_> = site
+        .memory
+        .stored()
+        .into_iter()
+        .map(|m| m.decode().unwrap())
+        .filter(|m| m.env.id == format!("progress-final-{FIRST}") || m.env.kind == BUILT)
+        .collect();
+    let steps = ended["steps"].as_array().unwrap().len();
+    assert_eq!(events.len(), 2);
+    assert_eq!(
+        events[0].body["fields"][0],
+        json!({"name":"steps","value":steps,"total":steps})
+    );
+    assert_eq!(events[1].env.kind, BUILT);
+    assert!(events[1].body.get("final_progress").is_none());
+    assert!(site.saved(FIRST).await.get("final_progress").is_none());
 }
 
 /// hgl-ai#4518: the hub is away for the last progress of a pass and for the reads after it.
@@ -2427,6 +2484,19 @@ async fn a_record_keeps_the_failure_whose_retry_lost_the_host() {
         let why = "the retry could not start: the remote dropped";
         assert!(lint["reason"].as_str().unwrap().ends_with(why), "{lint}");
         site.worker.drained().await;
+        let terminal: Vec<_> = site
+            .memory
+            .stored()
+            .into_iter()
+            .map(|m| m.decode().unwrap())
+            .filter(|m| {
+                m.env.id == format!("progress-final-{FIRST}") || m.env.kind == "evt.builder.not_run"
+            })
+            .collect();
+        assert_eq!(terminal.len(), 2);
+        assert_eq!(terminal[0].env.kind, "evt.builder.progress");
+        assert_eq!(terminal[0].body["fields"][0]["value"], steps.len());
+        assert_eq!(terminal[1].env.kind, "evt.builder.not_run");
     }
 }
 

@@ -11,10 +11,7 @@ struct ProgressRate {
 }
 
 impl ProgressRate {
-    fn allows(&mut self, now: Instant, limit: usize, immediate: bool) -> bool {
-        if immediate {
-            return true;
-        }
+    fn allows(&mut self, now: Instant, limit: usize) -> bool {
         while self
             .ordinary
             .front()
@@ -36,6 +33,140 @@ fn steps_done(summary: &Summary) -> usize {
         .iter()
         .filter(|step| step.status != StepStatus::Running)
         .count()
+}
+
+#[derive(Default)]
+struct Updates {
+    running: BTreeSet<String>,
+    observed: Option<usize>,
+    announced: Option<usize>,
+    rate: ProgressRate,
+    seq: u64,
+}
+
+struct Update {
+    done: usize,
+    started: Vec<String>,
+    changed: bool,
+}
+
+impl Updates {
+    fn observe(&mut self, summary: &Summary, packing: bool) -> Update {
+        let done = steps_done(summary);
+        let running: BTreeSet<_> = summary
+            .steps
+            .iter()
+            .filter(|row| row.status == StepStatus::Running)
+            .map(|row| row.name.clone())
+            .collect();
+        let mut started: Vec<_> = running.difference(&self.running).cloned().collect();
+        if packing && !running.contains("pack") {
+            started.push("pack".into());
+        }
+        self.running = running;
+        let changed = self.observed.replace(done) != Some(done) || !started.is_empty();
+        Update {
+            done,
+            started,
+            changed,
+        }
+    }
+
+    fn drafts(
+        &mut self,
+        update: Update,
+        progress: &Progress,
+        summary: &Summary,
+        limit: usize,
+    ) -> Vec<Draft> {
+        let steps = if update.started.is_empty() {
+            let first = self.announced.is_none();
+            if self.announced == Some(update.done)
+                || (!first && !self.rate.allows(Instant::now(), limit))
+            {
+                return Vec::new();
+            }
+            vec![None]
+        } else {
+            update.started.into_iter().map(Some).collect()
+        };
+        // Compare the next snapshot to the last announced count, even if the driver
+        // already reported the current count while its budget was exhausted.
+        self.announced = Some(update.done);
+        steps
+            .into_iter()
+            .map(|step| {
+                let id = format!("{}-{}", progress.id, self.seq);
+                self.seq += 1;
+                let body = progress.body(summary, step);
+                Draft::new("evt.builder.progress", body)
+                    .id(id)
+                    .about(progress.about.clone())
+            })
+            .collect()
+    }
+}
+
+struct Progress {
+    id: String,
+    work: String,
+    platform: String,
+    about: About,
+    task: Option<Value>,
+    total: usize,
+    usual: Option<u64>,
+}
+
+impl Progress {
+    fn new(r: &Value, platform: String, total: usize, usual: Option<u64>) -> Result<Self> {
+        let work = field(r, "id")?.to_owned();
+        // Keep the IDs of starts on different hosts distinct.
+        let id = match former_hosts(r).count() {
+            0 => format!("progress-{work}"),
+            n => format!("progress-{work}-moved-{n}"),
+        };
+        Ok(Self {
+            id,
+            work,
+            platform,
+            total,
+            usual,
+            about: change(r),
+            task: task_issue(r)
+                .filter(|&issue| issue > 0)
+                .map(|issue| json!({"repo":r["repo"],"issue":issue})),
+        })
+    }
+
+    fn body(&self, summary: &Summary, step: Option<String>) -> Value {
+        let total = summary.total_steps.map_or(self.total, |n| n as usize);
+        let mut fields = vec![json!({"name":"steps","value":steps_done(summary),"total":total})];
+        if let Some(step) = step {
+            fields.push(json!({"name":"step","value":step}));
+        }
+        fields.push(json!({"name":"elapsed_s","value":summary.wall_ms/1000,"unit":"s"}));
+        if let Some(ms) = self.usual {
+            fields.push(json!({"name":"usual_s","value":ms/1000,"unit":"s"}));
+        }
+        let mut body = json!({"work":{"kind":"build","id":self.work},"platform":self.platform,"fields":fields});
+        if let Some(task) = &self.task {
+            body["task"] = task.clone();
+        }
+        body
+    }
+}
+
+pub(super) fn save_final_progress(
+    r: &mut Value,
+    platform: String,
+    summary: &Summary,
+) -> Result<()> {
+    let total = r["total_steps"]
+        .as_u64()
+        .map_or(summary.steps.len(), |n| n as usize);
+    let progress = Progress::new(r, platform, total, r["usual_ms"].as_u64())?;
+    r["final_progress"] = progress.body(summary, None);
+    Ok(())
 }
 
 /// The record of a pending build, while the build changes only what it states there.
@@ -88,10 +219,15 @@ fn report<T>(runtime: &tokio::runtime::Handle, write: impl Future<Output = T>) -
 impl Worker {
     pub(super) async fn phase(&self, h: &dyn Hub, doc: &mut Doc, phase: &str) -> Result<()> {
         let id = field(&doc.value, "id")?.to_owned();
+        let final_progress = doc.value.get("final_progress").cloned();
         let mut row = Row::of(doc);
         self.state(h, &mut row, |r| deadline::progress(h, r, phase))
             .await;
-        self.settle_done(h, &id, &mut row).await
+        self.settle_done(h, &id, &mut row).await?;
+        if let Some(progress) = final_progress {
+            row.doc.value["final_progress"] = progress;
+        }
+        Ok(())
     }
     /// After a write that failed, read what the hub has. A successor's record is not ours.
     pub(super) async fn settle(&self, h: &dyn Hub, row: &mut Row<'_>) -> Result<()> {
@@ -159,16 +295,10 @@ impl Worker {
         deadline::usual(usual);
         let writing = self.writing(r)?;
         let id = field(r, "id")?.to_owned();
-        // The hub drops a message with an ID that a former host of the build has used.
-        let progress_id = match former_hosts(r).count() {
-            0 => format!("progress-{id}"),
-            n => format!("progress-{id}-moved-{n}"),
-        };
+        let total = job.recipe.steps.len()
+            + usize::from(!job.recipe.steps.iter().any(|s| s.name == "pack"));
+        let progress = Progress::new(r, lane.platform(), total, usual)?;
         let runtime = tokio::runtime::Handle::current();
-        let task = task_issue(r)
-            .filter(|&issue| issue > 0)
-            .map(|issue| json!({"repo":r["repo"],"issue":issue}));
-        let about = change(r);
         let (worker, mut doc) = (self.clone(), d.clone());
         let run = move || -> Result<(Summary, Doc)> {
             lane.remember_log_at(&id, &job.opts.log_dir, Some(&job.ws.src))?;
@@ -179,75 +309,23 @@ impl Worker {
                 }
             };
             report(&runtime, worker.state(h.as_ref(), &mut row, expect))?;
-            let total = job.recipe.steps.len()
-                + usize::from(!job.recipe.steps.iter().any(|s| s.name == "pack"));
-            let mut running = BTreeSet::new();
-            let mut last_done = None;
-            let mut seq = 0;
-            let mut rate = ProgressRate::default();
-            let mut publish = |s: &Summary, done, step: Option<String>, immediate| {
-                if !rate.allows(
-                    Instant::now(),
-                    lane.cfg.waits.get().progress_per_minute,
-                    immediate,
-                ) {
-                    return;
-                }
-                let total = s.total_steps.map_or(total, |n| n as usize);
-                let mut fields = vec![json!({"name":"steps","value":done,"total":total})];
-                if let Some(step) = step {
-                    fields.push(json!({"name":"step","value":step}));
-                }
-                fields.push(json!({"name":"elapsed_s","value":s.wall_ms/1000,"unit":"s"}));
-                if let Some(ms) = usual {
-                    fields.push(json!({"name":"usual_s","value":ms/1000,"unit":"s"}));
-                }
-                let mut body = json!({"work":{"kind":"build","id":id},"platform":lane.platform(),"fields":fields});
-                if let Some(t) = &task {
-                    body["task"] = t.clone();
-                }
-                let p = Draft::new("evt.builder.progress", body);
-                let p = p.id(format!("{progress_id}-{seq}"));
-                let p = p.about(about.clone());
-                seq += 1;
-                // Nothing acts on progress. A lost owner is stopped by its fence.
-                if let Ok(Err(e)) = report(&runtime, h.publish(p)) {
-                    tracing::warn!(%id,%e,"could not publish progress");
-                }
-            };
-            let mut progress = |s: &Summary, packing: bool| {
-                let done = steps_done(s);
-                let first = last_done.is_none();
+            let mut updates = Updates::default();
+            let mut snapshot = |s: &Summary, packing: bool, finishing: bool| {
                 if let Err(e) = crate::store::write_status(&job.opts.log_dir, s) {
                     tracing::error!(%id,%e,"could not save running status");
                     cancel.cancel();
                     return;
                 }
-                let now: BTreeSet<_> = s
-                    .steps
-                    .iter()
-                    .filter(|row| row.status == StepStatus::Running)
-                    .map(|s| s.name.clone())
-                    .collect();
-                let mut changes: Vec<_> = now.difference(&running).cloned().map(Some).collect();
-                if packing && !now.contains("pack") {
-                    changes.push(Some("pack".into()));
-                }
-                if last_done != Some(done) {
-                    changes.insert(0, None);
-                }
-                running = now;
-                last_done = Some(done);
+                let update = updates.observe(s, packing);
                 if packing
-                    || (!changes.is_empty() && !s.steps.is_empty())
+                    || (update.changed && !s.steps.is_empty())
                     || s.admission.is_some()
                     || row.doc.value.get("admission").is_some()
                 {
                     let shown = crate::summary::portable(s);
-                    let changed = !changes.is_empty();
                     let stated = worker.state(h.as_ref(), &mut row, |r| {
-                        if changed || packing {
-                            let phase = if packing || running.contains("pack") {
+                        if update.changed || packing {
+                            let phase = if packing || updates.running.contains("pack") {
                                 "pack"
                             } else {
                                 "steps"
@@ -283,26 +361,19 @@ impl Worker {
                         }
                     }
                 }
-                // A step announcement carries the latest counter too.
-                if changes.iter().any(Option::is_some) {
-                    changes.retain(Option::is_some);
-                }
-                for step in changes {
-                    let immediate = first || step.is_some();
-                    publish(s, done, step, immediate);
+                // The result publisher sends the final snapshot before the result.
+                if !finishing {
+                    let limit = lane.cfg.waits.get().progress_per_minute;
+                    for event in updates.drafts(update, &progress, s, limit) {
+                        if let Ok(Err(e)) = report(&runtime, h.publish(event)) {
+                            tracing::warn!(%id,%e,"could not publish progress");
+                        }
+                    }
                 }
             };
-            let result = lane.execute_with_progress(&job, &cancel, &mut progress);
-            if let Ok(summary) = &result {
-                report(&runtime, worker.settle_done(h.as_ref(), &id, &mut row))??;
-                publish(summary, steps_done(summary), None, true);
-            } else if let Some(crate::lane::Unsupervised(last)) =
-                result.as_ref().err().and_then(|e| e.downcast_ref())
-                && report(&runtime, worker.owns(h.as_ref(), &id)).ok() == Some(Some(true))
-            {
-                publish(last, steps_done(last), None, true);
-            }
-            let summary = result?;
+            let summary = lane.execute_with_progress(&job, &cancel, &mut snapshot)?;
+            report(&runtime, worker.settle_done(h.as_ref(), &id, &mut row))??;
+            row.doc.value["final_progress"] = progress.body(&summary, None);
             Ok((summary, doc))
         };
         let (summary, doc) = self.blocking(writing, run).await??;
@@ -340,24 +411,56 @@ mod tests {
     use super::*;
 
     #[tokio::test(start_paused = true)]
-    async fn counter_updates_use_the_live_budget_and_transitions_bypass_it() {
-        let mut rate = ProgressRate::default();
+    async fn snapshots_fold_counters_and_announce_steps_with_a_full_budget() {
+        let row = json!({"id":"20261218-000000-a1b2c3"});
+        let mut snapshot: Summary = serde_json::from_value(json!({
+            "v":1,"id":row["id"],"repo":"demo","host":"host-a",
+            "platform":"linux","executor":"local",
+            "status":"running","started_at":"20261218T000000Z","log_dir":"","steps":[]
+        }))
+        .unwrap();
+        let mut updates = Updates::default();
+        let progress = Progress::new(&row, "linux-x86_64".into(), 101, None).unwrap();
         let limit = crate::waits::Waits::default().progress_per_minute;
-        let mut sent = Vec::new();
-        for counter in 0..=101 {
+        let (memory, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+        let hub = memory.connect("builder");
+        for counter in 0..=100 {
             if counter != 0 {
+                let step = StepSummary::new(format!("step-{counter}"), StepStatus::Pass);
+                snapshot.steps.push(step);
                 tokio::time::advance(Duration::from_millis(500)).await;
             }
-            if rate.allows(Instant::now(), limit, matches!(counter, 0 | 101)) {
-                sent.push(counter);
+            let update = updates.observe(&snapshot, false);
+            for event in updates.drafts(update, &progress, &snapshot, limit) {
+                hub.publish(event).await.unwrap();
             }
         }
-        assert_eq!(sent, [0, 1, 2, 3, 4, 101]);
-        let now = Instant::now();
-        assert!(!rate.allows(now, limit, false));
-        assert!(rate.allows(now, 0, true)); // A step change bypasses the budget.
-        assert!(rate.allows(now, limit + 1, false));
-        tokio::time::advance(Duration::from_secs(60)).await;
-        assert!(rate.allows(Instant::now(), limit, false));
+        let events = memory.stored();
+        assert_eq!(events.len(), limit + 1);
+        assert_eq!(events[0].decode().unwrap().body["fields"][0]["value"], 0);
+
+        tokio::time::advance(Duration::from_secs(11)).await;
+        let update = updates.observe(&snapshot, false);
+        let folded = updates.drafts(update, &progress, &snapshot, limit);
+        for event in folded {
+            hub.publish(event).await.unwrap();
+        }
+        snapshot
+            .steps
+            .push(StepSummary::new("pack", StepStatus::Running));
+        let update = updates.observe(&snapshot, true);
+        let step = updates.drafts(update, &progress, &snapshot, 0);
+        for event in step {
+            hub.publish(event).await.unwrap();
+        }
+        let events = memory.stored();
+        assert_eq!(events.len(), limit + 3);
+        let folded = events[limit + 1].decode().unwrap();
+        let step = events[limit + 2].decode().unwrap();
+        assert_eq!(folded.body["fields"][0]["value"], 100);
+        assert_eq!(
+            step.body["fields"][1],
+            json!({"name":"step","value":"pack"})
+        );
     }
 }

@@ -153,6 +153,13 @@ pub(super) async fn publish(h: &dyn Hub, r: &Value, lane: &Arc<Lane>) -> Result<
         return Err(IdTaken.into());
     }
     let mut body = r.clone();
+    // Retry with the same ID if the publish or the later result write lost its answer.
+    if let Some(final_progress) = body.as_object_mut().unwrap().remove("final_progress") {
+        let event = Draft::new("evt.builder.progress", final_progress)
+            .id(format!("progress-final-{id}"))
+            .about(change(r));
+        h.publish(event).await?;
+    }
     for k in [
         "gate_plan",
         "gate",
@@ -270,6 +277,11 @@ pub(super) async fn publish(h: &dyn Hub, r: &Value, lane: &Arc<Lane>) -> Result<
             return Ok(());
         }
         latest.value["published"] = true.into();
+        latest
+            .value
+            .as_object_mut()
+            .unwrap()
+            .remove("final_progress");
         match h
             .doc_update(&latest.name, latest.value, latest.revision)
             .await
