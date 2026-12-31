@@ -32,6 +32,7 @@ pub(super) struct Away {
 
 #[derive(Default)]
 struct Retirement {
+    reader: &'static str,
     sent: tokio::sync::Notify,
     apply: tokio::sync::Notify,
     applied: std::sync::atomic::AtomicBool,
@@ -231,7 +232,7 @@ impl Hub for Away {
     ) -> hub::Result<bool> {
         let update = self.hub.retire_note_reader(durable, after, empty_only);
         if let Some(gate) = &self.retirement
-            && durable == "control-old"
+            && durable == gate.reader
         {
             gate.sent.notify_one();
             gate.apply.notified().await;
@@ -444,19 +445,50 @@ async fn a_second_stop_interrupts_a_request_that_never_answers() {
     h.check();
 }
 
+async fn two_desks(h: &H) {
+    let mut config = rules(json!([]));
+    let mut row = config["seat"][0].clone();
+    row["name"] = json!("other");
+    config["seat"].as_array_mut().unwrap().push(row);
+    h.change(config).await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_forced_stop_keeps_the_lock_through_retirement_before_rebinding() {
+    stop_during_retirement("old", "control-old").await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_renewal_cannot_cancel_an_idle_desks_retirement() {
+    stop_during_retirement("desk", "control-desk").await;
+}
+
+async fn stop_during_retirement(name: &str, reader: &'static str) {
     use futures::StreamExt;
     let mut h = H::new(json!([])).await;
     let mut hub = Away::new(&h, false);
-    let gate = Arc::new(Retirement::default());
+    let gate = Arc::new(Retirement {
+        reader,
+        ..Default::default()
+    });
     hub.retirement = Some(gate.clone());
-    let reader = "control-old";
-    drop(hub.control_inbox(reader, "old").await.unwrap());
+    let direct = name == "desk";
+    if direct {
+        two_desks(&h).await;
+    } else {
+        drop(hub.control_inbox(reader, name).await.unwrap());
+    }
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let (cut, cutting) = tokio::sync::oneshot::channel();
-    let signals = futures::stream::once(async { stopped.await.unwrap() })
-        .chain(futures::stream::once(async { cut.send(()).unwrap() }));
+    let failure = hub.clone();
+    let signals = futures::stream::once(async { stopped.await.unwrap() }).chain(
+        futures::stream::once(async move {
+            if direct {
+                failure.fails(1).await;
+            }
+            cut.send(()).unwrap()
+        }),
+    );
     let served = tokio::spawn(Bridge::serve_signals(
         Arc::new(hub.clone()),
         h.opts.clone(),
@@ -464,11 +496,23 @@ async fn a_forced_stop_keeps_the_lock_through_retirement_before_rebinding() {
         None,
         signals,
     ));
-    h.state("idle", None).await;
-    gate.sent.notified().await;
-    stop.send(()).unwrap();
+    if direct {
+        h.p.hub
+            .until(|hub| messages(hub, "evt.bridge.seat").len() >= 2)
+            .await;
+        stop.send(()).unwrap();
+        gate.sent.notified().await;
+        // The first signal is releasing desk. With no running turn,
+        // the other keeper ends the step on its first unreachable write.
+        hub.at(|point, value| point == "doc.bridge.seat.control.other" && value.is_object());
+        h.beat();
+    } else {
+        h.state("idle", None).await;
+        gate.sent.notified().await;
+        stop.send(()).unwrap();
+    }
     cutting.await.unwrap();
-    let lock = std::fs::File::open(h.opts.data_dir.join("seats/old.lock")).unwrap();
+    let lock = std::fs::File::open(h.opts.data_dir.join(format!("seats/{name}.lock"))).unwrap();
     assert!(matches!(
         lock.try_lock(),
         Err(std::fs::TryLockError::WouldBlock)
@@ -479,7 +523,7 @@ async fn a_forced_stop_keeps_the_lock_through_retirement_before_rebinding() {
     assert!(gate.applied.load(std::sync::atomic::Ordering::Relaxed));
     let idle = std::time::Duration::from_secs(600);
     let _rebound = hub
-        .expiring_control_inbox(reader, "old", idle)
+        .expiring_control_inbox(reader, name, idle)
         .await
         .unwrap();
     h.p.clock.advance(chrono::Duration::seconds(11));
@@ -498,11 +542,7 @@ async fn a_forced_stop_keeps_the_lock_through_retirement_before_rebinding() {
 #[tokio::test(start_paused = true)]
 async fn a_blocked_request_and_a_slow_desk_do_not_delay_other_renewals() {
     let mut h = H::new(json!([])).await;
-    let mut config = rules(json!([]));
-    let mut row = config["seat"][0].clone();
-    row["name"] = json!("other");
-    config["seat"].as_array_mut().unwrap().push(row);
-    h.change(config).await;
+    two_desks(&h).await;
     waiting_desk(&h).await;
     let mut running = h.start().await;
     h.p.hub

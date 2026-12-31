@@ -21,9 +21,9 @@ pub(super) struct Documents {
     pub left: Mutex<Vec<claims::Claim>>,
     /// Which seats, control seats too, this process may write for.
     pub locks: lock::SeatLocks,
-    /// A forced stop must let the seat loop finish a reader update
-    /// before dropping its seat lock. The sweep is joined separately.
-    pub retiring_reader: tokio::sync::Mutex<()>,
+    /// Held by a direct reader update until the hub answers, even
+    /// if its caller is cancelled. The sweep is joined separately.
+    pub retiring_reader: Arc<tokio::sync::Mutex<()>>,
     /// What the builder's and the tester's records are of, for the replies to asks.
     pub kin: replies::Kin,
     /// Refresh under the turn's tree reservation, including after restart.
@@ -584,17 +584,35 @@ async fn sweep_reader(
     Ok(())
 }
 
-pub(super) async fn retire_reader(bus: &Bus, seat: &str, reader: &str, empty_only: bool) {
-    let _updating = bus.bound.retiring_reader.lock().await;
-    match bus
-        .direct()
-        .hub
-        .retire_note_reader(reader, RETIRE_AFTER, empty_only)
-        .await
-    {
-        Ok(true) => tracing::info!(seat, reader, "retired a note reader"),
-        Ok(false) => {}
-        Err(error) => tracing::warn!(seat, reader, %error, "could not retire a note reader"),
+/// A reader update addresses only its name. Neither a failed renewal
+/// nor a forced stop can retract it once sent. Give the update its own
+/// hold on the seat and let shutdown wait for it even if the step ends.
+pub(super) async fn retire_reader(
+    bus: &Bus,
+    seat: &str,
+    reader: String,
+    empty_only: bool,
+    lock: Arc<impl Send + Sync + 'static>,
+) {
+    let updating = bus.bound.retiring_reader.clone().lock_owned().await;
+    let hub = bus.direct().hub;
+    let name = seat.to_owned();
+    let update = tokio::spawn(async move {
+        match hub
+            .retire_note_reader(&reader, RETIRE_AFTER, empty_only)
+            .await
+        {
+            Ok(true) => tracing::info!(seat = name, reader, "retired a note reader"),
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(seat = name, reader, %error, "could not retire a note reader")
+            }
+        }
+        drop(lock);
+        drop(updating);
+    });
+    if let Err(error) = update.await {
+        tracing::warn!(seat, %error, "reader retirement stopped");
     }
 }
 
@@ -1030,10 +1048,18 @@ impl Bound {
     }
 
     pub(super) async fn retire_reader(&mut self, bus: &Bus, empty_only: bool) {
-        if !self.worker() || self.lock.is_none() {
-            return;
+        if self.worker()
+            && let Some(lock) = &self.lock
+        {
+            retire_reader(
+                bus,
+                &self.name,
+                durable(&self.name),
+                empty_only,
+                lock.clone(),
+            )
+            .await;
         }
-        retire_reader(bus, &self.name, &durable(&self.name), empty_only).await;
     }
 
     async fn resume(&mut self, bus: &Bus) -> Result<()> {

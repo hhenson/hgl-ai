@@ -137,8 +137,9 @@ impl Bridge {
                 bound::retire_reader(
                     &self.bus,
                     &seat.cfg.name,
-                    &format!("control-{}", seat.cfg.name),
+                    format!("control-{}", seat.cfg.name),
                     true,
+                    seat._lock.clone(),
                 )
                 .await;
             }

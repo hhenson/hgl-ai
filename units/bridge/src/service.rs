@@ -200,11 +200,15 @@ pub(super) async fn serve(
         // Before the service's own end, which the loop's end brings about.
         why = started.link.ended() => {
             // A request that still runs is cut short: its loop is gone.
+            started.link.cut();
             started.running.stop_unless(std::future::ready(())).await;
+            let _ = started.ended.await;
             return Err(stopped(why));
         }
         // The service's end closes its status channel, which ends this wait.
         _ = started.running.wait(|_| false) => {
+            started.link.cut();
+            let _ = started.ended.await;
             started.running.join().await.context("the request service stopped")?;
             anyhow::bail!("the request service stopped")
         }
@@ -422,14 +426,6 @@ pub(super) async fn start(
             )
             .await;
         });
-        // The forced stop must be heard outside the current step, also
-        // during startup and while leaving. Finish a reader update
-        // already sent by the loop before dropping its lock.
-        let documents = bridge.bus.bound.clone();
-        let cut = async {
-            shutdown.forced().await;
-            documents.retiring_reader.lock().await
-        };
         let serve = async {
             let served = tokio::select! {
                 served = bridge.serve_inbox(rules, rx, stopped) => served,
@@ -443,7 +439,7 @@ pub(super) async fn start(
         };
         let result = tokio::select! {
             biased;
-            _guard = cut => {
+            () = shutdown.forced() => {
                 // Give back what can be returned immediately. A blocked
                 // settlement is recovered from the hub after this exit.
                 let _ = futures::FutureExt::now_or_never(bridge.give_back());
@@ -452,6 +448,9 @@ pub(super) async fn start(
             result = serve => result,
         };
         bridge.cut_short().await;
+        // No step can start another retirement. A cancelled step may
+        // still have an update in flight with its own seat lock.
+        drop(bridge.bus.bound.retiring_reader.lock().await);
         if let Err(error) = sweep.await {
             tracing::warn!(%error, "note reader sweep stopped");
         }
@@ -931,7 +930,14 @@ impl Bridge {
         doc.revision = Some(live.revision);
         doc.writing = None;
         drop(doc);
-        bound::retire_reader(&bus, name, &format!("control-{name}"), true).await;
+        bound::retire_reader(
+            &bus,
+            name,
+            format!("control-{name}"),
+            true,
+            seat._lock.clone(),
+        )
+        .await;
         self.retire(seat.doc, seat._lock).await
     }
 
