@@ -6,7 +6,7 @@ provides = [
   "req.tester.cancel.v1",
   "req.tester.run.v1", "req.tester.again.v1", "req.tester.log.v1",
   "override.tester.v2", "evt.tester.run.v1", "evt.tester.progress.v1",
-  "evt.tester.verdict.v1", "evt.tester.not_run.v1", "doc.tester.run.v1", "doc.tester.run.v2",
+  "evt.tester.verdict.v1", "evt.tester.verdict.v2", "evt.tester.not_run.v1", "doc.tester.run.v1", "doc.tester.run.v2",
   "doc.tester.resources.v1", "file.tester.tests.v1", "file.tester.tests.v2", "file.tester.tests.v3", "run-log.v1", "note.test.v1",
 ]
 consumes = [
@@ -14,6 +14,7 @@ consumes = [
   "doc.lander.cancel.v1",
   "doc.rules.v2",
   "evt.builder.built.v1", "evt.builder.built.v2", "evt.builder.built.v3",
+  "evt.builder.built.v4",
   "doc.builder.build.v2", "doc.builder.build.v4", "req.builder.artifact.v1",
   "evt.scheduler.tick.v1", "evt.coordinator.decision.v2",
   "cmd.cap.run.v2",

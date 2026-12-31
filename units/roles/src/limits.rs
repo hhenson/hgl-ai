@@ -399,6 +399,21 @@ impl Limits {
             .unwrap_or(true)
     }
 
+    /// The same on `host`: what `figures`, the rules' `roles`, says, else the host file.
+    pub fn author_cargo_on(&self, figures: &Value, host: &str, repo: &str) -> bool {
+        let own = self.author_cargo(repo);
+        let rule = &figures[AUTHOR_CARGO][host][repo];
+        if rule.is_null() {
+            return own;
+        }
+        rule.as_bool().unwrap_or_else(|| {
+            tracing::warn!(
+                "roles.{AUTHOR_CARGO}.{host}.{repo} of the rules is no boolean: {own} holds"
+            );
+            own
+        })
+    }
+
     /// The numbers on bundles in force, for the prompt that has them.
     pub fn counts(&self) -> String {
         self.shown_counts(&BUNDLES)
