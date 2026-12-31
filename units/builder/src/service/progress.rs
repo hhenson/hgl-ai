@@ -298,10 +298,9 @@ impl Worker {
                 publish(summary, steps_done(summary), None, true);
             } else if let Some(crate::lane::Unsupervised(last)) =
                 result.as_ref().err().and_then(|e| e.downcast_ref())
+                && report(&runtime, worker.owns(h.as_ref(), &id)).ok() == Some(Some(true))
             {
-                if report(&runtime, worker.owns(h.as_ref(), &id)).ok() == Some(Some(true)) {
-                    publish(last, steps_done(last), None, true);
-                }
+                publish(last, steps_done(last), None, true);
             }
             let summary = result?;
             Ok((summary, doc))
