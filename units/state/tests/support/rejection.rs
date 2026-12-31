@@ -13,10 +13,11 @@ pub struct RejectOnce {
     point: Mutex<Option<String>>,
     reads: Arc<Mutex<Vec<String>>>,
     removal: Mutex<Option<(String, Arc<Removal>)>>,
+    consumer: Mutex<Option<Arc<Removal>>>,
     always: Mutex<Option<String>>,
 }
 
-/// A removal that is held until it is let go.
+/// A call that is held until it is let go.
 #[derive(Default)]
 pub struct Removal {
     pub reached: tokio::sync::Notify,
@@ -30,8 +31,15 @@ impl RejectOnce {
             point: Mutex::default(),
             reads: Arc::default(),
             removal: Mutex::default(),
+            consumer: Mutex::default(),
             always: Mutex::default(),
         })
+    }
+
+    pub fn hold_consumer(&self) -> Arc<Removal> {
+        let held = Arc::<Removal>::default();
+        *self.consumer.lock().unwrap() = Some(held.clone());
+        held
     }
 
     /// Hold the next removal of the document `name`.
@@ -109,6 +117,11 @@ impl Hub for RejectOnce {
         self.hub.answer(request, body).await
     }
     async fn consume(&self, durable: &str, filters: &[String]) -> Result<Deliveries> {
+        let held = self.consumer.lock().unwrap().take();
+        if let Some(held) = held {
+            held.reached.notify_one();
+            held.open.notified().await;
+        }
         let point = format!("consume:{durable}");
         self.check(&point)?;
         let deliveries = self.hub.consume(durable, filters).await?;

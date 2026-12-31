@@ -89,6 +89,20 @@ impl Projector {
         Ok(round)
     }
 
+    // The round may have spent minutes reading or saving after its listing.
+    // Count the tail now and reject insertions inside the folded prefix.
+    pub(super) async fn caught_up(&self, hub: &dyn Hub) -> Result<bool> {
+        let slot = self.0.slot.lock().await;
+        let picture = slot.as_ref().context("missing standby picture")?;
+        let pace = self.0.reading.beside_reads.unwrap_or_default().per_second();
+        let writer = hub.doc_get(WRITER).await?.context("missing writer")?;
+        let index = places(hub).await?;
+        let covered = index.partition_point(|&seq| seq <= picture.through);
+        Ok(text(&writer.value["epoch"]) == picture.epoch
+            && covered as u64 == picture.entries
+            && (index.len() - covered) as u64 <= pace)
+    }
+
     async fn save_beside(&self, hub: &dyn Hub, picture: &mut Picture) {
         let reading = &self.0.reading;
         let first = picture.saved == 0 && picture.entries > 0;

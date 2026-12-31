@@ -359,8 +359,9 @@ other requests and leaves the event consumer to the writer. It folds the index
 beside the writer and saves only its own fold's picture.
 
 On SIGTERM the writer keeps serving and asks that standby to catch up. A fresh
-round must finish with no blocked entry and at most a second's allowance of
-new entries. The writer then drains and releases its service lease. The standby
+round must finish with no blocked entry. The standby checks the index again
+and repeats if more than a second's allowance arrived. The writer accepts
+the reply before it drains and releases its service lease. The standby
 claims the writer, folds the remaining entries onto its copy, repairs documents
 and opens the event consumer. An invalidated copy goes through normal recovery.
 The service lease lasts two minutes and renews every minute. If the writer dies,
@@ -370,7 +371,8 @@ With no registered standby the writer stops as usual. With one it waits up to
 `handoff_seconds` in `[state]` (1 to 86400, default 7200). If the standby dies or
 misses the deadline, the writer keeps serving. Start a replacement if needed and
 send SIGTERM again. An earlier reply cannot release the writer. A standby told
-to stop exits without claiming. Both settings are checked by `state health`.
+to stop withdraws until the writer accepts its reply. Once accepted it stays
+through the transfer, even if asked to stop. Both settings are checked by `state health`.
 
 - It reads at most `beside_reads_per_second` entries of the index a second, from 1 to
   10,000, in `[state]` of the host file. Without it that is 250: a million events

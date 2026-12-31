@@ -59,6 +59,27 @@ fn number<T: Default>(
         .context("[state]")
 }
 
+// Running::stop_unless lets lease loss cut the drain as well. Keep the
+// same [kit] stop_for range and last good value as Running::stop_in_time.
+pub(super) fn stop_for(previous: chrono::Duration) -> chrono::Duration {
+    #[derive(serde::Deserialize)]
+    struct Kit {
+        stop_for: Option<String>,
+    }
+    let Ok(kit) =
+        settings::process_path().and_then(|path| settings::load_from::<Kit>(&path, "kit"))
+    else {
+        return previous;
+    };
+    let Some(value) = kit.stop_for else {
+        return chrono::Duration::seconds(60);
+    };
+    settings::parse_duration(&value)
+        .filter(|d| (1..=3600).contains(&d.as_secs()))
+        .map(|d| chrono::Duration::seconds(d.as_secs() as i64))
+        .unwrap_or(previous)
+}
+
 pub struct Program;
 
 impl Command for Program {
