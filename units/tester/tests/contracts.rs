@@ -38,7 +38,11 @@ fn asked_builds(c: &mut Contracts) -> Fixtures {
     for e in &records {
         all = all.doc(build, e.value["id"].as_str().unwrap(), e.value.clone());
     }
-    for id in ["evt.builder.built.v1", "evt.builder.built.v2"] {
+    for id in [
+        "evt.builder.built.v1",
+        "evt.builder.built.v2",
+        "evt.builder.built.v4",
+    ] {
         for e in c.examples(id).unwrap().0 {
             let (env, body) = (&e.value["env"], &e.value["body"]);
             // No tests follow without `test`, and no seat asked without `ask`.
