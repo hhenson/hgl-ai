@@ -528,7 +528,13 @@ async fn install(args: &[&str]) -> Result<()> {
             if rest == ["--back"] {
                 return whole(pair::back(root, &mut host, unit, &io));
             }
-            return whole(pair::switch(root, &host, unit, rest.get(1).copied(), &io));
+            return whole(pair::switch(
+                root,
+                &mut host,
+                unit,
+                rest.get(1).copied(),
+                &io,
+            ));
         }
         // The parts of `release` that `console` has not: as its login, or as the forge's user.
         ["install", "release-check"] => return whole(release::check(&home()?, &request()?)),

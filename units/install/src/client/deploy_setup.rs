@@ -136,8 +136,16 @@ fn place(name: &str, dir: &Path) -> Result<toml::Table> {
             "artifact".to_owned(),
             format!("artifacts/pack/bin/hgl-ai-{name}").into(),
         ),
-        ("service".to_owned(), (name != pair::ALONE).into()),
+        ("service".to_owned(), pair::slotted(name).into()),
     ]))
+}
+
+/// Whether deploy can roll the unit from here on.
+fn ready(host: &Host, settings: &Settings, name: &str) -> Result<bool> {
+    if pair::COMMANDS.contains(&name) {
+        return Ok(pair::launcher(host, settings, name)?.is_some());
+    }
+    Ok(paired(host, settings, name))
 }
 
 /// Whether every service of the unit is staged and runs as its pair, and no move is open. Of
@@ -229,7 +237,7 @@ fn render(host: &Host, settings: &Settings, machine: &str, given: &Given) -> Res
         if rolled.contains_key(name) {
             continue;
         }
-        if paired(host, settings, name) {
+        if ready(host, settings, name)? {
             rolled.insert(name.clone(), place(name, dir)?.into());
         } else {
             let first = if name == DEPLOY && old.iter().any(Option::is_none) {
@@ -237,8 +245,13 @@ fn render(host: &Host, settings: &Settings, machine: &str, given: &Given) -> Res
             } else {
                 ""
             };
+            let not = if pair::COMMANDS.contains(&name.as_str()) {
+                "does not run from its place"
+            } else {
+                "is no pair"
+            };
             notes += &format!(
-                "# Left out: {name} is no pair yet. For it: {first}install pair {name}, and this again.\n"
+                "# Left out: {name} {not} yet. For it: {first}install pair {name}, and this again.\n"
             );
         }
     }
@@ -513,6 +526,64 @@ mod tests {
         fs::remove_file(p.wants("hgl-v3-rules.service")).unwrap();
         let after = self::units(&parsed(&p.print().unwrap()));
         assert_eq!(after.keys().collect::<Vec<_>>(), ["lander", "rules"]);
+    }
+
+    /// hgl-ai#7287
+    #[test]
+    fn a_unit_without_a_service_is_the_agents_once_it_runs_from_its_place() {
+        let mut p = Place::new(&["deploy", "tree"]);
+        let user = super::super::identity("id", "-un").unwrap();
+        write(
+            &p.host.base.join("nats/nats.conf"),
+            "http: \"127.0.0.1:1\"\n",
+            0o600,
+        );
+        let settings = Settings::bootstrap("one", &user, "nats://127.0.0.1:4222");
+        p.host.save(&settings).unwrap();
+        let staged = p.host.home.join("tree");
+        write(&staged, "program", 0o700);
+        p.host.stage_command("tree", &staged).unwrap();
+        let read = |p: &mut Place| {
+            p.settings = p.host.settings().unwrap();
+            p.settings.user = "svc".into();
+        };
+        read(&mut p);
+        let text = p.print().unwrap();
+        assert!(units(&parsed(&text)).is_empty(), "{text}");
+        let note = "# Left out: tree does not run from its place yet. For it: install pair tree,";
+        assert!(text.contains(note), "{text}");
+
+        let copies = p.settings.copies(&p.host, "tree");
+        let launcher = "#!/bin/sh\n# Written by hgl-ai install pair\n";
+        p.host.put_launchers(&copies, launcher).unwrap();
+        read(&mut p);
+        let tree = units(&parsed(&p.print().unwrap()))["tree"].clone();
+        assert_eq!(tree["service"].as_bool(), Some(false));
+        assert_eq!(
+            tree["artifact"].as_str(),
+            Some("artifacts/pack/bin/hgl-ai-tree")
+        );
+    }
+
+    /// The agent asks tree for its health with its own file (hgl-ai#7287).
+    #[test]
+    fn the_agents_file_has_the_table_of_tree() {
+        let mut p = Place::new(&["deploy"]);
+        let stage = parsed(&p.print().unwrap());
+        let tree = toml::Table::from_iter([("host".to_owned(), "one".into())]);
+        p.host.tables.insert("tree".into(), tree.clone().into());
+        for app in [DEPLOY, AGENT] {
+            let mut bundle = launch::Bundle::default();
+            let program = &stage.program[app];
+            let settings = &mut p.settings;
+            let staged = bundle.service(&p.host, &stage, app, DEPLOY, program, settings);
+            staged.unwrap();
+            let ready = bundle.check(&p.host, settings).unwrap();
+            ready.publish(&p.host).unwrap();
+            let file = launch::reader_settings(&p.host, app).unwrap();
+            let has = file.get("tree").and_then(|t| t.as_table());
+            assert_eq!(has, (app == AGENT).then_some(&tree), "{app}");
+        }
     }
 
     #[test]

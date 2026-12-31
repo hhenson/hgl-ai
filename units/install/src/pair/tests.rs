@@ -2,6 +2,7 @@ use super::*;
 use hgl_ai_kit::testing::hub_process::OwnedDir;
 use std::os::unix::fs::symlink;
 
+mod commands;
 mod moves;
 
 fn unit(name: &str, apps: &[&'static str], hands_over: bool) -> Unit {
@@ -11,6 +12,7 @@ fn unit(name: &str, apps: &[&'static str], hands_over: bool) -> Unit {
         program: dir.join("bin").join(name),
         dir,
         apps: apps.to_vec(),
+        copies: vec![],
         hands_over,
         home: "/home/svc".into(),
     }
@@ -156,11 +158,19 @@ fn a_service_is_known_by_the_slot_that_is_enabled() {
 
 #[test]
 fn only_a_unit_of_the_hubs_login_can_have_a_directory() {
-    for unit in ["bridge", "lander", "deploy"] {
+    for unit in ["bridge", "lander", "deploy", "tree", "cli", "seat-codex"] {
         known(unit).unwrap();
     }
     // The agent is the other half of deploy's unit.
-    for unit in ["console", "deploy-agent", "nats", "tree", "../x", ""] {
+    for unit in [
+        "console",
+        "deploy-agent",
+        "nats",
+        "install",
+        "seat-kimi",
+        "../x",
+        "",
+    ] {
         assert!(known(unit).is_err(), "{unit}");
     }
     let commit = "0a".repeat(20);

@@ -1,14 +1,63 @@
-//! The program of a single service, taken back from the pair that deploy rolled.
+//! The program of a single service, taken back from the pair that deploy rolled, and the
+//! launchers of a unit without a service.
 use super::*;
 
+impl Settings {
+    /// The files of this home that hold the staged program of `name`, a unit without a
+    /// service. The scripts of stage that start one of them are not among these.
+    pub fn copies(&self, host: &Host, name: &str) -> Vec<PathBuf> {
+        let root = host.commands();
+        let unit = root.join("units").join(name).join("bin");
+        let staged = |path: &PathBuf| {
+            let key = path.strip_prefix(&host.home).ok().and_then(|p| p.to_str());
+            key.is_some_and(|key| self.files.contains_key(key))
+        };
+        // With shared places the command of tree is a script that starts this one.
+        let own = Some(unit.join(name)).filter(staged);
+        let own = own.unwrap_or_else(|| unit.join(format!("hgl-ai-{name}")));
+        let all = match name {
+            "cli" => vec![root.join("bin/hgl-ai")],
+            "roles" => vec![host.base.join("services/bin/roles"), own],
+            "tree" | "cap" => vec![host.base.join("bin").join(name), own],
+            _ => vec![
+                host.base.join("bin").join(name),
+                root.join("bin").join(name),
+                own,
+            ],
+        };
+        all.into_iter().filter(staged).collect()
+    }
+}
+
 impl Host {
-    /// Put the reviewed `program` into the place of the staged one of each of `apps`. Their
-    /// launchers and settings stay.
-    pub fn adopt_program(&mut self, apps: &[&str], program: &Path, sha256: &str) -> Result<()> {
+    /// Put the reviewed `program` into each of `places`, which hold a staged one or its
+    /// launcher. Other launchers and the settings stay.
+    pub fn adopt_program(
+        &mut self,
+        places: &[PathBuf],
+        program: &Path,
+        sha256: &str,
+    ) -> Result<()> {
+        self.put_programs(places, sha256, |bundle, place| {
+            bundle.adopted(place, program, sha256)
+        })
+    }
+
+    /// Put `launcher` into each of `places` instead of the staged program.
+    pub fn put_launchers(&mut self, places: &[PathBuf], launcher: &str) -> Result<()> {
+        self.put_programs(places, &digest(launcher.as_bytes()), |bundle, place| {
+            bundle.launcher(place, launcher)
+        })
+    }
+
+    fn put_programs(
+        &mut self,
+        places: &[PathBuf],
+        sha256: &str,
+        add: impl Fn(&mut launch::Bundle, PathBuf) -> Result<()>,
+    ) -> Result<()> {
         let mut settings = self.settings()?;
         let open = launch::settle(self, &mut settings)?;
-        let dir = self.base.join("services/bin");
-        let places: Vec<_> = apps.iter().map(|app| dir.join(app)).collect();
         ensure!(
             open.iter().all(|path| places.contains(path)),
             "a replacement was interrupted. Repeat its stage first"
@@ -17,10 +66,75 @@ impl Host {
         let mut bundle = launch::Bundle::default();
         bundle.replacing(true);
         for place in places {
-            bundle.adopted(place, program, sha256)?;
+            add(&mut bundle, place.clone())?;
+            // A command's record is the digest of this file, and a service's of its launcher.
+            if place.parent() == Some(&self.base.join("bin"))
+                && let Some(name) = place.file_name().and_then(|name| name.to_str())
+                && let Some(record) = settings.program.get_mut(name)
+            {
+                *record = sha256.to_owned();
+            }
         }
         let ready = bundle.check(self, &mut settings)?;
         self.preflight(&settings)?;
+        self.announce(prior, &ready)?;
+        ready.publish(self)?;
+        self.save(&settings)
+    }
+}
+
+/// Refuse to stage another program of `name` while its launchers start the one in its place.
+pub(super) fn keeps_place(
+    host: &Host,
+    settings: &Settings,
+    name: &str,
+    sha256: &str,
+) -> Result<()> {
+    let Some(file) = crate::pair::launcher(host, settings, name)? else {
+        return Ok(());
+    };
+    ensure!(
+        sha256 == digest(&installed_program(&file)?),
+        "{name} runs from its place, and deploy rolls its program. Leave it out of this stage. \
+         For another manifest or other settings alone name the launcher that is staged: {}",
+        file.display()
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+impl Host {
+    /// What a stage leaves of the command `name` with the program at `path`.
+    pub fn stage_command(&mut self, name: &str, path: &Path) -> Result<()> {
+        let mut settings = self.settings()?;
+        let sha256 = digest(&fs::read(path)?);
+        keeps_place(self, &settings, name, &sha256)?;
+        let input = Program {
+            settings: Default::default(),
+            includes: vec![],
+            replace: true,
+            manifest: path.into(),
+            path: path.into(),
+            sha256: sha256.clone(),
+        };
+        let prior = (self.tables.clone(), settings.clone());
+        let mut bundle = launch::Bundle::default();
+        bundle.replacing(true);
+        if name.starts_with("seat-") {
+            bundle.program(self.commands().join("bin").join(name), &input)?;
+        } else if name != "cli" {
+            bundle.command(self, name, format!("name='{name}'\n"), &input)?;
+        }
+        let (key, sha) = match name {
+            "roles" => (name, bundle.role(self, name, name, &input)?),
+            "cli" => ("hgl-ai", bundle.cli(self, &input)?),
+            _ => {
+                bundle.program(self.base.join("bin").join(name), &input)?;
+                (name, sha256)
+            }
+        };
+        settings.program.insert(key.into(), sha);
+        let ready = bundle.check(self, &mut settings)?;
         self.announce(prior, &ready)?;
         ready.publish(self)?;
         self.save(&settings)

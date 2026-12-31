@@ -1382,6 +1382,9 @@ impl Host {
                 !unit.job.is_empty() && unit.platforms.iter().any(|p| p == platform()),
                 "unsupported program"
             );
+            if self.role == Role::Hub {
+                program::keeps_place(self, &settings, name, &input.sha256)?;
+            }
             if input.seat_command(self.role, role, name)? {
                 let group = if name == "builder" { "build" } else { "test" };
                 ensure!(

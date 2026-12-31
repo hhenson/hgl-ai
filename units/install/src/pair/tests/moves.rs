@@ -182,6 +182,14 @@ impl Io for Played {
         })
     }
 
+    fn health(&self, _: &Host, _: &Path) -> Result<Output> {
+        panic!("a service answers over the hub")
+    }
+
+    fn confined(&self, _: &Host, _: &Path) -> Result<bool> {
+        panic!("no turn starts a service")
+    }
+
     fn noted(&self, path: &Path) -> bool {
         assert_eq!(path, Path::new(&format!("{LOCK}.rolling")));
         there(self.note())
@@ -369,7 +377,9 @@ impl Played {
         let path = self.dir.path().join("staged");
         put(path.clone(), program);
         let sha = digest(program.as_bytes());
-        self.open().adopt_program(&self.apps, &path, &sha).unwrap();
+        let dir = self.base().join("services/bin");
+        let places: Vec<_> = self.apps.iter().map(|app| dir.join(app)).collect();
+        self.open().adopt_program(&places, &path, &sha).unwrap();
     }
     fn top(&self) -> PathBuf {
         self.dir.path().canonicalize().unwrap()
@@ -457,7 +467,7 @@ impl Played {
     }
     fn go(&self, to: Side, release: Option<&str>) -> Result<()> {
         match to {
-            Side::Slot => switch(&self.root(), &self.open(), self.name, release, self),
+            Side::Slot => switch(&self.root(), &mut self.open(), self.name, release, self),
             Side::Single => crate::pair::back(&self.root(), &mut self.open(), self.name, self),
         }
     }
