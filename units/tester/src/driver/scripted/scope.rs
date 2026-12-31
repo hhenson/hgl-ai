@@ -216,6 +216,20 @@ fn a_run_refuses_wrong_names_by_name_and_for_good() {
         let want = format!("asking again with the same names cannot succeed: {wrong}; {here}");
         assert_eq!(s.reason.unwrap(), want);
     }
+    // Too many to list: which names are steps tells the rest.
+    let many: Vec<_> = (0..1000).map(|n| format!("{n:0>40}")).collect();
+    let mut many: Vec<_> = many.iter().map(String::as_str).collect();
+    let told = |names: &[&str], wrong: &str| {
+        let want = format!("asking again with the same names cannot succeed: {wrong}; {here}");
+        assert_eq!(asked(names).reason.unwrap(), want);
+    };
+    told(&many, "1000 of the 1000 names are no step, so none is one");
+    many.extend(["unit", "mac"]);
+    told(
+        &many,
+        "1000 of the 1002 names are no step, all but unit, mac; \
+         step mac runs on macos, not on linux",
+    );
     for names in [&["unit"][..], &["unit", "night"]] {
         let s = asked(names);
         assert_eq!((s.status, s.not_run_cause), (BuildStatus::Pass, None));

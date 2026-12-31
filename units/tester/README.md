@@ -96,8 +96,10 @@ A run whose named tests cannot run ends as not run with the cause
 (hgl-ai#7431). That is so if a name is no step and no packed program, if its
 step is for another platform or processor, or if the run's trigger leaves out
 every named step. The reason names each step that gets no run and why, and
-lists the steps of this platform and processor. The tester reads the recipe
-first, so such a run fetches no other file.
+lists the steps of this platform and processor. Where the unknown names take
+more than 32 KiB, it gives their number and those of the names asked for that
+are steps instead. The tester reads the recipe first, so such a run fetches no
+other file.
 
 Failed test notes carry redacted excerpts from available failed step logs.
 Set `HGL_AI_FAILURE_LOG_BYTES` in the tester service environment to change

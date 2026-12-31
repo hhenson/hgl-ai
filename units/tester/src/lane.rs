@@ -545,9 +545,6 @@ fn inventory(build: &Value) -> Result<Vec<&str>> {
         .collect()
 }
 
-/// The recipe of a pack, as the build lists it.
-const RECIPE: &str = "artifacts/pack/tests.toml";
-
 /// Give `recipe` a step for each of `names` that it lacks and whose program is in the
 /// pack's `tests/`, which `packed` knows. The driver refuses a name that has neither.
 fn add_packed(
@@ -582,11 +579,12 @@ fn check_named(r: &Value, b: &Value, names: &[String], path: &Path) -> Result<()
     let text = crate::recipe::read(path).context("unusable packed tests.toml")?;
     let mut recipe = Recipe::parse(&text)?;
     check_owner(&recipe, r)?;
-    let listed: BTreeSet<_> = inventory(b)?
-        .into_iter()
-        .filter_map(|path| path.strip_prefix("artifacts/pack/tests/"))
-        .collect();
-    add_packed(&mut recipe, names, |file| listed.contains(file))?;
+    // A volume that ignores case finds a program under another spelling. Such a name is
+    // not surely absent, so the look at the unpacked files decides on it.
+    let listed: BTreeSet<_> = inventory(b)?.into_iter().map(str::to_lowercase).collect();
+    add_packed(&mut recipe, names, |file| {
+        listed.contains(&format!("artifacts/pack/tests/{file}"))
+    })?;
     let platform = crate::build::Platform::current().context("unknown tester platform")?;
     let opts = driver::Options {
         release: r["kind"] == "release",
@@ -615,7 +613,7 @@ async fn fetch(
     let build = pieces.build;
     let mut items = inventory(build)?;
     if pieces.check.is_some() {
-        items.sort_by_key(|path| *path != RECIPE);
+        items.sort_by_key(|path| *path != TESTS);
     }
     let most = u64::from(pieces.lane.figures().build_artifacts_gib) << 30;
     fetch_paths(&mut pieces, dest, inputs, cancel, send, &items, most).await
@@ -727,7 +725,7 @@ async fn fetch_paths(
                 break hash.finalize().into();
             }
         };
-        if path == RECIPE
+        if path == TESTS
             && let Some(check) = &pieces.check
         {
             check(&target)?;
@@ -2118,6 +2116,32 @@ fn a_prune_that_was_cut_short_is_finished_by_the_next() {
     fs::create_dir_all(pruned.join("artifacts")).unwrap();
     prune_logs(root.path(), 100);
     assert!(!pruned.exists());
+}
+
+/// hgl-ai#7431
+#[test]
+fn a_name_is_refused_before_the_fetch_only_if_no_spelling_of_it_is_listed() {
+    let dir = tempfile::tempdir().unwrap();
+    let recipe = dir.path().join("tests.toml");
+    fs::write(
+        &recipe,
+        "repo='demo'\nunit='kit'\n[[step]]\nname='unit'\nrun='unit'\n",
+    )
+    .unwrap();
+    let r = json!({"repo":"demo","unit":"kit","kind":"custom"});
+    let program = if cfg!(windows) { "Suite.EXE" } else { "Suite" };
+    let listed = [
+        format!("artifacts/pack/tests/{program}"),
+        "artifacts/pack/other".into(),
+    ];
+    let b = json!({"steps":[{"name":"pack","status":"pass","artifacts":listed}]});
+    let check = |name: &str| check_named(&r, &b, &["unit".into(), name.into()], &recipe);
+    check("suite").unwrap();
+    for absent in ["suit", "other"] {
+        let e = check(absent).unwrap_err();
+        assert!(e.downcast_ref::<driver::NoPlan>().unwrap().invalid);
+        assert!(e.to_string().contains(&format!("no step {absent};")), "{e}");
+    }
 }
 
 #[test]

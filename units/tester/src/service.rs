@@ -81,8 +81,8 @@ fn shorten_failures(run: &mut Value) -> bool {
     more
 }
 
-/// The longest reason that the ended run `r` has room for. One that refuses named tests is
-/// as long as their names, and only the hub's limit may cut it.
+/// The longest reason that the ended run `r` has room for. One that refuses named tests
+/// is bounded where it is made, below what `check_submission` leaves free.
 fn reason_room(r: &Value) -> Result<usize> {
     let rest = serde_json::to_vec(r)?.len() + (1 << 10);
     Ok(RUN_LIMIT.saturating_sub(rest).max(HUB_MESSAGE))

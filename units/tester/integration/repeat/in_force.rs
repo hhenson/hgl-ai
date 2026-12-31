@@ -200,38 +200,44 @@ async fn a_replaced_build_under_test_gives_its_asker_no_result() {
 /// recipe tells what is wrong, so nothing else is fetched, of the build under test neither.
 #[tokio::test]
 async fn a_wrong_test_name_ends_the_run_as_an_invalid_request_that_names_it() {
-    let names: Vec<_> = (0..200).map(|n| format!("{n:0>40}")).collect();
-    let mut asked = vec!["unit"];
-    asked.extend(names.iter().map(String::as_str));
-    let e = Examples::new();
-    let manifest = UnitToml::load(&e.manifest()).unwrap();
-    let mut p = Player::new(&e.roots()).unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let (tested, server) = pack(&p).await;
-    let built = carrier_of(&p, &tested, &asked).await;
-    let (w, mut service) = start(&p, &e, dir.path()).await;
-    deliver(&mut p, &mut service, "evt.builder.built.v2", &built).await;
-    w.drained().await;
-    check_no_result(&p, "asking again with the same names cannot succeed");
-    let ended = events(&p, "evt.tester.not_run");
-    assert_eq!(ended[0].body["not_run_cause"], "invalid-request");
-    let want = format!(
-        "asking again with the same names cannot succeed: no step {}; steps on {} {}: unit, \
-         night (on nightly)",
-        names.join(", "),
-        std::env::consts::OS,
-        std::env::consts::ARCH
-    );
-    assert_eq!(ended[0].body["reason"], want);
-    let fetched = events(&p, "req.builder.artifact");
-    assert_eq!(fetched.len(), 1);
-    assert_eq!(fetched[0].body["id"], CARRIER);
-    assert_eq!(fetched[0].body["step"], "artifacts/pack/tests.toml");
-    service.stop().await.unwrap();
-    w.shutdown().await;
-    server.abort();
-    let errors = p.check_published(&manifest);
-    assert!(errors.is_empty(), "{errors:?}");
+    // The record has no room for the names of the second request twice.
+    for count in [200, 14_000] {
+        let names: Vec<_> = (0..count).map(|n| format!("{n:0>40}")).collect();
+        let mut asked = vec!["unit"];
+        asked.extend(names.iter().map(String::as_str));
+        let e = Examples::new();
+        let manifest = UnitToml::load(&e.manifest()).unwrap();
+        let mut p = Player::new(&e.roots()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (tested, server) = pack(&p).await;
+        let built = carrier_of(&p, &tested, &asked).await;
+        let (w, mut service) = start(&p, &e, dir.path()).await;
+        deliver(&mut p, &mut service, "evt.builder.built.v2", &built).await;
+        w.drained().await;
+        check_no_result(&p, "asking again with the same names cannot succeed");
+        let ended = events(&p, "evt.tester.not_run");
+        assert_eq!(ended[0].body["not_run_cause"], "invalid-request");
+        let wrong = match count {
+            200 => format!("no step {}", names.join(", ")),
+            _ => "14000 of the 14001 names are no step, all but unit".into(),
+        };
+        let want = format!(
+            "asking again with the same names cannot succeed: {wrong}; steps on {} {}: unit, \
+             night (on nightly)",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        );
+        assert_eq!(ended[0].body["reason"], want);
+        let fetched = events(&p, "req.builder.artifact");
+        assert_eq!(fetched.len(), 1);
+        assert_eq!(fetched[0].body["id"], CARRIER);
+        assert_eq!(fetched[0].body["step"], "artifacts/pack/tests.toml");
+        service.stop().await.unwrap();
+        w.shutdown().await;
+        server.abort();
+        let errors = p.check_published(&manifest);
+        assert!(errors.is_empty(), "{errors:?}");
+    }
 }
 
 /// Builds A and B state the work of one maker, and A alone is replaced.

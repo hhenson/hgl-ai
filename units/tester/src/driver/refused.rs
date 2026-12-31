@@ -2,6 +2,11 @@
 use super::{Options, elsewhere, scope_exclusion};
 use crate::build::Platform;
 use crate::recipe::{Recipe, Step, StepTrigger};
+use std::collections::HashSet;
+
+/// The longest list of unknown names in a reason. A run's record keeps 64 KiB free for its
+/// result, which the steps of the recipe need too.
+const UNKNOWN_BYTES: usize = 32 << 10;
 
 /// Why a run has no plan.
 #[derive(Debug, thiserror::Error)]
@@ -48,9 +53,21 @@ pub(crate) fn check_names(
     if unknown.is_empty() && wrong.is_empty() && left_out.len() < names.len() {
         return Ok(());
     }
-    // One heading for many names: the reason is then no longer than the request.
     if !unknown.is_empty() {
-        wrong.insert(0, format!("no step {}", unknown.join(", ")));
+        let mut told = format!("no step {}", unknown.join(", "));
+        if told.len() > UNKNOWN_BYTES {
+            // The run's record holds the names already and has no room for them twice, so
+            // tell which of them are steps. The recipe bounds that, and it says as much.
+            let unknown: HashSet<_> = unknown.iter().copied().collect();
+            let known = names.iter().map(String::as_str);
+            let known: Vec<_> = known.filter(|n| !unknown.contains(n)).collect();
+            told = format!("{} of the {} names are no step", unknown.len(), names.len());
+            told += &match known.is_empty() {
+                true => ", so none is one".to_owned(),
+                false => format!(", all but {}", known.join(", ")),
+            };
+        }
+        wrong.insert(0, told);
     }
     if !left_out.is_empty() {
         let steps = left_out.join(", ");
