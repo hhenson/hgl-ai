@@ -69,6 +69,7 @@ mod handover;
 mod ids;
 mod inventory;
 mod landing;
+pub(crate) mod left;
 pub(crate) use landing::{CLAIMS, claim_doc};
 mod owner;
 pub(crate) use crate::waits::follow_waits;
@@ -188,6 +189,7 @@ impl Unit for Builder {
             if ctx.hub.host().is_some() {
                 checks.push(self.jobs.claims_check());
             }
+            checks.extend(self.jobs.left_check());
             checks
         }
     }
@@ -294,6 +296,7 @@ pub struct Worker {
     admin: Arc<dyn Admin>,
     history: Arc<tokio::sync::OnceCell<hgl_ai_kit::Held>>,
     artifact_claims: Arc<tokio::sync::OnceCell<hgl_ai_kit::Held>>,
+    salvages: Arc<tokio::sync::OnceCell<hgl_ai_kit::Held>>,
     active: Arc<Mutex<HashMap<String, Cancel>>>,
     slots: queue::Places,
     /// From taking the checkout through its verified release, even across
@@ -307,6 +310,9 @@ pub struct Worker {
     unsubmitted: Arc<Mutex<BTreeSet<String>>>,
     /// What the last look at the ages of the claims found.
     claims_seen: Arc<tokio::sync::watch::Sender<Option<hgl_ai_kit::Check>>>,
+    /// What the last look at the left places found, and what asks for the next one.
+    left_seen: Arc<tokio::sync::watch::Sender<Option<hgl_ai_kit::Check>>>,
+    left_look: Arc<tokio::sync::Notify>,
     landing_saved: Arc<tokio::sync::Notify>,
     saved_landings: Arc<Mutex<BTreeSet<String>>>,
     retry_landing: Arc<tokio::sync::Notify>,
@@ -388,6 +394,9 @@ impl Worker {
             packs: Default::default(),
             unsubmitted: Default::default(),
             claims_seen: Default::default(),
+            left_seen: Default::default(),
+            salvages: Default::default(),
+            left_look: Default::default(),
             landing_saved: Default::default(),
             saved_landings: Default::default(),
             retry_landing: Default::default(),

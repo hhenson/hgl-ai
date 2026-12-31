@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "cmd.roles.run-build: `hgl-ai roles run-build [--unit U] [--platform linux|macos|windows] [--tests A,B [--times N]] [--custom] --json` in a running turn of an implementor or a debugger (hgl-ai#7386). It gives the turn's role an ask for a build. The role sends req.builder.run after the round end has pushed the head, and the bridge stamps it. The answer starts a later turn as note.build or note.test. `--unit` and `--platform` are the implementor's: a debugger's build has the unit and the platform of its ask. In a repository with units an implementor names `--unit`, and is refused without it: a directory under `units/`, `kit`, `contracts` or `repository`. Where there are no units, the build is `repository`. Without `--platform` the role chooses. `--tests` names steps of `tests.toml` to run once it has built. Without it no tests follow. `--times`, 1 to 1000 and only with `--tests`, runs each that often; 1 where absent. `--custom` is the debugger's, only with `--tests`: it compiles those tests alone against the build whose test run failed. An option that the role of the turn does not take is refused, and so is a call outside a turn. No v2 type.",
+  "description": "cmd.roles.run-build: `hgl-ai roles run-build [--unit U] [--platform linux|macos|windows] [--tests A,B [--times N]] [--custom] --json` in a running turn of an implementor or a debugger (hgl-ai#7386). It gives the turn's role an ask for a build. The role sends req.builder.run after the round end has pushed the head, and the bridge stamps it. The result of the build, or of the tests that follow it, starts a later turn as note.build or note.test. A build or a test run that cannot run gives no result and no note: the seat keeps waiting until it is asked again and has run. `--unit` and `--platform` are the implementor's: a debugger's build has the unit and the platform of its ask. In a repository with units an implementor names `--unit`, and is refused without it: a directory under `units/`, `kit`, `contracts` or `repository`. Where there are no units, the build is `repository`. Without `--platform` the role chooses. `--tests` names steps of `tests.toml` to run once it has built. Without it no tests follow. `--times`, 1 to 1000 and only with `--tests`, runs each that often; 1 where absent. `--custom` is the debugger's, only with `--tests`: it compiles those tests alone against the build whose test run failed. An option that the role of the turn does not take is refused, and so is a call outside a turn. No v2 type.",
   "type": "object",
   "properties": {
     "args": {
@@ -38,9 +38,9 @@
               "enum": ["x86_64", "aarch64"]
             },
             "steps": {
-              "description": "The implementor's, without `--tests`: the steps of the build recipe.",
+              "description": "The implementor's, without `--tests`: the steps of the build recipe, by name as the checkout's recipe has them. The role does not check the names here.",
               "type": "array",
-              "items": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"}
+              "items": {"type": "string"}
             },
             "test": {
               "description": "The implementor's, with `--tests`: the tests to run once it has built.",
@@ -81,7 +81,7 @@
       "required": ["result"]
     },
     {
-      "description": "Refused, or failed. After a refusal the role has no new ask. Where the answer was lost, `error` says so and the role may have the ask.",
+      "description": "Refused, or failed. After a refusal the role has no new ask. A failure of the exchange with the role, such as a time-out, leaves the outcome unknown: the role may have the ask. No field tells the two apart, and `error` can be a general text.",
       "properties": {
         "exit": {"const": 1},
         "result": {

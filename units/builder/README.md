@@ -43,7 +43,7 @@ needs. `HGL_AI_CAP` selects the cap program. Optional `sdk`, `git_urls`,
 ## Commands
 
 The build group accepts `run --request FILE`, `again ID`, `status ID`,
-`list [UNIT]`, `log ID`, `speed`, `resources [HOST]`, `shell ID`, `recipe FILE`, `recipe activate UNIT [--repo REPO] [--host HOST]`
+`left [HOST]`, `list [UNIT]`, `log ID`, `speed`, `resources [HOST]`, `shell ID`, `recipe FILE`, `recipe activate UNIT [--repo REPO] [--host HOST]`
 and `override WAY ITEM [STEP] --reason REASON`. The operator sends both
 override and recipe activation requests under the operator identity.
 `override fresh ID` builds again and replaces the result of `ID`. Other requests
@@ -82,6 +82,7 @@ the full figures and refusal details.
 `status BUILD` prints a human-readable summary of the build (identity, commits, step
 outcomes and any `way_out` command hint) without `--json`, and the full build record
 (including `way_out` and any artifact `files`) with `--json`.
+`status` alone and `left [HOST]` show the places of finished tasks that no end removes any more, and `override tree-remove --left HOST` removes them, for the operator alone, as a turn's relay does not give them ([Left places](docs/task-end.md#left-places)).
 `build --help` lists the commands and reads no setting. In a turn, where
 `HGL_AI_RELAY` is set, the commands that ask or read go to the turn's relay and
 read no host file. An override that names a host is refused there. `serve`,
