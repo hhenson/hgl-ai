@@ -97,14 +97,20 @@ async fn policy_read_failure_retries_the_ready_without_escalating() {
 
 #[tokio::test]
 async fn adding_a_wait_leaves_the_existing_reader_and_bound_alone() {
-    let (_p, _, ctx, _) = setup().await;
+    let (p, _, ctx, _) = setup().await;
     let key = "doc.coordinator.waits";
-    let idle = Arc::new(tokio::sync::Notify::new());
-    let mut hub = Altered::new(&ctx);
-    hub.idle = Some((key, idle.clone()));
-    let calls = hub.calls.clone();
-    let watch = hgl_ai_coordinator::watch(Arc::new(hub), Live::default(), Default::default());
+    let (watching, calls) = counted(&ctx);
+    let watch = hgl_ai_coordinator::watch(watching.hub, Live::default(), Default::default());
     tokio::pin!(watch);
+    // Idle notifications can repeat for one revision. Wait for the read
+    // caused by each edit before examining the calls made for that edit.
+    let mut read = async |issue: u64| {
+        let gate = p.hub.gate(&format!("get:doc.state.timeline.demo.{issue}"));
+        tokio::select! {
+            never = &mut watch => match never {},
+            () = gate.reached() => gate.open(),
+        }
+    };
     let first = json!({"repo":"demo","issue":12,"through":10});
     let second = json!({"repo":"demo","issue":13,"through":15});
     let revision = ctx
@@ -112,20 +118,14 @@ async fn adding_a_wait_leaves_the_existing_reader_and_bound_alone() {
         .doc_create(key, json!({"waits":[first]}))
         .await
         .unwrap();
-    tokio::select! {
-        never = &mut watch => match never {},
-        () = idle.notified() => (),
-    }
+    read(12).await;
     calls.lock().unwrap().clear();
     let revision = ctx
         .hub
         .doc_update(key, json!({"waits":[first,second]}), revision)
         .await
         .unwrap();
-    tokio::select! {
-        never = &mut watch => match never {},
-        () = idle.notified() => (),
-    }
+    read(13).await;
     {
         let calls = calls.lock().unwrap();
         for op in ["doc_watch", "doc_get"] {
@@ -146,10 +146,7 @@ async fn adding_a_wait_leaves_the_existing_reader_and_bound_alone() {
         .doc_update(key, json!({"waits":[moved]}), revision)
         .await
         .unwrap();
-    tokio::select! {
-        never = &mut watch => match never {},
-        () = idle.notified() => (),
-    }
+    read(12).await;
     let calls = calls.lock().unwrap();
     assert!(
         calls
