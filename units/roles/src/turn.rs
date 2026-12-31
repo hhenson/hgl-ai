@@ -523,9 +523,14 @@ impl Checkout {
             }
         }
     }
-    fn review_limit(&self, env: &Env, j: &Job, rules: &Value) -> Result<Option<u64>> {
+    fn review_limits(
+        &self,
+        env: &Env,
+        j: &Job,
+        rules: &Value,
+    ) -> Result<crate::review::ReviewLimits> {
         let class = prompt::task_class(j, &self.meta);
-        crate::review::ready_limit(env, rules, class, &j.binding.host)
+        crate::review::ready_limits(env, rules, class, &j.binding.host)
     }
 
     async fn check_ready(
@@ -1411,29 +1416,30 @@ async fn run_held(
             (Ok(()), Cause::Pass(pass)) => ck.keep_pass(pass, &start, control).await,
             _ => None,
         };
-        let fits = if fits.is_ok() && waiting.is_empty() && ck.file.branch.is_some() {
+        let review_size = if fits.is_ok() && waiting.is_empty() && ck.file.branch.is_some() {
             let rules = crate::lines::rules(control).await.unwrap_or_default();
             crate::review::check_review_size(
                 &ck.trees,
                 &start,
-                ck.review_limit(env, j, &rules),
+                ck.review_limits(env, j, &rules),
                 control,
             )
             .await
         } else {
-            fits
+            Ok(())
         };
-        match (control.ended(), fits, &ck.file.branch) {
-            (Some((why, ending)), _, _) => {
+        match (control.ended(), fits, review_size, &ck.file.branch) {
+            (Some((why, ending)), _, _, _) => {
                 fail(j, &mut result, &why, Some(ending));
             }
-            (None, Err(e), _) => fail(j, &mut result, &e.to_string(), None),
+            (None, Err(e), _, _) => fail(j, &mut result, &e.to_string(), None),
+            (None, Ok(()), Err(e), _) => refuse_ready(j, &mut result, &start, &e.to_string()),
             // The answer starts a turn of the model, which can change the work or ask again.
-            (None, Ok(()), _) if !waiting.is_empty() => {
+            (None, Ok(()), Ok(()), _) if !waiting.is_empty() => {
                 tracing::warn!("the pass makes no Ready. {}", ask::refusal(&waiting));
             }
             // The branch that `check_ready` read on the forge.
-            (None, Ok(()), Some(branch)) => {
+            (None, Ok(()), Ok(()), Some(branch)) => {
                 let work = work::read_work(&ck.dir)?;
                 let here = |kept: Option<(String, String)>| {
                     kept.filter(|(head, _)| *head == start)
@@ -1462,7 +1468,7 @@ async fn run_held(
                     }
                 }
             }
-            (None, Ok(()), None) => fail(j, &mut result, "the task has no branch", None),
+            (None, Ok(()), Ok(()), None) => fail(j, &mut result, "the task has no branch", None),
         }
         // Pass or fail, the reply ended its wait.
         result["handoff"] = ck.handoff(j, &end, json!(j.waits()));
@@ -1472,7 +1478,7 @@ async fn run_held(
     }
     // Only a read, so it waits for no leave, and an end meanwhile leaves no debt.
     let rules = base::read_rules(env, j, control).await;
-    let limit = ck.review_limit(env, j, rules.as_ref().unwrap_or(&Value::Null));
+    let limit = ck.review_limits(env, j, rules.as_ref().unwrap_or(&Value::Null));
     let base = base::load(env, j, rules, &[], control).await;
     let elsewhere = ck.elsewhere(j, control).await;
     if control.ended().is_some() {
@@ -1731,7 +1737,7 @@ async fn unsent_turn(
     let checked = crate::review::check_review_size(
         &ck.trees,
         &start,
-        ck.review_limit(env, j, &rules),
+        ck.review_limits(env, j, &rules),
         control,
     )
     .await;

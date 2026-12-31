@@ -10,7 +10,7 @@ use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::hub::{EnvelopeSeat, is_seat};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// What the turn is asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -242,7 +242,7 @@ pub struct Scope {
     branch: Option<String>,
 }
 
-/// File names for the prompt, all of them and escaped. [`fits`] bounds the whole.
+/// File names for the prompt, all of them and escaped. [`Scope::append_diff`] bounds the whole.
 fn listed(names: &[String]) -> String {
     use crate::redact::{escape, redact};
     let out: Vec<_> = names.iter().map(|n| escape(&redact(n))).collect();
@@ -252,34 +252,89 @@ fn listed(names: &[String]) -> String {
 /// The adaptors bound stdin independently of a runtime's own limit.
 const MAX_PROMPT: u64 = 16 << 20;
 
-fn default_limit(runtime: &str) -> u64 {
-    match runtime {
-        "codex" => 1 << 20,
-        _ => MAX_PROMPT,
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct PromptLimit {
+    bytes: u64,
+    chars: Option<u64>,
+}
+
+impl PromptLimit {
+    fn default_for(runtime: &str) -> Self {
+        Self {
+            bytes: MAX_PROMPT,
+            chars: (runtime == "codex").then_some(1 << 20),
+        }
+    }
+
+    fn accepts(self, size: PromptSize) -> bool {
+        size.bytes <= self.bytes && self.chars.is_none_or(|limit| size.chars <= limit)
     }
 }
 
-pub fn prompt_limit(env: &crate::Env, runtime: &str) -> Result<u64> {
-    let unit = format!("seat-{runtime}");
-    let table = crate::limits::host_table(env, &unit).map_err(anyhow::Error::msg)?;
-    let Some(value) = table.get("max_prompt") else {
-        return Ok(default_limit(runtime));
-    };
-    value
-        .as_u64()
-        .filter(|n| (1..=MAX_PROMPT).contains(n))
-        .with_context(|| format!("[{unit}] max_prompt must be between 1 and {MAX_PROMPT} bytes"))
+impl std::fmt::Display for PromptLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} bytes", self.bytes)?;
+        if let Some(chars) = self.chars {
+            write!(f, " and {chars} characters")?;
+        }
+        Ok(())
+    }
 }
 
-/// Ready precedes the coordinator's choice of a binding. A role with several
-/// offers can still review the change if any of its offers can take the diff.
-pub fn ready_limit(
+#[derive(Clone, Copy)]
+struct PromptSize {
+    bytes: u64,
+    chars: u64,
+}
+
+impl PromptSize {
+    fn of(text: &str) -> Self {
+        Self {
+            bytes: text.len() as u64,
+            chars: text.chars().count() as u64,
+        }
+    }
+}
+
+impl std::fmt::Display for PromptSize {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} bytes and {} characters", self.bytes, self.chars)
+    }
+}
+
+pub(crate) fn prompt_limit(env: &crate::Env, runtime: &str) -> Result<PromptLimit> {
+    let unit = format!("seat-{runtime}");
+    let table = crate::limits::host_table(env, &unit).map_err(anyhow::Error::msg)?;
+    let setting = |key: &str, default, measure| {
+        let Some(value) = table.get(key) else {
+            return Ok(default);
+        };
+        value
+            .as_u64()
+            .filter(|n| (1..=MAX_PROMPT).contains(n))
+            .with_context(|| format!("[{unit}] {key} must be between 1 and {MAX_PROMPT} {measure}"))
+    };
+    let defaults = PromptLimit::default_for(runtime);
+    Ok(PromptLimit {
+        bytes: setting("max_prompt", defaults.bytes, "bytes")?,
+        chars: defaults
+            .chars
+            .map(|n| setting("max_prompt_chars", n, "characters"))
+            .transpose()?,
+    })
+}
+
+pub(crate) type ReviewLimits = BTreeMap<String, BTreeSet<PromptLimit>>;
+
+/// Ready precedes the coordinator's choice of binding. Each review role in the
+/// task class needs an offer that meets both limits on that same seat.
+pub(crate) fn ready_limits(
     env: &crate::Env,
     rules: &Value,
     class: Option<&str>,
     host: &str,
-) -> Result<Option<u64>> {
-    let mut limits = BTreeMap::new();
+) -> Result<ReviewLimits> {
+    let mut limits = ReviewLimits::new();
     for row in rules["mix"].as_array().into_iter().flatten() {
         if class.is_some_and(|c| row["class"] != c) {
             continue;
@@ -290,6 +345,7 @@ pub fn ready_limit(
         if role != "review" && !role.starts_with("review-") {
             continue;
         }
+        let offered = limits.entry(role.to_owned()).or_default();
         for offer in row["models"].as_array().into_iter().flatten() {
             for account in offer["accounts"].as_array().into_iter().flatten() {
                 let Some(name) = account.as_str() else {
@@ -299,42 +355,70 @@ pub fn ready_limit(
                 let Some(runtime) = account["runtime"].as_str() else {
                     continue;
                 };
-                // A host's overrides apply only to its own adaptors.
                 let limit = if account["host"] == host {
                     prompt_limit(env, runtime)?
                 } else {
-                    default_limit(runtime)
+                    PromptLimit::default_for(runtime)
                 };
-                let largest = limits.entry(role).or_insert(0);
-                *largest = (*largest).max(limit);
+                offered.insert(limit);
             }
         }
     }
-    Ok(limits.into_values().min())
+    Ok(limits)
 }
 
-pub async fn check_review_size(
+pub(crate) async fn check_review_size(
     trees: &Trees,
     head: &str,
-    limit: Result<Option<u64>>,
+    limits: Result<ReviewLimits>,
     control: &mut crate::soft_limit::Control<'_>,
 ) -> Result<()> {
-    let Some(limit) = limit? else { return Ok(()) };
+    let limits = limits?;
+    let Some((role, offers)) = limits.first_key_value() else {
+        return Ok(());
+    };
+    for (role, offers) in &limits {
+        ensure!(
+            !offers.is_empty(),
+            "No review seat is offered for {role} in the task class."
+        );
+    }
     let main = control.step(trees.main_tip()).await?;
     ensure!(control.ended().is_none(), "ended before Ready");
     let merged = Scope::merged_tree(trees, &main, head)?;
     let to = merged.as_ref().map_or(head, |(tree, _)| tree);
     let patch = diff(trees, &main, to, merged.is_none())?;
-    let size = patch.as_file().metadata()?.len();
-    check_diff_size(size, limit)
+    let bytes = patch.as_file().metadata()?.len();
+    if bytes > MAX_PROMPT {
+        return Err(diff_too_large(
+            &format_args!("at least {bytes} bytes"),
+            role,
+            offers,
+        ));
+    }
+    let patch = std::fs::read(patch.path())?;
+    let size = PromptSize::of(&String::from_utf8_lossy(&patch));
+    for (role, offers) in &limits {
+        if !offers.iter().any(|limit| limit.accepts(size)) {
+            return Err(diff_too_large(&size, role, offers));
+        }
+    }
+    Ok(())
 }
 
-fn check_diff_size(size: u64, limit: u64) -> Result<()> {
-    ensure!(
-        size <= limit,
-        "The review diff is {size} bytes. The reviewing seat accepts up to {limit} bytes. Split the change before Ready."
-    );
-    Ok(())
+fn diff_too_large(
+    size: &impl std::fmt::Display,
+    role: &str,
+    offers: &BTreeSet<PromptLimit>,
+) -> anyhow::Error {
+    let limits = offers
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(" or ");
+    anyhow::anyhow!(
+        "The review diff is {size}. The reviewing seat for {role} accepts up to {limits}. Split the change before Ready."
+    )
 }
 
 fn diff(trees: &Trees, from: &str, to: &str, merge_base: bool) -> Result<tempfile::NamedTempFile> {
@@ -365,18 +449,18 @@ fn diff(trees: &Trees, from: &str, to: &str, merge_base: bool) -> Result<tempfil
     Ok(file)
 }
 
-fn fits(patch: u64, prompt: &str, limit: u64) -> Result<()> {
-    let size = patch + prompt.len() as u64;
+fn check_prompt(prompt: &str, limit: PromptLimit) -> Result<()> {
+    let size = PromptSize::of(prompt);
     ensure!(
-        size <= limit,
-        "review prompt with diff is too large at {size} bytes. The reviewing seat accepts {limit} bytes. Split the change."
+        limit.accepts(size),
+        "The review prompt with diff is too large at {size}. The reviewing seat accepts up to {limit}. Split the change."
     );
     Ok(())
 }
 
 /// Append the patch. Git writes a text line's bytes as they are, in any encoding, and the
 /// prompt is UTF-8 (hgl-ai#2993).
-fn append_patch(patch: &[u8], prompt: &mut String, limit: u64) -> Result<()> {
+fn append_patch(patch: &[u8], prompt: &mut String) {
     let text = String::from_utf8_lossy(patch);
     if matches!(text, std::borrow::Cow::Owned(_)) {
         prompt.push_str(&format!(
@@ -384,9 +468,7 @@ fn append_patch(patch: &[u8], prompt: &mut String, limit: u64) -> Result<()> {
             listed(&undecoded(patch))
         ));
     }
-    fits(text.len() as u64, prompt, limit)?;
     prompt.push_str(&text);
-    Ok(())
 }
 
 /// The files of a patch with text that is not UTF-8, named as the patch names them.
@@ -586,12 +668,12 @@ impl Scope {
     // The confined reviewer can read the checkout, but a linked worktree's
     // objects belong to the shared clone. Supply just the assigned patch on
     // stdin. Never silently truncate the diff or execute project diff drivers.
-    pub fn append_diff(
+    pub(crate) fn append_diff(
         &self,
         trees: &Trees,
         review: &Review,
         prompt: &mut String,
-        limit: u64,
+        limit: PromptLimit,
     ) -> Result<()> {
         let head = &review.head;
         let trees_of = match &self.delta {
@@ -639,8 +721,12 @@ impl Scope {
                 None => "It is empty: the author changed nothing.\n",
             });
         }
-        fits(size, prompt, limit)?;
-        append_patch(&std::fs::read(file.path())?, prompt, limit)
+        ensure!(
+            size <= MAX_PROMPT,
+            "The review prompt with diff is too large at a minimum of {size} bytes. The reviewing seat accepts up to {limit}. Split the change."
+        );
+        append_patch(&std::fs::read(file.path())?, prompt);
+        check_prompt(prompt, limit)
     }
 
     /// Where main and the head have several merge bases: the tree of their merge, and the
@@ -891,14 +977,14 @@ mod tests {
             ["b/new", "a/old", "a/was\u{fffd} b/is\u{fffd}"]
         );
         let mut prompt = String::from("Diff follows.\n");
-        append_patch(patch, &mut prompt, MAX_PROMPT).unwrap();
+        append_patch(patch, &mut prompt);
         assert!(
             prompt.contains("as they are, in b/new, a/old, "),
             "{prompt}"
         );
         assert!(prompt.contains("+caf\u{fffd}\n") && prompt.contains("+caf\u{e9}\n"));
         let mut prompt = String::new();
-        append_patch("caf\u{e9}".as_bytes(), &mut prompt, MAX_PROMPT).unwrap();
+        append_patch("caf\u{e9}".as_bytes(), &mut prompt);
         assert_eq!(prompt, "caf\u{e9}");
     }
 
@@ -912,51 +998,87 @@ mod tests {
     }
 
     #[test]
-    fn ready_uses_the_largest_offer_for_each_review_role() {
+    fn ready_keeps_each_offers_limits_together_and_uses_the_task_class() {
         let host = crate::limits::HostFile::new();
-        let mut rules = json!({
-            "accounts": {"a":{"runtime":"codex","host":"local"}, "b":{"runtime":"claude","host":"local"}},
+        std::fs::write(
+            &host.file,
+            "[seat-codex]\nmax_prompt = 10\nmax_prompt_chars = 2000000\n",
+        )
+        .unwrap();
+        let rules = json!({
+            "accounts": {
+                "local":{"runtime":"codex","host":"here"},
+                "remote":{"runtime":"codex","host":"there"},
+                "other":{"runtime":"claude","host":"there"}
+            },
             "mix":[
-                {"role":"impl","class":"simple","models":[{"accounts":["a"]}]},
-                {"role":"review","class":"simple","models":[{"accounts":["a","b"]}]}
+                {"role":"impl","class":"standard","models":[{"accounts":["local"]}]},
+                {"role":"review","class":"standard","models":[{"accounts":["local","remote"]}]},
+                {"role":"review-final","class":"standard","models":[{"accounts":["other"]}]},
+                {"role":"review","class":"complex","models":[{"accounts":["other"]}]}
             ]
         });
-        let limit =
-            |rules: &Value, class| ready_limit(&host.env, rules, Some(class), "local").unwrap();
-        assert_eq!(limit(&rules, "simple"), Some(MAX_PROMPT));
-        rules["mix"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!({"role":"review-final","class":"complex","models":[{"accounts":["a"]}]}));
-        assert_eq!(limit(&rules, "simple"), Some(MAX_PROMPT));
-        assert_eq!(limit(&rules, "complex"), Some(1 << 20));
-        std::fs::write(&host.file, "[seat-codex]\nmax_prompt = 10\n").unwrap();
-        assert_eq!(limit(&rules, "complex"), Some(10));
+        let limits = ready_limits(&host.env, &rules, Some("standard"), "here").unwrap();
+        let local = PromptLimit {
+            bytes: 10,
+            chars: Some(2_000_000),
+        };
+        let remote = PromptLimit {
+            bytes: 16_777_216,
+            chars: Some(1_048_576),
+        };
+        assert_eq!(limits["review"], BTreeSet::from([local, remote]));
         assert_eq!(
-            ready_limit(&host.env, &rules, Some("complex"), "other").unwrap(),
-            Some(1 << 20)
+            limits["review-final"],
+            BTreeSet::from([PromptLimit::default_for("claude")])
         );
-        assert!(check_diff_size(10, 10).is_ok());
-        let why = check_diff_size(11, 10).unwrap_err().to_string();
-        assert!(why.contains("11 bytes") && why.contains("10 bytes") && why.contains("Split"));
+        let size = PromptSize::of(&"é".repeat(1_048_577));
+        assert!(!limits["review"].iter().any(|offer| offer.accepts(size)));
+        assert!(
+            limits["review-final"]
+                .iter()
+                .any(|offer| offer.accepts(size))
+        );
+        let size = PromptSize::of(&"é".repeat(1_048_576));
+        assert!(
+            limits
+                .values()
+                .all(|offers| offers.iter().any(|offer| offer.accepts(size)))
+        );
+        let why = diff_too_large(&size, "review", &limits["review"]).to_string();
+        assert!(why.contains("2097152 bytes and 1048576 characters"));
+        assert!(why.contains("10 bytes and 2000000 characters"));
+        assert!(why.contains("16777216 bytes and 1048576 characters"));
     }
 
     #[test]
     fn the_complete_prompt_must_fit_the_selected_runtime() {
+        let limit = PromptLimit {
+            bytes: 5,
+            chars: Some(4),
+        };
         let mut prompt = String::from("abc");
-        append_patch("é".as_bytes(), &mut prompt, 5).unwrap();
+        append_patch("é".as_bytes(), &mut prompt);
         assert_eq!(prompt, "abcé");
-        let why = append_patch(b"x", &mut prompt, 5).unwrap_err().to_string();
-        assert!(why.contains("6 bytes") && why.contains("5 bytes"));
-        assert_eq!(prompt, "abcé");
+        assert!(check_prompt(&prompt, limit).is_ok());
+
+        let why = check_prompt("abéé", limit).unwrap_err().to_string();
+        assert!(why.contains("6 bytes and 4 characters"));
+        let why = check_prompt("abcde", limit).unwrap_err().to_string();
+        assert!(why.contains("5 bytes and 5 characters"));
+        assert!(why.contains("5 bytes and 4 characters"));
     }
 
     #[test]
     fn the_prompt_limit_counts_the_converted_patch() {
-        let patch = vec![0xff; 6 << 20];
-        assert!(fits(patch.len() as u64, "", MAX_PROMPT).is_ok());
-        let error = append_patch(&patch, &mut String::new(), MAX_PROMPT).unwrap_err();
-        assert!(error.to_string().contains("too large"), "{error}");
+        let mut prompt = String::new();
+        append_patch(b"\xff", &mut prompt);
+        let limit = PromptLimit {
+            bytes: prompt.len() as u64 - 1,
+            chars: None,
+        };
+        assert!(check_prompt(&prompt, limit).is_err());
+        assert!(prompt.ends_with('�'));
     }
 
     #[test]

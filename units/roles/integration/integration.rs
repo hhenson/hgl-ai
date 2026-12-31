@@ -1299,28 +1299,64 @@ fn a_turn_starts_while_an_unrelated_process_cannot_be_read() {
     assert!(other.wait().unwrap().success());
 }
 
+fn review_rules(bridge: &std::net::TcpListener, account_host: &str) {
+    let read = relay::Taken::next(bridge);
+    assert_eq!(read.1["read"], json!({"doc":"doc.rules"}));
+    let rules = json!({
+        "accounts":{"a":{"host":account_host,"runtime":"codex"}},
+        "mix":[{"role":"review","class":"complex","models":[{"accounts":["a"]}]}]
+    });
+    read.answer(&json!({"ok":{"revision":7,"value":rules}}).to_string());
+}
+
 #[test]
 fn ready_names_the_oversize_review_diff_before_requesting_a_build() {
     let f = Fixture::implementor();
-    f.host_file("[roles]\n[seat-codex]\nmax_prompt = 10\n");
+    f.host_file("[roles]\n[seat-codex]\nmax_prompt_chars = 10\n");
     let result = f.while_held_with(
         &assign(),
         &prepared::ARGS,
         |bridge| {
-            let read = relay::Taken::next(bridge);
-            assert_eq!(read.1["read"], json!({"doc":"doc.rules"}));
-            let rules = json!({
-                "accounts":{"a":{"host":"host-a","runtime":"codex"}},
-                "mix":[{"role":"review","class":"complex","models":[{"accounts":["a"]}]}]
-            });
-            read.answer(&json!({"ok":{"revision":7,"value":rules}}).to_string());
+            review_rules(bridge, "host-a");
             assert!(prepared::serve(bridge, prepared::accept).is_some());
         },
         |_| {},
     );
-    refused_ready(&f, &result, "The reviewing seat accepts up to 10 bytes");
+    refused_ready(&f, &result, "16777216 bytes and 10 characters");
     names(&result, "The review diff is", &["Split the change"]);
     assert!(find(&result, "evt.roles.ready").is_none());
+}
+
+#[test]
+fn a_release_pass_rechecks_the_current_review_limits() {
+    let f = Fixture::new();
+    let first = f.turn(&assign());
+    let build = &find(&first, "req.builder.run").unwrap()["body"]["id"];
+    let pass = f.ready_pass(&first["handoff"], build);
+    f.host_file("[roles]\n[seat-codex]\nmax_prompt_chars = 10\n");
+    let result = f.while_held_with(
+        &pass,
+        &prepared::ARGS,
+        |bridge| {
+            assert!(prepared::serve(bridge, prepared::accept).is_some());
+            let record = relay::Taken::next(bridge);
+            assert_eq!(
+                record.1["read"]["doc"],
+                format!("doc.builder.build.{}", build.as_str().unwrap())
+            );
+            record.answer(r#"{"ok":{"missing":true}}"#);
+            review_rules(bridge, "host-a");
+        },
+        |_| panic!("a model ran"),
+    );
+    assert!(find(&result, "evt.roles.ready").is_none(), "{result}");
+    refused_ready(&f, &result, "10 characters");
+    names(
+        &result,
+        "The review diff is",
+        &["10 characters", "Split the change"],
+    );
+    assert_eq!(f.run.runs().len(), 1);
 }
 
 #[test]
