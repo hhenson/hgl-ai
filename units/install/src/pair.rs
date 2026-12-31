@@ -368,8 +368,9 @@ pub trait Io {
     /// What `program` says of its health when it is asked as deploy's agent asks a unit
     /// without a service.
     fn health(&self, host: &Host, program: &Path) -> Result<Output>;
-    /// Whether a run that cap confines can start `program`.
-    fn confined(&self, host: &Host, program: &Path) -> Result<bool>;
+    /// Whether a run that cap confines can start `program`, with `files` as the host file and
+    /// the staged workers' settings.
+    fn confined(&self, host: &Host, program: &Path, files: &[PathBuf]) -> Result<bool>;
 }
 
 pub struct Real<'a>(pub &'a Path);
@@ -426,8 +427,8 @@ impl Io for Real<'_> {
         command::ask_health(host, program)
     }
 
-    fn confined(&self, host: &Host, program: &Path) -> Result<bool> {
-        command::start_confined(host, program)
+    fn confined(&self, host: &Host, program: &Path, files: &[PathBuf]) -> Result<bool> {
+        command::start_confined(host, program, files)
     }
 }
 

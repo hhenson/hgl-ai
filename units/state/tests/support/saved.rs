@@ -438,27 +438,37 @@ async fn a_late_link_after_a_start_with_another_number_shows_that_number() {
     assert_eq!(room["recent_s"], json!([70]));
 }
 
+/// The good examples of the contracts whose directory `of` takes, as events in order.
+pub(super) fn example_events(
+    of: impl Fn(&str) -> bool,
+) -> impl Iterator<Item = (&'static str, Message)> {
+    let files: Vec<_> = inputs::CONTRACTS
+        .keys()
+        .map(String::as_str)
+        .filter(|file| file.contains(".examples/ok/"))
+        .filter(|file| of(file.rsplit('/').nth(2).unwrap_or_default()))
+        .collect();
+    assert!(files.len() > 40, "{}", files.len());
+    files.into_iter().enumerate().filter_map(|(i, file)| {
+        let mut wire: Value = serde_json::from_str(&inputs::CONTRACTS[file]).unwrap();
+        wire["env"]["id"] = json!(format!("event-{i}"));
+        let place = Place::new("EVT", i as u64 + 1);
+        // An example can be of an envelope that the kit refuses before state.
+        let m = Message::decode(&serde_json::to_vec(&wire).unwrap(), place).ok()?;
+        Some((file, m))
+    })
+}
+
 #[tokio::test]
 async fn each_event_from_a_saved_picture_folds_as_in_one_run() {
     let (_, warm) = context();
     let (_, cold) = context();
     let one = Projector::default();
-    let ok = |file: &&String| {
-        let name = file.rsplit('/').nth(2).unwrap_or_default();
-        file.contains(".examples/ok/")
-            && (name.starts_with("evt.")
-                || ["up.v1.examples", "override-record.v1.examples"].contains(&name))
+    let of_any_unit = |name: &str| {
+        name.starts_with("evt.")
+            || ["up.v1.examples", "override-record.v1.examples"].contains(&name)
     };
-    let files: Vec<_> = inputs::CONTRACTS.keys().filter(ok).collect();
-    assert!(files.len() > 40, "{}", files.len());
-    for (i, file) in files.into_iter().enumerate() {
-        let mut wire: Value = serde_json::from_str(&inputs::CONTRACTS[file]).unwrap();
-        wire["env"]["id"] = json!(format!("event-{i}"));
-        let place = Place::new("EVT", i as u64 + 1);
-        // An example can be of an envelope that the kit refuses before state.
-        let Ok(m) = Message::decode(&serde_json::to_vec(&wire).unwrap(), place) else {
-            continue;
-        };
+    for (file, m) in example_events(of_any_unit) {
         let expected = one.handle(&warm, &m).await;
         // Each a restart: it has what was saved after the event before.
         let restarted = Projector::saving_every(1);
@@ -587,7 +597,7 @@ async fn a_start_opens_its_consumer_before_up_and_reads_it_after() {
     service.stop().await.unwrap();
 }
 
-async fn overwrite(c: &Ctx, key: &str, value: Value) {
+pub(super) async fn overwrite(c: &Ctx, key: &str, value: Value) {
     let key = format!("doc.state.{key}");
     let old = c.hub.doc_get(&key).await.unwrap().unwrap();
     c.hub.doc_update(&key, value, old.revision).await.unwrap();
@@ -665,14 +675,14 @@ async fn a_usual_row_of_another_build_is_mended_without_a_full_read() {
     assert_eq!(get(&c, "usual.demo").await, good);
 }
 
-fn issue(number: u64) -> Value {
+pub(super) fn issue(number: u64) -> Value {
     let mut issue = example("evt.forge.issue.v1", "opened-with-text");
     issue["body"]["number"] = json!(number);
     issue
 }
 
 /// The folds that have a saved picture. No part is without one, and none lacks a part.
-async fn saved_folds(c: &Ctx) -> Vec<String> {
+pub(super) async fn saved_folds(c: &Ctx) -> Vec<String> {
     let heads = "doc.state.picture.head.";
     let (mut folds, mut parts, mut named) = (Vec::new(), BTreeSet::new(), BTreeSet::new());
     for key in c.hub.doc_keys("doc.state.picture.").await.unwrap() {
@@ -770,7 +780,7 @@ async fn rebuild_key(p: &Projector, c: &Ctx, key: &str, seq: u64) -> hgl_ai_kit:
 }
 
 /// Whether a start of `fold` can use a saved picture.
-async fn usable(c: &Ctx, fold: &str) -> bool {
+pub(super) async fn usable(c: &Ctx, fold: &str) -> bool {
     let key = format!("doc.state.picture.head.{fold}");
     let head = c.hub.doc_get(&key).await.unwrap();
     let epoch = get(c, "event.writer").await["epoch"].clone();
