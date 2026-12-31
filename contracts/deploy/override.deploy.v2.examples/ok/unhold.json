@@ -10,7 +10,8 @@
   "body": {
     "way": "unhold",
     "item": {
-      "id": "deploy"
+      "id": "deploy",
+      "at": 2
     },
     "reason": "status names the rolls that are expected"
   }

@@ -9,7 +9,9 @@
   },
   "body": {
     "way": "unhold",
-    "item": {},
+    "item": {
+      "at": 2
+    },
     "reason": "no item named"
   }
 }
