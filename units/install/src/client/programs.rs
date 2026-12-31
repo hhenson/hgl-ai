@@ -81,7 +81,7 @@ fn render(mut args: &[&str]) -> Result<String> {
     Ok(output)
 }
 
-fn package_root(exe: &Path) -> Result<PathBuf> {
+pub(super) fn package_root(exe: &Path) -> Result<PathBuf> {
     let units = exe.ancestors().nth(3).context("use --root DIR")?;
     ensure!(units.ends_with("units"), "use --root DIR");
     Ok(units.parent().context("use --root DIR")?.to_owned())

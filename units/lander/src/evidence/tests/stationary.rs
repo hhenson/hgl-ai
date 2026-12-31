@@ -25,21 +25,6 @@ fn idle(n: u64, family: &str, at: &str) -> Message {
     turn(n, family, at, at)
 }
 
-fn aside(tip: &str) -> Message {
-    let mut m = writer();
-    m.place.seq = 9;
-    m.env.id = "aside".into();
-    m.env.kind = "evt.coordinator.decision".into();
-    m.env.sender = "coordinator".into();
-    let about = m.env.about.as_mut().unwrap();
-    about.pr = Some(target().pr);
-    about.head = Some(HEAD.into());
-    m.body = json!({"trigger":0,"rule":"override","action":"superseded",
-        "state":"applied","to":null,"candidates":[],"reason":"obsolete branch",
-        "override":{"request":"operator-1"},"detached_writer_head":tip});
-    m
-}
-
 fn families<const N: usize>(names: [&str; N]) -> BTreeSet<String> {
     names.map(String::from).into()
 }
@@ -66,7 +51,7 @@ fn turns_that_wrote_nothing_on_main_break_no_chain_and_still_count() {
 
 #[test]
 fn a_turn_that_wrote_nothing_off_main_is_refused_and_no_decision_waives_it() {
-    let events = [writer(), idle(2, "claude", LOST), aside(LOST)];
+    let events = [writer(), idle(2, "claude", LOST), aside(9, "aside", LOST)];
     assert_eq!(chain(&events[..2]).unwrap_err(), LOST);
     assert_eq!(chain(&events).unwrap_err(), LOST);
 }
@@ -74,7 +59,12 @@ fn a_turn_that_wrote_nothing_off_main_is_refused_and_no_decision_waives_it() {
 #[test]
 fn one_line_can_be_set_aside_beside_a_turn_that_wrote_nothing() {
     let line = turn(2, "claude", BASE, OLD);
-    let mut events = vec![writer(), line, idle(3, "gemini", MAIN), aside(OLD)];
+    let mut events = vec![
+        writer(),
+        line,
+        idle(3, "gemini", MAIN),
+        aside(9, "aside", OLD),
+    ];
     assert_eq!(chain(&events[..3]).unwrap_err(), OLD);
     let all = families(["claude", "gemini", "gpt"]);
     assert_eq!(chain(&events).unwrap().families, all);

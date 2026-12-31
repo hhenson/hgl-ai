@@ -37,6 +37,22 @@ fn writer() -> Message {
     m
 }
 
+/// The operator's applied decision that sets aside the writer line with this tip.
+fn aside(seq: u64, id: &str, tip: &str) -> Message {
+    let mut m = writer();
+    m.place.seq = seq;
+    m.env.id = id.into();
+    m.env.kind = "evt.coordinator.decision".into();
+    m.env.sender = "coordinator".into();
+    let about = m.env.about.as_mut().unwrap();
+    about.pr = Some(target().pr);
+    about.head = Some(HEAD.into());
+    m.body = json!({"trigger":0,"rule":"override","action":"superseded",
+        "state":"applied","to":null,"candidates":[],"reason":"obsolete branch",
+        "override":{"request":"operator-1"},"detached_writer_head":tip});
+    m
+}
+
 mod deputy;
 mod detached;
 mod objection;
