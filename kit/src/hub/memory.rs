@@ -187,8 +187,6 @@ struct State {
     replies: HashMap<String, Message>,
     /// Every reply sent, with its subject, taken or not.
     answered: Vec<(String, Message)>,
-    /// Each record answered by [`Hub::answer_once`]: the reply's subject and the record's place.
-    answered_once: HashSet<(String, Place)>,
     reply_seq: u64,
     /// Bucket (unit) → its last revision.
     buckets: HashMap<String, u64>,
@@ -1480,13 +1478,7 @@ fn doc_of(w: &Write) -> Doc {
 }
 
 impl MemoryClient {
-    async fn answer_to(
-        &self,
-        request: &Message,
-        body: Value,
-        first: bool,
-        once: Option<Place>,
-    ) -> Result<()> {
+    async fn answer_to(&self, request: &Message, body: Value, first: bool) -> Result<()> {
         let mut target = request.reply_target()?;
         target.about.clone_from(&request.env.about);
         // To a request that the hub holds at its place, by the unit of its subject there.
@@ -1496,7 +1488,7 @@ impl MemoryClient {
                     .is_ok_and(|r| r.env == request.env && r.body == request.body);
             same.then(|| m.subject.clone())
         });
-        self.answer_target(&target, routed, body, first, once).await
+        self.answer_target(&target, routed, body, first).await
     }
 
     async fn answer_target(
@@ -1505,7 +1497,6 @@ impl MemoryClient {
         routed: Option<String>,
         body: Value,
         first: bool,
-        once: Option<Place>,
     ) -> Result<()> {
         if body.get("id").and_then(Value::as_str) != Some(target.id.as_str()) {
             return Err(HubError::Invalid(format!(
@@ -1541,11 +1532,6 @@ impl MemoryClient {
             let mut state = self.hub.lock();
             // Decided where it is stored, as the stream decides it.
             if first && state.replies.contains_key(subject) {
-                return Ok(());
-            }
-            if let Some(place) = once
-                && !state.answered_once.insert((subject.clone(), place))
-            {
                 return Ok(());
             }
             state.reply_seq += 1;
@@ -1823,17 +1809,11 @@ impl Hub for MemoryClient {
 
     async fn answer(&self, request: &Message, body: Value) -> Result<()> {
         let first = is_late(&body);
-        self.answer_to(request, body, first, None).await
+        self.answer_to(request, body, first).await
     }
 
     async fn answer_if_empty(&self, request: &Message, body: Value) -> Result<()> {
-        self.answer_to(request, body, true, None).await
-    }
-
-    async fn answer_once(&self, request: &Message, body: Value) -> Result<()> {
-        let first = is_late(&body);
-        let place = Some(request.place.clone());
-        self.answer_to(request, body, first, place).await
+        self.answer_to(request, body, true).await
     }
 
     async fn replace_reply(&self, target: &ReplyTarget, body: Value) -> Result<()> {
@@ -1852,7 +1832,7 @@ impl Hub for MemoryClient {
                 })
             }
         };
-        self.answer_target(target, routed, body, false, None).await
+        self.answer_target(target, routed, body, false).await
     }
 
     async fn consume(&self, durable: &str, filters: &[String]) -> Result<Deliveries> {

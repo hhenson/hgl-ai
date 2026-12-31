@@ -879,10 +879,10 @@ async fn an_accepted_answer_is_finished_by_the_other() {
 }
 
 /// A request that came too late was refused. The same id asked again, while that refusal is still
-/// there, is another request: its reply takes the refusal's place, once, wherever the first of the
-/// two is as the other is given it too.
+/// there, is done once, wherever the first of the two is as the other is given it too. The refusal
+/// stays: it is what the hub gives the asker, who finds it there.
 #[tokio::test]
-async fn a_request_that_was_late_is_answered_when_it_is_asked_again() {
+async fn a_request_that_was_late_is_done_once_when_it_is_asked_again() {
     for (replied, then) in [
         (false, Then::Ends),
         (false, Then::IsLate),
@@ -929,7 +929,7 @@ async fn a_request_that_was_late_is_answered_when_it_is_asked_again() {
             Then::IsLate => bus.redeliver(&place),
         }
         bus.until(|h| h.events(&place).contains(&Ev::Ack)).await;
-        assert_eq!(states(&bus), [State::Refused, State::Done], "{case}");
+        assert_eq!(states(&bus), [State::Refused], "{case}");
         held.open();
         if let Some(first) = first {
             if let Point::Step(step) = &held {
@@ -938,7 +938,7 @@ async fn a_request_that_was_late_is_answered_when_it_is_asked_again() {
             first.stop().await.unwrap();
         }
         second.stop().await.unwrap();
-        assert_eq!(states(&bus), [State::Refused, State::Done], "{case}");
+        assert_eq!(states(&bus), [State::Refused], "{case}");
         let texts = gate.fleet.texts(&gate.thread).await;
         let said = texts.iter().filter(|text| *text == "And now?");
         assert_eq!(said.count(), 1, "{case}");

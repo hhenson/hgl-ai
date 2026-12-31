@@ -330,10 +330,10 @@ impl Unit for Owner {
     }
 
     /// The first reply to a request stays: where the hub gives it again, here or to another
-    /// instance, the asker can have read it. The same id asked again later is another request, whose
-    /// reply takes the place of the earlier one, such as the kit's refusal of one that came late.
+    /// instance, the asker can have read it. It stays also where the same id is asked again while it
+    /// is there: the hub gives it to that asker at once.
     async fn answer(&self, ctx: &Ctx, msg: &Message, reply: Reply) -> hub::Result<()> {
-        ctx.hub.answer_once(msg, reply.body(&msg.env.id)).await
+        ctx.hub.answer_if_empty(msg, reply.body(&msg.env.id)).await
     }
 
     async fn request(&self, ctx: &Ctx, msg: &Message) -> Reply {

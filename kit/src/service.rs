@@ -2550,11 +2550,6 @@ impl Hub for Fence {
         self.hub.answer_if_empty(request, body).await
     }
 
-    async fn answer_once(&self, request: &Message, body: Value) -> Result<()> {
-        self.open(&request.env.kind)?;
-        self.hub.answer_once(request, body).await
-    }
-
     async fn replace_reply(&self, target: &ReplyTarget, body: Value) -> Result<()> {
         self.open(&target.kind)?;
         self.hub.replace_reply(target, body).await
@@ -2745,7 +2740,6 @@ mod tests {
         fence.close();
         for refused in [
             fence.answer_if_empty(request, body("closed")).await,
-            fence.answer_once(request, body("closed")).await,
             fence.replace_reply(&target, body("closed")).await,
         ] {
             assert!(matches!(refused, Err(HubError::Invalid(reason)) if reason.contains("unskip")));

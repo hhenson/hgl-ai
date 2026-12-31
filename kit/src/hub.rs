@@ -1194,16 +1194,6 @@ pub trait Hub: Send + Sync {
         ))
     }
 
-    /// [`Self::answer`], once for the record of the request at its place: of two deliveries of it
-    /// the first to answer decides, and the other leaves that reply in place with success. A reply
-    /// to an earlier record under the same id is replaced. The hub knows a record that was
-    /// answered for as long as it keeps the reply. A kit's refusal as late replaces nothing.
-    async fn answer_once(&self, _request: &Message, _body: Value) -> Result<()> {
-        Err(HubError::Invalid(
-            "one reply for each record is unsupported".into(),
-        ))
-    }
-
     /// Replace the reply of a request whose routing and binding were saved earlier.
     async fn replace_reply(&self, _target: &ReplyTarget, _body: Value) -> Result<()> {
         Err(HubError::Invalid(
