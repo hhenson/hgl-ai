@@ -221,9 +221,9 @@ pub(super) async fn load(ingress: &Ingress) -> crate::Result<()> {
 
 /// Save each tier decision in EVT since the last one that was saved.
 pub(super) async fn catch_up(ingress: &Ingress, which: Which) -> crate::Result<()> {
-    let hub = ingress.hub.as_ref();
+    let hub = &super::later::ServiceHub::startup(ingress);
     let unread = |error: hgl_ai_kit::HubError| {
-        crate::invalid(format!(
+        hub.failure(format!(
             "save tiers recovery progress: {}",
             hgl_ai_kit::redact::redact(&error.to_string())
         ))
@@ -271,7 +271,8 @@ async fn attempt(ingress: &Ingress, key: &str) -> Result<(), Trouble> {
         return Err((key.to_owned(), "its document is not readable".into()));
     };
     if wanted.settled {
-        super::recovery::clear(hub, key, ticket).await;
+        // A writer may have marked the next decision before updating this
+        // document. Only startup can prune a previously settled marker.
         return Ok(());
     }
     let failed = |why: String| (wanted.name(), why);

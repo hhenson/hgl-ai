@@ -882,14 +882,15 @@ pub(super) async fn is_bound(
     pr: u64,
     issue: u64,
 ) -> std::result::Result<bool, hgl_ai_kit::HubError> {
-    let doc = hub.doc_get(&binding_key(&repo.repo, issue)).await?;
-    Ok(doc.is_some_and(|doc| {
-        serde_json::from_value::<Intent>(doc.value).is_ok_and(|intent| {
-            intent.repository == repo.full(&repo.repo)
-                && intent.issue == issue
-                && intent.prs().any(|own| own == pr)
-        })
-    }))
+    let key = binding_key(&repo.repo, issue);
+    let Some(doc) = hub.doc_get(&key).await? else {
+        return Ok(false);
+    };
+    let intent = serde_json::from_value::<Intent>(doc.value)
+        .map_err(|_| hgl_ai_kit::HubError::Invalid(format!("invalid task binding {key}")))?;
+    Ok(intent.repository == repo.full(&repo.repo)
+        && intent.issue == issue
+        && intent.prs().any(|own| own == pr))
 }
 
 // Publication commits after the PR binding. Use the original task only

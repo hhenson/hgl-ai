@@ -819,9 +819,9 @@ pub(super) async fn load(ingress: &Ingress) -> crate::Result<()> {
 
 /// Save each event in EVT since the last one of its kind that was saved.
 pub(super) async fn catch_up(ingress: &Ingress, which: Which) -> crate::Result<()> {
-    let hub = ingress.hub.as_ref();
+    let hub = &super::later::ServiceHub::startup(ingress);
     let unread = |error: hgl_ai_kit::HubError| {
-        crate::invalid(format!(
+        hub.failure(format!(
             "save decisions recovery progress: {}",
             hgl_ai_kit::redact::redact(&error.to_string())
         ))

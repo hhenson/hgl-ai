@@ -465,9 +465,9 @@ pub(super) async fn load(ingress: &Ingress) -> crate::Result<()> {
 
 /// Save each landing in EVT since the last one that was saved.
 pub(super) async fn catch_up(ingress: &Ingress, which: Which) -> crate::Result<()> {
-    let hub = ingress.hub.as_ref();
+    let hub = &super::later::ServiceHub::startup(ingress);
     let unread = |error: hgl_ai_kit::HubError| {
-        crate::invalid(format!(
+        hub.failure(format!(
             "save landings recovery progress: {}",
             hgl_ai_kit::redact::redact(&error.to_string())
         ))
@@ -479,7 +479,9 @@ pub(super) async fn catch_up(ingress: &Ingress, which: Which) -> crate::Result<(
     while let Some(msg) = scan.next().await? {
         // One that is not valid is refused when it is delivered.
         if let Ok(landed) = landed(&msg) {
-            save(ingress, hub, landed).await?;
+            save(ingress, hub, landed)
+                .await
+                .map_err(|err| hub.failure(err))?;
         }
     }
     scan.finish().await.map_err(unread)

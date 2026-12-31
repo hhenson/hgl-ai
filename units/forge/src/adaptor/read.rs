@@ -194,22 +194,26 @@ tokio::task_local! {
     static PROVIDER: std::cell::RefCell<Option<String>>;
 }
 
-fn provider_error(error: Error) -> StatusCode {
+pub(super) fn provider_error(error: Error) -> StatusCode {
+    remember(&error);
+    StatusCode::BAD_GATEWAY
+}
+
+pub(super) fn remember(error: &Error) {
     let _ = PROVIDER
         .try_with(|reason| reason.replace(Some(hgl_ai_kit::redact::redact(&error.to_string()))));
-    StatusCode::BAD_GATEWAY
 }
 
 impl Ingress {
     async fn snapshot_attempt(
         &self,
+        hub: &dyn Hub,
         repo: &ForgejoForge,
         number: u64,
         delay: i64,
     ) -> std::result::Result<(), StatusCode> {
         PROVIDER
             .scope(Default::default(), async {
-                let hub = self.hub.as_ref();
                 let result = self.read(hub, repo, number, None).await;
                 let item = (repo.repo.clone(), number);
                 match result {
@@ -228,6 +232,7 @@ impl Ingress {
                             hub.clock().now() + chrono::Duration::seconds(delay),
                         );
                     }
+                    Err(StatusCode::NOT_FOUND) => (),
                     _ => {
                         self.snapshots.0.lock().unwrap().remove(&item);
                     }
@@ -291,7 +296,7 @@ impl Ingress {
 
     pub(super) async fn reconcile(&self) -> Result<Vec<(&ForgejoForge, u64)>> {
         let mut deferred = Vec::new();
-        let hub = self.hub.as_ref();
+        let hub = &super::later::ServiceHub::startup(self);
         for key in self.outstanding(record::PENDING).await? {
             let _guard = self.lock(&key).await;
             // Start the kit even if a prior unskip lost its lease. Its
@@ -302,7 +307,7 @@ impl Ingress {
             };
             match record::resume_doc(hub, &self.docs, &key, doc).await {
                 Ok(_) | Err(StatusCode::LOCKED) => (),
-                Err(status) => return Err(invalid(format!("could not replay {key}: {status}"))),
+                Err(status) => return Err(hub.failure(format!("could not replay {key}: {status}"))),
             }
         }
         let tracked = record::tracked(self).await?;
@@ -341,19 +346,23 @@ impl Ingress {
                 .filter(|(name, _)| *name == repo.repo)
                 .map(|(_, number)| *number)
                 .collect::<BTreeSet<_>>();
-            missed.extend(self.unpublished_bindings(hub, repo).await?);
+            missed.extend(
+                self.unpublished_bindings(hub, repo)
+                    .await
+                    .map_err(|err| hub.failure(err))?,
+            );
             missed.retain(|number| !listed.contains(number));
             for number in listed.into_iter().chain(missed) {
                 // One that is still to be closed after its landing is read then.
                 if self.landings.holds(&repo.repo, number) {
                     continue;
                 }
-                match self.snapshot_attempt(repo, number, 0).await {
+                match self.snapshot_attempt(hub, repo, number, 0).await {
                     Ok(()) => (),
                     Err(StatusCode::NOT_FOUND) => {
                         self.untrack_gone(hub, repo, number)
                             .await
-                            .map_err(|_| invalid("could not drop a tracked forge record"))?;
+                            .map_err(|_| hub.failure("could not drop a tracked forge record"))?;
                     }
                     Err(StatusCode::LOCKED) => deferred.push((repo, number)),
                     // A provider read (including ref activity for a moved
@@ -365,7 +374,7 @@ impl Ingress {
                     Err(StatusCode::PAYLOAD_TOO_LARGE) => {
                         tracing::error!(number, "forge snapshot exceeds the hub message limit")
                     }
-                    Err(_) => return Err(invalid("could not reconcile a forge record")),
+                    Err(_) => return Err(hub.failure("could not reconcile a forge record")),
                 }
             }
         }
@@ -414,7 +423,13 @@ impl Ingress {
         tracing::warn!(repo=%repo.repo, number, "tracked forge item is gone");
         self.landings.closed(&repo.repo, number);
         let _guard = self.lock(&record::key(&repo.repo, number)).await;
-        record::untrack(hub, &repo.repo, number).await
+        record::untrack(hub, &repo.repo, number).await?;
+        self.snapshots
+            .0
+            .lock()
+            .unwrap()
+            .remove(&(repo.repo.clone(), number));
+        Ok(())
     }
 
     // Only the identity is deferred. The startup snapshot can itself
@@ -425,15 +440,23 @@ impl Ingress {
         let item = (repo.repo.clone(), number);
         let mut delay = 1;
         loop {
+            let failed = |why: &str| {
+                self.snapshots.failed(
+                    item.clone(),
+                    why.to_owned(),
+                    hub.clock().now() + chrono::Duration::seconds(delay),
+                )
+            };
             if record::wait_for_unskip(hub, &key).await.is_ok() {
                 self.deferred.items().remove(&item);
-                let result = self.snapshot_attempt(repo, number, delay).await;
+                let result = self.snapshot_attempt(hub, repo, number, delay).await;
                 match result {
                     Ok(()) => return,
                     Err(StatusCode::NOT_FOUND) => {
                         if self.untrack_gone(hub, repo, number).await.is_ok() {
                             return;
                         }
+                        failed("could not untrack the deleted item on the hub");
                     }
                     Err(StatusCode::PAYLOAD_TOO_LARGE) => {
                         tracing::error!(number, "forge snapshot exceeds the hub message limit");
@@ -452,6 +475,8 @@ impl Ingress {
                 if result == Err(StatusCode::LOCKED) {
                     continue;
                 }
+            } else {
+                failed("could not check unskip progress on the hub");
             }
             pause(hub, delay).await;
             delay = (delay * 2).min(self.pulls.retry_cap());
@@ -524,7 +549,7 @@ impl Ingress {
             && facts.iter().any(opened)
             && landings::left_open(self, repo, number)
                 .await
-                .map_err(|_| fail)?
+                .map_err(provider_error)?
         {
             facts.retain(|fact| !opened(fact));
         }

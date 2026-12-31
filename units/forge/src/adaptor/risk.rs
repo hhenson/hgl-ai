@@ -4,7 +4,7 @@
 //! that makes every attempt: it writes `refreshing`, reads the forge, and commits
 //! what it read at that revision. A document is current only after that second write.
 use super::{ForgejoForge, Ingress, figures::Source, read::pause, read::transient_lookup, ready};
-use crate::{MAX_JSON, invalid};
+use crate::MAX_JSON;
 use chrono::SecondsFormat;
 pub(super) use evidence::closes;
 use evidence::{Evidence, IssueRef, Seen, Visit};
@@ -925,8 +925,8 @@ pub(super) async fn load(ingress: &Ingress) -> crate::Result<()> {
 /// Before the first request is answered: no document from before the stop is
 /// current any more. The worker then makes the attempts.
 pub(super) async fn start(ingress: &Ingress) -> crate::Result<()> {
-    let hub = ingress.hub.as_ref();
-    let unread = |_| invalid("could not begin the refreshes");
+    let hub = &super::later::ServiceHub::startup(ingress);
+    let unread = |_| hub.failure("could not begin the refreshes");
     let causes = BTreeSet::from([Cause::Start]);
     for queue in ingress.docs.all() {
         let targets = {

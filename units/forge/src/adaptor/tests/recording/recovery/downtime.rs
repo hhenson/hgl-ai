@@ -471,11 +471,18 @@ async fn an_empty_queue_lists_no_subject_per_old_receipt() {
         hub.doc_create(&key, json!({"settled":true})).await.unwrap();
         index::clear(hub.as_ref(), &key, ticket).await;
     }
+    let retry = "doc.forge.retry.";
+    assert!(ingress.outstanding(retry).await.unwrap().is_empty());
+    let slot = "doc.forge.retry.task.0";
+    let revision = hub.doc_create(slot, json!({})).await.unwrap();
+    hub.doc_delete(slot, revision).await.unwrap();
     hub.listings.lock().unwrap().clear();
     assert!(ingress.unfinished(prefix).await.unwrap().is_empty());
+    assert!(ingress.outstanding(retry).await.unwrap().is_empty());
     // LastPerSubject includes PURGE headers. Count distinct subjects even
     // for documents that MemoryHub no longer returns from doc_keys.
     let listed = hub.listings.lock().unwrap();
+    assert!(!listed.iter().any(|p| slot.starts_with(p.as_str())));
     let subjects = bus
         .writes()
         .into_iter()
@@ -487,4 +494,32 @@ async fn an_empty_queue_lists_no_subject_per_old_receipt() {
         "{} historical subjects",
         subjects.len()
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_overflow_entry_stays_reachable_when_the_parent_has_room_again() {
+    use crate::adaptor::recovery as index;
+    let (bus, _) = MemoryHub::scripted();
+    let hub = bus.connect(ROLE);
+    let ingress = receiver(&bus);
+    let prefix = "doc.forge.receipt.";
+    assert!(ingress.outstanding(prefix).await.unwrap().is_empty());
+    // These synthetic keys only appear as fields in the index.
+    let suffix = "x".repeat(MAX_DOC_BYTES / 2);
+    let first = format!("{prefix}a{suffix}");
+    let second = format!("{prefix}b{suffix}");
+    index::mark(&hub, &first).await.unwrap();
+    index::mark(&hub, &second).await.unwrap();
+    let first_ticket = index::ticket(&hub, &first).await.unwrap();
+    index::clear(&hub, &first, first_ticket).await;
+    let old = index::ticket(&hub, &second).await.unwrap();
+    assert!(old.is_some());
+    index::mark(&hub, &second).await.unwrap();
+    index::clear(&hub, &second, old).await;
+    let work = receiver(&bus).outstanding(prefix).await.unwrap();
+    assert_eq!(work.len(), 1);
+    assert!(work[0] == second);
+    let current = index::ticket(&hub, &second).await.unwrap();
+    index::clear(&hub, &second, current).await;
+    assert!(ingress.outstanding(prefix).await.unwrap().is_empty());
 }

@@ -1560,9 +1560,12 @@ A fork sync uses only the base repository's current PR. A merge outside
 `main_branch` records an ordinary closure.
 
 Startup indexes pending batches, Ready slots, receipts, tier changes and owner
-decisions in `doc.forge.owed.*`. Each queue gets a migration scan of its old
-records, tracked by `doc.forge.indexed.*`. New work gets a marker before
-commit. Recovery checks the original when a stop left a marker behind.
+decisions in reusable pages under `doc.forge.owed.v2.*`. Each queue gets one
+migration scan, tracked by `doc.forge.indexed.v2.*`. Startup reads the pages
+directly so deleted slots and markers add no listing traffic. A page links
+to overflow pages by key digest when it reaches the hub document limit.
+New work gets a fresh token before commit. A worker clears only its own
+token. Recovery checks the original when a stop left a token behind.
 Transient startup reads and deferred snapshots retry with exponential backoff
 capped by `[forge.read].retry_s`. Health shows the failing snapshot, reason
 and next retry. Ready and risk share the initial binding scan. Landings look

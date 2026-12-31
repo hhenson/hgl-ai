@@ -237,7 +237,11 @@ impl Scan<'_> {
                 // Another adaptor read the kind at the same time and was first. Its place
                 // stands for both, with what it left out.
                 Err(HubError::Conflict { .. }) => {
-                    let saved = self.hub.doc_get(name).await?;
+                    let saved = self
+                        .ingress
+                        .get(name)
+                        .await
+                        .map_err(|err| HubError::Invalid(err.to_string()))?;
                     let saved = saved.and_then(|doc| serde_json::from_value(doc.value).ok());
                     left_out = saved.map_or(0, |through: Through| through.left_out);
                 }
