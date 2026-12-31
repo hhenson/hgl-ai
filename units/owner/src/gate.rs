@@ -2618,7 +2618,8 @@ async fn refused_before(
 
 /// Whether the reply that the hub took at `at` is of the rules at the revision that `body` names. A
 /// refusal does not say of which it is. It is of those where they are the rules of now still, or
-/// where the change of `doing`, which only they could take, came after it.
+/// where the change of `doing`, which only they could take, came after it. The two are in streams of
+/// their own, so only the hub's times order them, and one and the same time says nothing.
 async fn before_a_change(
     hub: &dyn Hub,
     thread: &str,
@@ -2638,7 +2639,7 @@ async fn before_a_change(
         return Ok(false);
     };
     let made = hub.doc_get_at(RULES, Revision(revision)).await?;
-    Ok(made.is_some_and(|made| at <= made.created))
+    Ok(made.is_some_and(|made| at < made.created))
 }
 
 /// What unit rules says of a change without the owner's tap.

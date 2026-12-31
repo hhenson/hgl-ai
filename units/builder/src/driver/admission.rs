@@ -500,10 +500,19 @@ pub(crate) fn live_rss(steps: &[(&str, Duration)]) -> Vec<Option<u64>> {
         return sums;
     };
     let nonces: Vec<_> = valid.iter().map(|i| steps[*i].0).collect();
+    // A process name can end in the middle of a UTF-8 character.
+    #[cfg(target_os = "linux")]
+    let read_status = |pid| crate::read_limited(format!("/proc/{pid}/status"), crate::SMALL_READ);
+    #[cfg(not(target_os = "linux"))]
+    let read_status =
+        |_| -> std::io::Result<String> { Err(std::io::ErrorKind::Unsupported.into()) };
     let read = |pid| {
         let process = crate::procs::Process::open(pid)?;
         let step = match process.carried(crate::container::NONCE_ENV, &nonces) {
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                if !holds_memory(&read_status(pid)?) {
+                    return Ok(Reading::Other);
+                }
                 let cgroup = crate::procs::cgroup(pid)?;
                 let start = process.start_token()?;
                 let may_be = |i: &usize| may_be_the_steps(&own, &cgroup, start, steps[*i].1);
@@ -514,11 +523,11 @@ pub(crate) fn live_rss(steps: &[(&str, Duration)]) -> Vec<Option<u64>> {
         let Some(step) = step else {
             return Ok(Reading::Other);
         };
-        let status = std::fs::read_to_string(format!("/proc/{pid}/status"))?;
+        let status = read_status(pid)?;
         // The pid is still this process, so the file was its own.
         process.signal(0)?;
         let Some(line) = status.lines().find_map(|l| l.strip_prefix("RssAnon:")) else {
-            // It has given back its memory: it exits.
+            // Its address space has detached and can no longer grow.
             return Ok(Reading::Step(step, 0));
         };
         let kib = line.split_whitespace().next().map(str::parse::<u64>);
@@ -532,6 +541,13 @@ pub(crate) fn live_rss(steps: &[(&str, Duration)]) -> Vec<Option<u64>> {
         sums[*i] = sum;
     }
     sums
+}
+
+/// Whether the process of this `/proc/PID/status` has an address space. When it exits,
+/// Linux hides its environment and drops `RssAnon` once the address space detaches.
+/// Memory reclamation can continue, but the address space can no longer grow.
+fn holds_memory(status: &str) -> bool {
+    status.lines().any(|line| line.starts_with("RssAnon:"))
 }
 
 /// Whether a process that may not be read can be of a step launched at `launched`. It is
@@ -4235,6 +4251,15 @@ mod tests {
         assert_eq!(residency(Err(ErrorKind::Other.into()), 1, none), [None]);
         let hold = Hold::new(60, 55, None, None);
         assert_eq!((hold.charged, hold.growth), (60, 0), "whole, no share");
+    }
+
+    /// A compiler that exits is hidden while its memory goes back, and it is no step's.
+    #[test]
+    fn an_exiting_process_has_detached_its_address_space() {
+        let running = "Name:\tcc1plus\nState:\tR (running)\nVmRSS:\t  900 kB\nRssAnon:\t  800 kB\nThreads:\t1\n";
+        assert!(holds_memory(running));
+        let exits = "Name:\tcc1plus\nState:\tR (running)\nThreads:\t1\n";
+        assert!(!holds_memory(exits));
     }
 
     /// hgl-ai#3008: a detached helper that may not be read has no parent of the step, so

@@ -117,6 +117,7 @@ impl Gate {
     /// The same, and the requests that `hears` does not take get no reply.
     pub(super) fn rules_to(&self, hears: impl Fn(&Message) -> bool + Send + 'static) {
         let hub = self.fleet.bus.connect("rules");
+        let clock = self.fleet.clock.clone();
         tokio::spawn(async move {
             let mut asked = hub.requests("rules").await.unwrap();
             let mut receipts = HashMap::<String, Reply>::new();
@@ -143,6 +144,8 @@ impl Gate {
                 }
                 hub.answer(&m, reply.body(&m.env.id)).await.unwrap();
                 if m.env.id.ends_with("-untapped") {
+                    // What is written next is later, as on a hub whose clock runs.
+                    clock.advance(Duration::milliseconds(1));
                     open.insert(m.env.id.clone(), d);
                 } else {
                     d.ack().await.unwrap();

@@ -840,33 +840,46 @@ async fn a_rule_that_the_other_heard_of_is_taken_back() {
 }
 
 /// The first ends before its question whether a rule needed the tap goes out, and the change is made.
-/// The second asks it of later rules, where the same change needs one. That says nothing of the first.
+/// The other asks it of later rules, where the same change needs one. That says nothing of the first,
+/// also where the hub has one time for the change and for that reply.
 #[tokio::test]
 async fn an_answer_of_later_rules_is_not_taken() {
-    let mut gate = Gate::ruled("tap").await;
-    let account = |host: &str, workers: u64| json!({ "host": host, "workers": workers });
-    gate.changes("accounts", json!({ "a": account("host-a", 1) }))
-        .await;
-    gate.rules();
-    gate.proposes(set("p-1", "accounts.a", account("host-a", 2)))
-        .await;
-    let (pair, second) = two(&mut gate, Tuning::default()).await;
-    let held = pair.steps.hold(nth("ask req.rules.set", 0));
-    gate.taps_on("t-1", "p-1", account("host-a", 1)).await;
-    assert_eq!(held.reached().await, 0);
-    gate.becomes("p-1", "done").await;
-    gate.changes("accounts.a", account("host-b", 2)).await;
-    pair.only(1);
-    gate.up.stop_unless(ready(())).await;
-    gate.fleet.clock.advance(Duration::seconds(60));
-    quiet(&gate.fleet).await;
-    second.stop().await.unwrap();
+    for same_time in [true, false] {
+        let mut gate = Gate::ruled("tap").await;
+        let account = |host: &str, workers: u64| json!({ "host": host, "workers": workers });
+        gate.changes("accounts", json!({ "a": account("host-a", 1) }))
+            .await;
+        gate.rules();
+        gate.proposes(set("p-1", "accounts.a", account("host-a", 2)))
+            .await;
+        let (pair, mut second) = two(&mut gate, Tuning::default()).await;
+        let held = pair.steps.hold(nth("ask req.rules.set", 0));
+        gate.taps_on("t-1", "p-1", account("host-a", 1)).await;
+        assert_eq!(held.reached().await, 0);
+        gate.becomes("p-1", "done").await;
+        gate.changes("accounts.a", account("host-b", 2)).await;
+        pair.only(1);
+        gate.up.stop_unless(ready(())).await;
+        if same_time {
+            // A start looks at what is left at once.
+            second.stop().await.unwrap();
+            second = pair.start(&gate.fleet, 1, Tuning::default()).await;
+        } else {
+            gate.fleet.clock.advance(Duration::seconds(60));
+        }
+        quiet(&gate.fleet).await;
+        second.stop().await.unwrap();
 
-    let refused = |(_, reply): &(String, Message)| reply.body["value"]["needs"] == "tap";
-    assert!(gate.fleet.bus.replies().iter().any(refused));
-    let name = format!("doc.owner.proposed.{}.p-1", gate.thread);
-    let card = gate.fleet.owner().doc_get(&name).await.unwrap().unwrap();
-    assert!(card.value["since"]["free"].is_null(), "{}", card.value);
+        let bus = &gate.fleet.bus;
+        let mut replies = bus.replies().into_iter();
+        let refused = replies.find(|(_, reply)| reply.body["value"]["needs"] == "tap");
+        let changed = bus.writes().into_iter().rfind(|w| w.name == RULES).unwrap();
+        let at = refused.unwrap().1.accepted_at().unwrap();
+        assert_eq!(at == changed.created, same_time);
+        let name = format!("doc.owner.proposed.{}.p-1", gate.thread);
+        let card = gate.fleet.owner().doc_get(&name).await.unwrap().unwrap();
+        assert!(card.value["since"]["free"].is_null(), "{}", card.value);
+    }
 }
 
 /// What the first wrote down of a roll is known to the second, which hears that it was taken back.

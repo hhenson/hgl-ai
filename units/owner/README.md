@@ -277,7 +277,7 @@ nothing: the page may offer a row, and the owner taps.
   `doc.owner.doing` stays until that question is over, so after a stop the same request goes out again
   and gets the reply from before the change. One that had not gone out by then stays not known.
   A refusal names no revision, so it counts only where the rules are still at the one that was read, or
-  where the hub took it before the change. A card shown again with another value is asked for anew. Where the
+  where the hub took it before the change; at one and the same time it does not. A card shown again with another value is asked for anew. Where the
   key had the value already the answer is `unchanged`, and that needed none.
 - The document does not say whether the row is at once already: that is in `powers`.
 

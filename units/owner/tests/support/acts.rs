@@ -549,7 +549,6 @@ async fn a_stop_does_not_lose_whether_a_rule_needed_its_tap() {
         gate.rules();
         answer.reached().await;
         change.reached().await;
-        gate.fleet.clock.advance(Duration::seconds(1));
         change.open();
         gate.becomes("p-1", "done").await;
         assert!(gate.since("p-1").await["free"].is_null(), "{key}");
