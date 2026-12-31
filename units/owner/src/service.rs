@@ -92,9 +92,9 @@ fn stuck(id: &str, e: &HubError) -> Handled {
     })
 }
 
-/// Go on, every `act_wait_seconds` from `at`, with what another instance of the unit left as it
-/// ended: an input that it had taken off the hub, an act on its way, a count of the cards. Each step
-/// is done once, so it does no harm where that one is still at it.
+/// From `at` on, and again `act_wait_seconds` after each look, go on with what another instance of
+/// the unit left as it ended: an input that it had taken off the hub, an act on its way, a count of the
+/// cards. Each step is done once, so it does no harm where that one is still at it.
 async fn take_over(hub: &dyn Hub, live: &Live, index: &Arc<Index>, work: &Work, mut at: Time) {
     let hub = &Noted { hub, index };
     let clock = hub.clock();
@@ -329,6 +329,13 @@ impl Unit for Owner {
             Err(Error::Refused(why)) => Handled::Refused(why.0),
             Err(Error::Hub(e)) => stuck(&msg.env.id, &e),
         }
+    }
+
+    /// The first reply stays: a request that comes again, here or to another instance, has the one
+    /// that its asker can have read.
+    async fn answer(&self, ctx: &Ctx, msg: &Message, reply: Reply) -> hub::Result<()> {
+        let body = reply.body(&msg.env.id);
+        ctx.hub.answer_if_empty(msg, body).await
     }
 
     async fn request(&self, ctx: &Ctx, msg: &Message) -> Reply {

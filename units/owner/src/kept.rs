@@ -35,14 +35,21 @@ impl Default for Records {
 impl Kept {
     /// The keys written or deleted since `seen`, which is then what the hub has now.
     pub async fn news(&self, hub: &dyn Hub, seen: &mut HeldDocs) -> hub::Result<Vec<String>> {
-        let held = self.held.get_or_try_init(|| hub.doc_hold(self.prefix));
         let key = |name: &String| name.strip_prefix(self.prefix).map(str::to_owned);
-        let now = match held.await?.newest().await {
+        let newest = async {
+            let held = self.held.get_or_try_init(|| hub.doc_hold(self.prefix));
+            held.await?.newest().await
+        };
+        let now = match newest.await {
             Ok(now) => now,
             // One that is no JSON hides what else was written, so each is read again.
             Err(HubError::Invalid(why)) => {
                 tracing::warn!(%why, "every document under {} is read again", self.prefix);
-                let names = hub.doc_keys(self.prefix).await?;
+                let mut names = hub.doc_keys(self.prefix).await?;
+                // One that is gone is not listed.
+                names.extend(seen.keys().cloned());
+                names.sort_unstable();
+                names.dedup();
                 return Ok(names.iter().filter_map(key).collect());
             }
             Err(e) => return Err(e),
@@ -53,5 +60,34 @@ impl Kept {
         let news = new.chain(gone).filter_map(key).collect();
         *seen = now;
         Ok(news)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use hgl_ai_kit::hub::memory::MemoryHub;
+    use serde_json::json;
+
+    use super::*;
+    use crate::dry::Dry;
+
+    /// A dry run holds no copy, so there it is as where one document is no JSON.
+    #[tokio::test]
+    async fn one_that_is_gone_is_news_also_where_another_cannot_be_read() {
+        let (bus, _) = MemoryHub::scripted();
+        let hub = bus.connect("owner");
+        let name = |id: &str| format!("{THREAD}{id}");
+        let gone = hub.doc_create(&name("c-1"), json!({})).await.unwrap();
+        hub.doc_create(&name("c-2"), json!({})).await.unwrap();
+        let mut seen = HeldDocs::default();
+        let news = Records::default().threads.news(&hub, &mut seen).await;
+        assert_eq!(news.unwrap(), ["c-1", "c-2"]);
+
+        hub.doc_delete(&name("c-1"), gone).await.unwrap();
+        hub.doc_create(&name("c-3"), json!({})).await.unwrap();
+        let dry = Dry::new(&hub);
+        let news = Records::default().threads.news(&dry, &mut seen).await;
+        assert_eq!(news.unwrap(), ["c-1", "c-2", "c-3"]);
+        assert_eq!(seen.len(), 2);
     }
 }

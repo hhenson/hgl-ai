@@ -28,7 +28,7 @@ use crate::{
     model::{Act, Leave, ProposalState, Thread, check_id, decision_id},
     schema,
     settings::Live,
-    store::{self, Error, RULES, Result, written},
+    store::{self, Error, RULES, Result, THREAD, written},
 };
 
 const ACTS: &str = "doc.owner.acts";
@@ -295,6 +295,8 @@ struct Cards {
     moves: Vec<Move>,
     /// The rules and the rolls that the owner let through, whose events are listened to.
     tracked: Vec<Proposed>,
+    /// The highest revision of what they were read from.
+    newest: u64,
 }
 
 /// The issue of a write of the priority, and whether it sets it.
@@ -597,7 +599,9 @@ impl Acts {
         Ok(())
     }
 
-    /// Write the document where it says something else.
+    /// Write the document where it says something else, or is older than what was counted: then an
+    /// older count that another instance still holds is not written over it, though the figures are
+    /// the same.
     async fn count(&self, hub: &dyn Hub, live: &Live) -> Result<()> {
         loop {
             // It is read before the cards are: where another instance has counted since, and
@@ -605,9 +609,13 @@ impl Acts {
             let there = hub.doc_get(ACTS).await?;
             self.catch_up(hub).await?;
             let most = live.refresh().acts_cards as usize;
-            let value = measure(&self.held().threads, most);
+            let (value, newest) = {
+                let threads = &self.held().threads;
+                let newest = threads.values().map(|t| t.newest).max();
+                (measure(threads, most), newest.unwrap_or_default())
+            };
             let done = match there {
-                Some(doc) if doc.value == value => return Ok(()),
+                Some(doc) if doc.value == value && doc.revision.0 > newest => return Ok(()),
                 Some(doc) => hub.doc_update(ACTS, value, doc.revision).await,
                 None => hub.doc_create(ACTS, value).await,
             };
@@ -661,17 +669,23 @@ async fn cards(hub: &dyn Hub, id: &str) -> Result<Cards> {
         return Ok(Cards::default());
     }
     let mut all = Vec::new();
+    let mut newest = 0;
     for name in names {
-        let Some(s) = store::read::<Proposed>(hub, &name).await? else {
+        let Some(doc) = hub.doc_get(&name).await? else {
             continue;
         };
+        newest = newest.max(doc.revision.0);
+        let s: Proposed = store::decode(doc)?;
         // It is written once, so its revision is its place among all ends.
         let ended = hub.doc_get(&gate::ended_name(id, &s.proposal.id)).await?;
         all.push((s, ended.map_or(0, |doc| doc.revision.0)));
     }
     // After them: a proposal that the record drops meanwhile touches the thread again.
+    let record = hub.doc_get(&format!("{THREAD}{id}")).await?;
+    let newest = newest.max(record.map_or(newest, |doc| doc.revision.0));
     let thread = store::show_full(hub, id).await?;
-    Ok(thread.map_or_else(Cards::default, |t| Cards::of(&t, &all)))
+    let cards = thread.map_or_else(Cards::default, |t| Cards::of(&t, &all));
+    Ok(Cards { newest, ..cards })
 }
 
 #[cfg(test)]

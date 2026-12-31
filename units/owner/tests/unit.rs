@@ -37,6 +37,8 @@ mod rules;
 mod search;
 #[path = "support/since.rs"]
 mod since;
+#[path = "support/twin.rs"]
+mod twin;
 #[path = "support/ways.rs"]
 mod ways;
 
@@ -407,43 +409,59 @@ async fn an_answer_is_recorded_once_and_reaches_its_seat() {
     assert!(fleet.pending().await.is_empty());
 }
 
+/// The writes of an answer before which the hub can go away once it is taken, each after so many of
+/// that name since the question was asked.
+fn unfinished() -> [(String, usize); 4] {
+    let thread = format!("doc.owner.thread.{Q}");
+    [
+        // Counted from here: the question's record is the thread's first write.
+        (thread.clone(), 1),
+        ("evt.owner.answer".into(), 0),
+        // The event's place, on the record.
+        (thread, 2),
+        // The input goes once it is done.
+        ("doc.owner.pending.r-1".into(), 1),
+    ]
+}
+
+/// The unit has the question [`Q`], and the hub goes away before the write `name` after `after`.
+async fn cut_at(name: &str, after: usize) -> (Fleet, Running) {
+    let fleet = Fleet::new().await;
+    fleet.bus.cut(name, after);
+    let mut up = fleet.start().await;
+    fleet.question(&mut up).await;
+    (fleet, up)
+}
+
+/// The answer `r-1` is finished, and each step was done once.
+async fn answered_once(fleet: &Fleet, case: &str) {
+    fleet.notes(1).await;
+    assert_eq!(fleet.thread(Q).await["state"], "answered", "{case}");
+    assert_eq!(fleet.texts(Q).await.len(), 1, "{case}");
+    assert_eq!(fleet.events().len(), 1, "{case}");
+    assert!(fleet.pending().await.is_empty(), "{case}");
+    assert_eq!(fleet.sent("note.").len(), 1, "{case}");
+}
+
 /// The hub goes away before each write of an answer in turn: the unit finishes it at the
 /// next message, and each step is done once.
 #[tokio::test]
 async fn a_lost_hub_leaves_no_answer_half_done() {
-    let pending = "doc.owner.pending.r-1";
-    let thread = format!("doc.owner.thread.{Q}");
-    let cuts = [
-        (thread.as_str(), 1, State::Accepted),
-        ("evt.owner.answer", 0, State::Accepted),
-        // The event's place, on the record.
-        (thread.as_str(), 2, State::Accepted),
-        (pending, 1, State::Accepted),
-        (pending, 0, State::Refused),
-    ];
-    for (name, after, state) in cuts {
-        let fleet = Fleet::new().await;
-        // Counted from here: the question's record is the thread's first write.
-        fleet.bus.cut(name, after);
-        let mut up = fleet.start().await;
-        fleet.question(&mut up).await;
+    for (name, after) in unfinished() {
+        let (fleet, up) = cut_at(&name, after).await;
         let reply = fleet.owner_says("console", "r-1", accept(Q)).await;
-        assert_eq!(reply.state, state, "{name} {after}: {reply:?}");
-        if state == State::Refused {
-            assert!(refusal(&reply).contains("ask again under the same id"));
-            assert!(fleet.events().is_empty());
-            continue;
-        }
+        assert_eq!(reply.state, State::Accepted, "{name} {after}: {reply:?}");
         let (level, detail) = fleet.check("h-1", "inputs").await;
         assert_eq!(level, Level::Ok, "{name} {after}: {detail}");
         fleet.notes(1).await;
-        assert_eq!(fleet.thread(Q).await["state"], "answered");
-        assert_eq!(fleet.texts(Q).await.len(), 1, "{name} {after}");
-        assert_eq!(fleet.events().len(), 1, "{name} {after}");
-        assert!(fleet.pending().await.is_empty(), "{name} {after}");
         up.stop().await.unwrap();
-        assert_eq!(fleet.sent("note.").len(), 1, "{name} {after}");
+        answered_once(&fleet, &name).await;
     }
+    // Nothing of it is there yet.
+    let (fleet, _up) = cut_at("doc.owner.pending.r-1", 0).await;
+    let reply = fleet.owner_says("console", "r-1", accept(Q)).await;
+    assert!(refusal(&reply).contains("ask again under the same id"));
+    assert!(fleet.events().is_empty());
 }
 
 /// The process ends with an answer between its steps, or its event not yet a note.

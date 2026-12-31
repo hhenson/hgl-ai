@@ -37,7 +37,7 @@ recorded on it once, and its seat gets the answer as a note. Conversations too.
    no end: the note's next one counts. The first end that is recorded stays.
 
 Where the hub is lost between 2 and 4, the reply is `accepted` and the unit goes on at its next
-message, request, health check or start, or after `act_wait_seconds`. The health check `inputs` names
+message, request, health check or start, or as it looks for what is left (below). The health check `inputs` names
 what is not finished.
 
 - A question's notes go to the seat that asked. A conversation's go to the seat that the owner
@@ -60,22 +60,27 @@ what is not finished.
 ## Two instances at once
 
 While one instance is exchanged for the next, both run (hgl-ai#7297). The hub gives each event and
-request to one of them, and again to the other where the first ends in the middle.
+request to one of them, and again to the other where the first ends in the middle. The next event
+comes to either only once the one before is settled.
 
 - **Each has one result,** whichever instance has it: one record, one event, one note, one act.
   Every step has an id made from the first message's, or is written by revision, so a step that both
-  do is done once.
+  do is done once. The first reply to a request stays, also where the request is given again.
 - **What is held in memory follows the hub** (`src/kept.rs`), not this instance's own writes: the
   texts that a search reads, and the cards that are counted. Of two counts the older one is not
-  written over the newer.
+  written over the newer: `doc.owner.acts` is written anew also where only the records under it are
+  newer.
 - **What the hub no longer has to give** is an input that was answered `accepted`, an act on its way,
-  or a count. Each instance looks for these every `act_wait_seconds` and goes on with them. So after
-  a stop such a one waits that long at most.
+  or a count. Each instance looks for these, and goes on with them; it looks again `act_wait_seconds`
+  after it is through. How long one takes to finish depends on the hub and on the units asked. Only the
+  question whether a tapped rule needed its tap is not asked again; then the row is not offered.
 - **For that time** a health check can name, in `inputs` or `proposals`, what the other instance is
   at. A search that goes on (`next`) and comes to the other instance is refused, as after a restart,
   and begins anew.
-- `tests/support/pair.rs` holds the first instance before each write of each kind of event and
-  request. There it ends, or the second does the same work and the first then goes on.
+- `tests/support/pair.rs` holds one instance before each write of each kind of event and request
+  (documents and their deletion, events, notes, requests and the reply) and before it acknowledges.
+  There it ends, or the other does the same work and it then goes on. The outcome documents must have
+  the same values in the same order as with one instance.
 
 ## The question of a release
 
@@ -593,7 +598,7 @@ shows the values in force.
 | `find_slow_ms` | 500 | 1 to 60000 | The health check `search` warns from here; it gives the slowest search since the last check |
 | `since_lines` | 20 | 1 to 500 | The lines of `thread since`, where it names no `--limit`; it says how many more there are |
 | `days_again_seconds` | 30 | 1 to 3600 | Until the lines of the day are followed again, where the hub ended that |
-| `act_wait_seconds` | 60 | 5 to 3600 | The wait for the reply to an act's request, and until it is asked again; how often an instance looks for what another left |
+| `act_wait_seconds` | 60 | 5 to 3600 | The wait for the reply to an act's request, and until it is asked again; the wait between two looks for what another instance left |
 | `touch_seconds` | 60 | 5 to 600 | The age that a touch of the passkey can have, for a change of `powers` |
 | `acts_cards` | 20 | 1 to 500 | The last cards of an act that `doc.owner.acts` counts, and that are enough for an offer; a change shows with the next write of a thread |
 

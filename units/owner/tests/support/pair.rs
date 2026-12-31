@@ -6,12 +6,14 @@ use std::future::ready;
 use futures::StreamExt as _;
 use hgl_ai_kit::{
     clock::utc_stamp,
-    hub::memory::{Ev, Stored},
+    hub::memory::{self, Ev, Stored},
 };
+use tokio::sync::watch;
 
 use super::{
     gate::{Gate, commit, decision, deploy, filed, land, of, queued, rolled, task},
     rules::set,
+    twin::{Step, Steps, Stopped, Twin},
     *,
 };
 
@@ -25,6 +27,9 @@ enum Comes {
     Message,
     Start,
     Decide,
+    Correct,
+    Strike,
+    Record,
     Close,
     NoteEnded,
     RuleChanged,
@@ -33,6 +38,7 @@ enum Comes {
     ProposedDecision,
     TapTask,
     TapRule,
+    Decline,
     Button,
     Landed,
     NotLanded,
@@ -42,27 +48,96 @@ enum Comes {
     Override,
 }
 
-/// What becomes of the first instance, held in the middle of its work.
+/// What becomes of the one that is held in the middle of its work.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Then {
-    /// It ends there, and the hub gives what it had to the second.
+    /// It ends there, and the hub gives what it had to the other.
     Ends,
-    /// It is late: the second is given the same, does all of it, and then the first goes on.
+    /// It is late: the other is given the same, does all of it, and then this one goes on.
     IsLate,
 }
 
-/// Where the first instance is held.
+/// Where one of the two is held.
 #[derive(Clone, Debug)]
-enum Held {
-    /// Before a write of the unit's: at this point of the hub, passed so often before.
-    Before(String, usize),
+enum At {
+    /// Before this write, of which so many were begun before.
+    Step(String, usize),
     /// With all done, before the hub knows that.
     Acknowledges,
+}
+
+/// One that is held.
+enum Point {
+    Step(Stopped),
+    Acknowledges(memory::Gate),
+}
+
+impl Point {
+    /// Which of the two it is.
+    async fn reached(&self) -> usize {
+        match self {
+            Self::Step(step) => step.reached().await,
+            Self::Acknowledges(gate) => {
+                gate.reached().await;
+                0
+            }
+        }
+    }
+
+    fn open(&self) {
+        match self {
+            Self::Step(step) => step.open(),
+            Self::Acknowledges(gate) => gate.open(),
+        }
+    }
+}
+
+/// The two instances.
+struct Pair {
+    steps: Steps,
+    hears: [Arc<watch::Sender<bool>>; 2],
+}
+
+impl Pair {
+    fn new() -> Self {
+        let hears = [(); 2].map(|()| Arc::new(watch::Sender::new(true)));
+        let steps = Steps::default();
+        Self { steps, hears }
+    }
+
+    async fn start(&self, fleet: &Fleet, by: usize, tuning: Tuning) -> Running {
+        let twin = Twin {
+            hub: fleet.bus.connect("owner"),
+            steps: self.steps.clone(),
+            by,
+            hears: self.hears[by].clone(),
+        };
+        let live = Arc::new(Live::fixed(tuning));
+        service::start(Arc::new(twin), live).await.unwrap()
+    }
+
+    /// What comes from here on is given to this one of the two.
+    fn only(&self, by: usize) {
+        self.hears[1 - by].send_replace(false);
+        self.hears[by].send_replace(true);
+    }
+}
+
+/// The write `name` after so many of them.
+fn nth(name: &str, mut passed: usize) -> impl FnMut(&Step) -> bool + Send + Sync + use<> {
+    let name = name.to_owned();
+    move |step| {
+        let is = step.name == name;
+        let now = is && passed == 0;
+        passed -= usize::from(is && !now);
+        now
+    }
 }
 
 /// A unit that runs, and what comes to it next.
 struct Scene {
     gate: Gate,
+    pair: Pair,
     by: &'static str,
     draft: Draft,
 }
@@ -86,10 +161,10 @@ impl Scene {
             gate.fleet.question(&mut gate.up).await;
         }
         match comes {
-            Decide => {
+            Decide | Correct | Strike => {
                 gate.fleet.decides("r-2", decide(&c, "Weekly.")).await;
             }
-            TapTask => drop(gate.proposes(task("p-1")).await),
+            TapTask | Decline => drop(gate.proposes(task("p-1")).await),
             TapRule => drop(gate.proposes(set("p-1", "tasks_in_hand", json!(8))).await),
             Landed | NotLanded => {
                 gate.head(&old).await;
@@ -107,6 +182,11 @@ impl Scene {
         }
         // Nothing of what was before is still under way.
         gate.fleet.check("h-0", "inputs").await;
+        gate.up.stop().await.unwrap();
+        let pair = Pair::new();
+        gate.up = pair.start(&gate.fleet, 0, Tuning::default()).await;
+        let decided = gate.fleet.thread(&c).await["decisions"][0]["id"].clone();
+        let decided = decided.as_str().unwrap_or_default();
 
         let on = |thread: &str| About {
             ask: Some(thread.into()),
@@ -153,10 +233,16 @@ impl Scene {
             Message => owner(say(&c, "And now?")),
             Start => owner(start("The release cadence")),
             Decide => {
-                let first = gate.fleet.thread(&c).await["decisions"][0]["id"].clone();
                 let mut next = decide(&c, "Every two weeks.");
-                next["replaces"] = json!({ "thread": c, "id": first });
+                next["replaces"] = json!({ "thread": c, "id": decided });
                 owner(next)
+            }
+            Correct => owner(correct(&c, decided, json!({ "line": "Every month." }))),
+            Strike => owner(strike(&c, decided)),
+            Record => {
+                let body = json!({ "type": "record", "day": "2026-12-18", "of": "owner",
+                    "body": "Both builds passed.", "user": "owner", "relayed": true });
+                ("operator", Draft::new("req.owner.answer", body))
             }
             Close => owner(json!({ "id": c, "type": "close", "user": "github:owner-login" })),
             NoteEnded => {
@@ -179,6 +265,10 @@ impl Scene {
                     tap["shown"] = json!(6);
                 }
                 ("console", page(tap))
+            }
+            Decline => {
+                let no = json!({ "type": "decline", "id": c, "proposal": "p-1" });
+                ("console", page(no))
             }
             Button => {
                 let request = task("")["request"].clone();
@@ -225,6 +315,7 @@ impl Scene {
         };
         Self {
             gate,
+            pair,
             by,
             draft: draft.id("x-1"),
         }
@@ -266,6 +357,7 @@ fn bare(value: &Value) -> Value {
     match value {
         Value::Object(fields) => {
             let moves = [
+                "after",
                 "at",
                 "ended_at",
                 "updated_at",
@@ -282,13 +374,48 @@ fn bare(value: &Value) -> Value {
     }
 }
 
-/// All that the unit has said and recorded: each event and note as often as it is there, each
-/// request to another unit by its id, and each thread.
+/// What each instance says of itself, and the count of the cards, which is a task of its own and has
+/// its own tests below.
+fn beside(name: &str) -> bool {
+    let itself = name == "evt.owner.up" || name.starts_with("doc.owner.alive.");
+    itself || name == "doc.owner.acts"
+}
+
+/// Ends the id of the question whether a rule needs its tap. It is asked beside the act, for the
+/// count alone, and no other asks it where the one that did ends first. Then it is not known, and
+/// the act is not offered.
+const UNTAPPED: &str = "-untapped";
+
+/// What each value has that the one before had not, in the order of their text.
+fn changes(values: &[Value]) -> Vec<Value> {
+    let fields = |value: &Value| {
+        let mut fields = value.as_object().unwrap().clone();
+        let since = fields.remove("since").unwrap_or_else(|| json!({}));
+        fields.extend(since.as_object().unwrap().clone());
+        fields
+    };
+    let mut before = serde_json::Map::new();
+    let mut all = Vec::new();
+    for value in values {
+        let now = fields(value);
+        let mut new = now.clone();
+        new.retain(|field, value| before.get(field) != Some(value));
+        before = now;
+        // [`UNTAPPED`]
+        if new.keys().ne(["free"]) {
+            all.push(new.into());
+        }
+    }
+    all.sort_by_key(Value::to_string);
+    all
+}
+
+/// All that the unit has said and recorded: each event, note and reply as often as it is there,
+/// each request to another unit by its id, and each value that a document had, in order.
 fn results(bus: &MemoryHub) -> Vec<(String, Value)> {
     let mut all = Vec::new();
     for m in bus.stored() {
-        // Each start of the unit says that it is up.
-        if m.by.as_deref() != Some("owner") || m.subject == "evt.owner.up" {
+        if m.by.as_deref() != Some("owner") || beside(&m.subject) {
             continue;
         }
         let v: Value = serde_json::from_slice(&m.bytes).unwrap();
@@ -297,6 +424,9 @@ fn results(bus: &MemoryHub) -> Vec<(String, Value)> {
             "evt.owner.override" => &v["body"]["request"],
             _ => &v["env"]["id"],
         };
+        if id.as_str().is_some_and(|id| id.ends_with(UNTAPPED)) {
+            continue;
+        }
         let said = json!({ "id": id, "about": v["env"]["about"],
             "body": bare(&v["body"]) });
         let said = (m.subject.clone(), said);
@@ -305,29 +435,52 @@ fn results(bus: &MemoryHub) -> Vec<(String, Value)> {
             all.push(said);
         }
     }
-    let mut threads = std::collections::BTreeMap::new();
-    for w in bus.writes() {
-        if w.name.starts_with("doc.owner.thread.") {
-            threads.insert(w.name, bare(&w.value));
+    for (_, reply) in bus.replies() {
+        if reply.body["id"] == "x-1" {
+            let mut body = bare(&reply.body);
+            // The one that answers can find the work done.
+            body.as_object_mut().unwrap().remove("repeated");
+            all.push(("reply".into(), body));
         }
     }
-    all.extend(threads);
+    let mut docs = std::collections::BTreeMap::<String, Vec<Value>>::new();
+    for w in bus.writes() {
+        // Of an input and an act on its way, which go once they are done, [`quiet`] sees the end.
+        // A claim is the kit's, with an id of its own.
+        let way = ["pending.", "doing.", "request-claim.", "override-claim."];
+        let outcome = (w.name.strip_prefix("doc.owner."))
+            .is_some_and(|name| !way.iter().any(|on| name.starts_with(on)));
+        if outcome && !beside(&w.name) {
+            docs.entry(w.name).or_default().push(bare(&w.value));
+        }
+    }
+    for (name, mut values) in docs {
+        // Whether a rule needs its tap and when it was set are written by two tasks, in no order.
+        if name.starts_with("doc.owner.proposed.") {
+            values = changes(&values);
+        }
+        all.push((name, values.into()));
+    }
     all.sort_by_key(|(name, v)| (name.clone(), v.to_string()));
     all
+}
+
+/// What came and the unit's own events, as long as the hub has them to give.
+fn unsettled(bus: &MemoryHub) -> Vec<Place> {
+    let mut all = bus.stored();
+    all.retain(|m| {
+        let own = ["evt.owner.answer", "evt.owner.said"].contains(&m.subject.as_str());
+        let v: Value = serde_json::from_slice(&m.bytes).unwrap();
+        let mut done = bus.events(&m.place).into_iter();
+        (own || v["env"]["id"] == "x-1") && !done.any(|e| matches!(e, Ev::Ack | Ev::Term))
+    });
+    all.into_iter().map(|m| m.place).collect()
 }
 
 /// Once nothing is under way: what came and the unit's own events are settled, and no input or act
 /// is left.
 async fn quiet(fleet: &Fleet) {
-    let settled = |h: &MemoryHub| {
-        h.stored().iter().all(|m| {
-            let own = ["evt.owner.answer", "evt.owner.said"].contains(&m.subject.as_str());
-            let v: Value = serde_json::from_slice(&m.bytes).unwrap();
-            let done = h.events(&m.place);
-            !own && v["env"]["id"] != "x-1" || done.iter().any(|e| matches!(e, Ev::Ack | Ev::Term))
-        })
-    };
-    fleet.bus.until(settled).await;
+    fleet.bus.until(|h| unsettled(h).is_empty()).await;
     let hub = fleet.owner();
     for left in ["doc.owner.pending.", "doc.owner.doing."] {
         let mut writes = hub.doc_watch_all(left).await.unwrap();
@@ -337,32 +490,29 @@ async fn quiet(fleet: &Fleet) {
     }
 }
 
-/// What one instance alone makes of it, and where a first of two can be held.
-async fn alone(comes: Comes) -> (Vec<(String, Value)>, Vec<Held>) {
+/// What one instance alone makes of it, and where one of two can be held.
+async fn alone(comes: Comes) -> (Vec<(String, Value)>, Vec<At>) {
     let scene = Scene::of(comes).await;
     let bus = scene.gate.fleet.bus.clone();
-    let before = bus.writes().len();
+    let before = scene.pair.steps.all().len();
     let (_, asker) = scene.comes().await;
     if let Some(asker) = asker {
         assert_eq!(asker.await.unwrap().state, State::Done, "{comes:?}");
     }
     quiet(&scene.gate.fleet).await;
     scene.gate.up.stop().await.unwrap();
-    let writes: Vec<_> = bus.writes().into_iter().map(|w| w.name).collect();
-    let point = |n: usize| match writes[..n].contains(&writes[n]) {
-        true => format!("put:{}", writes[n]),
-        false => format!("create:{}", writes[n]),
+    let mut points: Vec<_> = scene.pair.steps.all().split_off(before);
+    points.retain(|step| !beside(step.name.split_once(' ').unwrap().1));
+    let passed = |n: usize| {
+        let same = |step: &&Step| step.name == points[n].name;
+        points[..n].iter().filter(same).count()
     };
-    // The count of the cards is a task of its own.
-    let own = |n: &usize| writes[*n].starts_with("doc.owner.") && writes[*n] != "doc.owner.acts";
-    let points: Vec<_> = (before..writes.len()).filter(own).map(point).collect();
-    let passed = |n: usize| points[..n].iter().filter(|p| **p == points[n]).count();
-    let held = (0..points.len()).map(|n| Held::Before(points[n].clone(), passed(n)));
-    (results(&bus), held.chain([Held::Acknowledges]).collect())
+    let at = (0..points.len()).map(|n| At::Step(points[n].name.clone(), passed(n)));
+    (results(&bus), at.chain([At::Acknowledges]).collect())
 }
 
-/// The first of two instances is held there, with the second up since before the first write.
-async fn both(comes: Comes, all: &[Held], held: usize, then: Then, want: &[(String, Value)]) {
+/// One of two instances is held there, with both up since before the first write.
+async fn both(comes: Comes, all: &[At], held: usize, then: Then, want: &[(String, Value)]) {
     let case = format!("{comes:?}, {:?}, {then:?}", all[held]);
     let scene = Scene::of(comes).await;
     let fleet = &scene.gate.fleet;
@@ -375,14 +525,9 @@ async fn both(comes: Comes, all: &[Held], held: usize, then: Then, want: &[(Stri
         .filter(|m| m.place.stream == stream)
         .map(|m| m.place.seq);
     let own = Place::new(stream, last.max().unwrap_or_default() + 1);
-    let hold = |held: &Held| match held {
-        Held::Before(point, passed) => {
-            for _ in 0..*passed {
-                fleet.bus.gate(point).open();
-            }
-            fleet.bus.gate(point)
-        }
-        Held::Acknowledges => fleet.bus.gate(&format!("ack:{own}")),
+    let hold = |at: &At| match at {
+        At::Step(name, passed) => Point::Step(scene.pair.steps.hold(nth(name, *passed))),
+        At::Acknowledges => Point::Acknowledges(fleet.bus.gate(&format!("ack:{own}"))),
     };
     // The first has it, and has written nothing yet, as the second comes up.
     let begins = hold(&all[0]);
@@ -390,7 +535,7 @@ async fn both(comes: Comes, all: &[Held], held: usize, then: Then, want: &[(Stri
     let (place, asker) = scene.comes().await;
     assert_eq!(place, own, "{case}");
     begins.reached().await;
-    let second = fleet.start().await;
+    let second = scene.pair.start(fleet, 1, Tuning::default()).await;
     let gate = match gate {
         Some(gate) => {
             begins.open();
@@ -398,37 +543,42 @@ async fn both(comes: Comes, all: &[Held], held: usize, then: Then, want: &[(Stri
         }
         None => begins,
     };
-    gate.reached().await;
-    let first = match then {
+    // The second can have an event that came of it, and be the one that is held.
+    let by = gate.reached().await;
+    let mut two = [Some(scene.gate.up), Some(second)];
+    match then {
         Then::Ends => {
-            assert!(
-                scene.gate.up.stop_unless(ready(())).await.is_none(),
-                "{case}"
-            );
-            // The second can have an event that came of it, and be the one that is held.
-            gate.open();
-            None
+            two[by].take().unwrap().stop_unless(ready(())).await;
         }
         Then::IsLate => {
-            fleet.bus.redeliver(&place);
-            Some(scene.gate.up)
+            for place in unsettled(&fleet.bus) {
+                fleet.bus.redeliver(&place);
+            }
         }
-    };
-    // Nothing tells the second of what the hub no longer has to give.
+    }
+    // Nothing tells the other of what the hub no longer has to give.
     fleet.clock.advance(Duration::seconds(60));
-    if first.is_some() {
+    if then == Then::IsLate {
         quiet(fleet).await;
         gate.open();
+        if let Point::Step(step) = &gate {
+            step.over().await;
+        }
     }
     if let Some(asker) = asker {
         assert_eq!(asker.await.unwrap().state, State::Done, "{case}");
     }
     quiet(fleet).await;
-    if let Some(first) = first {
-        first.stop().await.unwrap();
+    for up in two.into_iter().flatten() {
+        up.stop().await.unwrap();
     }
-    second.stop().await.unwrap();
-    assert_eq!(results(&fleet.bus), want, "{case}");
+    let got = results(&fleet.bus);
+    let less = want.iter().filter(|one| !got.contains(one));
+    let more = got.iter().filter(|one| !want.contains(one));
+    let less: Vec<_> = less.map(|one| format!("- {one:?}")).collect();
+    let more: Vec<_> = more.map(|one| format!("+ {one:?}")).collect();
+    let differs = [less, more].concat().join("\n");
+    assert!(got == want, "{case}:\n{differs}");
 }
 
 async fn one_result(comes: Comes) {
@@ -457,6 +607,9 @@ once! {
     a_message_goes_out_once: Message,
     a_conversation_starts_once: Start,
     a_decision_is_told_once: Decide,
+    a_correction_is_told_once: Correct,
+    a_strike_is_told_once: Strike,
+    words_of_the_terminal_are_recorded_once: Record,
     a_conversation_closes_once: Close,
     the_end_of_a_note_is_recorded_once: NoteEnded,
     a_change_of_the_rules_is_recorded_once: RuleChanged,
@@ -465,6 +618,7 @@ once! {
     a_proposed_decision_is_told_once: ProposedDecision,
     a_tap_files_one_task: TapTask,
     a_tap_sets_a_rule_once: TapRule,
+    a_card_is_declined_once: Decline,
     a_button_files_one_task: Button,
     a_landing_ends_once: Landed,
     a_refused_landing_ends_once: NotLanded,
@@ -474,24 +628,26 @@ once! {
     an_override_closes_once: Override,
 }
 
-/// Another instance takes the owner's words from the page, and does nothing after that.
-async fn another_takes(fleet: &Fleet, id: &str, body: Value) {
-    let env = json!({ "id": id, "kind": "req.owner.answer", "v": 2, "sender": "console",
-        "time": utc_stamp(fleet.clock.now()) });
-    let msg = json!({ "env": env, "body": body }).to_string();
-    let msg = Message::decode(msg.as_bytes(), Place::new("REQ", 1)).unwrap();
-    let limits = Live::default().refresh().limits();
-    let taken = store::take(fleet.owner().as_ref(), &msg, &limits, None).await;
-    assert!(matches!(taken, Ok(store::Outcome::Taken(_))), "{taken:?}");
+/// Two instances over the unit of `gate`, whose own one ends.
+async fn two(gate: &mut Gate, tuning: Tuning) -> (Pair, Running) {
+    let pair = Pair::new();
+    pair.only(0);
+    let first = pair.start(&gate.fleet, 0, tuning).await;
+    let second = pair.start(&gate.fleet, 1, tuning).await;
+    let own = std::mem::replace(&mut gate.up, first);
+    own.stop().await.unwrap();
+    (pair, second)
 }
 
 /// A search finds what another instance recorded, in a thread that is there and in a new one.
 #[tokio::test]
 async fn a_search_finds_the_words_that_the_other_took() {
-    let gate = Gate::new().await;
-    let fleet = &gate.fleet;
+    let mut gate = Gate::new().await;
+    let (pair, second) = two(&mut gate, Tuning::default()).await;
+    let (fleet, pair) = (&gate.fleet, &pair);
     let c = gate.thread.clone();
     let finds = |id: &'static str, words: &'static str| async move {
+        pair.only(0);
         let body = json!({ "words": words });
         let reply = fleet.request("console", "req.owner.find", id, body).await;
         let value = reply.value.unwrap();
@@ -500,72 +656,139 @@ async fn a_search_finds_the_words_that_the_other_took() {
             .collect::<Vec<_>>()
     };
     assert!(finds("f-1", "heliotrope").await.is_empty());
-    another_takes(fleet, "r-2", say(&c, "Heliotrope, please.")).await;
+    pair.only(1);
+    fleet.said("r-2", say(&c, "Heliotrope, please.")).await;
     assert_eq!(finds("f-2", "heliotrope").await, [c.as_str()]);
-    another_takes(fleet, "r-3", start("Vermilion")).await;
-    assert_eq!(finds("f-3", "vermilion").await.len(), 1);
+    pair.only(1);
+    let new = fleet.said("r-3", start("Vermilion")).await;
+    assert_eq!(finds("f-3", "vermilion").await, [new]);
+    second.stop().await.unwrap();
 }
 
-/// The cards that another instance took are counted, also where it ended before it did that.
+const COUNT: &str = "put doc.owner.acts";
+
+/// What each count said that the hub took: the cards declined, and those taken.
+fn counts(bus: &MemoryHub) -> Vec<(u64, u64)> {
+    let mut all = bus.writes();
+    all.retain(|w| w.name == "doc.owner.acts" && w.value["rows"][0].is_object());
+    let row = |w: &memory::Write| w.value["rows"][0].clone();
+    let n = |v: &Value| v.as_u64().unwrap();
+    all.iter()
+        .map(row)
+        .map(|row| (n(&row["declined"]), n(&row["unchanged"])))
+        .collect()
+}
+
+/// The cards that another instance took are counted, though it ended before it did that.
 #[tokio::test]
 async fn the_cards_that_the_other_took_are_counted() {
     let mut gate = Gate::new().await;
     for id in ["p-1", "p-2"] {
         gate.proposes(task(id)).await;
     }
-    let no = |id: &str| json!({ "type": "decline", "id": gate.thread, "proposal": id });
-    let declined = |n: u64| {
-        move |h: &MemoryHub| {
-            let last = h.writes().into_iter().rfind(|w| w.name == "doc.owner.acts");
-            last.is_some_and(|w| w.value["rows"][0]["declined"] == n)
-        }
-    };
-    another_takes(&gate.fleet, "t-1", no("p-1")).await;
-    gate.fleet.clock.advance(Duration::seconds(60));
-    gate.fleet.bus.until(declined(1)).await;
-    another_takes(&gate.fleet, "t-2", no("p-2")).await;
-    gate.fleet.clock.advance(Duration::seconds(60));
-    gate.fleet.bus.until(declined(2)).await;
+    let (pair, mut second) = two(&mut gate, Tuning::default()).await;
+    let no = json!({ "session": "ses-1" });
+    for (n, id) in [(1, "p-1"), (2, "p-2")] {
+        pair.only(1);
+        let held = pair.steps.hold(|step| step.name == COUNT);
+        gate.taps("console", &format!("t-{n}"), "decline", id, no.clone())
+            .await;
+        assert_eq!(held.reached().await, 1);
+        second.stop_unless(ready(())).await;
+        gate.fleet.clock.advance(Duration::seconds(60));
+        let last = (n, 0);
+        let counted = |h: &MemoryHub| counts(h).last() == Some(&last);
+        gate.fleet.bus.until(counted).await;
+        second = pair.start(&gate.fleet, 1, Tuning::default()).await;
+    }
+    second.stop().await.unwrap();
 }
 
-/// Two count at once: the one that read the cards first does not write over the later count.
+/// Two count at once: the one that read the cards first does not write over the later count, also
+/// where that one found what the document says already.
 #[tokio::test]
 async fn an_older_count_is_not_written_over_a_newer_one() {
-    let mut gate = Gate::new().await;
-    for id in ["p-1", "p-2"] {
-        gate.proposes(task(id)).await;
-    }
     let no = json!({ "session": "ses-1" });
-    // One has counted one card, and is held before it writes that.
-    let held = gate.fleet.bus.gate("put:doc.owner.acts");
-    gate.taps("console", "t-1", "decline", "p-1", no).await;
-    held.reached().await;
-    let second = gate.fleet.start().await;
-    let body = json!({ "type": "decline", "id": gate.thread, "proposal": "p-2" });
-    another_takes(&gate.fleet, "t-2", body).await;
-    gate.fleet.clock.advance(Duration::seconds(60));
-    let counts = |h: &MemoryHub| {
-        let all = h
-            .writes()
-            .into_iter()
-            .filter(|w| w.name == "doc.owner.acts");
-        all.map(|w| w.value["rows"][0]["declined"].as_u64())
-            .collect::<Vec<_>>()
+    for (cards, last) in [(20, (2, 1)), (1, (1, 0))] {
+        let mut gate = Gate::new().await;
+        gate.forge(filed);
+        for id in ["p-1", "p-2", "p-3"] {
+            gate.proposes(task(id)).await;
+        }
+        let tuning = Tuning {
+            acts_cards: cards,
+            ..Tuning::default()
+        };
+        let (pair, second) = two(&mut gate, tuning).await;
+        let bus = gate.fleet.bus.clone();
+        gate.taps("console", "t-1", "decline", "p-1", no.clone())
+            .await;
+        bus.until(|h| counts(h).last() == Some(&(1, 0))).await;
+        // The first has counted the card that was taken, and is held before it writes that.
+        let taken = |step: &Step| step.name == COUNT && step.value["rows"][0]["unchanged"] == 1;
+        let held = pair.steps.hold(taken);
+        gate.accepts("t-2", "p-2").await;
+        assert_eq!(held.reached().await, 0);
+        pair.only(1);
+        gate.taps("console", "t-3", "decline", "p-3", no.clone())
+            .await;
+        let counted = |step: &Step| step.by == 1 && step.name == COUNT && step.done == Some(true);
+        let newer = |step: &Step| {
+            let row = &step.value["rows"][0];
+            counted(step)
+                && (&row["declined"], &row["unchanged"]) == (&json!(last.0), &json!(last.1))
+        };
+        pair.steps.until(|all| all.iter().any(newer)).await;
+        held.open();
+        // Its write is over, and the hub did not take it.
+        assert!(!held.over().await, "{cards}");
+        gate.up.stop().await.unwrap();
+        second.stop().await.unwrap();
+        let counts = counts(&bus);
+        assert_eq!(counts.last(), Some(&last), "{cards}: {counts:?}");
+        assert!(!counts.contains(&(1, 1)), "{cards}: {counts:?}");
+    }
+}
+
+/// The first is held as it writes down when a rule was set. The hub gives nothing later before that
+/// event is settled, so the second writes it down, and then hears that the rule was taken back.
+#[tokio::test]
+async fn a_rule_that_the_other_heard_of_is_taken_back() {
+    let mut gate = Gate::ruled("tap").await;
+    gate.rules();
+    gate.proposes(set("p-1", "tasks_in_hand", json!(8))).await;
+    let (pair, second) = two(&mut gate, Tuning::default()).await;
+    let held = pair
+        .steps
+        .hold(|step| step.value["since"]["set"].is_object());
+    gate.taps_on("t-1", "p-1", json!(6)).await;
+    assert_eq!(held.reached().await, 0);
+    let bus = gate.fleet.bus.clone();
+    let changed = |h: &MemoryHub| {
+        let mut all = h.stored().into_iter();
+        all.rfind(|m| m.subject == "evt.rules.changed").unwrap()
     };
-    gate.fleet
-        .bus
-        .until(|h| counts(h).last() == Some(&Some(2)))
+    let set = changed(&bus).place;
+    pair.only(1);
+    bus.redeliver(&set);
+    bus.until(|h| h.events(&set).contains(&Ev::Ack)).await;
+
+    gate.changes("tasks_in_hand", json!(6)).await;
+    let rules = gate.fleet.owner().doc_get(RULES).await.unwrap().unwrap();
+    let mut back = rule("c-ffffffff", json!(["tasks_in_hand"]));
+    back["revision"] = json!(rules.revision);
+    back["stamp"] = json!(utc_stamp(gate.fleet.clock.now()));
+    let back = Draft::new("evt.rules.changed", back).id("x-1");
+    bus.connect("rules").publish(back).await.unwrap();
+    bus.until(|h| h.events(&changed(h).place).contains(&Ev::Ack))
         .await;
     held.open();
-    gate.fleet.check("h-1", "acts").await;
+    assert!(!held.over().await);
     gate.up.stop().await.unwrap();
     second.stop().await.unwrap();
-    // The first counted again, and never wrote its one.
-    let counts = counts(&gate.fleet.bus);
-    assert!(
-        counts.is_sorted() && counts.last() == Some(&Some(2)),
-        "{counts:?}"
-    );
+    let name = format!("doc.owner.proposed.{}.p-1", gate.thread);
+    let card = gate.fleet.owner().doc_get(&name).await.unwrap().unwrap();
+    assert!(card.value["since"]["undone"].is_string(), "{}", card.value);
 }
 
 /// What the first wrote down of a roll is known to the second, which hears that it was taken back.
@@ -578,62 +801,39 @@ async fn a_roll_that_the_other_heard_of_is_taken_back() {
     gate.proposes(deploy("p-1", &new)).await;
     gate.accepts("t-1", "p-1").await;
     gate.taken("p-1").await;
-    let name = format!("doc.owner.proposed.{}.p-1", gate.thread);
-    // The second is up before the first writes that down.
-    let begins = gate.fleet.bus.gate(&format!("put:{name}"));
-    let fleet = Fleet {
-        bus: gate.fleet.bus.clone(),
-        clock: gate.fleet.clock.clone(),
-    };
-    let starts = async {
-        begins.reached().await;
-        let second = fleet.start().await;
-        begins.open();
-        second
-    };
+    // Both are up before the first writes that down.
+    let (pair, second) = two(&mut gate, Tuning::default()).await;
     let kind = "evt.deploy.rolled";
-    let first = gate.tells("deploy", kind, None, rolled("host-a", &new));
-    let ((), second) = tokio::join!(first, starts);
+    gate.tells("deploy", kind, None, rolled("host-a", &new))
+        .await;
+    pair.only(1);
     let first = std::mem::replace(&mut gate.up, second);
     first.stop().await.unwrap();
     gate.tells("deploy", kind, None, rolled("host-a", &old))
         .await;
-    let card = fleet.owner().doc_get(&name).await.unwrap().unwrap();
+    let name = format!("doc.owner.proposed.{}.p-1", gate.thread);
+    let card = gate.fleet.owner().doc_get(&name).await.unwrap().unwrap();
     assert!(card.value["since"]["undone"].is_string(), "{}", card.value);
 }
 
 /// The first said `accepted` and ended before it was done: the hub has nothing more to give, and
-/// the second goes on with it.
+/// the second goes on with it in its own time.
 #[tokio::test]
 async fn an_accepted_answer_is_finished_by_the_other() {
-    for (name, after) in [
-        (format!("doc.owner.thread.{Q}"), 1),
-        ("evt.owner.answer".into(), 0),
-        ("doc.owner.pending.r-1".into(), 1),
-    ] {
-        let fleet = Fleet::new().await;
-        fleet.bus.cut(&name, after);
-        let mut first = fleet.start().await;
-        fleet.question(&mut first).await;
-        // The second is up before the answer comes, and reads no request yet.
-        let begins = fleet.bus.gate("create:doc.owner.pending.r-1");
-        let asks = fleet.owner_says("console", "r-1", accept(Q));
-        let starts = async {
-            begins.reached().await;
-            let second = fleet.start().await;
-            begins.open();
-            second
-        };
-        let (reply, second) = tokio::join!(asks, starts);
+    for (name, after) in unfinished() {
+        let (fleet, up) = cut_at(&name, after).await;
+        let pair = Pair::new();
+        pair.only(0);
+        let first = pair.start(&fleet, 0, Tuning::default()).await;
+        let second = pair.start(&fleet, 1, Tuning::default()).await;
+        up.stop().await.unwrap();
+        let reply = fleet.owner_says("console", "r-1", accept(Q)).await;
         assert_eq!(reply.state, State::Accepted, "{name}");
         first.stop().await.unwrap();
+        pair.only(1);
         fleet.clock.advance(Duration::seconds(60));
         quiet(&fleet).await;
-        fleet.notes(1).await;
         second.stop().await.unwrap();
-        assert_eq!(fleet.thread(Q).await["state"], "answered", "{name}");
-        assert_eq!(fleet.events().len(), 1, "{name}");
-        assert_eq!(fleet.sent("note.").len(), 1, "{name}");
-        assert_eq!(fleet.texts(Q).await.len(), 1, "{name}");
+        answered_once(&fleet, &name).await;
     }
 }
