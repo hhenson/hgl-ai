@@ -9,6 +9,7 @@ use crate::{
     past::AskedOn,
     plan::Told,
     queue::{self, Accepted, LandAsk, Newest, NotNow, Past, Queue, Spent, Withdrawal, in_part},
+    redact::redact,
     review_judge::{Judgement, Outcome},
     review_policy::{MAX_STAGES, is_id},
     risk::Proof,
@@ -17,6 +18,7 @@ use crate::{
     unread::{self, Mended},
 };
 use anyhow::{Context, Result, ensure};
+use futures::StreamExt;
 use hgl_ai_kit::{
     Doc, Draft, Hub, HubError, Lease, LeaseError, LockRecord, Message, Revision, Time,
     fenced_write, hub, lock_acquire, lock_get, lock_take_over,
@@ -1196,6 +1198,30 @@ impl Journal {
     pub async fn held_until(hub: &dyn Hub, repo: &str) -> Result<Option<Time>> {
         let name = format!("doc.lander.dispatch.{}", queue::token(repo)?);
         Ok(lock_get(hub, &name).await?.map(|r| r.until))
+    }
+
+    /// Ends once no holder has the lease, as after a release. Where the document cannot be
+    /// watched it never ends: the caller also waits for the lease's own end.
+    pub(crate) async fn given_back(hub: &dyn Hub, repo: &str) {
+        let watched = async {
+            let name = format!("doc.lander.dispatch.{}", queue::token(repo)?);
+            // The document as it is now comes first, so no release is missed.
+            let mut writes = hub.doc_watch(&name).await?;
+            while let Some(doc) = writes.next().await {
+                doc?;
+                // Read again: a later write can have the lease once more.
+                if lock_get(hub, &name).await?.is_none() {
+                    return Ok(());
+                }
+            }
+            anyhow::bail!("the watch of {name} ended")
+        };
+        let watched: Result<()> = watched.await;
+        if let Err(e) = watched {
+            let why = redact(&format!("{e:#}"));
+            tracing::warn!(repo, %why, "a release of the lease is not seen");
+            std::future::pending().await
+        }
     }
 
     /// The revision that the last write was sent at, also of one that failed.

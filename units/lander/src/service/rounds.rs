@@ -90,6 +90,9 @@ impl Lander {
             news.borrow_and_update();
             let figures = self.settings.current().figures;
             let result = self.round(&mut lane).await;
+            if self.stopping() {
+                return std::future::pending().await;
+            }
             let retry = lane.retry_delay(&figures);
             let (wait, why) = match result {
                 Ok((true, _)) => continue,

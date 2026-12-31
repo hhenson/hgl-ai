@@ -118,6 +118,11 @@ One loop for each repository of the landing settings, beside the kit's service:
    is never repeated and its outcome is stated under one event ID. Only `main`
    says whether an attempt landed, never the exit status or a refusal line.
 
+   At SIGTERM the message in hand has `[kit] stop_for`. Then each repository's lease is
+   released, once the write or push that has it in use is done. The next lander watches the
+   lease and takes it at once, also where it was waiting before the stop. What is not done
+   20 s later is left, and its lease ends by itself, as after a kill (#7299).
+
 `evt.lander.refused` ends an ask, once for each request. The refusal is saved
 before it is stated. After an interruption that same refusal is stated, even
 if its reason has gone, and the ask cannot land. What can still change
@@ -223,7 +228,7 @@ of another way, line 8 names none. `drop` stands for
 | The last attempt cannot be settled, or its mark is gone | line 1 of every ask, with the command; for an override its refusal or the health check `landing` | [`set-aside`](docs/ways-out.md#an-attempt-that-holds-up-the-others) |
 | A merge by hand or by another lander cannot be recorded, and those after it wait | the health check `landing`, with the command | [`skip-merge`](docs/ways-out.md#a-merge-event-that-holds-up-the-others) |
 | A message cannot be taken | the kit's health check `messages` | `skip`, then `unskip` |
-| A lease of a lander that stopped | none | it ends by itself. One that the running lander could not let go of is taken again at its next use |
+| A lease of a lander that was killed, or whose stop did not release it | none | it ends by itself. One that the running lander could not let go of is taken again at its next use |
 | [A red train](docs/trains-red.md#a-red-train) sent the change back, and it is asked for again at the same head | `evt.lander.refused`, with the step | a new Ready or push, or `merge` |
 | A request of a shared train is itself at fault, or its evidence disagrees | line 5 of each member, and the health check `landing` | once its cause is gone, `drop` of a member: the rest gets a new gate |
 | [A red train](docs/trains-red.md#a-red-train) needs more than `figures.red_builds` | line 5 of each member, and the health check `landing` | `drop` of the member at fault, or a higher figure |
