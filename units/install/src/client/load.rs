@@ -4,13 +4,12 @@ use super::*;
 
 /// How many volumes the bridge takes where its host file does not say, and the most that the
 /// file can say (units/bridge, `load_volumes` of `[bridge.tuning]`).
-const DEFAULT: usize = 8;
-const MOST: usize = 64;
+pub(super) const DEFAULT: usize = 8;
+pub(super) const MOST: usize = 64;
 
-/// How many volumes this host's bridge takes, by `[bridge]` of its host file. For a wrong
+/// How many volumes this host's bridge takes, by its `[bridge.tuning]`. For a wrong
 /// figure the bridge keeps its last good one, which install does not know: that is refused.
-fn most(bridge: Option<&toml::Value>) -> Result<usize> {
-    let tuning = bridge.and_then(|b| b.get("tuning"));
+fn most(tuning: Option<&toml::Table>) -> Result<usize> {
     let Some(set) = tuning.and_then(|t| t.get("load_volumes")) else {
         return Ok(DEFAULT);
     };
@@ -37,11 +36,11 @@ struct Volume {
 
 impl Load {
     /// The table, by the bridge's own rules (units/bridge, `now.volumes`). It would keep its
-    /// last good list for a bad one, so a bad one does not get there. `bridge` is that table
-    /// of the host file.
-    pub(super) fn table(&self, bridge: Option<&toml::Value>) -> Result<toml::Value> {
+    /// last good list for a bad one, so a bad one does not get there. `tuning` is
+    /// `[bridge.tuning]` as this stage leaves it.
+    pub(super) fn table(&self, tuning: Option<&toml::Table>) -> Result<toml::Value> {
         let all = &self.volumes;
-        let most = most(bridge)?;
+        let most = most(tuning)?;
         ensure!(
             all.len() <= most,
             "load.volumes has more than {most} volumes, by load_volumes of [bridge.tuning]"
@@ -129,7 +128,8 @@ mod tests {
             };
             let volumes = (0..count).map(one).collect();
             let host: toml::Table = toml::from_str(host).unwrap();
-            Load { volumes }.table(host.get("bridge"))
+            let tuning = host.get("bridge").and_then(|b| b.get("tuning"));
+            Load { volumes }.table(tuning.and_then(|t| t.as_table()))
         };
         let set = |figure: &str| format!("[bridge.tuning]\nload_volumes = {figure}");
         for (host, most) in [

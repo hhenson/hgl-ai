@@ -795,22 +795,7 @@ fn a_stage_writes_the_volumes_and_every_later_one_keeps_them() {
     let count = || load().unwrap()["volumes"].as_array().unwrap().len();
     assert_eq!(count(), 0);
     // The list is as long as the bridge of this host takes (hgl-ai#7191).
-    let tune = |most: i64| {
-        let mut own: toml::Table = toml::from_str(&fs::read_to_string(&f.file).unwrap()).unwrap();
-        let bridge = own
-            .entry("bridge")
-            .or_insert_with(|| toml::Table::new().into());
-        let mut tuning = toml::Table::new();
-        tuning.insert("load_volumes".into(), most.into());
-        let bridge = bridge.as_table_mut().unwrap();
-        bridge.insert("tuning".into(), tuning.into());
-        let text = toml::to_string(&own).unwrap();
-        write(&f.file, &text);
-        write(
-            &f.base.join(".host-generation"),
-            &format!("{:x}", Sha256::digest(text)),
-        );
-    };
+    let tune = |most: usize| format!("[bridge.tuning]\nload_volumes = {most}\n");
     let list = |n: usize| {
         let rows: Vec<_> = (0..n)
             .map(|i| format!("{{ name = 'v{i}', path = '/' }}"))
@@ -821,8 +806,7 @@ fn a_stage_writes_the_volumes_and_every_later_one_keeps_them() {
     assert!(!stage(&list(9)).status.success());
     assert_eq!(count(), 8);
     for most in [9, 64, 3] {
-        tune(most as i64);
-        ok(&stage(&list(most)));
+        ok(&stage(&(tune(most) + &list(most))));
         let before = fs::read_to_string(&f.file).unwrap();
         let out = stage(&list(most + 1));
         let said = String::from_utf8_lossy(&out.stderr);
@@ -834,6 +818,56 @@ fn a_stage_writes_the_volumes_and_every_later_one_keeps_them() {
         assert_eq!(fs::read_to_string(&f.file).unwrap(), before);
         assert_eq!(count(), most);
     }
+}
+
+// The bridge's figures (hgl-ai#7210).
+#[test]
+fn a_stage_sets_the_bridges_figures_and_every_later_one_keeps_them() {
+    let f = Fixture::new();
+    f.adaptor("codex");
+    let stage = |tables: &str| {
+        let text = format!(
+            "host='one'\nuser='{}'\nmachine='{}'\nendpoint='nats://127.0.0.1:0'\n{tables}",
+            f.user,
+            identity("uname", "-n")
+        );
+        run(&f.home, &["install", "stage"], &text)
+    };
+    let bridge = || {
+        let own: toml::Table = toml::from_str(&fs::read_to_string(&f.file).unwrap()).unwrap();
+        own["bridge"].as_table().unwrap().clone()
+    };
+    let first = bridge();
+    assert!(!first.contains_key("tuning"));
+    let wanted = |tuning: &str| {
+        let mut all = first.clone();
+        let tuning: toml::Table = toml::from_str(tuning).unwrap();
+        all.insert("tuning".into(), tuning.into());
+        all
+    };
+    let out = stage("[bridge.tuning]\nload_volumes = 9\n");
+    ok(&out);
+    let said = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("bridge.tuning: load_volumes 9"), "{said}");
+    assert_eq!(bridge(), wanted("load_volumes = 9"));
+    // Another stage keeps them, also one of other figures.
+    ok(&stage("[limits]\nadaptor_seconds=600\n"));
+    f.adaptor("codex");
+    ok(&stage("[bridge.tuning]\nquiet_beats = 3\n"));
+    let both = wanted("load_volumes = 9\nquiet_beats = 3");
+    assert_eq!(bridge(), both);
+    let before = fs::read_to_string(&f.file).unwrap();
+    for bad in [
+        "[bridge.tuning]\nquiet_beats = 0\n",
+        "[bridge.tuning]\nload_every_s = 601\n",
+        "[bridge.tuning]\nquite_beats = 3\n",
+        "[bridge.tuning]\n",
+        "[bridge]\nhost = 'two'\n",
+        "[bridge]\n",
+    ] {
+        assert!(!stage(bad).status.success(), "{bad}");
+    }
+    assert_eq!(fs::read_to_string(&f.file).unwrap(), before);
 }
 
 #[test]

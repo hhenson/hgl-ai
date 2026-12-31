@@ -110,12 +110,31 @@ the command line.
 
    At most as many as `load_volumes` of `[bridge.tuning]` in this host's file says:
    8 where it is not set, else 1 to 64. With any other figure there a stage of
-   `[load]` is refused. The plan for a new Mac goes by 8.
+   `[load]` is refused. The same stage can set it, as below.
    A name is 1 to 32 of `a-z`, `0-9` and `-`, a path is absolute or
    starts with `~/`. It can be staged alone, replaces the whole list and needs no
    restart: the bridge reads it at each sample, and its health row `load` shows
    the list in force. A stage without the table keeps the list, `volumes = []`
    empties it, and a refused one leaves the last.
+
+   `[bridge.tuning]` sets figures of this host's bridge, on the hub's host and in a
+   seat home (#7210):
+
+   ```toml
+   [bridge.tuning]
+   load_volumes = 12
+   ```
+
+   units/bridge, "The library", has the figures, their defaults and their bounds. Stage
+   checks them by the same rules, together with those that the host has, and takes no
+   other key of `[bridge]`. It can be staged alone and needs no restart: the bridge
+   reads the figures at each beat of 30 s, and its health row `settings` shows those in
+   force. A figure that the table does not name stays as it is. To undo one, stage its
+   default. A `load_volumes` below the number of volumes in `[load]` is refused unless the
+   same stage gives a shorter list.
+   Do not edit the host file by hand: each later stage refuses it as `unexplained host
+   file drift`. A bridge from before a figure does not start with it, so stage the newer
+   bridge first, and before going back to an older one see that it knows each figure set.
 4. The base is `.local/share/hgl-v3` under the Linux service home, or the
    Mac seat home. Service managers call `bin/<role>` with zero arguments.
    The Linux bridge uses `bin/bridge` for `bridge.<host>` and the bootstrap
@@ -526,7 +545,7 @@ directories of both is refused, and so is a host file of the other role.
 | --- | --- | --- |
 | Services | `bridge.<host>`, `deploy-agent.<host>`, optional `scheduler` | `builder.<host>`, `tester.<host>` |
 | Others | roles, seat adaptors, commands | `cap`, `tree`, `checks`, `cli`, `install` |
-| Refused | builder, tester, `[contracts]`, `[build_home]` | logins, `[landing]`, `[skills]`, `[manifests]`, `[limits]`, `[load]`, `tree.shared_places` |
+| Refused | builder, tester, `[contracts]`, `[build_home]` | logins, `[landing]`, `[skills]`, `[manifests]`, `[limits]`, `[load]`, `[bridge.tuning]`, `tree.shared_places` |
 
 Run `install stage` and `doctor` as the build user, with its `HOME`.
 
