@@ -23,6 +23,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
 
+/// The current request cannot be satisfied by waiting for the designer.
+#[derive(Debug)]
+pub(crate) struct Rejected(pub String);
+
+impl std::fmt::Display for Rejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 /// The EVT places that the read rests on.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Read {
@@ -221,33 +231,37 @@ pub(crate) fn check(
         asked.trigger >= began
             && (moved.is_none() || witness.is_some_and(|m| m.place.seq <= asked.trigger))
     });
-    let asked = asked.with_context(|| {
+    let asked = asked.ok_or_else(|| {
         let mut why = format!(
             "missing: the coordinator's request for the designer's read of the {what} at this head"
         );
-        if let Some(at) = moved
-            && let Some(old) = originals.iter().rev().find_map(|m| request(m, t))
-        {
+        let Some(old) = originals.iter().rev().find_map(|m| request(m, t)) else {
+            return anyhow::Error::msg(why);
+        };
+        if let Some(at) = moved {
             why += &format!(
                 ": the one at EVT {} answers EVT {}, not proved in the present visit \
                  after EVT {after} and receiver move at {at}",
                 old.m.place.seq, old.trigger
             );
-        } else if let Some(old) = requests().next_back() {
+        } else if old.m.place.seq > after {
             why += &format!(
                 ": the one at EVT {} answers EVT {}, and this visit is proved only from EVT {began}",
                 old.m.place.seq, old.trigger
             );
-        } else if let Some(old) = originals.iter().rev().find_map(|m| request(m, t)) {
+        } else {
             why += &format!(": the one at EVT {} is {}", old.m.place.seq, earlier(after));
         }
-        why
+        anyhow::Error::msg(Rejected(why))
     })?;
-    let designer = designer.context("missing: the rules name no single designer")?;
+    let designer =
+        designer.with_context(|| Rejected("missing: the rules name no single designer".into()))?;
     ensure!(
         asked.to == designer,
-        "missing: a read by {designer}, the designer by the rules of now: {} was asked",
-        asked.to
+        Rejected(format!(
+            "missing: a read by {designer}, the designer by the rules of now: {} was asked",
+            asked.to
+        ))
     );
     // What a revoked bridge says after its cutoff can be a copy of what it said
     // before. Only a request from after the cutoff is one that no copy can name.
@@ -273,8 +287,10 @@ pub(crate) fn check(
     };
     ensure!(
         !originals.iter().any(wrote),
-        "the designer wrote this {} and cannot read it alone",
-        if contract { "contract change" } else { what }
+        Rejected(format!(
+            "the designer wrote this {} and cannot read it alone",
+            if contract { "contract change" } else { what }
+        ))
     );
     let ended = counted.iter().find(|m| {
         m.place.seq > done
@@ -285,8 +301,10 @@ pub(crate) fn check(
     let ended = ended.context("missing: the end of the designer's turn that took the read in")?;
     ensure!(
         ended.body["outcome"] == "clean",
-        "the designer's turn did not end clean: EVT {}",
-        ended.place.seq
+        Rejected(format!(
+            "the designer's turn did not end clean: EVT {}",
+            ended.place.seq
+        ))
     );
     // A seat runs one turn at a time: what it says between the two is that turn's.
     let read_only = counted.iter().any(|m| {
@@ -299,7 +317,7 @@ pub(crate) fn check(
     });
     ensure!(
         read_only && ended.body["can_write"] == false,
-        "missing: the designer's done in the read-only turn that took the read in"
+        Rejected("missing: the designer's done in the read-only turn that took the read in".into())
     );
     Ok(Read {
         step: asked.m.env.id.clone(),
@@ -735,6 +753,23 @@ mod tests {
             events.push(review(15, "review-3", Some("review-2"), &head));
             assert_eq!(is_late_at(&events, 17), late, "{first}");
         }
+    }
+
+    #[test]
+    fn rejected_reads_are_distinct_from_a_pending_word_or_turn_end() {
+        let head = "a".repeat(40);
+        let rejected = |events: &[Message]| judged(events, 5).unwrap_err().is::<Rejected>();
+        let mut events = read(&head);
+        events[1].body["can_write"] = json!(true);
+        assert!(rejected(&events));
+        events[1].body["can_write"] = json!(false);
+        events[1].body["outcome"] = json!("stopped");
+        assert!(rejected(&events));
+        events.remove(1);
+        assert!(!rejected(&events));
+        events.remove(0);
+        assert!(!rejected(&events));
+        assert!(judged(&read(&head), 7).unwrap_err().is::<Rejected>());
     }
 
     #[test]

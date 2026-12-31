@@ -85,22 +85,27 @@ impl Lander {
     pub(super) async fn keep(&self, name: String) {
         let mut news = self.repo(&name).news.subscribe();
         let mut lane = Lane::new(name);
+        let mut warned = BTreeSet::<String>::new();
         loop {
             news.borrow_and_update();
             let figures = self.settings.current().figures;
             let result = self.round(&mut lane).await;
-            let alarm = lane.stale_evidence(self.now(), figures.not_ready_seconds);
+            // Give each PR its own health entry and room for its reason.
+            let alarms = lane.stale_evidence(self.now(), figures.not_ready_seconds);
+            for key in &warned {
+                if !alarms.contains_key(key) {
+                    self.note(key, None);
+                }
+            }
+            warned.clear();
+            for (key, why) in alarms {
+                self.note(&key, Some(why));
+                warned.insert(key);
+            }
             let retry = lane.retry_delay(&figures);
             let held = result.as_ref().is_err_and(held_elsewhere);
             let (wait, why) = match result {
-                Ok((true, trouble)) => {
-                    if let Some(warning) = alarm {
-                        let why = trouble
-                            .map_or_else(|| warning.clone(), |other| beside(&other, &warning));
-                        self.note(&lane.repo, Some(why));
-                    }
-                    continue;
-                }
+                Ok((true, _)) => continue,
                 // Refresh the lease well inside its time.
                 Ok((false, None)) => {
                     let most = (figures.lease_seconds / figures.lease_refreshes).max(1);
@@ -113,10 +118,6 @@ impl Lander {
             let why = match (lane.gate_wait.take(), why) {
                 (Some(wait), Some(other)) => Some(beside(&wait, &other)),
                 (wait, other) => wait.or(other),
-            };
-            let why = match (why, alarm) {
-                (Some(other), Some(alarm)) => Some(beside(&other, &alarm)),
-                (other, alarm) => other.or(alarm),
             };
             self.note(&lane.repo, why);
             let next = self.now() + seconds(wait);
