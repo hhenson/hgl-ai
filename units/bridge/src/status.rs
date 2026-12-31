@@ -98,6 +98,9 @@ impl Filter {
     }
 }
 
+/// What ends the wait for a turn's end that its topic's document keeps out.
+const UNENDED: &str = "the check `seat-documents` of `hgl-ai doctor` names the way past its topic";
+
 async fn documents(hub: &dyn Hub, prefix: &str) -> Result<Vec<Doc>> {
     let names = hub.doc_keys(prefix).await?;
     let mut read = futures::stream::iter(names)
@@ -126,6 +129,9 @@ struct View {
     up: BTreeMap<String, Value>,
     /// Each seat's document by the seat's name, and when it was written.
     seats: BTreeMap<String, (Value, Time)>,
+    /// The place document of each standing role, by the seat's name, and why it says
+    /// nothing of that seat.
+    places: BTreeMap<String, (Value, Option<String>)>,
     /// What was last stated of each seat.
     stated: BTreeMap<String, Value>,
     /// The notes here that end an ask, the one that goes first before the others, by the
@@ -236,7 +242,8 @@ fn asks(value: &Value) -> impl Iterator<Item = &Value> {
 }
 
 impl View {
-    async fn read(hub: &dyn Hub, events: &[Message]) -> Result<Self> {
+    async fn read(bus: &Bus, events: &[Message]) -> Result<Self> {
+        let hub = &*bus.hub;
         let mut seats = BTreeMap::new();
         for doc in documents(hub, seat::SEATS).await? {
             let name = seat::name_of(&doc.name).to_owned();
@@ -244,6 +251,12 @@ impl View {
                 seats.insert(name, (doc.value, doc.created));
             }
         }
+        let places = documents(hub, place::PLACES).await?.into_iter();
+        let named = |doc: Doc| {
+            let wrong = place::wrong(bus, &doc);
+            Some((place::seat_of(&doc.name)?, (doc.value, wrong)))
+        };
+        let places = places.filter_map(named).collect();
         let (mut stated, mut up) = (BTreeMap::new(), BTreeMap::new());
         for event in events {
             let body = event.body.clone();
@@ -266,6 +279,7 @@ impl View {
             load: by_host(hub, "doc.bridge.load.").await?,
             up,
             seats,
+            places,
             stated,
             answers: BTreeMap::new(),
         })
@@ -364,6 +378,13 @@ impl View {
                 let mut rows = list(&self.rules, "seat").iter();
                 let row = rows.find(|row| row["name"] == name.as_str());
                 let account = dispatch_hold::login_of(row.unwrap_or(&Value::Null), name);
+                let place = match (self.places.get(name), self.rejected(name)) {
+                    (None, _) => &Value::Null,
+                    (Some((value, _)), None) => &value["place"]["account"],
+                    // It stays where it was, as its bridge states.
+                    (Some(_), Some(_)) => &self.said(name)["account"],
+                };
+                let account = place.as_str().unwrap_or(account);
                 let host = bindings::holder(self.value(name))?;
                 let role = bound::control_role(&self.rules, name);
                 let mut binding = json!({"host":host});
@@ -434,11 +455,99 @@ impl View {
             Some("held") if said["held"]["reason"] == passed::UNREAD => {
                 "correct the rules with `hgl-ai rules`".into()
             }
+            _ if self.rejected(&desk).is_some() => {
+                "the coordinator writes its place document again".into()
+            }
+            _ if self.no_room(&desk).is_some() => "a place of it needs room".into(),
+            _ if self.unended(&desk).is_some() => UNENDED.into(),
             _ if !holds.is_empty() => format!("{}, or {deliver}", clear(&holds)),
             Some("held") if said["held"]["id"].is_null() => deliver,
             Some("limited") => deliver,
             _ => "nothing here holds it back".into(),
         }
+    }
+
+    /// That the standing role `name` waits for a place with room.
+    fn no_room(&self, name: &str) -> Option<String> {
+        place::waits(&self.places.get(name)?.0)
+    }
+
+    /// Why the place document of `name` is not gone by: no turn starts then.
+    fn rejected(&self, name: &str) -> Option<String> {
+        let (value, wrong) = self.places.get(name)?;
+        let reason = self.said(name)["held"]["reason"].as_str();
+        let refused = || place::refused(value, reason?).map(str::to_owned);
+        wrong.clone().or_else(refused)
+    }
+
+    /// Why the bridge of `name` starts no turn at its place yet: one from before has no end.
+    fn unended(&self, name: &str) -> Option<&str> {
+        let reason = self.said(name)["held"]["reason"].as_str();
+        reason.filter(|reason| place::unended(reason))
+    }
+
+    /// Whether no `deliver` gives `name` a turn: its place bars it.
+    fn barred(&self, name: &str) -> bool {
+        self.rejected(name).is_some()
+            || self.no_room(name).is_some()
+            || self.unended(name).is_some()
+    }
+
+    /// The model and the account of the turn that `name` runs, where the place `value` has
+    /// others: that is of its next one.
+    fn elsewhere(&self, name: &str, value: &Value) -> Option<String> {
+        let (said, place) = (self.said(name), &value["place"]);
+        let moved = said["state"] == "busy"
+            && ["account", "model"]
+                .iter()
+                .any(|key| said[*key] != place[*key]);
+        let text = |key: &str| said[key].as_str().unwrap_or("none");
+        moved.then(|| format!("{}@{}", text("model"), text("account")))
+    }
+
+    /// Where the standing role `name` serves or is to serve, and why, for a person. None:
+    /// `filter` leaves it out.
+    fn placed(&self, name: &str, value: &Value, filter: &Filter) -> Option<String> {
+        let seat = Seat::Control { name: name.into() };
+        if filter.seat.as_ref().is_some_and(|wanted| *wanted != seat) {
+            return None;
+        }
+        let rejected = self.rejected(name);
+        let unended = self.unended(name);
+        let waits = value.get("waits").is_some() || rejected.is_some() || unended.is_some();
+        if filter.waiting && !waits {
+            return None;
+        }
+        let has = bindings::holder(self.value(name));
+        let on = value["place"]["host"]
+            .as_str()
+            .filter(|_| rejected.is_none());
+        let host = filter.host.as_deref();
+        if host.is_some() && host != has && host != on {
+            return None;
+        }
+        if let Some(why) = rejected {
+            return Some(format!(
+                "{name} starts no turn, and stays where it was: its place document {why}"
+            ));
+        }
+        let line = place::line(value);
+        let away = on.and_then(|on| self.away(on));
+        Some(match has {
+            _ if away.is_some() => {
+                let away = away.unwrap_or_default();
+                format!("{name} is to serve at {line}. The bridge there is away ({away})")
+            }
+            Some(has) if on == Some(has) => match (self.elsewhere(name, value), unended) {
+                (Some(at), _) => {
+                    format!("{name} is to serve next at {line}. Its turn at {at} runs")
+                }
+                (_, Some(why)) => format!("{name} is to serve next at {line}. It is held: {why}"),
+                _ => format!("{name} serves at {line}"),
+            },
+            Some(has) => format!("{name} is to serve at {line}. {has} still has it"),
+            None => format!("{name} is to serve at {line}. No bridge has it yet"),
+        })
     }
 
     fn value(&self, name: &str) -> &Value {
@@ -653,7 +762,9 @@ impl View {
             let text = format!("its document cannot be read, and only a drop gets past it: {drop}");
             return Ok(Why::new("held", text));
         }
-        if let Some(wait) = self.gathers(open, &served) {
+        // A place that bars the seat bars that `deliver` too, and is told of below.
+        let tick = self.gathers(open, &served);
+        if let Some(wait) = tick.filter(|_| !self.barred(&served)) {
             let text = format!("{wait}. {} takes it alone now", way(ways::DELIVER));
             return Ok(Why::new("tick", text));
         }
@@ -687,6 +798,23 @@ impl View {
             Some("held") if reason == Some(passed::UNREAD) => {
                 let text = format!("{served} is held: {}", passed::UNREAD);
                 let text = format!("{text}. Correct them with `hgl-ai rules`{else_past}");
+                return Ok(Why::new("held", text));
+            }
+            // Nor by a place document that is wrong, or without a place for the role.
+            _ if self.rejected(&served).is_some() => {
+                let why = self.rejected(&served).unwrap_or_default();
+                let text = format!("{served} is held: its place document {why}");
+                let text = format!("{text}. The coordinator writes it again{else_past}");
+                return Ok(Why::new("held", text));
+            }
+            _ if self.no_room(&served).is_some() => {
+                let why = self.no_room(&served).unwrap_or_default();
+                let text = format!("{served} waits, and goes on by itself: {why}{else_past}");
+                return Ok(Why::new("held", text));
+            }
+            _ if self.unended(&served).is_some() => {
+                let reason = reason.unwrap_or_default();
+                let text = format!("{served} is held: {reason}: {UNENDED}{else_past}");
                 return Ok(Why::new("held", text));
             }
             _ if !holds.is_empty() => {
@@ -1095,7 +1223,7 @@ pub(super) async fn look(
         link: None,
     };
     let feed = feed::read(&**hub, &FEED.map(String::from)).await?;
-    let mut view = View::read(&**hub, &feed.events).await?;
+    let mut view = View::read(&bus, &feed.events).await?;
     let hosts = view.hosts()?;
     let mut open = Vec::new();
     for note in waiting(&feed.events) {
@@ -1144,6 +1272,9 @@ fn text(
             }
             lines.push(line);
         }
+    }
+    for (name, (value, _)) in &view.places {
+        lines.extend(view.placed(name, value, filter));
     }
     for (name, (value, _)) in view.seats.iter().filter(|(_, (value, _))| !is_over(value)) {
         if !seat::parts(name).is_ok_and(|seat| matches_seat(view, filter, &seat)) {
@@ -1307,6 +1438,181 @@ mod tests {
         let seat = &status.value["hosts"][0]["seats"][0];
         assert_eq!(seat["binding"], 2);
         assert!(seat.get("effort").is_none());
+    }
+
+    /// A standing role is shown with its place and why it is there. While it waits for room
+    /// its note says so, and no `deliver` is offered: it would start nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_standing_role_is_shown_with_its_place_and_its_wait() {
+        let mut rig = Rig::new().await;
+        rig.alive("one").await;
+        let desk = json!({"kind":"control","name":"desk"});
+        rig.doc(
+            "doc.bridge.seat.control.desk",
+            json!({"seat":desk,"serving":"one","asks":[]}),
+        )
+        .await;
+        let place = json!({"seat":"desk","role":"designer","number":3,
+            "place":{"account":"login","model":"model-a","effort":"high","host":"one"},
+            "cause":"spent","reason":"other: 5h is spent","since":"20261219T110000Z","rules":1,
+            "wait":1,"waits":{"since":"20261219T113000Z","reason":"both are spent",
+                "first":{"account":"other","model":"model-b","until":"20261219T160000Z"}}});
+        let coordinator = rig.p.connect("coordinator");
+        let name = "doc.coordinator.place.desk";
+        coordinator.doc_create(name, place).await.unwrap();
+        let held = json!({"host":"one","seat":desk,"role":"designer","state":"held",
+            "held":{"reason":"no place has room","queued":1}});
+        let held = Draft::new("evt.bridge.seat", held);
+        rig.bridge.publish(held).await.unwrap();
+        rig.taken("waits", &desk).await;
+        let done = rig.look().await;
+        let line = "desk serves at place 3: model-a@login (high) on one since \
+                    20261219T110000Z, spent: other: 5h is spent; no place has room: both are \
+                    spent; first model-b@other at 20261219T160000Z\n";
+        assert!(done.text.contains(line), "{}", done.text);
+        let note = note(&done, "waits");
+        assert_eq!(note["waits"], "held");
+        let why = note["text"].as_str().unwrap();
+        assert!(
+            why.contains("goes on by itself: no place has room"),
+            "{why}"
+        );
+        assert!(!why.contains("override deliver"), "{why}");
+        for (args, shown) in [(["--host", "one"], true), (["--host", "two"], false)] {
+            let done = rig.look_args(&args).await;
+            assert_eq!(done.text.contains("desk serves at"), shown, "{args:?}");
+        }
+    }
+
+    fn placed(seat: &str, number: u64, host: &str) -> Value {
+        json!({"seat":seat,"role":"designer","number":number,
+            "place":{"account":"login","model":"model-a","host":host},"cause":"start",
+            "reason":"the row's own place","since":"20261219T110000Z","rules":1})
+    }
+
+    /// A document that is not gone by is no place: another seat's value under the desk's key,
+    /// and a number that its bridge refused. Neither is taken for what another seat does, and
+    /// no `deliver` is offered for it.
+    #[tokio::test(start_paused = true)]
+    async fn a_place_document_that_is_not_gone_by_is_told_apart() {
+        for (bad, why) in [
+            (placed("other", 9, "two"), "is of another seat"),
+            (json!({"seat":"desk"}), "is not by its contract"),
+            (placed("desk", 1, "two"), "has the number 1 after 2"),
+        ] {
+            let mut rig = Rig::new().await;
+            rig.alive("one").await;
+            rig.alive("two").await;
+            let desk = rig.desk(json!([])).await;
+            let coordinator = rig.p.connect("coordinator");
+            for (name, value) in [("desk", bad), ("other", placed("other", 1, "one"))] {
+                let name = format!("{}{name}", place::PLACES);
+                coordinator.doc_create(&name, value).await.unwrap();
+            }
+            let reason = format!("its place document {why}");
+            rig.held(desk.clone(), json!({"reason":reason,"queued":1}))
+                .await;
+            rig.taken("waits", &desk).await;
+            let done = rig.look().await;
+            let line = format!("desk starts no turn, and stays where it was: {reason}\n");
+            assert!(done.text.contains(&line), "{}", done.text);
+            let other = "other is to serve at place 1: model-a@login on one since";
+            assert!(done.text.contains(other), "{}", done.text);
+            assert!(done.text.contains("No bridge has it yet"), "{}", done.text);
+            let text = text_of(&done, "waits");
+            assert!(text.contains(&reason), "{text}");
+            assert!(!text.contains("override deliver"), "{text}");
+            assert_eq!(note(&done, "waits")["waits"], "held");
+        }
+    }
+
+    /// The desk is on its way: the host that has it still, and then one whose bridge is away.
+    #[tokio::test(start_paused = true)]
+    async fn a_role_that_is_not_there_yet_is_not_said_to_serve() {
+        let mut rig = Rig::new().await;
+        rig.alive("one").await;
+        rig.desk(json!([])).await;
+        let coordinator = rig.p.connect("coordinator");
+        let name = format!("{}desk", place::PLACES);
+        coordinator
+            .doc_create(&name, placed("desk", 2, "two"))
+            .await
+            .unwrap();
+        let done = rig.look().await;
+        assert!(done.text.contains("desk is to serve at"), "{}", done.text);
+        assert!(done.text.contains("is away"), "{}", done.text);
+        rig.alive("two").await;
+        for args in [vec![], vec!["--host", "one"], vec!["--host", "two"]] {
+            let done = rig.look_args(&args).await;
+            assert!(done.text.contains("desk is to serve at"), "{}", done.text);
+            assert!(done.text.contains("one still has it"), "{}", done.text);
+        }
+    }
+
+    /// On one host the desk goes to another model. Its turn from before runs on, or its end is
+    /// not on record: the place is of the next turn until then.
+    #[tokio::test(start_paused = true)]
+    async fn a_place_on_the_same_host_is_the_next_one_until_the_turn_before_has_ended() {
+        let mut rig = Rig::new().await;
+        rig.alive("one").await;
+        let desk = rig.desk(json!([])).await;
+        let coordinator = rig.p.connect("coordinator");
+        let name = format!("{}desk", place::PLACES);
+        let place = placed("desk", 2, "one");
+        coordinator.doc_create(&name, place).await.unwrap();
+        let busy = |model: &str| {
+            let turn = json!({"id":TURN,"started_at":"20261219T120000Z"});
+            let body = json!({"host":"one","seat":desk,"role":"designer","state":"busy",
+                "account":"login","model":model,"turn":turn});
+            Draft::new("evt.bridge.seat", body)
+        };
+        rig.bridge.publish(busy("model-b")).await.unwrap();
+        let done = rig.look().await;
+        let next = "desk is to serve next at place 2: model-a@login on one";
+        assert!(done.text.contains(next), "{}", done.text);
+        let runs = "Its turn at model-b@login runs";
+        assert!(done.text.contains(runs), "{}", done.text);
+        let reason = "its place before has no end on record of turn T";
+        let held = json!({"reason":reason,"queued":0});
+        rig.held(desk.clone(), held).await;
+        let done = rig.look_args(&["--waiting"]).await;
+        assert!(done.text.contains(next), "{}", done.text);
+        assert!(done.text.contains(reason), "{}", done.text);
+        rig.bridge.publish(busy("model-a")).await.unwrap();
+        let done = rig.look().await;
+        assert!(done.text.contains("desk serves at"), "{}", done.text);
+    }
+
+    /// The tick would not start them either while the role has no place.
+    #[tokio::test(start_paused = true)]
+    async fn a_workers_lines_name_the_place_that_they_wait_for_before_the_tick() {
+        let mut rig = Rig::new().await;
+        rig.alive("one").await;
+        let desk = rig.desk(json!([])).await;
+        rig.lines(&desk, &["lines"]).await;
+        let done = rig.look().await;
+        assert_eq!(note(&done, "lines")["waits"], "tick");
+        // A turn from before the last move has no end on record.
+        let reason = "its place before has no end on record of turn T";
+        rig.held(desk.clone(), json!({"reason":reason,"queued":0}))
+            .await;
+        let done = rig.look().await;
+        assert_eq!(note(&done, "lines")["waits"], "held");
+        let text = text_of(&done, "lines");
+        assert!(text.contains(reason), "{text}");
+        assert!(!text.contains("override deliver"), "{text}");
+        let mut full = placed("desk", 1, "one");
+        full["wait"] = json!(1);
+        full["waits"] = json!({"since":"20261219T113000Z","reason":"both are spent",
+            "first":{"account":"login","model":"model-a"}});
+        let coordinator = rig.p.connect("coordinator");
+        let name = format!("{}desk", place::PLACES);
+        coordinator.doc_create(&name, full).await.unwrap();
+        let done = rig.look().await;
+        assert_eq!(note(&done, "lines")["waits"], "held");
+        let text = text_of(&done, "lines");
+        assert!(text.contains("both are spent"), "{text}");
+        assert!(!text.contains("override deliver"), "{text}");
     }
 
     /// The bridge of host two gave its last sign an hour ago. Its worker's note is listed
@@ -1578,6 +1884,25 @@ mod tests {
             let doc = json!({"seat":desk,"serving":"one","asks":asks});
             self.doc("doc.bridge.seat.control.desk", doc).await;
             desk
+        }
+
+        /// The workers' lines `ids` wait at `desk` for the next tick, whose time it gives.
+        async fn lines(&self, desk: &Value, ids: &[&str]) -> String {
+            let hub = self.p.connect("rules");
+            let live = hub.doc_get(RULES).await.unwrap().unwrap();
+            let mut rules = live.value;
+            rules["schedules"]["distil"]["spec"]["schedule"] =
+                json!({"every":{"period":86400,"offset":7200}});
+            let due = cadence::next(&rules, "distil", self.p.clock.now()).unwrap();
+            hub.doc_update(RULES, rules, live.revision).await.unwrap();
+            for id in ids {
+                let note = Draft::new("note.distil", json!({})).id(*id);
+                self.bridge.send_note("desk", note).await.unwrap();
+                let taken = json!({"note":id,"seat":desk,"kind":"note.distil",
+                    "sender":"bridge.one","state":"taken"});
+                self.state(taken).await;
+            }
+            utc_stamp(due)
         }
 
         /// The desk's topic of demo#`issue`.
@@ -1920,20 +2245,7 @@ mod tests {
         rig.alive("one").await;
         let desk = rig.desk(json!([])).await;
         let hub = rig.p.connect("rules");
-        let live = hub.doc_get(RULES).await.unwrap().unwrap();
-        let mut rules = live.value;
-        rules["schedules"]["distil"]["spec"]["schedule"] =
-            json!({"every":{"period":86400,"offset":7200}});
-        let now = rig.p.clock.now();
-        let due = utc_stamp(cadence::next(&rules, "distil", now).unwrap());
-        hub.doc_update(RULES, rules, live.revision).await.unwrap();
-        for id in ["lines", "asked"] {
-            let note = Draft::new("note.distil", json!({})).id(id);
-            rig.bridge.send_note("desk", note).await.unwrap();
-            let taken = json!({"note":id,"seat":desk,"kind":"note.distil",
-                "sender":"bridge.one","state":"taken"});
-            rig.state(taken).await;
-        }
+        let due = rig.lines(&desk, &["lines", "asked"]).await;
         let asked = json!({"note":"asked","seat":desk,
             "overrides":[{"request":"r1","way":"deliver"}]});
         rig.doc("doc.bridge.note.asked", asked).await;
