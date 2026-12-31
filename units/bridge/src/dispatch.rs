@@ -824,7 +824,7 @@ impl SeatRt {
         let now = bus.hub.clock().now();
         // A clock that was set back gives an age under 0. The seat is stated then, and its
         // time counts from there.
-        let recent = |at: Time| at <= now && now - at < state.seat_alive();
+        let recent = |at: Time| at <= now && now - at < state.tuning.seat_alive();
         if let Some((said, at)) = &self.said
             && *said == news
             && recent(*at)
@@ -1201,7 +1201,6 @@ mod tests {
             file: None,
             played: None,
             played_tree: None,
-            seat_alive_s: None,
         };
         let p = kit::testing::player::Player::new(&["../../contracts".into()]).unwrap();
         let old = p.connect("bridge.first");

@@ -385,6 +385,7 @@ No host file can set `played`, which answers a test's readings of a login in pla
 of that program, `played_tree`, which answers for `hgl-ai tree`, or `tree`, a test's contracts directory in place of the built-in ones.
 `[bridge.tuning]` sets these figures, none of them 0:
 `close_again_s` (30), `debt_retry_s` (3600), `quiet_beats` (10), `state_beats` (20),
+`seat_alive_s` (600),
 `note_reader_idle_s` (1209600, at least 14 days),
 `late_note_s` (30), `return_after_s` (1, at most 300, the hub's acknowledgement wait), `hub_retry_s` (2, at most 30),
 `seat_lease_s` (120, at least that: how long another host's control seat is left alone after
@@ -404,14 +405,16 @@ and why the file's are not taken.
 A worker that is served here states what it does now at once when that changes, and
 again after `state_beats` beats without a change (hgl-ai#4679). No reader takes the
 repeat for a lease: a binding is in force by `doc.bridge.seat.<seat>`. A control seat
-states its own, with the turn that it runs in a topic, at its start, at once when it
-changes, and again at the first pass of the loop once `seat_alive_s` is over without a
-change (hgl-ai#7582). Any seat's work makes a pass, and a bridge with no work has one at
-each beat. The end of a turn is such a change, by `activity.last_turn_ended_at`. The
-repeat is for `bridge status`, which reads the events that the hub still has.
-`seat_alive_s` is a key of `[bridge]` itself, in seconds and not 0 (600), and is read
-again at each beat too. An older bridge does not start with it: take it out before a step
-back. A topic does not state what it does now, neither at a change nor again.
+announces its state at startup and on changes, including any turn it runs in a topic.
+It repeats unchanged state for `bridge status` on the first loop pass at or after
+`seat_alive_s` seconds since the last announcement. Work can prompt a pass, and an idle
+bridge makes one each beat. The end of a turn changes `activity.last_turn_ended_at`.
+The legacy `[bridge]` key supplies the interval when `[bridge.tuning]` omits it.
+Before rolling back to a release that reads `seat_alive_s` from `[bridge]`, move
+the key there to preserve a custom interval. Remove it from `[bridge.tuning]`
+before starting any release whose kit predates the nested key. If the rollback
+release also predates the `[bridge]` key, remove it from both tables.
+Topics do not publish their own state.
 Legacy tier rows use `models.<family>.<tier>` pins.
 
 The host loop watches `doc.rules.rules` in order. A control seat consumes
