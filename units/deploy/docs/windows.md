@@ -76,7 +76,7 @@ If the slot in charge does not get healthy, the journal says so, and the other s
 - **The start** of the idle slot is on demand. It starts at boot only once it is healthy.
 - **Healthy** means, of one process and within `healthy_seconds`: Windows says that the service runs, an `up` came after the start with this host, the process ID of the service and the commit of the release, and the health answer with the ID of that `up` has no check that fails.
   An answer of the other process does not count. A process that ends meanwhile has failed, also if Windows starts it again. So the service is looked at once more after a good answer. An answer after `healthy_seconds` does not count.
-- **A start that Windows refuses** is a failure of the slot where only the service, its program or its account can be at fault, as after a failed logon.
+- **A start that Windows refuses** is a failure of the slot where only the service, its program or its account can be at fault, as after a failed logon, or where it is disabled.
   After any other error, such as a timeout of the service manager, which another service can cause, the command fails and judges no version. Run `mend` again then.
 - **`look`** has no start to go by. It knows a process by the ID that it was found healthy with, or else by its commit. If both slots run the same commit and the ID is not known, or only the other process answers, health is `unknown`. No answer at all once the process is older than `healthy_seconds` is `bad`.
 - **A slot that is not in charge** is disabled, so that Windows does not start it again after a crash. `mend` does that first, if a cut left it on demand.
@@ -128,6 +128,8 @@ A service with another program, an account that differs or a shared process is r
 ## Build and test on Windows
 
 Windows is no platform of this unit, so its gate does not build the program there.
+It has not run on Windows yet. Nobody installs or uses it until both commands and the trial have passed there. Their results go on hgl-ai#6347.
+The operator runs them from `main`: a build on the Windows host runs beside the build service and can read its key, so only landed code is built there.
 Run this in `units/deploy` on the host, with the MSVC tools:
 
 ```

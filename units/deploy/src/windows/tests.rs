@@ -307,7 +307,9 @@ impl Manager for World {
         if way == Some(Way::Refused) {
             return Ok(Started::of(std::io::Error::from_raw_os_error(1069))?);
         }
-        ensure!(svc.startup != Startup::Never, "disabled");
+        if svc.startup == Startup::Never {
+            return Ok(Started::of(std::io::Error::from_raw_os_error(1058))?);
+        }
         (svc.runs, svc.failed) = (release.clone(), way == Some(Way::Crashes));
         svc.recovers = svc.failed;
         (svc.state, svc.process) = match way {
@@ -867,8 +869,9 @@ async fn a_switch_to_a_version_that_windows_does_not_start_goes_back() {
 fn a_start_error_that_another_service_can_cause_is_no_refusal() {
     let of = |code| Started::of(std::io::Error::from_raw_os_error(code));
     assert!(matches!(of(1056), Ok(Started::Yes)));
-    // No file, no path, no access, no program, a failed logon, a deleted service.
-    for code in [2, 3, 5, 193, 1069, 1072] {
+    // No file, no path, no access, no program, a disabled service, a failed logon, a deleted
+    // service.
+    for code in [2, 3, 5, 193, 1058, 1069, 1072] {
         assert!(matches!(of(code), Ok(Started::Refused(_))), "{code}");
     }
     // A timeout of the service manager, its locked database, a failed other service, a

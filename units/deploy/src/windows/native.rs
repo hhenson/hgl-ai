@@ -45,10 +45,11 @@ use windows_sys::Win32::System::Threading::{
 // The codes that the shared part has as numbers.
 const _: () = {
     use windows_sys::Win32::Foundation::*;
-    let [file, path, access, format, logon, deleted] = REFUSALS;
+    let [file, path, access, format, disabled, logon, deleted] = REFUSALS;
     assert!(RUNS_ALREADY as u32 == ERROR_SERVICE_ALREADY_RUNNING);
     assert!(file as u32 == ERROR_FILE_NOT_FOUND && path as u32 == ERROR_PATH_NOT_FOUND);
     assert!(access as u32 == ERROR_ACCESS_DENIED && format as u32 == ERROR_BAD_EXE_FORMAT);
+    assert!(disabled as u32 == ERROR_SERVICE_DISABLED);
     assert!(logon as u32 == ERROR_SERVICE_LOGON_FAILED);
     assert!(deleted as u32 == ERROR_SERVICE_MARKED_FOR_DELETE);
 };

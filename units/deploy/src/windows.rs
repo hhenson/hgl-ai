@@ -164,8 +164,9 @@ enum Started {
 const RUNS_ALREADY: i32 = 1056;
 /// What only the service, its program or its account gives: `ERROR_FILE_NOT_FOUND`,
 /// `ERROR_PATH_NOT_FOUND`, `ERROR_ACCESS_DENIED`, `ERROR_BAD_EXE_FORMAT`,
-/// `ERROR_SERVICE_LOGON_FAILED` and `ERROR_SERVICE_MARKED_FOR_DELETE`.
-const REFUSALS: [i32; 6] = [2, 3, 5, 193, 1069, 1072];
+/// `ERROR_SERVICE_DISABLED`, `ERROR_SERVICE_LOGON_FAILED` and
+/// `ERROR_SERVICE_MARKED_FOR_DELETE`.
+const REFUSALS: [i32; 7] = [2, 3, 5, 193, 1058, 1069, 1072];
 
 // Only Windows gives them.
 #[cfg_attr(not(windows), allow(dead_code))]
