@@ -474,7 +474,7 @@ impl State {
         }
     }
 
-    /// An answer to the delivery of `order` moves the time of the delivery, and can be
+    /// An answer to the delivery of the note `order` moves the time of the delivery, and can be
     /// activity of its note reader.
     fn answered_note(&mut self, consumer: &str, order: u64, event: &Ev, now: Time) {
         let Some(c) = self.consumers.get_mut(consumer) else {
@@ -1319,10 +1319,17 @@ impl MemoryAck {
         !self.settled.swap(true, Ordering::SeqCst)
     }
 
+    /// Of a note alone: an event is of another consumer, also under the same durable.
+    fn answered(&self, state: &mut State, e: &Ev) {
+        if self.place.stream == NOTES {
+            state.answered_note(&self.consumer, self.order, e, self.hub.clock.now());
+        }
+    }
+
     fn record(&self, e: Ev) {
         let mut state = self.hub.lock();
         if state.current_reader(&self.consumer, self.reader) {
-            state.answered_note(&self.consumer, self.order, &e, self.hub.clock.now());
+            self.answered(&mut state, &e);
             state.events.push(RecordedEvent {
                 consumer: self.consumer.clone(),
                 reader_created: self.reader.map(|(_, created)| created),
@@ -1405,8 +1412,7 @@ impl Drop for MemoryAck {
             {
                 let mut state = self.hub.lock();
                 if state.current_reader(&self.consumer, self.reader) {
-                    let (back, now) = (Ev::Nak(Duration::ZERO), self.hub.clock.now());
-                    state.answered_note(&self.consumer, self.order, &back, now);
+                    self.answered(&mut state, &Ev::Nak(Duration::ZERO));
                 }
             }
             self.hub
@@ -2879,6 +2885,45 @@ mod tests {
         for refused in refused {
             assert!(matches!(refused, Err(HubError::Denied { .. })));
         }
+    }
+
+    /// A durable has a consumer of its own on each stream: what becomes of an event is no
+    /// activity of the reader of notes. An answer to a note is, also a second one.
+    #[tokio::test]
+    async fn an_answer_to_an_event_keeps_no_note_reader_of_its_durable() {
+        let (hub, clock) = MemoryHub::scripted();
+        hub.grant("reader", "note.>");
+        let reader = hub.connect("reader");
+        let seat = Seat::from_key("control.desk").unwrap();
+        let there = async || !reader.note_readers().await.unwrap().is_empty();
+        let pass = |seconds| clock.advance(chrono::Duration::seconds(seconds));
+        let idle = Duration::from_secs(10);
+        let inbox = reader.expiring_note_inbox("desk", &seat, idle).await;
+        let mut inbox = inbox.unwrap();
+        let note = Draft::new("note.note", json!({}));
+        reader.send_note_to(&seat, note).await.unwrap();
+        let note = inbox.deliveries.next().await.unwrap().unwrap().into_acker();
+        drop(inbox);
+        note.ack().await.unwrap();
+        pass(5);
+        note.ack().await.unwrap();
+        pass(9);
+        assert!(there().await);
+
+        let filters = ["evt.reader.said".to_owned()];
+        let mut events = reader.consume("desk", &filters).await.unwrap();
+        for _ in 0..4 {
+            let event = Draft::new("evt.reader.said", json!({}));
+            reader.publish(event).await.unwrap();
+        }
+        let mut next = async || events.next().await.unwrap().unwrap();
+        next().await.ack().await.unwrap();
+        next().await.term().await.unwrap();
+        next().await.into_acker().in_progress().await.unwrap();
+        drop(next().await);
+        assert!(there().await);
+        pass(1);
+        assert!(!there().await);
     }
 
     /// The end of a retired reader that has given a note, by what became of the note. The
