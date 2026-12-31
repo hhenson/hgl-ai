@@ -66,8 +66,8 @@ comes to either only once the one before is settled.
 - **Each has one result,** whichever instance has it: one record, one event, one note, one act.
   Every step has an id made from the first message's, or is written by revision, so a step that both
   do is done once. The first reply to a request stays, also where the request is given again.
-  The same id asked again later is another request: its reply takes the place of one that said it was
-  not done (`doc.owner.not-done`).
+  The same id asked again later is another request, and its reply takes the place of the earlier one
+  (`Hub::answer_once` of the kit).
 - **What is held in memory follows the hub** (`src/kept.rs`), not this instance's own writes: the
   texts that a search reads, and the cards that are counted. Of two counts the older one is not
   written over the newer: `doc.owner.acts` is written anew also where only the records under it are
@@ -503,7 +503,6 @@ events for 14 days only, and `thread show` puts it together again.
 | `doc.owner.decision.<thread>.<decision>` | A decision that the record dropped, and the revision that had it |
 | `doc.owner.change.<thread>.<change>` | A change that the record dropped |
 | `doc.owner.pending.<request>` | An input that is not finished, and for a decision what its event says and the last event's place before it |
-| `doc.owner.not-done.<kind>.<request>` | The place of a request whose reply was not `done`. It goes once the same id is asked again and done |
 | `doc.owner.note.<note>` | The thread and the message that a note carries, the model chosen, the proposal that passed it on, and the last event's place before the message's own event. An answer to unit release has one too, though no note |
 | `doc.owner.proposed.<thread>.<proposal>` | A proposal whole, what the rules made of it, its tap, and the taps after which its card was shown again; what its cards are counted by; its last state once the record has dropped it |
 | `doc.owner.doing.<thread>.<proposal>` | An act on its way, as it goes out, the last event's place before a decision's event, and what its events said so far |

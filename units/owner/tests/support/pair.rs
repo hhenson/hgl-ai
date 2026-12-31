@@ -879,43 +879,68 @@ async fn an_accepted_answer_is_finished_by_the_other() {
 }
 
 /// A request that came too late was refused. The same id asked again, while that refusal is still
-/// there, is another request: its reply takes the refusal's place, once.
+/// there, is another request: its reply takes the refusal's place, once, wherever the first of the
+/// two is as the other is given it too.
 #[tokio::test]
 async fn a_request_that_was_late_is_answered_when_it_is_asked_again() {
-    let mut gate = Gate::new().await;
-    let (pair, second) = two(&mut gate, Tuning::default()).await;
-    let bus = gate.fleet.bus.clone();
-    let now = gate.fleet.clock.now();
-    // The hub in memory would give the later one a subject of its own, which NATS does not.
-    let asks = |until| {
-        let env = json!({ "id": "r-9", "kind": "req.owner.answer", "v": 1, "sender": "console",
-            "time": utc_stamp(now), "until": utc_stamp(until), "reply": "_INBOX.console.r-9" });
-        let msg = json!({ "env": env, "body": say(&gate.thread, "And now?") });
-        bus.inject("req.owner.answer", msg.to_string().into_bytes())
-    };
-    let states = |h: &MemoryHub| {
-        let mut all = h.replies();
-        all.retain(|(subject, _)| subject == "_INBOX.console.r-9");
-        let state = |(_, m): &(String, Message)| Reply::of(&m.body).unwrap().1.state;
-        all.iter().map(state).collect::<Vec<_>>()
-    };
-    let late = asks(now - Duration::minutes(1));
-    bus.until(|h| h.events(&late).contains(&Ev::Ack)).await;
-    assert_eq!(states(&bus), [State::Refused]);
+    for (replied, then) in [
+        (false, Then::Ends),
+        (false, Then::IsLate),
+        (true, Then::Ends),
+        (true, Then::IsLate),
+    ] {
+        let case = format!("replied: {replied}, {then:?}");
+        let mut gate = Gate::new().await;
+        let (pair, second) = two(&mut gate, Tuning::default()).await;
+        let bus = gate.fleet.bus.clone();
+        let now = gate.fleet.clock.now();
+        // The hub in memory would give the later one a subject of its own, which NATS does not.
+        let asks = |until| {
+            let env = json!({ "id": "r-9", "kind": "req.owner.answer", "v": 1,
+                "sender": "console", "time": utc_stamp(now), "until": utc_stamp(until),
+                "reply": "_INBOX.console.r-9" });
+            let msg = json!({ "env": env, "body": say(&gate.thread, "And now?") });
+            bus.inject("req.owner.answer", msg.to_string().into_bytes())
+        };
+        let states = |h: &MemoryHub| {
+            let mut all = h.replies();
+            all.retain(|(subject, _)| subject == "_INBOX.console.r-9");
+            let state = |(_, m): &(String, Message)| Reply::of(&m.body).unwrap().1.state;
+            all.iter().map(state).collect::<Vec<_>>()
+        };
+        let late = asks(now - Duration::minutes(1));
+        bus.until(|h| h.events(&late).contains(&Ev::Ack)).await;
+        assert_eq!(states(&bus), [State::Refused], "{case}");
 
-    let place = Place::new("REQ", late.seq + 1);
-    let held = bus.gate(&format!("ack:{place}"));
-    assert_eq!(asks(now + Duration::hours(1)), place);
-    held.reached().await;
-    assert_eq!(states(&bus), [State::Refused, State::Done]);
-    // The other is given it too, and leaves the reply as it is.
-    pair.only(1);
-    bus.redeliver(&place);
-    bus.until(|h| h.events(&place).contains(&Ev::Ack)).await;
-    held.open();
-    gate.up.stop().await.unwrap();
-    second.stop().await.unwrap();
-    assert_eq!(states(&bus), [State::Refused, State::Done]);
-    let texts = gate.fleet.texts(&gate.thread).await;
-    assert_eq!(texts.iter().filter(|text| *text == "And now?").count(), 1);
+        let place = Place::new("REQ", late.seq + 1);
+        let held = match replied {
+            false => Point::Step(pair.steps.hold(nth("reply r-9", 0))),
+            true => {
+                let ack = bus.gate(&format!("ack:{place}"));
+                Point::Acknowledges(ack, place.clone())
+            }
+        };
+        assert_eq!(asks(now + Duration::hours(1)), place);
+        assert_eq!(held.reached(&pair.steps).await, 0, "{case}");
+        pair.only(1);
+        let mut first = Some(gate.up);
+        match then {
+            Then::Ends => drop(first.take().unwrap().stop_unless(ready(())).await),
+            Then::IsLate => bus.redeliver(&place),
+        }
+        bus.until(|h| h.events(&place).contains(&Ev::Ack)).await;
+        assert_eq!(states(&bus), [State::Refused, State::Done], "{case}");
+        held.open();
+        if let Some(first) = first {
+            if let Point::Step(step) = &held {
+                assert!(step.over().await, "{case}");
+            }
+            first.stop().await.unwrap();
+        }
+        second.stop().await.unwrap();
+        assert_eq!(states(&bus), [State::Refused, State::Done], "{case}");
+        let texts = gate.fleet.texts(&gate.thread).await;
+        let said = texts.iter().filter(|text| *text == "And now?");
+        assert_eq!(said.count(), 1, "{case}");
+    }
 }

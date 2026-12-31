@@ -831,10 +831,17 @@ impl NatsHub {
     async fn answer_to(&self, request: &Message, body: Value, first: bool) -> Result<()> {
         let mut target = request.reply_target()?;
         target.about.clone_from(&request.env.about);
-        self.answer_target(&target, body, first).await
+        self.answer_target(&target, body, first, None).await
     }
 
-    async fn answer_target(&self, target: &ReplyTarget, body: Value, first: bool) -> Result<()> {
+    /// `key` is the id that the hub knows the reply by, where not each reply is one of its own.
+    async fn answer_target(
+        &self,
+        target: &ReplyTarget,
+        body: Value,
+        first: bool,
+        key: Option<String>,
+    ) -> Result<()> {
         target.check()?;
         let (id, kind, subject) = (&target.id, &target.kind, &target.subject);
         // `reply.v1`: it names the request it answers.
@@ -860,7 +867,8 @@ impl NatsHub {
         let reply = self.message(draft);
         let mut headers = async_nats::HeaderMap::new();
         headers.insert(REQUEST_HEADER, target.binding.as_str());
-        self.put_where(subject, &reply.env.id, &reply, Some(headers), first, None)
+        let key = key.as_ref().unwrap_or(&reply.env.id);
+        self.put_where(subject, key, &reply, Some(headers), first, None)
             .await
             .map(drop)
     }
@@ -2075,8 +2083,17 @@ impl Hub for NatsHub {
         self.answer_to(request, body, true).await
     }
 
+    async fn answer_once(&self, request: &Message, body: Value) -> Result<()> {
+        let mut target = request.reply_target()?;
+        target.about.clone_from(&request.env.about);
+        let first = is_late(&body);
+        // The stream of the replies drops a second message under one id.
+        let key = format!("{}:{}", target.subject, request.place);
+        self.answer_target(&target, body, first, Some(key)).await
+    }
+
     async fn replace_reply(&self, target: &ReplyTarget, body: Value) -> Result<()> {
-        self.answer_target(target, body, false).await
+        self.answer_target(target, body, false, None).await
     }
 
     async fn consume(&self, durable: &str, filters: &[String]) -> Result<Deliveries> {

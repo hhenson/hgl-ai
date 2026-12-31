@@ -1295,6 +1295,16 @@ pub async fn answers_first_only_where_none(f: &dyn Fixture) {
             .await
             .unwrap();
         assert_eq!(reply(asker.request(draft(), until).await).body, replacement);
+        // Once for this record: over what is there, and then not again.
+        let once = Reply::value(json!("once")).body(id);
+        for body in [
+            once.clone(),
+            Reply::value(json!("twice")).body(id),
+            late().body(id),
+        ] {
+            unit.answer_once(&m, body).await.unwrap();
+            assert_eq!(reply(asker.request(draft(), until).await).body, once);
+        }
         // Kept until now: a retry joins a request that is not yet acknowledged.
         got.ack().await.unwrap();
     }

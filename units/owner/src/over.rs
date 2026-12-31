@@ -101,6 +101,12 @@ impl<L: Layer> Hub for Over<L> {
         self.after(write, id, self.hub().answer_if_empty(request, body).await)
     }
 
+    async fn answer_once(&self, request: &Message, body: Value) -> Result<()> {
+        let id = &request.env.id;
+        let write = self.0.before("reply", id, &body).await;
+        self.after(write, id, self.hub().answer_once(request, body).await)
+    }
+
     async fn consume(&self, durable: &str, filters: &[String]) -> Result<Deliveries> {
         Ok(self.0.given(self.hub().consume(durable, filters).await?))
     }

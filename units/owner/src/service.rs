@@ -11,8 +11,8 @@ use std::{
 
 use async_trait::async_trait;
 use hgl_ai_kit::{
-    Changed, Check, Ctx, Handled, Hub, HubError, Message, Override, Place, Reply, Running, Service,
-    State, Time, Unit, WayOutcome, clock::utc_stamp, hub,
+    Changed, Check, Ctx, Handled, Hub, HubError, Message, Override, Reply, Running, Service, Time,
+    Unit, WayOutcome, clock::utc_stamp, hub,
 };
 use serde_json::{Value, json};
 
@@ -54,8 +54,6 @@ const READ: [&str; 11] = [
 const INPUT: &str = "req.owner.answer";
 const FIND: &str = "req.owner.find";
 const IMPORT: &str = "req.owner.import";
-/// `<kind>.<id>`: the place of the request whose reply says that it was not done.
-const NOT_DONE: &str = "doc.owner.not-done.";
 
 struct Owner {
     live: Arc<Live>,
@@ -332,43 +330,10 @@ impl Unit for Owner {
     }
 
     /// The first reply to a request stays: where the hub gives it again, here or to another
-    /// instance, the asker can have read it. The same id asked again later is another request on the
-    /// same reply subject. Its reply takes the place of one that said it was not done, as the
-    /// kit's to one that came late.
+    /// instance, the asker can have read it. The same id asked again later is another request, whose
+    /// reply takes the place of the earlier one, such as the kit's refusal of one that came late.
     async fn answer(&self, ctx: &Ctx, msg: &Message, reply: Reply) -> hub::Result<()> {
-        let hub = ctx.hub.as_ref();
-        let name = format!("{NOT_DONE}{}.{}", msg.env.kind, msg.env.id);
-        let not_done = reply.state != State::Done;
-        let body = reply.body(&msg.env.id);
-        let place = json!(msg.place);
-        let there = hub.doc_get(&name).await?;
-        let earlier = there.filter(|doc| {
-            let first = serde_json::from_value::<Place>(doc.value.clone());
-            first.is_ok_and(|first| first < msg.place)
-        });
-        let Some(earlier) = earlier else {
-            // Before the reply, so that none is there without it.
-            if not_done {
-                match hub.doc_create(&name, place).await {
-                    Ok(_) | Err(HubError::Conflict { .. }) => {}
-                    Err(e) => return Err(e),
-                }
-            }
-            return hub.answer_if_empty(msg, body).await;
-        };
-        // After the reply, so that a stop between the two leaves no earlier one in its place.
-        hub.answer(msg, body).await?;
-        let done = match not_done {
-            true => hub
-                .doc_update(&name, place, earlier.revision)
-                .await
-                .map(drop),
-            false => hub.doc_delete(&name, earlier.revision).await,
-        };
-        match done {
-            Ok(()) | Err(HubError::Conflict { .. }) => Ok(()),
-            Err(e) => Err(e),
-        }
+        ctx.hub.answer_once(msg, reply.body(&msg.env.id)).await
     }
 
     async fn request(&self, ctx: &Ctx, msg: &Message) -> Reply {

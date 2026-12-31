@@ -187,6 +187,11 @@ first error without waiting for those reads. Handlers share the service task, so
 move blocking work off the async thread.
 
 Every other request keeps its documents, so name only one that writes nothing.
+`Hub::answer_once` keeps the first reply to each request record: a delivery given again, also to
+another instance, leaves it in place. A later record under the same id replaces the earlier one's
+reply. The hub on NATS does this by the message id, within the duplicate window of `REPLY`, which is
+as long as a reply is kept.
+
 For either kind of request, returning `Ok(false)` from `Unit::answer_or_later` gives
 back that delivery for retry after `Service::retry`. The service continues handling
 other requests.
