@@ -41,9 +41,8 @@ and files.
 5. **Code is moved, never linked, and not written again without a reason.** A unit
    copies v2's files with their tests, keeps the logic, and changes what its contract
    needs: what it called directly in another crate becomes a message or a command of
-   that unit's contract. A rewrite is stated in the task with its reason. A unit's
-   README names the v2 commit that it was copied from, so a later fix to v2 can be
-   found and carried over.
+   that unit's contract. A rewrite is stated in the task with its reason.
+   A unit's README or a page of it names the v2 commit that it was copied from, so a later fix to v2 can be found and carried over.
 6. **The gate of a change is v3's own builder and tester,** by the `recipe.toml` and the
    `tests.toml` of its area. They run no integration test: the nightly and the release do.
    `ci/v3-hub-units.txt` lists the units that run on the hub host only.
@@ -56,6 +55,10 @@ and files.
    contract is added and the pull request lists it for the designer's read. A task's
    "Open" list holds what its reader could not settle from the card: the designer
    answers it on the issue before the unit starts.
+9. **A unit's text has a page for each subject:** `units/<unit>/docs/<subject>.md`.
+   The `README.md` says what the unit is, how it runs, its commands and its ways past a stall, and lists the pages.
+   A change edits the page of its subject and touches the README only for these.
+   In new and changed text each sentence stands on a line of its own; the rest of the paragraph is not filled again.
 
 `checks change` counts sleeps, polling loops and time-outs in the test code of the units
 and the kit (`test-sleeps`, `units/checks/README.md`); the rules of `AGENTS.md` on real

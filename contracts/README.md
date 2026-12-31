@@ -691,6 +691,11 @@ object with one key, its kind: `{"issue": {"repo", "issue"}}`, `{"thread": id}` 
   author's and the reviewer's.
 - A reader keeps an entry of a kind that it does not know, shows it as "other" and never
   counts it as over. Such a task does not wake by itself. An assign still starts it.
+- `waits_for` counts only in the `blocked` of a worker (`env.seat_parts.kind` is `worker`).
+  From a control seat or its topic, as with a designer's edits or an architect's objection,
+  it is passed over and makes no wait (reader check).
+- `since` is the hub's time, since a wait is a duration. `said` names the event and the
+  worker only where a worker's event gave the wait.
 - An event without `waits_for` means what it meant before the field came.
 
 ## Rights follow the names

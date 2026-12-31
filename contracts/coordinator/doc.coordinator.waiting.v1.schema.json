@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "doc.coordinator.waiting.<repo>.<n>, the repo in the form of key-token.v1: a task that waits for something named, since when and who said it (hgl-ai#7239). Not from v2. Level: the task's. It holds nothing of a session. Only the coordinator writes it, from an evt.roles.blocked with `waits_for`; a later one replaces it. The key is deleted when every entry is over, when the task is assigned again, or when it ends. No document: nothing that the task waits for was named, which does not say that it can go on. doc.coordinator.blocked is another record: v2's verdict of a dispatch, with a reason in words for each block.",
+  "description": "doc.coordinator.waiting.<repo>.<n>, the repo in the form of key-token.v1: a task that waits for something named, since when and who said it (hgl-ai#7239). Not from v2. Level: the task's. It holds nothing of a session. Only the coordinator writes it, from the evt.roles.blocked of a worker (`env.seat_parts.kind` is `worker`) with `waits_for`; a later one replaces it. A `waits_for` from a control seat or its topic is passed over and makes no wait (reader check). The key is deleted when every entry is over, when the task is assigned again, or when it ends. No document: nothing that the task waits for was named, which does not say that it can go on. doc.coordinator.blocked is another record: v2's verdict of a dispatch, with a reason in words for each block.",
   "type": "object",
   "properties": {
     "task": {
@@ -28,12 +28,12 @@
       "items": {
         "$ref": "../roles/evt.roles.blocked.v1.schema.json#/properties/waits_for/items"
       },
-      "description": "The event's `waits_for`, as it was said: 1 to 8 entries (reader check), also those of a kind that the coordinator does not know. An entry that is over stays in the list until the document goes."
+      "description": "What the task waits for, as it was said, in the form of the event's `waits_for`: 1 to 8 entries (reader check), also those of a kind that the coordinator does not know. An entry that is over stays in the list until the document goes."
     },
     "since": {
       "type": "string",
       "pattern": "^[0-9]{8}T[0-9]{6}Z$",
-      "description": "When the wait began, UTC: the `time` of the event. Where a later event names the same entries again, the first time stays."
+      "description": "When the wait began, UTC: the time at which the hub took the event. Where a later event names the same entries again, the first time stays."
     },
     "said": {
       "type": "object",
@@ -41,28 +41,27 @@
         "event": {
           "type": "string",
           "pattern": "^[A-Za-z0-9_-]{1,160}$",
-          "description": "The event's id."
+          "description": "The id of the evt.roles.blocked. Absent where no such event gave the wait."
         },
         "sender": {
           "type": "string",
           "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
-          "description": "The hub identity that published it, such as the bridge of a host."
+          "description": "The hub identity that said it, such as the bridge of a host for a worker."
         },
         "seat_parts": {
           "$ref": "../bridge/seat-parts.v1.schema.json",
-          "description": "The worker whose words they are. Absent where the envelope has none."
+          "description": "The worker whose words they are: its `kind` is `worker` (reader check). Absent where no worker said it."
         },
         "role": {
           "type": "string",
           "pattern": "^[a-z][a-z-]{0,31}$",
-          "description": "The role of that worker, as the envelope has it."
+          "description": "The role of that worker, as the envelope has it. Absent where no worker said it."
         }
       },
       "required": [
-        "event",
         "sender"
       ],
-      "description": "Who said it: from the envelope of the last evt.roles.blocked that gave this list."
+      "description": "Who said it: for an evt.roles.blocked, from the envelope of the last one that gave this list."
     }
   },
   "required": [

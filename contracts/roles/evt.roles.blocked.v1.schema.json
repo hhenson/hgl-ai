@@ -95,7 +95,7 @@
         },
         "description": "One thing that the task waits for: an object with exactly one key, which is its kind (reader check). Known kinds: `issue`, `thread` and `operator`. The list of kinds is open: a reader keeps an entry with any other key, shows it as \"other\" and never counts it as over."
       },
-      "description": "Added (hgl-ai#7239): what the task waits for, 1 to 8 entries (reader check). The wait ends when every one is over. A list that fails a reader check is read as if the field were absent, and `text` still holds. Without this field the event means what it meant before: something blocks the task, and only `text` says what. Not together with `commit_refused` (reader check: that one counts, and this is passed over)."
+      "description": "Added (hgl-ai#7239): what the task waits for, 1 to 8 entries (reader check). It counts only in the `blocked` of a worker (`env.seat_parts.kind` is `worker`). From a control seat or its topic it is passed over (reader check), and the event means what it means without it. The wait ends when every one is over. A list that fails a reader check is read as if the field were absent, and `text` still holds. Without this field the event means what it meant before: something blocks the task, and only `text` says what. Not together with `commit_refused` (reader check: that one counts, and this is passed over)."
     }
   },
   "required": [
