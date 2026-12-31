@@ -35,9 +35,9 @@ const MAX_IDS: usize = 64;
 /// Core short scalar identifiers retained alongside fields explicitly named in
 /// `doc.rules.urgent`, so rule narrowing (e.g. filtering by `level`, `host`, `on`, or
 /// `target`) keeps working while unrelated or arbitrary extra fields stay bounded out.
-const CORE_FIELDS: [&str; 14] = [
+const CORE_FIELDS: [&str; 15] = [
     "kind", "level", "on", "target", "host", "repo", "platform", "role", "state", "problem",
-    "schedule", "seat", "builder", "priority",
+    "schedule", "seat", "builder", "priority", "unit",
 ];
 
 /// Current state backing an active stall, checked on `watch` ticks so reminders rely on
@@ -189,12 +189,16 @@ pub struct Ledger {
     /// Keys of stalls evicted under size pressure (distinguishing eviction from resolution).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub evicted: Vec<String>,
+    /// Keys of the stalls that are told once and never again (`is_told_once`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub told: Vec<String>,
 }
 
 /// What the notifier should do when an `evt.watcher.stall` arrives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Decision {
-    /// This exact event id was already committed to the ledger.
+    /// This exact event id was already committed to the ledger, or its stall is told once
+    /// and the owner has it.
     Duplicate,
     /// Do not push to the owner (not urgent, or active within its repeat wait).
     Suppress,
@@ -427,6 +431,52 @@ pub(crate) fn gate_ids(b: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// What the schema of v6 cannot say (`contracts/README.md`). An older version has none of it.
+pub(crate) fn reader_check(msg: &Message) -> Result<(), &'static str> {
+    if msg.env.v < 6 {
+        return Ok(());
+    }
+    let b = &msg.body;
+    let rows = |field: &str| b[field].as_array().map(Vec::as_slice).unwrap_or_default();
+    match text(b, "kind") {
+        "version_drift" => {
+            let hosts: BTreeSet<_> = rows("hosts").iter().map(|h| text(h, "host")).collect();
+            let versions: BTreeSet<_> = rows("hosts").iter().map(|h| text(h, "version")).collect();
+            if hosts.len() != rows("hosts").len() {
+                return Err("a host is named twice");
+            }
+            if hosts.len() < 2 || versions.len() < 2 {
+                return Err("no two hosts differ");
+            }
+        }
+        "disk" => {
+            let budget = b["target_budget_gb"].as_u64().unwrap_or_default();
+            let budget = budget.saturating_mul(1_000_000_000);
+            let within = |row: &Value| row["build_bytes"].as_u64().is_some_and(|n| n <= budget);
+            if rows("over_budget").iter().any(within) {
+                return Err("a tree in over_budget is within the budget");
+            }
+        }
+        "turns_at_limit" => {
+            if b["turns"].as_u64() < b["limit"]["turns"].as_u64() {
+                return Err("fewer turns than the limit");
+            }
+            let tasks: BTreeSet<_> = rows("tasks").iter().map(task_display).collect();
+            if tasks.len() != rows("tasks").len() {
+                return Err("a task is named twice");
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// A count that was reached is no state that lasts: it is told once for its key, and has no
+/// reminder. The watcher reports it again under another key, after it was below the number.
+fn is_told_once(b: &Value) -> bool {
+    text(b, "kind") == "turns_at_limit"
+}
+
 fn has_new_gate_id(b: &Value, named_ids: &[String]) -> bool {
     let ids = gate_ids(b);
     !ids.is_empty() && ids.iter().any(|id| !named_ids.contains(id))
@@ -442,6 +492,9 @@ pub(crate) async fn decide(
     let (ledger, _) = load(hub).await?;
     let observation = ledger.observation(msg, urgent);
     if ledger.seen_events.contains(&msg.env.id) {
+        return Ok((Decision::Duplicate, observation));
+    }
+    if ledger.told.contains(&observation.key) {
         return Ok((Decision::Duplicate, observation));
     }
     if !urgent {
@@ -559,6 +612,19 @@ pub fn summary_for(msg: &Message, title_chars: usize) -> String {
 pub async fn record(hub: &dyn Hub, input: RecordInput<'_>) -> hub::Result<()> {
     let msg = input.msg;
     let k = input.key;
+    if is_told_once(&msg.body) {
+        let told = change(hub, None, |ledger| {
+            if ledger.seen_events.contains(&msg.env.id) {
+                return false;
+            }
+            push_capped(&mut ledger.seen_events, msg.env.id.clone(), KEPT);
+            if input.pushed {
+                push_capped(&mut ledger.told, k.to_owned(), KEPT);
+            }
+            true
+        });
+        return told.await.map(drop);
+    }
     let reader_wait = ReaderWait::of(&msg.body);
     let target = state_target(&msg.body);
     let state_backed = match target.doc_key() {
@@ -1433,7 +1499,8 @@ fn seat_parts_display(v: &Value) -> String {
 /// Canonical deduplication key for an `evt.watcher.stall` body, naming the stalled thing
 /// rather than moving counters or event ids. Includes `since` for `ready_stalled` and
 /// `reader_stopped` and `not_run_wait` build/run so a fresh wait alerts immediately;
-/// gate stalls key by `(repo, pr, head, main)` and track `named_ids`.
+/// gate stalls key by `(repo, pr, head, main)` and track `named_ids`. `turns_at_limit` keys
+/// by the turn that reached the number.
 pub fn key(b: &Value) -> String {
     let raw = match text(b, "kind") {
         "nightly" => format!(
@@ -1548,6 +1615,10 @@ pub fn key(b: &Value) -> String {
             seat_parts_key(&b["worker"]),
             num(b, "binding")
         ),
+        "version_drift" => format!("version_drift:{}:{}", text(b, "unit"), text(b, "since")),
+        "test_queue_idle" => format!("test_queue_idle:{}:{}", text(b, "host"), text(b, "since")),
+        // Two crossings can fall in one second, so `since` is no key.
+        "turns_at_limit" => format!("turns_at_limit:{}:{}", text(b, "host"), text(b, "turn")),
         other => format!("other:{other}"),
     };
     short(raw)
@@ -1783,8 +1854,56 @@ fn detail(on: &str, b: &Value) -> String {
             num(b, "binding"),
             text(b, "since")
         ),
+        "version_drift" => {
+            let runs = |h: &Value| format!("{} {}", text(h, "host"), text(h, "version"));
+            format!(
+                "{} versions differ since {}: {}",
+                text(b, "unit"),
+                text(b, "since"),
+                joined(&b["hosts"], runs)
+            )
+        }
+        "test_queue_idle" => format!(
+            "{} test run(s) waiting on {} beside {} free slot(s) since {}",
+            num(b, "waiting"),
+            text(b, "host"),
+            num(b, "free"),
+            text(b, "since")
+        ),
+        "turns_at_limit" => {
+            let mut s = format!(
+                "{} turn(s) on {} ended at the time limit within {} (number reached {})",
+                num(b, "turns"),
+                text(b, "host"),
+                period(b["limit"]["seconds"].as_u64().unwrap_or_default()),
+                text(b, "since")
+            );
+            let tasks = joined(&b["tasks"], task_display);
+            if !tasks.is_empty() {
+                s += &format!(": {tasks}");
+            }
+            s
+        }
         other => format!("{other} on {on}"),
     }
+}
+
+fn task_display(task: &Value) -> String {
+    format!("{}#{}", text(task, "repo"), num(task, "issue"))
+}
+
+/// Seconds in the largest unit that has them whole, as `parse_duration` reads them.
+fn period(seconds: u64) -> String {
+    match seconds {
+        s if s > 0 && s % 3600 == 0 => format!("{}h", s / 3600),
+        s if s > 0 && s % 60 == 0 => format!("{}m", s / 60),
+        s => format!("{s}s"),
+    }
+}
+
+fn joined(v: &Value, show: impl Fn(&Value) -> String) -> String {
+    let items = v.as_array().map(Vec::as_slice).unwrap_or_default();
+    items.iter().map(show).collect::<Vec<_>>().join(", ")
 }
 
 fn joined_list(v: &Value) -> String {

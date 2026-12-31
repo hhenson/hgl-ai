@@ -2489,3 +2489,169 @@ async fn an_instead_hold_blocks_tick_reminders_until_the_hold_ends() {
         "stall still open: hgl-ai#2410 waiting on landing since 20261218T203000Z"
     );
 }
+
+fn v6_example(name: &str) -> Value {
+    let path = format!("watcher/evt.watcher.stall.v6.examples/ok/{name}.json");
+    serde_json::from_str(&CONTRACTS[&path]).unwrap()
+}
+
+/// Every `ok` example of v6 is taken, and every `bad` and `reader-bad` one is refused.
+#[tokio::test]
+async fn the_v6_stall_examples_are_taken_or_refused() {
+    let fleet = Fleet::new(&[]).await;
+    let mut up = fleet.start().await;
+    let mut played = std::collections::BTreeMap::new();
+    for (n, (name, text)) in CONTRACTS.iter().enumerate() {
+        let Some(rest) = name.strip_prefix("watcher/evt.watcher.stall.v6.examples/") else {
+            continue;
+        };
+        // Some examples share an id, and a repeat would not show what became of the second.
+        let mut event: Value = serde_json::from_str(text).unwrap();
+        let id = format!("example-{n}");
+        event["env"]["id"] = json!(id);
+        fleet.inject_stall(&event);
+        let outcome = handled(&mut up, &id).await;
+        let group = rest.split('/').next().unwrap();
+        if group == "ok" {
+            assert_eq!(outcome, Handled::Done, "{name}");
+        } else {
+            assert!(
+                matches!(outcome, Handled::Refused(_)),
+                "{name}: {outcome:?}"
+            );
+            assert_eq!(fleet.item(&id).await, None, "{name}");
+        }
+        *played.entry(group.to_owned()).or_insert(0_usize) += 1;
+    }
+    let groups: Vec<_> = played.keys().map(String::as_str).collect();
+    assert_eq!(groups, ["bad", "ok", "reader-bad"]);
+}
+
+/// The checks are of v6: v4 lets a further field of a disk stall be anything.
+#[tokio::test]
+async fn a_v4_disk_stall_is_not_held_to_the_checks_of_v6() {
+    let path =
+        "watcher/evt.watcher.stall.v6.examples/reader-bad/disk-over-budget-within-budget.json";
+    let mut event: Value = serde_json::from_str(&CONTRACTS[path]).unwrap();
+    event["env"]["v"] = json!(4);
+    let fleet = Fleet::new(&[]).await;
+    let mut up = fleet.start().await;
+    fleet.inject_stall(&event);
+    assert_eq!(handled(&mut up, "stall-disk-host-a-2").await, Handled::Done);
+}
+
+#[tokio::test]
+async fn the_new_kinds_of_v6_say_what_they_are_about() {
+    let mut fleet = Fleet::new(&[]).await;
+    let _up = fleet.start().await;
+    for (name, title) in [
+        (
+            "version-drift",
+            "stall: bridge versions differ since 20261230T201500Z: host-a 9f03a7e5, host-b 4be1c0d2",
+        ),
+        (
+            "test-queue-idle",
+            "stall: 12 test run(s) waiting on host-b beside 3 free slot(s) since 20261230T101500Z",
+        ),
+        (
+            "turns-at-limit",
+            "stall: 3 turn(s) on host-a ended at the time limit within 4h \
+             (number reached 20261231T104500Z): demo#12, demo#15",
+        ),
+    ] {
+        fleet.inject_stall(&v6_example(name));
+        assert_eq!(fleet.attempts.recv().await.unwrap().title, title);
+    }
+}
+
+/// Without tasks the title ends with the time.
+#[tokio::test]
+async fn turns_at_the_limit_without_tasks_name_none() {
+    let mut fleet = Fleet::new(&[]).await;
+    let _up = fleet.start().await;
+    fleet.inject_stall(&v6_example("turns-at-limit-without-tasks"));
+    let title = fleet.attempts.recv().await.unwrap().title;
+    assert!(
+        title.ends_with("(number reached 20261231T104500Z)"),
+        "{title}"
+    );
+}
+
+/// One message for a crossing on a host: not for the same event, nor for another event of
+/// the same crossing, also after the repeat wait and quiet `watch` cycles.
+#[tokio::test]
+async fn turns_at_the_limit_are_told_once_for_each_host_and_crossing() {
+    let mut fleet = Fleet::new(&[]).await;
+    let mut up = fleet.start().await;
+    let first = v6_example("turns-at-limit");
+    let id = first["env"]["id"].as_str().unwrap();
+    fleet.inject_stall(&first);
+    assert_eq!(handled(&mut up, id).await, Handled::Done);
+    assert!(fleet.attempts.recv().await.is_some());
+
+    // The hub can store an event twice under its id.
+    let again = fleet.inject_stall(&first);
+    up.running
+        .wait(|s| s.handled.iter().any(|(at, ..)| *at == again))
+        .await;
+    let mut more = first.clone();
+    more["env"]["id"] = json!("same-crossing");
+    more["body"]["turns"] = json!(4);
+    fleet.inject_stall(&more);
+    assert_eq!(handled(&mut up, "same-crossing").await, Handled::Done);
+
+    for (n, tick) in ["turns-tick-1", "turns-tick-2"].into_iter().enumerate() {
+        fleet.after(30_000);
+        fleet.stall_tick(tick, "watch", n as u64 + 1, 300).await;
+        assert_eq!(handled(&mut up, tick).await, Handled::Done);
+    }
+    more["env"]["id"] = json!("same-crossing-later");
+    fleet.inject_stall(&more);
+    assert_eq!(handled(&mut up, "same-crossing-later").await, Handled::Done);
+    for quiet in ["same-crossing", "same-crossing-later"] {
+        assert_eq!(fleet.item(quiet).await, None);
+    }
+
+    // Another host, and another crossing on the first one in the same second.
+    let mut other = first.clone();
+    other["env"]["id"] = json!("other-host");
+    other["body"]["host"] = json!("host-b");
+    let mut crossing = first.clone();
+    crossing["env"]["id"] = json!("next-crossing");
+    crossing["body"]["turn"] = json!("20261231T084501Z-host-a-impl-demo-16-1-1");
+    for (id, event, host) in [
+        ("other-host", &other, "host-b"),
+        ("next-crossing", &crossing, "host-a"),
+    ] {
+        fleet.inject_stall(event);
+        assert_eq!(handled(&mut up, id).await, Handled::Done);
+        // The next message is this one, so nothing before it was sent twice.
+        let title = fleet.attempts.recv().await.unwrap().title;
+        assert!(
+            title.starts_with(&format!("stall: 3 turn(s) on {host} ")),
+            "{title}"
+        );
+    }
+    assert!(fleet.attempts.try_recv().is_err());
+}
+
+/// One that was not urgent is not told, so it is told where the rules make it urgent.
+#[tokio::test]
+async fn turns_at_the_limit_that_were_not_urgent_can_be_told_later() {
+    let mut fleet = Fleet::new(&[]).await;
+    let mut up = fleet.start().await;
+    let rules = fleet.bus.connect("rules");
+    let mut event = v6_example("turns-at-limit");
+    for (id, kind) in [("quiet", "disk"), ("told", "turns_at_limit")] {
+        let row = json!({ "event": stall::KIND, "when": { "kind": [kind] } });
+        let now = rules.doc_get(RULES).await.unwrap().unwrap();
+        let urgent = json!({ "urgent": [row] });
+        rules.doc_update(RULES, urgent, now.revision).await.unwrap();
+        event["env"]["id"] = json!(id);
+        fleet.inject_stall(&event);
+        assert_eq!(handled(&mut up, id).await, Handled::Done);
+    }
+    assert_eq!(fleet.item("quiet").await, None);
+    assert!(fleet.attempts.recv().await.is_some());
+    fleet.settled("told", "sent", "").await;
+}
