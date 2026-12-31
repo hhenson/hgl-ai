@@ -1,0 +1,36 @@
+{
+  "seat": "architect",
+  "role": "architect",
+  "number": 2,
+  "place": {
+    "account": "codex-b",
+    "model": "model-b",
+    "host": "host-b"
+  },
+  "cause": "pin",
+  "reason": "compare the second provider for a day",
+  "since": "20261231T093000Z",
+  "rules": 41,
+  "from": {
+    "account": "claude-a",
+    "model": "model-a",
+    "effort": "high",
+    "host": "host-a"
+  },
+  "request": "ov-20261231-001",
+  "taken": [
+    {
+      "request": "ov-20270101-001",
+      "way": "release-seat",
+      "at": "20270101T093000Z",
+      "before": {
+        "account": "codex-b",
+        "model": "model-b",
+        "request": "ov-20261231-001",
+        "by": "operator",
+        "at": "20261231T093000Z",
+        "reason": "compare the second provider for a day"
+      }
+    }
+  ]
+}

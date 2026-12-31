@@ -1,0 +1,19 @@
+{
+  "env": {
+    "id": "ov-20261231-108",
+    "kind": "req.coordinator.override",
+    "v": 3,
+    "time": "20261218T170000Z",
+    "sender": "operator",
+    "until": "20261218T170500Z",
+    "reply": "_INBOX.operator.ov-20261231-108"
+  },
+  "body": {
+    "way": "unblock",
+    "item": {
+      "repo": "hgl-ai",
+      "issue": 2391
+    },
+    "reason": "#2410 was split; #2391 no longer needs it"
+  }
+}

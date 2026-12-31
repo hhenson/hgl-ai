@@ -821,8 +821,10 @@ The coordinator reads the landing file again for each message, as the lander
 does at each check, so both take the tier from the same `tier3_paths` (#7249).
 If the file gives a Ready change another tier, its next route publishes the
 candidate anew: at an event of the task, such as the lander's status, or at other
-rules. A file that cannot be read whole changes nothing, and the health check
-`followed` warns of it.
+rules. One that a stop kept off the record goes out at the next route, before any
+newer one. A file that cannot be read or parsed changes nothing, and the health
+check `followed` warns of it. Replace the file whole, as `install landing FILE
+--policy` does: one cut between two rows can still parse, here and in the lander.
 
 ## Review routing
 

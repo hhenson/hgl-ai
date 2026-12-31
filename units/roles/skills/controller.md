@@ -1,3 +1,4 @@
 - `hgl-ai rules set KEY VALUE --reason TEXT`, `hgl-ai rules revert REVISION --reason TEXT` and `hgl-ai hold set` or `hgl-ai hold clear` change the rules.
-- `hgl-ai build again ID` and `hgl-ai test again ID` run again what was not run.
+- `hgl-ai build again ID` runs a build again that was not run.
+- `hgl-ai test again ID` runs a test run again that was not run.
 - `hgl-ai coordinator again ESCALATION --reason TEXT` gives a stalled worker one more turn, once for each escalation.

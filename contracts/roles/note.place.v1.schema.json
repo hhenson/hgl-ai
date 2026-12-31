@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "note.place: the coordinator's, to the control seat whose role is `controller`: a standing role moved, waits, or serves again (hgl-ai#7215). Not from v2. Level: the task's. It belongs to the role, whatever model serves. It is information and no assignment, and asks for no answer. One for each evt.coordinator.place of another role, sent after it. There is none for the controller's own place, which would start a turn only to say where it runs: the event tells a person. env.about is absent, so it opens no topic at the seat, as note.triage. env.id is `note-` and the event's id, so a replay is the same note.",
+  "type": "object",
+  "properties": {
+    "text": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1024,
+      "description": "One or two lines for the controller: the role, from, to and why, or the first place with room and its time."
+    },
+    "event": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,160}$",
+      "description": "The id of the evt.coordinator.place."
+    },
+    "seat": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+      "description": "The role's seat."
+    }
+  },
+  "required": [
+    "text",
+    "event",
+    "seat"
+  ]
+}

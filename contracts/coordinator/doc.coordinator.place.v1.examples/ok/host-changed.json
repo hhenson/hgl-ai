@@ -1,0 +1,24 @@
+{
+  "seat": "architect",
+  "role": "architect",
+  "number": 2,
+  "place": {
+    "account": "claude-a",
+    "model": "model-a",
+    "effort": "high",
+    "host": "host-b"
+  },
+  "cause": "rules",
+  "reason": "claude-a is on host-b now",
+  "since": "20261231T080000Z",
+  "rules": 42,
+  "from": {
+    "account": "claude-a",
+    "model": "model-a",
+    "effort": "high",
+    "host": "host-a"
+  },
+  "untold": [
+    "moved"
+  ]
+}

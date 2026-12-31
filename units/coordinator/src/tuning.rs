@@ -478,16 +478,18 @@ impl Live {
         self.state().landing_unread
     }
 
-    /// Read both files again. One that cannot be read whole, such as one half
-    /// written, changes nothing.
+    /// Read both files again. One that cannot be read or parsed changes nothing.
+    /// A landing file cut between two rows can still parse. The owner's command
+    /// puts a new one in place whole, and the lander relies on that too.
     pub fn refresh(&self) {
         let Some(path) = &self.path else { return };
+        // Held over the reading, so that no older one is kept over a newer one.
+        let mut state = self.state();
         let read = settings::load_from::<Settings>(path, "coordinator");
         let landing = read.as_ref().ok().map(|s| {
             let text = std::fs::read_to_string(&s.landing).ok()?;
             toml::from_str::<LandingSettings>(&text).ok()
         });
-        let mut state = self.state();
         if let Some(landing) = landing {
             state.landing_unread = landing.is_none();
             if landing.is_some() {
