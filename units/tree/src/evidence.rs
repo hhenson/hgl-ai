@@ -206,11 +206,12 @@ impl Trees {
         let mut pending = work.to_vec();
         pending.sort_unstable();
         pending.dedup();
+        if pending.contains(&tip) {
+            return Ok(false);
+        }
+        let limit = format!("--max-count={}", crate::restore::TIPS_PER_COMMAND);
         loop {
-            if pending.contains(&tip) {
-                return Ok(false);
-            }
-            // Once a candidate leaves the ancestry of the first parent, it came
+            // Once a candidate leaves the ancestry of the first-parent line, it came
             // through a merge. At main itself it must be reachable to begin with.
             let mut remaining = Vec::new();
             for id in pending {
@@ -240,19 +241,22 @@ impl Trees {
                     "--no-replace-objects",
                     "rev-list",
                     "--first-parent",
-                    "--max-count=2",
+                    "--skip=1",
+                    &limit,
                     &tip,
                     "--",
                 ],
             )?;
-            let mut line = line.lines();
-            if line.next() != Some(tip.as_str()) {
-                return Ok(false);
+            // Check every commit before excluding candidates at the next boundary.
+            let mut last = None;
+            for parent in line.lines() {
+                check_head(parent)?;
+                if pending.iter().any(|id| id == parent) {
+                    return Ok(false);
+                }
+                last = Some(parent);
             }
-            let Some(parent) = line.next() else {
-                return Ok(false);
-            };
-            check_head(parent)?;
+            let Some(parent) = last else { return Ok(false) };
             tip = parent.to_owned();
         }
     }
@@ -325,14 +329,35 @@ mod tests {
             (" refs/heads/main", 0, &format!("{main}\trefs/heads/main\n")),
             (&format!(" {main}"), 0, ""),
             (&format!("--is-ancestor {task} {main}"), 0, ""),
-            (
-                "--first-parent --max-count=2",
-                0,
-                &format!("{main}\n{parent}\n"),
-            ),
+            ("--first-parent --skip=1", 0, &format!("{parent}\n")),
             (&format!("--is-ancestor {task} {parent}"), 1, ""),
         ]);
         assert!(f.trees.landed(&f.dir.join("src"), "demo", &[task]).unwrap());
+        f.script.done();
+    }
+
+    #[test]
+    fn a_distant_first_parent_takes_two_batches() {
+        let f = fixture();
+        let main = "a".repeat(40);
+        let task = "b".repeat(40);
+        let count = crate::restore::TIPS_PER_COMMAND;
+        use std::fmt::Write as _;
+        let mut batch = String::new();
+        for n in 1..=count {
+            writeln!(batch, "{n:040x}").unwrap();
+        }
+        let last = format!("{count:040x}");
+        let limit = format!("--max-count={count}");
+        f.script.expect(&[
+            (" refs/heads/main", 0, &format!("{main}\trefs/heads/main\n")),
+            (&format!(" {main}"), 0, ""),
+            (&format!("--is-ancestor {task} {main}"), 0, ""),
+            (&format!("{limit} {main}"), 0, &batch),
+            (&format!("--is-ancestor {task} {last}"), 0, ""),
+            (&format!("{limit} {last}"), 0, &format!("{task}\n")),
+        ]);
+        assert!(!f.trees.landed(&f.dir.join("src"), "demo", &[task]).unwrap());
         f.script.done();
     }
 }

@@ -91,14 +91,19 @@ impl Git {
         if let Some(script) = &self.script {
             return Ok(script.next(&args));
         }
-        let verb = match args.as_slice() {
-            [flag, _, verb, ..] if flag == "--git-dir" => Some(verb),
-            _ => args.first(),
+        let invocation = match args.as_slice() {
+            [flag, _, rest @ ..] if flag == "--git-dir" => rest,
+            other => other,
         };
-        let remote = matches!(
-            verb.and_then(|s| s.to_str()),
-            Some("fetch" | "ls-remote" | "push" | "clone")
-        );
+        let remote = match invocation.first().and_then(|s| s.to_str()) {
+            Some("fetch" | "ls-remote" | "push" | "clone") => true,
+            // update --init can clone a new repository or fetch a missing pin.
+            Some("submodule") => invocation
+                .iter()
+                .take_while(|arg| *arg != "--")
+                .any(|arg| arg == "update"),
+            _ => false,
+        };
         // A program exec'd while it is open for writing fails with ETXTBSY before it
         // runs (hgl-ai#1083: on a busy build host a just-written test `git` wrapper is
         // opened for writing again by another process between its write and its first

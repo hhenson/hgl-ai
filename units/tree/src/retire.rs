@@ -1256,6 +1256,41 @@ mod evidence_tests {
     }
 
     #[test]
+    fn losing_a_copy_during_the_second_prune_keeps_the_original() {
+        let (f, p) = gate();
+        let clone = f.trees.layout.clone_dir(&p.repo).unwrap();
+        std::fs::create_dir_all(&clone).unwrap();
+        let mut pending = evidence::Copies::default();
+        let mut journal = f
+            .trees
+            .survey(&p, &clone, removal(), &mut Vec::new(), &mut pending)
+            .unwrap();
+        let head = "a".repeat(40);
+        journal["result"]["local_branch"] = "side".into();
+        journal["old"] = json!(head);
+        f.trees.commit_removal(&p, &journal).unwrap();
+        pending.commit();
+        let copy = Path::new(journal["result"]["kept"]["dir"].as_str().unwrap()).join("note");
+        f.script.expect(&[
+            ("worktree prune", 0, ""),
+            ("show-ref --exists refs/heads/side", 0, ""),
+            ("rev-parse --verify refs/heads/side", 0, &head),
+            ("worktree list", 0, ""),
+            ("update-ref --no-deref -d", 128, ""),
+        ]);
+        f.script.remove_during("worktree prune", copy);
+        f.script.expect(&[("worktree prune", 0, "")]);
+        let kept = f.trees.finish_or_keep(&p, true, removal()).unwrap();
+        f.script.done();
+        assert!(kept["kept"]["files"].is_null());
+        let saved = Path::new(kept["salvage"].as_str().unwrap());
+        assert_eq!(
+            std::fs::read_to_string(saved.join("note")).unwrap(),
+            "only copy"
+        );
+    }
+
+    #[test]
     fn a_failed_journal_write_discards_the_copies() {
         let (f, p) = gate();
         std::fs::create_dir(p.journal_path(&p.root)).unwrap();

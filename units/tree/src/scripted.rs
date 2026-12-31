@@ -6,7 +6,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-type Reply = (String, i32, String, String);
+type Reply = (String, i32, String, String, Option<PathBuf>);
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Script(Arc<Mutex<VecDeque<Reply>>>);
@@ -14,7 +14,7 @@ pub(crate) struct Script(Arc<Mutex<VecDeque<Reply>>>);
 impl Script {
     pub(crate) fn next(&self, args: &[std::ffi::OsString]) -> std::process::Output {
         let mut script = self.0.lock().unwrap();
-        let (expected, code, out, err) = script
+        let (expected, code, out, err, remove) = script
             .pop_front()
             .unwrap_or_else(|| panic!("unexpected Git call {args:?}"));
         let actual = args
@@ -26,6 +26,9 @@ impl Script {
             actual.contains(&expected),
             "expected {expected}, got {actual}"
         );
+        if let Some(path) = remove {
+            std::fs::remove_file(path).unwrap();
+        }
         if code == 0 && expected == WORKTREE_ADD {
             lay_out_worktree(args);
         }
@@ -37,11 +40,22 @@ impl Script {
     }
 
     pub(crate) fn expect(&self, steps: &[(&str, i32, &str)]) {
-        self.0.lock().unwrap().extend(
-            steps
-                .iter()
-                .map(|(cmd, code, out)| (cmd.to_string(), *code, out.to_string(), String::new())),
-        );
+        self.0
+            .lock()
+            .unwrap()
+            .extend(steps.iter().map(|(cmd, code, out)| {
+                (cmd.to_string(), *code, out.to_string(), String::new(), None)
+            }));
+    }
+
+    pub(crate) fn remove_during(&self, cmd: &str, path: PathBuf) {
+        self.0.lock().unwrap().push_back((
+            cmd.to_owned(),
+            0,
+            String::new(),
+            String::new(),
+            Some(path),
+        ));
     }
 
     fn expect_failure(&self, cmd: &str, code: i32, stderr: &str) {
@@ -50,6 +64,7 @@ impl Script {
             code,
             String::new(),
             stderr.to_string(),
+            None,
         ));
     }
 

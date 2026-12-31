@@ -4984,31 +4984,108 @@ fn health_command_detects_bad_settings_work_root_git_locks_and_usage() {
     assert!(err.contains("usage: tree health [--json]"), "{err}");
 }
 
-#[test]
-fn stalled_remote_helper_releases_its_pipe_on_expiry() {
+/// Only the helper opens the writer. Its open releases the injected deadline,
+/// and EOF after cancellation proves that killing the leader alone did not suffice.
+fn stalled_git(e: &mut Env) -> std::sync::mpsc::Receiver<std::fs::File> {
     use std::os::unix::fs::PermissionsExt;
-    let dir = tempfile::tempdir().unwrap();
-    let mut runner = git(dir.path());
-    runner.program = dir.path().join("transport");
+    let alive = e.root.join("alive");
+    let block = e.root.join("block");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&alive)
+            .arg(&block)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let runner = &mut e.trees.git.git;
+    runner.program = e.root.join("transport");
     runner
         .env
-        .push(("HGL_TREE_GIT_TIMEOUT_SECS".into(), "1".into()));
+        .push(("ALIVE".into(), alive.clone().into_os_string()));
+    runner.env.push(("BLOCK".into(), block.into_os_string()));
     std::fs::write(
         &runner.program,
         r#"#!/bin/sh
-kill -0 -$$ || exit 1
-mkfifo wait || exit 2
-cat wait &
+case "$*" in
+    "ls-remote "*|"submodule --quiet update --init "*) ;;
+    *) exec git "$@" ;;
+esac
+sh -c 'exec 3>"$ALIVE"; read -r line <"$BLOCK"' &
 wait
 "#,
     )
     .unwrap();
     std::fs::set_permissions(&runner.program, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let error = runner
-        .output(dir.path(), ["ls-remote", "origin"])
-        .unwrap_err();
-    assert!(dir.path().join("wait").exists());
+    let (send, receive) = std::sync::mpsc::channel();
+    crate::git_remote::EXPIRE_AFTER.with(|hook| {
+        hook.set(Some(Box::new(move || {
+            send.send(std::fs::File::open(alive).unwrap()).unwrap();
+        })))
+    });
+    receive
+}
+
+fn helper_exited(ready: std::sync::mpsc::Receiver<std::fs::File>) {
+    use std::io::Read;
+    let mut pipe = ready.try_recv().expect("transport started");
+    assert_eq!(pipe.read(&mut [0]).unwrap(), 0);
+}
+
+#[test]
+fn a_stalled_transport_cannot_hold_a_changed_checkout_at_free() {
+    let mut e = env();
+    let make = serde_json::json!({"task":task(12),"create":{"kind":"implement","title":"Fix"},
+        "user":{"kind":"turn","seat":{"kind":"worker","role":"impl","repo":"demo","issue":12},
+            "turn":"20261219T103000Z-impl"}});
+    let dir = PathBuf::from(e.trees.take(&make, false).unwrap()["dir"].as_str().unwrap());
+    let p = crate::place::Place::parse(&e.trees, "build-1=demo=12").unwrap();
+    p.keep_head(
+        e.git
+            .run(&dir.join("src"), ["rev-parse", "HEAD"])
+            .unwrap()
+            .trim(),
+    )
+    .unwrap();
+    commit(&e.git, &dir.join("src"), "change", "new", "change");
+    let ready = stalled_git(&mut e);
+    let request = serde_json::json!({"key":p.key,"user":make["user"]});
+    assert_eq!(e.trees.free(&request).unwrap()["freed"], true);
+    helper_exited(ready);
+    assert!(!dir.join("user.json").exists());
+    assert!(!dir.join("pushed-head.json").exists());
+    assert_eq!(e.trees.free(&request).unwrap()["freed"], false);
+}
+
+#[test]
+fn initial_submodule_fill_stops_a_stalled_helper() {
+    let mut e = env();
+    let (dir, _) = pushed_tree(&e, 12);
+    let src = dir.join("src");
+    let pin = e.git.run(&src, ["rev-parse", "HEAD"]).unwrap();
+    std::fs::write(
+        src.join(".gitmodules"),
+        "[submodule \"lib\"]\npath = sub\nurl = ../lib.git\n",
+    )
+    .unwrap();
+    e.git.run(&src, ["add", ".gitmodules"]).unwrap();
+    e.git
+        .run(
+            &src,
+            [
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{},sub", pin.trim()),
+            ],
+        )
+        .unwrap();
+    let ready = stalled_git(&mut e);
+    let _lock = e.trees.lock_clone("demo").unwrap();
     assert!(
-        matches!(error, TreeError::Io {source,..} if source.kind()==std::io::ErrorKind::TimedOut)
+        e.trees
+            .fill_submodules(&src, crate::submodule::Fill::Copy)
+            .is_err()
     );
+    helper_exited(ready);
 }

@@ -225,6 +225,12 @@ impl Trees {
                 Ok(done) => return self.attach_id(p, done, ask.id),
                 Err(why) => why,
             };
+            // The second prune can also outlive a saved file. Only the
+            // current journal may authorize put_away to delete the originals.
+            journal = match self.journal(p) {
+                Ok((_, current)) => current,
+                Err(_) => return self.keep_rest(p, None, &why, ask),
+            };
         }
         let done = self.leave_rest(p, journal, &why)?;
         self.attach_id(p, done, ask.id)
