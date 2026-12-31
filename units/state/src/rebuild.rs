@@ -559,8 +559,11 @@ async fn attempt_parts(
 
     let writer = claim_writer(hub, None).await?;
     // This reads everything, and so does the next event of each fold. If the
-    // pictures cannot be discarded, the request is refused.
-    saved::discard_all(hub).await?;
+    // pictures cannot be discarded, the request is refused. A journal is only
+    // written after that, so one that is there needs no more than its repair.
+    if journal.is_none() {
+        saved::discard_all(hub).await?;
+    }
     let mut picture = Picture {
         writer: writer.0,
         ..Default::default()
@@ -754,9 +757,12 @@ async fn attempt(
     }
 
     let writer = claim_writer(hub, None).await?;
-    // This reads everything, and so does the next event of each fold. If the
-    // pictures cannot be discarded, the request is refused.
-    saved::discard_all(hub).await?;
+    // As in `attempt_parts`. The claim can have finished the journal, or put it
+    // back.
+    let fresh = matches!(read_journal(hub, name, key).await?, Journal::Missing);
+    if fresh {
+        saved::discard_all(hub).await?;
+    }
     let mut picture = Picture::default();
     // The kit answers no health while a request of it runs, so only the log
     // tells of this one.
@@ -768,6 +774,7 @@ async fn attempt(
     let (repair, at) = match read_journal(hub, name, key).await? {
         Journal::Known(repair, at) => (*repair, at),
         Journal::Unreadable(at) => return spend(hub, name, key, at).await,
+        Journal::Missing if !fresh => return Err(moved_on(writer)),
         Journal::Missing => {
             let candidate = Repair::prepare(hub, req, ov, key, &picture)
                 .await

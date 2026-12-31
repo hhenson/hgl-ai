@@ -747,8 +747,12 @@ async fn a_skip_a_retry_and_a_rebuild_discard_the_pictures_of_both_folds() {
 }
 
 async fn rebuild(p: &Projector, c: &Ctx, seq: u64) -> hgl_ai_kit::WayOutcome {
-    let mut request = example("override.state.v1", "rebuild");
-    request["body"]["item"]["id"] = json!("doc.state.task.demo.101");
+    rebuild_key(p, c, "doc.state.task.demo.101", seq).await
+}
+
+async fn rebuild_key(p: &Projector, c: &Ctx, key: &str, seq: u64) -> hgl_ai_kit::WayOutcome {
+    let mut request = example("override.state.v2", "rebuild-thread");
+    request["body"]["item"]["id"] = json!(key);
     let request = msg(request, seq);
     let ov = serde_json::from_value(request.body.clone()).unwrap();
     p.way(c, &request, &ov).await
@@ -773,9 +777,9 @@ async fn a_rebuild_that_cannot_discard_a_picture_is_refused() {
         apply(&Projector::saving_as("a", 1), &c, issue(101), 1).await;
         let b = Projector::saving_as("b", 1);
         apply(&b, &c, issue(102), 2).await;
-        counted.arm(point);
+        counted.refuse(Some(point));
         let refused = rebuild(&b, &c, 3).await;
-        assert!(counted.fired());
+        counted.refuse(None);
         assert!(
             matches!(refused, hgl_ai_kit::WayOutcome::Refused(_)),
             "{point}: {refused:?}"
@@ -783,6 +787,88 @@ async fn a_rebuild_that_cannot_discard_a_picture_is_refused() {
         let done = rebuild(&b, &c, 4).await;
         assert!(matches!(done, hgl_ai_kit::WayOutcome::Done(_)), "{done:?}");
         assert!(!usable(&c, "a").await && !usable(&c, "b").await);
+    }
+}
+
+#[tokio::test]
+async fn a_rebuild_cut_short_is_finished_though_no_picture_can_be_discarded() {
+    for key in ["task.demo.101", "thread.demo.101"] {
+        for point in ["doc.state.picture.head.", "doc.state.picture.head.a"] {
+            let (bus, c) = context();
+            let counted = rejection::RejectOnce::new(c.hub.clone());
+            let c = Ctx {
+                unit: "state".into(),
+                hub: counted.clone(),
+            };
+            let a = Projector::saving_as("a", 1);
+            apply(&a, &c, issue(101), 1).await;
+            let good = get(&c, key).await;
+            overwrite(&c, key, json!({"damaged":true})).await;
+            let name = format!("doc.state.{key}");
+            let write = bus.gate(&format!("put:{name}"));
+            tokio::select! {
+                _ = rebuild_key(&a, &c, &name, 2) => panic!("{key} was not written"),
+                () = write.reached() => {}
+            }
+            assert!(!usable(&c, "a").await, "{key}");
+            counted.refuse(Some(point));
+            let done = rebuild_key(&Projector::saving_as("a", 1), &c, &name, 2).await;
+            assert!(matches!(done, hgl_ai_kit::WayOutcome::Done(_)), "{done:?}");
+            assert_eq!(get(&c, key).await, good);
+        }
+    }
+}
+
+// Another writer has a picture from before the commit, and it cannot be discarded
+// after that. The delivery is not done until it is.
+#[tokio::test]
+async fn a_picture_from_before_the_commit_is_discarded_on_redelivery() {
+    let mut skip = example("override-record.v1", "skip-done");
+    skip["env"]["kind"] = json!("evt.state.override");
+    skip["body"]["item"]["id"] = json!("event-1");
+    let mut unskip = skip.clone();
+    unskip["body"]["way"] = json!("unskip");
+    unskip["body"]["request"] = json!("give-again");
+    for (case, second, event, seq) in [
+        ("skip", issue(102), skip.clone(), 4),
+        ("unskip", skip.clone(), unskip, 4),
+        ("retry", skip, issue(101), 1),
+    ] {
+        let (bus, c) = context();
+        let counted = rejection::RejectOnce::new(c.hub.clone());
+        let held = Ctx {
+            unit: "state".into(),
+            hub: counted.clone(),
+        };
+        let a = Projector::saving_as("a", 1);
+        apply(&a, &c, issue(101), 1).await;
+        apply(&a, &c, second, 2).await;
+        apply(&Projector::saving_as("b", 1), &c, issue(103), 3).await;
+        let before = get(&c, "picture.head.b").await;
+        assert!(before["through"].is_u64());
+
+        let commit = bus.gate(&format!("put:doc.state.event.{seq:020}"));
+        let message = msg(event.clone(), seq);
+        let (cut, ()) = tokio::join!(a.handle(&held, &message), async {
+            commit.reached().await;
+            assert!(!usable(&c, "b").await, "{case}");
+            apply(&Projector::saving_as("b", 1), &c, issue(105), 5).await;
+            // It saves none itself where it sees the entry that is not committed.
+            if !usable(&c, "b").await {
+                overwrite(&c, "picture.head.b", before).await;
+            }
+            counted.refuse(Some("doc.state.picture.head.b"));
+            commit.open();
+        });
+        assert!(matches!(cut, Handled::Stuck(_)), "{case}: {cut:?}");
+        let entry = get(&c, &format!("event.{seq:020}")).await;
+        assert!(entry["pending"].is_null(), "{case}: it is committed");
+        assert!(usable(&c, "b").await, "{case}");
+        let again = a.handle(&held, &message).await;
+        assert!(matches!(again, Handled::Stuck(_)), "{case}: {again:?}");
+        counted.refuse(None);
+        apply(&a, &held, event, seq).await;
+        assert!(!usable(&c, "b").await, "{case}");
     }
 }
 

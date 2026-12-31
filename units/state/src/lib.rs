@@ -1977,12 +1977,14 @@ impl Projector {
         let retry = picture.retry_after.take();
         // It changes what earlier events mean, in each fold.
         let unfit = retry.is_some() || disposition(msg).is_some();
+        // Before the commit, and also where an earlier delivery made that and was
+        // then cut short: no delivery is done without it.
+        if unfit {
+            check_writer(hub, picture.writer).await?;
+            saved::discard_all(hub).await?;
+        }
         if saved.value["pending"] == true || retry.is_some() {
             check_writer(hub, picture.writer).await?;
-            // Before the commit, so that a delivery cut short here does it again.
-            if unfit {
-                saved::discard_all(hub).await?;
-            }
             hub.doc_update(
                 &key,
                 json!({"message":msg.to_json(),"at":e.at,"retried_after":retry}),

@@ -286,7 +286,7 @@ removes the rest. So a way back to the build before resumes that build's picture
 folds what came since. A fold that has no picture reads everything. A part that both
 pictures name stays until neither does. A `skip`, an `unskip`, an event given again by
 one, and a `rebuild` discard the pictures of every fold. A `rebuild` that cannot do so is
-refused.
+refused. One that was cut short once it had done so is still finished.
 
 Two folds can write a document otherwise. So the picture also has a digest of each
 document as its fold left it. Where another build wrote last, a start compares every

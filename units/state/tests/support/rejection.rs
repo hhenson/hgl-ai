@@ -13,6 +13,7 @@ pub struct RejectOnce {
     point: Mutex<Option<String>>,
     reads: Arc<Mutex<Vec<String>>>,
     removal: Mutex<Option<(String, Arc<Removal>)>>,
+    always: Mutex<Option<String>>,
 }
 
 /// A removal that is held until it is let go.
@@ -29,6 +30,7 @@ impl RejectOnce {
             point: Mutex::default(),
             reads: Arc::default(),
             removal: Mutex::default(),
+            always: Mutex::default(),
         })
     }
 
@@ -41,6 +43,11 @@ impl RejectOnce {
 
     pub fn arm(&self, point: &str) {
         *self.point.lock().unwrap() = Some(point.into());
+    }
+
+    /// As [`Self::arm`], for every call until this is given none.
+    pub fn refuse(&self, point: Option<&str>) {
+        *self.always.lock().unwrap() = point.map(Into::into);
     }
 
     pub fn fired(&self) -> bool {
@@ -56,8 +63,11 @@ impl RejectOnce {
 
     fn check(&self, key: &str) -> Result<()> {
         let mut point = self.point.lock().unwrap();
-        if point.as_deref() == Some(key) {
+        let once = point.as_deref() == Some(key);
+        if once {
             *point = None;
+        }
+        if once || self.always.lock().unwrap().as_deref() == Some(key) {
             return Err(HubError::Invalid(format!("operation rejected on {key}")));
         }
         Ok(())
