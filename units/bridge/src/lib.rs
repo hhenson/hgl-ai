@@ -783,12 +783,7 @@ impl Bridge {
                         self.step_down(&mut requests).await;
                         return Ok(Flow::Leave(done));
                     }
-                    () = async {
-                        // When a full beat overruns, offer ready service events
-                        // one poll before giving the timer priority again.
-                        if give_turn && clock.now()>=beat {tokio::task::yield_now().await;}
-                        clock.until(beat).await;
-                    } => {
+                    () = tuning::wait_beat(&*clock,beat,give_turn) => {
                         after_beat=true;
                         beat = clock.now() + tuning::beat();
                         self.refresh_logins();
@@ -805,6 +800,7 @@ impl Bridge {
                             self.state.proof_turn = false;
                             self.beat_bound(until).await;
                         }
+                        self.renew_due(Some(&leases)).await?;
                         follows.beat();
                         self.tell_unreported().await;
                         self.retry_binds().await;
@@ -894,7 +890,6 @@ impl Bridge {
                 }
                 follows.dispatch(&mut self).await;
                 self.bus.bound.kin.pass();
-                leases.schedule(beat);
                 self.reconcile_with(Some(&leases)).await?;
                 Ok::<_, anyhow::Error>(Flow::On)
             };

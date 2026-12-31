@@ -25,6 +25,15 @@ pub(super) fn beat() -> chrono::Duration {
     chrono::Duration::seconds(BEAT_S.into())
 }
 
+/// In both serving and shutdown, offer ready events one poll after a
+/// beat overran. The next selection gives renewal priority again.
+pub(super) async fn wait_beat(clock: &dyn kit::Clock, at: Time, after_beat: bool) {
+    if after_beat && clock.now() >= at {
+        tokio::task::yield_now().await;
+    }
+    clock.until(at).await;
+}
+
 /// Of `[bridge]` the figures alone, for the kit's reader.
 #[derive(Deserialize)]
 pub(super) struct Table {

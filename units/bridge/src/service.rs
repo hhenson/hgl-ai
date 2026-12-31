@@ -841,10 +841,16 @@ impl Bridge {
     }
 
     pub(super) async fn reconcile_with(&mut self, leases: Option<&bound::Leases>) -> Result<()> {
-        let _pass = self.waiting.pass().await;
         let bus = self.bus.waiting();
+        let waiting = self.waiting.clone();
+        let _pass = self
+            .with_renewals(leases, async { Ok(waiting.pass().await) })
+            .await?;
         self.free_left();
-        let current = !self.state.invalid && dispatch::current(&bus, self.state.revision).await?;
+        let current = !self.state.invalid
+            && self
+                .with_renewals(leases, dispatch::current(&bus, self.state.revision))
+                .await?;
         if !bus.stopping() {
             self.forget_sessions().await;
         }
@@ -882,10 +888,12 @@ impl Bridge {
         // Invalid rules block new decisions, never replay of a durable one.
         self.drain(current).await?;
         self.judge_bound().await;
+        self.renew_due(leases).await?;
         let names: Vec<_> = self.seats.keys().cloned().collect();
         for name in names {
             // Read for each seat: one before it can have taken a tree.
             let trees = self.trees().await;
+            self.renew_due(leases).await?;
             let seat = self.seats.get_mut(&name).unwrap();
             if seat.held.is_some() {
                 continue;
@@ -1320,22 +1328,109 @@ pub(super) mod tests {
         }
     }
 
+    async fn control(bridge: &Bridge, name: &str) -> SeatRt {
+        let cfg = SeatConfig {
+            name: name.into(),
+            role: "designer".into(),
+            text: String::new(),
+            binding: json!({"host":bridge.opts.host,"account":"login","runtime":"codex","family":"gpt","model":"model-a"}),
+        };
+        SeatRt::take_seat(&bridge.opts, &bridge.bus, cfg)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_controls_overlap_and_renew_through_reconciliation() {
+        for (count, seconds) in [(4, 8), (5, 9)] {
+            let (mut bridge, p) = maintenance().await;
+            let dir = tempfile::tempdir().unwrap();
+            bridge.opts.data_dir = dir.path().into();
+            for i in 0..count {
+                let name = format!("desk-{i}");
+                let seat = control(&bridge, &name).await;
+                bridge.seats.insert(name, seat);
+            }
+            let bus = bridge.bus.waiting();
+            let gates = || {
+                (0..count)
+                    .map(|i| {
+                        p.hub
+                            .gate(&format!("put:{}", seat::document(&format!("desk-{i}"))))
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let beat = p.clock.now() + tuning::beat();
+            let cutoff = bound::Leases::cutoff(beat);
+            let leases = bound::Leases::new(beat, cutoff);
+            let first = gates();
+            {
+                let refresh = bridge.beat_seats(&bus);
+                tokio::pin!(refresh);
+                for gate in &first {
+                    tokio::select! {
+                        ()=gate.reached()=>{},
+                        _=&mut refresh=>panic!("missing control renewal"),
+                    }
+                }
+                p.clock.advance(chrono::Duration::seconds(seconds));
+                for gate in first {
+                    gate.open();
+                }
+                refresh.await.unwrap();
+            }
+            leases.renewed(beat);
+            let until = bridge.after_refresh(beat, cutoff);
+            let name = "worker.impl.demo.1";
+            bridge.astray.insert(name.into());
+            bridge.beat_bound(until).await;
+            assert!(!bridge.astray.contains(name));
+            // One pass exhausts maintenance, one crosses the beat in rules.
+            let delay = chrono::Duration::seconds(3);
+            p.clock.set(if count == 4 { until } else { beat - delay });
+            let rules = p.hub.gate(&format!("get:{RULES}"));
+            let second = gates();
+            let reconcile = bridge.reconcile_with(Some(&leases));
+            tokio::pin!(reconcile);
+            if count == 5 {
+                tokio::select! {
+                    ()=rules.reached()=>{},
+                    _=&mut reconcile=>panic!("missing rules read"),
+                }
+                p.clock.advance(delay);
+            }
+            for gate in &second {
+                tokio::select! {
+                    ()=gate.reached()=>{},
+                    _=&mut reconcile=>panic!("missing second renewal"),
+                }
+            }
+            p.clock.advance(chrono::Duration::seconds(seconds));
+            for gate in second {
+                gate.open();
+            }
+            if count == 4 {
+                tokio::select! {
+                    ()=rules.reached()=>{},
+                    _=&mut reconcile=>panic!("missing rules read"),
+                }
+                p.clock.advance(delay);
+            }
+            rules.open();
+            reconcile.await.unwrap();
+            assert!(p.clock.now() < cutoff);
+            assert!(leases.expiry() > cutoff);
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_control_renewal_isolates_only_an_unreadable_replacement() {
         for malformed in [true, false] {
             let (mut bridge, p) = maintenance().await;
             let dir = tempfile::tempdir().unwrap();
             bridge.opts.data_dir = dir.path().into();
-            let cfg = SeatConfig {
-                name: "desk".into(),
-                role: "designer".into(),
-                text: String::new(),
-                binding: json!({"host":bridge.opts.host,"account":"login","runtime":"codex","family":"gpt","model":"model-a"}),
-            };
-            let seat = SeatRt::take_seat(&bridge.opts, &bridge.bus, cfg)
-                .await
-                .unwrap()
-                .unwrap();
+            let seat = control(&bridge, "desk").await;
             let key = seat::document("desk");
             let live = bridge.bus.hub.doc_get(&key).await.unwrap().unwrap();
             let mut replacement = live.value;

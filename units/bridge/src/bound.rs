@@ -404,11 +404,8 @@ impl Leases {
             expiry: Mutex::new(expiry),
         }
     }
-    pub(super) fn schedule(&self, beat: Time) {
-        *self.next.lock().unwrap() = beat;
-    }
     pub(super) fn renewed(&self, beat: Time) {
-        self.schedule(beat);
+        *self.next.lock().unwrap() = beat;
         *self.expiry.lock().unwrap() = Self::cutoff(beat);
     }
     pub(super) fn expiry(&self) -> Time {
@@ -459,6 +456,7 @@ impl Admission {
             }
             let start = clock.now();
             let waiting = bus.waiting();
+            let mut writes = Vec::with_capacity(controls.len());
             for (name, doc) in controls {
                 let held = self
                     .locked
@@ -466,13 +464,17 @@ impl Admission {
                     .unwrap()
                     .get(name)
                     .and_then(Weak::upgrade);
-                let renewed = if let Some(held) = held {
-                    held.lock().await.renew(&waiting).await
-                } else {
-                    doc.lock().await.renew(&waiting).await
-                };
-                renewed.map_err(|error| (name.clone(), error))?;
+                let bus = &waiting;
+                writes.push(async move {
+                    let renewed = if let Some(held) = held {
+                        held.lock().await.renew(bus).await
+                    } else {
+                        doc.lock().await.renew(bus).await
+                    };
+                    renewed.map_err(|error| (name.clone(), error))
+                });
             }
+            futures::future::try_join_all(writes).await?;
             let beat = start + tuning::beat();
             leases.renewed(beat);
             // An overdue beat must not win every select against ready work.
@@ -2646,17 +2648,57 @@ impl Bridge {
             .await
     }
 
+    fn controls_to_renew(&self) -> Vec<(String, Document)> {
+        self.seats
+            .iter()
+            .filter(|(_, s)| s.held.is_none())
+            .map(|(n, s)| (n.clone(), s.doc.clone()))
+            .collect()
+    }
+
+    /// Only for work that holds no control document. If one seat becomes
+    /// unreadable, keep the same future and renew the remaining seats.
+    pub(super) async fn with_renewals<T>(
+        &mut self,
+        leases: Option<&Leases>,
+        work: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        let Some(leases) = leases else {
+            return work.await;
+        };
+        let admission = Admission::default();
+        tokio::pin!(work);
+        loop {
+            let controls = self.controls_to_renew();
+            if controls.is_empty() {
+                return work.await;
+            }
+            match admission
+                .during(&self.bus, leases, &controls, &mut work)
+                .await
+            {
+                Ok(done) => return done,
+                Err(failure) => self.renewal_failed(failure).await?,
+            }
+        }
+    }
+
+    pub(super) async fn renew_due(&mut self, leases: Option<&Leases>) -> Result<()> {
+        let Some(leases) = leases else { return Ok(()) };
+        let next = *leases.next.lock().unwrap();
+        if self.bus.hub.clock().now() >= next {
+            self.with_renewals(Some(leases), std::future::ready(Ok(())))
+                .await?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn reconcile_bound(
         &mut self,
         start: bool,
         leases: Option<&Leases>,
     ) -> Result<()> {
-        let controls: Vec<_> = self
-            .seats
-            .iter()
-            .filter(|(_, s)| s.held.is_none())
-            .map(|(n, s)| (n.clone(), s.doc.clone()))
-            .collect();
+        let controls = self.controls_to_renew();
         let host = self.opts.host.clone();
         let listed = self.listed();
         for name in &listed {

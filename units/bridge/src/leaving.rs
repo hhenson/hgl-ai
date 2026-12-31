@@ -44,9 +44,11 @@ impl Leaving {
         let link = bridge.bus.link.clone().context("no link to the hub")?;
         link.serves();
         let mut alone = false;
+        let mut after_beat = false;
         while !alone || bridge.has_work() {
             link.runs(bridge.runs_turn());
             let by = *expiry;
+            let give_turn = std::mem::take(&mut after_beat);
             let step = async {
                 tokio::select! {
                     biased;
@@ -60,9 +62,10 @@ impl Leaving {
                             let _ = done.send(());
                         }
                     },
-                    () = clock.until(*beat) => {
-                        *beat = clock.now() + chrono::Duration::seconds(30);
-                        *expiry = *beat + chrono::Duration::seconds(60);
+                    () = tuning::wait_beat(&*clock,*beat,give_turn) => {
+                        after_beat = true;
+                        *beat = clock.now() + tuning::beat();
+                        *expiry = bound::Leases::cutoff(*beat);
                         bridge.beat_leaving(&bus,*beat,by).await?;
                     }
                     Some(completed) = bridge.turns.join_next() => {
@@ -204,6 +207,34 @@ pub(super) async fn return_notes(held: Vec<Delivery>, after: std::time::Duration
         if let Err(error) = d.nak(after).await {
             tracing::warn!("a held note comes again later: {error}");
             return;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kit::Clock;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ready_completion_gets_a_turn_after_an_overrun() {
+        let clock = kit::ScriptedClock::at_epoch();
+        let beat = clock.now() + tuning::beat();
+        clock.advance(chrono::Duration::seconds(32));
+        let mut turns = tokio::task::JoinSet::new();
+        let (sent, ready) = oneshot::channel();
+        turns.spawn(async move { sent.send(()).unwrap() });
+        ready.await.unwrap();
+        tokio::select! {
+            biased;
+            ()=tuning::wait_beat(&clock,beat,true)=>panic!("overdue beat displaced a completed turn"),
+            result=turns.join_next()=>result.unwrap().unwrap(),
+        }
+        // A continuing supply of work cannot displace the next renewal.
+        tokio::select! {
+            biased;
+            ()=tuning::wait_beat(&clock,beat,false)=>{},
+            ()=std::future::ready(())=>panic!("missed the next renewal"),
         }
     }
 }

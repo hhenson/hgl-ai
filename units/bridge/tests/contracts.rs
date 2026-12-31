@@ -1222,22 +1222,66 @@ async fn the_first_control_inbox_settles_a_drop_by_the_destination_alone() {
     h.check();
 }
 
+async fn start_controls(h: &H, count: usize) -> Running {
+    let mut config = rules(json!([]));
+    for i in 1..count {
+        let mut row = config["seat"][0].clone();
+        row["name"] = json!(format!("desk-{i}"));
+        config["seat"].as_array_mut().unwrap().push(row);
+    }
+    h.change(config).await;
+    let running = h.start().await;
+    h.p.hub
+        .until(|hub| messages(hub, "evt.bridge.seat").len() >= count)
+        .await;
+    running
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_next_renewal_runs_while_the_rules_read_is_still_pending() {
+    let _tree = scope::shared(&contracts(), false);
+    let mut h = H::new(json!([])).await;
+    let running = start_controls(&h, 4).await;
+    let hub = &h.p.hub;
+    let keys = std::iter::once(SEAT.to_owned())
+        .chain((1..4).map(|i| format!("{SEAT}-{i}")))
+        .collect::<Vec<_>>();
+    let gates = || {
+        keys.iter()
+            .map(|key| hub.gate(&format!("put:{key}")))
+            .collect::<Vec<_>>()
+    };
+    let first = gates();
+    h.p.clock.advance(chrono::Duration::seconds(30));
+    for gate in &first {
+        gate.reached().await;
+    }
+    let read = hub.gate(&format!("get:{RULES}"));
+    let second = gates();
+    h.p.clock.advance(chrono::Duration::seconds(8));
+    for gate in first {
+        gate.open();
+    }
+    read.reached().await;
+    h.p.clock.advance(chrono::Duration::seconds(22));
+    for gate in &second {
+        gate.reached().await;
+    }
+    h.p.clock.advance(chrono::Duration::seconds(8));
+    for gate in second {
+        gate.open();
+    }
+    read.open();
+    running.stop().await.unwrap();
+    h.check();
+}
+
 #[tokio::test(start_paused = true)]
 async fn hanging_refreshes_stop_every_seat_before_its_lease_can_expire() {
     let _tree = scope::shared(&contracts(), false);
     for count in [1, 3, 20] {
         let mut h = H::new(json!([])).await;
-        let mut config = rules(json!([]));
-        for i in 1..count {
-            let mut row = config["seat"][0].clone();
-            row["name"] = json!(format!("desk-{i}"));
-            config["seat"].as_array_mut().unwrap().push(row);
-        }
-        h.change(config).await;
-        let running = h.start().await;
-        h.p.hub
-            .until(|hub| messages(hub, "evt.bridge.seat").len() >= count)
-            .await;
+        let running = start_controls(&h, count).await;
         let gate = h.p.hub.gate(&format!("put:{SEAT}"));
         h.p.clock.advance(chrono::Duration::seconds(30));
         gate.reached().await;
