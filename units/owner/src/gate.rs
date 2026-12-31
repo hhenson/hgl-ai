@@ -2149,7 +2149,7 @@ impl Work {
     /// that waits holds up no other, also none that comes later. One without an end goes out
     /// again after `act_wait_seconds`.
     pub async fn run(&self, hub: &dyn Hub, live: &Live, index: &Arc<Index>) {
-        let hub: &dyn Hub = &Noted { hub, index };
+        let hub: &dyn Hub = &Noted::over(hub, index);
         let clock = hub.clock();
         let mut going = FuturesUnordered::new();
         let mut busy = BTreeSet::new();

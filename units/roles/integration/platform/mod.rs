@@ -210,8 +210,7 @@ fn a_result_names_the_steps_for_a_platform_that_a_ready_of_the_unit_can_choose()
     ));
     let first = f.turn(&assign());
     let build = find(&first, "req.builder.run").unwrap()["body"].clone();
-    let line =
-        "Not run here: notary, macos; registry, windows (no Ready of this unit can choose it).";
+    let line = "Not run here: notary, macos; registry, windows (this unit does not list it).";
     f.built_as(&build, json!({"unit":UNIT}));
     let pass = f.result_of(&first, &build, "20261219T120000Z-host-a-impl-demo-12-1-3");
     assert!(f.ready_text(&pass).contains(line));
@@ -256,7 +255,10 @@ fn a_result_of_a_repository_names_what_its_plan_has_on_another_platform() {
     let build = find(&first, "req.builder.run").unwrap()["body"].clone();
     let pass = f.result_of(&first, &build, "20261219T110000Z-host-a-impl-demo-12-1-2");
     for (compared, named) in [
-        (Some(&tests), "src, macos."),
+        (
+            Some(&tests),
+            "src, macos; docs, macos (the change does not touch its paths).",
+        ),
         // Its own tests.toml: no path leaves out a step.
         (Some(&cut), "src, macos; docs, macos."),
         // A release cut runs as the night does.

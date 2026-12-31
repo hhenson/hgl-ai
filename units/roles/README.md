@@ -394,12 +394,15 @@ a Ready's tests ends with a line such as `Not run here: check-lists-pins, linux.
 (#7376), in the author's note, in the kept record and in the Ready. Each result has the
 line of its own run: the role reads the `doc.builder.build.<id>` of the tested build and,
 at its head, the `tests.toml` of the unit that this names. It names only a step that a
-Ready on the other OS runs. For a build with a `test_plan`, one of `repository`, that
-follows the builder's plan: `on`, `paths`, `needs`, `inert` and `[release]`, against the
-commit in `compared`. `inert` is read from `recipe.toml` at that commit. For a unit it is
-the tester's rule. Where no Ready of the unit can choose the OS, by `platforms` of its
-`unit.toml`, the line says so. It is missing where the record or a file cannot be read,
-and for `kit` and `contracts`, whose tests are in the builder's reviewed plans.
+Ready on the other OS runs, by its `on`: for a build with a `test_plan`, one of
+`repository`, by the triggers of the builder's plan, with `[release]` against the commit
+in `compared`, and for a unit by the tester's rule. Of a step whose `paths` that change
+does not touch the line says so. The builder can still run it, as another step needs it
+or as nothing names a changed path: its record does not have what that follows from.
+Where the `unit.toml` does not list the OS, or lists it with another processor than the
+step or `--platform` from this host takes, the line says which. It is missing where the
+record or a file cannot be read, and for `kit` and `contracts`, whose tests are in the
+builder's reviewed plans.
 
 For merges from main on the task branch's first-parent history after its
 starting commit, Ready checks files changed by both sides or involved in a

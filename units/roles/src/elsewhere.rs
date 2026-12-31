@@ -1,9 +1,17 @@
 //! The steps that a Ready's test run left out as they are for another OS (hgl-ai#7376). The
 //! tester gives no row for them. They are read from the `tests.toml` of the tested head, and
-//! which of them a Ready runs follows the builder's plan (`units/builder/src/selection.rs`,
-//! `plan_whole`) or, where the build has none, the tester's (`units/tester/src/driver.rs`).
-use crate::{Trees, job::Item, redact::single_line, target};
-use anyhow::{Context, Result};
+//! which of them a Ready runs follows from the triggers of the builder's plan
+//! (`units/builder/src/selection.rs`, `plan_whole`) or, where the build has none, of the
+//! tester's (`units/tester/src/driver.rs`). The builder's plan has more inputs for `paths`,
+//! such as the recipe as it had landed then, which no record has. So of a step whose own
+//! `paths` the change does not touch only that is said.
+use crate::{
+    Trees,
+    job::Item,
+    redact::single_line,
+    target::{self, Platform},
+};
+use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -31,21 +39,6 @@ struct Step {
     arch: Option<Vec<String>>,
     on: Option<Vec<String>>,
     paths: Option<Vec<String>>,
-    #[serde(default)]
-    needs: Vec<String>,
-}
-
-/// What `recipe.toml` says of the paths that a change can have.
-#[derive(Default, Deserialize)]
-struct Recipe {
-    inert: Option<Vec<String>>,
-    #[serde(default)]
-    step: Vec<Filter>,
-}
-
-#[derive(Deserialize)]
-struct Filter {
-    paths: Option<Vec<String>>,
 }
 
 impl Step {
@@ -58,9 +51,34 @@ impl Step {
                 .is_none_or(|each| each.contains_key(os) || each.contains_key("default"))
     }
 
-    fn on_arch(&self, arch: Option<&str>) -> bool {
-        let (listed, arch) = (self.arch.as_ref(), arch);
-        listed.is_none_or(|all| arch.is_none_or(|arch| all.iter().any(|a| a == arch)))
+    fn on_arch(&self, arch: &str) -> bool {
+        let listed = self.arch.as_ref();
+        listed.is_none_or(|all| all.iter().any(|a| a == arch))
+    }
+
+    /// Where a Ready can run it on `os`, and whether one from here does. `unit` is the text
+    /// of its `unit.toml` and this host. None: a repository, whose Ready can name any OS.
+    fn place(&self, os: &str, unit: Option<(&str, &Platform)>) -> Result<(bool, String)> {
+        let own = || self.arch.iter().flatten().map(|a| single_line(a, 16));
+        let own = || own().collect::<Vec<_>>().join(" or ");
+        let Some((unit, local)) = unit else {
+            let on = self.arch.as_ref().map(|_| format!(" (on {})", own()));
+            return Ok((true, format!("{os}{}", on.unwrap_or_default())));
+        };
+        let listed = target::processors(unit, os, local)?;
+        Ok(match listed.first() {
+            None => (false, format!("{os} (this unit does not list it)")),
+            Some(first) if self.on_arch(first) => (true, os.to_owned()),
+            Some(first) if listed.iter().any(|arch| self.on_arch(arch)) => {
+                let why = format!("--platform {os} from this host takes {first}");
+                (false, format!("{os} (on {}, but {why})", own()))
+            }
+            Some(_) => {
+                let listed = listed.join(" and ");
+                let why = format!("this unit lists it for {listed} alone");
+                (false, format!("{os} (on {}, but {why})", own()))
+            }
+        })
     }
 }
 
@@ -68,106 +86,67 @@ impl Step {
 enum Policy {
     /// The build of a unit has no plan: the tester runs all but the night's and the train's.
     Whole,
-    /// The build of a repository: by the triggers, and by the paths of a pull request.
+    /// The build of a repository, by the triggers.
     Planned {
         pull: bool,
         night: bool,
-        /// The steps whose `paths` the change touches. None: no path leaves out a step.
-        touched: Option<BTreeSet<usize>>,
+        /// The steps with `paths` that the change does not touch. The plan can still have
+        /// them, as another step needs one or as nothing names a changed path.
+        untouched: BTreeSet<usize>,
     },
 }
 
-/// Whether the change has a path that these Git pathspecs match.
+/// Whether the change has a path that one of these globs matches.
 type Touches<'a> = &'a dyn Fn(&[String]) -> Result<bool>;
 
-fn globs<'a>(paths: impl IntoIterator<Item = &'a String>, magic: &str) -> Vec<String> {
-    let paths = paths.into_iter();
-    paths.map(|p| format!(":({magic}top,glob){p}")).collect()
-}
-
 impl Policy {
-    /// The builder's plan. `change` is of the commit that it compared with, if it could.
-    fn planned(tests: &Tests, full: bool, change: Option<(&Recipe, Touches<'_>)>) -> Result<Self> {
-        let Some((recipe, touches)) = change else {
-            return Ok(Self::Planned {
-                pull: true,
-                night: tests.release.is_some(),
-                touched: None,
-            });
+    /// The triggers of the builder's plan. `touches` is of the commit that it compared with,
+    /// if it could. `full`: no path leaves out a step.
+    fn planned(tests: &Tests, full: bool, touches: Option<Touches<'_>>) -> Result<Self> {
+        let plan = |pull, night, untouched| Self::Planned {
+            pull,
+            night,
+            untouched,
+        };
+        let mut untouched = BTreeSet::new();
+        let Some(touches) = touches else {
+            return Ok(plan(true, tests.release.is_some(), untouched));
         };
         if let Some(release) = &tests.release {
-            let under = release
-                .paths
-                .iter()
-                .flat_map(|p| [p.clone(), format!("{p}/**")]);
-            if touches(&globs(&under.collect::<Vec<_>>(), ""))? {
-                return Ok(Self::Planned {
-                    pull: false,
-                    night: true,
-                    touched: None,
-                });
+            let under = release.paths.iter();
+            let under = under.flat_map(|p| [p.clone(), format!("{p}/**")]);
+            if touches(&under.collect::<Vec<_>>())? {
+                return Ok(plan(false, true, untouched));
             }
         }
-        let recipes = ["recipe.toml", "tests.toml"].map(String::from);
-        let mut all = full || touches(&globs(&recipes, ""))?;
-        if let (false, Some(inert)) = (all, &recipe.inert) {
-            // A changed path that nothing names selects every step.
-            let named = recipe.step.iter().filter_map(|s| s.paths.as_ref());
-            let named = named.chain(tests.step.iter().filter_map(|s| s.paths.as_ref()));
-            let mut specs = vec![":(top)".to_owned()];
-            specs.extend(globs(named.flatten().chain(inert), "exclude,"));
-            all = touches(&specs)?;
-        }
-        let mut touched = BTreeSet::new();
-        for (index, step) in tests.step.iter().enumerate().filter(|_| !all) {
-            if let Some(paths) = &step.paths
-                && touches(&globs(paths, ""))?
-            {
-                touched.insert(index);
+        if !full && !touches(&["recipe.toml", "tests.toml"].map(String::from))? {
+            for (index, step) in tests.step.iter().enumerate() {
+                if let Some(paths) = &step.paths
+                    && !touches(paths)?
+                {
+                    untouched.insert(index);
+                }
             }
         }
-        Ok(Self::Planned {
-            pull: true,
-            night: false,
-            touched: (!all).then_some(touched),
-        })
+        Ok(plan(true, false, untouched))
     }
 
-    /// The steps that a Ready's run on `os` has.
-    fn runs<'a>(&self, tests: &'a Tests, os: &str, arch: Option<&str>) -> BTreeSet<&'a str> {
-        let mut runs = BTreeSet::new();
-        let mut needed = BTreeSet::new();
-        for (index, step) in tests.step.iter().enumerate().rev() {
-            if !step.applies(os) || !step.on_arch(arch) {
-                continue;
+    /// Whether the triggers of a Ready select `step`.
+    fn selects(&self, step: &Step) -> bool {
+        let Some(on) = &step.on else { return true };
+        let has = |name: &str| on.iter().any(|t| t == name);
+        match self {
+            Self::Whole => {
+                has("pull-request") || (!has("train") && on.iter().any(|t| t != "nightly"))
             }
-            let on = |name: &str| {
-                let on = step.on.as_ref();
-                on.is_none_or(|on| on.iter().any(|t| t == name))
-            };
-            let run = match self {
-                Self::Whole => {
-                    let other = |on: &Vec<String>| on.iter().any(|t| t != "nightly");
-                    on("pull-request") || (!on("train") && step.on.as_ref().is_none_or(other))
-                }
-                Self::Planned {
-                    pull,
-                    night,
-                    touched,
-                } => {
-                    let by_path = step.paths.is_none()
-                        || touched.as_ref().is_none_or(|t| t.contains(&index))
-                        || needed.contains(step.name.as_str());
-                    (*pull && on("pull-request") || *night && on("nightly")) && by_path
-                }
-            };
-            if run {
-                runs.insert(step.name.as_str());
-                let needs = step.needs.iter();
-                needed.extend(needs.map(|n| n.strip_prefix("step:").unwrap_or(n)));
+            Self::Planned { pull, night, .. } => {
+                *pull && has("pull-request") || *night && has("nightly")
             }
         }
-        runs
+    }
+
+    fn untouched(&self, index: usize) -> bool {
+        matches!(self, Self::Planned { untouched, .. } if untouched.contains(&index))
     }
 }
 
@@ -205,29 +184,8 @@ fn read(trees: &Trees, build: &Value, head: &str, os: &str) -> Result<Option<Str
         Policy::Whole
     } else if let Some(base) = build["compared"].as_str() {
         crate::check_head(base)?;
-        // Where the change has a recipe of its own, no path counts.
-        let recipe = target::blob_at(trees, base, "recipe.toml")?;
-        let recipe = recipe.map(|text| parse(&text, "recipe.toml")).transpose()?;
-        let touches = |specs: &[String]| {
-            let args = [
-                "--no-replace-objects",
-                "--no-literal-pathspecs",
-                "diff",
-                "--name-only",
-                "-z",
-                "--no-ext-diff",
-                "--no-renames",
-                "--no-relative",
-                "--ignore-submodules=none",
-                base,
-                head,
-                "--",
-            ];
-            let args = args.into_iter().chain(specs.iter().map(String::as_str));
-            Ok(!trees.git.run(&trees.checkout, args)?.is_empty())
-        };
-        let change = (&recipe.unwrap_or_default(), &touches as Touches<'_>);
-        Policy::planned(&tests, build["full"] == true, Some(change))?
+        let touches = |paths: &[String]| touches(trees, base, head, paths);
+        Policy::planned(&tests, build["full"] == true, Some(&touches))?
     } else {
         Policy::planned(&tests, false, None)?
     };
@@ -235,7 +193,22 @@ fn read(trees: &Trees, build: &Value, head: &str, os: &str) -> Result<Option<Str
         target::REPOSITORY => None,
         unit => Some(target::in_commit(trees, head, unit)?.context("the unit has no unit.toml")?),
     };
-    Ok(line(&tests, &policy, os, listed.as_deref()))
+    let local = Platform::local();
+    let unit = listed.as_deref().map(|text| (text, &local));
+    line(&tests, &policy, os, unit)
+}
+
+/// Whether a path that one of `globs` matches differs between the two commits.
+fn touches(trees: &Trees, base: &str, head: &str, globs: &[String]) -> Result<bool> {
+    let options = "--no-literal-pathspecs diff --quiet --no-ext-diff --no-renames";
+    let mut args: Vec<_> = options.split(' ').map(String::from).collect();
+    args.extend([base, head, "--"].map(String::from));
+    args.extend(globs.iter().map(|p| format!(":(top,glob){p}")));
+    match trees.git.output(&trees.checkout, args)?.code {
+        Some(0) => Ok(false),
+        Some(1) => Ok(true),
+        code => bail!("the change cannot be compared: git diff ended with {code:?}"),
+    }
 }
 
 /// The parser quotes the line that it refuses, so its text is not told.
@@ -244,38 +217,36 @@ fn parse<T: serde::de::DeserializeOwned>(text: &str, name: &str) -> Result<T> {
     parsed.with_context(|| format!("unusable {name}"))
 }
 
-/// `unit` is the text of its `unit.toml`. None: a repository, whose Ready can name any OS.
-fn line(tests: &Tests, policy: &Policy, os: &str, unit: Option<&str>) -> Option<String> {
-    // Each other OS, with whether a Ready can choose it, and what then runs.
-    let mut others = Vec::new();
-    for other in SYSTEMS.into_iter().filter(|other| *other != os) {
-        let arch = unit.map(|unit| target::arch_on(unit, other));
-        if let None | Some(Some(_)) = &arch {
-            let arch = arch.flatten();
-            others.push((other, true, policy.runs(tests, other, arch.as_deref())));
-        }
-        others.push((other, false, policy.runs(tests, other, None)));
-    }
+/// `unit` is as for [`Step::place`].
+fn line(
+    tests: &Tests,
+    policy: &Policy,
+    os: &str,
+    unit: Option<(&str, &Platform)>,
+) -> Result<Option<String>> {
     let mut named = Vec::new();
-    for step in tests.step.iter().filter(|step| !step.applies(os)) {
-        let on = |chosen: bool| {
-            let others = others
-                .iter()
-                .filter(|(_, can, runs)| *can == chosen && runs.contains(step.name.as_str()));
-            others.map(|(os, ..)| *os).collect::<Vec<_>>().join(" or ")
-        };
-        let name = single_line(&step.name, 80);
-        match (on(true), on(false)) {
-            (can, _) if !can.is_empty() => named.push(format!("{name}, {can}")),
-            (_, not) if !not.is_empty() => {
-                named.push(format!(
-                    "{name}, {not} (no Ready of this unit can choose it)"
-                ));
-            }
-            _ => {}
+    for (index, step) in tests.step.iter().enumerate() {
+        if step.applies(os) || !policy.selects(step) {
+            continue;
         }
+        let others = SYSTEMS.into_iter().filter(|other| step.applies(other));
+        let mut places = others
+            .map(|other| step.place(other, unit))
+            .collect::<Result<Vec<_>>>()?;
+        if places.iter().any(|(chosen, _)| *chosen) {
+            places.retain(|(chosen, _)| *chosen);
+        }
+        if places.is_empty() {
+            continue;
+        }
+        let places: Vec<_> = places.into_iter().map(|(_, place)| place).collect();
+        let mut text = format!("{}, {}", single_line(&step.name, 80), places.join(" or "));
+        if policy.untouched(index) {
+            text.push_str(" (the change does not touch its paths)");
+        }
+        named.push(text);
     }
-    (!named.is_empty()).then(|| format!("Not run here: {}.", named.join("; ")))
+    Ok((!named.is_empty()).then(|| format!("Not run here: {}.", named.join("; "))))
 }
 
 #[cfg(test)]
@@ -310,7 +281,7 @@ mod tests {
         let text = step("check-lists-pins", "platforms = ['linux']")
             + "[[step]]\nname = 'shell'\nrun = { linux = 'a', windows = 'b' }\n";
         let tests = parse(&text, "tests.toml").unwrap();
-        let line = |os| line(&tests, &Policy::Whole, os, None);
+        let line = |os| line(&tests, &Policy::Whole, os, None).unwrap();
         assert_eq!(
             line("macos").unwrap(),
             "Not run here: check-lists-pins, linux; shell, linux or windows."
@@ -321,81 +292,95 @@ mod tests {
     }
 
     #[test]
-    fn a_step_that_the_scope_leaves_out_everywhere_is_not_named() {
+    fn a_step_that_the_triggers_leave_out_everywhere_is_not_named() {
         let mut tests = triggers();
         let named = |tests: &Tests, policy: &Policy| {
-            let runs = policy.runs(tests, "macos", None);
-            runs.into_iter().collect::<Vec<_>>().join(" ")
+            let steps = tests.step.iter().filter(|step| policy.selects(step));
+            let names: Vec<_> = steps.map(|step| step.name.as_str()).collect();
+            names.join(" ")
         };
         // The tester's own rule runs what is for main, the builder's plan does not.
-        assert_eq!(named(&tests, &Policy::Whole), "each here main pull");
-        let planned = |tests: &Tests, hit: &'static str| {
-            let touches = move |specs: &[String]| Ok(specs.iter().any(|s| s.ends_with(hit)));
-            Policy::planned(tests, false, Some((&Recipe::default(), &touches))).unwrap()
+        assert_eq!(named(&tests, &Policy::Whole), "each main pull here");
+        let planned = |tests: &Tests, hit: &str| {
+            let touches = |globs: &[String]| Ok(globs.iter().any(|g| g == hit));
+            Policy::planned(tests, false, Some(&touches)).unwrap()
         };
-        assert_eq!(named(&tests, &planned(&tests, "src")), "each here pull");
+        assert_eq!(named(&tests, &planned(&tests, "src")), "each pull here");
         let unknown = Policy::planned(&tests, false, None).unwrap();
-        assert_eq!(named(&tests, &unknown), "each here pull");
+        assert_eq!(named(&tests, &unknown), "each pull here");
         // A release cut runs as the night does, and an unknown change as both.
         tests.release = Some(Release {
             paths: vec!["releases".into()],
         });
-        assert_eq!(
-            named(&tests, &planned(&tests, "releases/**")),
-            "each here night"
-        );
-        assert_eq!(named(&tests, &planned(&tests, "src")), "each here pull");
+        let cut = planned(&tests, "releases/**");
+        assert_eq!(named(&tests, &cut), "each night here");
+        assert_eq!(named(&tests, &planned(&tests, "src")), "each pull here");
         let unknown = Policy::planned(&tests, false, None).unwrap();
-        assert_eq!(named(&tests, &unknown), "each here night pull");
+        assert_eq!(named(&tests, &unknown), "each night pull here");
     }
 
     #[test]
-    fn a_step_that_the_change_does_not_touch_is_not_named_unless_another_needs_it() {
-        let path = |more: &str| format!("{MAC}\n{more}");
-        let tests = tests(&[
-            ("base", &path("paths = ['base/**']")),
-            ("docs", &path("paths = ['docs/**']")),
-            ("unit", &path("paths = ['src/**']\nneeds = ['step:base']")),
-        ]);
-        let runs = |recipe: &str, full, changed: &'static str| {
-            let recipe = parse(recipe, "recipe.toml").unwrap();
-            // Only the whole tree less what is named is asked for with an exclusion.
-            let touches = move |specs: &[String]| {
-                let named = |s: &String| s.ends_with(&format!("glob){changed}"));
-                Ok(specs.iter().any(named) != (specs[0] == ":(top)"))
-            };
-            let policy = Policy::planned(&tests, full, Some((&recipe, &touches))).unwrap();
-            line(&tests, &policy, "linux", None)
+    fn a_step_whose_paths_the_change_does_not_touch_is_named_as_that() {
+        let path = |more: &str| format!("{MAC}\npaths = ['{more}/**']");
+        let tests = tests(&[("docs", &path("docs")), ("unit", &path("src"))]);
+        let named = |full, changed: &str| {
+            let touches = |globs: &[String]| Ok(globs.iter().any(|g| g == changed));
+            let policy = Policy::planned(&tests, full, Some(&touches)).unwrap();
+            line(&tests, &policy, "linux", None).unwrap().unwrap()
         };
-        let some = Some("Not run here: base, macos; unit, macos.".to_owned());
-        let all = Some("Not run here: base, macos; docs, macos; unit, macos.".to_owned());
-        assert_eq!(runs("", false, "src/**"), some);
-        assert_eq!(runs("", false, "other"), None);
-        assert_eq!(runs("", true, "other"), all);
-        assert_eq!(runs("", false, "tests.toml"), all);
-        assert_eq!(runs("inert = []", false, "src/**"), some);
-        assert_eq!(runs("inert = []", false, "other"), all);
-        assert_eq!(runs("inert = ['other']", false, "other"), None);
+        let no = "(the change does not touch its paths)";
+        assert_eq!(
+            named(false, "src/**"),
+            format!("Not run here: docs, macos {no}; unit, macos.")
+        );
+        // Then no path leaves out a step.
+        let all = "Not run here: docs, macos; unit, macos.";
+        assert_eq!(named(true, "src/**"), all);
+        assert_eq!(named(false, "tests.toml"), all);
     }
 
     #[test]
-    fn a_platform_that_no_ready_of_the_unit_can_choose_is_stated_as_that() {
+    fn a_platform_that_a_ready_from_here_does_not_choose_is_named_with_the_reason() {
         let tests = tests(&[
             ("notary", MAC),
             ("intel", &format!("{MAC}\narch = ['x86_64']")),
             ("registry", "platforms = ['windows', 'macos']"),
         ]);
-        let line = |unit| line(&tests, &Policy::Whole, "linux", Some(unit)).unwrap();
-        let no = "(no Ready of this unit can choose it)";
+        let line = |unit, local| {
+            let local = Platform::parse(local).unwrap();
+            let unit = Some((unit, &local));
+            line(&tests, &Policy::Whole, "linux", unit)
+                .unwrap()
+                .unwrap()
+        };
+        let no = "(this unit does not list it)";
         assert_eq!(
-            line("platforms = ['linux-x86_64']"),
+            line("platforms = ['linux-x86_64']", "linux-x86_64"),
             format!(
-                "Not run here: notary, macos {no}; intel, macos {no}; registry, macos or windows {no}."
+                "Not run here: notary, macos {no}; intel, macos {no}; registry, macos {no} or windows {no}."
             )
         );
         assert_eq!(
-            line("platforms = ['linux-x86_64', 'macos-arm64']"),
-            format!("Not run here: notary, macos; intel, macos {no}; registry, macos.")
+            line(
+                "platforms = ['linux-x86_64', 'macos-arm64']",
+                "linux-x86_64"
+            ),
+            "Not run here: notary, macos; intel, macos (on x86_64, but this unit lists it for aarch64 alone); registry, macos."
+        );
+        // Another host can choose what this one does not.
+        let both = "platforms = ['macos-arm64', 'macos-x86_64']";
+        assert_eq!(
+            line(both, "linux-x86_64"),
+            "Not run here: notary, macos; intel, macos (on x86_64, but --platform macos from this host takes aarch64); registry, macos."
+        );
+        assert_eq!(
+            line(both, "macos-x86_64"),
+            "Not run here: notary, macos; intel, macos; registry, macos."
+        );
+        let of_repository = super::line(&tests, &Policy::Whole, "linux", None);
+        assert_eq!(
+            of_repository.unwrap().unwrap(),
+            "Not run here: notary, macos; intel, macos (on x86_64); registry, macos or windows."
         );
     }
 }
