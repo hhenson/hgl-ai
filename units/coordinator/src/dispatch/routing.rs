@@ -765,6 +765,7 @@ impl MainWrite {
             revision: None,
             before_pool: None,
             after_pool: None,
+            after_reviews: None,
         };
         let old = hub.doc_get(&write.key).await?;
         write.revision = old.as_ref().map(|doc| doc.revision);
@@ -800,6 +801,21 @@ impl MainWrite {
                 value["known"] = json!({"at":at.seq,"main":main});
             }
         }
+        if current && matches!(fact, Fact::Lander(_)) {
+            // A newer place alone matters for ordering, but only a different
+            // tip (including losing sight of it) can affect other PRs.
+            if saved.is_none_or(|old| {
+                old["main"] != value["main"]
+                    || known_main(old).map(|(_, tip)| tip) != known_main(&value).map(|(_, tip)| tip)
+            }) {
+                value["reviews_due"] = json!(true);
+            }
+            if value["reviews_due"] == true {
+                let mut done = value.clone();
+                done.as_object_mut().unwrap().remove("reviews_due");
+                write.after_reviews = Some(done);
+            }
+        }
         if let Fact::Landed(l) = fact {
             let stream = current.then_some(created);
             match Box::pin(train::advance(hub, &mut value, m, l, stream)).await? {
@@ -824,13 +840,29 @@ impl MainWrite {
         Ok(())
     }
 
+    pub(super) fn reviews_due(&self) -> bool {
+        self.after_reviews.is_some()
+    }
+
+    pub(super) async fn reviewed(self, hub: &dyn Hub) -> Result<()> {
+        if let Some(value) = self.after_reviews {
+            hub.doc_update(
+                &self.key,
+                value,
+                self.revision.context("missing main revision")?,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
     /// A concurrent main write forces a retry from its newer snapshot.
-    pub(super) async fn finish(self, hub: &dyn Hub) -> Result<String> {
-        if let Some(value) = self.after_pool {
+    pub(super) async fn finish(&mut self, hub: &dyn Hub) -> Result<&str> {
+        if let Some(value) = self.after_pool.take() {
             let revision = self.revision.context("missing train revision")?;
             hub.doc_update(&self.key, value, revision).await?;
         }
-        Ok(self.repo)
+        Ok(&self.repo)
     }
 }
 

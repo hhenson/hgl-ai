@@ -193,10 +193,14 @@ async fn a_broken_turn_example_that_is_played_alone_is_found() {
 async fn retention() {
     let staged = Staged::new(|_| true);
     contract::documents(&roots(&staged), &staged.unit(), |hub, name| async move {
-        hgl_ai_state::command::rules(hub.as_ref(), &name)
-            .await
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+        let read = if name.starts_with("doc.builder.") {
+            let build = hgl_ai_state::builds::record(hub.as_ref(), &name).await;
+            build.map(|build| assert!(build.is_some()))
+        } else {
+            let rules = hgl_ai_state::command::rules(hub.as_ref(), &name).await;
+            rules.map(|_| ())
+        };
+        read.map_err(|e| e.to_string())
     })
     .await
     .assert_clean();

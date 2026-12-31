@@ -404,7 +404,7 @@ async fn a_new_landing_on_the_host_with_more_packages_waits_for_the_other_host()
     assert!(later.as_mut().now_or_never().is_none());
     assert_eq!(
         get(peer, FOURTH).await.unwrap().value["reason"],
-        format!("waits for build {THIRD} of the same unit")
+        format!("waits for build {THIRD} of the same unit (queue order: artifact)")
     );
     assert_eq!(second.slots.available_permits(), free);
 

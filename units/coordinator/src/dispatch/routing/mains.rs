@@ -35,4 +35,6 @@ pub(in super::super) struct MainWrite {
     pub(super) revision: Option<Revision>,
     pub(super) before_pool: Option<Value>,
     pub(super) after_pool: Option<Value>,
+    /// Clear the pending pass only after routing succeeds, also on redelivery.
+    pub(super) after_reviews: Option<Value>,
 }

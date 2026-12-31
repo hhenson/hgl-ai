@@ -35,7 +35,6 @@ mod asks;
 mod documents;
 mod fold;
 mod journal;
-mod room;
 #[allow(unused_imports)]
 pub use documents::NotInMix;
 #[allow(unused_imports)]
@@ -56,9 +55,11 @@ mod join;
 mod landing;
 mod reading;
 mod refill;
+mod room;
 mod routing;
 mod seat_failures;
 mod seats;
+mod status;
 mod step;
 mod triage;
 use closing::Lands;
@@ -858,6 +859,11 @@ impl Handling<'_> {
         let reads = self.tuning.get().history_reads;
         let mut open = Vec::new();
         for row in &rows {
+            // A queued start without a review step cannot contribute an
+            // input. Recover its writers when the task itself needs them.
+            if row.review.step.is_none() {
+                continue;
+            }
             let mut review = row.review.clone();
             review.writers.recover(hub, &row.task, None, reads).await?;
             open.push((&row.task, review));

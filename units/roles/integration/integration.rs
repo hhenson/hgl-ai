@@ -201,7 +201,7 @@ tree)
     elif [ "$2" = remove ]; then
         echo "$*" >>removals
         # Hold tree until roles stops it, or answer outside the examples.
-        if [ -p hold ]; then echo held >started; exec cat hold; fi
+        if [ -p hold ]; then head -n 1 <>hold & echo $! >descendant; echo held >started; wait; fi
         if [ -f remove-answer ]; then cat remove-answer; exit "$(cat remove-exit)"; fi
         shift 2
         exec remove/program "$@"

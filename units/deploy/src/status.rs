@@ -9,6 +9,7 @@ pub const USAGE: &str =
 const FLIGHT_HEADERS: &[&str] = &["KIND", "ID", "HOST", "UNIT", "VERSION", "DETAIL"];
 const UNIT_HEADERS: &[&str] = &["HOST", "UNIT", "INSTALLED", "PRIOR", "STATE", "REASON"];
 const WAY_HEADERS: &[&str] = &["UNIT", "COMMAND"];
+const WOULD_HEADERS: &[&str] = &["UNIT", "HOST", "VERSION", "BUILD", "ORDER"];
 const RESTART_HEADERS: &[&str] = &["HOST", "HOLD", "STATE", "COMMAND"];
 
 /// A unit's name, as `file.unit.v1` has it: `^[a-z][a-z0-9-]{0,31}$`.
@@ -2286,6 +2287,7 @@ pub fn apply_filter(value: &mut Value, filter: &StatusFilter) {
         "ways",
         "cancelled",
         "unprovided",
+        "would",
     ] {
         if let Some(map) = set.get_mut(key).and_then(Value::as_object_mut) {
             map.retain(|unit, val| {
@@ -2312,6 +2314,9 @@ pub fn apply_filter(value: &mut Value, filter: &StatusFilter) {
     if let Some(want_host) = filter.host.as_deref() {
         if let Some(units) = set.get_mut("units").and_then(Value::as_object_mut) {
             units.retain(|unit, _| !index.is_other_host_signed_release(want_host, unit));
+        }
+        if let Some(would) = set.get_mut("would").and_then(Value::as_object_mut) {
+            would.retain(|_, w| w["host"] == want_host);
         }
         let host_entry = known_hosts.get(want_host);
         let stall_applies = |unit: &str| {
@@ -2828,6 +2833,28 @@ fn unit_rows(value: &Value, index: &SetIndex) -> Vec<Vec<String>> {
     rows
 }
 
+/// What deploy would order if it was not held, the next order first.
+fn would_rows(set: &Value) -> Vec<Vec<String>> {
+    let mut rows = Vec::new();
+    for (unit, w) in set["would"].as_object().into_iter().flatten() {
+        let (at, order) = match w["next"] == true {
+            true => (0, "next"),
+            false => (rows.len(), "later"),
+        };
+        let cell = |key: &str| w[key].as_str().unwrap_or("-").to_owned();
+        let version = short_ver(w["version"].as_str());
+        let row = vec![
+            unit.clone(),
+            cell("host"),
+            version,
+            cell("build"),
+            order.into(),
+        ];
+        rows.insert(at, row);
+    }
+    rows
+}
+
 fn restart_rows(value: &Value) -> Vec<Vec<String>> {
     let mut rows = Vec::new();
     let mut seen = Set::new();
@@ -2890,6 +2917,21 @@ fn render_with_context(value: &Value, raw: Option<&RawContext>) -> String {
     if show_stalled_faults && raw.is_some_and(|r| r.set_unreadable) {
         alerts.push("Set: unreadable".into());
     }
+    let held = set["hold"]["held"] == true;
+    if held {
+        alerts.push(
+            "Held: only an override rolls, until `held` in [deploy] of the service is false".into(),
+        );
+    }
+    if let Some(why) = set["hold"]["refused"].as_str() {
+        alerts.push(format!("Held: kept at {held}: {}", escape_cell(why)));
+    }
+    if let Some(newest) = set["unread"].as_u64() {
+        alerts.push(format!(
+            "Reading: no order before event {newest} is read, now at {}",
+            set["seq"]
+        ));
+    }
     if let Some(why) = set["blocked"].as_str().filter(|s| !s.is_empty()) {
         alerts.push(format!("Blocked: {}", escape_cell(why)));
     }
@@ -2928,6 +2970,17 @@ fn render_with_context(value: &Value, raw: Option<&RawContext>) -> String {
     } else {
         let table = format_table(FLIGHT_HEADERS, &flights);
         sections.push(format!("Flights:\n{}", table.trim_end()));
+    }
+
+    let would = would_rows(set);
+    if held && set["would"].is_null() {
+        let when = "not known yet, a tick looks once no order is under way";
+        sections.push(format!("Without the hold: {when}"));
+    } else if held && would.is_empty() {
+        sections.push("Without the hold: no order".into());
+    } else if held {
+        let table = format_table(WOULD_HEADERS, &would);
+        sections.push(format!("Without the hold:\n{}", table.trim_end()));
     }
 
     let units = unit_rows(value, &index);

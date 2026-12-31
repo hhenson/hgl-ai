@@ -51,7 +51,8 @@ struct Passes {
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct Pass {
     note: String,
-    to: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    to: Option<String>,
     cause: String,
     at: String,
     /// The EVT place of the event that started it.
@@ -235,9 +236,22 @@ impl Passes {
         Ok(format!("{DOCS}{repo}"))
     }
 
+    fn decode(key: &str, value: Value) -> Result<Self> {
+        let passes: Self =
+            serde_json::from_value(value).map_err(|error| anyhow::anyhow!("{key}: {error}"))?;
+        if let Some(pass) = &passes.pass {
+            ensure!(
+                pass.ended.is_some() || pass.to.as_ref().is_some_and(|to| !to.is_empty()),
+                "{key}: unfinished pass requires a seat in `to`"
+            );
+        }
+        Ok(passes)
+    }
+
     async fn read(hub: &dyn Hub, repo: &str) -> Result<(Self, Option<Revision>)> {
-        Ok(match hub.doc_get(&Self::key(repo)?).await? {
-            Some(doc) => (serde_json::from_value(doc.value)?, Some(doc.revision)),
+        let key = Self::key(repo)?;
+        Ok(match hub.doc_get(&key).await? {
+            Some(doc) => (Self::decode(&key, doc.value)?, Some(doc.revision)),
             None => {
                 let new = Self {
                     repo: repo.to_owned(),
@@ -253,7 +267,7 @@ impl Passes {
         let mut all = Vec::new();
         for key in hub.doc_keys(DOCS).await? {
             if let Some(doc) = hub.doc_get(&key).await? {
-                all.push((serde_json::from_value(doc.value)?, doc.revision));
+                all.push((Self::decode(&key, doc.value)?, doc.revision));
             }
         }
         Ok(all)
@@ -439,7 +453,7 @@ impl Handling<'_> {
     async fn send_pass(&self, hub: &dyn Hub, repo: &str, pass: &Pass) -> Result<()> {
         let note = pass.note(repo);
         let to = Seat::Control {
-            name: pass.to.clone(),
+            name: pass.to.clone().context("no seat for triage note")?,
         };
         // The note can outlive JetStream's duplicate window.
         if routing::published(hub, &note, Some(&to)).await?.is_none() {
@@ -591,7 +605,7 @@ impl Handling<'_> {
         if let Ok(to) = seat(&rules)
             && rules.triage.repos.contains(repo)
         {
-            pass.to = to;
+            pass.to = Some(to);
             pass.note = note_id(&m.env.id, repo);
             pass.retry_of = Some(pass.place);
             pass.place = m.place.seq;
@@ -637,7 +651,7 @@ impl Handling<'_> {
         let opened = std::mem::take(&mut passes.opened).len();
         let pass = Pass {
             note: note_id(&m.env.id, &passes.repo),
-            to,
+            to: Some(to),
             cause: cause.to_owned(),
             at: utc_stamp(hub.clock().now()),
             place: m.place.seq,
