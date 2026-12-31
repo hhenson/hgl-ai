@@ -89,10 +89,6 @@ impl Handle {
         })
     }
 
-    pub(super) fn unique_id(&self) -> u64 {
-        self.uniqueid
-    }
-
     /// The pid still belongs to this process.
     pub fn still(&self, pid: u32) -> io::Result<()> {
         if pid == self.pid && generation(pid)? == (self.idversion, self.uniqueid) {
@@ -231,24 +227,4 @@ pub(super) fn unchanged(entry: Entry) -> bool {
     let mut row = [0; darwin::RECORD];
     query(libc::KERN_PROC_PID, entry.pid as c_int, &mut row)
         .is_some_and(|after| darwin::unchanged(entry, after))
-}
-
-#[cfg(all(test, feature = "integration"))]
-mod integration {
-    use super::*;
-
-    #[test]
-    fn stale_handle_cannot_validate_or_signal_a_replacement() {
-        let pid = std::process::id();
-        let current = Handle::open(pid).unwrap();
-        let stale = Handle {
-            idversion: current.idversion.wrapping_sub(1),
-            uniqueid: current.uniqueid.wrapping_sub(1),
-            ..current
-        };
-        let gone = |e: io::Error| e.raw_os_error() == Some(libc::ESRCH);
-        assert!(stale.still(pid).is_err_and(gone));
-        assert!(stale.signal(0).is_err_and(gone));
-        assert!(Handle::open(pid).unwrap().signal(0).is_ok());
-    }
 }

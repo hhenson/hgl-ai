@@ -100,7 +100,7 @@ impl Process {
     /// moved to another process while they were read.
     pub fn identity(&self) -> io::Result<Identity> {
         let id = imp::identity(self.pid())?;
-        self.0.verify()?;
+        self.verify()?;
         Ok(id)
     }
 
@@ -119,14 +119,13 @@ impl Process {
     /// share: its start time in clock ticks since boot (Linux), its unique id (macOS).
     /// `ESRCH` when it exited or its pid moved to another process while it was read.
     pub fn start_token(&self) -> io::Result<u64> {
-        #[cfg(target_os = "macos")]
-        return self.0.start_token();
-        #[cfg(target_os = "linux")]
-        {
-            let token = imp::start_token(self.pid())?;
-            self.0.verify()?;
-            Ok(token)
-        }
+        let token = imp::start_token(self.pid())?;
+        self.verify()?;
+        Ok(token)
+    }
+
+    fn verify(&self) -> io::Result<()> {
+        self.0.session().map(|_| ())
     }
 
     /// Whether this process's environment, as it was at its exec, has `key=value`.
@@ -138,7 +137,7 @@ impl Process {
         let found = imp::environ(self.pid())?
             .iter()
             .any(|e| e.as_encoded_bytes() == want.as_bytes());
-        self.0.verify()?;
+        self.verify()?;
         Ok(found)
     }
 }
@@ -277,6 +276,39 @@ mod imp {
     pub fn environ(pid: u32) -> io::Result<Vec<OsString>> {
         let p = c_int::try_from(pid).map_err(|_| io::Error::from_raw_os_error(libc::ESRCH))?;
         Ok(procargs(p)?.1)
+    }
+
+    // Keep the unique ID format of existing takeover records.
+    pub fn start_token(pid: u32) -> io::Result<u64> {
+        #[repr(C)]
+        struct UniqueIdentifier {
+            uuid: [u8; 16],
+            unique_id: u64,
+            parent_unique_id: u64,
+            version: i32,
+            original_parent_version: i32,
+            reserved: [u64; 2],
+        }
+
+        const PROC_PIDUNIQIDENTIFIERINFO: c_int = 17;
+        let mut info = std::mem::MaybeUninit::<UniqueIdentifier>::uninit();
+        let size = size_of::<UniqueIdentifier>() as c_int;
+        // SAFETY: the flavor writes this layout and the buffer holds size bytes.
+        let read = unsafe {
+            libc::proc_pidinfo(
+                pid as c_int,
+                PROC_PIDUNIQIDENTIFIERINFO,
+                0,
+                info.as_mut_ptr().cast(),
+                size,
+            )
+        };
+        if read == size {
+            // SAFETY: libproc filled the structure.
+            Ok(unsafe { info.assume_init() }.unique_id)
+        } else {
+            Err(io::Error::from_raw_os_error(libc::ESRCH))
+        }
     }
 
     /// `KERN_PROCARGS2`: `argc`, the exec path, NUL padding, then `argc` NUL-terminated

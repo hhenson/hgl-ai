@@ -1842,8 +1842,10 @@ impl CapChild {
                     let refused = false;
                     let members = membership(self.author.as_ref());
                     // The shared drain covers a private session. A subreaper or scope
-                    // can also own processes that left it.
+                    // can also own processes that left it. In the TERM phase the
+                    // outcome also needs to know if cleanup escalated to KILL.
                     let pinned = if !refused
+                        && !matches!(phase, Phase::Term(_))
                         && !members.subreaper
                         && members.helper.is_none()
                         && scope_cg.is_none()
@@ -1855,7 +1857,7 @@ impl CapChild {
                         None
                     };
                     let drained = if let Some(session) = pinned {
-                        session.cleanup_with_kill_status(remaining)
+                        session.cleanup(remaining).map(|()| false)
                     } else if refused {
                         drain_group(&mut self.child, remaining)
                     } else {
