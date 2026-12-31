@@ -41,9 +41,8 @@ impl Handle {
         self.signal(0)
     }
 
-    // The newer handle was opened for the same PID. If the old pidfd
-    // still has a live process, the PID could not have been reassigned.
-    pub fn same_process(&self, _new: &Self) -> io::Result<bool> {
+    // A live pidfd rules out reassignment of its PID.
+    pub fn current(&self) -> io::Result<bool> {
         Ok(!self.exited()?)
     }
 
@@ -80,4 +79,12 @@ impl Handle {
             _ => Err(io::Error::other("cannot read pidfd state")),
         }
     }
+}
+
+// Keep the pidfd across verification. Signal zero still succeeds for the
+// same unreaped zombie and fails once the PID is released.
+pub type Zombie = Handle;
+
+pub fn still_dead(pid: u32, old: &Zombie) -> bool {
+    old.still(pid).is_ok()
 }

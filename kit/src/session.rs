@@ -139,25 +139,26 @@ impl Session {
                 if sig != Some(libc::SIGTERM) {
                     sent.clear();
                 }
+                let mut dead = HashMap::new();
+                let mut delivered = Vec::new();
                 let result = census(
                     leader.pid,
                     &mut known,
                     pids,
-                    member,
+                    |pid, sid| member(pid, sid, &mut sent, &mut dead),
                     || leader.handle.held(leader.pid),
-                    |p| match sig {
-                        Some(libc::SIGTERM) => term_once(
-                            &mut sent,
-                            p.pid,
-                            p,
-                            |old, new| old.handle.same_process(&new.handle),
-                            |target| target.signal(libc::SIGTERM),
-                        ),
-                        Some(s) => p.signal(s),
-                        None => Ok(()),
+                    |p| {
+                        if let Some(s) = sig {
+                            p.signal(s)?;
+                            if s == libc::SIGTERM {
+                                delivered.push((p.pid, p));
+                            }
+                        }
+                        Ok(())
                     },
                 );
                 sent.retain(|pid, _| known.contains(pid));
+                sent.extend(delivered);
                 result
             },
             || start.elapsed(),
@@ -174,54 +175,95 @@ impl Drop for Session {
     }
 }
 
-// getsid is only a prefilter. Recheck membership through the pinned handle.
-fn member(pid: u32, sid: u32) -> io::Result<Option<Process>> {
-    match session_id(pid) {
-        Ok(id) if id == sid => {}
-        Ok(_) => return Ok(None),
-        Err(e) if e.raw_os_error() == Some(libc::ESRCH) => return Ok(None),
-        Err(e) => return Err(e),
-    }
-    let p = Process::open(pid)?;
-    if p.session()? != sid || p.handle.exited()? {
-        return Ok(None);
-    }
-    Ok(Some(p))
+enum Seen<P> {
+    Outside,
+    Missing,
+    NewlyDead,
+    Delivered,
+    Live(P),
 }
 
-// Retain the actual handle only after delivery. An unsuccessful scan or send
-// leaves the next sweep free to try again within the original grace.
-fn term_once<P>(
+// Test a successful TERM's handle before allocating another descriptor.
+// Drop a stale handle before opening the replacement, even at capacity.
+fn reuse_or_open<P>(
     sent: &mut HashMap<u32, P>,
     pid: u32,
-    current: P,
-    same: impl FnOnce(&P, &P) -> io::Result<bool>,
-    send: impl FnOnce(&P) -> io::Result<()>,
-) -> io::Result<()> {
+    current: impl FnOnce(&P) -> io::Result<bool>,
+    open: impl FnOnce() -> io::Result<Seen<P>>,
+) -> io::Result<Seen<P>> {
     if let Some(old) = sent.get(&pid)
-        && same(old, &current)?
+        && current(old)?
     {
-        return Ok(());
+        return Ok(Seen::Delivered);
     }
-    send(&current)?;
-    sent.insert(pid, current);
-    Ok(())
+    sent.remove(&pid);
+    open()
+}
+
+fn member(
+    pid: u32,
+    sid: u32,
+    sent: &mut HashMap<u32, Process>,
+    dead: &mut HashMap<u32, imp::Zombie>,
+) -> io::Result<Seen<Process>> {
+    // A process already dead before this list could not have forked during it.
+    if let Some(old) = dead.remove(&pid)
+        && imp::still_dead(pid, &old)
+    {
+        return Ok(Seen::Outside);
+    }
+    match session_id(pid) {
+        Ok(id) if id == sid => {}
+        Ok(_) => return Ok(Seen::Outside),
+        Err(e) if e.raw_os_error() == Some(libc::ESRCH) => {
+            // Darwin can omit a zombie from getsid while libproc still lists it.
+            #[cfg(target_os = "macos")]
+            if let Some(birth) = imp::zombie(pid) {
+                dead.insert(pid, birth);
+                return Ok(Seen::NewlyDead);
+            }
+            return Ok(Seen::Missing);
+        }
+        Err(e) => return Err(e),
+    }
+    reuse_or_open(
+        sent,
+        pid,
+        |old| old.handle.current(),
+        || {
+            let p = Process::open(pid)?;
+            if p.session()? != sid {
+                return Err(io::Error::other("session changed while binding process"));
+            }
+            if !p.handle.exited()? {
+                return Ok(Seen::Live(p));
+            }
+            #[cfg(target_os = "linux")]
+            dead.insert(pid, p.handle);
+            #[cfg(target_os = "macos")]
+            if let Some(birth) = imp::zombie(pid) {
+                dead.insert(pid, birth);
+            }
+            Ok(Seen::NewlyDead)
+        },
+    )
 }
 
 fn census<P>(
     sid: u32,
     known: &mut HashSet<u32>,
     mut list: impl FnMut() -> io::Result<Vec<u32>>,
-    mut bind: impl FnMut(u32, u32) -> io::Result<Option<P>>,
+    mut bind: impl FnMut(u32, u32) -> io::Result<Seen<P>>,
     held: impl FnOnce() -> io::Result<()>,
     mut send: impl FnMut(P) -> io::Result<()>,
 ) -> io::Result<bool> {
     let mut members = Vec::new();
     let mut gap = None;
+    let mut delivered = false;
     // A parent can fork into a PID already inspected and exit before we
     // reach it. After an empty pass, bind again from scratch, even for
     // unchanged numbers. A new unrelated process is harmless.
-    for _ in 0..2 {
+    for verifying in [false, true] {
         let mut ids = list()?;
         if !ids.contains(&sid) {
             return Err(io::Error::other("session leader missing from process list"));
@@ -230,28 +272,44 @@ fn census<P>(
         for pid in &ids {
             known.remove(pid);
         }
+        let listed = ids.len();
         ids.extend(known.drain());
-        for pid in ids {
+        for (index, pid) in ids.into_iter().enumerate() {
             match bind(pid, sid) {
-                Ok(Some(p)) => {
+                Ok(Seen::Live(p)) => {
                     known.insert(pid);
                     members.push(p);
                 }
-                Ok(None) => {}
+                Ok(Seen::Delivered) => {
+                    known.insert(pid);
+                    delivered = true;
+                }
+                Ok(Seen::Outside) => {}
+                Ok(Seen::Missing) if index >= listed => {}
+                Ok(Seen::Missing | Seen::NewlyDead) => {
+                    // A listed process may have forked after enumeration.
+                    // The first pass has another list to resolve that race.
+                    // A second handoff needs a fresh sweep within the budget.
+                    if verifying {
+                        gap = Some(io::Error::other(
+                            "process exited during session verification",
+                        ));
+                    }
+                }
                 Err(e) => {
                     known.insert(pid);
                     gap = Some(e);
                 }
             }
         }
-        if !members.is_empty() || gap.is_some() {
+        if delivered || !members.is_empty() || gap.is_some() {
             break;
         }
     }
     // Only after all targets are pinned can the leader prove whose SID
     // they had. Never signal by numeric PID, even after a failed scan.
     held()?;
-    let empty = members.is_empty();
+    let empty = !delivered && members.is_empty();
     for p in members {
         if let Err(e) = send(p) {
             gap = Some(e);
@@ -357,7 +415,7 @@ mod tests {
                 if pid == 8 {
                     generation.set(2);
                 }
-                Ok(Some(pid))
+                Ok(Seen::Live(pid))
             },
             || {
                 if generation.get() == 1 {
@@ -379,7 +437,7 @@ mod tests {
             &mut HashSet::new(),
             || Ok(vec![7, 8]),
             |pid, _| match pid {
-                7 => Ok(Some(pid)),
+                7 => Ok(Seen::Live(pid)),
                 _ => Err(io::ErrorKind::PermissionDenied.into()),
             },
             || Ok(()),
@@ -399,7 +457,13 @@ mod tests {
             7,
             &mut known,
             || Ok(vec![7]),
-            |pid, _| Ok((pid == 8).then_some(pid)),
+            |pid, _| {
+                Ok(if pid == 8 {
+                    Seen::Live(pid)
+                } else {
+                    Seen::Outside
+                })
+            },
             || Ok(()),
             |_| Ok(()),
         )
@@ -418,15 +482,18 @@ mod tests {
             || Ok(lists.next().unwrap()),
             |pid, _| {
                 match pid {
-                    8 if child => return Ok(Some("new child")),
+                    8 if child => return Ok(Seen::Live("new child")),
                     8 => {
                         // The unrelated process exits and 9 forks into 8.
                         child = true;
                     }
-                    9 => assert!(child), // The parent has now exited too.
+                    9 => {
+                        assert!(child);
+                        return Ok(Seen::Missing);
+                    }
                     _ => {}
                 }
-                Ok(None)
+                Ok(Seen::Outside)
             },
             || Ok(()),
             |p| {
@@ -449,7 +516,7 @@ mod tests {
             || Ok(lists.next().unwrap()),
             |pid, _| {
                 checked.push(pid);
-                Ok(None::<()>)
+                Ok(Seen::<()>::Outside)
             },
             || Ok(()),
             |_| panic!("unrelated process"),
@@ -457,6 +524,100 @@ mod tests {
         .unwrap();
         assert!(empty);
         assert_eq!(checked, [7, 8, 7, 9]);
+    }
+
+    #[test]
+    fn successive_forks_leave_the_final_scan_unresolved() {
+        for reused in [false, true] {
+            for zombie in [false, true] {
+                let first = if reused { vec![7, 10, 9] } else { vec![7, 9] };
+                let mut lists = [first, vec![7, 10]].into_iter();
+                let mut live = 9;
+                let result = drain(
+                    Duration::ZERO,
+                    Duration::ZERO,
+                    |sig| {
+                        if sig.is_some() {
+                            return Ok(false);
+                        }
+                        census(
+                            7,
+                            &mut HashSet::new(),
+                            || Ok(lists.next().unwrap()),
+                            |pid, _| {
+                                if pid != live {
+                                    return Ok(Seen::<()>::Outside);
+                                }
+                                // Each parent forks after the list and exits before inspection.
+                                live += 1;
+                                Ok(if zombie {
+                                    Seen::NewlyDead
+                                } else {
+                                    Seen::Missing
+                                })
+                            },
+                            || Ok(()),
+                            |_| panic!("no parent remained alive"),
+                        )
+                    },
+                    || Duration::ZERO,
+                    |_| panic!("no budget"),
+                );
+                assert_eq!(live, 11);
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("during session verification")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn three_descriptors_suffice_to_retry_the_third_member() {
+        let mut sent = HashMap::new();
+        let mut known = HashSet::new();
+        let mut attempts = Vec::new();
+        for round in 1..=2 {
+            let mut available = 3 - sent.len();
+            let mut delivered = Vec::new();
+            let result = census(
+                7,
+                &mut known,
+                || Ok(vec![7, 8, 9]),
+                |pid, _| {
+                    reuse_or_open(
+                        &mut sent,
+                        pid,
+                        |_| Ok(true),
+                        || {
+                            if available == 0 {
+                                return Err(io::Error::from_raw_os_error(libc::EMFILE));
+                            }
+                            available -= 1;
+                            Ok(Seen::Live(pid))
+                        },
+                    )
+                },
+                || Ok(()),
+                |pid| {
+                    attempts.push(pid);
+                    if round == 1 && pid == 9 {
+                        return Err(io::ErrorKind::Interrupted.into());
+                    }
+                    delivered.push((pid, pid));
+                    Ok(())
+                },
+            );
+            sent.extend(delivered);
+            if round == 1 {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+            } else {
+                assert!(!result.unwrap());
+            }
+        }
+        assert_eq!(attempts, [7, 8, 9, 9]);
     }
 
     #[test]
@@ -472,7 +633,8 @@ mod tests {
             |sig| {
                 assert_eq!(sig, Some(libc::SIGTERM));
                 round += 1;
-                census(
+                let mut delivered = Vec::new();
+                let result = census(
                     7,
                     &mut known,
                     || {
@@ -483,12 +645,18 @@ mod tests {
                         }
                     },
                     |pid, _| {
-                        Ok(match pid {
-                            8 if round < 6 => Some((pid, 1)),
-                            9 if round < 5 => Some((pid, 2)),
-                            9 if round == 5 => Some((pid, 3)),
-                            _ => None,
-                        })
+                        let identity = match pid {
+                            8 if round < 6 => (pid, 1),
+                            9 if round < 5 => (pid, 2),
+                            9 if round == 5 => (pid, 3),
+                            _ => return Ok(Seen::Outside),
+                        };
+                        reuse_or_open(
+                            &mut sent,
+                            pid,
+                            |old| Ok(*old == identity),
+                            || Ok(Seen::Live(identity)),
+                        )
                     },
                     || {
                         if round == 2 {
@@ -498,22 +666,16 @@ mod tests {
                         }
                     },
                     |p| {
-                        term_once(
-                            &mut sent,
-                            p.0,
-                            p,
-                            |a, b| Ok(a == b),
-                            |p| {
-                                attempts.push((round, *p));
-                                if round == 3 && p.0 == 9 {
-                                    Err(io::Error::other("signal"))
-                                } else {
-                                    Ok(())
-                                }
-                            },
-                        )
+                        attempts.push((round, p));
+                        if round == 3 && p.0 == 9 {
+                            return Err(io::Error::other("signal"));
+                        }
+                        delivered.push((p.0, p));
+                        Ok(())
                     },
-                )
+                );
+                sent.extend(delivered);
+                result
             },
             || now.get(),
             |d| now.set(now.get() + d),

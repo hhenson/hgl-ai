@@ -101,8 +101,8 @@ impl Handle {
         Ok(bsd(self.pid)?.pbi_status == libc::SZOMB)
     }
 
-    pub fn same_process(&self, new: &Self) -> io::Result<bool> {
-        Ok(self.uniqueid == new.uniqueid)
+    pub fn current(&self) -> io::Result<bool> {
+        Ok(generation(self.pid)?.1 == self.uniqueid)
     }
 
     pub fn signal(&self, sig: c_int) -> io::Result<()> {
@@ -142,4 +142,15 @@ impl Handle {
         }
         Err(io::Error::other("lost session leader"))
     }
+}
+
+pub type Zombie = (u64, u64);
+
+pub fn zombie(pid: u32) -> Option<Zombie> {
+    let b = bsd(pid).ok()?;
+    (b.pbi_status == libc::SZOMB).then_some((b.pbi_start_tvsec, b.pbi_start_tvusec))
+}
+
+pub fn still_dead(pid: u32, old: &Zombie) -> bool {
+    zombie(pid).as_ref() == Some(old)
 }
