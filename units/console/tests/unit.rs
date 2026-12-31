@@ -548,22 +548,40 @@ async fn the_turns_that_ended_at_the_time_limit_are_counted_once_each() {
         json!({ "kind": "evt.forge.issue", "id": "e-7", "place": 1 }),
     ];
     let turns = Turns::default();
-    let read = turns.count(&console, &rows).await.unwrap();
+    let read = turns
+        .count(&console, &rows, Default::default())
+        .await
+        .unwrap();
     assert_eq!(read, json!({ "ended": 4, "limited": 2, "unread": 0 }));
 
     // An event that was read is not asked for again: this hub has none of them.
     let empty = MemoryHub::scripted().0.connect("console");
-    assert_eq!(turns.count(&empty, &rows).await.unwrap(), read);
-    let anew = Turns::default().count(&empty, &rows).await.unwrap();
+    assert_eq!(
+        turns
+            .count(&empty, &rows, Default::default())
+            .await
+            .unwrap(),
+        read
+    );
+    let anew = Turns::default()
+        .count(&empty, &rows, Default::default())
+        .await
+        .unwrap();
     assert_eq!(anew, json!({ "ended": 0, "limited": 0, "unread": 8 }));
 
     // One that the hub no longer has, and one whose place has another event now.
     rows.push(json!({ "kind": "evt.bridge.turn", "id": "e-8", "place": 900 }));
     rows[1]["id"] = json!("e-9");
     rows[2]["id"] = json!("e-9");
-    let read = turns.count(&console, &rows).await.unwrap();
+    let read = turns
+        .count(&console, &rows, Default::default())
+        .await
+        .unwrap();
     assert_eq!(read, json!({ "ended": 3, "limited": 1, "unread": 3 }));
-    let none = turns.count(&console, &[]).await.unwrap();
+    let none = turns
+        .count(&console, &[], Default::default())
+        .await
+        .unwrap();
     assert_eq!(none, json!({ "ended": 0, "limited": 0, "unread": 0 }));
 }
 

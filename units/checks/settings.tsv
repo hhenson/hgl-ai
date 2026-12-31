@@ -577,9 +577,6 @@ cli	unit.provides	empty	repository	no	rights: reviewed command dispatch	cli/inst
 cli	unit.version	none	repository	no	rights: reviewed command dispatch	cli/installed:Unit
 console	answer.ENVELOPE_BYTES	4 << 10	constant	no	rights: input or resource ceiling	console/answer:ENVELOPE_BYTES
 console	chat.TITLE_CHARS	80	constant	no	move: operating limit #7616	console/chat:TITLE_CHARS
-console	feed.FIRST_DAYS	8	constant	no	move: operating limit #7616	console/feed:FIRST_DAYS
-console	feed.KEPT	20_000	constant	no	move: operating limit #7616	console/feed:KEPT
-console	feed.READS	16	constant	no	move: operating limit #7616	console/feed:READS
 console	feed.USUAL_MOST_RECENT	50	constant	no	move: operating limit #7616	console/feed:USUAL_MOST_RECENT
 console	find.AT_ONCE	8	constant	no	move: operating limit #7616	console/find:AT_ONCE
 console	find.MOST	20	constant	no	move: operating limit #7616	console/find:MOST
@@ -598,16 +595,16 @@ console	sign_in.apple.key_id	required	service	file	rights: sign-in authority	con
 console	sign_in.apple.team_id	required	service	file	rights: sign-in authority	console/signin/settings:AppleOAuth
 console	sign_in.apple.token_url	required	service	file	rights: sign-in authority	console/signin/settings:AppleOAuth
 console	sign_in.dir	none	service	file	rights: local account or filesystem access	console/signin/settings:SignIn
-console	sign_in.figures	type default	service	file	move: authentication time limits #7616	console/signin/settings:SignIn
-console	sign_in.figures.apple_secret_seconds	300	service	file	move: service policy #7616	console/signin/settings:Figures
-console	sign_in.figures.clock_leeway_seconds	60	service	file	move: service policy #7616	console/signin/settings:Figures
-console	sign_in.figures.keys_again_seconds	60	service	file	move: service policy #7616	console/signin/settings:Figures
-console	sign_in.figures.keys_hours	24	service	file	move: service policy #7616	console/signin/settings:Figures
-console	sign_in.figures.keys_unstated_minutes	60	service	file	move: service policy #7616	console/signin/settings:Figures
-console	sign_in.figures.pending_minutes	10	service	file	move: service policy #7616	console/signin/settings:Figures
-console	sign_in.figures.pending_most	1000	service	file	move: service policy #7616	console/signin/settings:Figures
-console	sign_in.figures.provider_seconds	15	service	file	move: service policy #7616	console/signin/settings:Figures
-console	sign_in.figures.session_days	30	service	file	move: service policy #7616	console/signin/settings:Figures
+console	sign_in.figures	type default	service	yes	rules: console.sign_in.figures	console/signin/settings:SignIn
+console	sign_in.figures.apple_secret_seconds	300	service	yes	rules: console.sign_in.figures.apple_secret_seconds	console/signin/settings:Figures
+console	sign_in.figures.clock_leeway_seconds	60	service	yes	rules: console.sign_in.figures.clock_leeway_seconds	console/signin/settings:Figures
+console	sign_in.figures.keys_again_seconds	60	service	yes	rules: console.sign_in.figures.keys_again_seconds	console/signin/settings:Figures
+console	sign_in.figures.keys_hours	24	service	yes	rules: console.sign_in.figures.keys_hours	console/signin/settings:Figures
+console	sign_in.figures.keys_unstated_minutes	60	service	yes	rules: console.sign_in.figures.keys_unstated_minutes	console/signin/settings:Figures
+console	sign_in.figures.pending_minutes	10	service	yes	rules: console.sign_in.figures.pending_minutes	console/signin/settings:Figures
+console	sign_in.figures.pending_most	1000	service	yes	rules: console.sign_in.figures.pending_most	console/signin/settings:Figures
+console	sign_in.figures.provider_seconds	15	service	yes	rules: console.sign_in.figures.provider_seconds	console/signin/settings:Figures
+console	sign_in.figures.session_days	30	service	yes	rules: console.sign_in.figures.session_days	console/signin/settings:Figures
 console	sign_in.github	none	service	file	rights: sign-in authority	console/signin/settings:SignIn
 console	sign_in.github.api_url	required	service	file	rights: trusted code or destination	console/signin/settings:GithubOAuth
 console	sign_in.github.authorize_url	required	service	file	rights: sign-in authority	console/signin/settings:GithubOAuth
@@ -628,18 +625,18 @@ console	sign_in.users.*.github	none	service	file	rights: sign-in authority	conso
 console	sign_in.users.*.google	none	service	file	rights: sign-in authority	console/signin/settings:Person
 console	sign_in.users.*.handle	none	service	file	rights: sign-in authority	console/signin/settings:Person
 console	signin/sessions.SHOWN	200	constant	no	move: operating limit #7616	console/signin/sessions:SHOWN
-console	tuning	type default	service	file	move: service policy #7616	console/settings:Settings
-console	tuning.answer_seconds	15	service	file	move: service policy #7616	console/settings:Tuning
-console	tuning.beat_seconds	10	service	file	move: service policy #7616	console/settings:Tuning
-console	tuning.draw_ms	1000	service	file	move: service policy #7616	console/settings:Tuning
-console	tuning.glide_ms	300	service	file	move: service policy #7616	console/settings:Tuning
-console	tuning.hub_answer_seconds	5	service	file	move: service policy #7616	console/settings:Tuning
-console	tuning.hub_check_seconds	5	service	file	move: service policy #7616	console/settings:Tuning
-console	tuning.landed_hours	168	service	file	move: service policy #7616	console/settings:Tuning
-console	tuning.message_minutes	60	service	file	move: service policy #7616	console/settings:Tuning
-console	tuning.quiet_hours	4	service	file	move: service policy #7616	console/settings:Tuning
-console	tuning.turn_minutes	120	service	file	move: service policy #7616	console/settings:Tuning
-console	tuning.weekday_days	6	service	file	move: service policy #7616	console/settings:Tuning
+console	tuning	type default	service	yes	rules: console	console/settings:Settings
+console	tuning.answer_seconds	15	service	yes	rules: console.answer_seconds	console/settings:Tuning
+console	tuning.beat_seconds	10	service	yes	rules: console.beat_seconds	console/settings:Tuning
+console	tuning.draw_ms	1000	service	yes	rules: console.draw_ms	console/settings:Tuning
+console	tuning.glide_ms	300	service	yes	rules: console.glide_ms	console/settings:Tuning
+console	tuning.hub_answer_seconds	5	service	yes	rules: console.hub_answer_seconds	console/settings:Tuning
+console	tuning.hub_check_seconds	5	service	yes	rules: console.hub_check_seconds	console/settings:Tuning
+console	tuning.landed_hours	168	service	yes	rules: console.landed_hours	console/settings:Tuning
+console	tuning.message_minutes	60	service	yes	rules: console.message_minutes	console/settings:Tuning
+console	tuning.quiet_hours	4	service	yes	rules: console.quiet_hours	console/settings:Tuning
+console	tuning.turn_minutes	120	service	yes	rules: console.turn_minutes	console/settings:Tuning
+console	tuning.weekday_days	6	service	yes	rules: console.weekday_days	console/settings:Tuning
 console	url	none	service	file	rights: trusted code or destination	console/settings:Settings
 console	way.WAIT	Duration::minutes(5)	constant	no	move: operating limit #7616	console/way:WAIT
 coordinator	bind_seconds	required	service	no	move: service policy #7617	coordinator/dispatch:Settings

@@ -11,6 +11,7 @@ use std::{
 };
 
 use hgl_ai_kit::{Check, redact::single_line, settings};
+use serde_json::Value as RulesValue;
 use toml::{Table, Value};
 
 use crate::signin::{Unguarded, guarded, settings::SignIn};
@@ -221,8 +222,33 @@ pub struct Settings {
     /// Where a pull request is read, with `{repo}` and `{n}`.
     pub pr_url: Option<String>,
     pub tuning: Tuning,
+    pub limits: Limits,
     /// Who may sign in, and how.
     pub sign_in: SignIn,
+}
+
+/// Limits with no host-file setting.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Limits {
+    pub first_days: u32,
+    pub reads: usize,
+    pub kept: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            first_days: 8,
+            reads: 16,
+            kept: 20_000,
+        }
+    }
+}
+
+pub(crate) const RULES: &str = "doc.rules.rules";
+
+fn number(table: &RulesValue, key: &str) -> Option<u32> {
+    table[key].as_u64().and_then(|n| n.try_into().ok())
 }
 
 fn link(name: &str, v: &Value, holds: &[&str]) -> Result<String, String> {
@@ -283,13 +309,16 @@ impl Settings {
     fn shown(&self) -> String {
         let url = |v: &Option<String>| v.clone().unwrap_or_else(|| "none".into());
         format!(
-            "port {}, url {}, issue_url {}, pr_url {}, {}, {}",
+            "port {}, url {}, issue_url {}, pr_url {}, {}, {}, first_days {} (default 8), reads {} (default 16), kept {} (default 20000)",
             self.port.map_or("none".into(), |port| port.to_string()),
             url(&self.url),
             url(&self.issue_url),
             url(&self.pr_url),
             self.tuning.shown(),
-            self.sign_in.shown()
+            self.sign_in.shown(),
+            self.limits.first_days,
+            self.limits.reads,
+            self.limits.kept,
         )
     }
 }
@@ -306,9 +335,36 @@ pub struct Live {
 #[derive(Default)]
 struct InForce {
     settings: Settings,
+    rules: RulesValue,
     bad: Vec<String>,
     /// Others can write the file.
     open: bool,
+}
+
+impl InForce {
+    fn effective(&self) -> Settings {
+        let mut settings = self.settings.clone();
+        for key in &KEYS {
+            if let Some(value) = number(&self.rules, key.name) {
+                *(key.slot)(&mut settings.tuning) = value;
+            }
+        }
+        settings
+            .sign_in
+            .figures
+            .override_with(&self.rules["sign_in"]["figures"]);
+        let limits = &mut settings.limits;
+        if let Some(value) = number(&self.rules, "first_days") {
+            limits.first_days = value;
+        }
+        if let Some(value) = number(&self.rules, "reads") {
+            limits.reads = value as usize;
+        }
+        if let Some(value) = number(&self.rules, "kept") {
+            limits.kept = value as usize;
+        }
+        settings
+    }
 }
 
 impl Live {
@@ -351,9 +407,14 @@ impl Live {
         (self.path.as_ref()).map_or(Ok(()), |path| guarded(&self.top, path))
     }
 
-    /// The values in force, as the file was last read.
+    /// Take the console section of an already checked rules revision.
+    pub(crate) fn set_rules(&self, console: RulesValue) {
+        self.state().rules = console;
+    }
+
+    /// The values in force, with rules overriding the local figures.
     pub fn now(&self) -> Settings {
-        self.state().settings.clone()
+        self.state().effective()
     }
 
     /// Read the file again. One that cannot be read whole, such as one half written,
@@ -377,7 +438,7 @@ impl Live {
                 state.bad = vec!["the host file does not hold a readable [console]".into()];
             }
         }
-        state.settings.clone()
+        state.effective()
     }
 
     /// The values in force, and what the file asks for in vain.

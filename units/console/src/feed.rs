@@ -23,7 +23,7 @@ use tokio::sync::watch;
 use crate::{
     first::{self, First, Tests},
     schema,
-    settings::{Live, Settings},
+    settings::{Limits, Live, RULES, Settings},
 };
 
 /// What is asked for at each check that the hub answers. The console may read it.
@@ -84,7 +84,7 @@ const SOURCES: [Source; 19] = [
         &["issue_text.title"],
     ),
     all(
-        "doc.rules.rules",
+        RULES,
         "doc.rules.v2",
         &[
             "queue_priority",
@@ -255,9 +255,6 @@ impl Source {
         Ok((value != json!({})).then_some(value))
     }
 }
-
-/// How far back the page counts the first tests: a day, and the seven before it.
-const FIRST_DAYS: i64 = 8;
 
 const USUAL_MOST_RECENT: usize = 50;
 
@@ -444,6 +441,8 @@ struct State {
     shown: Settings,
     /// When any of the four fields before this one last changed.
     status_at: u64,
+    /// When the landed window last grew, so older tasks can be sent to open pages.
+    landed_at: u64,
     tests: Tests,
     /// The first tests, once every build and run is read: before, a later one can look first.
     firsts: Option<Vec<First>>,
@@ -451,6 +450,23 @@ struct State {
 }
 
 impl State {
+    fn set_rules(&mut self, live: &Live, console: Value, at: u64) -> bool {
+        live.set_rules(console);
+        let settings = live.now();
+        if self.shown.limits.first_days != settings.limits.first_days {
+            self.firsts_at = at;
+        }
+        if self.shown == settings {
+            return false;
+        }
+        if self.shown.tuning.landed_hours < settings.tuning.landed_hours {
+            self.landed_at = at;
+        }
+        self.shown = settings;
+        self.status_at = at;
+        true
+    }
+
     /// Find the first tests again. Whether that changes them.
     fn find_firsts(&mut self, at: u64) -> bool {
         let read = |of: &str| self.sources.get(of) == Some(&None);
@@ -548,10 +564,11 @@ impl Feed {
             });
         }
         if let Some(firsts) = state.firsts.as_ref().filter(|_| state.firsts_at > from) {
-            let old = now - chrono::Duration::days(FIRST_DAYS);
+            let old = now
+                .checked_sub_signed(chrono::Duration::days(state.shown.limits.first_days.into()));
             let rows = firsts
                 .iter()
-                .filter(|f| f.at.is_none_or(|at| at > old))
+                .filter(|f| f.at.is_none_or(|at| old.is_none_or(|old| at > old)))
                 .map(|f| {
                     json!({
                         "repo": mask_key(&f.repo),
@@ -564,7 +581,14 @@ impl Feed {
         }
         let old = now - chrono::Duration::hours(state.shown.tuning.landed_hours.into());
         let docs: Map<String, Value> = (state.docs.iter())
-            .filter(|(_, e)| e.at > from)
+            .filter(|(name, e)| {
+                e.at > from
+                    || (state.landed_at > from
+                        && name.starts_with("doc.state.task.")
+                        && e.value
+                            .as_ref()
+                            .is_some_and(|v| v["state"]["name"] == "DONE" && !over(v, old)))
+            })
             .filter(|(_, e)| from > 0 || e.value.as_ref().is_some_and(|v| !over(v, old)))
             .map(|(name, e)| (name.clone(), e.value.clone().unwrap_or_default()))
             .collect();
@@ -574,12 +598,23 @@ impl Feed {
         (state.at, update)
     }
 
-    fn put(&self, source: &Source, doc: Doc) {
+    fn put(&self, source: &Source, doc: Doc, live: &Live) {
         // Also of one that is over, which `read` leaves unlooked at.
         let accepted = |value: &Value| accepts(source.contract, value);
         let fact = first::read(&doc.name, &doc.value, accepted);
-        let read = source.read(doc.value);
+        let console = (doc.name == RULES).then(|| doc.value["console"].clone());
+        let read = if console.is_some()
+            && !doc.is_deleted()
+            && (!doc.value.is_object() || doc.value["withdrawn"] == true)
+        {
+            Err(format!("not {}", source.contract))
+        } else {
+            source.read(doc.value)
+        };
         self.change(|state, at| {
+            let settings_changed = console
+                .filter(|_| read.is_ok())
+                .is_some_and(|console| state.set_rules(live, console, at));
             let found = state.tests.put(&doc.name, fact) && state.find_firsts(at);
             let refused = match &read {
                 Ok(_) => state.refused.remove(&doc.name),
@@ -596,7 +631,7 @@ impl Feed {
             // on an issue, or of a build that was over before.
             let told = state.docs.get(&doc.name).and_then(|e| e.value.as_ref());
             if told == value.as_ref() {
-                return refused || found;
+                return refused || found || settings_changed;
             }
             state.docs.insert(doc.name, Entry { at, value });
             true
@@ -617,7 +652,7 @@ impl Feed {
     /// Follow one source for good. A watch that ends is begun again.
     pub async fn follow(&self, hub: &dyn Hub, live: &Live, source: &Source) {
         loop {
-            let why = match self.watch(hub, source).await {
+            let why = match self.watch(hub, source, live).await {
                 Ok(()) => "the watch ended".into(),
                 Err(e) => single_line(&e.to_string(), 300),
             };
@@ -627,16 +662,26 @@ impl Feed {
         }
     }
 
-    async fn watch(&self, hub: &dyn Hub, source: &Source) -> Result<(), HubError> {
+    async fn watch(&self, hub: &dyn Hub, source: &Source, live: &Live) -> Result<(), HubError> {
         let (names, mut watch) = if source.of.ends_with('.') {
             let names = hub.doc_keys(source.of).await?;
             (names, hub.doc_watch_all(source.of).await?)
         } else {
+            let watch = hub.doc_watch(source.of).await?;
             let doc = hub.doc_get(source.of).await?;
             let names = doc.into_iter().map(|d| d.name).collect();
-            (names, hub.doc_watch(source.of).await?)
+            (names, watch)
         };
         let mut unread: BTreeSet<String> = names.into_iter().collect();
+        if source.of == RULES && unread.is_empty() {
+            self.change(|state, at| {
+                let cleared = state.refused.remove(RULES);
+                if cleared {
+                    state.status_at = at;
+                }
+                state.set_rules(live, Value::Null, at) || cleared
+            });
+        }
         // Gone while no watch was open, as from a bucket that was made again.
         self.change(|state, at| {
             let mut changed = false;
@@ -656,7 +701,7 @@ impl Feed {
         while let Some(doc) = watch.next().await {
             let doc = doc?;
             let last = unread.remove(&doc.name) && unread.is_empty();
-            self.put(source, doc);
+            self.put(source, doc, live);
             if last {
                 self.source(source, None);
             }
@@ -680,6 +725,7 @@ impl Feed {
             };
             let now = hub.clock().now();
             self.status(|state| {
+                let settings = live.now();
                 let lost = away.then(|| state.lost.unwrap_or(now));
                 let changed = state.lost != lost
                     || state.shown != settings
@@ -759,12 +805,6 @@ pub async fn reviews(hub: &dyn Hub, key: &str) -> Result<Vec<Value>, HubError> {
         .collect())
 }
 
-/// How many events are asked of the hub at a time.
-const READS: usize = 16;
-
-/// How many events are kept as read. For one more, the one that was read first goes.
-const KEPT: usize = 20_000;
-
 /// What the events of turns say. An event does not change, so each is read once while kept.
 #[derive(Default)]
 pub struct Turns(Mutex<Kept>);
@@ -786,6 +826,10 @@ impl Kept {
             return;
         }
         self.order.push_back(at);
+        self.trim(most);
+    }
+
+    fn trim(&mut self, most: usize) {
         while self.order.len() > most {
             let Some(first) = self.order.pop_front() else {
                 return;
@@ -823,7 +867,12 @@ impl Turns {
     /// their time limit. Each is known by its ID, so an event that came twice counts once. A
     /// turn in which no model ran is none. `unread`: the events that the hub does not give.
     /// These are asked for again the next time, and so is what a failed read left over.
-    pub async fn count(&self, hub: &dyn Hub, rows: &[Value]) -> Result<Value, HubError> {
+    pub async fn count(
+        &self,
+        hub: &dyn Hub,
+        rows: &[Value],
+        limits: Limits,
+    ) -> Result<Value, HubError> {
         let named: BTreeSet<At> = (rows.iter())
             .filter(|r| r["kind"] == TURN)
             .map(|r| {
@@ -833,7 +882,8 @@ impl Turns {
             .collect();
         let (mut ends, mut new) = (Vec::new(), Vec::new());
         {
-            let kept = self.kept();
+            let mut kept = self.kept();
+            kept.trim(limits.kept);
             for at in named {
                 match kept.ends.get(&at) {
                     Some(end) => ends.push(end.clone()),
@@ -851,7 +901,7 @@ impl Turns {
             });
             Ok::<_, HubError>(found.map(|m| ((seq, id), Ended::of(&m.body))))
         });
-        let mut events = futures::stream::iter(events).buffered(READS);
+        let mut events = futures::stream::iter(events).buffered(limits.reads);
         let mut unread = 0;
         while let Some(event) = events.next().await {
             let Some((at, end)) = event? else {
@@ -859,7 +909,7 @@ impl Turns {
                 continue;
             };
             ends.push(end.clone());
-            self.kept().keep(at, end, KEPT);
+            self.kept().keep(at, end, limits.kept);
         }
         let ids = |limited: bool| -> BTreeSet<&str> {
             (ends.iter().flatten())
@@ -918,6 +968,108 @@ pub async fn run(feed: Arc<Feed>, hub: Arc<dyn Hub>, live: Arc<Live>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rules_updates_replace_the_overrides_and_refuse_invalid_values() {
+        use hgl_ai_kit::hub::Revision;
+
+        let feed = Feed::default();
+        let live = Live::fixed(Settings {
+            port: Some(8080),
+            tuning: crate::settings::Tuning {
+                draw_ms: 200,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let source = sources().find(|source| source.of == RULES).unwrap();
+        let now = Time::UNIX_EPOCH;
+        let landed = "doc.state.task.demo.1";
+        feed.change(|state, at| {
+            state.firsts = Some(vec![First {
+                repo: "demo".into(),
+                platform: "linux-x86_64".into(),
+                at: Some(now - chrono::Duration::days(5)),
+                failed: false,
+            }]);
+            state.firsts_at = at;
+            state.docs.insert(
+                landed.into(),
+                Entry {
+                    at,
+                    value: Some(json!({"state": {
+                        "name": "DONE",
+                        "since": utc_stamp(now - chrono::Duration::days(8)),
+                    }})),
+                },
+            );
+            true
+        });
+        let put = |revision, value| {
+            feed.put(
+                &source,
+                Doc {
+                    name: RULES.into(),
+                    value,
+                    revision: Revision(revision),
+                    created: Time::UNIX_EPOCH,
+                },
+                &live,
+            );
+        };
+        put(
+            1,
+            json!({"console": {
+                "draw_ms": 0, "first_days": 3, "reads": 4, "kept": 50, "port": 80,
+                "sign_in": {"figures": {"session_days": 7}, "dir": "from-rules"}
+            }}),
+        );
+        let good = live.now();
+        assert_eq!(good.tuning.draw_ms, 0);
+        assert_eq!(good.sign_in.figures.session_days, 7);
+        assert_eq!(good.port, Some(8080));
+        assert!(good.sign_in.dir.is_none());
+        assert_eq!(
+            good.limits,
+            Limits {
+                first_days: 3,
+                reads: 4,
+                kept: 50
+            }
+        );
+        let (at, page) = feed.since(0, Time::UNIX_EPOCH);
+        assert_eq!(page["status"]["draw_ms"], 0);
+        assert_eq!(page["first_tests"], json!([]));
+        assert!(page["docs"][landed].is_null());
+
+        put(
+            2,
+            json!({"console": {
+                "draw_ms": 500, "sign_in": {"figures": {"session_days": 0}}
+            }}),
+        );
+        assert_eq!(live.now(), good);
+        assert!(feed.check().detail.contains(RULES));
+
+        put(3, json!({"console": {"reads": 2, "landed_hours": 240}}));
+        let effective = live.now();
+        assert_eq!(effective.tuning.draw_ms, 200);
+        assert_eq!(effective.sign_in.figures.session_days, 30);
+        assert_eq!(
+            effective.limits,
+            Limits {
+                reads: 2,
+                ..Limits::default()
+            }
+        );
+        let page = feed.since(at, now).1;
+        assert_eq!(page["status"]["draw_ms"], 200);
+        assert_eq!(page["first_tests"].as_array().unwrap().len(), 1);
+        assert!(page["docs"][landed].is_object());
+
+        put(0, Value::Null);
+        assert_eq!(live.now().limits, Limits::default());
+    }
 
     #[test]
     fn a_full_store_of_events_gives_up_the_first_ones_alone() {

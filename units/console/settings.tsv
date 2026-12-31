@@ -1,0 +1,3 @@
+console	console.first_days	8	rules	yes	rules: doc.rules.v2	doc.rules.v2#console.first_days
+console	console.kept	20_000	rules	yes	rules: doc.rules.v2	doc.rules.v2#console.kept
+console	console.reads	16	rules	yes	rules: doc.rules.v2	doc.rules.v2#console.reads

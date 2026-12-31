@@ -148,7 +148,11 @@ async fn turns(State(app): State<Arc<App>>, Path(key): Path<String>) -> Response
         Ok(rows) => rows,
         Err(answer) => return *answer,
     };
-    match app.turns.count(app.hub.as_ref(), &rows).await {
+    match app
+        .turns
+        .count(app.hub.as_ref(), &rows, app.live.now().limits)
+        .await
+    {
         Ok(count) => Json(count).into_response(),
         Err(e) => failed(&e),
     }
