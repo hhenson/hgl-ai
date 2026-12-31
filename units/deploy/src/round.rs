@@ -296,6 +296,7 @@ impl Host {
 }
 
 pub async fn serve(h: Arc<dyn Hub>, options: &Options, boot: &restart::Boot) -> Result<()> {
+    let began = tokio::time::Instant::now();
     ensure!(h.identity() == "deploy", "requires deploy identity");
     let cfg = options
         .agent
@@ -321,8 +322,8 @@ pub async fn serve(h: Arc<dyn Hub>, options: &Options, boot: &restart::Boot) -> 
     // Before the first save: another program can have come while no agent ran, and a unit
     // that left `units` above can be observed from now on.
     let mut observer = Observer::default();
-    let limits = host.limits.values;
-    host.observed = observer.look(cfg, &plan, &schemas, &limits).await;
+    let most = observe::first_look(began, &host.limits);
+    host.observed = observer.look(cfg, &plan, &schemas, most).await;
     // An older agent leaves the marker, and a crash of this one must not go by it.
     let marker = Marker::beside(&cfg.lock);
     if host.own_is_idle() {
@@ -365,7 +366,10 @@ pub async fn serve(h: Arc<dyn Hub>, options: &Options, boot: &restart::Boot) -> 
         // Each turn without an order for this host saves the report.
         let held = |unit: &str| cfg.units.contains_key(unit);
         store.host.forget_left(held, &options.host, &p);
-        let look = async |limits| observer.look(cfg, &p, &schemas, &limits).await;
+        let look = async |limits: limits::Limits| {
+            let most = limits.command_health();
+            observer.look(cfg, &p, &schemas, most).await
+        };
         store.observe(options, look).await?;
         let turn = store.turn(&p, options, &schemas, |unit| {
             cfg.units.get(unit).map(|local| local as &dyn Helper)

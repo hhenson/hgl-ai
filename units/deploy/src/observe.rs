@@ -23,22 +23,30 @@ fn stated(schemas: &Schemas, unit: &str, health: &Value) -> Result<Option<String
     Ok(health["running_commit"].as_str().map(String::from))
 }
 
+/// How long the look before the first report can take, for an agent that began then. The
+/// service manager ends one that is not ready in time, and can put deploy's version before
+/// back. So this look ends when half of that time is over, whatever the figure of a health
+/// command is, and leaves the rest for the report.
+pub(crate) fn first_look(began: tokio::time::Instant, limits: &limits::Limits) -> Duration {
+    let left = (mac::guard::START / 2).saturating_sub(began.elapsed());
+    limits.command_health().min(left)
+}
+
 /// What each program said. It is asked again only once another file has its place.
 #[derive(Default)]
 pub struct Observer(Map<String, (BinaryId, Option<String>)>);
 
 impl Observer {
-    /// The observed units of the settings that state their version. A unit that the agent
-    /// rolls is none of them.
+    /// The observed units of the settings that state their version within `most`. A unit
+    /// that the agent rolls is none of them.
     pub async fn look(
         &mut self,
         cfg: &local::Config,
         p: &Plan,
         schemas: &Schemas,
-        limits: &limits::Limits,
+        most: Duration,
     ) -> Map<String, Observed> {
-        let most = limits.command_health();
-        self.look_by(cfg, p, schemas, |_, program| program.health(most))
+        self.look_by(cfg, p, schemas, most, |_, program| program.health())
             .await
     }
 
@@ -47,6 +55,7 @@ impl Observer {
         cfg: &'c local::Config,
         p: &Plan,
         schemas: &Schemas,
+        most: Duration,
         ask: impl Fn(&'c str, &'c Watched) -> F,
     ) -> Map<String, Observed> {
         let watched = cfg.observed.iter();
@@ -59,7 +68,9 @@ impl Observer {
                 if let Some(said) = known.get(unit).filter(|(of, _)| *of == id) {
                     return Ok(said.clone());
                 }
-                let commit = stated(schemas, unit, &ask(unit, program).await?)?;
+                let answer = tokio::time::timeout(most, ask(unit, program)).await;
+                let answer = answer.context("no answer in time")??;
+                let commit = stated(schemas, unit, &answer)?;
                 ensure!(
                     BinaryId::of(&program.binary)? == id,
                     "the program was replaced meanwhile"
@@ -99,6 +110,7 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
+    const MOST: Duration = Duration::from_secs(30);
     const COMMIT: &str = "1111111111111111111111111111111111111111";
     const LANDING: &str = "2222222222222222222222222222222222222222";
 
@@ -147,7 +159,7 @@ mod tests {
         for (stamp, size) in [(COMMIT, 10), (LANDING, 11)] {
             for _ in 0..2 {
                 let found = observer
-                    .look_by(&cfg, &p, &schemas, says(Some(stamp)))
+                    .look_by(&cfg, &p, &schemas, MOST, says(Some(stamp)))
                     .await;
                 let want = json!({"roles": {"version": COMMIT, "where": "program hgl-ai-roles"}});
                 assert_eq!(json!(found), want);
@@ -157,7 +169,7 @@ mod tests {
         assert_eq!(*asked.lock().unwrap(), 2);
         // The new one states no commit, so nobody can tell: the last version is not kept.
         for _ in 0..2 {
-            let found = observer.look_by(&cfg, &p, &schemas, says(None)).await;
+            let found = observer.look_by(&cfg, &p, &schemas, MOST, says(None)).await;
             assert!(found.is_empty());
         }
         assert_eq!(*asked.lock().unwrap(), 3);
@@ -197,7 +209,7 @@ mod tests {
         };
         for _ in 0..2 {
             let found = observer
-                .look_by(&cfg, &Plan::default(), &schemas, answer)
+                .look_by(&cfg, &Plan::default(), &schemas, MOST, answer)
                 .await;
             assert!(found.keys().eq(["cap", "failed"]), "{found:?}");
         }
@@ -208,6 +220,39 @@ mod tests {
         assert_eq!((times("deploy"), times("gone")), (0, 0));
         for unit in ["bare", "other", "refused", "replaced", "short"] {
             assert_eq!(times(unit), 2, "{unit}");
+        }
+    }
+
+    /// One that hangs does not keep the agent from its first report, however long a health
+    /// command may take, and the others are still in it.
+    #[tokio::test(start_paused = true)]
+    async fn the_first_look_leaves_time_to_get_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = config(dir.path(), &["cap", "roles"]);
+        let schemas = Schemas::built().unwrap();
+        let p = Plan::default();
+        let answer = async |unit: &str, _: &Watched| {
+            if unit == "roles" {
+                std::future::pending::<()>().await;
+            }
+            Ok(health(unit, Some(COMMIT)))
+        };
+        // A health command's figure, what the helpers took before, and the end of the look.
+        for (figure, before, end) in [(30, 0, 30), (360, 0, 150), (360, 100, 150), (30, 200, 200)] {
+            let limits = limits::Limits {
+                command_health_seconds: figure,
+                ..Default::default()
+            };
+            let began = tokio::time::Instant::now();
+            tokio::time::advance(Duration::from_secs(before)).await;
+            let most = first_look(began, &limits);
+            let mut observer = Observer::default();
+            let look = observer.look_by(&cfg, &p, &schemas, most, answer);
+            let found = look.await;
+            assert!(found.keys().eq(["cap"]), "{found:?}");
+            let took = began.elapsed();
+            assert_eq!(took.as_secs(), end, "{figure} {before}");
+            assert!(took < mac::guard::START);
         }
     }
 }

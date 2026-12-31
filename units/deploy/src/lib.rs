@@ -9,6 +9,7 @@ pub mod local;
 pub mod mac;
 mod marker;
 mod observe;
+pub mod pair;
 mod proof;
 pub mod proto;
 mod prune;

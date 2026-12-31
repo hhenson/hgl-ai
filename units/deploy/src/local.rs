@@ -47,9 +47,9 @@ pub struct Watched {
 impl Watched {
     /// The answer of its health command. With a failed check that command ends in an
     /// error, and its answer still says which program gave it.
-    pub(crate) async fn health(&self, most: std::time::Duration) -> Result<Value> {
+    pub(crate) async fn health(&self) -> Result<Value> {
         ensure!(self.binary.is_absolute(), "`binary` must be absolute");
-        let out = ask_health(&self.binary, &self.host_file, most).await?;
+        let out = ask_health(&self.binary, &self.host_file).await?;
         ensure!(out.stdout.len() < LIMIT as usize, "too long an answer");
         serde_json::from_slice(&out.stdout).context("no health answer")
     }
@@ -559,7 +559,8 @@ impl Helper for Local {
     }
     async fn command_health(&self) -> Result<Value> {
         let most = self.live.get().command_health();
-        let out = ask_health(&self.binary, &self.host_file, most).await?;
+        let answer = ask_health(&self.binary, &self.host_file);
+        let out = tokio::time::timeout(most, answer).await??;
         ensure!(
             out.status.success() && out.stdout.len() < LIMIT as usize,
             "command health failed"
@@ -568,13 +569,10 @@ impl Helper for Local {
     }
 }
 
-/// `PROGRAM --json health`, with this host file and only the lookup variables.
-async fn ask_health(
-    program: &Path,
-    host_file: &Path,
-    most: std::time::Duration,
-) -> Result<std::process::Output> {
-    let answer = Command::new(program)
+/// `PROGRAM --json health`, with this host file and only the lookup variables. It is
+/// ended once nobody waits for it.
+async fn ask_health(program: &Path, host_file: &Path) -> std::io::Result<std::process::Output> {
+    Command::new(program)
         .args(["--json", "health"])
         .env_clear()
         .env(hgl_ai_kit::settings::HOST_FILE_ENV, host_file)
@@ -584,8 +582,8 @@ async fn ask_health(
                 .filter_map(|key| std::env::var_os(key).map(|value| (key, value))),
         )
         .kill_on_drop(true)
-        .output();
-    Ok(tokio::time::timeout(most, answer).await??)
+        .output()
+        .await
 }
 
 pub async fn reboot(path: &Path, limits: &Limits) -> Result<()> {

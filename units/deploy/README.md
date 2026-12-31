@@ -474,6 +474,12 @@ report of its start and at each of its passes, so at each tick. It runs the prog
 only once another file has its place or the last try gave no such answer. The report has
 the version in `observed`, with the program's name in `where`.
 
+The look before the first report ends at the latest 150 seconds after the agent's start,
+also where `command_health_seconds` is more, so that a program that hangs does not keep the
+agent from getting ready. One without an answer by then is not in that report, and the next
+pass, right after it, asks again. Keep `agent_start_seconds` of install (300) well above
+that, or `command_health_seconds` well below it.
+
 - It never gets an order on this host, also not by an override or a rollback, whatever is
   wanted. It is not `behind`.
 - What its version provides and consumes counts as that of an installed unit. The set
@@ -747,6 +753,10 @@ the enabled state of a label, which a restart between two changes could leave on
 Before the first automatic roll, check with root on the Mac that sudo hands over the
 socket and the locked file, the guard works under launchd, and a restart of the host
 during a switch leaves the right slot running.
+
+### The pair of Windows
+
+What its command decides is here, and no program that does it yet: [Windows](docs/windows.md).
 
 ### The reboot helper of a Mac
 
