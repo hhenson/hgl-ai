@@ -2428,3 +2428,125 @@ fn stuck_detail_keeps_context_and_masks_the_cause() {
         )
     );
 }
+
+#[tokio::test]
+async fn live_rules_limits_apply_on_set_and_clear() {
+    let ctx = with_two_models().await;
+    let mix = offers(&["m", "n"]);
+    let old = ok(&ctx, &set("first-mix", "mix", mix.clone())).await;
+    assert_eq!(old["warnings"].as_array().unwrap().len(), 2);
+
+    let tuned = ok(
+        &ctx,
+        &set("operating", "rules", json!({
+            "attempts": 1, "max_warnings": 1, "max_ways": 1, "max_preview_bytes": 4, "max_log_keys": 1
+        })),
+    ).await;
+    assert_eq!(operating::attempts(ctx.hub.as_ref()).await.unwrap(), 1);
+    let live = ok(&ctx, &set("live-mix", "mix", mix.clone())).await;
+    assert_eq!(
+        live["warnings"][1],
+        "1 more offers of the mix have no usage guard"
+    );
+
+    let way = json!({"text":"Keep it short.","roles":["all"]});
+    ok(&ctx, &set("first-way", "ways.first", way.clone())).await;
+    refuse(&ctx, &set("too-many-ways", "ways.second", way.clone())).await;
+    refuse(&ctx, &set("zero-attempts", "rules.attempts", json!(0))).await;
+    refuse(
+        &ctx,
+        &set("over-ceiling", "rules.max_preview_bytes", json!(201)),
+    )
+    .await;
+    refuse(
+        &ctx,
+        &controller(set("controller", "rules.max_warnings", json!(2))),
+    )
+    .await;
+
+    let args = [
+        "rules",
+        "diff",
+        &old["revision"].to_string(),
+        &tuned["revision"].to_string(),
+    ]
+    .map(str::to_owned);
+    let small = command::run(ctx.hub.as_ref(), &args, None).await.unwrap();
+    assert!(small.text.contains("+ rules: {…"), "{}", small.text);
+
+    ok(&ctx, &set("clear-operating", "rules", Value::Null)).await;
+    assert_eq!(operating::attempts(ctx.hub.as_ref()).await.unwrap(), 8);
+    let restored = ok(&ctx, &set("restored-mix", "mix", mix)).await;
+    assert_eq!(restored["warnings"].as_array().unwrap().len(), 2);
+    assert_ne!(restored["warnings"][1], live["warnings"][1]);
+    ok(&ctx, &set("second-way", "ways.second", way)).await;
+    let full = command::run(ctx.hub.as_ref(), &args, None).await.unwrap();
+    assert!(
+        full.text.contains("\"max_preview_bytes\":4"),
+        "{}",
+        full.text
+    );
+    assert_eq!(small.value, full.value);
+}
+
+#[tokio::test]
+async fn operating_edits_refuse_document_conflicts() {
+    let (_, ctx) = fixture();
+    ok(&ctx, &set("lease", "scheduler.lease_ttl", json!(30))).await;
+    for (id, key, value) in [
+        ("refresh", "scheduler.lease_refresh_every", json!(30)),
+        ("host", "kit.alive_every.bad_host", json!(1)),
+        (
+            "repo",
+            "coordinator.follow",
+            json!({".demo":{"enabled":false}}),
+        ),
+        (
+            "notifier",
+            "notifier",
+            json!({"retry_min_seconds":2,"retry_max_seconds":1}),
+        ),
+        (
+            "thresholds",
+            "install.client.host-a",
+            json!({"store_warn_percent":90,"store_fail_percent":80}),
+        ),
+    ] {
+        refuse(&ctx, &set(id, key, value)).await;
+    }
+    ok(
+        &ctx,
+        &set("valid-refresh", "scheduler.lease_refresh_every", json!(29)),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn schedules_follow_the_live_minimum_period() {
+    let (_, ctx) = fixture();
+    let mut row = fleet()["schedules"]["watch"].clone();
+    row["spec"]["schedule"] = json!({"every":{"period":10,"offset":0}});
+    ok(
+        &ctx,
+        &set("original-schedule", "schedules.watch", row.clone()),
+    )
+    .await;
+    refuse(
+        &ctx,
+        &set("conflicting-floor", "scheduler.min_period", json!(11)),
+    )
+    .await;
+    ok(
+        &ctx,
+        &set("remove-schedule", "schedules.watch", Value::Null),
+    )
+    .await;
+    ok(&ctx, &set("raise-floor", "scheduler.min_period", json!(11))).await;
+    refuse(&ctx, &set("short-period", "schedules.watch", row.clone())).await;
+    ok(
+        &ctx,
+        &set("clear-floor", "scheduler.min_period", Value::Null),
+    )
+    .await;
+    ok(&ctx, &set("restored-period", "schedules.watch", row)).await;
+}

@@ -1968,7 +1968,7 @@ rules	hold.TABLE_MAX_REASON	80	constant	no	rights: input or resource ceiling	rul
 rules	hold.TABLE_MAX_SCOPE	96	constant	no	move: operating limit #7612	rules/hold:TABLE_MAX_SCOPE
 rules	hold.TABLE_MAX_UNTIL	32	constant	no	move: operating limit #7612	rules/hold:TABLE_MAX_UNTIL
 rules	hub	required	service	no	hub: bootstrap address and credential	rules/health:Settings
-rules	lib.ATTEMPTS	8	constant	no	move: operating limit #7612	rules/lib:ATTEMPTS
+rules	lib.ATTEMPTS	8	rules	yes	rules: rules.attempts	rules/lib:ATTEMPTS
 rules	pins	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#pins
 rules	pins.*	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#pins.*
 rules	pins.*.at	required in row	rules	yes	rules: doc.rules.v2	doc.rules.v2#pins.*.at
@@ -1999,14 +1999,14 @@ rules	runbook.source	required in row	rules	yes	rules: doc.rules.v2	doc.rules.v2#
 rules	runbook.status_post_secs	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#runbook.status_post_secs
 rules	runbook.text	required in row	rules	yes	rules: doc.rules.v2	doc.rules.v2#runbook.text
 rules	runbook.v	required in row	rules	yes	rules: doc.rules.v2	doc.rules.v2#runbook.v
-rules	schedule.MIN_PERIOD	10	constant	no	rights: input or resource ceiling	rules/schedule:MIN_PERIOD
+rules	schedule.MIN_PERIOD	10	rules	yes	rules: scheduler.min_period	rules/schedule:MIN_PERIOD
 rules	screen.MAX_REASON	200	constant	no	rights: input or resource ceiling	rules/screen:MAX_REASON
 rules	screen.MAX_TEXT	1024	constant	no	rights: input or resource ceiling	rules/screen:MAX_TEXT
 rules	start_labels	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#start_labels
 rules	start_labels.*	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#start_labels.*
-rules	validate.MAX_WARNINGS	20	constant	no	move: operating limit #7612	rules/validate:MAX_WARNINGS
-rules	validate.SHADOW_DAYS	7	constant	no	move: operating limit #7612	rules/validate:SHADOW_DAYS
-rules	view.MAX_LOG_KEYS	8	constant	no	move: operating limit #7612	rules/view:MAX_LOG_KEYS
+rules	validate.MAX_WARNINGS	20	rules	yes	rules: rules.max_warnings	rules/validate:MAX_WARNINGS
+rules	validate.SHADOW_DAYS	7	rules	yes	rules: rules.shadow_days	rules/validate:SHADOW_DAYS
+rules	view.MAX_LOG_KEYS	8	rules	yes	rules: rules.max_log_keys	rules/view:MAX_LOG_KEYS
 rules	view.MAX_PREVIEW_BYTES	200	constant	no	rights: input or resource ceiling	rules/view:MAX_PREVIEW_BYTES
 rules	waivers	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#waivers
 rules	waivers.*	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#waivers.*
@@ -2028,7 +2028,7 @@ rules	ways.*.roles	required in row	rules	yes	rules: doc.rules.v2	doc.rules.v2#wa
 rules	ways.*.text	required in row	rules	yes	rules: doc.rules.v2	doc.rules.v2#ways.*.text
 rules	ways.*.thread	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#ways.*.thread
 rules	ways.MAX_CHARS	200	constant	no	move: operating limit #7612	rules/ways:MAX_CHARS
-rules	ways.MAX_WAYS	60	constant	no	move: operating limit #7612	rules/ways:MAX_WAYS
+rules	ways.MAX_WAYS	60	rules	yes	rules: rules.max_ways	rules/ways:MAX_WAYS
 scheduler	engine.SLOT_CAP	100_000	constant	no	move: operating limit #7626	scheduler/engine:SLOT_CAP
 scheduler	hub	required	service	no	hub: bootstrap address and credential	scheduler/main:Settings
 scheduler	hub.credential	scheduler.hub when both absent	service	file	hub: command connection	scheduler/main:OptionalHub

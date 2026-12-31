@@ -43,6 +43,22 @@ when filtered). `--json` gives the same selection as an array of the whole
 events, as they are stored. A limit of 0, an empty `--key` or `--by`, or a
 `--from` after `--to`, is a usage error.
 
+The operator or tapped owner can set a live operating figure such as
+`rules.max_warnings` with `rules set`. Setting it to `null` restores the
+default. Rules takes retry budgets from the document for each operation
+(default 8), and checks activation against its shadow age (7 days) and the
+existing owner ruling. An edit reply names up to 20 unguarded mix offers by
+default, plus a count of any remaining offers. Log lines name up to 8 keys by
+default. Redacted text previews default to 200 bytes and can be shortened.
+The full JSON output is unchanged by preview settings. New ways can grow
+the section to 60 rows by default. A section already above its limit can
+shrink or stay the same size. Fixed-interval schedules must meet
+`scheduler.min_period`, which defaults to 10 seconds.
+
+Rules checks values and combinations visible in the document before it
+publishes a revision. Services check overrides against their local settings
+and installed limits. Rules edits grant no hub or receiver permissions.
+
 `rules health [--json]` (and bare `health [--json]`) runs offline without
 connecting to the hub and reports `health.v1` JSON under `--json` or concise
 check lines in plain text: `settings` (`[rules.hub]` loads from the host file

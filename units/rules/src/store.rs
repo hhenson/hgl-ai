@@ -3,7 +3,7 @@
 //! a restarted service) finishes the same plan before planning its own.
 //! No host-local lock, clock lease, or assumption of consecutive revisions.
 use crate::{
-    ATTEMPTS, RULES, edit, flow,
+    RULES, edit, flow, operating,
     runbook::{key_revision, revision_key},
     schema, validate, waiver,
 };
@@ -224,6 +224,7 @@ async fn publish_change(
     archived: Option<Time>,
     id: &str,
     event: &Value,
+    attempts: usize,
 ) -> Result<Option<Revision>> {
     let draft = Draft::new("evt.rules.changed", event.clone()).id(id);
     // A legacy writer did not reserve a place. Also retain the lookup for
@@ -236,7 +237,7 @@ async fn publish_change(
     if (reserved.is_none() || !recent) && h.fetch(id).await?.is_some() {
         return Ok(Some(claim));
     }
-    for _ in 0..ATTEMPTS {
+    for _ in 0..attempts {
         // Only the first attempt can use the journal's original reservation.
         let tail = if let Some(seq) = reserved.take() {
             seq
@@ -316,7 +317,8 @@ async fn finish(
     }
     let archived = once(h, &revision_key(revision.0), archive).await?;
     let id = format!("rules-rev-{revision}");
-    let Some(claim) = publish_change(h, claim, tail, archived, &id, &event).await? else {
+    let attempts = operating::count(&plan.document, "attempts", crate::ATTEMPTS);
+    let Some(claim) = publish_change(h, claim, tail, archived, &id, &event, attempts).await? else {
         return Ok(None);
     };
     let mut result = json!({"state":"changed","revision":revision});
@@ -416,7 +418,7 @@ pub(crate) async fn apply_with_waiver_readers(
         let identity = json!([m.env.sender, seat, m.env.role, m.body]);
         fingerprint = format!("{:x}", Sha256::digest(serde_json::to_vec(&identity)?));
     }
-    'attempt: for _ in 0..ATTEMPTS {
+    'attempt: for _ in 0..operating::attempts(h).await? {
         let journal = h.doc_get(JOURNAL).await?;
         if let Some(j) = &journal
             && j.value.get("plan").is_some()

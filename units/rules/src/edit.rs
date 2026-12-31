@@ -2,6 +2,7 @@
 //! before the store can claim a revision.
 use crate::{
     dispatch_hold::{Hold, Holds, KEY, MAX_BY, MAX_HOLDS},
+    operating,
     redact::single_line,
     schema,
     screen::ScreenRule,
@@ -155,7 +156,17 @@ fn setters(key: &str) -> &'static [Asker] {
             key.strip_prefix(row)
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
         })
-        .map_or(ANYONE, |(_, who)| who)
+        .map_or_else(
+            || {
+                let section = key.split('.').next().unwrap_or_default();
+                if operating::SECTIONS.contains(&section) {
+                    &[Owner, Operator]
+                } else {
+                    ANYONE
+                }
+            },
+            |(_, who)| who,
+        )
 }
 
 /// Why `m` may not set `key`, which only `who` may. The owner may set every key, so unit
@@ -359,6 +370,17 @@ fn write(
     if section == KEY {
         return one_hold(doc, sub, value, deploy, name);
     }
+    if operating::SECTIONS.contains(&section)
+        && shape["properties"].get(sub).is_some()
+        && shape["properties"][sub]
+            .get("additionalProperties")
+            .is_none()
+    {
+        if !value.is_null() || doc.get(section).is_some() {
+            replace(&mut doc[section], sub, value);
+        }
+        return Ok(());
+    }
     let (field, k) = if shape.get("additionalProperties").is_some() {
         (None, sub)
     } else {
@@ -455,6 +477,8 @@ fn view(row: &str, doc: &Value, now: Time) -> Value {
             Value::Null => json!(crate::fleet::default_owner_only()),
             v => v.clone(),
         },
+        // An empty list may switch off an operating feature.
+        _ if operating::SECTIONS.contains(&row) => prune(&doc[row]),
         _ => effective(Some(&field(doc, row))),
     }
 }
@@ -477,7 +501,8 @@ fn field(v: &Value, path: &str) -> Value {
 /// not set as it was, as its readers see it.
 pub fn authorize_change(m: &Message, old: &Value, doc: &Value, now: Time) -> Result<()> {
     let asker = asker(m)?;
-    for (row, may) in SETTERS {
+    let operating = operating::SECTIONS.iter().map(|&row| (row, setters(row)));
+    for (row, may) in SETTERS.into_iter().chain(operating) {
         let allowed = asker.is_some_and(|a| may.contains(&a));
         if !allowed && view(row, old, now) != view(row, doc, now) {
             return Err(refusal(m, row, may));
