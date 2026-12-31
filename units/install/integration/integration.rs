@@ -1033,6 +1033,10 @@ cat "$root/$VERSION/tree/unit.toml"
         // Deploy takes the files from the build records, so none has to be staged.
         a.stage(&agent).unwrap();
         assert_eq!(doctor(&f), "ok");
+        fs::remove_dir(f.base.join("manifests")).unwrap();
+        assert_eq!(doctor(&f), "fail");
+        a.stage(&agent).unwrap();
+        assert_eq!(doctor(&f), "ok");
         assert!(!start(&f, "deploy-agent", &version).status.success());
         a.stage(&(agent.clone() + &archive)).unwrap();
         let out = start(&f, "deploy-agent", &version);

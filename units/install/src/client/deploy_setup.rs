@@ -74,6 +74,15 @@ fn staged(host: &Host, settings: &Settings, app: &str) -> Result<Option<toml::Ta
     let Some(toml::Value::Table(mut table)) = file.remove(DEPLOY) else {
         anyhow::bail!("the staged {app} has no settings");
     };
+    // `replace` would move the reader and leave behind what older versions need.
+    let archive = host.base.join("manifests");
+    ensure!(
+        table
+            .get("manifests")
+            .is_none_or(|now| now.as_str() == archive.to_str()),
+        "the staged {app} has a `manifests` set by hand. First stage its reviewed manifests \
+         together with its program and without that setting, see step 4 of the install guide"
+    );
     for key in launch::RESERVED {
         table.remove(key);
     }
@@ -105,20 +114,7 @@ fn places(units: &Path, user: &str) -> Result<BTreeMap<String, PathBuf>> {
         }
         let dir = units.join(&name);
         pair::known(&name).with_context(|| format!("unexpected {}", dir.display()))?;
-        let profile = dir.join("profile");
-        let profile = fs::read_to_string(&profile)
-            .with_context(|| format!("cannot read {}", profile.display()))?;
-        for line in [
-            format!("deploy_user {user}"),
-            format!("binary {}", dir.join("bin").join(&name).display()),
-            format!("stage {}", dir.join("stage").display()),
-        ] {
-            ensure!(
-                profile.lines().any(|l| l == line),
-                "the profile in {} is for another login or program",
-                dir.display()
-            );
-        }
+        pair::profile(&dir, &name, user)?;
         found.insert(name, dir);
     }
     ensure!(
@@ -144,34 +140,32 @@ fn place(name: &str, dir: &Path) -> Result<toml::Table> {
     ]))
 }
 
-/// Whether every staged service of the unit runs as its pair, and no move is open.
+/// Whether every service of the unit is staged and runs as its pair, and no move is open. Of
+/// deploy that is the agent too: `install pair` moves it only while it does not roll deploy.
 fn paired(host: &Host, settings: &Settings, name: &str) -> bool {
     let apps = APPLICATIONS.iter().copied();
-    let mut apps = apps
-        .filter(|app| pair::unit_of(app) == name && settings.program.contains_key(*app))
-        .peekable();
-    apps.peek().is_some() && apps.all(|app| pair::moved(&host.home, app))
+    let mut apps = apps.filter(|app| pair::unit_of(app) == name);
+    apps.all(|app| settings.program.contains_key(app) && pair::moved(&host.home, app))
 }
 
-/// The file of the signing key, and its public half. A key that is there stays.
-fn signer(host: &Host, named: Option<&str>) -> Result<(PathBuf, String)> {
+/// The file of the signing key, its public half, and the text of a new one that is still to
+/// be written. A key that is there stays.
+fn signer(host: &Host, named: Option<&str>) -> Result<(PathBuf, String, Option<String>)> {
     let path = named.map_or_else(|| host.base.join(KEY), PathBuf::from);
-    let text = match path.symlink_metadata() {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            ensure!(
-                named.is_none(),
-                "the staged signer {} is gone. Put it back from a backup",
-                path.display()
-            );
-            let text = Credential::generate("signer")?.render();
-            keep_secret(&host.home, &path, &text, false)?;
-            text
-        }
-        _ => secret(&host.home, &path)?,
-    };
-    let key = Credential::parse(&text)
+    if let Err(e) = path.symlink_metadata()
+        && e.kind() == std::io::ErrorKind::NotFound
+    {
+        ensure!(
+            named.is_none(),
+            "the staged signer {} is gone. Put it back from a backup",
+            path.display()
+        );
+        let new = Credential::generate("signer")?;
+        return Ok((path, new.public_key(), Some(new.render())));
+    }
+    let key = Credential::parse(&secret(&host.home, &path)?)
         .map_err(|_| anyhow::anyhow!("{} is no signing key", path.display()))?;
-    Ok((path, key.public_key()))
+    Ok((path, key.public_key(), None))
 }
 
 fn allow(table: &mut toml::Table, key: &str) -> Result<()> {
@@ -301,8 +295,7 @@ fn render(host: &Host, settings: &Settings, machine: &str, given: &Given) -> Res
         programs.insert(app.into(), table.into());
     }
 
-    // Last, so that a refusal before it leaves nothing.
-    let (path, key) = signer(host, text(&service, "signer"))?;
+    let (path, key, new) = signer(host, text(&service, "signer"))?;
     service.insert("signer".into(), plain(&path)?);
     for table in [&mut service, &mut agent] {
         table.insert("repo".into(), repo.into());
@@ -321,7 +314,12 @@ fn render(host: &Host, settings: &Settings, machine: &str, given: &Given) -> Res
         ("endpoint".to_owned(), settings.endpoint.clone().into()),
         ("program".to_owned(), programs.into()),
     ]);
-    Ok(notes + &toml::to_string(&stage)?)
+    let table = notes + &toml::to_string(&stage)?;
+    // Last, so that a refusal leaves no key.
+    if let Some(text) = new {
+        keep_secret(&host.home, &path, &text, false)?;
+    }
+    Ok(table)
 }
 
 #[cfg(test)]
@@ -414,6 +412,12 @@ mod tests {
             for key in launch::RESERVED {
                 table.insert(key.into(), "by stage".into());
             }
+            let archive = self.host.base.join("manifests");
+            table.insert("manifests".into(), plain(&archive).unwrap());
+            self.write_staged(app, table);
+        }
+
+        fn write_staged(&mut self, app: &str, table: toml::Table) {
             let file = toml::Table::from_iter([(DEPLOY.to_owned(), table.into())]);
             let services = self.host.base.join("services");
             let text = toml::to_string(&file).unwrap();
@@ -568,6 +572,57 @@ mod tests {
     }
 
     #[test]
+    fn deploy_is_no_unit_of_an_agent_that_has_not_moved() {
+        let mut p = Place::new(&["deploy"]);
+        let first = parsed(&p.print().unwrap());
+        p.staged(DEPLOY, &first.program[DEPLOY].settings);
+        p.enable("hgl-v3-deploy-a.service");
+        let left_out = |p: &Place, note: &str| {
+            let text = p.print().unwrap();
+            assert!(units(&parsed(&text)).is_empty(), "{text}");
+            assert!(text.contains(note), "{text}");
+        };
+        left_out(&p, "stage this table, then install pair deploy,");
+        p.staged(AGENT, &first.program[AGENT].settings);
+        left_out(&p, "For it: install pair deploy,");
+        p.enable("hgl-v3-deploy-agent-a.service");
+        assert!(units(&parsed(&p.print().unwrap())).contains_key(DEPLOY));
+    }
+
+    #[test]
+    fn a_reader_of_another_archive_is_not_moved() {
+        for app in [DEPLOY, AGENT] {
+            let mut p = Place::new(&["deploy"]);
+            let mut table = parsed(&p.print().unwrap()).program[app].settings.clone();
+            // One from before the archive has no such setting, and moves.
+            p.write_staged(app, table.clone());
+            p.print().unwrap();
+            table.insert("manifests".into(), "/elsewhere".into());
+            p.write_staged(app, table);
+            let why = p.print().unwrap_err().to_string();
+            assert!(why.contains(app) && why.contains("set by hand"), "{why}");
+        }
+    }
+
+    #[test]
+    fn doctor_wants_the_archive_directory_and_no_file_in_it() {
+        let mut p = Place::new(&["deploy"]);
+        let archive = p.host.base.join("manifests");
+        p.host.check_manifests(&p.settings).unwrap();
+        let table = parsed(&p.print().unwrap()).program[AGENT].settings.clone();
+        p.staged(AGENT, &table);
+        let why = p.host.check_manifests(&p.settings).unwrap_err().to_string();
+        assert!(
+            why.contains("directory of deploy-agent is missing"),
+            "{why}"
+        );
+        make(&archive);
+        p.host.check_manifests(&p.settings).unwrap();
+        fs::set_permissions(&archive, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(p.host.check_manifests(&p.settings).is_err());
+    }
+
+    #[test]
     fn a_refusal_makes_no_key() {
         let refused = |p: &Place, part: &str| {
             let why = format!("{:#}", p.print().unwrap_err());
@@ -584,6 +639,14 @@ mod tests {
         let mut p = Place::new(&["deploy"]);
         p.settings.user = "another".into();
         refused(&p, "another login");
+
+        // As late as a refusal can come: the settings of an agent staged for another platform.
+        let mut p = Place::new(&["deploy"]);
+        let mut agent = parsed(&p.print().unwrap()).program[AGENT].settings.clone();
+        fs::remove_file(p.key()).unwrap();
+        agent["agent"]["platform"] = "linux-riscv".into();
+        p.staged(AGENT, &agent);
+        refused(&p, "agent platform is not");
 
         for (args, part) in [
             (&["--repo"][..], "needs a value"),

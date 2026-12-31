@@ -277,6 +277,29 @@ pub fn known(unit: &str) -> Result<()> {
     Ok(())
 }
 
+/// The profile that root wrote into `dir`, the protected directory of `name`, if it is for
+/// this login and this place.
+pub fn profile(dir: &Path, name: &str, user: &str) -> Result<String> {
+    let profile = fs::read_to_string(dir.join("profile")).with_context(|| {
+        format!(
+            "{} is not there. Root makes it once: install pairs FILE",
+            dir.display()
+        )
+    })?;
+    for wanted in [
+        format!("binary {}", dir.join("bin").join(name).display()),
+        format!("stage {}", dir.join("stage").display()),
+        format!("deploy_user {user}"),
+    ] {
+        ensure!(
+            profile.lines().any(|l| l == wanted),
+            "the profile in {} is for another login or program",
+            dir.display()
+        );
+    }
+    Ok(profile)
+}
+
 /// `COMMIT.BUILD`, as the helper's journal has it.
 pub fn is_release(text: &str) -> bool {
     let Some((commit, build)) = text.split_once('.') else {
@@ -393,34 +416,15 @@ impl Unit {
             crate::plan::check_app(&host.home, &host.managed, app, true)?;
         }
         let dir = root.join(name);
-        let profile = fs::read_to_string(dir.join("profile")).with_context(|| {
-            format!(
-                "{} is not there. Root makes it once: install pairs FILE",
-                dir.display()
-            )
-        })?;
-        let unit = Self {
+        let profile = profile(&dir, name, &settings.user)?;
+        Ok(Self {
             name: name.into(),
             program: dir.join("bin").join(name),
             dir,
             apps,
             hands_over: profile.lines().any(|l| l == "hands_over yes"),
             home: host.home.clone(),
-        };
-        let says = |key: &str, path: &Path| {
-            let wanted = format!("{key} {}", path.display());
-            profile.lines().any(|l| l == wanted)
-        };
-        ensure!(
-            says("binary", &unit.program)
-                && says("stage", &unit.dir.join("stage"))
-                && profile
-                    .lines()
-                    .any(|l| l == format!("deploy_user {}", settings.user)),
-            "the profile in {} is for another login or program",
-            unit.dir.display()
-        );
-        Ok(unit)
+        })
     }
 
     fn helper(&self) -> PathBuf {

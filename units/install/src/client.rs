@@ -1158,9 +1158,19 @@ impl Host {
         let staged = launch::Bundle::default();
         staged.reconcile(self, settings)?;
         for app in launch::READERS {
+            if !settings.program.contains_key(app) {
+                continue;
+            }
             ensure!(
-                !settings.program.contains_key(app) || launch::located(self, app)?,
+                launch::located(self, app)?,
                 "{app} reads its manifests elsewhere"
+            );
+            // It may be empty, but deploy's own health wants it.
+            let archive = self.base.join("manifests");
+            ensure!(
+                self.managed.optional_dir(&archive)?.is_some(),
+                "the archive directory of {app} is missing: {}. A repeated stage of {app} makes it",
+                archive.display()
             );
         }
         Ok(())

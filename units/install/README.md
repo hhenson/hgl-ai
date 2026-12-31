@@ -2155,8 +2155,18 @@ DIR/units/install/bin/hgl-ai-install install stage < deploy.toml
   the agent each unit that runs as its pair. A comment names each one left out, which the
   agent must not roll yet, and what to do for it.
 - Deploy itself is left out the first time. Run `install pair deploy`, then both commands again,
-  and restart the agent. After each `install pair` of a further unit do the same. `--repo` and
-  the release are needed the first time only.
+  and restart the agent. After each `install pair` of a further unit do the same.
+- Once deploy's service is staged, neither `--repo` nor the release is needed: the manifest is
+  the staged one. If `install` is staged here, its installer does then:
+
+  ```sh
+  ~/.local/bin/v3/units/install/bin/hgl-ai-install install deploy-setup > deploy.toml
+  ~/.local/bin/v3/units/install/bin/hgl-ai-install install stage < deploy.toml
+  ```
+
+  Before that, also with the agent alone staged, the manifest comes from a release: run the
+  installer of one, or name it with `--root DIR`.
+- It refuses a staged `manifests` that was set by hand. Move that first, see step 4.
 - Once staged, the table says `replace = true` and names the staged programs. Other settings,
   keys and units that are staged stay as they are. So take a unit out for its way back by hand.
 - `reboot` is `/usr/bin/systemctl`. The agent asks for `sudo -n -- /usr/bin/systemctl reboot`, which
