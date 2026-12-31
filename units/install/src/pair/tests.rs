@@ -102,11 +102,19 @@ fn a_service_of_a_pair_starts_the_protected_program_as_its_launcher_did() {
         "ExecStart=/opt/hgl-v3/units/lander/bin/lander",
         // The helper's own limit, manager_seconds, is the one that counts.
         "TimeoutStartSec=infinity",
+        // The stop signal does not reach its running `git push` (hgl-ai#7337).
+        "KillMode=mixed",
     ] {
         assert!(has(&lander, line), "{line} in {lander}");
     }
-    // Nobody waits for its work, so systemd's own limit for a stop stays.
-    assert!(!lander.contains("KillMode") && !lander.contains("TimeoutStopSec"));
+    // It hands nothing over, so systemd's own limit for a stop stays.
+    assert!(!lander.contains("TimeoutStopSec"));
+    let state = unit("state", &["state"], false).service("state", "a", &limits, None);
+    assert!(!state.contains("KillMode") && !state.contains("TimeoutStopSec"));
+    // Where root's file says that it hands over, it has the lines of the others, once.
+    let over = unit("lander", &["lander"], true).service("lander", "a", &limits, None);
+    assert_eq!(over.matches("KillMode=mixed\n").count(), 1);
+    assert!(has(&over, "TimeoutStopSec=infinity"), "{over}");
 
     let limits = Limits {
         start_seconds: 60,

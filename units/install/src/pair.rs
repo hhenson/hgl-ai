@@ -25,6 +25,8 @@ pub const ROOT: &str = "/opt/hgl-v3/units";
 pub const SLOTS: [&str; 2] = ["a", "b"];
 /// Their old process works on beside the new one, for as long as its work takes.
 pub const HANDS_OVER: [&str; 3] = ["bridge", "builder", "tester"];
+/// It hands nothing over, but ends the push in work before it releases its lease (hgl-ai#7337).
+const LANDER: &str = "lander";
 /// It restarts by itself once its program is replaced, so it has a helper and no pair.
 pub const ALONE: &str = "deploy";
 /// Units without a service: each turn or call starts their program anew, by a launcher of the
@@ -504,6 +506,10 @@ impl Unit {
             // systemd kills what is left after 90 s.
             let stop = within(limits.stop_seconds);
             more += &format!("KillMode=mixed\nTimeoutStopSec={stop}\n");
+        } else if app == LANDER {
+            // Its running Git commands must not get the stop signal. It ends within systemd's
+            // own 90 s.
+            more += "KillMode=mixed\n";
         }
         if crate::requests::WORKERS.contains(&app) {
             let cap = self.home.join(".local/bin/v3/bin/cap");

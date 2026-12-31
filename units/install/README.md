@@ -2114,6 +2114,10 @@ on them: the single service ends its work with systemd's own limit.
    | deploy's agent | `agent_back_seconds` |
    | any that did not get ready | also `unready_seconds` at most. Then it is killed |
 
+   The stop signal goes to the slot's own process alone (`KillMode=mixed`) for the units of the
+   first row and for the lander, whose running `git push` it would cut (#7337). A pair from
+   before has it once `install pair lander` ran again.
+
    To end one that hangs, from another shell: `systemctl --user kill --signal=SIGKILL
    --kill-whom=all hgl-v3-UNIT-SLOT.service`. Its work is lost. The single service
    stays enabled until the slot has proved itself, so a boot in the middle has a service. If the
