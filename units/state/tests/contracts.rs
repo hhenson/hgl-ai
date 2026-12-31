@@ -1,4 +1,4 @@
-use hgl_ai_kit::testing::contract;
+use hgl_ai_kit::testing::{contract, player::message_of};
 use std::{fs, path::PathBuf};
 
 #[path = "support/inputs.rs"]
@@ -17,18 +17,53 @@ fn roots(staged: &Staged) -> Vec<PathBuf> {
         .collect()
 }
 
+const TURNS: [&str; 2] = [
+    "bridge/evt.bridge.turn.v2.examples/ok/",
+    "bridge/evt.bridge.turn.v3.examples/ok/",
+];
+
+/// Which of [`TURNS`] the file `name` is an example of.
+fn turn(name: &str) -> Option<usize> {
+    TURNS
+        .iter()
+        .position(|dir| name.starts_with(dir) && name.ends_with(".json"))
+}
+
+/// Whether the file `name` is an example of a message, which the player gives to the
+/// unit. The others are values, such as the documents that the unit reads.
+fn is_message(name: &str) -> bool {
+    name.split('/')
+        .find_map(|dir| dir.strip_suffix(".examples"))
+        .is_some_and(|id| message_of(id).is_some())
+}
+
+/// The contracts with the files that `keep` accepts, and no valid turn.
+fn without_turns(keep: impl Fn(&str) -> bool) -> Staged {
+    let staged = Staged::new(|name| turn(name).is_none() && keep(name));
+    for dir in TURNS {
+        fs::create_dir_all(staged.contracts().join(dir)).unwrap();
+    }
+    staged
+}
+
+/// Play what is staged and the turn example `name`, on a hub of their own.
+async fn play(staged: &Staged, name: &str, text: &str) -> contract::Report {
+    let target = staged.contracts().join(name);
+    fs::write(&target, text).unwrap();
+    let roots = [staged.contracts()];
+    let report = contract::service(&roots, &staged.unit(), hgl_ai_state::start).await;
+    fs::remove_file(target).unwrap();
+    report
+}
+
 // The kit plays every example on one hub. Independent turn examples reuse
-// NOTE places for unrelated tasks. Stage the contracts with one
-// original turn at a time so each gets its own stream and binding history.
+// NOTE places for unrelated tasks. Stage one original turn at a time so each
+// gets its own stream and binding history. The first is played with all other
+// examples, and the rest alone: the others need to be played only once.
 #[tokio::test]
 async fn service() {
-    let turns = ["v2", "v3"].map(|v| format!("bridge/evt.bridge.turn.{v}.examples/ok/"));
-    let of = |name: &str| turns.iter().position(|dir| name.starts_with(dir));
-    let staged = Staged::new(|name| of(name).is_none());
-    let roots = [staged.contracts()];
-    for dir in &turns {
-        fs::create_dir_all(roots[0].join(dir)).unwrap();
-    }
+    let whole = without_turns(|_| true);
+    let alone = without_turns(|name| !is_message(name));
     // The requests to rebuild a thread and a timeline name a task that no
     // example event is about. Open it.
     let events = "forge/evt.forge.issue.v1.examples/ok";
@@ -38,24 +73,44 @@ async fn service() {
     opened["env"]["about"]["repo"] = "hgl-ai".into();
     opened["body"]["number"] = 2449.into();
     fs::write(
-        roots[0].join(events).join("opened-2449.json"),
+        whole.contracts().join(events).join("opened-2449.json"),
         opened.to_string(),
     )
     .unwrap();
     let mut counts = [0; 2];
     for (name, text) in inputs::CONTRACTS.iter() {
-        let Some(version) = of(name).filter(|_| name.ends_with(".json")) else {
+        let Some(version) = turn(name) else {
             continue;
         };
-        let target = roots[0].join(name);
-        fs::write(&target, text).unwrap();
-        contract::service(&roots, &staged.unit(), hgl_ai_state::start)
-            .await
-            .assert_clean();
-        fs::remove_file(target).unwrap();
+        let first = counts == [0; 2];
+        let report = play(if first { &whole } else { &alone }, name, text).await;
+        report.assert_clean();
+        let examples = report.played.iter().filter(|p| p.contains(".examples/"));
+        assert_eq!(examples.count() > 1, first, "{name}: {:?}", report.played);
+        assert!(report.played.iter().any(|p| p.ends_with(name)), "{name}");
         counts[version] += 1;
     }
     assert!(counts.iter().all(|&n| n > 0), "{counts:?}");
+}
+
+// A turn that is played alone is still judged. The last of each version is
+// never the one that is played with all others.
+#[tokio::test]
+async fn a_broken_turn_example_that_is_played_alone_is_found() {
+    let alone = without_turns(|name| !is_message(name));
+    for version in 0..TURNS.len() {
+        let mut files = inputs::CONTRACTS.iter();
+        let last = files.rfind(|(name, _)| turn(name) == Some(version));
+        let (name, text) = last.unwrap();
+        play(&alone, name, text).await.assert_clean();
+        let mut broken: serde_json::Value = serde_json::from_str(text).unwrap();
+        broken["body"].as_object_mut().unwrap().remove("seat");
+        let findings = play(&alone, name, &broken.to_string()).await.findings;
+        assert!(
+            findings.iter().any(|f| f.contains(name.as_str())),
+            "{name}: {findings:?}"
+        );
+    }
 }
 
 #[tokio::test]
