@@ -150,8 +150,11 @@ async fn takeover_replays_the_original_units_suffix_and_receipt_after_each_event
                 }
             }
         }
-        let raw = kept.value()?;
         let count = if single { 1 } else { 2 };
+        let staged = kept.attempt.clone().unwrap();
+        kept.remember_refs(&staged);
+        assert!(kept.unstage.is_empty());
+        let raw = kept.value()?;
         for cut in 0..=count {
             let restored = Journal::restore("demo", &raw)?;
             assert_eq!(restored.value()?, raw);
@@ -1011,5 +1014,22 @@ fn a_kept_probe_stays_with_the_smaller_gate_over_a_restart() -> Result<()> {
     assert!(same.take_probe(&old, &jobs, true)?);
     assert_eq!(same.search, old.search);
     same.check_jobs(&jobs)?;
+    Ok(())
+}
+
+#[test]
+fn a_repository_train_using_a_single_mark_owes_no_mirror_ref() -> Result<()> {
+    let mut kept = dispatch(true)?;
+    let mut record = kept.attempt.take().unwrap();
+    record.train = None;
+    assert!(kept.train_gate.is_some());
+    kept.remember_refs(&record);
+    assert!(kept.unstage.is_empty());
+    kept.train_gate = None;
+    kept.remember_refs(&record);
+    assert_eq!(
+        kept.unstage.front(),
+        Some(&(record.staged.pr, record.staged.merge))
+    );
     Ok(())
 }
