@@ -98,6 +98,38 @@ async fn a_withheld_signoff_escalates_after_the_author_round_limit() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn escalation_can_retrieve_an_expired_objection_at_the_minimum_reason_budget() {
+    let (mut p, unit, ctx, answering) = reviewed().await;
+    let file = HostFile::new("architect-expired-escalation");
+    file.set("escalation_bytes = 64");
+    let d = file.start(service());
+    let mut expired = against("architect-expired");
+    expired.place.seq = 1_000_000;
+    expired.body["text"] = json!(format!(
+        "Needs a human decision. {}",
+        "More context. ".repeat(200)
+    ));
+    assert_eq!(d.handle(&ctx, &expired).await, Handled::Done);
+    let notes = all(&p, "note.escalate");
+    assert_eq!(notes.len(), 1);
+    let note = text(&notes[0]);
+    assert!(note.contains("0 author rounds"));
+    assert!(note.contains("EVT 1000000"));
+    let documents = ctx
+        .hub
+        .doc_keys("doc.coordinator.objection.")
+        .await
+        .unwrap();
+    assert_eq!(documents.len(), 1);
+    let key = documents[0].strip_prefix("doc.coordinator.").unwrap();
+    assert!(note.contains(&format!("nats kv get doc_coordinator {key} --raw")));
+    assert!(!note.contains("nats stream get EVT"));
+    assert!(all(&p, "note.sendback").is_empty());
+    assert!(answering.findings().is_empty());
+    assert!(p.check_published(&unit).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
 async fn archived_objections_are_delivered_and_approval_resets_the_count() {
     for expired in [false, true] {
         let (mut p, unit, ctx, answering) = reviewed().await;

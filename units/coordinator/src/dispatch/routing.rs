@@ -691,6 +691,11 @@ impl Order {
             again.unwrap_or_default()
         );
         let text = if i.action == "escalate" {
+            let mut text = text;
+            if let Some(detail) = &i.text {
+                text.push('\n');
+                text.push_str(detail);
+            }
             bound_escalation(text, &self.id)
         } else {
             text
@@ -1425,10 +1430,28 @@ impl Handling<'_> {
                 let reason = whole.or(archived.as_deref()).unwrap_or_else(|| o.text());
                 let needs_operator = contract_read::needs_operator(reason);
                 if needs_operator || (new && count >= tuning.contract_rounds) {
-                    let read = contract_read::read_event(named.at.seq);
+                    let detail = if archived.is_some() {
+                        sendback::objection_archive(o.archive.as_deref())
+                    } else if whole.is_some() {
+                        Some(format!(
+                            "Read the full event with {}.",
+                            contract_read::read_event(named.at.seq)
+                        ))
+                    } else {
+                        None
+                    };
                     let count = contract_read::round_count(count);
-                    let why = format!("{count}; architect withheld sign-off. {read}. {}", o.text());
-                    let mut stop = Intent::escalate(c, &rules, why.into(), tuning.escalation_bytes);
+                    let why = format!(
+                        "{count}; architect withheld sign-off at EVT {}. {}",
+                        named.at.seq,
+                        o.text()
+                    );
+                    let why = Why {
+                        whole: format!("{why}\n{}", detail.as_deref().unwrap_or_default()),
+                        text: why,
+                    };
+                    let mut stop = Intent::escalate(c, &rules, why, tuning.escalation_bytes);
+                    stop.text = detail;
                     stop.rule = Some(sendback::FINDINGS.into());
                     signoff = Some(stop);
                     architect_stop = true;

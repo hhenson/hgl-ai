@@ -319,6 +319,13 @@ struct CorrectionNote {
     designer_excerpt: bool,
 }
 
+pub(super) fn objection_archive(key: Option<&str>) -> Option<String> {
+    let key = key?.strip_prefix("doc.coordinator.")?;
+    Some(format!(
+        "Read the retained objection with `nats kv get doc_coordinator {key} --raw`. If it lists parts, remove the `doc.coordinator.` prefix from each key and join their decoded strings in order."
+    ))
+}
+
 fn feedback_comment(c: &Candidate, seq: u64, title: &str) -> String {
     format!(
         "On PR #{}, look for the `{title}` comment with EVT {seq}.\n",
@@ -432,14 +439,8 @@ async fn text(
             if source.is_none() {
                 item.head += "EVT no longer has the full text.\n";
             } else if required > limit {
-                if let Some(key) = o
-                    .archive
-                    .as_deref()
-                    .and_then(|key| key.strip_prefix("doc.coordinator."))
-                {
-                    item.head += &format!(
-                        "Ask the operator for the retained objection (`nats kv get doc_coordinator {key} --raw`). If it lists parts, remove the `doc.coordinator.` prefix from each key and join their decoded strings in order.\n"
-                    );
+                if let Some(read) = objection_archive(o.archive.as_deref()) {
+                    item.head += &format!("Ask the operator for the full text. {read}\n");
                 } else {
                     item.head += &format!(
                         "Ask the operator for the full event ({}).\n",
