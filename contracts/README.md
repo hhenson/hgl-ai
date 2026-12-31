@@ -479,10 +479,16 @@ defaults at the writer. Use a fresh request id for each comparison. If the
 rules revision changes before publication, start again from that revision.
 
 Only the active Lander answers. Compare both snapshots with the same active
-service defaults, `train_repositories`, landing settings and landed plans
+service defaults, service train list, landing settings and landed plans
 (one main revision per repository). Read only. Never queue, start or cancel
 work, write landing state or issue evidence.
 
+* Include every repository whose `train_repositories` entry is added,
+  changed or removed. Rules requires an answer for each, even if no other
+  setting changes. Apply each snapshot's membership overrides separately
+  to the same service list. An absent entry inherits membership from that
+  list. In `train-membership.json`, changing `demo` from true to false
+  introduces a fault because it inherits `compile` on both sides.
 * Include each repository whose compile ahead entry or group proof changes
   on the wire, including removal. Resolve each setting independently as in
   `doc.rules.v2` (#7605). Absence inherits. Explicit `off` and `full` override.
