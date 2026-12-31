@@ -8,7 +8,7 @@ use crate::{
     note_send::{Draft, TurnHandler},
     open::Wanted,
     prepared::Bridge,
-    relay, test_writer,
+    relay, test_writer, texts,
 };
 use futures::FutureExt as _;
 use hgl_ai_kit::command::MAX_REQUEST_BYTES as MAX_NOTE_BYTES;
@@ -41,8 +41,8 @@ struct Request {
 }
 /// `draft` is `note send`'s, `ask` is `ask`'s, `act` is `act`'s, `merge_again` is
 /// `roles merge-again`'s, `run_tests` is `roles run-tests`'s, `run_build` is
-/// `roles run-build`'s and `record` is `record`'s. The others are the bridge's.
-const OPERATIONS: [&str; 14] = [
+/// `roles run-build`'s, `record` is `record`'s and `text` is `roles text`'s. The others are the bridge's.
+const OPERATIONS: [&str; 15] = [
     "draft",
     "ask",
     "act",
@@ -50,6 +50,7 @@ const OPERATIONS: [&str; 14] = [
     "run_tests",
     "run_build",
     "record",
+    "text",
     "read",
     "list",
     "send",
@@ -201,6 +202,7 @@ impl Endpoint {
             "run_tests" => handler.run_tests(given::<test_writer::Wanted>(value)?)?,
             "run_build" => handler.run_build(given::<debug::Wanted>(value)?)?,
             "record" => handler.record(given::<Wanted>(value)?, gone).await?,
+            "text" => handler.text(&given::<texts::Wanted>(value)?)?,
             "read" | "list" | "send" => {
                 let line = relay::pass(bridge, handler.job, &name, &value).await?;
                 if line.is_some() && handler.job.deputy() {

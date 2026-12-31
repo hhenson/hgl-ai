@@ -154,7 +154,7 @@ fn the_ready_build_follows_a_round_end_that_is_paid_late() {
     let ready = f.turn(&pass);
     let body = &find(&ready, "evt.roles.ready").unwrap()["body"];
     assert_eq!(body["headline"], "Sooner.");
-    assert!(body["text"].as_str().unwrap().ends_with("\n\ndone"));
+    assert!(body["text"].as_str().unwrap().contains(SAID));
     assert!(!f.journal_has("unsent"));
     f.prepared(&again(&assign(), 5), true);
     assert_eq!(f.run.runs().len(), 2);
