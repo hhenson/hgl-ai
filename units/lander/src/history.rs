@@ -603,6 +603,24 @@ pub(crate) struct EvidenceHealth {
     pub(crate) pending: bool,
 }
 
+/// The same keys as the persistent index, for the pages still named by the head.
+#[derive(Default)]
+struct RecentLookup {
+    subjects: BTreeMap<String, BTreeSet<u64>>,
+    pulls: BTreeMap<Name, Pull>,
+}
+
+impl RecentLookup {
+    fn add(&mut self, m: &Message) {
+        for key in subjects(m) {
+            self.subjects.entry(key).or_default().insert(m.place.seq);
+        }
+        if let Some((name, pull)) = Pull::of(m) {
+            self.pulls.entry(name).or_default().add(&pull);
+        }
+    }
+}
+
 pub struct History {
     health: Option<tokio::sync::watch::Sender<EvidenceHealth>>,
     hub: Arc<dyn Hub>,
@@ -614,6 +632,10 @@ pub struct History {
     recovery: decisions::Recovery,
     /// The facts of the pages that the head names, each with its page.
     recent: BTreeMap<u64, (String, Message)>,
+    lookup: RecentLookup,
+    page_size: usize,
+    #[cfg(test)]
+    page_reads: usize,
     /// The last page: its revision and its rows.
     page_revision: Option<Revision>,
     page: Vec<Value>,
@@ -653,9 +675,11 @@ fn page_of(made: Time, rows: &[Value]) -> Value {
 
 async fn rows(hub: &dyn Hub, id: &str) -> Result<(Vec<Value>, Revision)> {
     let doc = hub.doc_get(&format!("{PAGES}{id}")).await?;
-    let doc = doc.with_context(|| format!("lost evidence page {id}"))?;
-    let rows = doc.value["facts"].as_array();
-    Ok((rows.context("invalid evidence page")?.clone(), doc.revision))
+    let mut doc = doc.with_context(|| format!("lost evidence page {id}"))?;
+    let Some(Value::Array(rows)) = doc.value.get_mut("facts").map(Value::take) else {
+        anyhow::bail!("invalid evidence page");
+    };
+    Ok((rows, doc.revision))
 }
 
 fn pulls<'a>(facts: impl Iterator<Item = &'a Message>) -> BTreeMap<Name, Pull> {
@@ -886,6 +910,7 @@ impl History {
         // earlier one. It counts in the later.
         let mut recent = BTreeMap::<u64, (String, Message)>::new();
         let (mut page_revision, mut page) = (None, Vec::new());
+        let mut lookup = RecentLookup::default();
         for id in &head.pages {
             let (rows, revision) = rows(hub.as_ref(), id).await?;
             for row in &rows {
@@ -899,6 +924,12 @@ impl History {
                 }
             }
             (page_revision, page) = (Some(revision), rows);
+        }
+        // Discard uncommitted rows from the append buffer. Their deliveries
+        // will add them again, even after an interrupted multi-row write.
+        page.retain(|row| !head.lacks(row["seq"].as_u64().expect("checked place")));
+        for (_, m) in recent.values() {
+            lookup.add(m);
         }
         ensure!(
             head.indexed + recent.len() as u64 == head.facts,
@@ -918,7 +949,11 @@ impl History {
             verify_index: false,
             recovery: Default::default(),
             hub,
+            #[cfg(test)]
+            page_reads: 0,
+            page_size: serde_json::to_vec(&page_of(head.made, &page))?.len(),
             head,
+            lookup,
             head_revision: saved.revision,
             recent,
             page_revision,
@@ -933,6 +968,10 @@ impl History {
     async fn page(&mut self, id: &str) -> Result<Arc<BTreeMap<u64, Message>>> {
         if let Some(known) = self.read.get(id) {
             return Ok(known);
+        }
+        #[cfg(test)]
+        {
+            self.page_reads += 1;
         }
         let (rows, _) = rows(self.hub.as_ref(), id).await?;
         let mut facts = BTreeMap::new();
@@ -969,9 +1008,13 @@ impl History {
                 found.insert(seq, m.clone());
             }
         }
-        for (seq, (_, m)) in &self.recent {
-            if subjects(m).iter().any(|s| wanted.contains(s)) {
-                found.insert(*seq, m.clone());
+        for subject in wanted {
+            if let Some(places) = self.lookup.subjects.get(subject) {
+                for seq in places {
+                    found
+                        .entry(*seq)
+                        .or_insert_with(|| self.recent[seq].1.clone());
+                }
             }
         }
         Ok(found)
@@ -984,15 +1027,11 @@ impl History {
         Ok(known.context("invalid evidence index")?.unwrap_or_default())
     }
 
-    fn recent_pulls(&self) -> BTreeMap<Name, Pull> {
-        pulls(self.recent.values().map(|(_, m)| m))
-    }
-
     /// The pull requests of a repository that Forge has told of, each with the
     /// newest place that told of its head. `None`: it is over. That is said of
     /// `known` ones and of those told of lately.
     pub async fn told(&mut self, repo: &str, known: &[u64]) -> Result<BTreeMap<u64, Option<u64>>> {
-        let recent = self.recent_pulls();
+        let recent = &self.lookup.pulls;
         let mut prs: BTreeSet<u64> = known.iter().copied().collect();
         prs.extend(recent.keys().filter(|(r, _)| r == repo).map(|(_, pr)| *pr));
         let open = pull_key(OPEN, repo, None);
@@ -1002,7 +1041,7 @@ impl History {
         let mut told = BTreeMap::new();
         for pr in prs {
             let mut pull = self.indexed_pull(repo, pr).await?;
-            if let Some(new) = recent.get(&(repo.to_owned(), pr)) {
+            if let Some(new) = self.lookup.pulls.get(&(repo.to_owned(), pr)) {
                 pull.add(new);
             }
             if let Some(at) = pull.told() {
@@ -1015,10 +1054,15 @@ impl History {
     /// The task that Forge last named for this pull request.
     pub async fn task_of(&mut self, repo: &str, pr: u64) -> Result<Option<u64>> {
         let mut pull = self.indexed_pull(repo, pr).await?;
-        if let Some(new) = self.recent_pulls().get(&(repo.to_owned(), pr)) {
+        if let Some(new) = self.lookup.pulls.get(&(repo.to_owned(), pr)) {
             pull.add(new);
         }
         Ok(pull.task())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn read_counts(&self) -> (usize, usize) {
+        (self.page_reads, self.index.reads)
     }
 
     pub fn through(&self) -> u64 {
@@ -1114,49 +1158,97 @@ impl History {
         } else {
             head.fill(seq);
         }
-        let fact = is_fact(m);
-        if fact {
-            let mut rows = self.page.clone();
-            // One written before an interruption that lost the head.
-            rows.retain(|r| r["seq"] != seq);
-            rows.push(row(m));
-            let mut value = page_of(head.made, &rows);
-            let fits = rows.len() == 1 || serde_json::to_vec(&value)?.len() <= figures.page_bytes;
-            let mut revision = self.page_revision;
-            let mut away = BTreeSet::new();
-            let mut old = Nodes::new();
-            let mut created = Nodes::new();
-            if head.pages.is_empty() || !fits {
-                if head.pages.len() >= self.figures.evidence_head_pages.max(1) {
-                    (away, old) = self.put_away(&mut head, &mut created).await?;
+        // Only read ahead at the frontier. An unreadable place stays for the
+        // normal delivery path. The kit still handles and acks each message.
+        let mut facts = Vec::new();
+        let mut added = Vec::new();
+        let mut size = self.page_size;
+        let mut fresh = self.page_revision.is_none();
+        let mut next = None;
+        for i in 0..figures.evidence_batch.max(1) {
+            let current = next.as_ref().unwrap_or(m);
+            if is_fact(current) {
+                let value = row(current);
+                let bytes = serde_json::to_vec(&value)?.len();
+                let comma = usize::from(!added.is_empty() || !self.page.is_empty());
+                if size + comma + bytes > figures.page_bytes {
+                    if !added.is_empty() {
+                        break;
+                    }
+                    fresh = true;
+                    size = serde_json::to_vec(&page_of(head.made, &[]))?.len() + bytes;
+                } else {
+                    size += comma + bytes;
                 }
-                // Under a new id, so that two readers never write one page
-                // from different heads. The head decides whose counts.
-                head.pages.push(hub::new_id());
-                rows = vec![row(m)];
-                value = page_of(head.made, &rows);
-                revision = None;
+                facts.push(current.clone());
+                added.push(value);
             }
-            head.facts += 1;
-            let id = head.pages.last().expect("page").clone();
-            let name = format!("{PAGES}{id}");
-            let written = match write(self.hub.as_ref(), &name, value, revision).await {
-                Ok(revision) => revision,
-                Err(e) => {
-                    self.index.forget(created).await;
-                    return Err(e.into());
-                }
+            if seq <= self.head.through {
+                break;
+            }
+            head.through = current.place.seq;
+            if i + 1 >= figures.evidence_batch || head.through == u64::MAX {
+                break;
+            }
+            let at = Place::new(hub::EVENTS, head.through + 1);
+            let Ok(Some(event)) = self.hub.read_at(&at).await else {
+                break;
             };
-            self.publish_index(head, created).await?;
-            self.page_revision = Some(written);
-            self.page = rows;
-            self.recent.retain(|_, (page, _)| !away.contains(page));
-            self.recent.insert(seq, (id, m.clone()));
-            self.index.forget(old).await;
-            return Ok(true);
+            ensure!(event.place == at, "wrong EVT place");
+            next = Some(event);
         }
-        self.save_head(head).await?;
-        Ok(false)
+        if head.through > seq && seq > self.head.through {
+            same_evt(self.hub.as_ref(), head.made).await?;
+        }
+        if added.is_empty() {
+            self.save_head(head).await?;
+            return Ok(false);
+        }
+
+        let mut away = BTreeSet::new();
+        let mut old = Nodes::new();
+        let mut created = Nodes::new();
+        if fresh {
+            if head.pages.len() >= self.figures.evidence_head_pages.max(1) {
+                (away, old) = self.put_away(&mut head, &mut created).await?;
+            }
+            head.pages.push(hub::new_id());
+        }
+        head.facts += facts.len() as u64;
+        let id = head.pages.last().expect("page").clone();
+        let revision = if fresh { None } else { self.page_revision };
+        let mut rows = if fresh { Vec::new() } else { self.page.clone() };
+        rows.extend(added.iter().cloned());
+        let mut value = page_of(head.made, &[]);
+        value["facts"] = Value::Array(rows);
+        let name = format!("{PAGES}{id}");
+        let written = match write(self.hub.as_ref(), &name, value, revision).await {
+            Ok(revision) => revision,
+            Err(e) => {
+                self.index.forget(created).await;
+                return Err(e.into());
+            }
+        };
+        self.publish_index(head, created).await?;
+        self.page_revision = Some(written);
+        self.page_size = size;
+        if fresh {
+            self.page.clear();
+        }
+        if !away.is_empty() {
+            self.recent.retain(|_, (page, _)| !away.contains(page));
+            self.lookup = RecentLookup::default();
+            for (_, m) in self.recent.values() {
+                self.lookup.add(m);
+            }
+        }
+        self.page.extend(added);
+        for fact in facts {
+            self.lookup.add(&fact);
+            self.recent.insert(fact.place.seq, (id.clone(), fact));
+        }
+        self.index.forget(old).await;
+        Ok(is_fact(m))
     }
 
     /// Move the first pages that this next head names into its index. A head
@@ -1220,20 +1312,26 @@ impl History {
     async fn archive_controls(&mut self) -> Result<()> {
         let mut head = self.head.clone();
         let mut changes = Changes::new();
-        for (key, page) in self.index.under(head.root.as_ref(), FACT).await? {
-            if !key.contains("#*!") {
-                continue;
-            }
-            let seq = number(&key, '!')?;
-            let facts = self
-                .page(page.as_str().context("invalid evidence index")?)
-                .await?;
-            let fact = facts
-                .get(&seq)
-                .with_context(|| format!("lost evidence at EVT {seq}"))?;
-            if !is_news(fact) {
-                changes.insert(key, None);
-                changes.insert(fact_key("archive", seq), Some(page));
+        let wildcard = self
+            .index
+            .walk(head.root.as_ref(), FACT, true, |key| key.contains("#*!"))
+            .await?;
+        let mut pages = BTreeMap::<&str, Vec<&str>>::new();
+        for (key, page) in &wildcard {
+            let id = page.as_str().context("invalid evidence index")?;
+            pages.entry(id).or_default().push(key);
+        }
+        for (id, keys) in pages {
+            let facts = self.page(id).await?;
+            for key in keys {
+                let seq = number(key, '!')?;
+                let fact = facts
+                    .get(&seq)
+                    .with_context(|| format!("lost evidence at EVT {seq}"))?;
+                if !is_news(fact) {
+                    changes.insert(key.into(), None);
+                    changes.insert(fact_key("archive", seq), Some(Value::from(id)));
+                }
             }
         }
         let mut created = Nodes::new();
@@ -1242,9 +1340,36 @@ impl History {
         } else {
             self.stage_index(&mut head, changes, &mut created).await?
         };
+        // A scan can outlast many appends. Those appends do not affect
+        // the migration if they still refer to the very same index.
+        // Rebase before publication, keeping the latest tail and gaps.
+        if let Err(e) = self.refresh_append().await {
+            self.index.forget(created).await;
+            return Err(e);
+        }
+        let root = head.root;
+        head = self.head.clone();
+        head.root = root;
         head.archived = true;
         self.publish_index(head, created).await?;
         self.index.forget(old).await;
+        Ok(())
+    }
+
+    async fn refresh_append(&mut self) -> Result<()> {
+        let latest = self
+            .hub
+            .doc_get(HEAD)
+            .await?
+            .context("lost evidence head")?;
+        if latest.revision != self.head_revision {
+            let saved = Self::saved(self.hub.clone(), &self.figures).await?;
+            ensure!(
+                saved.head.root == self.head.root && saved.head.indexed == self.head.indexed,
+                "evidence index changed during control turn migration"
+            );
+            self.adopt(saved)?;
+        }
         Ok(())
     }
 

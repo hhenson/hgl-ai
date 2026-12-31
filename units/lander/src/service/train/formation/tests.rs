@@ -522,3 +522,104 @@ async fn even_a_root_only_member_in_a_unit_repository_requires_full_coverage() -
     assert!(Train::live(Batch::Host(16)).include(false, 0, 0, true)?);
     Ok(())
 }
+/// A backlog with a large unrelated history. The group has work both in the
+/// persistent index and on the open pages. Count actual cache misses and hub
+/// writes, including after another task changes the tail.
+#[tokio::test(start_paused = true)]
+async fn twenty_known_members_do_not_reread_evidence() -> Result<()> {
+    use crate::evidence::Target;
+    use hgl_ai_kit::{About, hub::memory::MemoryHub};
+    let (hub, _) = MemoryHub::scripted();
+    let forge = hub.connect("forge");
+    let mut h = History::open(Arc::new(hub.connect("lander")), &Figures::default()).await?;
+    let figures = Figures {
+        evidence_batch: 64,
+        ..Figures::default()
+    };
+    let mut deliveries = Vec::new();
+    for i in 0..4917 {
+        let pr = if i % 250 == 0 { 1 + i / 250 } else { 999 };
+        let about = About {
+            repo: Some("demo".into()),
+            pr: Some(pr),
+            issue: Some(pr + 100),
+            ..Default::default()
+        };
+        let body = json!({"pr":pr, "kind":"pull-request-opened", "text":"x".repeat(800)});
+        deliveries.push(
+            forge
+                .publish(Draft::new("evt.forge.pr", body).about(about))
+                .await?
+                .place,
+        );
+    }
+    for at in deliveries {
+        h.take(&forge.read_at(&at).await?.unwrap(), &figures)
+            .await?;
+    }
+
+    assert_eq!(h.through(), 4917);
+    let writes = hub.writes();
+    let pages = writes
+        .iter()
+        .filter(|w| w.name.starts_with("doc.lander.evidence.page."))
+        .count();
+    let heads = writes
+        .iter()
+        .filter(|w| w.name == "doc.lander.evidence")
+        .count();
+    assert!(pages < 150 && heads < 150);
+    drop(writes);
+    let mut h = History::load(Arc::new(hub.connect("lander")), &figures).await?;
+    let group = async |h: &mut History| -> Result<()> {
+        let mut train = Train {
+            gate: true,
+            ..Train::default()
+        };
+        let mut members = Vec::new();
+        for pr in 1..=20 {
+            let (mut ask, mut judged) = member(pr, "bravo");
+            ask.issue = h.task_of("demo", pr).await?;
+            assert_eq!(ask.issue, Some(pr + 100));
+            let target = Target {
+                repo: &ask.repo,
+                issue: ask.task(),
+                pr,
+                head: &ask.head,
+                main: "",
+            };
+            let view = h.view(target, risk::Issues::new()).await?;
+            assert_eq!(view.events.len(), 1);
+            assert_eq!(view.through, h.through());
+            judged.after = view.events[0].place.seq;
+            members.push(train.admit(&ask, format!("visit-{pr}"), &mut judged)?);
+        }
+        let gate = TrainGate {
+            members,
+            platforms: vec![],
+            search: None,
+            restart: None,
+            sent: None,
+        };
+        assert_eq!(gate.tip().pr, 20);
+        gate.request()?;
+        Ok(())
+    };
+    group(&mut h).await?;
+    let reads = h.read_counts();
+    assert!(reads.0 > 0 && reads.0 <= 20);
+    let before = hub.writes().len();
+    let at = forge
+        .publish(Draft::new("evt.forge.comment", json!({"pr":999})))
+        .await?
+        .place;
+    let other = forge.read_at(&at).await?.unwrap();
+    h.take(&other, &figures).await?;
+    group(&mut h).await?;
+    assert_eq!(h.read_counts(), reads);
+    assert_eq!(hub.writes().len(), before + 2);
+    eprintln!(
+        "4917 places: {pages} page writes, {heads} head writes, cold group reads {reads:?}, warm group reads 0"
+    );
+    Ok(())
+}

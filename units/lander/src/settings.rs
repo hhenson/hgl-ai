@@ -122,6 +122,8 @@ pub struct Figures {
     pub decision_recovery_tries: usize,
     /// How many pages the evidence head names itself before they move into the index.
     pub evidence_head_pages: usize,
+    /// Maximum consecutive EVT places to save together, including the delivery.
+    pub evidence_batch: usize,
     /// How many earlier evidence pages stay in memory after a read.
     pub evidence_page_cache: usize,
     /// The most rows or child references in one evidence index document.
@@ -192,6 +194,7 @@ impl Default for Figures {
             page_bytes: 128 << 10,
             decision_recovery_tries: 3,
             evidence_head_pages: 16,
+            evidence_batch: 1,
             evidence_page_cache: 32,
             evidence_index_rows: 256,
             evidence_index_cache: 64,
@@ -268,6 +271,7 @@ impl Figures {
         for (name, value) in [
             ("decision_recovery_tries", self.decision_recovery_tries),
             ("evidence_head_pages", self.evidence_head_pages),
+            ("evidence_batch", self.evidence_batch),
             ("evidence_missing_ranges", self.evidence_missing_ranges),
             ("dispatch_compact_batch", self.dispatch_compact_batch),
             ("renew_listed_bytes", self.renew_listed_bytes),
@@ -361,7 +365,7 @@ impl Figures {
              risk_seconds {}, \
              git_seconds {}, override_wait_seconds {}, override_judge_seconds {}, \
              override_late_seconds {}, override_merge_tries {}, page_bytes {}, decision_recovery_tries {}, \
-             evidence_head_pages {}, evidence_page_cache {}, evidence_index_rows {}, \
+             evidence_head_pages {}, evidence_batch {}, evidence_page_cache {}, evidence_index_rows {}, \
              evidence_index_cache {}, evidence_missing_ranges {}, dispatch_compact_batch {}, \
              renew_listed_bytes {}, renew_listed_line_chars {}, receiver_error_chars {}, \
              attempts_counted {}, attempts_reason_chars {}, \
@@ -392,6 +396,7 @@ impl Figures {
             self.page_bytes,
             self.decision_recovery_tries,
             self.evidence_head_pages,
+            self.evidence_batch,
             self.evidence_page_cache,
             self.evidence_index_rows,
             self.evidence_index_cache,
@@ -880,6 +885,7 @@ mod tests {
         assert_eq!(d.override_merge_tries, 3);
         assert_eq!(d.decision_recovery_tries, 3);
         assert_eq!(d.evidence_head_pages, 16);
+        assert_eq!(d.evidence_batch, 1);
         assert_eq!(d.evidence_page_cache, 32);
         assert_eq!(d.evidence_index_rows, 256);
         assert_eq!(d.evidence_index_cache, 64);
@@ -893,6 +899,7 @@ mod tests {
             override_merge_tries=5\n\
             decision_recovery_tries=2\n\
             evidence_head_pages=8\n\
+            evidence_batch=32\n\
             evidence_page_cache=0\n\
             evidence_index_rows=2\n\
             evidence_index_cache=0\n\
@@ -906,6 +913,7 @@ mod tests {
         assert_eq!(f.override_merge_tries, 5);
         assert_eq!(f.decision_recovery_tries, 2);
         assert_eq!(f.evidence_head_pages, 8);
+        assert_eq!(f.evidence_batch, 32);
         assert_eq!(f.evidence_page_cache, 0);
         assert_eq!(f.evidence_index_rows, 2);
         assert_eq!(f.evidence_index_cache, 0);
@@ -920,6 +928,7 @@ mod tests {
             "override_merge_tries 5",
             "decision_recovery_tries 2",
             "evidence_head_pages 8",
+            "evidence_batch 32",
             "evidence_page_cache 0",
             "evidence_index_rows 2",
             "evidence_index_cache 0",
@@ -940,6 +949,7 @@ mod tests {
             "override_merge_tries=0",
             "decision_recovery_tries=0",
             "evidence_head_pages=0",
+            "evidence_batch=0",
             "evidence_page_cache=-1",
             "evidence_index_rows=0",
             "evidence_index_rows=1",
