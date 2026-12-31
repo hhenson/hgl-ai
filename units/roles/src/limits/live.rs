@@ -18,7 +18,8 @@ struct Live {
 
 #[derive(Default, Deserialize, Serialize)]
 struct Saved {
-    revision: u64,
+    observed_revision: u64,
+    usable_revision: u64,
     set: Set,
     refused: Option<String>,
 }
@@ -35,12 +36,7 @@ pub(crate) async fn scope<T>(host: &str, turn: impl Future<Output = T>) -> T {
 }
 
 pub(super) fn apply(limits: &mut Limits) {
-    let _ = LIVE.try_with(|live| {
-        let live = live.borrow();
-        if bundle_fits(limits, &live.set).is_ok() {
-            limits.set.extend(live.set.clone());
-        }
-    });
+    let _ = LIVE.try_with(|live| limits.set.extend(live.borrow().set.clone()));
 }
 
 pub(crate) fn received(env: &Env, revision: u64, rules: &Value) {
@@ -60,27 +56,29 @@ pub(crate) fn received(env: &Env, revision: u64, rules: &Value) {
             .and_then(|kept| saved(&kept.dir))
             .unwrap_or_default();
         let state = hosts.entry(live.host.clone()).or_default();
-        if revision >= state.revision {
-            state.revision = revision;
-            match select(rules.get("roles"), &live.host)
-                .and_then(|set| bundle_fits(&local, &set).map(|()| set))
-            {
-                Ok(set) => {
-                    state.set = set;
-                    state.refused = None;
-                }
-                Err(why) => {
-                    tracing::warn!("roles operating rules refused: {why}");
-                    state.refused = Some(why);
-                }
-            }
-            if let Some(kept) = kept
-                && let Err(why) = persist(&kept.dir, &hosts)
-            {
-                tracing::warn!("cannot keep operating rules settings: {why}");
+        let candidate = select(rules.get("roles"), &live.host)
+            .and_then(|set| bundle_fits(&local, &set).map(|()| set));
+        if revision >= state.observed_revision {
+            state.observed_revision = revision;
+            state.refused = candidate.as_ref().err().cloned();
+            if let Some(why) = &state.refused {
+                tracing::warn!("roles operating rules refused: {why}");
             }
         }
-        live.set = validate_saved(&hosts[&live.host].set).unwrap_or_default();
+        if let Ok(set) = candidate
+            && revision >= state.usable_revision
+        {
+            state.usable_revision = revision;
+            state.set = set;
+        }
+        live.set = validate_saved(&state.set)
+            .and_then(|set| effective(&local, set).ok())
+            .unwrap_or_default();
+        if let Some(kept) = kept
+            && let Err(why) = persist(&kept.dir, &hosts)
+        {
+            tracing::warn!("cannot keep operating rules settings: {why}");
+        }
     });
 }
 
@@ -148,6 +146,17 @@ fn bundle_fits(local: &Limits, set: &Set) -> Result<(), String> {
         return Err("bundle_least is more than bundle_most".into());
     }
     Ok(())
+}
+
+fn effective(local: &Limits, mut set: Set) -> Result<Set, String> {
+    bundle_fits(local, &set)?;
+    if BUNDLES.iter().any(|count| set.contains_key(count.name)) {
+        for count in BUNDLES {
+            set.entry(count.name.to_owned())
+                .or_insert_with(|| local.count(count).into());
+        }
+    }
+    Ok(set)
 }
 
 fn validate_saved(set: &Set) -> Option<Set> {
@@ -362,6 +371,41 @@ mod tests {
                 &json!({"roles": {"bundle_least": {"build-b": 9}}}),
             );
             assert_eq!(Limits::read(&host.env).count(&BUNDLE_LEAST), 2);
+        })
+        .await;
+    }
+    #[tokio::test]
+    async fn a_delayed_usable_reply_updates_fallback_without_clearing_a_newer_refusal() {
+        let host = HostFile::new();
+        let good = |gib| json!({"roles": {"turn_gib": {"build-a": gib}}});
+        for (revision, gib, expected) in [(4, 24, 24), (6, 1, 24), (5, 32, 32), (7, 1, 32)] {
+            scope("build-a", async {
+                received(&host.env, revision, &good(gib));
+                assert_eq!(Limits::read(&host.env).count(&TURN_GIB), expected);
+            })
+            .await;
+            if revision >= 5 {
+                let hosts = saved(&crate::turn::state_path(&host.env).unwrap()).unwrap();
+                assert!(hosts["build-a"].refused.is_some());
+                assert_eq!(hosts["build-a"].observed_revision, revision.max(6));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_turn_keeps_the_bundle_and_other_overrides_across_local_edits() {
+        let host = HostFile::new();
+        host.roles("bundle_most = 6");
+        scope("build-a", async {
+            received(
+                &host.env,
+                1,
+                &json!({"roles": {"bundle_least": {"build-a": 5}, "turn_gib": {"build-a": 32}}}),
+            );
+            let limits = host.roles("bundle_most = 4");
+            assert_eq!(limits.count(&BUNDLE_LEAST), 5);
+            assert_eq!(limits.count(&BUNDLE_MOST), 6);
+            assert_eq!(limits.count(&TURN_GIB), 32);
         })
         .await;
     }

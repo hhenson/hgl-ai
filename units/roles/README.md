@@ -81,7 +81,8 @@ The table gives host-file fallbacks and ranges. Removing an override restores
 the file value or the default at the next rules read. If a value is invalid,
 including when an inherited bundle limit makes the range inconsistent, roles
 keeps the last usable operating overrides for that host. If those overrides
-conflict with the current local bundle limits, the turn uses its local values.
+conflict with the local bundle limits at the rules read, the turn uses its local
+values. A turn with a bundle override keeps the effective pair from that read.
 The values in force
 for a wait or bundle appear in its diagnostic or prompt. `roles health` shows
 the local settings and the last usable operating overrides, with any refusal.
