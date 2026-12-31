@@ -11,7 +11,7 @@ const SEAT: &str = "doc.state.seat.worker.impl.demo.12";
 const TIMES: [&str; 5] = ["100100", "100200", "100300", "100400", "100500"];
 
 /// The build or the run of this try, and what a worker waits for.
-pub(super) struct Work {
+pub(in crate::review::routing) struct Work {
     pub test: bool,
 }
 const WORKS: [Work; 2] = [Work { test: false }, Work { test: true }];
