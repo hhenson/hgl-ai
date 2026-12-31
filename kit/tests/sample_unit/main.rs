@@ -1348,7 +1348,7 @@ async fn a_settled_delivery_can_still_be_trying_in_the_units_queue() {
 #[tokio::test]
 async fn a_settled_retry_keeps_only_the_whole_past_revision() {
     let mut player = Player::new(&contracts()).unwrap();
-    let (id, place, name, stuck) = seed_retry(&mut player, "slow", "stuck", "sample").await;
+    let (_, place, name, stuck) = seed_retry(&mut player, "slow", "stuck", "sample").await;
     let hub = player.connect("sample");
     let gate = player.hub.gate("get:doc.sample.slow");
     let mut running = slow(&player, Slow::default()).await;
