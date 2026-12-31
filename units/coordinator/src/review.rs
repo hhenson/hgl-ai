@@ -313,6 +313,13 @@ impl History {
         last.map(|(ready, head)| (ready.place(), head.as_str()))
     }
 
+    /// The head of the newest Ready, unless the open PR has moved on from it.
+    pub fn unstated_ready(&self) -> Option<&str> {
+        let (at, head) = self.newest_ready()?;
+        let open = self.pull.as_ref().filter(|p| !p.closed);
+        open.is_none_or(|p| !p.left(head, at)).then_some(head)
+    }
+
     /// The place of the newest Ready at this head, if it can still be
     /// reviewed. One whose push the forge has yet to state can.
     pub fn waiting_ready(&self, head: &str) -> Option<At> {

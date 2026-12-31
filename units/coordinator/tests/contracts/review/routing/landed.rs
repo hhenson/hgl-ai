@@ -1264,3 +1264,43 @@ async fn an_unsent_retry_is_planned_again_when_its_reviewer_is_lost_under_the_sa
         }
     }
 }
+
+/// Nothing else waits, and no event tells of the reviewer that left. The retry is the
+/// task's review order, so the room that a parked task leaves is offered to it (#7194).
+#[tokio::test]
+async fn a_retry_that_waits_for_room_goes_out_when_another_task_is_parked() {
+    let (p, unit, ctx) = setup_landed().await;
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["accounts"]["codex-b"]["workers"] = json!(1);
+    })
+    .await;
+    let answering = p.answer_requests(&unit).await;
+    accepted(&ctx, "rel-1").await;
+    bridge_wrote(&p, &binds(&p)[0]).await;
+    let first = asks(&p).remove(0);
+    let crash = turn_of(&p, "failed", "crash-1", &first);
+    p.hub.cut("evt.coordinator.decision", 0);
+    let cut = service().handle(&ctx, &crash).await;
+    assert!(matches!(cut, Handled::Stuck(_)), "{cut:?}");
+    let other = "doc.bridge.seat.worker.review.other.88";
+    let doc = json!({"seat":{"kind":"worker","role":"review","repo":"other","issue":88},
+        "repo":"other","issue":88,
+        "bindings":[{"number":1,"host":"host-b","account":"codex-b","model":NEON}]});
+    let bridge = p.connect("bridge.host-b");
+    bridge.doc_create(other, doc).await.unwrap();
+    play(&ctx, &crash).await;
+    let parked = decisions(&p, "park");
+    assert!(parked.iter().any(|m| m.body["for"] == "room"));
+    assert_eq!(asks(&p).len(), 1);
+
+    revise(&p, "bridge.host-b", other, |d| d["cleared"] = json!(true)).await;
+    implementor(&p, 11).await;
+    let over = turn(&p, "ended", "over-11", |m| {
+        m.env.about.as_mut().unwrap().issue = Some(11);
+        m.body["seat"]["issue"] = json!(11);
+        m.body["task"]["issue"] = json!(11);
+    });
+    play(&ctx, &over).await;
+    assert_eq!(asks(&p).len(), 2);
+    assert!(answering.findings().is_empty());
+}

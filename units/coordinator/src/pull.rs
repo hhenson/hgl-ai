@@ -770,6 +770,22 @@ impl Pull {
         self.stamps().first().map(|(at, _)| *at).unwrap_or_default()
     }
 
+    /// Whether the PR had this head, and has had another one since this place.
+    pub fn left(&self, head: &str, at: At) -> bool {
+        let stamps = self.stamps();
+        let heads = stamps
+            .iter()
+            .filter_map(|(at, s)| Some((at, s.head.as_ref()?)));
+        let heads: Vec<_> = heads.collect();
+        let Some((_, now)) = heads.last() else {
+            return false;
+        };
+        let latest = heads.iter().rev().take_while(|(_, h)| h == now).last();
+        *now != head
+            && heads.iter().any(|(_, h)| *h == head)
+            && latest.is_some_and(|(since, _)| since.newer(&at))
+    }
+
     // A skipped push can make even a same-head supplement stale. Cache
     // the selected payload, and recover a reselected original by EVT ID.
     // EVT can expire before the journal. Missing paths leave the decision

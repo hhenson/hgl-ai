@@ -257,9 +257,7 @@ async fn a_task_keeps_a_review_place_only_until_it_is_parked() {
     let (p, unit, ctx, m) = one_review_place().await;
     let running = example("bridge/doc.bridge.seat.v2.examples/ok/worker-running.json");
     first_seat(&p, json!({"turn":running["turn"]})).await;
-    let mut note = p.hub.stored().into_iter().map(|s| s.decode().unwrap());
-    let note = note.find(|m| m.env.kind == "note.assign");
-    super::step::over(&p, &note.unwrap()).await;
+    assign_over(&p).await;
     let answering = p.answer_requests(&unit).await;
     let next = label(&p, &m, 2, ("hgl-ai", 77)).await;
     assert_eq!(dispatch().handle(&ctx, &next).await, Handled::Done);
@@ -318,6 +316,114 @@ async fn an_idle_author_keeps_a_review_place_for_a_note_or_a_ready() {
             assert!(why.contains(&want), "{why}");
         } else {
             assert_eq!(assigned(&p), [FIRST, 77]);
+        }
+        assert!(answering.findings().is_empty());
+    }
+}
+
+/// The first task's assign was taken up by a turn.
+async fn assign_over(p: &Player) {
+    let mut note = p.hub.stored().into_iter().map(|s| s.decode().unwrap());
+    let note = note.find(|m| m.env.kind == "note.assign");
+    super::step::over(p, &note.unwrap()).await;
+}
+
+/// The bridge writes the turn in the seat's document, and then the end of its note.
+/// Both come after the seats were read, and before the note is.
+#[tokio::test]
+async fn a_turn_that_starts_while_the_places_are_read_keeps_its_review_place() {
+    let (p, unit, ctx, m) = one_review_place().await;
+    first_seat(&p, json!({})).await;
+    let next = label(&p, &m, 2, ("hgl-ai", 77)).await;
+    let answering = p.answer_requests(&unit).await;
+    let p = std::sync::Arc::new(p);
+    let starts = {
+        let p = p.clone();
+        async move {
+            let running = example("bridge/doc.bridge.seat.v2.examples/ok/worker-running.json");
+            revise(&p, "bridge.host-a", IMPL_DOC, |d| {
+                d["turn"] = running["turn"].clone();
+            })
+            .await;
+            assign_over(&p).await;
+        }
+    };
+    let ctx = super::review::routing::altered::during(
+        &ctx,
+        |name, read| name.starts_with("doc.bridge.note.") && read.is_null(),
+        Box::pin(starts),
+    );
+    assert_eq!(dispatch().handle(&ctx, &next).await, Handled::Done);
+    assert_eq!(assigned(&p), [FIRST]);
+    let why = last_park(&p);
+    assert!(why.contains("review-final (in work)"), "{why}");
+    assert!(answering.findings().is_empty());
+}
+
+/// The end of a turn sees the hold on the next note as an admission does.
+#[tokio::test]
+async fn a_turn_that_ends_under_a_hold_gives_its_review_place_away() {
+    let (p, unit, ctx, m) = one_review_place().await;
+    first_seat(&p, json!({})).await;
+    let answering = p.answer_requests(&unit).await;
+    let next = label(&p, &m, 2, ("hgl-ai", 77)).await;
+    assert_eq!(dispatch().handle(&ctx, &next).await, Handled::Done);
+    assert_eq!(assigned(&p), [FIRST]);
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["dispatch_hold"]["holds"] = json!([{"covers":
+            {"kind":"task","task":{"repo":"hgl-ai","issue":FIRST}}}]);
+    })
+    .await;
+    assert_eq!(
+        dispatch().handle(&ctx, &first_turn_over(9)).await,
+        Handled::Done
+    );
+    assert_eq!(assigned(&p), [FIRST, 77]);
+    assert!(answering.findings().is_empty());
+}
+
+/// The first task's pull request at this head.
+fn first_pull(seq: u64, kind: &str, head: &str) -> Message {
+    let mut m = example(&format!("forge/evt.forge.pr.v1.examples/ok/{kind}.json"));
+    m["env"]["id"] = json!(format!("pull-{seq}"));
+    m["env"]["about"] = json!({"repo":"hgl-ai","issue":FIRST,"pr":40,"head":head});
+    let m = serde_json::to_vec(&m).unwrap();
+    Message::decode(&m, Place::new("EVT", seq)).unwrap()
+}
+
+/// A Ready can come before the forge states its push. One that the pull request has
+/// moved on from asks for nothing.
+#[tokio::test]
+async fn a_ready_keeps_its_review_place_until_the_forge_states_its_push() {
+    const OLD: &str = "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f";
+    const NEW: &str = "7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b";
+    for moved_on in [false, true] {
+        let (p, unit, ctx, m) = one_review_place().await;
+        first_seat(&p, json!({})).await;
+        assign_over(&p).await;
+        let answering = p.answer_requests(&unit).await;
+        let mut ready = example("roles/evt.roles.ready.v1.examples/ok/v3-no-authors.json");
+        let head = if moved_on { OLD } else { NEW };
+        ready["env"]["about"] = json!({"repo":"hgl-ai","issue":FIRST,"pr":40,"head":head});
+        let ready = serde_json::to_vec(&ready).unwrap();
+        let mut events = vec![
+            first_pull(2, "opened", OLD),
+            Message::decode(&ready, Place::new("EVT", 3)).unwrap(),
+        ];
+        if moved_on {
+            events.push(first_pull(4, "synchronized", NEW));
+        }
+        for m in &events {
+            assert_eq!(dispatch().handle(&ctx, m).await, Handled::Done);
+        }
+        let next = label(&p, &m, 5, ("hgl-ai", 77)).await;
+        assert_eq!(dispatch().handle(&ctx, &next).await, Handled::Done);
+        if moved_on {
+            assert_eq!(assigned(&p), [FIRST, 77]);
+        } else {
+            assert_eq!(assigned(&p), [FIRST]);
+            let why = last_park(&p);
+            assert!(why.contains("review-final (review asked for)"), "{why}");
         }
         assert!(answering.findings().is_empty());
     }

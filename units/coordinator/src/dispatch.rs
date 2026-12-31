@@ -1335,7 +1335,7 @@ async fn left_free(hub: &dyn Hub, reading: &Reading, m: &Message) -> Result<Left
         return Ok(Left::Nothing);
     }
     s.tasks.insert(task, row.work.clone());
-    let stand = reading.stand(hub, &row, &s, None).await?;
+    let stand = reading.stand(hub, &row, &s, &rules(hub).await?).await?;
     Ok(if stand == Stand::Parked {
         Left::Reviews
     } else {
@@ -2115,8 +2115,9 @@ impl Handling<'_> {
         s: &mut Snapshot,
     ) -> Result<Accounts> {
         s.tasks.insert(row.task.clone(), row.work.clone());
-        let review = Some((&rules, &self.landing, self.tuning.get()));
-        self.reading.restore(hub, &row.task, s, review).await?;
+        let review = Some((&self.landing, self.tuning.get()));
+        let reading = &self.reading;
+        reading.restore(hub, &row.task, s, &rules, review).await?;
         let usage = self.reading.usage(hub).await?;
         let (signed_out, waiting) = allowance::state(hub).await?;
         s.waiting_offers = waiting;
@@ -2146,7 +2147,8 @@ impl Handling<'_> {
                 hub,
                 &worker.task,
                 s,
-                Some((&rules, &self.landing, self.tuning.get())),
+                &rules,
+                Some((&self.landing, self.tuning.get())),
             )
             .await?;
         let usage = self.reading.usage(hub).await?;
