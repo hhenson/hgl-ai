@@ -215,16 +215,24 @@ pub(super) fn median_ms(passes: &[&Value], recipe: Option<u64>) -> Option<u64> {
 
 /// How long a run like `r` usually takes: the median of the passes that this
 /// host has of the same tests, by the recipe that `r` is about to follow.
-fn usual_ms(r: &Value, recipe: Option<u64>, runs: &[Value]) -> Option<u64> {
-    median_ms(&passes(r, runs.iter()), recipe)
+fn usual_ms<'a>(
+    r: &Value,
+    recipe: Option<u64>,
+    runs: impl Iterator<Item = &'a Value>,
+) -> Option<u64> {
+    median_ms(&passes(r, runs), recipe)
 }
 
 /// State the usual length once. It is for readers alone, so nothing waits for
 /// it: a run that ends first goes without.
-async fn state_usual(h: &dyn Hub, r: &Value, recipe: Option<u64>) {
+async fn state_usual(worker: &Worker, h: &dyn Hub, r: &Value, recipe: Option<u64>) {
     let id = r["id"].as_str().unwrap_or_default();
     let state = || async {
-        if let Some(ms) = usual_ms(r, recipe, &records(h).await?) {
+        let ms = {
+            let saved = worker.history(h).await?;
+            usual_ms(r, recipe, saved.values().map(|d| &d.value))
+        };
+        if let Some(ms) = ms {
             advance(h, id, rescue::claim(r), |r| r["usual_ms"] = ms.into()).await?;
         }
         Ok(())
@@ -334,7 +342,7 @@ impl Worker {
         // The result has every row, so its write need not wait for these.
         let stating = async {
             let rows = keep_rows(record.as_ref(), id, rescue::claim(r), stated);
-            tokio::join!(rows, state_usual(record.as_ref(), r, recipe));
+            tokio::join!(rows, state_usual(self, record.as_ref(), r, recipe));
         };
         let result = line::beside(running, stating).await;
         // No progress may follow the run's end, nor hold it back for long.
@@ -421,7 +429,7 @@ fn the_usual_length_is_the_median_of_the_passes_of_the_same_tests() {
         change(&mut v);
         v
     };
-    let of = |r: &Value, runs: &[Value]| usual_ms(r, Some(7), runs);
+    let of = |r: &Value, runs: &[Value]| usual_ms(r, Some(7), runs.iter());
     assert_eq!(of(&run, &[]), None);
     // The purpose and the build do not change what a whole recipe runs.
     let mut runs = vec![
@@ -464,3 +472,33 @@ fn the_usual_length_is_the_median_of_the_passes_of_the_same_tests() {
 }
 
 crate::integration_items!("src_service_progress.rs");
+
+#[tokio::test(start_paused = true)]
+async fn execution_reads_only_its_own_run_to_state_the_actual_recipe_time() {
+    let e = crate::examples::Examples::new();
+    let p = hgl_ai_kit::testing::player::Player::new(&e.roots()).unwrap();
+    let h = p.connect("tester");
+    let cut = crate::cut::Cut::new(h.clone());
+    let run = json!({"id":"20261218-181500-000001","host":"test-a","repo":"demo",
+        "unit":"builder","platform":"linux","arch":"x86_64","kind":"release",
+        "status":"running","asked":{"event":{}}});
+    let id = field(&run, "id").unwrap();
+    h.doc_create(&key(id), run.clone()).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = json!({"host":"test-a","root":dir.path()});
+    let worker = Worker::new(Lane::new(serde_json::from_value(cfg).unwrap()).unwrap());
+    worker.history(cut.as_ref()).await.unwrap();
+    for n in 0..10 {
+        let mut pass = run.clone();
+        let old = format!("20261217-181500-{n:06}");
+        pass["id"] = old.clone().into();
+        pass["status"] = "pass".into();
+        pass["recipe_rev"] = n.into();
+        pass["wall_ms"] = (100 + n).into();
+        h.doc_create(&key(&old), pass).await.unwrap();
+    }
+    state_usual(&worker, cut.as_ref(), &run, Some(7)).await;
+    assert_eq!(cut.holds.load(Ordering::SeqCst), 1);
+    assert_eq!(get(h.as_ref(), id).await.unwrap().value["usual_ms"], 107);
+    assert_eq!(cut.reads.load(Ordering::SeqCst), 1);
+}

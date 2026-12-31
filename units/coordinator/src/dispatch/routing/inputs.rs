@@ -35,13 +35,38 @@ impl std::fmt::Display for Changed {
 
 impl std::error::Error for Changed {}
 
-fn review(value: &Value, repo: &str) -> Option<Policy> {
+pub(in crate::dispatch) enum Step {
+    Pick(BTreeSet<String>),
+    Landing,
+    Designer,
+}
+
+impl Step {
+    pub(super) fn pick(snapshot: &Snapshot) -> Self {
+        // restore_with_policy records a stand for every other task in hand.
+        // Even a task with no eligible offer can acquire one in a rules edit.
+        Self::Pick(
+            snapshot
+                .stands
+                .keys()
+                .map(|task| task.repo.clone())
+                .collect(),
+        )
+    }
+
+    fn matches(&self, pattern: &str, repo: &str) -> bool {
+        glob(pattern, repo)
+            || matches!(self, Self::Pick(others) if others.iter().any(|r| glob(pattern, r)))
+    }
+}
+
+fn review(value: &Value, repo: &str, step: &Step) -> Option<Policy> {
     let mut policy = Policy::decode(value).ok()?;
     policy.rule.retain(|rule| {
         rule.when
             .repo
             .as_ref()
-            .is_none_or(|patterns| patterns.iter().any(|p| glob(p, repo)))
+            .is_none_or(|patterns| patterns.iter().any(|p| step.matches(p, repo)))
     });
     let groups: BTreeSet<_> = policy
         .rule
@@ -88,25 +113,41 @@ fn waivers<'a>(rules: &'a Value, task: &'a Task) -> impl Iterator<Item = &'a Val
         .filter(move |w| w["repo"] == task.repo && w["issue"] == task.issue)
 }
 
-fn changed(a: &Value, b: &Value, task: &Task) -> Option<&'static str> {
+fn changed(a: &Value, b: &Value, task: &Task, step: &Step) -> Option<&'static str> {
     let repo = &task.repo;
-    for key in [
-        "mix",
-        "accounts",
-        "models",
-        "seat",
-        "dispatch_hold",
-        "usage_dispatch",
-        "stall_limits",
-    ] {
+    for key in ["models", "seat"] {
         if a[key] != b[key] {
             return Some(key);
         }
     }
+    if matches!(step, Step::Designer) {
+        return None;
+    }
+    if matches!(step, Step::Pick(_)) {
+        for key in ["mix", "accounts", "dispatch_hold", "usage_dispatch"] {
+            if a[key] != b[key] {
+                return Some(key);
+            }
+        }
+        if preferences(a, repo).ne(preferences(b, repo)) {
+            return Some("fleet.prefer");
+        }
+    }
     if a["review"] != b["review"] {
-        let old = review(&a["review"], repo);
-        if old.is_none() || old != review(&b["review"], repo) {
+        let old = review(&a["review"], repo, step);
+        if old.is_none() || old != review(&b["review"], repo, step) {
             return Some("review");
+        }
+    }
+    if !matches!(step, Step::Landing) {
+        return None;
+    }
+    for (key, name) in [
+        ("not_run_wait", "stall_limits.not_run_wait"),
+        ("not_run_tries", "stall_limits.not_run_tries"),
+    ] {
+        if a["stall_limits"][key] != b["stall_limits"][key] {
+            return Some(name);
         }
     }
     if rows(&a["flow"], repo).ne(rows(&b["flow"], repo)) {
@@ -114,9 +155,6 @@ fn changed(a: &Value, b: &Value, task: &Task) -> Option<&'static str> {
     }
     if waivers(a, task).ne(waivers(b, task)) {
         return Some("waivers");
-    }
-    if preferences(a, repo).ne(preferences(b, repo)) {
-        return Some("fleet.prefer");
     }
     None
 }
@@ -126,6 +164,7 @@ pub(in crate::dispatch) async fn check(
     task: &Task,
     at: Revision,
     original: Option<&Value>,
+    step: &Step,
 ) -> Result<()> {
     let now = hub.doc_get(RULES).await?.context("missing rules")?;
     if now.revision == at {
@@ -141,7 +180,7 @@ pub(in crate::dispatch) async fn check(
         }
     };
     let part = match before {
-        Some(value) => changed(value, &now.value, task),
+        Some(value) => changed(value, &now.value, task, step),
         None => Some("retained rules unavailable"),
     };
     if let Some(part) = part {
@@ -172,7 +211,9 @@ mod tests {
             "waivers":{"one":{"repo":"demo","issue":13}},
             "flow":[{"when":{"repo":["other"]}}]
         });
-        assert_eq!(changed(&before, &after, &task), None);
+        let pick = Step::pick(&Snapshot::default());
+        assert_eq!(changed(&before, &after, &task, &pick), None);
+        assert_eq!(changed(&before, &after, &task, &Step::Landing), None);
         for (key, value, part) in [
             ("/flow/0/when/repo/0", json!("d?mo"), "flow"),
             ("/fleet/prefer/0/work", json!("review: *"), "fleet.prefer"),
@@ -180,12 +221,26 @@ mod tests {
         ] {
             let old = after.clone();
             *after.pointer_mut(key).unwrap() = value;
-            assert_eq!(changed(&old, &after, &task), Some(part));
+            let step = if part == "fleet.prefer" {
+                &pick
+            } else {
+                &Step::Landing
+            };
+            assert_eq!(changed(&old, &after, &task, step), Some(part));
+        }
+        for (key, value, part) in [
+            ("not_run_wait", json!("2m"), "stall_limits.not_run_wait"),
+            ("not_run_tries", json!(4), "stall_limits.not_run_tries"),
+        ] {
+            let mut update = after.clone();
+            update["stall_limits"][key] = value;
+            assert_eq!(changed(&after, &update, &task, &pick), None);
+            assert_eq!(changed(&after, &update, &task, &Step::Landing), Some(part));
         }
         for part in ["accounts", "mix", "models"] {
             let mut update = after.clone();
             update[part] = json!([]);
-            assert_eq!(changed(&after, &update, &task), Some(part));
+            assert_eq!(changed(&after, &update, &task, &pick), Some(part));
         }
     }
 }

@@ -1323,6 +1323,8 @@ async fn landed_pick_uses_one_policy_even_when_the_rules_move() {
                         json!("carbon");
                 } else {
                     before.value["tester"]["slots"]["host-a"] = json!(7);
+                    before.value["stall_limits"]["not_run_wait"] = json!("1m");
+                    before.value["stall_limits"]["not_run_tries"] = json!(5);
                 }
                 rules
                     .doc_update(key, before.value, before.revision)

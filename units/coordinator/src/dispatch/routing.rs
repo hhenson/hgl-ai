@@ -1942,7 +1942,14 @@ impl Handling<'_> {
             }
             let doc = if c.assessment.review_receipt {
                 let doc = policy.get(hub).await;
-                inputs::check(hub, task, rules_doc.revision, Some(&rules_doc.value)).await?;
+                inputs::check(
+                    hub,
+                    task,
+                    rules_doc.revision,
+                    Some(&rules_doc.value),
+                    &inputs::Step::pick(&snapshot),
+                )
+                .await?;
                 Some(doc)
             } else {
                 None
@@ -2382,9 +2389,13 @@ impl Handling<'_> {
                 j.row.routing.told_controller();
             }
             rev = j.save(hub, Some(rev)).await?;
-            let revision = rules_doc.revision;
-            let done =
-                boxed(|| self.deliver(hub, &mut j, &order, &mut rev, revision, same)).await?;
+            let step = if slot == Slot::Alert {
+                inputs::Step::Landing
+            } else {
+                inputs::Step::pick(&snapshot)
+            };
+            let by = (rules_doc.revision, &step);
+            let done = boxed(|| self.deliver(hub, &mut j, &order, &mut rev, by, same)).await?;
             match done {
                 Delivery::Sent => {
                     j.row.routing.slot(slot).unwrap().sent = true;
@@ -2541,13 +2552,13 @@ impl Handling<'_> {
         j: &mut Journal,
         order: &Order,
         rev: &mut Revision,
-        rules: Revision,
+        (rules, step): (Revision, &inputs::Step),
         retry: bool,
     ) -> Result<Delivery> {
         let decision = order.decision(&j.row.task);
         let task = j.row.task.clone();
         let check = async |rev: Revision| {
-            inputs::check(hub, &task, rules, None).await?;
+            inputs::check(hub, &task, rules, None, step).await?;
             ensure!(
                 hub.doc_get(KEY).await?.is_some_and(|d| d.revision == rev),
                 "routing inputs changed"

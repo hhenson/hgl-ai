@@ -1641,7 +1641,7 @@ fn again(reply: &Reply) -> bool {
 
 /// Every request rests on the rules and the row that were judged.
 async fn unchanged(hub: &dyn Hub, task: &Task, rules: Revision, rev: Revision) -> Result<()> {
-    routing::inputs::check(hub, task, rules, None).await?;
+    routing::inputs::check(hub, task, rules, None, &routing::inputs::Step::Landing).await?;
     ensure!(
         hub.doc_get(KEY).await?.is_some_and(|d| d.revision == rev),
         "landing inputs changed"

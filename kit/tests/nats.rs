@@ -610,6 +610,110 @@ async fn a_listing_whose_pull_ends_early_is_whole() {
     assert!(lost.load(Ordering::SeqCst));
 }
 
+#[tokio::test]
+async fn held_empty_prefix_needs_no_reader_after_an_unrelated_write() {
+    let f = Nats::start().await;
+    let hub = f.connect("shelf").await;
+    let stream = f.hub.admin().get_stream("KV_doc_shelf").await.unwrap();
+    let keys = hub.doc_hold_keys("doc.shelf.empty.").await.unwrap();
+    assert!(keys.newest().await.unwrap().is_empty());
+    hub.doc_create("doc.shelf.other", json!(1)).await.unwrap();
+    assert!(keys.newest().await.unwrap().is_empty());
+    assert_eq!(starts(&stream).await, [DeliverPolicy::LastPerSubject]);
+}
+
+#[tokio::test]
+async fn held_refresh_counts_markers_without_another_full_reader() {
+    let f = Nats::start().await;
+    let hub = f.connect("shelf").await;
+    let admin = f.hub.admin();
+    let stream = admin.get_stream("KV_doc_shelf").await.unwrap();
+    let held = hub.doc_hold("doc.shelf.count.").await.unwrap();
+    let a = "doc.shelf.count.a";
+    let b = "doc.shelf.count.b";
+    let first = hub.doc_create(a, json!(0)).await.unwrap();
+    hub.doc_update(a, json!(1), first).await.unwrap();
+    let gone = hub.doc_create(b, json!(1)).await.unwrap();
+    hub.doc_delete(b, gone).await.unwrap();
+    let was = held.newest().await.unwrap();
+    assert_eq!(was.keys().collect::<Vec<_>>(), [a]);
+    hub.doc_create("doc.shelf.other", json!(1)).await.unwrap();
+    assert!(Arc::ptr_eq(&was[a], &held.newest().await.unwrap()[a]));
+    let follow = DeliverPolicy::ByStartSequence {
+        start_sequence: gone.0 + 1,
+    };
+    assert_eq!(
+        starts(&stream).await,
+        [DeliverPolicy::LastPerSubject, follow, follow]
+    );
+
+    let filter = "$KV.doc_shelf.count.>";
+    let reader = stream
+        .create_consumer(async_nats::jetstream::consumer::pull::Config {
+            filter_subject: filter.into(),
+            deliver_policy: DeliverPolicy::LastPerSubject,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let request = json!({"subjects_filter": filter, "offset": i64::MAX / 2});
+    let info: serde_json::Value = admin
+        .request("STREAM.INFO.KV_doc_shelf", &request)
+        .await
+        .unwrap();
+    assert_eq!(info["total"], reader.cached_info().num_pending);
+    assert_eq!(info["total"], 2);
+    assert!(info["state"]["subjects"].is_null());
+}
+
+#[tokio::test]
+async fn held_keys_skip_bad_bodies_and_recover_a_purge_without_a_marker() {
+    let f = Nats::start().await;
+    let hub = f.connect("shelf").await;
+    let keys = hub.doc_hold_keys("doc.shelf.names.").await.unwrap();
+    let stream = f.hub.admin().get_stream("KV_doc_shelf").await.unwrap();
+    let bad = "$KV.doc_shelf.names.bad";
+    f.inject(bad, b"bad".to_vec()).await;
+    hub.doc_create("doc.shelf.names.a", json!(1)).await.unwrap();
+    assert!(keys.newest().await.unwrap().contains("doc.shelf.names.bad"));
+    f.inject(bad, b"still bad".to_vec()).await;
+    assert_eq!(keys.newest().await.unwrap().len(), 2);
+    let readers: Vec<_> = stream.consumers().try_collect().await.unwrap();
+    assert!(readers.iter().all(|r| r.config.headers_only));
+    stream
+        .purge()
+        .filter("$KV.doc_shelf.names.a")
+        .await
+        .unwrap();
+    hub.doc_create("doc.shelf.names.b", json!(1)).await.unwrap();
+    assert_eq!(
+        keys.newest().await.unwrap().iter().collect::<Vec<_>>(),
+        ["doc.shelf.names.b", "doc.shelf.names.bad"]
+    );
+}
+
+#[tokio::test]
+async fn held_keys_miss_no_lost_deletion() {
+    let f = Nats::start().await;
+    let direct = f.connect("shelf").await;
+    let (url, lost) = lossy(f.hub.url(), "KV-Operation: PURGE", None).await;
+    let key = f.hub.credential("shelf");
+    let hub = NatsHub::connect_with(&url, key, Arc::new(f.clock.clone()))
+        .await
+        .unwrap();
+    let keys = hub.doc_hold_keys("doc.shelf.lost.").await.unwrap();
+    let name = "doc.shelf.lost.a";
+    let first = direct.doc_create(name, json!(1)).await.unwrap();
+    direct
+        .doc_create("doc.shelf.lost.b", json!(1))
+        .await
+        .unwrap();
+    assert!(keys.newest().await.unwrap().contains(name));
+    direct.doc_delete(name, first).await.unwrap();
+    assert!(!keys.newest().await.unwrap().contains(name));
+    assert!(lost.load(Ordering::SeqCst));
+}
+
 /// A held set whose read lost the last delivery, a deletion's marker, does not end there.
 #[tokio::test]
 async fn a_held_set_misses_no_lost_deletion() {
@@ -724,6 +828,7 @@ async fn a_held_set_reads_a_restored_bucket_anew() {
         answer
     };
     let held = hub.doc_hold("doc.shelf.back.").await.unwrap();
+    let keys = hub.doc_hold_keys("doc.shelf.back.").await.unwrap();
     hub.doc_create("doc.shelf.back.a", json!(1)).await.unwrap();
     let made = hub.stream_state("doc.shelf.>").await.unwrap().created;
 
@@ -745,6 +850,7 @@ async fn a_held_set_reads_a_restored_bucket_anew() {
 
     let old = hub.doc_create("doc.shelf.back.old", json!(2)).await;
     assert_eq!(held.newest().await.unwrap().len(), 2);
+    assert_eq!(keys.newest().await.unwrap().len(), 2);
     f.hub.admin().delete_stream("KV_doc_shelf").await.unwrap();
     let parts = json!({ "config": snapshot["config"], "state": snapshot["state"] });
     let to = ask("RESTORE", parts).await["deliver_subject"].clone();
@@ -763,6 +869,15 @@ async fn a_held_set_reads_a_restored_bucket_anew() {
         .unwrap();
     let docs = held.newest().await.unwrap();
     let want = ["a", "new", "other"].map(|k| format!("doc.shelf.back.{k}"));
+    assert_eq!(
+        keys.newest()
+            .await
+            .unwrap()
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>(),
+        want
+    );
     assert_eq!(docs.keys().cloned().collect::<Vec<_>>(), want);
 }
 
@@ -846,6 +961,7 @@ async fn a_held_set_reads_a_bucket_whose_files_were_put_back_anew() {
     let mut f = Nats::start().await;
     let hub = f.connect("shelf").await;
     let held = hub.doc_hold("doc.shelf.back.").await.unwrap();
+    let keys = hub.doc_hold_keys("doc.shelf.back.").await.unwrap();
     for key in ["a", "b"] {
         let name = format!("doc.shelf.back.{key}");
         hub.doc_create(&name, json!(1)).await.unwrap();
@@ -861,6 +977,7 @@ async fn a_held_set_reads_a_bucket_whose_files_were_put_back_anew() {
     let names = async || {
         let docs = held.newest().await.unwrap();
         let of = |name: &String| name.strip_prefix("doc.shelf.back.").unwrap().to_owned();
+        assert!(keys.newest().await.unwrap().iter().eq(docs.keys()));
         docs.keys().map(of).collect::<Vec<_>>()
     };
 
@@ -1505,6 +1622,8 @@ async fn a_unit_is_denied_what_its_unit_toml_does_not_consume() {
         if prefix.ends_with('.') {
             let held = reader.doc_hold(prefix).await.unwrap();
             refused(held.newest().await);
+            let keys = reader.doc_hold_keys(prefix).await.unwrap();
+            refused(keys.newest().await);
         }
     }
     // A unit that consumes nothing, and a sender of notes that may not read them back: it

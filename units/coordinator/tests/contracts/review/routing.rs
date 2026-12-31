@@ -1115,10 +1115,15 @@ async fn bridge_wrote(p: &Player, request: &Message) {
 /// Deliver the writer turn and pull-request events for a task, returning its
 /// Ready event separately so callers can advance time before delivery.
 async fn prepare_pr(p: &Player, ctx: &Ctx, issue: u64, pull: u64) -> Message {
+    prepare_pr_in(p, ctx, "demo", issue, pull).await
+}
+
+async fn prepare_pr_in(p: &Player, ctx: &Ctx, repo: &str, issue: u64, pull: u64) -> Message {
     let mut wrote = writer(0);
     wrote.body["family"] = json!("gpt");
     wrote.body["id"] = json!(format!("20261220T090000Z-w{issue}"));
     for key in ["seat", "task"] {
+        wrote.body[key]["repo"] = json!(repo);
         wrote.body[key]["issue"] = json!(issue);
     }
     wrote.env.about = None;
@@ -1126,6 +1131,7 @@ async fn prepare_pr(p: &Player, ctx: &Ctx, issue: u64, pull: u64) -> Message {
     let mut opened = pr(0, "opened-with-files", HEAD, Some(issue));
     let mut main = pr(0, "read", HEAD, Some(issue));
     for m in [&mut unlabelled, &mut opened, &mut main] {
+        m.env.about.as_mut().unwrap().repo = Some(repo.into());
         m.env.about.as_mut().unwrap().pr = Some(pull);
     }
     for (n, m) in [&mut wrote, &mut unlabelled, &mut opened, &mut main]
@@ -1137,6 +1143,7 @@ async fn prepare_pr(p: &Player, ctx: &Ctx, issue: u64, pull: u64) -> Message {
         landing::give(ctx, m).await;
     }
     let mut asks = ready(0, HEAD, Some(pull));
+    asks.env.about.as_mut().unwrap().repo = Some(repo.into());
     asks.env.about.as_mut().unwrap().issue = Some(issue);
     asks.body = json!({"text": "Ready"});
     asks.env.id = format!("{issue}-4");
@@ -1602,7 +1609,8 @@ async fn a_main_change_still_needs_its_pass_after_a_cut() {
 
 #[tokio::test]
 async fn live_rules_during_sixty_reviews() {
-    for review in [false, true] {
+    for edit in ["builder", "stall", "review"] {
+        let review = edit == "review";
         let (p, _, ctx, _answering) = answered().await;
         let d = service();
         sixty_waiting(&p, &ctx, &d, "sensitive").await;
@@ -1635,6 +1643,9 @@ async fn live_rules_during_sixty_reviews() {
                     revise(&p, "rules", key, |r| {
                         if review {
                             r["review"]["rule"][0]["id"] = json!("after");
+                        } else if edit == "stall" {
+                            r["stall_limits"]["turn_timeout"] = json!("3h");
+                            r["stall_limits"]["min_free_gb"] = json!(12);
                         } else {
                             r["builder"]["slots"]["host-a"] = json!(7);
                         }
