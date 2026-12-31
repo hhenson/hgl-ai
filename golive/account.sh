@@ -158,18 +158,23 @@ program() {
     printf "\n[program.\"%s\"]\npath = '%s'\nsha256 = '%s'\nmanifest = '%s'\nreplace = true\n" \
         "$1" "$set_/bin/$2" "$(sha "$set_/bin/$2")" "$set_/manifests/$2/unit.toml"
 }
+# Asked before anything changes: could unregister take this login away?
+can_unregister() {
+    [ "$(registered_runtime)" = "$kind" ] || no "$login is not of $kind"
+    "$RELEASE/bin/install" install --help </dev/null 2>/dev/null | grep -q '^install login .*--remove' ||
+        no "the staged installer cannot remove a login (hgl-ai#5693): roll first"
+}
 # The installer takes the registration away in either form. The staged programs
 # and the vendor's sign-in stay.
 unregister() (
     signed || no "no registered $login"
-    [ "$(registered_runtime)" = "$kind" ] || no "$login is not of $kind"
     if [ "$base" = "$HOME" ]; then
         idle
         [ -f "$here/set" ] || no "nothing staged"
         RELEASE=$(cat "$here/set")
     fi
-    "$RELEASE/bin/install" install login "$login" --remove ||
-        no "the installer did not remove $login, see above. One from before hgl-ai#5693 has no --remove: roll first"
+    can_unregister
+    "$RELEASE/bin/install" install login "$login" --remove || no "the installer did not remove $login, see above"
     ! signed || no "$login is still registered"
     echo "unregistered $login. Programs, service and vendor sign-in retained"
 )
@@ -445,6 +450,7 @@ if [ "$platform" != Darwin ]; then
             snapshot
             removable
             if $local_seat; then
+                if signed; then can_unregister; fi
                 prior=$(held) || no "holds unavailable"
                 hold
                 # If a concurrent edit blocks removal, undo our own hold.

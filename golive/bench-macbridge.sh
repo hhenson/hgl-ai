@@ -420,6 +420,9 @@ cat >"$hub/bin/install" <<'EOF'
 #!/bin/sh
 case "$1 $2 ${4:-}" in
 'install stage ') cat >"$HOME/staged" ;;
+'install --help ')
+    echo 'install login ACCOUNT --runtime RUNTIME --user USER'
+    [ -e "$HOME/old-install" ] || echo 'install login ACCOUNT --remove' ;;
 'install login --remove')
     # As the real one: a file over a table of the host file, else no file.
     at=$HOME/service/bridge/logins/$3.toml
@@ -502,6 +505,16 @@ for runtime in kimi claude codex agy; do
     login_cli "$runtime" "$name" back
     if [ "$runtime" = codex ]; then
         cp "$hub/doc" "$b/unreferenced"
+        # An installer without --remove: refused before the hold and the rules.
+        cp "$hub/rev" "$b/rev"
+        touch "$hub/old-install"
+        refuses login_cli "$runtime" "$name" away
+        grep -q '^STOP: .*roll first$' "$b/refused"
+        if grep -q drained "$b/refused"; then exit 1; fi
+        cmp "$hub/doc" "$b/unreferenced"
+        cmp "$hub/rev" "$b/rev"
+        jq -e 'length==0' "$hub/holds" >/dev/null
+        rm "$hub/old-install"
         for ref in '.seat=[{account:$l}]' '.deputy.models={first:{accounts:[$l]}}'; do
             jq --arg l "$name" "$ref" "$b/unreferenced" >"$hub/doc"
             cp "$hub/doc" "$b/referenced"
@@ -515,7 +528,7 @@ for runtime in kimi claude codex agy; do
         cmp "$hub/doc" "$b/referenced"
         jq -e 'length==0' "$hub/holds" >/dev/null
         mv "$b/unreferenced" "$hub/doc"
-        echo "PASS Linux checksum coverage, seat and deputy refusal before and during hold"
+        echo "PASS Linux checksum coverage, old installer, seat and deputy refusal before and during hold"
     fi
     login_cli "$runtime" "$name" away
     login_cli "$runtime" "$name" check >"$b/said"

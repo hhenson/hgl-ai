@@ -122,7 +122,8 @@ withdraw only Agy. Linux `account.sh` handles the local hold and removal
 together. Both use `install login LOGIN --remove` of the staged set. It
 removes the login's own file, `bridge/logins/LOGIN.toml`. For a login that the
 host file has from before hgl-ai#5693 it writes one with `removed = true`, and
-the old tables stay. An installer from before that cannot: roll the set first.
+the old tables stay. An installer from before that cannot: `away` then stops
+before it changes anything. Roll the set first.
 Programs and vendor sign-ins stay.
 The owner revokes the session separately.
 
@@ -136,6 +137,9 @@ with an installed CLI. Check both registrations before HUB releases.
 Both sign-ins survive. Roll back the same way with a set containing both
 adaptors, `builder` and `tester`. This `account.sh` refuses an older set
 without the two. To go back to one, put its own `account.sh` back first.
+A bridge from before hgl-ai#5684 reads only the host file's tables, not
+`bridge/logins/*.toml`. After going back to one, a login first signed in under
+the new set is missing, and one of the tables that was removed is registered again.
 Include the stopped bridge in `SKIP_READERS` for `roll.sh`.
 Use `check` for missing inputs, launch state and health, or `doctor` for
 installer diagnostics. A stop refuses a running adaptor. Repeat stop to

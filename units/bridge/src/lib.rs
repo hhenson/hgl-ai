@@ -57,6 +57,7 @@ use hgl_ai_kit::{
     self as kit, Delivery, Doc, Draft, Hub, Message, Reply, Revision, Time, clock::utc_stamp,
     hub::new_id, redact, testing::player::Contracts,
 };
+pub use kit::tuning::Tuning;
 use leaving::{Leaving, Stop};
 use lock::{FileLock, Locks, SeatLock, Serving};
 pub use program::Program;
@@ -72,7 +73,6 @@ use std::{
     sync::{Arc, Mutex},
 };
 use tokio::sync::{mpsc, oneshot};
-pub use tuning::Tuning;
 pub use ways::PlayedTree;
 
 const RULES: &str = "doc.rules.rules";
@@ -97,6 +97,7 @@ pub struct Options {
     /// The seat adaptor's program for a runtime. Without a row, `seat-<runtime>`.
     #[serde(default)]
     pub adaptors: BTreeMap<String, PathBuf>,
+    /// Serde alone does not check the rules: `load_host` goes by the kit's reader.
     #[serde(default)]
     pub tuning: Tuning,
     /// How the program reaches the hub. `Bridge::start` is given its hub.
@@ -144,8 +145,8 @@ impl Options {
     }
 
     pub(crate) fn load_host(file: &std::path::Path) -> kit::settings::Result<Self> {
-        let mut opts: Self = kit::settings::load_from(file, "bridge")?;
-        opts.tuning = opts.tuning.valid()?;
+        let table: tuning::HostTable = kit::settings::load_from(file, "bridge")?;
+        let mut opts = table.read()?;
         opts.file = Some(file.into());
         Ok(opts)
     }
