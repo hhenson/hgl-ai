@@ -1325,7 +1325,7 @@ impl Publisher for Client {
     }
 
     async fn index_file(&self, file: &IndexFile) -> Result<Sum> {
-        self.from_index(file).await
+        self.read_indexed(file).await
     }
 
     async fn marketed(&self, plugin: &str, version: &str) -> Result<Option<String>> {

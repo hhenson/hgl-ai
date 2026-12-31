@@ -250,7 +250,7 @@ impl Client {
         }))
     }
 
-    pub(super) async fn from_index(&self, file: &IndexFile) -> Result<Sum> {
+    pub(super) async fn read_indexed(&self, file: &IndexFile) -> Result<Sum> {
         let figures = self.figures.now(&self.list);
         let name = line(&file.name);
         let got = self.http.read(Get {
