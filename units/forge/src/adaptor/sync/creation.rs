@@ -40,6 +40,14 @@ struct History {
     whole: bool,
 }
 
+/// How the branch came to the live head.
+#[derive(Debug)]
+pub(super) struct Proof {
+    /// The branch updates since the opening.
+    pub updates: u64,
+    pub anchor: Anchor,
+}
+
 /// As [`History`], with the opening proved.
 struct Opened {
     initial: String,
@@ -57,6 +65,18 @@ impl Opened {
         self.reopens
             .get(&(close, reopen))
             .map(|&action| (reopen, action))
+    }
+
+    /// How many updates come before the reopen that this row follows, if the feed has
+    /// shown that reopen.
+    fn after_reopen(&self, row: &Target, progress: &super::Progress) -> Option<usize> {
+        let (close, reopen) = row.reopen?;
+        let (_, action) = progress
+            .reopen_action
+            .filter(|(id, _)| *id == reopen)
+            .or_else(|| self.reopen_action(close, reopen))?;
+        let before = |row: &Value| row["id"].as_u64() <= Some(action);
+        Some(self.updates.partition_point(before))
     }
 }
 
@@ -219,13 +239,7 @@ fn positions(
         };
         // The activity pair can arrive after the reopen snapshot.
         // With no matching pair, retain the earliest candidate.
-        if let Some((close, reopen)) = run[0].reopen
-            && let Some((_, action)) = progress
-                .reopen_action
-                .filter(|(id, _)| *id == reopen)
-                .or_else(|| feed.reopen_action(close, reopen))
-        {
-            let prefix = updates.partition_point(|row| row["id"].as_u64() <= Some(action));
+        if let Some(prefix) = feed.after_reopen(&run[0], progress) {
             first = first.max(prefix);
         }
         let last = if run[0].reopen.is_some() { latest } else { 0 };
@@ -250,6 +264,45 @@ fn positions(
     Ok(positions)
 }
 
+// Forgejo can record a push in the feed and never write its timeline row, so waiting
+// for the row does not end (hgl-ai#7278). The feed is still the whole chain of
+// updates. Where the last row is of the push to the live head, and the branch was
+// there only once, no other visit can be meant. The rows before it take the latest
+// updates that they fit, in order. The rest of the updates have no row.
+fn positions_with_lost_rows(
+    tips: &[String],
+    feed: &Opened,
+    targets: &[Target],
+    progress: &super::Progress,
+) -> Option<Vec<usize>> {
+    let (tip, earlier) = tips.split_last()?;
+    let last = targets.last()?;
+    // Unread activity is not a lost row.
+    if feed.cut || last.head.as_ref() != Some(tip) || earlier.contains(tip) {
+        return None;
+    }
+    let mut positions = Vec::with_capacity(targets.len());
+    let mut end = feed.updates.len();
+    for row in targets.iter().rev() {
+        // A visit of the closed period is none of a push after it.
+        let first = match row.reopen {
+            Some(_) => feed.after_reopen(row, progress)?,
+            None => 0,
+        };
+        let edge = (first..end).rev().find(|&edge| {
+            row.before.as_ref().is_none_or(|sha| sha == &tips[edge])
+                && row.head.as_ref().is_none_or(|sha| sha == &tips[edge + 1])
+                && progress.verified_position.is_none_or(|(id, count)| {
+                    row.id != id || count == feed.base + (edge + 1) as u64
+                })
+        })?;
+        positions.push(edge);
+        end = edge;
+    }
+    positions.reverse();
+    (positions.last() == Some(&(feed.updates.len() - 1))).then_some(positions)
+}
+
 impl Opened {
     // Leave the rows of the newest page to be read again. Their order in
     // the feed is not yet certain, unlike the order of the branch updates.
@@ -259,9 +312,10 @@ impl Opened {
         targets: &[Target],
         positions: &[usize],
         push: u64,
+        lost_rows: bool,
     ) -> Anchor {
-        let activity = self.settled.max(self.recent);
-        let edges = self
+        let mut activity = self.settled.max(self.recent);
+        let mut edges = self
             .updates
             .partition_point(|row| row["id"].as_u64() <= Some(activity));
         let last = targets
@@ -269,7 +323,17 @@ impl Opened {
             .zip(positions)
             .take_while(|(_, position)| **position < edges)
             .last()
-            .map(|(target, _)| target.id);
+            .map(|(target, position)| (target.id, position + 1));
+        // The row of an update can come after all. Then it needs that update.
+        if lost_rows {
+            let matched = last.map_or(0, |(_, edges)| edges);
+            if matched < edges {
+                edges = matched;
+                let before = edges.checked_sub(1).map(|edge| &self.updates[edge]);
+                activity = before.map_or(self.settled, |row| row["id"].as_u64().unwrap_or(0));
+            }
+        }
+        let last = last.map(|(push, _)| push);
         match (edges, last) {
             // Without a push row an unread opening row could follow.
             (1.., None) if push == 0 => Anchor {
@@ -368,7 +432,7 @@ impl<'a> Feed<'a> {
         timeline: &Value,
         targets: &[Target],
         progress: &super::Progress,
-    ) -> Result<Option<(u64, Anchor)>, Unplaced> {
+    ) -> Result<Option<Proof>, Unplaced> {
         let pull = self.pull;
         let origin = progress.origin();
         let feed = self.opened(Some(timeline), &origin).await?;
@@ -394,26 +458,37 @@ impl<'a> Feed<'a> {
         let mut tips = vec![feed.initial.clone()];
         for (index, action) in updates.iter().enumerate() {
             let tip = tips.last().ok_or(UPSTREAM)?;
-            let next = transition(action, tip).map_err(|status| {
+            // Every later history has this row too, so another push does not help.
+            edge(action).ok_or(UPSTREAM)?;
+            let next = transition(action, tip).map_err(|_| {
                 // Rows past the read limit are unread, not missing.
                 let later = &updates[index + 1..];
                 let hole = (!feed.cut).then(|| hole(action, tip, later)).flatten();
-                hole.map_or(Unplaced::Status(status), Unplaced::Hole)
+                hole.map_or(Unplaced::Unproved, Unplaced::Hole)
             })?;
             tips.push(next);
         }
         let tip = tips.last().ok_or(UPSTREAM)?;
         if pull["head"]["sha"] != *tip {
-            return Err(UPSTREAM.into());
+            return Err(Unplaced::Unproved);
         }
-        let positions = positions(&tips, &feed, targets, progress)?;
-        let anchor = feed.anchor(&tips, targets, &positions, matched_push);
+        let (positions, lost_rows) = match positions(&tips, &feed, targets, progress) {
+            Ok(positions) => (positions, false),
+            Err(_) => positions_with_lost_rows(&tips, &feed, targets, progress)
+                .map(|positions| (positions, true))
+                .ok_or(Unplaced::Unproved)?,
+        };
+        let anchor = feed.anchor(&tips, targets, &positions, matched_push, lost_rows);
         let mut remaining = targets.iter().zip(positions).peekable();
         let mut visits = 0;
         let mut pending = progress.moves.as_slice();
         // A legacy cursor may name a later publication than the original
         // opening. Never count the opening itself as a pending ref move.
         let mut indexed = progress.indexed.clone();
+        // The preceding head, where the pull request was shown at it not earlier than the
+        // first new push. It can have lagged, or the branch can have been there again:
+        // the histories have no such return, but they can both be behind.
+        let mut doubt = None;
         let mut first = true;
         let mut unmatched = false;
         for (edge, pair) in tips.windows(2).enumerate() {
@@ -426,27 +501,27 @@ impl<'a> Feed<'a> {
             }
             // Only the first transition beyond the saved position can
             // explain a revision at the preceding head without a return.
-            // An earlier title row cannot identify a snapshot in the
-            // same second. Keep that push ineligible until a distinct,
-            // later target passes the visit checks below.
+            // One that is not older than that push can be a return. A later
+            // push to another head shows both histories past its time, so a
+            // return would be among the updates here.
             if first && target.id > progress.through {
                 first = false;
-                if matched
+                // A push with no row is not later than the next one that has a row.
+                if (matched || lost_rows)
                     && let Some(&at) = progress.revisions.get(&pair[0])
-                    && (at < target.created
-                        || (at == target.created
-                            && target.title_change == Some(at)
-                            && targets
-                                .last()
-                                .is_some_and(|last| last.created > at && last.head != target.head)))
+                    && indexed.remove(&pair[0])
                 {
-                    indexed.remove(&pair[0]);
+                    let later = targets
+                        .last()
+                        .is_some_and(|last| last.created > at && last.head != target.head);
+                    doubt = (at >= target.created && !later).then_some(&pair[0]);
                 }
             }
             // The ref transition supplies the target even if the timeline
             // range was empty. It still counts as a visit in the gap.
             if target.id > progress.through {
                 indexed.remove(&pair[1]);
+                doubt = doubt.filter(|head| *head != &pair[1]);
                 if tip == &pair[1] {
                     visits += 1;
                 }
@@ -459,12 +534,16 @@ impl<'a> Feed<'a> {
         }
         if !indexed.is_empty()
             || !pending.is_empty()
+            || doubt.is_some()
             || (unmatched && visits > 1)
             || !progress.identifies_visit(tip, visits)
         {
             return Ok(None);
         }
-        Ok(Some((feed.base + updates.len() as u64, anchor)))
+        Ok(Some(Proof {
+            updates: feed.base + updates.len() as u64,
+            anchor,
+        }))
     }
 
     /// When the task of the PR was made. Its branch is not older.
@@ -806,14 +885,14 @@ mod tests {
                     .commit_ids
                     .pop(),
                 created: super::super::date(&row["created_at"]).unwrap(),
-                title_change: None,
                 reopen: None,
             })
             .collect();
         let proof = feed.prove_current(&timeline, &targets, &progress).await;
         // What was not read is not missing.
         assert!(!matches!(proof, Err(Unplaced::Hole(_))), "{proof:?}");
-        proof.ok().flatten()
+        let proof = proof.ok().flatten()?;
+        Some((proof.updates, proof.anchor))
     }
 
     #[tokio::test(start_paused = true)]
@@ -922,6 +1001,83 @@ mod tests {
         )
     }
 
+    // The first page ends at the push to P2, whose row is not there when P3 is proved. It
+    // comes before the next Ready, also after a restart.
+    #[tokio::test(start_paused = true)]
+    async fn a_row_that_comes_late_still_finds_its_update_past_a_page_boundary() {
+        const P: [&str; 5] = [
+            A,
+            B,
+            C,
+            "dddddddddddddddddddddddddddddddddddddddd",
+            "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        ];
+        let made = json!({"id":12,"op_type":"create_pull_request","act_user_id":7,
+            "content":"[\"7\",\"Task\"]"});
+        let update = |n: usize| action(12 + n as u64, P[n - 1], P[n]);
+        let read = async |head: &str, rows: Value, pages: [Value; 2], seen: Value| {
+            let feed = "repos/Owner/alpha/activities/feeds";
+            let timeline = "repos/Owner/alpha/issues/7/timeline?page=0";
+            let mut script =
+                Scripted::new("https://forge.example.test/api/v1").ok(timeline, &rows.to_string());
+            for (page, rows) in (1..).zip(&pages) {
+                let path = format!("{feed}?page={page}&limit=50");
+                script = script.page(&path, &rows.to_string(), 7, None);
+            }
+            let pull = json!({"user":{"id":7},"updated_at":AT,"head":{"sha":head,"ref":"work",
+                "repo":{"full_name":"Owner/alpha"}}});
+            let seen: Progress = serde_json::from_value(seen).unwrap();
+            let repo = provider(Arc::new(script));
+            super::super::current_position(&repo, 7, &pull, &seen, true, None)
+                .await
+                .unwrap()
+        };
+        let found = read(
+            P[3],
+            json!([push(81, P[0]), push(82, P[1]), push(84, P[3])]),
+            [
+                json!([update(3), update(2)]),
+                json!([update(1), made, action(11, C, A)]),
+            ],
+            json!({"through":82,"updates":1,"moves":[],"verified_position":[82,1]}),
+        )
+        .await;
+        assert_eq!((found.push, found.updates), (Some(84), 3));
+        let found = read(
+            P[4],
+            json!([
+                push(81, P[0]),
+                push(82, P[1]),
+                push(83, P[2]),
+                push(84, P[3]),
+                push(85, P[4])
+            ]),
+            [
+                json!([update(4), update(3)]),
+                json!([update(2), update(1), made]),
+            ],
+            json!({"through":84,"updates":3,"moves":[],"verified_position":[84,3],
+                "anchor":found.anchor}),
+        )
+        .await;
+        assert_eq!((found.push, found.updates), (Some(85), 4));
+    }
+
+    // Another push leaves the row where it is.
+    #[tokio::test(start_paused = true)]
+    async fn an_unreadable_activity_is_an_answer_that_is_not_usable() {
+        let mut bad = action(14, B, C);
+        bad["content"] = json!(json!({"HeadCommit":{"Sha1":C}}).to_string());
+        let (repo, pull, seen) = restart(
+            json!({"through":0,"moves":[],"empty_opening":B}),
+            C,
+            json!([push(82, C)]),
+            vec![bad, action(13, A, B)],
+        );
+        let found = super::super::current_position(&repo, 7, &pull, &seen, true, None).await;
+        assert_eq!(found, Err(Unplaced::Status(UPSTREAM)));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn restored_empty_opening_keeps_the_openers_first_sync_and_ready_on_the_same_row() {
         let (repo, pull, seen) = restart(
@@ -941,10 +1097,12 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_missing_row_requires_both_the_saved_opening_and_a_matching_first_action() {
-        for (opening, first) in [
-            (None, action(13, A, B)),
-            (Some(B), action(13, C, B)),
-            (Some(B), action(13, A, C)),
+        // With no saved opening, B is a push with no row of its own.
+        let counted = Ok((Some(82), 2));
+        for (opening, first, found) in [
+            (None, action(13, A, B), counted),
+            (Some(B), action(13, C, B), Err(UPSTREAM)),
+            (Some(B), action(13, A, C), Err(UPSTREAM)),
         ] {
             let (repo, pull, seen) = restart(
                 json!({"through":0,"moves":[],"empty_opening":opening}),
@@ -954,7 +1112,7 @@ mod tests {
             );
             assert_eq!(
                 current_position(&repo, 7, &pull, &seen, true, None).await,
-                Err(UPSTREAM)
+                found
             );
         }
     }
@@ -992,7 +1150,7 @@ mod tests {
             vec![action(15, A, B), action(13, B, C)],
         );
         let found = super::super::current_position(&repo, 7, &pull, &seen, true, None).await;
-        assert_eq!(found.err(), Some(Unplaced::Status(UPSTREAM)));
+        assert_eq!(found.err(), Some(Unplaced::Unproved));
     }
 
     #[tokio::test(start_paused = true)]
