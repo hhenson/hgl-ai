@@ -359,10 +359,14 @@ fn write(
             .context("use lander.batch.REPO")?;
         ensure!(hub::is_repo(repo), "invalid repository in lander.batch");
     }
+    let operating = operating::SECTIONS.contains(&section);
     let Some(sub) = sub else {
         // With no hold to clear, the section stays as it is, also in form.
         if section == KEY && value.is_null() && holds(doc)?.holds.is_empty() {
             return Ok(());
+        }
+        if operating {
+            operating::check_fields(shape, value, key)?;
         }
         replace(doc, section, value);
         return Ok(());
@@ -370,12 +374,13 @@ fn write(
     if section == KEY {
         return one_hold(doc, sub, value, deploy, name);
     }
-    if operating::SECTIONS.contains(&section)
+    if operating
         && shape["properties"].get(sub).is_some()
         && shape["properties"][sub]
             .get("additionalProperties")
             .is_none()
     {
+        operating::check_fields(&shape["properties"][sub], value, key)?;
         if !value.is_null() || doc.get(section).is_some() {
             replace(&mut doc[section], sub, value);
         }
@@ -397,6 +402,13 @@ fn write(
         && (doc.get(section).is_none() || field.is_some_and(|f| doc[section].get(f).is_none()))
     {
         return Ok(());
+    }
+    if operating && let Some(field) = field {
+        operating::check_fields(
+            &shape["properties"][field]["additionalProperties"],
+            value,
+            key,
+        )?;
     }
     let mut map = &mut doc[section];
     if let Some(f) = field {

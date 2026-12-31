@@ -295,3 +295,32 @@ async fn a_legacy_journal_requires_lookup_before_reserving_a_place() {
         assert_eq!(bus.stored().len(), 1);
     }
 }
+
+#[tokio::test]
+async fn a_single_attempt_can_settle_an_earlier_outcome_and_make_an_edit() {
+    let (_, ctx) = fixture();
+    let h = ctx.hub.as_ref();
+    let base = ok(&ctx, &set("budget", "rules.attempts", json!(1))).await;
+    let journal = h.doc_get(JOURNAL).await.unwrap().unwrap();
+    h.doc_update(
+        JOURNAL,
+        json!({"outcome":{
+            "base":base["revision"],"id":"earlier",
+            "receipt":{"fingerprint":"earlier","result":base}
+        }}),
+        journal.revision,
+    )
+    .await
+    .unwrap();
+    let request = set("next", "tasks_in_hand", json!(2));
+    store::apply(h, store::Input::Request(&request))
+        .await
+        .unwrap();
+    assert!(
+        h.doc_get(&store::receipt("earlier"))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(current(&ctx).await["tasks_in_hand"], 2);
+}

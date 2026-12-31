@@ -2550,3 +2550,37 @@ async fn schedules_follow_the_live_minimum_period() {
     .await;
     ok(&ctx, &set("restored-period", "schedules.watch", row)).await;
 }
+
+#[tokio::test]
+async fn new_operating_edits_reject_typos_and_impossible_partial_limits() {
+    let (_, ctx) = fixture();
+    ok(&ctx, &set("warnings", "rules.max_warnings", json!(1))).await;
+    ok(
+        &ctx,
+        &set("cadence", "bridge.usage_every_s.host-a", json!(600)),
+    )
+    .await;
+    for (id, key, value) in [
+        ("typo", "rules", json!({"max_warning": 2})),
+        ("nested-typo", "deploy.limits", json!({"health_second": 5})),
+        ("admission", "deploy.limits", json!({"pressure": 1})),
+        (
+            "recovery",
+            "deploy.limits",
+            json!({"helper_seconds":600,"missing_round_seconds":300}),
+        ),
+        ("renewal", "seat_claude.renew_before.host-a", json!(600)),
+    ] {
+        refuse(&ctx, &set(id, key, value)).await;
+    }
+    assert_eq!(current(&ctx).await["rules"]["max_warnings"], 1);
+    ok(
+        &ctx,
+        &set(
+            "renewal-fits",
+            "seat_claude.renew_before.host-a",
+            json!(1000),
+        ),
+    )
+    .await;
+}

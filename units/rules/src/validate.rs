@@ -447,7 +447,6 @@ pub fn typed(doc: &Value) -> Result<()> {
         schema::accepts("doc.rules.v2", doc),
         "invalid doc.rules.v2 value"
     );
-    crate::operating::check(doc)?;
     if let Some(v) = doc.get("fleet") {
         let fleet: Fleet = serde_json::from_value(v.clone()).context("invalid fleet")?;
         fleet.validate().map_err(anyhow::Error::msg)?;
@@ -480,7 +479,7 @@ pub fn typed(doc: &Value) -> Result<()> {
             "schedule name mismatch: schedules.{name}"
         );
         entry
-            .check_with_min_period(crate::operating::min_period(doc))
+            .check_with_min_period(crate::schedule::MIN_PERIOD)
             .map_err(|e| anyhow::anyhow!("{e}: schedules.{name}"))?;
     }
     let mut seen = BTreeSet::new();
@@ -617,6 +616,7 @@ async fn acting(
 pub async fn document(h: &dyn Hub, doc: &Value, old: &Value, event: &Value) -> Result<()> {
     ways::check(doc, old)?;
     typed(doc)?;
+    crate::operating::check(doc, old)?;
     figure_hosts("builder", doc, old)?;
     figure_hosts("roles", doc, old)?;
     changed_rows(doc, old)?;

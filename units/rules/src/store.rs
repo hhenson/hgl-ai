@@ -419,32 +419,42 @@ pub(crate) async fn apply_with_waiver_readers(
         fingerprint = format!("{:x}", Sha256::digest(serde_json::to_vec(&identity)?));
     }
     'attempt: for _ in 0..operating::attempts(h).await? {
-        let journal = h.doc_get(JOURNAL).await?;
-        if let Some(j) = &journal
-            && j.value.get("plan").is_some()
-        {
-            let plan: Plan = serde_json::from_value(j.value["plan"].clone())?;
-            if !plan.review_checked {
-                // A legacy plan may already have replaced RULES. Compare
-                // with its base, not today's bucket value or the claimed by.
-                ensure!(
-                    plan.document.get("review").is_none()
-                        && (plan.base.0 == 0 || at(h, plan.base.0).await?.get("review").is_none()),
-                    "pending review change lacks authorization evidence"
-                );
+        // Finishing an earlier operation makes progress without spending an attempt.
+        let journal = loop {
+            let journal = h.doc_get(JOURNAL).await?;
+            if let Some(j) = &journal
+                && j.value.get("plan").is_some()
+            {
+                let plan: Plan = serde_json::from_value(j.value["plan"].clone())?;
+                if !plan.review_checked {
+                    // A legacy plan may already have replaced RULES. Compare
+                    // with its base, not today's bucket value or the claimed by.
+                    ensure!(
+                        plan.document.get("review").is_none()
+                            && (plan.base.0 == 0
+                                || at(h, plan.base.0).await?.get("review").is_none()),
+                        "pending review change lacks authorization evidence"
+                    );
+                }
+                if plan.document.get("review").is_some() {
+                    validate::typed(&plan.document)?;
+                }
+                if finish(h, j.revision, plan, j.value["tail"].as_u64())
+                    .await?
+                    .is_none()
+                {
+                    continue 'attempt;
+                }
+                continue;
             }
-            if plan.document.get("review").is_some() {
-                validate::typed(&plan.document)?;
+            if let Some(j) = &journal
+                && let Some(outcome) = j.value.get("outcome")
+            {
+                settle(h, j.revision, outcome).await?;
+                continue;
             }
-            finish(h, j.revision, plan, j.value["tail"].as_u64()).await?;
-            continue;
-        }
-        if let Some(j) = &journal
-            && let Some(outcome) = j.value.get("outcome")
-        {
-            settle(h, j.revision, outcome).await?;
-            continue;
-        }
+            break journal;
+        };
         if let Input::Request(m) = input
             && let Some(saved) = h.doc_get(&receipt(&m.env.id)).await?
         {
