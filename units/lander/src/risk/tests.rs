@@ -30,6 +30,7 @@ impl At {
         let doc = example("asked-for-a-landing");
         let read = &doc["read"];
         Self {
+            gap: None,
             key: key("demo", 40).unwrap(),
             revision: Revision(1),
             issues: within(read, "acme/demo", 40).collect(),
@@ -656,5 +657,87 @@ async fn a_document_of_another_refresh_or_revision_is_no_proof() -> Result<()> {
     forge.doc_update(name, doc, revision).await?;
     assert!(find(Some(&good)).await.is_err());
     assert!(at.verify(&lander).await.is_err());
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_matching_requested_gaps_hold_a_train_member() -> Result<()> {
+    for outcome in ["same", "changed", "recovered", "refused"] {
+        let clock = ScriptedClock::at_epoch();
+        let hub = MemoryHub::new(Arc::new(Patient(clock.clone())));
+        hub.rights(&toml::from_str(include_str!(
+            "../../../../contracts/forge/hub.toml"
+        ))?);
+        let forge = hub.connect("forge");
+        let lander = hub.connect("lander");
+        let seen = Seen {
+            high: Issues::new(),
+            stay: Stay::Opened,
+            after: 0,
+        };
+        let read = Read {
+            events: &[],
+            issues: &all_issues(),
+            seen: &seen,
+        };
+        let answer = async {
+            let mut requests = forge.requests("forge").await?;
+            let mut revision = None;
+            for n in 1..=2 {
+                let delivery = requests.next().await.unwrap()?;
+                let m = delivery.message.clone().unwrap();
+                delivery.ack().await?;
+                if n == 2 && outcome == "refused" {
+                    forge
+                        .answer(&m, Reply::refused("unavailable").body(&m.env.id))
+                        .await?;
+                    break;
+                }
+                let mut doc = example("asked-for-a-landing");
+                if n == 1 || outcome != "recovered" {
+                    doc["read"]["complete"] = json!(false);
+                    let reason = if n == 2 && outcome == "changed" {
+                        "cut"
+                    } else {
+                        "a label was seen here, and the history does not account for it"
+                    };
+                    doc["read"]["subjects"][0]["transitions"] =
+                        json!({"state":"unknown","reason":reason});
+                    doc["seen"] = json!({"whole":true,"labels":[
+                        {"full_repo":"acme/demo","number":40,"label":"tier-2","from":243260}
+                    ]});
+                }
+                let id = format!("rf-002{n}");
+                doc["read"]["refresh"]["id"] = json!(id);
+                doc["read"]["refresh"]["asks"] = json!([m.env.id]);
+                let name = "doc.forge.risk.demo.40";
+                let rev = match revision {
+                    None => forge.doc_create(name, doc).await?,
+                    Some(old) => forge.doc_update(name, doc, old).await?,
+                };
+                revision = Some(rev);
+                let reply = Reply::value(json!({"revision":rev.0,"refresh":id}));
+                forge.answer(&m, reply.body(&m.env.id)).await?;
+            }
+            std::future::pending::<Result<_>>().await
+        };
+        let until = clock.now() + chrono::Duration::seconds(30);
+        let proof = train_proof(&lander, target(), "acme/demo", &read, until);
+        let result = tokio::select! { found = proof => found, never = answer => never? };
+        if outcome == "recovered" {
+            assert_eq!(result?.refresh, "rf-0022");
+        } else {
+            let error = result.err().context("incomplete proof accepted")?;
+            assert_eq!(error.is::<Persistent>(), outcome == "same", "{error:#}");
+            if outcome == "same" {
+                assert!(error.to_string().contains("PR #40"));
+                assert!(error.to_string().contains("tier-2"));
+            } else if outcome == "changed" {
+                assert!(error.to_string().contains("still changing"));
+            } else {
+                assert!(error.to_string().contains("unavailable"));
+            }
+        }
+    }
     Ok(())
 }
