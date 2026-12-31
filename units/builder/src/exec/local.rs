@@ -1088,6 +1088,14 @@ impl Local {
             .extend(holds);
         Ok(staged)
     }
+
+    /// Give up what [`Self::plain_sources`] claimed for `ws`. The next claim removes it.
+    fn release_sources(&self, ws: &Workspace) {
+        self.source_holds
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(build, _)| *build != ws.build);
+    }
 }
 
 fn paths(roots: &[PathBuf]) -> Vec<&Path> {
@@ -1410,6 +1418,7 @@ impl Local {
     /// checkout or a removal, until the lock is dropped.
     pub(super) fn lock_clone(&self, clone: &str) -> Result<crate::lock::FileLock, HostError> {
         // A file beside the clone: across processes (a builder and `build shell`).
+        let _idle = crate::service::suspend_budget();
         crate::lock::FileLock::lock(Path::new(&format!("{clone}.lock")))
             .map_err(|e| HostError::Failed(format!("locking {clone}: {e}")))
     }
@@ -1755,7 +1764,11 @@ impl Executor for Local {
         cancel: &Cancel,
         waiting: &mut dyn FnMut(Option<crate::build::AdmissionWait>),
     ) -> Result<Option<(String, String)>, String> {
-        hgraph_sdk::ensure(self, ws, recipe, opts, compiler, cancel, waiting)
+        let sdk = hgraph_sdk::ensure(self, ws, recipe, opts, compiler, cancel, waiting);
+        // The SDK is complete and no step has a source yet. A step's copy of a source that
+        // the SDK used gets the path that it has in a build without this (hgl-ai#7522).
+        self.release_sources(ws);
+        sdk
     }
 
     fn has_tool(&self, tool: &str) -> Result<bool, HostError> {
@@ -2260,10 +2273,7 @@ cargo fetch --offline --locked --target "$host""#;
     }
 
     fn cleanup(&self, ws: &Workspace) -> Result<(), HostError> {
-        self.source_holds
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|(build, _)| *build != ws.build);
+        self.release_sources(ws);
         if ws.slot
             && ws.clone.is_none()
             && self.generation().is_some()
