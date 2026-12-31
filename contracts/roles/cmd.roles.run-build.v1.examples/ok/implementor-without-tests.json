@@ -3,10 +3,9 @@
   "exit": 0,
   "result": {
     "unit": "demo",
-    "platform": null,
-    "tests": [],
-    "times": null,
-    "custom": false,
+    "platform": "linux",
+    "arch": "x86_64",
+    "steps": ["fmt", "compile"],
     "deferred": true
   }
 }

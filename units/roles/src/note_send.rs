@@ -384,8 +384,8 @@ pub struct Outbox {
     pub ready: Option<(Choice, Said)>,
     /// How a test writer's turn ends.
     pub tests: Option<crate::test_writer::End>,
-    /// The build that a debugger's turn ends with.
-    pub build: Option<crate::debug::Wanted>,
+    /// The build that an implementor's or a debugger's turn ends with.
+    pub build: Option<crate::run_build::Wanted>,
     /// The threads that a woken deputy found for the subject of its event.
     pub found: std::collections::BTreeSet<String>,
     /// Every thread that its searches returned.
@@ -474,6 +474,7 @@ impl TurnHandler<'_> {
         let waiting = crate::ask::waiting(self.job, &out, self.kept);
         ensure!(waiting.is_empty(), crate::ask::refusal(&waiting));
         ensure!(out.ready.is_none(), "already requested Ready");
+        ensure!(out.build.is_none(), crate::run_build::ONE_END);
         let headline = headline(d.headline.as_deref())?;
         let choice = Choice::new(d.unit.clone(), d.platform.clone())?;
         let build = if self.job.ready_on_push() {
