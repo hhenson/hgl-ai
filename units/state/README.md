@@ -272,11 +272,29 @@ still say that State sets this start aside. Correct both, then remove this note.
 State saves its picture after each 1,000 events, and after a full read
 (hgl-ai#4400). A start takes the saved picture and folds the index entries after
 it. It lists the names of all entries, without their values, to see that none
-before was added. `doc.state.picture.head` names the parts, which are under
+before was added. `doc.state.picture.head.<fold>` names the parts, which are under
 `doc.state.picture.<digest>`. They are private, and a copy: without them only
 time is lost. The saved picture is far smaller than the index, but it grows with
 the history too: it keeps the ID and place of every event, and what is known of
 each note. A start loads all of it, and the names of all entries.
+
+Each fold has its own saved picture (hgl-ai#7282). The fold is the digest of what
+decides how a build folds: its fold sources, the schemas and the kit's `hub`,
+`hub/seat`, `clock` and `way`. A build reads and writes the picture of its own fold
+alone. A save keeps that one and, of the others, the one that reaches furthest, and
+removes the rest. So a way back to the build before resumes that build's picture and
+folds what came since. A fold that has no picture reads everything. A part that both
+pictures name stays until neither does. A `skip`, an `unskip`, an event given again by
+one, and a `rebuild` end the pictures of every fold: each begins an `epoch` in the
+writer's document, `doc.state.event.writer`, and a picture holds only in the epoch in
+which it was saved. A build that knows no epoch drops it, which ends them too.
+
+Two folds can write a document otherwise. So the picture also has a digest of each
+document as its fold left it. Where another build wrote last, a start compares every
+document with that, which reads the documents and not the index. One that differs is
+written again if the picture or a later event gives it, and otherwise state reads
+everything. So a way back reads the history only where the other build left such a
+document. The comparison is due until a picture is saved after it.
 
 A new pull request can have events before the one that names its task: the forge
 states its reviews before its opening. That late link decides who owned those
@@ -290,9 +308,10 @@ the same way if it is from before those events.
 
 A full read of the index takes minutes. State does one when
 
-- the build folds otherwise: the digest of its fold sources, of the schemas and
-  of the kit's `hub`, `hub/seat`, `clock` and `way` is not that of the saved picture. So a
-  roll that changes the fold still reads everything, and mends old rows by that;
+- its fold has no saved picture: a roll that changes the fold still reads
+  everything the first time, and mends old rows by that;
+- another build wrote last, and left a document that differs and that neither the
+  saved picture nor a later event gives;
 - a `skip`, an `unskip` or an event at an earlier place changes what earlier
   events mean;
 - a late link names the task of a pull request whose first events are before
@@ -302,10 +321,8 @@ A full read of the index takes minutes. State does one when
   has not read everything since its start: the old task can have documents
   that only a full read finds;
 - a turn, a decision or a notice after a late link contradicts the notes known;
-- no saved picture fits: there is none yet, a part of it is missing, or the index
-  has another event in what it covers;
-- a build from before the saved picture ran in between, such as after a roll
-  back. It claims the writer without naming its fold;
+- the saved picture does not fit: a part of it is missing, or the index has
+  another event in what it covers;
 - a `rebuild` was asked for: it reads everything, and so does the next event, or
   start, which corrects every document. This is how to ask for a full read.
 

@@ -656,7 +656,10 @@ impl<'a> Unit<'a> {
     fn selection(&self) -> Result<(String, Selection)> {
         ensure!(self.profile.paired, "not a service");
         let text = text(&self.state.join("slot"))?.trim_end().to_owned();
-        let selection = Selection::parse(&text).context("bad selection")?;
+        // `fail` is a word of the Windows pair alone.
+        let selection = Selection::parse(&text)
+            .filter(|selection| !matches!(selection, Selection::Failed(_)))
+            .context("bad selection")?;
         Ok((text, selection))
     }
 
@@ -752,7 +755,7 @@ impl<'a> Unit<'a> {
             // the switch. The new slot starts again below, from the version put back.
             Selection::Switching(incoming) => incoming,
             Selection::Active(slot) => slot,
-            Selection::Legacy => bail!("bad selection"),
+            Selection::Legacy | Selection::Failed(_) => bail!("bad selection"),
         };
         let other = slot.other();
         let slots = [slot, other];
