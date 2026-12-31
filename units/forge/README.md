@@ -60,7 +60,8 @@ answer_wait_s = 300   # how long `hgl-ai forge override` waits for the answer
 | --- | --- |
 | A webhook was lost, or an unknown count of threads | `read REPO N` |
 | A Ready that waits for the forge, its history, a row or a file of another version | Mend what the health check `ready-*` names, or `skip` its ID. The task's next Ready goes on |
-| A Ready whose reason names a commit with no recorded push | None confirms the head yet (#4545). If the forge shows the push, the Ready goes on by itself, unless live reads saw the head move more than once without its pushes: then it also waits for the webhook of a push. `skip` drops it, and the task's next Ready meets the same hole |
+| A Ready whose reason names a commit with no recorded push | None confirms the head yet (#4545). If the forge shows the push within `unproved_s`, the Ready goes on by itself. Else it is refused, and the task's next Ready meets the same hole |
+| A Ready whose head the histories do not prove | The next webhook or read can prove it. Else its worker and the operator are told after `unproved_s` what helps, mostly a distinct commit |
 | A refused Ready | A new Ready, once what the refusal names is right |
 | The creation of a pull request whose answer was lost | None is needed: it is looked for, and sent again after `settle_s` of `[forge.write]` |
 | The task's pull request is closed | Open it again on the forge, then a new Ready |
@@ -116,6 +117,7 @@ paths = ["kit/"]
 [forge.refused]
 shown = 5     # so many tasks with a refused Ready are kept for the health check
 quoted = 300  # so many characters of a quoted name or list stand in a refusal
+unproved_s = 300  # a Ready whose head the forge does not prove for so long is refused
 
 [forge.comparison]
 max_boundary = 64        # most merge base candidates in base..head
@@ -178,21 +180,23 @@ refused too. If the hub or the record cannot be read, nothing is refused: the Re
 waits. A record without its `repo`, `issue` or `bindings`, or of another task, counts
 as one that cannot be read.
 
-Each refused Ready is published as `evt.forge.refused.v1` before it is settled, from
-the direct path and from the queue. `to` is `worker` for the causes `outside` and
-`moved` for an empty `comparison` and for closing-line refusals, and `operator` for the rest. The refusal is
-saved first, in `doc.forge.refused.<id>`: the Ready stays refused after a stop, also
-if what was wrong is right by then, and has one event. So the way on is a new Ready.
-If the hub does not take the event, the Ready is tried again. These are in the log
-and in health only:
+Each refused Ready is published as `evt.forge.refused.v1` before it is settled, from the direct path and from the queue.
+`to` is `worker` for the causes `outside` and `moved`, for an empty `comparison` and for closing-line refusals, and `operator` for the rest.
+A refusal has one event, but for a head that stays unproved it has two: first `operator`, then `worker`.
+Each goes out for each such Ready. The coordinator gives the `worker` one to the controller too if no worker is bound or the worker has had that cause at that head, so the controller can then have two notes (hgl-ai#7358).
+The refusal is saved first, in `doc.forge.refused.<id>`: the Ready stays refused after a stop, also if what was wrong is right by then, and no event is published twice.
+So the way on is a new Ready.
+If the hub does not take each event, the Ready is tried again, and only what is missing is published.
+These are in the log and in health only:
 
 - a Ready with no readable task or head: there is nothing to publish under;
 - a message that is no valid `evt.roles.ready.v1`, or whose id is another Ready's:
   the contract has no cause for it;
-- a refused unskip: the operator has the answer. Once the hub has the event of the
+- a refused unskip: the operator has the answer. Once the hub has an event of the
   first refusal, each unskip gets the same answer, and only a new Ready helps. An
   unskip asks the hub for it if the adaptor has not saved that it is there. Until
   then an unskip is checked afresh.
+  Where the hub has only the first of two events, the unskip publishes the other, also if the settings have changed since.
 
 **A task that was opened again** starts its claim anew at the first create of the later
 life, on a new branch or the same one, with a new marker. The claim goes by the `life` of
@@ -381,7 +385,7 @@ Forgejo leaves out of the feed, without an error, the rows of an account whose
 activity the adaptor's user may not see: one that is `private` or hides its
 activity (#3657). If the feed has no push of the branch, back to the start of its task,
 the Ready waits and its reason says this. Set the account to `limited`, or let it
-show its activity. The Ready then goes on by itself. `install landing` names such
+show its activity. The Ready then goes on by itself, unless it was refused after `unproved_s`. `install landing` names such
 accounts beforehand.
 
 For a lost reply or another changed head, the adaptor uses branch
@@ -400,11 +404,10 @@ A PR snapshot that disagrees with the ref waits for retry. A known head
 can explain a lagging index, but a newer PR revision at that same head
 can indicate a return. The adaptor saves the latest disagreeing revision
 across restarts. A revision at the prior head before the first verified
-push can reflect an edit. When the revision and push share a second,
-an earlier title row cannot identify which visit the snapshot saw.
-The tied push stays ineligible. A verified push to a distinct head in
-a later second can resolve the tie when the timeline orders the title
-edit before the push. Otherwise the histories must show the return.
+push can reflect an edit. One that is not older than that push can be
+a return that both histories still lack, or only a late index.
+A push to another head in a later second shows the histories past that time, so it settles this at once.
+Otherwise a distinct commit does.
 
 For an older cursor, the adaptor recovers the published head
 from its opening event or a matching snapshot digest and stores it
@@ -417,9 +420,37 @@ A published head change raises the minimum update count by at least one
 and records any moves missing from the timeline. Only updates through
 the observed head count toward its position. A later update in the feed
 belongs to a subsequent head. If consecutive live changes outrun both
-histories, Ready waits for a signed synchronization. Its timeline ID
-must be the latest across all authors, and both histories must cover
+histories, Ready waits for a signed synchronization.
+Its timeline ID must be the latest across all authors, and both histories must cover
 the observed visits in order before Ready supplies the comparison.
+
+**A lost webhook** (hgl-ai#7278).
+A webhook of a push that is answered 502 or 503 is kept in memory and tried again for `unproved_s`.
+Each is kept until it is taken itself or its time is over, since webhooks do not come in the order of their pushes.
+Forgejo does not send it again by itself, and its delivery page shows the first answer.
+A common cause of the 502 is a PR that is not at its branch's tip yet; the log says so.
+Where no webhook comes, the Ready goes on only if the histories prove the head by themselves.
+Time alone proves nothing: both histories can be behind a return to an earlier head.
+
+A Ready whose head stays unproved for `unproved_s` is refused once, with the cause `comparison`.
+The time counts from the first attempt that found it so, also across restarts and other reasons: `doc.forge.unproved.*` has it, one for each task.
+Time in which no attempt comes as far as the proof does not count, so a forge that is away as a whole refuses no Ready.
+Another Ready of the same head that was sent before the refusal was told has waited as long, and is refused at once too.
+One that is sent after it begins anew.
+The worker and the operator are both told, with the reason and what helps: mostly a distinct commit and a new Ready.
+Where the feed lacks a push or shows none of the branch, another commit does not help, and the line says so.
+A PR that the forge still shows at another head than its branch counts as unproved too, and the line names both heads.
+The same holds where only the reads of the histories fail.
+A row that is not readable and timeline rows out of order are such failures: each later read has them too.
+
+**A push with no timeline row** (hgl-ai#7278).
+Forgejo can record a push in the activity feed and never write its row in the timeline.
+The feed names each update with both of its heads, so it alone gives the order.
+The Ready goes on without the row if the last activity and the last row are both of the live head, and the branch was at that head only once.
+The other rows must fit the updates in order.
+The push without a row has no event of its own: the event of the next push covers it, and the update count includes it.
+Where that push is the live head itself, the next one settles it.
+The first push after a reopen must also fit an update after that reopen in the feed.
 
 The adaptor saves the first live move before checking the histories
 or normalizing a signed hook. If the read fails, a retry can still
@@ -430,11 +461,9 @@ on an earlier visit to that SHA. During a gap, a return to the preceding
 head or any repeated head stays deferred even if the feeds catch up.
 To resume, push a distinct commit. Both histories must cover the pending
 moves in order and show exactly one update to that head since the saved
-timeline position. When `needs_sync` is set, the adaptor must also
-process that commit's signed `pull_request` synchronization webhook.
-Redeliver it if necessary. Ready for that commit remains deferred until
-the sync succeeds, even with both histories complete. Send or retry
-Ready to supply the comparison. The verified sync survives restart
+timeline position. When `needs_sync` is set, the adaptor also needs
+that commit's signed `pull_request` synchronization webhook.
+Send or retry Ready to supply the comparison. The verified sync survives restart
 and later pushes can revisit earlier SHAs normally.
 The snapshot uses the same ordered batch and recovery as an explicit read.
 Only this verified snapshot supplies the association.

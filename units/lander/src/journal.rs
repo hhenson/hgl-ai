@@ -196,7 +196,45 @@ impl TrainGate {
 
     pub(crate) fn restart(&mut self) {
         self.search = None;
+        self.sent = None;
         self.restart = Some(hub::new_id());
+    }
+
+    /// Take over the probe of `old`, which members left, if it is also the next step of this
+    /// group: the search goes on where all up to its red tip are here, and where this group is
+    /// the probe's own prefix, its work is a part of the whole gate. `current`: the evidence of
+    /// that search still holds.
+    pub(crate) fn take_probe(
+        &mut self,
+        old: &TrainGate,
+        jobs: &TrainJobs,
+        current: bool,
+    ) -> Result<bool> {
+        let Some(search) = &old.search else {
+            return Ok(false);
+        };
+        let begins = |n: usize| self.members.get(..n) == Some(&old.members[..n]);
+        let goes_on = current && begins(search.bad);
+        let width = old.width();
+        let whole = self.members.len() == width && begins(width) && !jobs.is_empty();
+        if self.platforms != old.platforms || !(goes_on || whole) {
+            return Ok(false);
+        }
+        self.search = goes_on.then(|| search.clone());
+        self.restart.clone_from(&old.restart);
+        self.sent = Some(SentAs {
+            request: old.request()?,
+            after: old.after(),
+        });
+        Ok(true)
+    }
+
+    /// Whether the jobs of `old` are those of this gate too.
+    pub(crate) fn keeps_work_of(&self, old: Option<&TrainGate>) -> Result<bool> {
+        let (Some(sent), Some(old)) = (&self.sent, old) else {
+            return Ok(false);
+        };
+        Ok(sent.request == old.request()? && self.tip() == old.tip())
     }
 
     /// How many members the gate of now has. Any member can be at fault, as checks read the
@@ -216,6 +254,9 @@ impl TrainGate {
     }
 
     pub(crate) fn after(&self) -> u64 {
+        if let Some(sent) = &self.sent {
+            return sent.after;
+        }
         self.members
             .iter()
             .map(|m| m.after)
@@ -240,6 +281,9 @@ impl TrainGate {
     // The stable request includes *all* visits, merges and platforms.
     pub(crate) fn request(&self) -> Result<String> {
         use sha2::{Digest, Sha256};
+        if let Some(sent) = &self.sent {
+            return Ok(sent.request.clone());
+        }
         Ok(format!(
             "train-{:x}",
             Sha256::digest(serde_json::to_vec(self)?)
@@ -893,6 +937,15 @@ impl Kept {
         self.train_refusals = 0;
         self.train_jobs.clear();
         self.train_answers.clear();
+    }
+
+    /// The same work goes on for fewer members, so its cost stays with this gate.
+    fn carry_gate(&mut self, gate: TrainGate) {
+        if let Some(red) = &mut self.train_red {
+            red.go_on(&gate, &self.queue);
+        }
+        self.review_wait.since = None;
+        self.train_gate = Some(gate);
     }
 
     /// The extra builds before the gate of now, and whether all of its own are. Those of a
