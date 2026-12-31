@@ -52,7 +52,7 @@ impl Drop for Return {
 
 /// Run `work`, which gives something back, in a task of its own. Without a runtime, as
 /// where the process ends, it does not run.
-pub(super) fn begin(work: impl Future<Output = ()> + Send + 'static) {
+pub(crate) fn begin(work: impl Future<Output = ()> + Send + 'static) {
     let Ok(rt) = tokio::runtime::Handle::try_current() else {
         return;
     };

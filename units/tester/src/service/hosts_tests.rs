@@ -5,6 +5,7 @@ use crate::{config::Peer, examples::Examples};
 use hgl_ai_kit::{State, testing::player::Player};
 
 mod kept;
+mod merged;
 mod placed;
 
 const OLD: &str = "20261218-172240-4b5c6d";
