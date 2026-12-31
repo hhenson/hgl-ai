@@ -486,6 +486,8 @@ work, write landing state or issue evidence.
 * Include each repository whose compile ahead entry or group proof changes
   on the wire, including removal. Resolve each setting independently as in
   `doc.rules.v2` (#7605). Absence inherits. Explicit `off` and `full` override.
+  On each side use that side's effective group proof to decide whether
+  compile ahead requires a test executable producer.
 * For a flow change also include every repository with effective `compile`
   on either side, including service defaults outside the train list.
   Use the union of `when.repo` globs of all rows with `steps.land`.
@@ -523,9 +525,16 @@ unavailable. For edits requiring an answer under `doc.rules.v2`, refuse
 introduced faults and unavailable comparisons. Report existing faults
 as warnings. If Rules cannot establish the flow coverage or the explicit
 `full` exemption from the two documents, require an answer.
-An unrelated unavailable check cannot block recovery. Explicit `off`,
-`full`, `batch`, `review_wait` and `write_scoped` edits alone need no answer.
-For a mixed edit still check every possible activation.
+
+When a changed `group_proof.REPO` becomes explicit `full`, ask unless the
+proposed document explicitly sets `compile_ahead.REPO` to `off`. Refuse
+this switch only for a fault listed in `introduced`, as in `full-ahead.json`.
+Give the repository and reason and say to set `lander.compile_ahead.REPO`
+to `off` first. Otherwise, with no answer, a refusal or an unavailable check, write
+`full` with a warning that compile ahead was not checked for that repository.
+Existing faults only warn. Explicit `off`, `batch`, `review_wait` and
+`write_scoped` alone need no check. In a mixed edit, other changes that
+require an answer still require one.
 
 Deploy the contracts, hub rights and responder before enabling the
 validating writer (#7597). Disable that writer first on rollback.
