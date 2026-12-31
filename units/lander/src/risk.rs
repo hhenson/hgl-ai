@@ -13,6 +13,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{About, Answer, Draft, Hub, Message, Reply, Revision, State, Time, hub};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -29,7 +30,7 @@ pub(crate) fn short(repo: &str) -> String {
 }
 
 /// The stay at the head: since the pull request was opened, or since a push.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Stay {
     Opened,
     Push(u64),
@@ -84,7 +85,7 @@ pub(crate) async fn ask(hub: &dyn Hub, t: Target<'_>, stay: Stay, until: Time) -
 
 /// Give a quiet held PR another read. This request supplies no dispatch
 /// proof. Formation judges the new document against its own event history.
-pub(crate) async fn recheck(hub: &dyn Hub, t: Target<'_>, until: Time) -> Result<bool> {
+pub(crate) async fn recheck(hub: &dyn Hub, t: Target<'_>, stay: Stay, until: Time) -> Result<bool> {
     let Some(doc) = hub.doc_get(&key(t.repo, t.pr)?).await? else {
         return Ok(false);
     };
@@ -92,11 +93,8 @@ pub(crate) async fn recheck(hub: &dyn Hub, t: Target<'_>, until: Time) -> Result
     if doc.value["state"] != "read" || read["head"] != t.head || read["complete"] != false {
         return Ok(false);
     }
-    let stay = match read["visit"]["by"].as_str() {
-        Some("opened") => Stay::Opened,
-        Some("push") => Stay::Push(read["visit"]["push"].as_u64().context("missing push")?),
-        _ => return Ok(false),
-    };
+    // A failed timeline read can leave the current visit unknown. Ask
+    // about the stay validated by both reads that established the hold.
     ask(hub, t, stay, until).await?;
     Ok(true)
 }
@@ -291,12 +289,15 @@ fn gap(doc: &Value) -> Option<Gap> {
     Some(gaps)
 }
 
-#[derive(Debug)]
-pub(crate) struct Persistent(pub String);
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Persistent {
+    pub stay: Stay,
+    pub reason: String,
+}
 
 impl std::fmt::Display for Persistent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.reason)
     }
 }
 
@@ -340,10 +341,14 @@ pub(crate) async fn train_proof(
     } else {
         format!(" ({names})")
     };
-    Err(Persistent(format!(
+    let reason = format!(
         "PR #{} needs a complete risk read. {repo}#{number}{names} after two refreshes: {reason}",
         t.pr
-    ))
+    );
+    Err(Persistent {
+        stay: read.seen.stay,
+        reason,
+    }
     .into())
 }
 

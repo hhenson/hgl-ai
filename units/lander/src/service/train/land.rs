@@ -100,7 +100,8 @@ impl Lander {
             } else {
                 match proving.train(&gate).await {
                     Ok(proof) => proof,
-                    Err(e) if e.is::<risk::Persistent>() => {
+                    Err(e) => {
+                        let hold = e.downcast::<risk::Persistent>()?;
                         let mut slot = r.slot.lock().await;
                         ensure!(slot.fenced, "lost train fence");
                         let journal = self.journal(&mut slot, repo, &s.figures).await?;
@@ -111,14 +112,13 @@ impl Lander {
                             "train changed during risk refresh"
                         );
                         let mut wait = journal.review_wait().clone();
-                        wait.hold_risk(&c.ask.request, e.to_string());
+                        wait.hold_risk(&c.ask.request, hold);
                         journal
                             .save_train(journal.train().to_vec(), active, wait)
                             .await?;
                         // The caller schedules another formation after a passed gate.
                         return Ok(());
                     }
-                    Err(e) => return Err(e),
                 }
             };
             checks.push(MemberCheck {

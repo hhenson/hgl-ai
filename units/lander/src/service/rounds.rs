@@ -90,7 +90,7 @@ impl Lander {
         }
     }
 
-    /// One held root per retry interval, in rotation. Neither the slot
+    /// Wait one retry interval after each attempt, rotating held roots. Neither the slot
     /// nor the landing loop waits for Forge. A restart reads the journal.
     pub(super) async fn recheck_risk(&self, repo: &Repo) {
         let mut last = String::new();
@@ -100,7 +100,7 @@ impl Lander {
                 .clock()
                 .until(self.now() + seconds(figures.retry_seconds))
                 .await;
-            let (ask, until) = {
+            let (ask, stay, until) = {
                 let slot = repo.slot.lock().await;
                 let Some(journal) = slot.journal.as_ref() else {
                     continue;
@@ -116,6 +116,7 @@ impl Lander {
                 };
                 (
                     ask.clone(),
+                    held[&ask.request].stay,
                     journal
                         .until()
                         .min(self.now() + seconds(figures.risk_seconds)),
@@ -129,7 +130,7 @@ impl Lander {
                 issue: ask.task(),
                 main: "",
             };
-            match risk::recheck(self.hub.as_ref(), target, until).await {
+            match risk::recheck(self.hub.as_ref(), target, stay, until).await {
                 Ok(true) => repo.news.send_modify(|n| *n += 1),
                 Ok(false) => {}
                 Err(e) => {

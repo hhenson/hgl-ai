@@ -127,9 +127,11 @@ document shows its removal by the owner of the pull request's repository.
   `risk_seconds` window within the lease. Two reads with the same gap
   keep the member and its dependants queued while the rest get a new gate.
   Line 9 names the PR and remembered labels, including those of unknown order.
-  Every `retry_seconds` the lander revisits one held root in rotation, even
-  without an event. A complete read clears the risk hold. Dispatch still
-  asks for fresh evidence.
+  The lander revisits held roots in rotation, even without an event.
+  It waits `retry_seconds` after each attempt before trying the next root.
+  If a retry cannot determine the visit, the next request still names the
+  stay saved with the hold. A complete read clears the risk hold. Dispatch
+  still asks for fresh evidence.
 - A label in the document's own memory (`seen`) is not cleared, also not by
   the owner's removal, which can be older than the sighting. Where the memory
   is not whole, any label may have been seen: only a removal by the owner with

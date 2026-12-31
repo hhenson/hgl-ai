@@ -133,16 +133,16 @@ impl ReviewWait {
         });
     }
 
-    pub(in crate::service) fn hold_risk(&mut self, request: &str, why: String) {
+    pub(in crate::service) fn hold_risk(&mut self, request: &str, hold: risk::Persistent) {
         self.hold_before_gate(request);
-        self.risk.insert(request.to_owned(), why);
+        self.risk.insert(request.to_owned(), hold);
     }
 
     pub(super) fn risk_reason(&self, request: &str) -> Option<&str> {
         self.excluded
             .get(request)?
             .iter()
-            .find_map(|id| self.risk.get(id).map(String::as_str))
+            .find_map(|id| self.risk.get(id).map(|hold| hold.reason.as_str()))
     }
 
     pub(in crate::service) fn reconsider(&mut self, request: &str, complete: bool, eligible: bool) {
@@ -273,8 +273,15 @@ mod tests {
             .map(|(pr, unit)| formation::tests::member(pr, unit).0)
             .collect();
         let mut wait = ReviewWait::default();
-        wait.hold_risk("ask-2", "PR #2 needs a complete risk read".into());
+        wait.hold_risk(
+            "ask-2",
+            risk::Persistent {
+                stay: risk::Stay::Push(42),
+                reason: "PR #2 needs a complete risk read".into(),
+            },
+        );
         let mut wait: ReviewWait = serde_json::from_value(json!(wait))?;
+        assert_eq!(wait.risk["ask-2"].stay, risk::Stay::Push(42));
         let queued = asks.iter().collect::<Vec<_>>();
         extend(&mut wait, &queued, &gate.members, &[], async |a, b| {
             Ok(a == asks[3].head && b == asks[5].head)

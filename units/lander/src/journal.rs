@@ -35,7 +35,7 @@ pub(crate) struct ReviewWait {
     pub since: Option<Time>,
     /// Requested reads agreed on a gap. Ordinary review success cannot clear it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub risk: BTreeMap<String, String>,
+    pub risk: BTreeMap<String, crate::risk::Persistent>,
     pub excluded: BTreeMap<String, BTreeSet<String>>,
     /// Roots held before testing. Older records contain only the exclusion
     /// map, so keep their original review requirement on replay.
