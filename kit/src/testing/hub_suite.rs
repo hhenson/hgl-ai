@@ -2791,6 +2791,18 @@ pub async fn keeps_documents_at_revisions(f: &dyn Fixture) {
         hub.doc_get_at(name, Revision(r2.0 + 99)).await.unwrap(),
         None
     );
+    // Other keys do not consume this key's history. Only its sixth put evicts r1.
+    let mut last = r2;
+    for n in 3..=5 {
+        last = hub.doc_update(name, json!(n), last).await.unwrap();
+    }
+    assert_eq!(hub.doc_get_at(name, r1).await.unwrap(), Some(then));
+    hub.doc_update(name, json!(6), last).await.unwrap();
+    assert_eq!(hub.doc_get_at(name, r1).await.unwrap(), None);
+    assert_eq!(
+        hub.doc_get_at(name, r2).await.unwrap().unwrap().revision,
+        r2
+    );
 }
 
 pub async fn watches_a_document(f: &dyn Fixture) {
