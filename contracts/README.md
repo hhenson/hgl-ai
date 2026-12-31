@@ -590,19 +590,30 @@ need the controller's account, so it moves the controller too. A move never writ
 `doc.rules`.
 
 **Room.** A place has room by what `doc.coordinator.accounts` is decided by: the login is
-signed in, no hold or reservation bars it, a limit of workers has space, and no window is
-at its stop or spent. The role's own place in a limit does not count against it. A reading
-that is missing or too old (`unread`) is no room to go to, and no reason to leave. A hold
-on the seat itself moves nothing: the role waits as today.
+signed in, no hold on the account or its host and no reservation bars it, a limit of
+workers has space, and no window is at its stop or spent. The role's own place in a limit
+does not count against it. A reading that is missing or too old (`unread`) is no room to
+go to, and no reason to leave.
+
+**Holds.** `dispatch_hold` says whom a hold stops, as today. For room only two count, and
+only where they stop this role: a hold on the account, and one on its host. A hold on a
+host in v2's form (`host` without `covers`) spares the controller, so it takes no room
+from it, and one that lists `seats` is a hold on those seats. A restart hold never counts.
+A hold on the fleet, the role, the seat or a task does not count either. What does not
+count moves nothing and is no wait of the document: no event and no note.
 
 **When it leaves.** What is left of a window is a share of its stop (`standing`). With
-`leave_pct` or less left the role leaves, if another place has more than that. If none
-has, it serves on up to the stop. It leaves at once where the place has no room. It goes
-to the first place in the list with more than `leave_pct` left in every window.
+`leave_pct` or less left in a window the role leaves its place, for the first in the list
+that has room and more than that left in every window. If there is none, it serves on up
+to the stop. Where its place has no room it leaves at once, for the same one, and if there
+is none, for the first place with room, however little is left there. It waits only where
+no place has room.
 
 **When it goes back.** Once an earlier place has room and at least `return_pct` left in
 every window, the first such. Between the margins nothing moves, so it does not swing. A
-place that the controller asked for is kept until the role leaves it by rule.
+place that the controller asked for is kept until the role leaves it by rule. That is so
+too where the role was there already: `asked` in the document records it. An ask for a
+place with no room, or with `leave_pct` or less left in a window, is refused.
 
 **Between turns.** The document names the place of the next turn. A turn that runs ends
 where it started, and no bridge starts another before that end is on record. A note is
@@ -615,21 +626,32 @@ starts from its bundle, at the level that the adaptor accepts. Another effort al
 handover.
 
 **A pin** holds the role at one place of its list, with room or without. Rules and the
-controller's asks do not move it. It ends by `release-seat`, or when the row loses the
-place, and then the rule chooses again.
+controller's asks do not move it, but it follows the account to another host. It ends by
+`release-seat`, or when the row loses the place, and then the rule chooses again.
 
 **No place has room.** The role waits and says so once, with the place that has room first
-and its time where one is known. It goes to the first place that gets room.
+and its time where one is known. Once a place gets room it goes there. If that is where
+it was, it serves again with no move, and the document keeps that wait in `waited` until
+the next move or wait.
 
-**The row changes.** If it still has the place that serves, nothing moves by that alone.
-If not, the role goes to the first place with room (`rules`).
+**The rules change.** A place is named by its account and model. If the row no longer has
+the one that serves, the role leaves it as one without room (`rules`), and if no place has
+room it goes to the first of the list and waits there. If the row still has it, the
+coordinator writes the copy in the document again where it differs:
+
+- Another effort: the same `number` and no event. It holds from the next turn.
+- Another host of the account: a move to the same account and model with the next `number`
+  and the cause `rules`, since another bridge takes over. A pin or an ask stays.
 
 **Order.** The coordinator writes the document, then publishes the event, then sends the
-note. All are made from the document, so a restart repeats them under the same ids.
+note. Both are made from the document, and it is not written anew before they are on the
+hub. So after a restart the coordinator publishes what is missing, under the same ids.
 
 The examples follow one architect with three places: `standing-second-provider` in
 `doc.rules.v2`, then `moved-same-provider`, `moved-second-provider`, `all-full` and `back`
-in the document and the event. `pinned` and `asked` start from its first place.
+in the document and the event. `room-again` is the other end of `all-full`. `pinned`,
+`asked` and `host-changed` start from its first place. In `least-left` only that one has
+room, with less than the margin.
 
 **Rollout.** A reader that knows neither `then` nor the document stays at the row's own
 account. Before a row gets a `then`, the rules unit must check it, the bridges must read

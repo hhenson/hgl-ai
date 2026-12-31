@@ -18,5 +18,10 @@
     "effort": "high",
     "host": "host-a"
   },
-  "request": "req-move-0001"
+  "request": "req-move-0001",
+  "asked": {
+    "request": "req-move-0001",
+    "at": "20261231T100000Z",
+    "reason": "keep claude-a for the review of today"
+  }
 }

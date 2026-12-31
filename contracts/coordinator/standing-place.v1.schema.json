@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "standing-place.v1 (hgl-ai#7215): one place of a standing role as the coordinator took it from the role's row in doc.rules `seat`: the row's own account, model and effort, or an entry of its `then`. A part, not a message: an example is the value. It is a copy, so it stays readable when the row changes. Used by doc.coordinator.place and evt.coordinator.place.",
+  "description": "standing-place.v1 (hgl-ai#7215): one place of a standing role as the coordinator took it from the role's row in doc.rules `seat`: the row's own account, model and effort, or an entry of its `then`. A part, not a message: an example is the value. It is a copy, so a place that was left stays readable when the row changes. The coordinator writes `place` of doc.coordinator.place again when the rules change its effort or its host. Used by doc.coordinator.place and evt.coordinator.place.",
   "type": "object",
   "properties": {
     "account": {

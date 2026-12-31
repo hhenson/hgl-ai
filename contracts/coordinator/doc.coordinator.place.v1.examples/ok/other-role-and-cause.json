@@ -3,14 +3,13 @@
   "role": "librarian",
   "number": 2,
   "place": {
-    "account": "claude-a",
-    "model": "model-a",
-    "effort": "high",
-    "host": "host-a"
+    "account": "codex-b",
+    "model": "model-b",
+    "host": "host-b"
   },
   "cause": "host-away",
   "reason": "the host of claude-b is away",
-  "since": "20261231T060000Z",
+  "since": "20261231T090000Z",
   "rules": 41,
   "from": {
     "account": "claude-b",

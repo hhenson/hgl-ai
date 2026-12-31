@@ -1,0 +1,24 @@
+{
+  "seat": "architect",
+  "role": "architect",
+  "number": 3,
+  "place": {
+    "account": "codex-b",
+    "model": "model-b",
+    "host": "host-b"
+  },
+  "cause": "spent",
+  "reason": "claude-b: 5h is spent",
+  "since": "20261231T110000Z",
+  "rules": 41,
+  "from": {
+    "account": "claude-b",
+    "model": "model-a",
+    "effort": "high",
+    "host": "host-a"
+  },
+  "waited": {
+    "since": "20261231T120000Z",
+    "ended": "20261231T130000Z"
+  }
+}

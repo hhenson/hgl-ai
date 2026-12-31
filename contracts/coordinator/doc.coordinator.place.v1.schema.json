@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "doc.coordinator.place.<seat>, the seat's name in the form of key-token.v1: where a standing role serves now, why and since when (hgl-ai#7215). Not from v2. Level: the task's. It belongs to the role, whatever model serves, and holds nothing of a session. It is there for a control seat that has a v3 row in doc.rules `seat`, and for no worker. Only the coordinator writes it, by revision, and it never writes the rule. The bridges read the place of the role's next turn here: a turn that runs ends where it started. With no document the role serves at the row's own account, model and effort. It holds all that evt.coordinator.place and note.place say of the last move and of the wait, and is written before them, so after a restart the coordinator publishes them again under the same ids.",
+  "description": "doc.coordinator.place.<seat>, the seat's name in the form of key-token.v1: where a standing role serves now, why and since when (hgl-ai#7215). Not from v2. Level: the task's. It belongs to the role, whatever model serves, and holds nothing of a session. It is there for a control seat that has a v3 row in doc.rules `seat`, and for no worker. Only the coordinator writes it, by revision, and it never writes the rule. The bridges read the place of the role's next turn here: a turn that runs ends where it started. With no document the role serves at the row's own account, model and effort. It holds all that evt.coordinator.place and note.place say of the last move, of the wait and of the end of a wait, and is written before them. The coordinator writes it anew only once those of the write before are on the hub, so after a restart it looks them up by their ids and publishes what is missing. One write can hold a move and a wait: the move is published first.",
   "type": "object",
   "properties": {
     "seat": {
@@ -20,7 +20,7 @@
     },
     "place": {
       "$ref": "./standing-place.v1.schema.json",
-      "description": "The place of the role's next turn."
+      "description": "The place of the role's next turn, as the rules have it: the coordinator writes the copy again when they change its effort or its host (contracts/README.md, \"The places of a standing role\")."
     },
     "from": {
       "$ref": "./standing-place.v1.schema.json",
@@ -29,18 +29,18 @@
     "cause": {
       "type": "string",
       "pattern": "^[a-z][a-z0-9-]{0,31}$",
-      "description": "Why the role serves at this place. Open list: `start`, `margin`, `stop`, `spent`, `closed`, `back`, `pin`, `asked`, `rules`; a reader takes any other as \"other\". start: the first place that was recorded. margin: a window of the place before came within `leave_pct` of its stop. stop: it reached the stop. spent: the vendor's limit was reached. closed: the account of the place before was signed out, held, reserved for another or over its limit of workers. back: an earlier place has room again. pin: the operator pinned it. asked: the controller asked for it (req.coordinator.move). rules: the row changed and no longer has the place before."
+      "description": "Why the role serves at this place. Open list: `start`, `margin`, `stop`, `spent`, `closed`, `back`, `pin`, `asked`, `rules`; a reader takes any other as \"other\". start: the first place that was recorded. margin: a window of the place before came within `leave_pct` of its stop. stop: it reached the stop. spent: the vendor's limit was reached. closed: the account of the place before was signed out, held itself or by its host, reserved for another or over its limit of workers. back: an earlier place has room again. pin: the operator pinned it. asked: the controller asked for it (req.coordinator.move). rules: the row no longer has the place before, or the account has another host now. A move that ends a wait has the cause for which the place before had no room."
     },
     "reason": {
       "type": "string",
       "minLength": 1,
       "maxLength": 200,
-      "description": "One line for a person, such as the window with its figures. For `pin` and `asked`: the asker's reason, cut to fit. No reader takes it apart."
+      "description": "One line for a person, such as the window with its figures. For the causes `pin` and `asked`: the asker's reason, cut to fit. No reader takes it apart."
     },
     "request": {
       "type": "string",
       "pattern": "^[A-Za-z0-9_-]{1,160}$",
-      "description": "For `pin` and `asked`: the envelope id of the request."
+      "description": "For the causes `pin` and `asked`: the envelope id of the request that moved it."
     },
     "since": {
       "type": "string",
@@ -50,11 +50,11 @@
     "rules": {
       "type": "integer",
       "minimum": 1,
-      "description": "The revision of doc.rules that it was decided by."
+      "description": "The revision of doc.rules that this was last decided by or copied from."
     },
     "pin": {
       "type": "object",
-      "description": "The operator's pin (override.coordinator.v3, `pin-seat`). While it stands the role moves for nothing, and waits where the place has no room. Absent: none. It ends by `release-seat`, or when the row no longer has the place.",
+      "description": "The operator's pin (override.coordinator.v3, `pin-seat`). While it stands the role stays at that account and model, also when the account's host changes, and waits where the place has no room. Absent: none. It ends by `release-seat`, or when the row no longer has the place.",
       "properties": {
         "account": {
           "type": "string",
@@ -93,6 +93,33 @@
         "model",
         "request",
         "by",
+        "at",
+        "reason"
+      ]
+    },
+    "asked": {
+      "type": "object",
+      "description": "The controller's ask that keeps the role at this place (req.coordinator.move), whether it moved the role there or found it there. While it stands the role does not go back to an earlier place. Absent: none. It ends with the next move, unless that only follows the account to another host, and with a pin.",
+      "properties": {
+        "request": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,160}$",
+          "description": "The request's envelope id."
+        },
+        "at": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "When the coordinator took it."
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024,
+          "description": "The controller's reason, whole."
+        }
+      },
+      "required": [
+        "request",
         "at",
         "reason"
       ]
@@ -143,6 +170,33 @@
         "reason",
         "first"
       ]
+    },
+    "waited": {
+      "type": "object",
+      "description": "The last wait, where it ended without a move: what evt.coordinator.place says with `state` `room`. Kept until the next move or the next wait. Absent: none since then.",
+      "properties": {
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "When the wait began: its `waits.since`."
+        },
+        "ended": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "When it ended."
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "One line for a person: why there is room again. The event's `reason`."
+        }
+      },
+      "required": [
+        "since",
+        "ended",
+        "reason"
+      ]
     }
   },
   "required": [
@@ -154,5 +208,28 @@
     "reason",
     "since",
     "rules"
+  ],
+  "oneOf": [
+    {
+      "description": "It serves. `waited` may say how the last wait ended.",
+      "properties": {
+        "waits": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        }
+      }
+    },
+    {
+      "description": "It waits, and a wait before this one is kept no longer.",
+      "properties": {
+        "waited": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        }
+      },
+      "required": [
+        "waits"
+      ]
+    }
   ]
 }

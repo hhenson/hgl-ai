@@ -20,7 +20,7 @@
         "waits",
         "room"
       ],
-      "description": "moved: the next turn of the role is at `to`. It also ends a wait. waits: no place has room, or the pinned one has none. room: the wait is over and the role serves where it was."
+      "description": "moved: the next turn of the role is at `to`. It also ends a wait; where the new place has no room either, a new `waits` follows. waits: no place has room, or the pinned one has none. room: the wait is over and the role serves where it was."
     },
     "number": {
       "type": "integer",
@@ -33,7 +33,7 @@
     },
     "to": {
       "$ref": "./standing-place.v1.schema.json",
-      "description": "moved: the place that it goes to."
+      "description": "moved: the place that it goes to. The account and the model are those of `from` where only the account's host changed."
     },
     "at_place": {
       "$ref": "./standing-place.v1.schema.json",
@@ -48,7 +48,7 @@
       "type": "string",
       "minLength": 1,
       "maxLength": 200,
-      "description": "One line for a person."
+      "description": "One line for a person: `reason` of doc.coordinator.place for moved, of its `waits` for waits and of its `waited` for room."
     },
     "request": {
       "type": "string",
