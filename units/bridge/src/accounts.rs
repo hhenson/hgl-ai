@@ -164,6 +164,7 @@ impl Program {
         if let Some(path) = &self.host_file {
             cmd.env(kit::settings::HOST_FILE_ENV, path);
         }
+        nofile::keep(&mut cmd);
         cmd
     }
 

@@ -26,6 +26,13 @@ contracts in the program"), so an old and a new bridge on one host each read the
 own. It reads no contracts directory. The key `contracts`, which install still
 writes for an older bridge, is accepted and not read.
 
+At its start the bridge raises its own soft limit on open files to what the host allows (`src/nofile.rs`, hgl-ai#7576), since it holds a lock file for each worker in hand.
+Its first line on standard error names the limit in force, and says so where the raise failed; the service goes on.
+The commands of the turns, the adaptors and `hgl-ai tree` keep the limit that the bridge was given.
+A worker's turn whose command does not start because the host has no open file or process left (`EMFILE`, `ENFILE`, `EAGAIN`) ends `busy` with the reason in `error`.
+The coordinator asks for it again after a wait, and does not count it as a failure of the task.
+A control seat's turn, which nobody repeats for `busy`, still ends `failed`.
+
 One bridge serves from a data directory: it holds `bridge.lock` there. One that
 starts while another has the lock is a standby (`src/standby.rs`, hgl-ai#4952): it
 sends its `up`, tells the service manager that it is ready and answers `health`, whose

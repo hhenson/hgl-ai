@@ -70,10 +70,28 @@ impl TurnOut {
     pub fn crashed(error: &anyhow::Error) -> Self {
         let mut out = Self::failed("crashed");
         if let Some(why) = error.downcast_ref::<NotStarted>() {
-            let why: String = why.to_string().chars().take(512).collect();
-            out.diagnostics.insert("error".into(), json!(why));
+            out.diagnostics.insert("error".into(), why.stated());
         }
         out
+    }
+
+    /// The end of a worker's turn that this host had no file or process left to start
+    /// (hgl-ai#7576). That is no fault of the task: it ends `busy`, as one that found its
+    /// tree in use, so the coordinator asks again after a wait and counts no failure. Only
+    /// a turn that had prepared nothing is asked again by that outcome, and only a worker's.
+    fn no_room(turn: &Value, error: &anyhow::Error) -> Option<Self> {
+        let start = &turn["start"];
+        let why = error.downcast_ref::<NotStarted>()?;
+        let unprepared = start["start_head"].is_null()
+            && start["family"].is_null()
+            && start["can_write"] != true;
+        if !why.no_room() || start["seat"]["kind"] != "worker" || !unprepared {
+            return None;
+        }
+        let mut out = Self::failed("crashed");
+        (out.outcome, out.ending) = ("busy".into(), None);
+        out.diagnostics.insert("error".into(), why.stated());
+        Some(out)
     }
 }
 
@@ -88,6 +106,19 @@ struct NotStarted {
 impl NotStarted {
     fn new(step: &'static str, error: std::io::Error) -> Self {
         Self { step, error }
+    }
+
+    /// What the turn's end says of it.
+    fn stated(&self) -> Value {
+        json!(self.to_string().chars().take(512).collect::<String>())
+    }
+
+    /// Whether the host had no open file or process left.
+    fn no_room(&self) -> bool {
+        matches!(
+            os_error_code(&self.error),
+            Some(libc::EMFILE | libc::ENFILE | libc::EAGAIN)
+        )
     }
 }
 
@@ -138,18 +169,34 @@ pub(super) async fn turn(
     handler: Handler,
     rx: mpsc::Receiver<Value>,
 ) -> Result<TurnOut> {
+    let ended = run_turn(program, &job, handler, rx).await;
+    if let Err(error) = &ended
+        && let Some(out) = TurnOut::no_room(&job.turn, error)
+    {
+        tracing::warn!("{} is to be asked again: {error}", job.id);
+        return Ok(out);
+    }
+    ended
+}
+
+async fn run_turn(
+    program: Command,
+    job: &Job,
+    handler: Handler,
+    rx: mpsc::Receiver<Value>,
+) -> Result<TurnOut> {
     let endpoint = Endpoint::bind()
         .await
         .map_err(|e| NotStarted::new("endpoint", e))?;
     let (stop, stopped) = watch::channel(false);
     let run = async {
-        let result = run_command(program, &job, &endpoint, &handler, rx).await;
+        let result = run_command(program, job, &endpoint, &handler, rx).await;
         stop.send_replace(true);
         result
     };
     let (result, ()) = tokio::join!(run, endpoint.serve(stopped, &handler));
     let (result, last_message) = result?;
-    let mut out = finish_result(&job, &handler, result).await?;
+    let mut out = finish_result(job, &handler, result).await?;
     out.last_message = last_message.map(tokio::sync::Mutex::new);
     Ok(out)
 }
@@ -610,5 +657,57 @@ mod tests {
         assert!(text.contains("request file"), "{text}");
         assert!(text.contains("permission denied"), "{text}");
         assert!(!text.contains(&secret), "{text}");
+    }
+
+    /// hgl-ai#7576: the coordinator repeats a `busy` turn that names no head, no family
+    /// and no writing, and does not count it as a failure.
+    #[test]
+    fn a_worker_whose_host_has_no_file_or_process_left_ends_busy() {
+        let bus = Bus::test_bus();
+        let now = bus.hub.clock().now();
+        let worker = json!({"id":"20261231T183000Z-host-a-review-1",
+            "started_at":"20261231T183000Z",
+            "start":{"phase":"started","id":"20261231T183000Z-host-a-review-1","host":"host-a",
+                "seat":{"kind":"worker","role":"review","repo":"demo","issue":12},
+                "task":{"repo":"demo","issue":12},"binding":1,"family":null,"can_write":false,
+                "started_at":"20261231T183000Z","notes":[{"id":"note-1","seq":1}]}});
+        let failed = |step, code| -> anyhow::Error {
+            NotStarted::new(step, std::io::Error::from_raw_os_error(code)).into()
+        };
+        for (step, code) in [
+            ("spawn", libc::EMFILE),
+            ("spawn", libc::EAGAIN),
+            ("endpoint", libc::ENFILE),
+        ] {
+            let out = TurnOut::no_room(&worker, &failed(step, code)).unwrap();
+            let end = out.end_event(&worker, now).unwrap();
+            bus.check("evt.bridge.turn.v3", &end).unwrap();
+            assert_eq!(
+                (&end["phase"], &end["outcome"]),
+                (&json!("ended"), &json!("busy"))
+            );
+            let error = end["error"].as_str().unwrap();
+            assert!(error.contains(&format!("({step})")), "{error}");
+            assert!(error.contains(&format!("os error {code}")), "{error}");
+        }
+
+        // Another cause is the turn's own failure, as before.
+        assert!(TurnOut::no_room(&worker, &failed("spawn", libc::ENOENT)).is_none());
+        assert!(TurnOut::no_room(&worker, &anyhow::anyhow!("no result")).is_none());
+        // Nobody repeats a control seat's turn, or one that was prepared, for `busy`.
+        let short = failed("spawn", libc::EMFILE);
+        for (key, value) in [
+            ("seat", json!({"kind":"control","name":"desk"})),
+            (
+                "start_head",
+                json!("4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695"),
+            ),
+            ("family", json!("gpt")),
+            ("can_write", json!(true)),
+        ] {
+            let mut other = worker.clone();
+            other["start"][key] = value;
+            assert!(TurnOut::no_room(&other, &short).is_none(), "{key}");
+        }
     }
 }
