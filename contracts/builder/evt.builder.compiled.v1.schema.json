@@ -1,0 +1,50 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Level: the task's. Whole event. Terminal train compilation. Copy the accepted scope, add the executing host and outcome. Only a pass proves compilation. No pack or tester handoff.",
+  "type": "object",
+  "properties": {
+    "job": {"$ref": "req.builder.compile.v1.schema.json"},
+    "host": {"$ref": "summary.v1.schema.json#/properties/host"},
+    "status": {"enum": ["pass", "fail", "not-run"]},
+    "not_run_cause": {
+      "description": "Refused plan, interruption or unavailable builder, respectively. Only invalid-request stops the configuration.",
+      "enum": ["invalid-request", "ended", "no-builder"]
+    },
+    "reason": {"type": "string", "minLength": 1},
+    "steps": {
+      "description": "Executed prefix in recipe order. A pass requires the entire independently derived plan.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "name": {"$ref": "step.v1.schema.json#/properties/name"},
+          "status": {"enum": ["pass", "fail"]}
+        },
+        "required": ["name", "status"],
+        "oneOf": [{}, {"required": ["trigger_skip"]}, {"required": ["left_for"]}]
+      }
+    }
+  },
+  "required": ["job", "host", "status", "steps"],
+  "oneOf": [
+    {
+      "properties": {
+        "status": {"const": "pass"},
+        "proof": {"const": "compile"},
+        "steps": {"oneOf": [{"type": "array"}, {"const": []}], "items": {"properties": {"status": {"const": "pass"}}}}
+      },
+      "required": ["proof"],
+      "oneOf": [{}, {"required": ["reason"]}, {"required": ["not_run_cause"]}, {"required": ["handoff"]}, {"required": ["gate"]}, {"required": ["compile_only"]}, {"required": ["reused"]}]
+    },
+    {
+      "properties": {"status": {"const": "fail"}},
+      "required": ["reason"],
+      "oneOf": [{}, {"required": ["proof"]}, {"required": ["not_run_cause"]}]
+    },
+    {
+      "properties": {"status": {"const": "not-run"}},
+      "required": ["reason", "not_run_cause"],
+      "oneOf": [{}, {"required": ["proof"]}]
+    }
+  ]
+}

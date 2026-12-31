@@ -44,3 +44,7 @@ senders = ["lander"]
 [[request]]
 name = "req.builder.gate"
 senders = ["lander"]
+
+[[request]]
+name = "req.builder.compile"
+senders = ["lander"]
