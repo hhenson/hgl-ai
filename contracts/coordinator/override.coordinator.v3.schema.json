@@ -570,7 +570,7 @@
           "properties": {
             "way": {
               "const": "pin-seat",
-              "description": "pin-seat SEAT (override a constraint): the role serves at the named place, from its next turn, until it is released, whatever room that place or an earlier one has. A pin over a pin replaces it. Refused where the row has no such place. The coordinator writes it in doc.coordinator.place."
+              "description": "pin-seat SEAT (override a constraint): the role serves at the named place, from its next turn, until it is released, whatever room that place or an earlier one has. A pin over a pin replaces it. Refused where the row has no such place. The coordinator writes it in doc.coordinator.place. Asked again under an id in `taken` there it is answered done, and a newer pin stays."
             },
             "value": {
               "type": "object",
@@ -601,7 +601,7 @@
           "properties": {
             "way": {
               "const": "release-seat",
-              "description": "release-seat SEAT --at REVISION (rewrite a record): the pin ends and the rule chooses again, from the place where the role is. Refused where the document has another revision, so that a late release cannot end a newer pin, and where there is no pin. Asked again under the id in `released` of the document it is answered done."
+              "description": "release-seat SEAT --at REVISION (rewrite a record): the pin ends and the rule chooses again, from the place where the role is. Refused where the document has another revision, so that a late release cannot end a newer pin, and where there is no pin. Asked again under an id in `taken` of the document it is answered done, whatever the revision and the pin are by then."
             },
             "item": {
               "required": [

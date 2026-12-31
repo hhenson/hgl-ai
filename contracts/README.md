@@ -632,9 +632,10 @@ controller's asks do not move it, but it follows the account to another host. It
 `release-seat`, or when the row loses the place, and then the rule chooses again. Where the
 role is there already, the pin sets the cause `pin` with its reason and `request`, with the
 same `number` and no event. A release names the document's revision, so a late one cannot
-end a newer pin. It changes none of the three unless the role then moves. The document
-keeps its id and the pin that it ended in `released`, so when asked again it is answered
-done with the same record.
+end a newer pin. It changes none of the three unless the role then moves. Each pin
+and release stays in `taken`, with the pin that it ended, until its override record is
+stored. So when asked again it is answered done with the same record, also where another
+pin came in between.
 
 **No place has room.** The role waits and says so once, with the place that has room first
 and its time where one is known. Once a place gets room it goes there. If that is where
@@ -651,14 +652,14 @@ coordinator writes the copy in the document again where it differs:
   and the cause `rules`, since another bridge takes over. A pin or an ask stays.
 
 **Order.** The coordinator writes the document, then publishes the event, then sends the
-note, then marks the document `told`. Both are made from the document, and nothing else is
-written there before the mark. A write with something new to tell (a move, a wait, the end
-of a wait) leaves the mark out. Any other keeps it. After a restart the coordinator looks
-the two up by their ids and publishes what is missing, only where the mark is absent. So a
-move that the hub no longer keeps is not told again. One write holds one thing to tell: a
-move to a place with no room is written and told, and the wait only then. Without the
-mark, the wait is what may not be out if `waits` is there, else the end of a wait if
-`waited` is there, else the move.
+note. Both are made from the document. `untold` in it names what may not be out yet: the
+move, the wait or the end of a wait. The write that makes one puts it there, and it is
+taken off once its event and note are out. Until the list is gone nothing else is written
+there. After a restart the coordinator looks up by their ids only those that it names, and
+publishes what is missing. So a move that the hub no longer keeps is not told again.
+
+A move to a place with no room is one write, with the move and `waits`. No turn starts
+there, also while the two are still to be told or the coordinator is away.
 
 **Cause.** It is what made this move, or this write in place. A pin or an ask counts only
 for the write that took it, not while it only stands. Where several made one move, the

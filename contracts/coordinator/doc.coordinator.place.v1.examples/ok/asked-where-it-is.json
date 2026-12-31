@@ -22,6 +22,5 @@
     "at": "20261231T113000Z",
     "reason": "finish the comparison on codex-b"
   },
-  "request": "req-move-0002",
-  "told": true
+  "request": "req-move-0002"
 }

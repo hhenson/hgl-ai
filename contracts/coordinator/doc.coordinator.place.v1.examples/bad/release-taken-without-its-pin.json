@@ -18,9 +18,11 @@
     "host": "host-a"
   },
   "request": "ov-20261231-001",
-  "told": true,
-  "released": {
-    "request": "ov-20270101-001",
-    "at": "20270101T093000Z"
-  }
+  "taken": [
+    {
+      "request": "ov-20270101-001",
+      "way": "release-seat",
+      "at": "20270101T093000Z"
+    }
+  ]
 }

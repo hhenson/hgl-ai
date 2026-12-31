@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "standing-pin.v1 (hgl-ai#7215): an operator's pin of a standing role to one place of its list, as the coordinator took it (override.coordinator.v3, `pin-seat`). A part, not a message: an example is the value. Used by doc.coordinator.place, for the pin that stands and for the one that the last release ended.",
+  "description": "standing-pin.v1 (hgl-ai#7215): an operator's pin of a standing role to one place of its list, as the coordinator took it (override.coordinator.v3, `pin-seat`). A part, not a message: an example is the value. Used by doc.coordinator.place, for the pin that stands and for one that an override ended.",
   "type": "object",
   "properties": {
     "account": {

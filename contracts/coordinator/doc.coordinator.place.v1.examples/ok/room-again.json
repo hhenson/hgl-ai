@@ -22,5 +22,8 @@
     "since": "20261231T120000Z",
     "ended": "20261231T130000Z",
     "reason": "codex-b: a new reading has room"
-  }
+  },
+  "untold": [
+    "room"
+  ]
 }

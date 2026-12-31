@@ -18,17 +18,19 @@
     "host": "host-a"
   },
   "request": "ov-20261231-001",
-  "told": true,
-  "released": {
-    "request": "ov-20270101-001",
-    "at": "20270101T093000Z",
-    "pin": {
-      "account": "codex-b",
-      "model": "model-b",
-      "request": "ov-20261231-001",
-      "by": "operator",
-      "at": "20261231T093000Z",
-      "reason": "compare the second provider for a day"
+  "taken": [
+    {
+      "request": "ov-20270101-001",
+      "way": "release-seat",
+      "at": "20270101T093000Z",
+      "before": {
+        "account": "codex-b",
+        "model": "model-b",
+        "request": "ov-20261231-001",
+        "by": "operator",
+        "at": "20261231T093000Z",
+        "reason": "compare the second provider for a day"
+      }
     }
-  }
+  ]
 }

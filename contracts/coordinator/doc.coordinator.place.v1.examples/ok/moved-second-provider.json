@@ -16,5 +16,8 @@
     "model": "model-a",
     "effort": "high",
     "host": "host-a"
-  }
+  },
+  "untold": [
+    "moved"
+  ]
 }

@@ -17,5 +17,8 @@
   "reason": "codex-b is spent; claude-b has room again",
   "since": "20261231T160000Z",
   "rules": 41,
-  "wait": 1
+  "wait": 1,
+  "untold": [
+    "moved"
+  ]
 }
