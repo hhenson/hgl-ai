@@ -1,5 +1,10 @@
-use hgl_ai_kit::testing::{contract, player::message_of};
-use std::{fs, path::PathBuf};
+use hgl_ai_kit::{
+    Ctx, Handled, Hub, Message, Running, Service, Unit, hub,
+    testing::contract,
+    testing::player::{UnitToml, message_of, split_version},
+};
+use serde_json::Value;
+use std::{collections::BTreeSet, fs, future::Future, path::PathBuf, sync::Arc};
 
 #[path = "support/inputs.rs"]
 mod inputs;
@@ -46,13 +51,53 @@ fn without_turns(keep: impl Fn(&str) -> bool) -> Staged {
     staged
 }
 
-/// Play what is staged and the turn example `name`, on a hub of their own.
-async fn play(staged: &Staged, name: &str, text: &str) -> contract::Report {
+/// The kinds of document that the fold of the turn example `text` writes, also with no
+/// event before it. A seat is written once all that its contract requires is known.
+fn projections(text: &str) -> Vec<&'static str> {
+    let turn: Value = serde_json::from_str(text).unwrap();
+    let body = &turn["body"];
+    let seat = &body["seat"];
+    let mut kinds = vec!["host"];
+    if seat["issue"].is_u64() {
+        kinds.push("task");
+    }
+    let has = |field: &&str| body[*field].is_string();
+    if ["runtime", "family", "model"].iter().all(has)
+        && (seat["kind"] != "worker" || has(&"account"))
+    {
+        kinds.push("seat");
+    }
+    kinds
+}
+
+/// Play what is staged and the turn example `name`, on a hub of their own. The kit checks
+/// each document that is written. One of [`projections`] that is missing is a finding too.
+async fn play<Fut>(
+    staged: &Staged,
+    name: &str,
+    text: &str,
+    start: impl FnOnce(Arc<dyn Hub>) -> Fut,
+) -> contract::Report
+where
+    Fut: Future<Output = hub::Result<Running>>,
+{
     let target = staged.contracts().join(name);
     fs::write(&target, text).unwrap();
     let roots = [staged.contracts()];
-    let report = contract::service(&roots, &staged.unit(), hgl_ai_state::start).await;
+    let mut used = None;
+    let mut report = contract::service(&roots, &staged.unit(), |hub| {
+        used = Some(hub.clone());
+        start(hub)
+    })
+    .await;
     fs::remove_file(target).unwrap();
+    let hub = used.expect("the service was started");
+    for kind in projections(text) {
+        let prefix = format!("doc.state.{kind}.");
+        if hub.doc_keys(&prefix).await.unwrap().is_empty() {
+            report.findings.push(format!("{name}: no {prefix}"));
+        }
+    }
     report
 }
 
@@ -60,15 +105,15 @@ async fn play(staged: &Staged, name: &str, text: &str) -> contract::Report {
 // NOTE places for unrelated tasks. Stage one original turn at a time so each
 // gets its own stream and binding history. The first is played with all other
 // examples, and the rest alone: the others need to be played only once.
-#[tokio::test]
-async fn service() {
+/// Play each turn example as `edit` gives it. The number of each version, and the findings.
+async fn play_turns(edit: impl Fn(&str, &str) -> String) -> ([usize; 2], Vec<String>) {
     let whole = without_turns(|_| true);
     let alone = without_turns(|name| !is_message(name));
     // The requests to rebuild a thread and a timeline name a task that no
     // example event is about. Open it.
     let events = "forge/evt.forge.issue.v1.examples/ok";
     let opened = &inputs::CONTRACTS[&format!("{events}/opened-with-text.json")];
-    let mut opened: serde_json::Value = serde_json::from_str(opened).unwrap();
+    let mut opened: Value = serde_json::from_str(opened).unwrap();
     opened["env"]["id"] = "issue-2449".into();
     opened["env"]["about"]["repo"] = "hgl-ai".into();
     opened["body"]["number"] = 2449.into();
@@ -78,38 +123,90 @@ async fn service() {
     )
     .unwrap();
     let mut counts = [0; 2];
+    let mut findings = Vec::new();
     for (name, text) in inputs::CONTRACTS.iter() {
         let Some(version) = turn(name) else {
             continue;
         };
         let first = counts == [0; 2];
-        let report = play(if first { &whole } else { &alone }, name, text).await;
-        report.assert_clean();
+        let staged = if first { &whole } else { &alone };
+        let report = play(staged, name, &edit(name, text), hgl_ai_state::start).await;
         let examples = report.played.iter().filter(|p| p.contains(".examples/"));
         assert_eq!(examples.count() > 1, first, "{name}: {:?}", report.played);
         assert!(report.played.iter().any(|p| p.ends_with(name)), "{name}");
+        findings.extend(report.findings);
         counts[version] += 1;
     }
+    (counts, findings)
+}
+
+/// The last example of each of [`TURNS`]. It is played alone.
+fn last_turns() -> [(&'static String, &'static String); 2] {
+    [0, 1].map(|version| {
+        let mut files = inputs::CONTRACTS.iter();
+        let last = files.rfind(|(name, _)| turn(name) == Some(version));
+        last.unwrap()
+    })
+}
+
+#[tokio::test]
+async fn service() {
+    let (counts, findings) = play_turns(|_, text| text.to_owned()).await;
+    assert!(findings.is_empty(), "{findings:#?}");
     assert!(counts.iter().all(|&n| n > 0), "{counts:?}");
 }
 
-// A turn that is played alone is still judged. The last of each version is
-// never the one that is played with all others.
+// The same plays as in `service`, with one turn of each version broken.
 #[tokio::test]
 async fn a_broken_turn_example_that_is_played_alone_is_found() {
+    let broken = last_turns().map(|(name, _)| name.as_str());
+    let (_, findings) = play_turns(|name, text| {
+        let mut turn: Value = serde_json::from_str(text).unwrap();
+        if broken.contains(&name) {
+            turn["body"].as_object_mut().unwrap().remove("seat");
+        }
+        turn.to_string()
+    })
+    .await;
+    for name in broken {
+        let refused = |f: &String| f.contains(name) && f.contains("Refused");
+        assert!(findings.iter().any(refused), "{name}: {findings:#?}");
+    }
+    let others = |f: &&String| !broken.iter().any(|name| f.contains(name));
+    assert_eq!(findings.iter().find(others), None);
+}
+
+/// Takes each event and folds none.
+struct FoldsNothing;
+#[async_trait::async_trait]
+impl Unit for FoldsNothing {
+    async fn handle(&self, _: &Ctx, _: &Message) -> Handled {
+        Handled::Done
+    }
+}
+
+// The kit checks only what is written, so it does not see a fold that is left out.
+#[tokio::test]
+async fn a_turn_that_is_taken_but_not_folded_is_found() {
     let alone = without_turns(|name| !is_message(name));
-    for version in 0..TURNS.len() {
-        let mut files = inputs::CONTRACTS.iter();
-        let last = files.rfind(|(name, _)| turn(name) == Some(version));
-        let (name, text) = last.unwrap();
-        play(&alone, name, text).await.assert_clean();
-        let mut broken: serde_json::Value = serde_json::from_str(text).unwrap();
-        broken["body"].as_object_mut().unwrap().remove("seat");
-        let findings = play(&alone, name, &broken.to_string()).await.findings;
-        assert!(
-            findings.iter().any(|f| f.contains(name.as_str())),
-            "{name}: {findings:?}"
-        );
+    let unit = UnitToml::load(&alone.unit()).unwrap();
+    let kinds = unit.consumes.iter().filter_map(|id| split_version(id));
+    let events: BTreeSet<_> = kinds
+        .map(|(kind, _)| kind)
+        .filter(|kind| kind.starts_with("evt."))
+        .collect();
+    let events: Vec<_> = events.into_iter().collect();
+    for (name, text) in last_turns() {
+        let report = play(&alone, name, text, |hub| {
+            Service::new("state", env!("CARGO_PKG_VERSION"), hub)
+                .consume(&events)
+                .start(FoldsNothing)
+        })
+        .await;
+        for kind in projections(text) {
+            let missing = format!("{name}: no doc.state.{kind}.");
+            assert!(report.findings.contains(&missing), "{:?}", report.findings);
+        }
     }
 }
 
