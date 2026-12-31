@@ -26,6 +26,77 @@ const TREE_RECORDS: [&str; 8] = [
 /// The last is of a removal that stopped.
 const PLACE_RECORDS: [&str; 3] = ["life.json", crate::reopen::OPENING, ".removal.json"];
 
+/// Copies belong to the removal only once its rename succeeds.
+#[derive(Default)]
+pub(crate) struct Copies(Option<tempfile::TempDir>);
+
+impl Copies {
+    pub(crate) fn commit(mut self) {
+        if let Some(dir) = self.0.take() {
+            let _ = dir.keep();
+        }
+    }
+}
+
+impl Drop for Copies {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            let path = dir.path().to_owned();
+            if let Err(error) = dir.close() {
+                tracing::warn!(path = %path.display(), %error, "could not remove uncommitted copies");
+            }
+        }
+    }
+}
+
+/// The receipt uses display names. Only the private journal has the original bytes.
+/// An earlier receipt with copies but no sizes cannot authorize deletion.
+pub(crate) fn intact(p: &Place, journal: &Value) -> bool {
+    let kept = &journal["result"]["kept"];
+    let manifest = &journal["copies"];
+    if kept.is_null() {
+        return manifest.is_null();
+    }
+    let Some(names) = kept["files"].as_array() else {
+        return false;
+    };
+    if names.is_empty() {
+        return kept["dir"].is_null()
+            && (manifest.is_null() || manifest.as_array().is_some_and(Vec::is_empty));
+    }
+    let (Some(dir), Some(entries)) = (kept["dir"].as_str(), manifest.as_array()) else {
+        return false;
+    };
+    let dir = Path::new(dir);
+    if dir.parent() != Some(p.salvage.as_path())
+        || !real_dir(&p.salvage).unwrap_or(false)
+        || !real_dir(dir).unwrap_or(false)
+        || entries.len() != names.len()
+    {
+        return false;
+    }
+    entries.iter().zip(names).all(|(entry, shown)| {
+        let Some(raw) = entry[0].as_str().and_then(|s| hex::decode(s).ok()) else {
+            return false;
+        };
+        let name = Path::new(OsStr::from_bytes(&raw));
+        if shown.as_str() != Some(name.to_string_lossy().as_ref())
+            || !name
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+        {
+            return false;
+        }
+        let file = dir.join(name);
+        file.parent().is_some_and(|parent| {
+            (parent == dir || parent.parent() == Some(dir) && real_dir(parent).unwrap_or(false))
+                && file
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.is_file() && entry[1].as_u64() == Some(m.len()))
+        })
+    })
+}
+
 impl Trees {
     /// The files directly in the place and in its `trees` that a removal copies. None where
     /// all of `work` landed: the commit that the task's tree stands at, and its local branch.
@@ -69,7 +140,12 @@ impl Trees {
 
     /// Copy the files `found`, from [`Trees::loose_files`], to the salvage directory. The
     /// result names the copies, and the files that were `left` and go with the place.
-    pub(crate) fn keep_evidence(&self, p: &Place, found: Vec<PathBuf>) -> Result<Value> {
+    pub(crate) fn keep_evidence(
+        &self,
+        p: &Place,
+        found: Vec<PathBuf>,
+        copies: &mut Copies,
+    ) -> Result<(Value, Value)> {
         let salvage = self.layout.salvage_dir();
         real_dir(&salvage)?;
         mkdir(&salvage)?;
@@ -80,6 +156,8 @@ impl Trees {
             ))
             .tempdir_in(&salvage)
             .map_err(|e| TreeError::io(&salvage, e))?;
+        let to = copies.0.insert(to);
+        let mut manifest = Vec::new();
         let (mut files, mut left) = (Vec::new(), Vec::new());
         let mut room = PLACE_BYTES;
         for from in found {
@@ -89,14 +167,21 @@ impl Trees {
             match copied {
                 Some(bytes) => {
                     room -= bytes;
+                    manifest.push(json!([hex::encode(name.as_os_str().as_bytes()), bytes]));
                     files.push(shown);
                 }
                 None => left.push(shown),
             }
         }
         // With no copy the directory goes again, and `dir` is null.
-        let dir = (!files.is_empty()).then(|| to.keep());
-        Ok(json!({"dir":dir,"files":files,"left":left}))
+        if files.is_empty() {
+            *copies = Copies::default();
+        }
+        let dir = copies.0.as_ref().map(|d| d.path());
+        Ok((
+            json!({"dir":dir,"files":files,"left":left}),
+            Value::Array(manifest),
+        ))
     }
 
     /// Whether `main` on the forge has all of `work` as merged work. A commit of main's own
@@ -105,16 +190,71 @@ impl Trees {
         if work.is_empty() {
             return Ok(false);
         }
-        let (main, _) = self.pushed_heads(clone, repo, "main")?;
-        for commit in work {
-            if !self.is_pushed(clone, commit, std::slice::from_ref(&main))? {
+        let url = self.remote.clone_url_for(repo);
+        let listed = self.git.run(
+            clone,
+            ["ls-remote", "--heads", "--", &url, "refs/heads/main"],
+        )?;
+        // A pattern can also match the tail of a longer ref.
+        let main = listed
+            .lines()
+            .find_map(|line| line.strip_suffix("\trefs/heads/main"))
+            .ok_or_else(|| TreeError::BranchBlocked("main is missing on the forge".into()))?;
+        check_head(main)?;
+        self.fetch_commits(clone, &url, &[main.to_owned()])?;
+        let mut tip = main.to_owned();
+        let mut pending = work.to_vec();
+        pending.sort_unstable();
+        pending.dedup();
+        loop {
+            if pending.contains(&tip) {
                 return Ok(false);
             }
+            // Once a candidate leaves the ancestry of the first parent, it came
+            // through a merge. At main itself it must be reachable to begin with.
+            let mut remaining = Vec::new();
+            for id in pending {
+                let out = self.git.output(
+                    clone,
+                    [
+                        "--no-replace-objects",
+                        "merge-base",
+                        "--is-ancestor",
+                        &id,
+                        &tip,
+                    ],
+                )?;
+                match out.code {
+                    Some(0) => remaining.push(id),
+                    Some(1) if tip != main && out.stderr.is_empty() => {}
+                    _ => return Ok(false),
+                }
+            }
+            pending = remaining;
+            if pending.is_empty() {
+                return Ok(true);
+            }
+            let line = self.git.run(
+                clone,
+                [
+                    "--no-replace-objects",
+                    "rev-list",
+                    "--first-parent",
+                    "--max-count=2",
+                    &tip,
+                    "--",
+                ],
+            )?;
+            let mut line = line.lines();
+            if line.next() != Some(tip.as_str()) {
+                return Ok(false);
+            }
+            let Some(parent) = line.next() else {
+                return Ok(false);
+            };
+            check_head(parent)?;
+            tip = parent.to_owned();
         }
-        let line = self
-            .git
-            .run(clone, ["rev-list", "--first-parent", &main, "--"])?;
-        Ok(!line.lines().any(|own| work.iter().any(|w| w == own)))
     }
 }
 
@@ -172,6 +312,27 @@ mod tests {
             (&format!(" {main}"), 0, ""),
         ]);
         assert!(!f.trees.landed(&f.dir.join("src"), "demo", &[main]).unwrap());
+        f.script.done();
+    }
+
+    #[test]
+    fn a_merged_tip_stops_at_the_first_parent_that_excludes_it() {
+        let f = fixture();
+        let main = "a".repeat(40);
+        let parent = "b".repeat(40);
+        let task = "c".repeat(40);
+        f.script.expect(&[
+            (" refs/heads/main", 0, &format!("{main}\trefs/heads/main\n")),
+            (&format!(" {main}"), 0, ""),
+            (&format!("--is-ancestor {task} {main}"), 0, ""),
+            (
+                "--first-parent --max-count=2",
+                0,
+                &format!("{main}\n{parent}\n"),
+            ),
+            (&format!("--is-ancestor {task} {parent}"), 1, ""),
+        ]);
+        assert!(f.trees.landed(&f.dir.join("src"), "demo", &[task]).unwrap());
         f.script.done();
     }
 }

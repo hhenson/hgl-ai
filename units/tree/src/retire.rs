@@ -363,7 +363,8 @@ impl Trees {
         let _guard = self.lock_clone(&p.repo)?;
         let clone = self.layout.clone_dir(&p.repo)?;
         let mut written = Vec::new();
-        let surveyed = self.survey(p, &clone, ask, &mut written);
+        let mut pending = evidence::Copies::default();
+        let surveyed = self.survey(p, &clone, ask, &mut written, &mut pending);
         // Until the place is renamed no record lists what is written: the error does.
         let unlisted = |e| self.name_written(p, e, &written);
         if ask.salvage {
@@ -380,6 +381,7 @@ impl Trees {
             Err(why) => return Err(why),
         };
         self.commit_removal(p, &journal).map_err(unlisted)?;
+        pending.commit();
         if ask.salvage {
             return self.finish_or_keep(p, false, ask);
         }
@@ -713,12 +715,17 @@ impl Trees {
     fn forge_answers(&self, p: &Place) -> Result<()> {
         let url = self.remote.clone_url_for(&p.repo);
         let args = ["ls-remote", "--heads", "--", &url];
-        if self.git.git.output(self.layout.root(), args)?.ok {
-            return Ok(());
-        }
-        Err(TreeError::BranchBlocked(
-            "the forge does not answer for the repository; the place is kept".into(),
-        ))
+        self.git
+            .git
+            .run(self.layout.root(), args)
+            .map(drop)
+            .map_err(|error| {
+                restore::probe_failure(
+                    "the forge does not answer for the repository; the place is kept",
+                    "ls-remote",
+                    error,
+                )
+            })
     }
 
     /// The one step of each removal: its journal, then the rename of the whole place.
@@ -746,6 +753,7 @@ impl Trees {
         clone: &Path,
         ask: Remove<'_>,
         files: &mut Vec<PathBuf>,
+        pending: &mut evidence::Copies,
     ) -> Result<Value> {
         let salvage = ask.salvage;
         let key = &p.key;
@@ -909,6 +917,7 @@ impl Trees {
         if let Some(id) = ask.id {
             receipt["id"] = id.into();
         }
+        let mut manifest = Value::Null;
         // Last: a place that is kept whole needs no copy of its files.
         if p.task.is_some() {
             let loose = match loose {
@@ -916,11 +925,11 @@ impl Trees {
                 None => self.loose_files(p, &kept_of, clone, &work)?,
             };
             if !loose.is_empty() {
-                receipt["kept"] = self.keep_evidence(p, loose)?;
+                (receipt["kept"], manifest) = self.keep_evidence(p, loose, pending)?;
             }
         }
         let mut journal = json!({"result":receipt,"old":old,"life":ended_life,"unknown":life.unknown,
-            "opened":life.opened,"disposal":"delete",
+            "opened":life.opened,"disposal":"delete","copies":manifest,
             "saved":saved.iter().collect::<Vec<_>>(),"files":files});
         if p.task.is_none() {
             let earlier = self.earlier_main(p)?;
@@ -993,7 +1002,8 @@ impl Trees {
             (Some("delete"), None) => {
                 let files = journal["files"].as_array();
                 files.is_some_and(|files| {
-                    files.iter().all(keep::is_listed)
+                    evidence::intact(p, journal)
+                        && files.iter().all(keep::is_listed)
                         && saved
                             .iter()
                             .all(|path| files.iter().any(|file| file["path"] == *path))
@@ -1085,6 +1095,12 @@ impl Trees {
         if keep {
             receipt["freed_bytes"] = self.set_aside(p, &clone, &journal)?.into();
         } else {
+            // Git cleanup can take time after the journal was read.
+            if !evidence::intact(p, &journal) {
+                return Err(invalid(
+                    "a copy of a file beside the checkout is missing or damaged",
+                ));
+            }
             self.remove_dir(&retired)?;
         }
         self.keep_receipt(p, &mut journal, &receipt);
@@ -1206,14 +1222,19 @@ mod evidence_tests {
         for missing in [true, false] {
             let (f, p) = gate();
             let clone = f.trees.layout.clone_dir(&p.repo).unwrap();
+            let mut pending = evidence::Copies::default();
             let journal = f
                 .trees
-                .survey(&p, &clone, removal(), &mut Vec::new())
+                .survey(&p, &clone, removal(), &mut Vec::new(), &mut pending)
                 .unwrap();
             f.trees.commit_removal(&p, &journal).unwrap();
+            pending.commit();
             let copy = Path::new(journal["result"]["kept"]["dir"].as_str().unwrap()).join("note");
             assert_eq!(std::fs::read_to_string(&copy).unwrap(), "only copy");
             assert!(f.trees.journal(&p).is_ok());
+            let mut earlier = journal.clone();
+            earlier.as_object_mut().unwrap().remove("copies");
+            assert!(!f.trees.is_whole(&p, &earlier));
             if missing {
                 std::fs::remove_file(copy).unwrap()
             } else {
@@ -1224,7 +1245,25 @@ mod evidence_tests {
                 std::fs::read_to_string(p.retired().join("note")).unwrap(),
                 "only copy"
             );
+            let kept = f.trees.finish_or_keep(&p, true, removal()).unwrap();
+            assert!(kept["kept"]["files"].is_null());
+            let saved = Path::new(kept["salvage"].as_str().unwrap());
+            assert_eq!(
+                std::fs::read_to_string(saved.join("note")).unwrap(),
+                "only copy"
+            );
         }
+    }
+
+    #[test]
+    fn a_failed_journal_write_discards_the_copies() {
+        let (f, p) = gate();
+        std::fs::create_dir(p.journal_path(&p.root)).unwrap();
+        f.script.expect(&[("ls-remote", 0, "")]);
+        assert!(f.trees.retire(&p, removal()).is_err());
+        f.script.done();
+        assert!(p.root.join("note").is_file());
+        assert!(std::fs::read_dir(&p.salvage).unwrap().next().is_none());
     }
 
     #[test]

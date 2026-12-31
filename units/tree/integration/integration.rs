@@ -1219,6 +1219,50 @@ fn offline_free_releases_the_user_without_proving_a_head() {
 }
 
 #[test]
+fn a_stalled_transport_cannot_hold_a_changed_checkout_at_free() {
+    let f = Fixture::new();
+    let test = dir(&f.ok(&["copy"], copy("test", &f.head)));
+    let key = format!("{KEY}=test");
+    assert!(test.join("pushed-head.json").exists());
+    f.git
+        .run(&test.join("src"), ["checkout", "--detach", &f.base])
+        .unwrap();
+    let pipe = f.root.join("stall");
+    let mut child = f
+        .command(&["free"])
+        .env("HGL_TREE_GIT_TIMEOUT_SECS", "1")
+        .env("HGL_AI_LOG", "warn")
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "url.ssh://forge.invalid/demo.insteadOf")
+        .env("GIT_CONFIG_VALUE_0", f.root.join("demo.git"))
+        .env("GIT_SSH_VARIANT", "ssh")
+        .env("STALL", &pipe)
+        .env(
+            "GIT_SSH_COMMAND",
+            r#"sh -c 'mkfifo "$STALL" && cat "$STALL"' transport"#,
+        )
+        .args(["--request", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let request = json!({"key":key,"user":turn("test")});
+    write!(child.stdin.take().unwrap(), "{request}").unwrap();
+    let out = child.wait_with_output().unwrap();
+    let log = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success() && pipe.exists(), "{log}");
+    assert!(log.contains("deadline expired"), "{log}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["freed"],
+        true
+    );
+    assert!(!test.join("user.json").exists());
+    assert!(!test.join("pushed-head.json").exists());
+    f.ok(&["copy"], copy("test", &f.head));
+}
+
+#[test]
 fn offline_free_at_a_different_commit_forgets_the_old_proof() {
     let f = Fixture::new();
     let test = dir(&f.ok(&["copy"], copy("test", &f.head)));

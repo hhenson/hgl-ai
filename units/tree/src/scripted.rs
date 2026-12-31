@@ -548,3 +548,31 @@ fn failed_forge_probes_name_the_cause_without_the_address() {
         assert!(!detail.contains("private.invalid") && !detail.contains("hidden"));
     }
 }
+
+#[test]
+fn advertised_fetch_distinguishes_storage_and_authentication_errors() {
+    for why in ["No space left on device", "Authentication failed"] {
+        let f = fixture();
+        let address = "https://private.invalid/hidden";
+        let listing = format!("{}\trefs/heads/main\n", "a".repeat(40));
+        f.script.expect(&[("ls-remote", 0, &listing)]);
+        f.script.expect_failure(
+            "fetch",
+            128,
+            &format!("fatal: {why} for {address}\n{}", "x".repeat(4096)),
+        );
+        let err = f
+            .trees
+            .advertised(&f.dir.join("src"), address, Some("main"))
+            .unwrap_err();
+        f.script.done();
+        let TreeError::BranchBlocked(detail) = err else {
+            panic!("{err}")
+        };
+        assert!(
+            detail.contains("fetch") && detail.contains("128") && detail.contains(why),
+            "{detail}"
+        );
+        assert!(!detail.contains("private.invalid") && !detail.contains("xxx"));
+    }
+}
