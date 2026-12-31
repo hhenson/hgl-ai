@@ -1366,13 +1366,14 @@ impl Entry {
 
     // One whose turn has come.
     async fn admitted(hub: &dyn Hub, seq: u64) -> Result<Self> {
-        let doc = hub.doc_get(&entry_key(seq)).await?;
-        let doc = doc.context("missing event")?;
+        let key = entry_key(seq);
+        let doc = hub.doc_get(&key).await?;
+        let doc = doc.with_context(|| format!("{key} at EVT {seq}: missing event"))?;
         let msg = Message::decode(
             &serde_json::to_vec(wire(&doc.value))?,
             Place::new(EVENTS, seq),
         )
-        .map_err(anyhow::Error::msg)?;
+        .map_err(|cause| anyhow::anyhow!("{key} at EVT {seq}: {cause}"))?;
         let at = doc.value["at"].as_str().map(str::to_owned);
         Ok(Self {
             at: at.unwrap_or_else(|| utc_stamp(doc.created)),
@@ -1927,6 +1928,7 @@ struct Inner {
     slot: Mutex<Option<Picture>>,
     reading: Reading,
     every: saved::Every,
+    attempts: rebuild::Attempts,
     // What came of the event that was handled before the service took it.
     ahead: std::sync::Mutex<Option<(Place, String, Handled)>>,
 }
@@ -1952,10 +1954,18 @@ impl Projector {
     /// With the settings of the service: the durations that `doc.state.usual` shows,
     /// and the pace of [`Projector::read_beside`].
     pub fn configured(durations: Shown, beside: BesideReads) -> Self {
+        Self::configured_with_attempts(durations, beside, rebuild::Attempts::default())
+    }
+    fn configured_with_attempts(
+        durations: Shown,
+        beside: BesideReads,
+        attempts: rebuild::Attempts,
+    ) -> Self {
         let mut reading = Reading::showing(durations);
         reading.beside_reads = Some(beside);
         Self(Arc::new(Inner {
             reading,
+            attempts,
             ..Default::default()
         }))
     }
@@ -2108,6 +2118,25 @@ impl Projector {
             }
         }
         let key = entry_key(msg.place.seq);
+        // Startup may have folded and saved this commit before the kit got
+        // its acknowledgement. A conflicting create would read the key again.
+        if let Some(p) = slot.as_ref()
+            && p.through == msg.place.seq
+            && msg.place.stream == EVENTS
+            && p.ids.get(&msg.env.id) == Some(&p.through)
+            && !p.skipped.contains_key(&p.through)
+            && p.pending_tail.is_none()
+            && p.retry_after.is_none()
+            && p.unsettled.is_none()
+            && disposition(msg).is_none()
+            && let Some(saved) = hub.doc_get(&key).await?
+            && saved.value["pending"].is_null()
+            && saved.value["retried_after"].is_null()
+            && *wire(&saved.value) == msg.to_json()
+            && owns(hub, p.writer).await?
+        {
+            return Ok(Handled::Done);
+        }
         // Keep the time at which the hub took the event from the first write
         // on. State can handle a backlog long after that.
         let mut entry = json!({"message":msg.to_json(),"pending":true});
@@ -2200,7 +2229,7 @@ impl Projector {
     async fn rebuild(&self, hub: &dyn Hub, req: &Message, ov: &Override) -> Result<Changed> {
         let mut guard = self.0.slot.lock().await;
         *guard = None;
-        rebuild::run(hub, req, ov).await
+        rebuild::run(hub, req, ov, self.0.attempts).await
     }
 }
 #[async_trait::async_trait]
@@ -2232,18 +2261,30 @@ impl Unit for Projector {
     async fn way_or_later(&self, ctx: &Ctx, req: &Message, ov: &Override) -> Option<WayOutcome> {
         // One that is refused anyway need not wait.
         let version = format!("override.state.v{}", req.env.v);
-        if self.0.reading.busy() && schema::accepts(&version, &req.body) {
+        if !schema::accepts(&version, &req.body) {
+            return Some(WayOutcome::Refused("invalid rebuild".into()));
+        }
+        if self.0.reading.busy() {
             return None;
         }
-        Some(self.way(ctx, req, ov).await)
+        // The service returns this delivery with its retry delay. No refusal
+        // or override record is written for an uncertain operation.
+        match self.rebuild(ctx.hub.as_ref(), req, ov).await {
+            Ok(c) => Some(WayOutcome::Done(c)),
+            Err(e) if e.is::<HubError>() => None,
+            Err(e) => Some(WayOutcome::Refused(e.to_string())),
+        }
     }
     async fn way(&self, ctx: &Ctx, req: &Message, ov: &Override) -> WayOutcome {
-        if !schema::accepts(&format!("override.state.v{}", req.env.v), &req.body) {
-            return WayOutcome::Refused("invalid rebuild".into());
-        }
-        match self.rebuild(ctx.hub.as_ref(), req, ov).await {
-            Ok(c) => WayOutcome::Done(c),
-            Err(e) => WayOutcome::Refused(e.to_string()),
+        // Direct callers have no delivery to return. Wait a redelivery interval
+        // outside the writer lock before asking again under the same ID.
+        let clock = ctx.hub.clock();
+        loop {
+            if let Some(answer) = self.way_or_later(ctx, req, ov).await {
+                return answer;
+            }
+            let wait = chrono::Duration::from_std(hgl_ai_kit::hub::nats::ACK_WAIT).unwrap();
+            clock.until(clock.now() + wait).await;
         }
     }
 }
