@@ -612,8 +612,9 @@ no place has room.
 **When it goes back.** Once an earlier place has room and at least `return_pct` left in
 every window, the first such. Between the margins nothing moves, so it does not swing. A
 place that the controller asked for is kept until the role leaves it by rule. That is so
-too where the role was there already: `asked` in the document records it. An ask for a
-place with no room, or with `leave_pct` or less left in a window, is refused.
+too where the role was there already: the document then has the cause `asked`, the
+`request` and `asked`, with the same `number` and no event. An ask for a place with no
+room, or with `leave_pct` or less left in a window, is refused.
 
 **Between turns.** The document names the place of the next turn. A turn that runs ends
 where it started, and no bridge starts another before that end is on record. A note is

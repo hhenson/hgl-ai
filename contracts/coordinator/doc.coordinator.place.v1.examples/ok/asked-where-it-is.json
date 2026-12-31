@@ -7,8 +7,8 @@
     "model": "model-b",
     "host": "host-b"
   },
-  "cause": "spent",
-  "reason": "claude-b: 5h is spent",
+  "cause": "asked",
+  "reason": "finish the comparison on codex-b",
   "since": "20261231T110000Z",
   "rules": 41,
   "from": {
@@ -21,5 +21,6 @@
     "request": "req-move-0002",
     "at": "20261231T113000Z",
     "reason": "finish the comparison on codex-b"
-  }
+  },
+  "request": "req-move-0002"
 }

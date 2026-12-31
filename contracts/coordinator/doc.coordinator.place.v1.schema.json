@@ -29,7 +29,7 @@
     "cause": {
       "type": "string",
       "pattern": "^[a-z][a-z0-9-]{0,31}$",
-      "description": "Why the role serves at this place. Open list: `start`, `margin`, `stop`, `spent`, `closed`, `back`, `pin`, `asked`, `rules`; a reader takes any other as \"other\". start: the first place that was recorded. margin: a window of the place before came within `leave_pct` of its stop. stop: it reached the stop. spent: the vendor's limit was reached. closed: the account of the place before was signed out, held itself or by its host, reserved for another or over its limit of workers. back: an earlier place has room again. pin: the operator pinned it. asked: the controller asked for it (req.coordinator.move). rules: the row no longer has the place before, or the account has another host now. A move that ends a wait has the cause for which the place before had no room."
+      "description": "Why the role serves at this place. Open list: `start`, `margin`, `stop`, `spent`, `closed`, `back`, `pin`, `asked`, `rules`; a reader takes any other as \"other\". start: the first place that was recorded. margin: a window of the place before came within `leave_pct` of its stop. stop: it reached the stop. spent: the vendor's limit was reached. closed: the account of the place before was signed out, held itself or by its host, reserved for another or over its limit of workers. back: an earlier place has room again. pin: the operator pinned it. asked: the controller asked for it (req.coordinator.move), also where the role was there already. rules: the row no longer has the place before, or the account has another host now. A move that ends a wait has the cause for which the place before had no room."
     },
     "reason": {
       "type": "string",
@@ -40,7 +40,7 @@
     "request": {
       "type": "string",
       "pattern": "^[A-Za-z0-9_-]{1,160}$",
-      "description": "For the causes `pin` and `asked`: the envelope id of the request that moved it."
+      "description": "For the causes `pin` and `asked`: the envelope id of the request."
     },
     "since": {
       "type": "string",
@@ -99,7 +99,7 @@
     },
     "asked": {
       "type": "object",
-      "description": "The controller's ask that keeps the role at this place (req.coordinator.move), whether it moved the role there or found it there. While it stands the role does not go back to an earlier place. Absent: none. It ends with the next move, unless that only follows the account to another host, and with a pin.",
+      "description": "The controller's ask that keeps the role at this place (req.coordinator.move), whether it moved the role there or found it there. Taking it also sets `cause` to `asked`, with `reason` and `request`. It is a part of its own since a move that only follows the account to another host has the cause `rules` and keeps the ask. While it stands the role does not go back to an earlier place. Absent: none. It ends with the next move, unless that only follows the account to another host, and with a pin.",
       "properties": {
         "request": {
           "type": "string",
