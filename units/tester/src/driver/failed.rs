@@ -101,10 +101,7 @@ fn show(
         .iter()
         .map(|t| reason::choose(text, t.start..t.end, report, limits))
         .collect();
-    let wanted: Vec<_> = choices
-        .iter()
-        .flat_map(|c| c.reasons.iter().chain(&c.last).cloned())
-        .collect();
+    let wanted: Vec<_> = choices.iter().flat_map(|c| c.wanted().cloned()).collect();
     let width = limits.failed_line_bytes as usize;
     let Ok(shown) = reason::show(text, &wanted, None, width) else {
         return;
@@ -113,10 +110,8 @@ fn show(
     for (test, choice) in tests.into_iter().zip(choices) {
         let first = reason::plain(test.message.lines().next().unwrap_or_default());
         let first = crate::redact::cut(first, width);
-        let mut next = |count: usize| shown.by_ref().take(count).flatten().collect();
-        let (reasons, last) = (next(choice.reasons.len()), next(choice.last.len()));
         let command = reason::command(run, file, test.start..test.end);
-        test.message = choice.message(first, reasons, last, &command);
+        test.message = choice.message(first, &mut shown, &command);
     }
 }
 
@@ -214,4 +209,38 @@ fn reporting_reads_only_the_logs_it_uses() {
             assert!(!test.message.contains("hunter2"));
         }
     }
+}
+
+#[test]
+fn the_complete_failure_including_block_lengths_fits_one_reply() {
+    let limits = Failed {
+        failed_lines: 1000,
+        ..Default::default()
+    };
+    let line = format!("error: {}\n", "x".repeat(78));
+    let log = line.repeat(750);
+    let mut test = of_step("suite", String::new(), 0..log.len() as u64);
+    show(
+        &limits,
+        log.as_bytes(),
+        vec![&mut test],
+        "RUN",
+        "suite",
+        false,
+    );
+
+    let message = &test.message;
+    assert!(message.len() <= 64 << 10, "{} bytes", message.len());
+    let (body, footer) = message.rsplit_once('\n').unwrap();
+    let count = body.lines().count();
+    assert!((1..750).contains(&count));
+    assert_eq!(body, line.repeat(count).trim_end());
+    assert_eq!(
+        footer,
+        format!(
+            "[reasons 750, shown {count}; parser 0; block lines {}; left out: passed lines 0, warnings 0; output: `hgl-ai test log RUN --step suite --bytes 0-64500`]",
+            vec!["1"; count].join(",")
+        )
+    );
+    assert!(message.len() + line.len() + 2 > 64 << 10);
 }

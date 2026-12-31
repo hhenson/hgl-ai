@@ -584,7 +584,17 @@ async fn the_lists_switch_trains_on_and_off_in_the_middle_of_a_run() -> Result<(
     lander_list(&run, true)?;
     idle(&run).await;
     let why = "waiting for individual gates to finish";
-    assert!(row(told(&run.hub, 34).last().unwrap(), 5).1.contains(why));
+    let statuses = told(&run.hub, 34);
+    let wait = row(statuses.last().unwrap(), 5).1;
+    let health = super::super::super::health(&run.fleet).await?;
+    for reason in [
+        why,
+        "queued or running",
+        single[0].body["id"].as_str().unwrap(),
+    ] {
+        assert!(wait.contains(reason), "{wait}");
+        assert!(health.contains(reason), "{health}");
+    }
     pass(&run, &single).await?;
     run.until(|hub| gates(hub).len() == 6).await?;
     nothing_landed(&run, &base).await?;

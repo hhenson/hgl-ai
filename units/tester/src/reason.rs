@@ -590,11 +590,10 @@ fn split(limits: &Failed) -> (usize, usize) {
 
 /// What to show of one failed test.
 pub(crate) struct Choice {
-    pub reasons: Vec<Wanted>,
+    reasons: Vec<Vec<Wanted>>,
     /// The last lines, without those of `reasons`.
-    pub last: Vec<Wanted>,
+    last: Vec<Wanted>,
     blocks: usize,
-    blocks_shown: usize,
     before: usize,
     lines: usize,
     passed: usize,
@@ -609,7 +608,7 @@ pub(crate) fn choose(text: &[u8], part: Range<u64>, report: bool, limits: &Faile
     let mut bytes = MAX;
     let shares = share(part.blocks.iter(), most, &mut bytes, limits);
     let blocks = part.blocks.iter().zip(&shares);
-    let shown: Vec<_> = blocks.flat_map(|(block, n)| &block[..*n]).collect();
+    let shown: Vec<_> = blocks.clone().flat_map(|(block, n)| &block[..*n]).collect();
     let last = if part.found == 0 {
         part.any.last(most + tail, bytes, limits, |_| true)
     } else {
@@ -621,12 +620,14 @@ pub(crate) fn choose(text: &[u8], part: Range<u64>, report: bool, limits: &Faile
     };
     Choice {
         blocks: part.found,
-        blocks_shown: shares.iter().filter(|n| **n > 0).count(),
         before: last.first().map_or(part.lines, |l| l.at),
         lines: part.lines,
         passed: part.passed,
         warnings: part.warnings,
-        reasons: join(shown, limits),
+        reasons: blocks
+            .filter(|(_, n)| **n > 0)
+            .map(|(block, n)| join(&block[..*n], limits))
+            .collect(),
         last: join(&last, limits),
     }
 }
@@ -696,81 +697,161 @@ pub(crate) fn command(run: &str, file: &str, part: Range<u64>) -> String {
 }
 
 impl Choice {
-    /// Put the message together. `first` is the reason that the parser read, and `command`
-    /// shows the whole output.
+    /// Keep each block's ranges together until we know how many masked lines they gave.
+    pub(crate) fn wanted(&self) -> impl Iterator<Item = &Wanted> {
+        self.reasons.iter().flatten().chain(&self.last)
+    }
+
+    /// Consume this choice's part of the output of [`show`], in [`Self::wanted`] order.
     pub(crate) fn message(
         &self,
         first: String,
-        reasons: Vec<String>,
-        last: Vec<String>,
+        shown: &mut impl Iterator<Item = Vec<String>>,
         command: &str,
     ) -> String {
-        let known = |l: &String| l.trim() == first.trim();
+        let mut message = Vec::new();
+        let mut lengths = Vec::new();
+        for block in &self.reasons {
+            let before = message.len();
+            message.extend(shown.by_ref().take(block.len()).flatten());
+            if message.len() > before {
+                lengths.push(message.len() - before);
+            }
+        }
+        let last: Vec<_> = shown.take(self.last.len()).flatten().collect();
         // The panic of a test that ran `hgl test` can begin with a case that passed.
         let noise = self.lines > 0 && WARNING.is_match(&first)
             || self.blocks > 0 && PASSED.is_match(&first);
-        let known = first.is_empty() || noise || reasons.iter().chain(&last).any(known);
-        let mut message: Vec<_> = (!known).then_some(first).into_iter().collect();
+        let known = message
+            .iter()
+            .chain(&last)
+            .any(|l| l.trim() == first.trim());
+        let parser = usize::from(!first.is_empty() && !noise && !known);
+        if parser == 1 {
+            message.insert(0, first);
+        }
         if self.blocks == 0 {
             message.extend(last);
             if self.lines > 0 {
                 message.push(format!(
-                    "[no reason found; lines before these {}; left out: warnings {}; output: {command}]",
+                    "[no reason found; lines before these {}; parser {parser}; left out: warnings {}; output: {command}]",
                     self.before, self.warnings
                 ));
             }
-            return message.join("\n");
+            return fit(message.join("\n"));
         }
-        message.extend(reasons);
         if !last.is_empty() {
             message.push(LAST.into());
             message.extend(last);
         }
         message.push(format!(
-            "[reasons {}, shown {}; left out: passed lines {}, warnings {}; output: {command}]",
-            self.blocks, self.blocks_shown, self.passed, self.warnings
+            "[reasons {}, {}; left out: passed lines {}, warnings {}; output: {command}]",
+            self.blocks,
+            layout(parser, &lengths),
+            self.passed,
+            self.warnings
         ));
-        message.join("\n")
+        fit(message.join("\n"))
     }
 }
 
-/// The closing line of a [`Choice::message`]: what is before its one figure that changes
-/// when the message is shortened, that figure, and what is after it.
-static CLOSING: LazyLock<Regex> = LazyLock::new(|| {
-    regex(
-        r"^(\[reasons \d+, shown |\[no reason found; lines before these )(?:at most )?(\d+)(;.*\])$",
+fn layout(parser: usize, lengths: &[usize]) -> String {
+    let sizes = if lengths.is_empty() {
+        "-".to_owned()
+    } else {
+        lengths
+            .iter()
+            .map(usize::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    format!(
+        "shown {}; parser {parser}; block lines {sizes}",
+        lengths.len()
     )
-});
+}
 
-/// Halve what a message shows between its first line and its closing one, which then tells
-/// what is left. Reasons are kept from the start, other output from the end. None if there
-/// is nothing between them.
+static REASONS: LazyLock<Regex> = LazyLock::new(|| {
+    regex(r"^(\[reasons \d+, )shown \d+; parser ([01]); block lines (-|\d+(?:,\d+)*)(;.*\])$")
+});
+static NO_REASON: LazyLock<Regex> =
+    LazyLock::new(|| regex(r"^(\[no reason found; lines before these )(\d+)(;.*\])$"));
+
+/// Selection estimates the cost of log lines. Masking, the parser lead and the
+/// footer change it. Only on overflow, find the most lines that fit with their
+/// updated footer. The bounded first line and log command fit on their own.
+pub(crate) fn fit(message: String) -> String {
+    if message.len() <= MAX as usize {
+        return message;
+    }
+    let lines: Vec<_> = message.split('\n').collect();
+    let mut low = 0;
+    let mut high = lines.len().saturating_sub(2);
+    let mut best = None;
+    while low < high {
+        let mid = low.midpoint(high);
+        let Some(candidate) = reduce(&lines, |_| mid) else {
+            break;
+        };
+        if candidate.len() <= MAX as usize {
+            best = Some(candidate);
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    best.unwrap_or_else(|| cut(message, MAX as usize))
+}
+
+/// Keep the first line and footer. Halve the rest from the end for reasons, from the
+/// start for other output. A partial block still counts, with only its remaining lines.
 pub(crate) fn shorten(message: &str) -> Option<String> {
     let lines: Vec<_> = message.split('\n').collect();
+    reduce(&lines, |n| n / 2)
+}
+
+/// `keep` chooses how many of the lines between the first and the footer survive.
+fn reduce(lines: &[&str], keep: impl FnOnce(usize) -> usize) -> Option<String> {
     let (first, rest) = lines.split_first()?;
-    let closing = rest.last().and_then(|l| CLOSING.captures(l));
-    let shown = &rest[..rest.len() - usize::from(closing.is_some())];
-    if shown.is_empty() {
-        return None;
+    let (footer, shown) = rest.split_last()?;
+    if let Some(c) = REASONS.captures(footer) {
+        if shown.is_empty() {
+            return None;
+        }
+        let parser = c[2].parse::<usize>().ok()?;
+        let mut kept = &lines[..1 + keep(shown.len())];
+        let mut room = kept.len() - parser;
+        let mut lengths = Vec::new();
+        for size in c[3].split(',').take_while(|s| *s != "-") {
+            if room == 0 {
+                break;
+            }
+            let n = room.min(size.parse().ok()?);
+            lengths.push(n);
+            room -= n;
+        }
+        // Only the line immediately after the blocks is a separator.
+        if room == 1 && kept.last() == Some(&LAST) && kept.len() > 1 {
+            kept = &kept[..kept.len() - 1];
+        }
+        let closing = format!("{}{}{}", &c[1], layout(parser, &lengths), &c[4]);
+        return Some([kept, &[closing.as_str()]].concat().join("\n"));
     }
-    let Some(closing) = closing else {
-        let kept = &shown[shown.len().div_ceil(2)..];
-        return Some([&[*first], kept].concat().join("\n"));
-    };
-    let figure: usize = closing[2].parse().ok()?;
-    let (kept, figure) = if closing[1].starts_with("[reasons") {
-        let kept = &shown[..shown.len() / 2];
-        let kept = kept.strip_suffix(&[LAST]).unwrap_or(kept);
-        let reasons = kept.iter().position(|l| *l == LAST).unwrap_or(kept.len());
-        // The lines do not tell which of them begin a block. Each block has one, and the
-        // first line of the message can be one.
-        (kept, format!("at most {}", figure.min(reasons + 1)))
-    } else {
-        let gone = shown.len().div_ceil(2);
-        (&shown[gone..], (figure + gone).to_string())
-    };
-    let closing = format!("{}{figure}{}", &closing[1], &closing[3]);
-    Some([&[*first], kept, &[closing.as_str()]].concat().join("\n"))
+    if let Some(c) = NO_REASON.captures(footer) {
+        if shown.is_empty() {
+            return None;
+        }
+        let gone = shown.len() - keep(shown.len());
+        let before = c[2].parse::<usize>().ok()?.checked_add(gone)?;
+        let closing = format!("{}{before}{}", &c[1], &c[3]);
+        return Some(
+            [&[*first], &shown[gone..], &[closing.as_str()]]
+                .concat()
+                .join("\n"),
+        );
+    }
+    let kept = &rest[rest.len() - keep(rest.len())..];
+    Some([&[*first], kept].concat().join("\n"))
 }
 
 /// A message without all but its first line. None if it has no other.

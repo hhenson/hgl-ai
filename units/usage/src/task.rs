@@ -667,13 +667,17 @@ pub(crate) struct Earlier {
 
 impl Earlier {
     pub(crate) async fn open(hub: &dyn Hub, kinds: &[&str]) -> Result<Self> {
-        Ok(Self {
+        Ok(Self::between(kinds, 0, hub.events_tail().await?))
+    }
+
+    pub(crate) fn between(kinds: &[&str], after: u64, tail: Place) -> Self {
+        Self {
             kinds: kinds.iter().map(|kind| (*kind).to_owned()).collect(),
-            at: Place::new(EVENTS, 0),
-            tail: hub.events_tail().await?,
+            at: Place::new(EVENTS, after),
+            tail,
             gone: 0,
             unread: 0,
-        })
+        }
     }
 
     pub(crate) async fn next(&mut self, hub: &dyn Hub) -> Result<Option<Message>> {

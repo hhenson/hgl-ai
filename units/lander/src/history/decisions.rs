@@ -100,6 +100,9 @@ impl History {
         if saved.recovery_pending() {
             saved.recovery = std::mem::take(&mut self.recovery);
         }
+        if saved.mended.is_none() {
+            saved.mended = self.mended.take();
+        }
         saved.health = self.health.take();
         *self = saved;
         self.report_health();
@@ -109,6 +112,16 @@ impl History {
     /// A readable copy still lets the journal settle an earlier push. Only
     /// startup and maintenance can defer. A landing view needs the marker.
     pub(crate) async fn try_recovery(&mut self) -> Result<()> {
+        if !self.head.archived
+            && let Err(e) = self.archive_controls().await
+        {
+            let why = crate::redact::redact(&e.to_string());
+            tracing::warn!(%why, "control turn migration deferred");
+            // Another writer may have published a new root and retired this
+            // one. Recheck a fresh head on the next maintenance pass.
+            self.verify_index = true;
+        }
+        // Retained decisions can expire while an unrelated page stays unreadable.
         match Box::pin(self.recover_decisions()).await {
             Err(e) if e.is::<NotNow>() && e.is::<HubError>() => {
                 let why = crate::redact::redact(&e.to_string());
@@ -138,7 +151,9 @@ impl History {
             if !conflict && !unread::is_unreadable(&error) {
                 return Err(error);
             }
-            let saved = Self::saved(self.hub.clone(), &self.figures).await?;
+            let mut saved = Self::saved(self.hub.clone(), &self.figures).await?;
+            // This reload did not verify the index.
+            saved.verify_index = self.verify_index;
             if !conflict && saved.head_revision == self.head_revision {
                 return Err(error);
             }
@@ -240,31 +255,16 @@ impl History {
                 &mut self.recovery.pages,
             )
             .await?;
-            (head.root, old) = match self
-                .index
-                .stage(head.root.as_ref(), changes, &mut created)
-                .await
-            {
-                Ok(update) => update,
-                Err(e) => {
-                    self.index.forget(created).await;
-                    return Err(e);
-                }
-            };
-            head.indexed += found.len() as u64;
-            head.facts += found.len() as u64;
+            let added = found.len() as u64;
+            old = self.stage_index(&mut head, changes, &mut created).await?;
+            head.indexed += added;
+            head.facts += added;
         }
         for seq in known {
             self.recovery.candidates.remove(&seq);
         }
         head.writer_decisions = true;
-        if let Err(e) = self.save_head(head).await {
-            // A lost acknowledgement can mean the new root is already live.
-            if matches!(e.downcast_ref(), Some(HubError::Conflict { .. })) {
-                self.index.forget(created).await;
-            }
-            return Err(e);
-        }
+        self.publish_index(head, created).await?;
         self.recovery = Recovery::default();
         self.index.forget(old).await;
         Ok(())
