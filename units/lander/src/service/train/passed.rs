@@ -66,6 +66,7 @@ impl Lander {
             platforms: Vec::new(),
             search: None,
             restart: None,
+            sent: None,
         };
         let last = candidates.last().context("empty stack")?;
         if gate.tip().tree != tip.tree || gate.tip().head != tip.head {

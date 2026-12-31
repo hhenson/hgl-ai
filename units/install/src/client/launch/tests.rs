@@ -205,34 +205,36 @@ fn the_operators_file_gets_deploy_and_follows_it() {
 fn a_program_waits_for_an_agent_that_has_not_read_its_settings() {
     let dir = OwnedDir::new("stale").unwrap();
     let host = hub(&dir);
+    // The settings were written at 07:00:00 and got their name at 07:00:05.
+    let at = |stamp| hgl_ai_kit::clock::parse_stamp(stamp).unwrap().into();
+    let times = [at("20261218T070000Z"), at("20261218T070005Z")];
     let asked = |state: &'static str, since: &'static str| {
-        host.agent_knows_its_units(move |args: &[&str]| {
+        let control = move |args: &[&str]| {
             let start = args.contains(&"ExecMainStartTimestamp");
             Ok(if start { since } else { state }.to_owned())
-        })
+        };
+        host.agent_knows_its_units(control, |_| Ok(times))
     };
-    let (before, after) = (
-        "Sat 2000-01-01 00:00:00.000000 UTC",
-        "Fri 2100-01-01 00:00:00.000000 UTC",
-    );
+    let before = "Fri 2026-12-18 06:59:59.000000 UTC";
     // No agent is staged.
     asked("active", before).unwrap();
     let path = host.base.join("services/deploy-agent.toml");
     host.managed.write(&path, "", None).unwrap();
     asked("inactive", before).unwrap();
-    asked("active", after).unwrap();
-    // Its text is from before the agent's start, and it got its name after that: the agent read
-    // the file that was there then.
-    let written: std::time::SystemTime = hgl_ai_kit::clock::parse_stamp("19990101T000000Z")
-        .unwrap()
-        .into();
-    let file = File::options().write(true).open(&path).unwrap();
-    file.set_modified(written).unwrap();
-    let why = asked("active", before).unwrap_err().to_string();
-    assert!(
-        why.contains("systemctl --user restart hgl-v3-deploy-agent"),
-        "{why}"
-    );
+    asked("active", "Fri 2026-12-18 07:00:05.010001 UTC").unwrap();
+    for since in [
+        before,
+        // It read the file that had the name then.
+        "Fri 2026-12-18 07:00:03.000000 UTC",
+        // The clock of a file can be a tick behind.
+        "Fri 2026-12-18 07:00:05.010000 UTC",
+    ] {
+        let why = asked("active", since).unwrap_err().to_string();
+        assert!(
+            why.contains("systemctl --user restart hgl-v3-deploy-agent"),
+            "{since}: {why}"
+        );
+    }
 }
 
 #[test]

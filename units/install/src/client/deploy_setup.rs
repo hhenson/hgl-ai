@@ -220,24 +220,17 @@ fn paired(host: &Host, settings: &Settings, name: &str) -> bool {
 
 /// The program of `name` that really runs here: that of its pair or in its place, or the one
 /// that stage put here.
-fn runs(
-    host: &Host,
-    settings: &Settings,
-    places: &BTreeMap<String, PathBuf>,
-    name: &str,
-) -> Result<PathBuf> {
+fn runs(host: &Host, settings: &Settings, name: &str) -> Result<PathBuf> {
     // A launcher stays the same file over a roll, and the agent would not look again.
     if let Some(file) = pair::launcher(host, settings, name)? {
-        if let Some(dir) = places.get(name)
-            && ready(host, settings, name, dir)?
-        {
-            return Ok(dir.join("bin").join(name));
-        }
-        anyhow::bail!(
-            "{} does not start the program in the directory of {name} that this run was given, or \
-             its move is not over. First: install pair {name}",
-            file.display()
-        );
+        // They say so, whatever directories this run was given.
+        return pair::launched(host, settings, name)?.with_context(|| {
+            format!(
+                "{} is a launcher, and not every file of {name} here starts the same program: its \
+                 move is not over. First: install pair {name}",
+                file.display()
+            )
+        });
     }
     let mut apps = APPLICATIONS.iter().filter(|app| pair::unit_of(app) == name);
     if let Some(app) = apps.find(|app| pair::in_use(&host.home, app)) {
@@ -572,7 +565,7 @@ fn render_hub(host: &Host, settings: &Settings, machine: &str, given: &Given) ->
     match &given.observe {
         Some(names) => {
             for name in names {
-                let binary = plain(&runs(host, settings, &places, name)?)?;
+                let binary = plain(&runs(host, settings, name)?)?;
                 let program = toml::Table::from_iter([("binary".to_owned(), binary)]);
                 observed.insert(name.clone(), program.into());
             }
@@ -941,21 +934,29 @@ mod tests {
         let head = "#!/bin/sh\n# Written by hgl-ai install pair\n";
         p.host.put_launchers(&copies, head).unwrap();
         left_out(&mut p, "a launcher of nothing");
+        let unsettled = |p: &mut Place| {
+            p.choose("none", "tree");
+            let why = p.print().unwrap_err().to_string();
+            assert!(why.contains("its move is not over"), "{why}");
+            (p.given.units, p.given.observe) = (None, None);
+        };
+        unsettled(&mut p);
         // The agent would roll these places, and each call would start the one in others.
-        let other = launcher(Path::new(pair::ROOT));
-        p.host.put_launchers(&copies, &other).unwrap();
+        let elsewhere = p.host.home.join("root's own");
+        p.host
+            .put_launchers(&copies, &launcher(&elsewhere))
+            .unwrap();
         left_out(&mut p, "a launcher of another place");
+        // To observe it, what its launchers start counts, and not the directories of this run.
         p.choose("none", "tree");
-        let why = p.print().unwrap_err().to_string();
-        assert!(
-            why.contains("does not start the program in the directory of tree"),
-            "{why}"
-        );
+        let program = observed(&parsed(&p.print().unwrap()))["tree"].clone();
+        assert_eq!(program, elsewhere.join("tree/bin/tree"));
         (p.given.units, p.given.observe) = (None, None);
         p.host
             .put_launchers(&copies[..1], &launcher(&root))
             .unwrap();
         left_out(&mut p, "one of its launchers");
+        unsettled(&mut p);
         p.host.put_launchers(&copies, &launcher(&root)).unwrap();
         p.settings = p.host.settings().unwrap();
         // Its program is the one to look at, and no launcher.

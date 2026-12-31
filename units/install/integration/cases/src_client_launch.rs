@@ -643,6 +643,42 @@ if [ "$1" = builder ]; then checks change; fi
         Ok(settings)
     }
 
+    // The file system's own times, over the rename by which a stage publishes. An agent that
+    // starts before it reads the old file, though the new text is already written.
+    #[test]
+    fn an_agent_that_starts_before_the_rename_has_not_read_the_new_settings() -> Result<()> {
+        use std::{thread::sleep, time::Duration};
+        let dir = OwnedDir::new("rename")?;
+        let host = shared_host(&dir)?;
+        let services = host.base.join("services");
+        files::directory(&services, true)?;
+        let path = services.join("deploy-agent.toml");
+        host.managed.write(&path, "", None)?;
+        let asked = |since: std::time::SystemTime| {
+            let since = hgl_ai_kit::clock::Time::from(since);
+            let since = since.format("%a %Y-%m-%d %H:%M:%S%.6f UTC").to_string();
+            let control = move |args: &[&str]| {
+                let start = args.contains(&"ExecMainStartTimestamp");
+                Ok(if start { since.as_str() } else { "active" }.to_owned())
+            };
+            host.agent_knows_its_units(control, crate::pair::times)
+        };
+        // More than the step of the clock that stamps files.
+        let step = Duration::from_millis(50);
+        let draft = services.join("draft");
+        host.managed.write(&draft, "# new\n", None)?;
+        sleep(step);
+        let between = std::time::SystemTime::now();
+        asked(between)?;
+        sleep(step);
+        fs::rename(&draft, &path)?;
+        assert!(path.metadata()?.modified()? + Duration::from_millis(10) < between);
+        let why = asked(between).unwrap_err().to_string();
+        assert!(why.contains("since before its settings changed"), "{why}");
+        sleep(step);
+        asked(std::time::SystemTime::now())
+    }
+
     #[test]
     fn linux_tester_launcher_omits_macos_ramdisk_commands() -> Result<()> {
         let dir = OwnedDir::new("linux-scratch")?;

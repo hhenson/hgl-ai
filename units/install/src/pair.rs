@@ -17,11 +17,11 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 mod command;
-pub use command::{in_place, launcher};
+pub use command::{in_place, launched, launcher};
 
 /// Each unit's protected directory is here, by its name.
 pub const ROOT: &str = "/opt/hgl-v3/units";
@@ -260,13 +260,13 @@ pub fn to_stop(
 }
 
 /// What systemd says with `--timestamp=us+utc`: `Fri 2026-12-18 06:58:31.036331 UTC`.
-fn started(said: &str) -> Option<std::time::SystemTime> {
+fn started(said: &str) -> Option<SystemTime> {
     let [_, day, time, "UTC"] = said.split(' ').collect::<Vec<_>>()[..] else {
         return None;
     };
     let (whole, micros) = time.split_once('.').filter(|(_, m)| m.len() == 6)?;
     let stamp = format!("{day}T{whole}Z").replace(['-', ':'], "");
-    let whole: std::time::SystemTime = hgl_ai_kit::clock::parse_stamp(&stamp)?.into();
+    let whole: SystemTime = hgl_ai_kit::clock::parse_stamp(&stamp)?.into();
     Some(whole + Duration::from_micros(micros.parse().ok()?))
 }
 
@@ -362,6 +362,10 @@ pub trait Io {
     /// Whether deploy's agent has its note of an order at `path`.
     fn noted(&self, path: &Path) -> bool {
         there(path.into())
+    }
+    /// As [`times`] has them.
+    fn times(&self, path: &Path) -> Result<[SystemTime; 2]> {
+        times(path)
     }
     /// What `program` says of its health when it is asked as deploy's agent asks a unit
     /// without a service.
@@ -684,7 +688,9 @@ impl Unit {
             "deploy's agent rolls {0} already. Take {0} out of its settings {when}, and restart it",
             self.name
         );
-        if let Some(service) = stale_agent(host, |args| io.control(args, None))? {
+        if let Some(service) =
+            stale_agent(host, |args| io.control(args, None), |path| io.times(path))?
+        {
             anyhow::bail!(
                 "{service} runs since before its settings changed, so it can still roll {}. \
                  Restart it: systemctl --user restart {service}",
@@ -987,6 +993,7 @@ fn agent(host: &Host) -> Result<Option<toml::Table>> {
 pub fn stale_agent(
     host: &Host,
     control: impl Fn(&[&str]) -> Result<String>,
+    times: impl Fn(&Path) -> Result<[SystemTime; 2]>,
 ) -> Result<Option<String>> {
     let settings = host.base.join(format!("services/{AGENT}.toml"));
     if !there(settings.clone()) {
@@ -1011,19 +1018,21 @@ pub fn stale_agent(
         &service,
     ])?;
     let since = started(&said).with_context(|| format!("{service} runs since {said:?}?"))?;
-    Ok((since <= published(&settings)? + CLOCK_STEP).then_some(service))
+    let is_stale = times(&settings)?.iter().any(|t| since <= *t + CLOCK_STEP);
+    Ok(is_stale.then_some(service))
 }
 
 /// The kernel can stamp a file with the time of its last tick, at most 10 ms before.
 const CLOCK_STEP: Duration = Duration::from_millis(10);
 
-/// When the file got its name. Its text is older: it is written beside the old file, which a
-/// program that starts meanwhile still reads. The rename gives it a new change time (ctime).
-fn published(path: &Path) -> Result<std::time::SystemTime> {
+/// When the text of the file was written, and when the file got its name. The text is older: it
+/// is written beside the old file, which a program that starts meanwhile still reads. The rename
+/// gives it a new change time (ctime).
+pub fn times(path: &Path) -> Result<[SystemTime; 2]> {
     let file = path.metadata()?;
     let (seconds, nanos) = (file.ctime(), file.ctime_nsec());
     let changed = Duration::new(u64::try_from(seconds)?, u32::try_from(nanos)?);
-    Ok(file.modified()?.max(std::time::UNIX_EPOCH + changed))
+    Ok([file.modified()?, SystemTime::UNIX_EPOCH + changed])
 }
 
 /// The path of its lock, beside which it notes a roll of deploy itself.

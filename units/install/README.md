@@ -2285,8 +2285,8 @@ $install install pair notifier --back
   run from its place. One that was observed leaves `observed` once `--units` has it, also
   without `--observe`.
 - For an observed unit the table has the program that really runs: that of its pair or in its
-  place, else the one that stage put here. After an `install pair` of an observed unit, name
-  `--observe` again.
+  place, wherever that is, else the one that stage put here. After an `install pair` of an observed
+  unit, name `--observe` again.
 - `stage` replaces no program while the agent runs since before its settings changed, as it can
   still roll a unit that was taken out. Restart it first.
 - `stage` refuses an observed path that is not absolute or has no program that the login can run,

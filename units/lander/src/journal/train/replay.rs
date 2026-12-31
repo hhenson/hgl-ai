@@ -79,6 +79,7 @@ fn from_mark(mark: &str) -> Result<Kept> {
             platforms: vec![],
             search: None,
             restart: None,
+            sent: None,
         });
         kept.train_place = true;
     }
@@ -939,5 +940,76 @@ fn admission_and_release_each_invalidate_the_previous_drop() -> Result<()> {
         released.queue.asks()[0].revision,
         waiting.queue.asks()[0].revision + 2
     );
+    Ok(())
+}
+
+/// #7313: a restart finds the probe of a search that a member left under the smaller gate, if
+/// that takes it over. Any later step has requests of its own.
+#[test]
+fn a_kept_probe_stays_with_the_smaller_gate_over_a_restart() -> Result<()> {
+    let mut kept = dispatch(false)?;
+    // Nothing is decided yet while a search runs.
+    let ask = kept.attempt.take().context("no attempt")?.ask;
+    kept.queue.settle(&ask, false)?;
+    let mut old = kept.train_gate.clone().context("no gate")?;
+    old.search = Some(Search {
+        good: 0,
+        bad: 2,
+        failure: serde_json::from_value(json!({
+            "unit":old.members[0].targets[0].unit, "platform":"linux-x86_64", "request":"gate-0",
+            "build":"20261218-010000-000000", "build_revision":3, "run":null
+        }))?,
+        siblings: vec![],
+        passed: BTreeMap::new(),
+    });
+    assert_eq!(old.width(), 1);
+    let (request, after) = (old.request()?, old.after());
+    let base = old.members[0].staged.main.clone();
+    let digest = crate::plan::request_digest(
+        (&request, &old.tip().merge),
+        &base,
+        &old.members[0].targets[0].unit,
+        "linux-x86_64",
+        "",
+        after,
+        None,
+    );
+    let tag = crate::plan::request_tag(&request, after, None);
+    let job = TrainJob {
+        unit: Some(old.members[0].targets[0].unit.clone()),
+        build: format!("20261218-010000-{}", &digest[..6]),
+        platform: "linux-x86_64".into(),
+        until: Time::UNIX_EPOCH,
+    };
+    let jobs = TrainJobs::from([(format!("gate-{tag}-{}", &digest[..24]), job)]);
+    old.check_jobs(&jobs)?;
+
+    let mut next = old.clone();
+    next.members.pop();
+    next.restart();
+    let fresh = next.clone();
+    assert!(!next.take_probe(&old, &TrainJobs::new(), true)?);
+    assert_eq!(next, fresh);
+    assert!(next.take_probe(&old, &jobs, true)?);
+    assert!(next.search.is_none() && next.keeps_work_of(Some(&old))?);
+    assert!(!fresh.keeps_work_of(Some(&old))?);
+
+    kept.train_gate = Some(old.clone());
+    kept.train_jobs = jobs.clone();
+    kept.carry_gate(next.clone());
+    let restored = Journal::restore("demo", &kept.value()?)?;
+    assert_eq!(restored.train_gate, Some(next.clone()));
+    assert_eq!(restored.train_jobs, jobs);
+    next.restart();
+    assert_ne!(next.request()?, request);
+    assert!(next.check_jobs(&jobs).is_err());
+
+    // The search itself goes on only with all up to its red tip, on evidence that holds.
+    let mut same = old.clone();
+    same.restart();
+    assert!(!same.take_probe(&old, &jobs, false)?);
+    assert!(same.take_probe(&old, &jobs, true)?);
+    assert_eq!(same.search, old.search);
+    same.check_jobs(&jobs)?;
     Ok(())
 }

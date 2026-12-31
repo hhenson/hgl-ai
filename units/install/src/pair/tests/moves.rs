@@ -183,6 +183,14 @@ impl Io for Played {
         })
     }
 
+    fn times(&self, _: &Path) -> Result<[SystemTime; 2]> {
+        let at = |said| started(said).unwrap();
+        Ok([
+            at("Fri 2026-12-18 07:00:00.000000 UTC"),
+            at("Fri 2026-12-18 07:00:01.000000 UTC"),
+        ])
+    }
+
     fn health(&self, _: &Host, _: &Path) -> Result<Output> {
         panic!("a service answers over the hub")
     }

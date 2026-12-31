@@ -47,6 +47,27 @@ pub fn launcher(host: &Host, settings: &Settings, name: &str) -> Result<Option<P
     Ok(None)
 }
 
+/// The program that the launchers of `name` start, wherever root made its place. None while they
+/// do not all start the same one.
+pub fn launched(host: &Host, settings: &Settings, name: &str) -> Result<Option<PathBuf>> {
+    let Some(file) = launcher(host, settings, name)? else {
+        return Ok(None);
+    };
+    let text = String::from_utf8(installed_program(&file)?)?;
+    let word = text.lines().last().and_then(|line| {
+        let line = line.strip_prefix("exec ")?;
+        line.strip_suffix(" \"$@\"")
+    });
+    let Some(word) = word else {
+        return Ok(None);
+    };
+    // As `shell_quote` wrote it. `in_place` compares the whole text with what it gives.
+    let quoted = word.strip_prefix('\'').and_then(|w| w.strip_suffix('\''));
+    let program = quoted.map_or_else(|| word.into(), |w| w.replace(r"'\''", "'"));
+    let program = PathBuf::from(program);
+    Ok(in_place(host, settings, name, &program)?.then_some(program))
+}
+
 /// Whether each file of this login that held `name` starts `program`, so that a roll of just
 /// that one is what the next call has.
 pub fn in_place(host: &Host, settings: &Settings, name: &str, program: &Path) -> Result<bool> {

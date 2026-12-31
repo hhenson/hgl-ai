@@ -1096,8 +1096,12 @@ impl Host {
 
     /// Refuse while deploy's agent runs since before its settings changed: it can still roll a
     /// unit that they no longer have, and nothing here says which.
-    fn agent_knows_its_units(&self, control: impl Fn(&[&str]) -> Result<String>) -> Result<()> {
-        if let Some(service) = crate::pair::stale_agent(self, control)? {
+    fn agent_knows_its_units(
+        &self,
+        control: impl Fn(&[&str]) -> Result<String>,
+        times: impl Fn(&Path) -> Result<[std::time::SystemTime; 2]>,
+    ) -> Result<()> {
+        if let Some(service) = crate::pair::stale_agent(self, control, times)? {
             anyhow::bail!(
                 "{service} runs since before its settings changed, so it can still roll a unit \
                  that they no longer have. Before a program is replaced restart it: systemctl \
@@ -1675,6 +1679,11 @@ impl Host {
         // Also a command, or a service that runs outside its pair. The helper would find another
         // program than its journal has: the unit is `broken` then, and holds every roll.
         for (unit, binary) in &rolled {
+            // A Mac's agent is staged with its units before root makes their places. Until then
+            // it can roll none of them.
+            if self.role == Role::Seat && !mac::handed_over(self, unit)? {
+                continue;
+            }
             ensure!(
                 !programs.iter().any(|app| crate::pair::unit_of(app) == unit)
                     && !ready.replaces_command(self, unit)
@@ -1686,7 +1695,10 @@ impl Host {
         // A Mac's agent keeps the units that root's step gave it (`keeps_places`).
         if self.role == Role::Hub && ready.exchanges(self) {
             let io = crate::pair::Real(&self.home);
-            self.agent_knows_its_units(|args| crate::pair::Io::control(&io, args, None))?;
+            self.agent_knows_its_units(
+                |args| crate::pair::Io::control(&io, args, None),
+                crate::pair::times,
+            )?;
         }
         // One that is pending has asked the old adaptor what it can do.
         let mut adaptors = vec![];
