@@ -280,8 +280,9 @@ fn take_over(seen: &Seen, new: Slot, proved: bool) -> Vec<Step> {
 }
 
 /// The new slot goes, and the old one is in charge, also of a pair that had no program: it has
-/// none again. The new program goes too, unless it was proved. So one that failed is not
-/// started again, wherever this is cut off.
+/// none again. The new program goes too, unless it was proved. Once
+/// the journal says `start`, no repeat of this starts the new slot. A boot still can, until
+/// `Boots(new, false)`.
 fn take_back(seen: &Seen, new: Slot) -> Vec<Step> {
     let old = new.other();
     let (old_found, found) = (seen.at(old), seen.at(new));

@@ -329,7 +329,7 @@ fn a_roll_of_an_empty_pair_that_is_cut_off_takes_over_or_leaves_it_empty() {
 
 /// It is healthy at first, and fails once the journal has selected it.
 #[test]
-fn a_first_version_that_fails_in_the_switch_is_not_started_again() {
+fn no_mend_starts_a_first_version_again_that_failed_in_the_switch() {
     let mut seen = 0;
     let world = World::new(empty(), &[]);
     for (cut, mut found) in cuts(&world, &roll(&empty(), "v3").unwrap()) {
