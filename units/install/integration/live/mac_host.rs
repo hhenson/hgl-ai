@@ -444,13 +444,6 @@ esac
         }
         build.push_str("}\n");
     }
-    deploy.push_str(&format!("[manifests.{}]\n", "a".repeat(40)));
-    for name in ["builder", "tester", "deploy", "bridge"] {
-        deploy.push_str(&format!(
-            "'{name}/unit.toml'={{path='/fixture/{name}',sha256='{}'}}\n",
-            sha(name)
-        ));
-    }
     deploy.push_str(&program("deploy-agent.demo"));
     let key = nkeys::KeyPair::new_user().public_key();
     deploy.push_str(&format!(
@@ -518,7 +511,10 @@ esac
             .success()
     );
     for bad in [
-        deploy.replace(&format!("manifests.{}", "a".repeat(40)), "manifests.bad"),
+        format!(
+            "{deploy}\n[manifests.bad]\n'deploy/unit.toml'={{path='/fixture/deploy',sha256='{}'}}\n",
+            sha("deploy")
+        ),
         format!("{deploy}\n[limits]\nprogram_mib=0\n"),
         format!("{deploy}\n[load]\nvolumes=[{{name='invalid volume',path='/v'}}]\n"),
         format!("{deploy}\n[bridge.tuning]\nquiet_beats=0\n"),
