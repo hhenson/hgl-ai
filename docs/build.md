@@ -289,9 +289,11 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   - Other local modes: steps can write what the builder can, so no tree is shared.
     The verified archive is cached in `<builder root>/sources/archives/`, checked again
     on every use, and fetched again when it no longer matches. Each build extracts its
-    own tree into a directory it claims, `$HGL_AI_BUILD_DIR/hgl-ai-sources/b-*/<sha256>`,
-    staged on that filesystem. Builds sharing a build directory keep their own; a
-    later build removes those of builds that ended.
+    own tree into a directory it claims,
+    `$HGL_AI_BUILD_DIR/hgl-ai-sources/b-<sha256 prefix>-<n>/<sha256>`, staged on that
+    filesystem. `n` is 0, so the path is the same in each build, unless another live
+    build shares the build directory: each keeps its own. A later build removes those
+    of builds that ended.
   - A Windows remote does not stage sources.
 
   A digest mismatch, a refused archive or a failed download returns `not-run`.

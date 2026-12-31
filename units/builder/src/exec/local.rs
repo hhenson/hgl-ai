@@ -1026,7 +1026,8 @@ impl Local {
     /// Recipe sources (hgl-ai#636) where steps run unconfined: the same staging, its
     /// children unconfined. A step could change a shared tree, so the verified archives
     /// are cached under `<root>/sources/` and each build extracts its own copy into a
-    /// directory it claims in `<build>/hgl-ai-sources/`, kept until its cleanup.
+    /// directory per source that it claims in `<build>/hgl-ai-sources/`, kept until its
+    /// cleanup.
     fn plain_sources(
         &self,
         ws: &Workspace,
@@ -1044,8 +1045,7 @@ impl Local {
             limits: super::source::LIMITS,
         };
         let archives = super::source::archive_dir(&self.sources_dir())?;
-        // This build's own directory, beside any other build sharing the build directory.
-        let claim = super::source::claim(&Path::new(&ws.build).join("hgl-ai-sources"))?;
+        let base = Path::new(&ws.build).join("hgl-ai-sources");
         let mut runner = |cmd: &Command, log: &Path, run: &Path, phase| match self.launcher.start(
             if phase == super::source::Phase::Download {
                 "fetch"
@@ -1061,22 +1061,31 @@ impl Local {
                 ..StepRun::default()
             },
         };
-        let staged = super::source::stage(
-            sources,
-            &super::source::Store::PerBuild {
-                archives: &archives,
-                out: &claim.dir,
-            },
-            &tools,
-            &mut super::source::PlainRuns(claim.runs.clone()),
-            log_dir,
-            cancel,
-            &mut runner,
-        )?;
+        let mut staged = Vec::new();
+        let mut holds = Vec::new();
+        for source in sources {
+            // This build's own directory, beside any other build sharing the build
+            // directory. One for each source, so that its path does not depend on what
+            // else the build stages.
+            let claim = super::source::claim(&base, &source.sha256)?;
+            staged.extend(super::source::stage(
+                std::slice::from_ref(source),
+                &super::source::Store::PerBuild {
+                    archives: &archives,
+                    out: &claim.dir,
+                },
+                &tools,
+                &mut super::source::PlainRuns(claim.runs.clone()),
+                log_dir,
+                cancel,
+                &mut runner,
+            )?);
+            holds.push((ws.build.clone(), claim.hold));
+        }
         self.source_holds
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push((ws.build.clone(), claim.hold));
+            .extend(holds);
         Ok(staged)
     }
 }

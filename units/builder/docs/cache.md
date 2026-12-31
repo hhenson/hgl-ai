@@ -12,8 +12,8 @@ before setup. Aliases to supported directories work.
 
 The builder first tries private mounts in a child process. If the host
 refuses them, the builder warns once and remembers the refusal for the
-life of the process. Jobs then use host paths and share less of the C++
-cache. Other trial errors stop the step and leave the next job free to
+life of the process. Jobs then use host paths. The C++ cache does not
+depend on the mounts (see below). Other trial errors stop the step and leave the next job free to
 try again. After a successful trial, a failure setting up a step's mounts
 stops that step before the recipe runs.
 
@@ -30,7 +30,23 @@ setting and passes no `RUSTC_WRAPPER` or `SCCACHE_*` of its own environment to
 a step.
 
 A C++ step can opt into ccache. Each call is keyed on its preprocessed source, so a hit
-still runs the preprocessor. A build never waits for a lock of the store of seeds: while
+still runs the preprocessor. The key holds:
+
+- the preprocessed source, with the paths of its files, and the compiler's options;
+- the content of the compiler, and on Linux of its `cc1plus` and `as`;
+- the repository and the step's mode, on Linux the SDK's tag and commit and the installed
+  SDK directories, and on macOS the content of Apple's `clang++`.
+
+No path in the key names the task (#7522). `CCACHE_BASEDIR` is the job's folder, which
+holds the checkout and the build folder, so ccache turns a path below it into one relative
+to the working directory, such as `../../src/a.cpp`. The object, its `__FILE__` and the
+dependency file have the relative path too. An unpacked source lies at
+`hgl-ai-sources/b-<digest prefix>-0/<digest>` below the build folder in each build, or on a
+profiled macOS builder at one place outside the job. With private mounts the paths are the
+same without the base folder, which then matches none. ccache does not change the value of a
+`-D`: a call that defines a path of the job as a macro still misses in each new job.
+
+A build never waits for a lock of the store of seeds: while
 another build has it, this one goes on without a seed, or keeps no candidate. A passing
 `gate`, `ready`, `artifact` or `release` build on the unmodified landed recipe publishes
 its cache as a candidate; the next build whose fetched `main` first-parent history holds

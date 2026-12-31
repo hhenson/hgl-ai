@@ -506,8 +506,7 @@ fn cross_job_objects_follow_compiler_inputs() {
     let archives = crate::exec::source::archive_dir(&local.sources_dir()).unwrap();
     fs::copy(archive, archives.join(&source.sha256)).unwrap();
     three_builds(&local, &root, source, &config, cxx);
-    #[cfg(target_os = "linux")]
-    mounted_replay(&local, &root, source, &config, cxx);
+    renamed_jobs(&local, &root, source, &config, cxx);
     for (i, (mode, header, flag, hits)) in [
         ("plain", 1, 1, 0),
         ("plain", 1, 1, 0), // the prior checkout cannot populate this cache
@@ -657,6 +656,9 @@ int main() { printf("%s %s %d\n", captured, stamp, f()); }
             fs::read_to_string(job.join(LOG)).unwrap()
         );
     }
+    // Last: a host can refuse the mounts, and the cases before do not need them.
+    #[cfg(target_os = "linux")]
+    mounted_replay(&local, &root, source, &config, cxx);
 }
 
 #[cfg(target_os = "macos")]
@@ -905,6 +907,101 @@ fn three_builds(local: &Local, root: &Path, source: &Source, config: &CxxCache, 
         }
         assert!(!job.join("ccache").exists());
         history = format!("{} {tree}\n{history}", i.to_string().repeat(40));
+    }
+    super::super::remove_dir(&work.join(".builder")).unwrap();
+}
+
+/// hgl-ai#7522: on host paths, a job reads what a job of another name compiled. The unit
+/// includes a header of the checkout and one of an unpacked source, each by its full path.
+fn renamed_jobs(local: &Local, root: &Path, tool: &Source, config: &CxxCache, cxx: &str) {
+    let work = root.join("renamed");
+    let made = work.join("made");
+    fs::create_dir_all(made.join("dep-1")).unwrap();
+    fs::write(made.join("dep-1/dep.h"), "#define DEP 1\n").unwrap();
+    let tar = Command::new("tar")
+        .args(["-czf", "dep.tar.gz", "dep-1"])
+        .current_dir(&made)
+        .status()
+        .unwrap();
+    assert!(tar.success());
+    let bytes = fs::read(made.join("dep.tar.gz")).unwrap();
+    let dep = Source {
+        name: "dep".into(),
+        url: "https://example.invalid/dep.tar.gz".into(),
+        sha256: format!("{:x}", Sha256::digest(&bytes)),
+    };
+    let archives = crate::exec::source::archive_dir(&local.sources_dir()).unwrap();
+    fs::write(archives.join(&dep.sha256), &bytes).unwrap();
+
+    let tree = "e".repeat(40);
+    let history = format!("{} {tree}\n", "a".repeat(40));
+    let mut object = Vec::new();
+    for (task, header, hits) in [
+        ("task-1", 1, 0),
+        ("a-longer-task-22", 1, 1),
+        ("task-333", 2, 0),
+    ] {
+        let ws = super::store::tests::tree_workspace(&work, task);
+        let (src, build) = (Path::new(&ws.src), Path::new(&ws.build));
+        fs::create_dir(src.join("include")).unwrap();
+        fs::create_dir(build.join("cpp")).unwrap();
+        fs::write(
+            src.join("include/value.h"),
+            format!("#define VALUE {header}\ninline const char* header() {{ return __FILE__; }}\n"),
+        )
+        .unwrap();
+        fs::write(
+            src.join("unit.cpp"),
+            "#include \"value.h\"\n#include <dep.h>\n\
+             int f() { return VALUE + DEP + header()[0]; }\n",
+        )
+        .unwrap();
+        let cancel = Cancel::default();
+        let tools = local.ccache_tools(&ws, tool, build, &cancel).unwrap();
+        let staged = local
+            .plain_sources(&ws, std::slice::from_ref(&dep), build, &cancel)
+            .unwrap();
+        let mut store = local.store_for(&ws, "demo");
+        if !object.is_empty() {
+            store.seed = Some(store.select(&history).unwrap().unwrap());
+        }
+        let mut env = vec![("CXX".into(), cxx.into())];
+        let seed = store.seed.as_ref();
+        configure(config, Some(&tools), seed, &ws, "demo", &ws.tmp, &mut env);
+        let apple = if cfg!(target_os = "macos") {
+            APPLE_COMPILER
+        } else {
+            ""
+        };
+        let out = replay_shell()
+            .current_dir(build.join("cpp"))
+            .envs(env)
+            .env("SRC", src)
+            .env("DEP", &staged[0].1)
+            .arg("-ec")
+            .arg(format!(
+                "{CHECK_TOOL}{apple}{}",
+                r#"
+                "$CXX" -g -I"$SRC/include" -isystem "$DEP/dep-1" -MD -MF unit.d \
+                    -c "$SRC/unit.cpp" -o unit.o
+            "#
+            ))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{task}: {out:?}");
+        let counts = stats(&ws, &ws.tmp).unwrap();
+        assert_eq!(
+            (counts.hits, counts.misses, counts.uncacheable),
+            (hits, 1 - hits, 0),
+            "{task}"
+        );
+        let bytes = fs::read(build.join("cpp/unit.o")).unwrap();
+        if object.is_empty() {
+            object = bytes;
+            store.publish(&ws, &tree, false).unwrap();
+        } else {
+            assert_eq!(bytes == object, hits == 1, "{task}");
+        }
     }
     super::super::remove_dir(&work.join(".builder")).unwrap();
 }
