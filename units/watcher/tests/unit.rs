@@ -1813,8 +1813,7 @@ async fn a_scheduler_that_never_starts_is_reported_after_the_limit() {
     assert_eq!(events[0].1["since"], first);
 }
 
-/// A restart and an unchanged tick publish nothing again. A picture that cannot be read
-/// holds the tick and clears no incident.
+/// A restart and a malformed sibling leave the original incident alone.
 #[tokio::test]
 async fn an_unchanged_tick_after_a_restart_is_silent_and_a_bad_picture_clears_nothing() {
     let clock = ScriptedClock::new(t("20261220T120000Z"));
@@ -1865,8 +1864,13 @@ async fn an_unchanged_tick_after_a_restart_is_silent_and_a_bad_picture_clears_no
         .unwrap();
     let mut running = service::start(watcher_hub.clone()).await.unwrap();
     scheduler.publish(tick(3)).await.unwrap();
-    let status = running.wait(|s| s.stuck.is_some()).await;
-    assert!(status.stuck.unwrap().1.contains("doc.state.pr.demo.6"));
+    handled(&mut running, "tick-3").await;
+    assert!(
+        service::health_checks(watcher_hub.as_ref())
+            .await
+            .iter()
+            .any(|c| c.line().contains("doc.state.pr.demo.6"))
+    );
     running.stop().await.unwrap();
     assert_eq!(active(&mem), [key]);
     assert_eq!(published(&mem).len(), 1);
@@ -2728,4 +2732,190 @@ fn ledger_reconcile_handles_disk_level_changes_and_repeat_cadence() {
     crit.level_tag = Some("critical".into());
     assert!(ledger.reconcile(&[crit], t0 + TimeDelta::minutes(61)));
     assert!(!ledger.active["disk:host-a"].notified);
+}
+
+#[tokio::test]
+async fn expired_tick_records_only_the_slot_and_leaves_catch_up_for_live_work() {
+    let pair = Pair::new().await;
+    let mut running = pair.start().await;
+    let due = utc_stamp(pair.clock.now() - TimeDelta::minutes(10));
+    let body = json!({"schedule":"watch", "seq":1, "due":due,
+        "not_after":utc_stamp(pair.clock.now() - TimeDelta::minutes(5))});
+    pair.mem.cut("newest:doc.state.pr.", 0);
+    pair.mem
+        .connect("scheduler")
+        .publish(Draft::new("evt.scheduler.tick", body).id("expired"))
+        .await
+        .unwrap();
+    handled(&mut running, "expired").await;
+    assert_eq!(pair.ledger().await.schedules["watch"], due);
+    assert!(pair.kinds().is_empty());
+    pair.tick("cut", "watch").await;
+    handled(&mut running, "cut").await;
+    assert!(pair.kinds().is_empty());
+    pair.tick("live", "watch").await;
+    handled(&mut running, "live").await;
+    assert_eq!(pair.kinds(), ["ready_stalled"]);
+    running.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn live_ticks_follow_hosts_through_changes_read_failure_and_bucket_replacement() {
+    let pair = Pair::new().await;
+    let mut running = pair.start().await;
+    let state = pair.mem.connect("state");
+    let host = |free: u64| {
+        json!({"host":"host-a", "updated_at":utc_stamp(pair.clock.now()),
+        "free_measured":true,"min_free_gb":10,"work_root_free_gb":free,
+        "folded":{"place":1,"id":"h1"}})
+    };
+    let name = "doc.state.host.host-a";
+    let task = "doc.state.task.demo.42";
+    pair.tick("empty", "watch").await;
+    handled(&mut running, "empty").await;
+    let first = pair.ledger().await.active;
+    assert_eq!(first.len(), 1);
+    let bad = state
+        .doc_create(task, json!({"repo":"demo"}))
+        .await
+        .unwrap();
+    let rev = state.doc_create(name, host(1)).await.unwrap();
+    pair.tick("added", "watch").await;
+    handled(&mut running, "added").await;
+    let active = pair.ledger().await.active;
+    assert!(active.contains_key("disk:host-a"));
+    assert!(first.iter().all(|(k, v)| active.get(k) == Some(v)));
+    let watcher = pair.mem.connect("watcher");
+    assert!(
+        service::health_checks(&watcher)
+            .await
+            .iter()
+            .any(|c| c.line().contains(task))
+    );
+    state
+        .doc_update(
+            task,
+            json!({"repo":"demo","issue":42,
+        "state":{"name":"FIXING","since":utc_stamp(pair.clock.now()),"place":2},
+        "folded":{"place":2,"id":"t42"}}),
+            bad,
+        )
+        .await
+        .unwrap();
+    assert!(
+        !service::health_checks(&watcher)
+            .await
+            .iter()
+            .any(|c| c.line().contains(task))
+    );
+    pair.mem.cut("newest:doc.state.host.", 0);
+    for id in ["unavailable", "recovered"] {
+        pair.tick(id, "watch").await;
+        handled(&mut running, id).await;
+        assert_eq!(pair.ledger().await.active, active);
+        assert_eq!(pair.kinds().len(), 2);
+    }
+    let rev = state.doc_update(name, host(50), rev).await.unwrap();
+    pair.tick("changed", "watch").await;
+    handled(&mut running, "changed").await;
+    assert_eq!(pair.ledger().await.active, first);
+    state.doc_update(name, host(1), rev).await.unwrap();
+    pair.tick("low", "watch").await;
+    handled(&mut running, "low").await;
+    assert_eq!(pair.kinds().len(), 3);
+    pair.mem.remake_stream("KV_doc_state");
+    let rev = state.doc_create(name, host(15)).await.unwrap();
+    pair.tick("replaced", "watch").await;
+    handled(&mut running, "replaced").await;
+    assert_eq!(pair.kinds().len(), 4);
+    assert_eq!(
+        pair.ledger().await.active["disk:host-a"].level.as_deref(),
+        Some("low")
+    );
+    assert_eq!(
+        pair.ledger().await.active.into_keys().collect::<Vec<_>>(),
+        ["disk:host-a"]
+    );
+    state.doc_delete(name, rev).await.unwrap();
+    pair.tick("deleted", "watch").await;
+    handled(&mut running, "deleted").await;
+    assert!(pair.ledger().await.active.is_empty());
+    running.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_bad_pr_preserves_its_incident_but_a_valid_sibling_can_clear() {
+    let pair = Pair::new().await;
+    let state = pair.mem.connect("state");
+    let mut running = pair.start().await;
+    let name = "doc.state.pr.demo.5";
+    let other = "doc.state.pr.demo.6";
+    let pr = state.doc_get(name).await.unwrap().unwrap();
+    let mut sibling = pr.value.clone();
+    sibling["number"] = json!(6);
+    let rev = state.doc_create(other, sibling).await.unwrap();
+    pair.tick("both", "watch").await;
+    handled(&mut running, "both").await;
+    let first = pair.ledger().await.active;
+    assert_eq!(first.len(), 2);
+    let bad = state
+        .doc_update(name, json!({}), pr.revision)
+        .await
+        .unwrap();
+    state.doc_delete(other, rev).await.unwrap();
+    let watcher = pair.mem.connect("watcher");
+    let err = cmd::run_check(&watcher).await.unwrap_err();
+    let result = err.downcast_ref::<command::WithValue>().unwrap();
+    assert!(
+        result.value["state_errors"][0]
+            .as_str()
+            .unwrap()
+            .contains(name)
+    );
+    assert!(!result.text.contains("fleet healthy"));
+    let key = format!("ready-stalled:demo#5:{WAITING_HEAD}:review");
+    for id in ["partial", "unchanged", "repaired"] {
+        if id == "repaired" {
+            state.doc_update(name, pr.value.clone(), bad).await.unwrap();
+        }
+        pair.tick(id, "watch").await;
+        handled(&mut running, id).await;
+        let current = pair.ledger().await.active;
+        assert_eq!(current.len(), 1);
+        assert_eq!(current[&key], first[&key]);
+        assert_eq!(pair.kinds().len(), 2);
+    }
+    running.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn unknown_task_cannot_clear_or_reopen_a_linked_review() {
+    let pair = Pair::new().await;
+    let state = pair.mem.connect("state");
+    let mut pr = state.doc_get("doc.state.pr.demo.5").await.unwrap().unwrap();
+    pr.value["task"] = json!({"repo":"demo","issue":42});
+    state
+        .doc_update(&pr.name, pr.value, pr.revision)
+        .await
+        .unwrap();
+    let mut running = pair.start().await;
+    pair.tick("review", "watch").await;
+    handled(&mut running, "review").await;
+    let first = pair.ledger().await.active;
+    assert_eq!(first.len(), 1);
+    let task = "doc.state.task.demo.42";
+    let bad = state.doc_create(task, json!({})).await.unwrap();
+    pair.tick("incompatible", "watch").await;
+    handled(&mut running, "incompatible").await;
+    assert_eq!(pair.ledger().await.active, first);
+    state.doc_update(task,json!({"repo":"demo","issue":42,
+        "folded":{"place":3,"id":"t42"},"state":{"name":"FIXING","since":"20261220T110000Z","place":3}}),bad).await.unwrap();
+    pair.mem.cut("newest:doc.state.task.", 0);
+    for id in ["failed", "recovered"] {
+        pair.tick(id, "watch").await;
+        handled(&mut running, id).await;
+        assert_eq!(pair.ledger().await.active, first);
+        assert_eq!(pair.kinds(), ["ready_stalled"]);
+    }
+    running.stop().await.unwrap();
 }

@@ -111,8 +111,8 @@ fn landing_wait_reason(pr: &Value, task: &Value) -> Option<&'static str> {
 const REVIEW_GATE_PREFIX: &str = "ready-review-gate:";
 
 /// Check current review and landing waits against the live rules.
-pub fn check_ready_stalled(
-    prs: &[Value],
+pub fn check_ready_stalled<'a>(
+    prs: impl IntoIterator<Item = &'a Value>,
     tasks: &[Value],
     rules: &Rules,
     limits: &Limits,
