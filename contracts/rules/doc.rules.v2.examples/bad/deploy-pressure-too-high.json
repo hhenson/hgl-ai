@@ -1,0 +1,7 @@
+{
+  "deploy": {
+    "limits": {
+      "pressure": 1.2
+    }
+  }
+}
