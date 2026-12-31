@@ -286,9 +286,8 @@ fn a_stage_that_was_cut_off_is_no_move() {
         CUT.set(Some(cuts));
         let end = host.stage("two");
         CUT.set(None);
-        if end.is_ok() {
-            break;
-        }
+        let Err(why) = end else { break };
+        assert!(format!("{why:#}").contains("cut off"), "{cuts}: {why:#}");
         let settings = host.open().settings().unwrap();
         if host.open().whole(&settings).is_ok() {
             continue;
