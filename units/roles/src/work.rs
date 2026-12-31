@@ -151,6 +151,9 @@ pub struct WorkRecord {
     /// (hgl-ai#7200). The turn that the pass starts runs no model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passed: Option<(String, String)>,
+    /// The build that the author last asked for before its work was done (hgl-ai#7356).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<crate::run_build::Asked>,
     /// The newest assign or send-back that a writer began with ([`crate::job::Job::order`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<String>,
@@ -1403,6 +1406,20 @@ impl Trees {
         ]);
         a.extend(self.but_unedited(src, behind)?);
         self.git.run_bytes_env(src, a, &[])
+    }
+
+    /// The head, where a round end has nothing to commit on it.
+    pub(crate) fn settled_head(&self, dir: &Path) -> Result<Option<String>> {
+        let src = &self.checkout;
+        let Some(git_dir) = self.git.checkout_git_dir(src)? else {
+            return Err(TreeError::Invalid("the tree has no checkout".into()));
+        };
+        if merge_heads(&git_dir)?.is_some()
+            || !self.changed(src, &read_work(dir)?.behind)?.is_empty()
+        {
+            return Ok(None);
+        }
+        self.rev(src, "HEAD").map(Some)
     }
 
     /// The commit that the submodule at `path` stands at; none without a checkout there.
