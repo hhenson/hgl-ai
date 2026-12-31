@@ -132,6 +132,8 @@ mod tests {
 
     fn health(unit: &str, commit: Option<&str>) -> Value {
         let mut value = hgl_ai_kit::way::health(unit, "0.1.0", &[]);
+        // A stamped build may state its own commit.
+        value.as_object_mut().unwrap().remove("running_commit");
         if let Some(commit) = commit {
             value["running_commit"] = json!(commit);
         }
