@@ -365,10 +365,19 @@ impl Worker {
             // every accepted write on shutdown, with bounded backpressure.
             let (tx, mut rx) = tokio::sync::mpsc::channel(MAX_READS);
             let reader = worker.follow_intents(&h, &prefix, scan, finished, start, tx);
-            let writes = futures::stream::poll_fn(|cx| rx.poll_recv(cx))
-                .for_each_concurrent(MAX_READS, |(doc, intent)| {
-                    worker.resolve_intent(&h, doc, intent)
-                });
+            let writes = async {
+                let mut active = futures::stream::FuturesUnordered::new();
+                loop {
+                    tokio::select! {
+                        pair = rx.recv(), if active.len() < MAX_READS => {
+                            let Some((doc, intent)) = pair else { break };
+                            active.push(worker.resolve_intent(&h, doc, intent));
+                        }
+                        _ = active.next(), if !active.is_empty() => {}
+                    }
+                }
+                while active.next().await.is_some() {}
+            };
             tokio::join!(reader, writes);
         });
     }
