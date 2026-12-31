@@ -708,7 +708,7 @@ no role, so it moves the controller while that cannot run.
 - A pin or the controller's ask is one write, also where the rule had a move to make: no
   bridge sees a place in between. A pin to a place with no room, or with no reading, waits,
   also where the role is already. Where the account of that place has another host by then, the
-  role follows it first, as a move of the rules.
+  write follows it too, with the cause `rules`.
 - A document that newer rules decided is not judged by older ones. They are read again.
 - Each role counts in the limits of `accounts` where it serves, also for the workers. Its
   own place is not counted against it.

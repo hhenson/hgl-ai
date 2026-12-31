@@ -1082,7 +1082,9 @@ async fn a_pin_or_an_ask_at_a_place_on_a_new_host_is_one_move_of_the_rules() {
             let reply = rig.asked(&ask("move-1", A.0, OPUS)).await;
             assert_eq!(reply.value, Some(json!({"number":2})));
         }
-        assert_eq!(rig.at(ARCHITECT).await, is(A.0, 2, cause));
+        // The move is the rules', and the document has what was taken beside it.
+        assert_eq!(rig.at(ARCHITECT).await, is(A.0, 2, "rules"));
+        assert!(rig.doc(ARCHITECT).await[cause].is_object(), "{cause}");
         assert_eq!(rig.doc(ARCHITECT).await["place"]["host"], "host-b");
         let moves = rig.sent("evt.coordinator.place");
         assert_eq!(moves.len(), 1);
@@ -1143,9 +1145,13 @@ async fn two_margins_that_all_but_meet_do_not_swing_the_role() {
 }
 
 #[tokio::test]
-async fn a_pin_that_first_follows_its_account_waits_from_that_write() {
+async fn a_pin_that_also_follows_its_account_is_one_whole_write() {
     for spent in [false, true] {
         let rig = Rig::new().await;
+        assert_eq!(
+            rig.asked(&ask("move-1", A.0, OPUS)).await.state,
+            State::Done
+        );
         rig.moves_host(A).await;
         // The other places have room. The pin makes that none of the role's.
         if spent {
@@ -1153,31 +1159,49 @@ async fn a_pin_that_first_follows_its_account_waits_from_that_write() {
         } else {
             rig.unread(A).await;
         }
-        for _ in 0..Tuning::default().step_tries {
-            rig.p.hub.cut("evt.coordinator.place", 0);
-        }
+        // The hub goes away after that write.
+        rig.p.hub.cut("evt.coordinator.place", 0);
         let m = pin("ov-1", A.0, OPUS);
-        let ov: Override = serde_json::from_value(m.body.clone()).unwrap();
-        assert_eq!(dispatch().way_or_later(&rig.ctx, &m, &ov).await, None);
+        let changed = done(rig.way(&m).await);
+        assert_eq!(changed.before, None);
         let doc = rig.doc(ARCHITECT).await;
         assert_eq!(rig.at(ARCHITECT).await, is(A.0, 2, "rules"));
         assert_eq!(doc["pin"]["request"], "ov-1");
+        assert!(doc.get("asked").is_none(), "{doc}");
         assert_eq!(doc["untold"], json!(["moved", "waits"]));
         assert_eq!(doc["waits"]["first"]["account"], A.0);
         let why = doc["waits"]["reason"].as_str().unwrap();
         assert!(why.contains("the role is pinned to it"), "{why}");
 
-        let changed = done(rig.way(&m).await);
-        assert_eq!(changed.before, None);
-        assert_eq!(rig.at(ARCHITECT).await, is(A.0, 2, "pin"));
-        let after = rig.doc(ARCHITECT).await;
-        assert_eq!(after["waits"], doc["waits"]);
-        assert_eq!(after["taken"], doc["taken"]);
+        // The same request again changes nothing, so a release still finds its revision.
+        let read = rig.revision(ARCHITECT).await;
+        assert_eq!(done(rig.way(&m).await), changed);
+        assert_eq!(rig.revision(ARCHITECT).await, read);
+        rig.looked(async {}).await;
         let events = rig.sent("evt.coordinator.place");
         assert_eq!(events.len(), 2);
         assert_eq!(events[0].body["cause"], "rules");
         rig.clean();
     }
+}
+
+#[tokio::test]
+async fn a_pin_given_again_while_another_replaces_it_moves_nothing() {
+    let rig = Rig::new().await;
+    rig.moves_host(A).await;
+    let first = pin("ov-1", A.0, OPUS);
+    let changed = done(rig.way(&first).await);
+    // The second delivery has read the place, and another pin is faster from there.
+    let gate = rig.p.hub.gate(&format!("get:{ARCHITECT}"));
+    let (again, ()) = tokio::join!(rig.way(&first), async {
+        gate.reached().await;
+        done(rig.way(&pin("ov-2", B.0, OPUS)).await);
+        gate.open();
+    });
+    assert_eq!(done(again), changed);
+    assert_eq!(rig.at(ARCHITECT).await, is(B.0, 3, "pin"));
+    assert_eq!(rig.doc(ARCHITECT).await["pin"]["request"], "ov-2");
+    rig.clean();
 }
 
 #[tokio::test]

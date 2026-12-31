@@ -527,18 +527,25 @@ impl Record {
 
     /// A person or the controller has the role serve there. That is one write, whatever
     /// the rule has not done yet, so no bridge sees a place between the two. The pin is in
-    /// the document already, and `follows` was made where it was due. Nothing may be untold.
+    /// the document already, and an ask of before ends. Where the role is there and only the
+    /// host of the account is new, the move is the rules' as ever, and the pin or the ask
+    /// has a part of its own. Nothing may be untold.
     fn taken_to(&self, now: &Now<'_>, to: usize, cause: &str, reason: &str, request: &str) -> Self {
         let there = &now.spots[to];
         let place = &there.place;
-        let mut next = self.clone();
-        now.role.clone_into(&mut next.role);
+        let mut next = Self {
+            role: now.role.into(),
+            asked: None,
+            ..self.clone()
+        };
         if self.place.is(&place.account, &place.model) {
+            if self.place.host != place.host {
+                return next.follows(now, to);
+            }
             next.place = place.clone();
             next.cause = cause.into();
             next.reason = single_line(reason, REASON);
             next.rules = now.rules;
-            next.asked = None;
             match next.waits.take() {
                 Some(waits) if there.open() => next.end_wait(now, waits, &there.label),
                 Some(waits) => next.waits = Some(now.wait(next.pin.as_ref(), waits.since)),

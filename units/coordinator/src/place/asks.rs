@@ -3,7 +3,7 @@
 //! `req.coordinator.move`. Each is taken once, by its id, in the write of the document that
 //! it changes.
 use super::{
-    Asked, CONTROLLER, Now, Pin, Record, Taken,
+    Asked, CONTROLLER, Pin, Record, Taken,
     serve::{At, Facts, current, load, store, tell},
 };
 use crate::{dispatch::Reading, redact::single_line, schema::accepts};
@@ -96,13 +96,6 @@ impl Ask {
         record.taken.iter().find(|t| t.request == self.request)
     }
 
-    /// The write that took the pin only followed the account to its new host. The place
-    /// is still to say that the pin holds the role there.
-    fn half_taken(&self, record: &Record) -> bool {
-        let pin = record.pin.as_ref().filter(|p| p.request == self.request);
-        pin.is_some_and(|p| p.at == record.since) && record.cause == "rules"
-    }
-
     /// The kit's record is made from this. It is the same each time, whatever pin stands
     /// by then.
     fn changed(&self, taken: &Taken) -> Changed {
@@ -156,15 +149,10 @@ async fn take(
 ) -> Result<Result<Changed, String>> {
     let found = load(hub, &ask.seat).await?;
     // What was taken stays so, whatever the rules say by now.
-    let mut done = None;
     if let Some((record, _)) = &found
         && let Some(taken) = ask.taken_in(record)
     {
-        let changed = ask.changed(taken);
-        if !ask.half_taken(record) {
-            return Ok(Ok(changed));
-        }
-        done = Some(changed);
+        return Ok(Ok(ask.changed(taken)));
     }
     let facts = Facts::read(hub, reading).await?;
     let (at, next) = match &ask.way {
@@ -194,30 +182,24 @@ async fn take(
         }
         Way::Pin { account, model } => {
             let Some(row) = facts.roles.of(&ask.seat) else {
-                return Ok(done.ok_or_else(|| no_role(&facts, &ask.seat)));
+                return Ok(Err(no_role(&facts, &ask.seat)));
             };
             let spots = facts.spots(row);
             let now = facts.now(row, &spots);
             let Some(to) = now.find(account, model) else {
-                return Ok(done.ok_or_else(|| no_place(&spots, &ask.seat, account, model)));
+                return Ok(Err(no_place(&spots, &ask.seat, account, model)));
             };
-            let at = current(hub, &facts, row).await?;
+            // The write below is for the document that does not have this request.
+            let at = match found {
+                Some(at) => at,
+                None => current(hub, &facts, row).await?,
+            };
             facts.judge(&at.0)?;
             let at = tell(hub, &facts.rules, at).await?;
-            let mut pinned = at.0.clone();
-            if ask.taken_in(&pinned).is_none() {
-                let stamp = utc_stamp(now.at);
-                let before = pinned.pin.replace(ask.pin(account, model, &stamp));
-                pinned.taken.push(ask.taken(&stamp, before));
-            }
-            // The first write has the pin, also where it only follows the account: a wait
-            // there is that of the pinned place.
-            let at = on_host(hub, &facts, &now, at, &pinned, to).await?;
-            let next = if at.0.number == pinned.number {
-                pinned
-            } else {
-                at.0.clone()
-            };
+            let stamp = utc_stamp(now.at);
+            let mut next = at.0.clone();
+            let before = next.pin.replace(ask.pin(account, model, &stamp));
+            next.taken.push(ask.taken(&stamp, before));
             let next = next.taken_to(&now, to, "pin", &ask.reason, &ask.request);
             (at, next)
         }
@@ -230,25 +212,6 @@ async fn take(
         Some(taken) => Ok(Ok(ask.changed(&taken))),
         None => bail!("the override was not added"),
     }
-}
-
-/// Where the ask names the place where the role is and its account has another host now,
-/// follow it first, as `next`, which is the document with what was asked. That move is the
-/// rules' and not the ask's, which then moves nothing.
-async fn on_host(
-    hub: &dyn Hub,
-    facts: &Facts,
-    now: &Now<'_>,
-    at: At,
-    next: &Record,
-    to: usize,
-) -> Result<At> {
-    let there = &now.spots[to].place;
-    if !at.0.place.is(&there.account, &there.model) || at.0.place.host == there.host {
-        return Ok(at);
-    }
-    let at = store(hub, Some(&at), next.follows(now, to)).await?;
-    tell(hub, &facts.rules, at).await
 }
 
 fn said(told: Result<At>) {
@@ -428,8 +391,6 @@ async fn serve_at(
         )));
     }
     let at = tell(hub, &facts.rules, at).await?;
-    let next = at.0.clone();
-    let at = on_host(hub, &facts, &now, at, &next, to).await?;
     let old = Record {
         pin: None,
         ..at.0.clone()
