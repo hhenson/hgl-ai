@@ -601,6 +601,7 @@ no row: its menu in `deputy` has its accounts in order already.
 | `note.place.v1` | The same to the controller, for every role but its own |
 | `req.coordinator.move.v1` | The controller asks for a move |
 | `override.coordinator.v3` | The operator's `pin-seat` and `release-seat`, recorded with a reason |
+| `override.coordinator.v4` | The operator’s `step read` for a designer’s read at a named pull request and head (#7722) |
 
 **Who decides.** The coordinator, by rule and with no model, as for workers. It does not
 need the controller's account, so it moves the controller too. A move never writes
