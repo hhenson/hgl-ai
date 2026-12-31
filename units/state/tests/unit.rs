@@ -10,7 +10,10 @@ mod inputs;
 mod staged;
 
 fn example(id: &str, name: &str) -> Value {
-    let owner = if id.starts_with("evt.") || id.starts_with("req.") {
+    let owner = if ["evt.", "req.", "doc."]
+        .iter()
+        .any(|kind| id.starts_with(kind))
+    {
         id.split('.').nth(1).unwrap()
     } else if id.starts_with("override.state") {
         "state"

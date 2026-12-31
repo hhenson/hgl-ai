@@ -1,6 +1,6 @@
 //! Builder progress ends with its result, of any version, or with its PR.
 use super::*;
-use hgl_ai_kit::Hub;
+use hgl_ai_kit::{Clock, Hub};
 
 const TASK: &str = "doc.state.task.hgl-ai.2448";
 const LIVE: &str = "20261219-151200-a1b2c3";
@@ -441,53 +441,178 @@ async fn a_start_takes_a_refused_result_that_nothing_follows() {
     }
 }
 
-/// EVT keeps an event for 14 days, and no build runs that long without progress.
-#[tokio::test]
-async fn a_build_whose_result_has_left_evt_is_over() {
-    let (bus, clock) = MemoryHub::scripted();
-    let c = Ctx {
-        unit: "state".into(),
-        hub: Arc::new(bus.connect("state")),
-    };
-    let [start, _] = operators_builds().remove(0);
-    let give = |v: &Value| {
+/// EVT with the start of an operator's build, and state that knows only that.
+struct Begun {
+    bus: MemoryHub,
+    clock: hgl_ai_kit::ScriptedClock,
+    c: Ctx,
+    id: String,
+    end: Value,
+}
+const ROW: &str = "task.hgl-ai.2448";
+const HOUR: i64 = 3600;
+
+impl Begun {
+    async fn new() -> Self {
+        let (bus, clock) = MemoryHub::scripted();
+        let hub = Arc::new(bus.connect("state"));
+        let c = Ctx {
+            unit: "state".into(),
+            hub,
+        };
+        let [start, mut end] = operators_builds().remove(0);
+        let id = end["body"]["id"].as_str().unwrap().to_owned();
+        end["env"]["id"] = json!(format!("result-{id}"));
+        let begun = Self {
+            bus,
+            clock,
+            c,
+            id,
+            end,
+        };
+        let place = begun.give(&start);
+        begun.deliver(&Projector::saving_every(1), &place).await;
+        assert_eq!(begun.state().await, "BUILDING");
+        begun
+    }
+    fn give(&self, v: &Value) -> Place {
         let kind = v["env"]["kind"].as_str().unwrap();
-        bus.inject(kind, serde_json::to_vec(v).unwrap())
-    };
-    let first = give(&start);
-    let key = "task.hgl-ai.2448";
-    deliver(&Projector::saving_as("older", 1), &c, &bus, &first).await;
-    for (days, fold, want) in [(14, "one", "BUILDING"), (1, "two", "QUEUED")] {
-        clock.advance(chrono::Duration::days(days));
+        self.bus.inject(kind, serde_json::to_vec(v).unwrap())
+    }
+    async fn deliver(&self, p: &Projector, place: &Place) {
+        deliver(p, &self.c, &self.bus, place).await;
+    }
+    /// An event about nothing here.
+    fn other(&self, id: &str) -> Place {
         let mut other = issue("issue-opened");
         other["body"]["number"] = json!(2449);
-        other["env"]["id"] = json!(fold);
-        let place = give(&other);
-        let new = Projector::saving_as(fold, 1);
-        deliver(&new, &c, &bus, &place).await;
-        assert_eq!(get(&c, key).await["state"]["name"], want);
+        other["env"]["id"] = json!(id);
+        self.give(&other)
     }
-    assert!(get(&c, key).await.get("progress").is_none());
+    /// The builder's record of the build.
+    async fn record(&self, status: &str) {
+        let mut v = example("doc.builder.build.v2", "ready-worker");
+        v["id"] = json!(self.id);
+        v["status"] = json!(status);
+        if status != "running" {
+            v["ended_at"] = json!(hgl_ai_kit::clock::utc_stamp(self.clock.now()));
+        }
+        let name = format!("doc.builder.build.{}", self.id);
+        let builder = self.bus.connect("builder");
+        match builder.doc_get(&name).await.unwrap() {
+            Some(old) => builder.doc_update(&name, v, old.revision).await,
+            None => builder.doc_create(&name, v).await,
+        }
+        .unwrap();
+    }
+    fn wait(&self, seconds: i64) {
+        self.clock.advance(chrono::Duration::seconds(seconds));
+    }
+    async fn state(&self) -> String {
+        let task = get(&self.c, ROW).await;
+        assert_eq!(
+            task["state"]["name"] == "BUILDING",
+            task.get("progress").is_some()
+        );
+        task["state"]["name"].as_str().unwrap().into()
+    }
+    /// How long the timeline has the task as BUILDING.
+    async fn built(&self) -> i64 {
+        let timeline = get(&self.c, "timeline.hgl-ai.2448").await;
+        let at = |to: &str| {
+            let mut all = rows(&timeline["rows"]).iter();
+            let row = all.find(|row| row["change"]["to"] == to).unwrap();
+            hgl_ai_kit::clock::parse_stamp(row["at"].as_str().unwrap()).unwrap()
+        };
+        (at("QUEUED") - at("BUILDING")).num_seconds()
+    }
 }
 
-/// State still refuses the result, but the build has ended.
+/// State still refuses the result, but the build has ended, and at that place.
 #[tokio::test]
-async fn a_result_that_is_refused_again_ends_its_build() {
-    let [start, mut end] = operators_builds().remove(0);
-    let id = end["body"]["id"].as_str().unwrap();
-    end["env"]["id"] = json!(format!("result-{id}"));
-    end["body"]["notify"] = Value::Null;
-    let (bus, c) = context();
-    let give = |v: &Value| {
-        let kind = v["env"]["kind"].as_str().unwrap();
-        bus.inject(kind, serde_json::to_vec(v).unwrap())
+async fn a_result_that_is_refused_again_ends_its_build_where_it_is() {
+    let mut b = Begun::new().await;
+    b.end["body"]["notify"] = Value::Null;
+    let old = Projector::saving_as("older", 1);
+    b.wait(HOUR);
+    b.deliver(&old, &b.other("before")).await;
+    b.give(&b.end);
+    b.wait(HOUR);
+    b.deliver(&old, &b.other("after")).await;
+    let new = Projector::saving_as("newer", 1);
+    b.deliver(&new, &b.other("last")).await;
+    assert_eq!(b.state().await, "QUEUED");
+    assert_eq!(b.built().await, HOUR);
+    // It stays so from the saved picture, and progress that comes late starts nothing.
+    let [late, _] = operators_builds().remove(0);
+    let mut late = late;
+    late["env"]["id"] = json!("late");
+    let place = b.give(&late);
+    b.deliver(&Projector::saving_as("newer", 1), &place).await;
+    assert_eq!(b.state().await, "QUEUED");
+}
+
+/// The ID of the event is this build's, and what it says is of another build.
+#[tokio::test]
+async fn a_refused_result_of_another_build_ends_nothing() {
+    for notify in [None, Some(Value::Null)] {
+        let mut b = Begun::new().await;
+        b.end["body"]["id"] = json!(LIVE);
+        if let Some(notify) = notify {
+            b.end["body"]["notify"] = notify;
+        }
+        b.give(&b.end);
+        let new = Projector::saving_as("newer", 1);
+        b.deliver(&new, &b.other("last")).await;
+        assert_eq!(b.state().await, "BUILDING");
+    }
+}
+
+/// EVT no longer has the result, or never had. A start of the same version finds the end
+/// in the builder's record, at the time that it states.
+#[tokio::test]
+async fn a_start_ends_a_build_by_the_record_of_the_builder() {
+    let start = async |b: &Begun| {
+        let counted = rejection::RejectOnce::new(b.c.hub.clone());
+        let p = Projector::saving_every(1);
+        let service = hgl_ai_state::start_with(counted.clone(), p).await.unwrap();
+        let read = saved::entries(&counted).contains(&1);
+        service.stop().await.unwrap();
+        read
     };
-    let first = give(&start);
-    give(&end);
-    let other = give(&issue("issue-opened"));
-    deliver(&Projector::saving_as("older", 1), &c, &bus, &first).await;
-    deliver(&Projector::default(), &c, &bus, &other).await;
-    let task = get(&c, "task.hgl-ai.2448").await;
-    assert_eq!(task["state"]["name"], "QUEUED");
-    assert!(task.get("progress").is_none());
+    for status in ["pass", "fail", "not-run", "stopped"] {
+        let b = Begun::new().await;
+        acknowledge_all(&b.bus, 1).await;
+        b.record("running").await;
+        b.wait(HOUR);
+        b.deliver(&Projector::saving_every(1), &b.other("before"))
+            .await;
+        assert!(!start(&b).await, "{status}");
+        assert_eq!(b.state().await, "BUILDING", "{status}");
+
+        // The builder can still publish the result, so no start reads everything.
+        b.record(status).await;
+        assert!(!start(&b).await, "{status}");
+        assert_eq!(b.state().await, "BUILDING", "{status}");
+
+        b.wait(14 * 24 * HOUR + 1);
+        assert!(start(&b).await, "{status}");
+        assert_eq!(b.state().await, "QUEUED", "{status}");
+        assert_eq!(b.built().await, HOUR, "{status}");
+        assert!(!start(&b).await, "{status}: once is enough");
+        assert_eq!(b.state().await, "QUEUED", "{status}");
+    }
+}
+
+/// A start of the same version, where the version before refused the result.
+#[tokio::test]
+async fn a_start_from_the_saved_picture_takes_a_refused_result() {
+    let b = Begun::new().await;
+    b.give(&b.end);
+    acknowledge_all(&b.bus, 2).await;
+    b.record("pass").await;
+    let service = hgl_ai_state::start(b.c.hub.clone()).await.unwrap();
+    assert_eq!(b.state().await, "QUEUED");
+    assert_eq!(get(&b.c, ROW).await["folded"]["place"], 2);
+    service.stop().await.unwrap();
 }

@@ -292,7 +292,6 @@ impl OpenWait {
 struct Progress {
     row: Value,
     pr: Option<u64>,
-    at: String,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -607,10 +606,10 @@ impl Work {
             .filter(move |((unit, _), p)| unit == "builder" && p.pr == Some(number))
             .map(|((_, id), _)| id.as_str())
     }
-    /// When the hub took the last progress of a build.
-    pub fn build_told(&self, id: &str) -> Option<&str> {
+    /// The place of the last progress of a build.
+    pub fn build_told(&self, id: &str) -> Option<u64> {
         let progress = self.progress.get(&("builder".into(), id.into()))?;
-        Some(&progress.at)
+        progress.row["place"].as_u64()
     }
     fn block(&mut self, e: &Event, on: &str, detail: &str, fleet: &Fleet) {
         let place = e.msg.place.seq;
@@ -1417,7 +1416,6 @@ impl Work {
                 let p = Progress {
                     row: p,
                     pr: e.pr().map(|(_, n)| n),
-                    at: e.at.clone(),
                 };
                 self.progress
                     .insert((e.unit.into(), text(&b["work"]["id"]).into()), p);
@@ -1743,6 +1741,18 @@ impl Work {
         if !self.update_pr(t, e, table) {
             return None;
         }
+        self.publish(t, e, fleet, false, out)
+    }
+    // A build ended, and no event of it says so. `e` is the last one before that.
+    pub fn end_build(
+        &mut self,
+        t: &Task,
+        id: &str,
+        e: &Event,
+        fleet: &Fleet,
+        out: &mut BTreeMap<String, Value>,
+    ) -> Option<Step> {
+        self.progress.remove(&("builder".into(), id.into()))?;
         self.publish(t, e, fleet, false, out)
     }
     // The step that the event ended, if it ended one.

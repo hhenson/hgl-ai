@@ -1,6 +1,7 @@
 //! State is a single writer. The stream position orders all folds, including
 //! a delivery restored by unskip. There is no subscription to NOTE.
 mod beside;
+pub mod builds;
 pub mod command;
 mod days;
 mod delivery;
@@ -20,7 +21,6 @@ mod usual;
 
 use anyhow::{Context, Result, ensure};
 pub use beside::Round;
-use hgl_ai_kit::clock::parse_stamp;
 use hgl_ai_kit::{
     Changed, Check, Ctx, Delivery, Doc, Handled, Hub, HubError, Message, Override, Place, Service,
     Unit, WayOutcome, clock::utc_stamp, hub::EVENTS,
@@ -727,6 +727,8 @@ struct Picture {
     // The builds that have a result, or whose PR closed while they ran. Progress can
     // be delivered after that, also once the PR is open again.
     ended_builds: BTreeSet<String>,
+    // By place, the builds that ended after that event with no entry that says so.
+    over_at: BTreeMap<u64, BTreeSet<String>>,
     usual: usual::Usual,
     #[serde(skip)]
     days: days::Days,
@@ -1142,6 +1144,18 @@ impl Picture {
                 Arc::make_mut(thread).fold(&t, e, &mut changes);
             }
         }
+        for id in self.over_at.get(&self.through).cloned().unwrap_or_default() {
+            let key = ("builder".to_owned(), id.clone());
+            for t in self.running.remove(&key).into_iter().flatten() {
+                if let Some(work) = self.work.get_mut(&t)
+                    && let Some(step) =
+                        Arc::make_mut(work).end_build(&t, &id, e, &self.fleet, &mut changes)
+                {
+                    self.usual.add(&t.repo, step, e);
+                }
+            }
+            self.ended_builds.insert(id);
+        }
         // After the tasks: a landing's line has its task's words as of now.
         let landed = (e.kind == "evt.lander.landed")
             .then(|| e.task().or_else(|| self.table.link(&e.pr()?).cloned()))
@@ -1296,6 +1310,14 @@ async fn restore(
                 && let Some(key) = mend_other(hub, &mut picture, reading).await?
             {
                 format!("another build wrote {key} otherwise")
+            } else if let Some(build) = builds::ended(hub, &picture, picture.through, false)
+                .await?
+                .first()
+            {
+                format!(
+                    "build {} has ended, and the saved picture has it running",
+                    build.id
+                )
             } else {
                 return Ok(picture);
             }
@@ -1529,7 +1551,7 @@ async fn replay(
     // discover again. Each such pass removes at least one event permanently
     // from this replay. No rows are published until the links agree.
     let mut looked = before.is_some() || picture.writer == 0;
-    let mut over = BTreeSet::new();
+    let mut over = BTreeMap::<u64, BTreeSet<String>>::new();
     loop {
         let mut heads = pipeline::Heads::default();
         let mut ids = BTreeSet::new();
@@ -1568,21 +1590,22 @@ async fn replay(
                 break;
             }
             let last = history.last().map_or(0, |(_, msg, ..)| msg.place.seq);
-            let mut added = false;
-            let missed;
-            (missed, over) = missed_results(hub, picture, last).await?;
-            for (at, msg) in missed {
-                let seq = msg.place.seq;
-                if !decisions.contains_key(&msg.env.id)
-                    && let Err(n) = history.binary_search_by_key(&seq, |(_, m, ..)| m.place.seq)
-                    && index_missed(hub, &at, &msg).await?
+            let ended = builds::ended(hub, picture, last, true).await?;
+            if ended.is_empty() {
+                break;
+            }
+            for build in ended {
+                if let Some((at, msg)) = build.taken()
+                    && !decisions.contains_key(&msg.env.id)
+                    && let Err(n) =
+                        history.binary_search_by_key(&msg.place.seq, |(_, m, ..)| m.place.seq)
+                    && builds::index(hub, &at, &msg).await?
                 {
                     history.insert(n, (at, msg, true, None));
-                    added = true;
+                } else {
+                    let place = build.place(&history);
+                    over.entry(place).or_default().insert(build.id);
                 }
-            }
-            if !added && over.is_empty() {
-                break;
             }
             total = history.len();
         }
@@ -1590,8 +1613,7 @@ async fn replay(
             writer: picture.writer,
             epoch: std::mem::take(&mut picture.epoch),
             retry_after: picture.retry_after,
-            // Their progress starts nothing.
-            ended_builds: over.clone(),
+            over_at: over.clone(),
             whole: true,
             ..Default::default()
         };
@@ -1608,95 +1630,6 @@ async fn replay(
         repair_partial(hub, picture, &excluded, reading).await?;
     }
     Ok(())
-}
-
-// For builds that still run by the index: their results in EVT, and the builds that
-// are over with no result to take. A build of state that refused a result left it out
-// of the index, so nothing there ends the build (hgl-ai#7432). The builder names a
-// result by its build.
-async fn missed_results(
-    hub: &dyn Hub,
-    picture: &Picture,
-    last: u64,
-) -> Result<(Vec<(String, Message)>, BTreeSet<String>)> {
-    let (mut missed, mut over) = (Vec::new(), BTreeSet::new());
-    let gone = hub.clock().now() - chrono::Duration::days(EVT_DAYS);
-    for ((unit, id), tasks) in &picture.running {
-        if unit != "builder" || picture.ended_builds.contains(id) {
-            continue;
-        }
-        let found = match result_of(hub, id, last).await {
-            Ok(found) => found,
-            Err(e @ HubError::Unreachable { .. }) => return Err(e.into()),
-            // The rows stay as they were, which is no reason not to start.
-            Err(error) => {
-                tracing::warn!(%id, %error, "cannot look for the result of a build");
-                continue;
-            }
-        };
-        match found {
-            Found::ToCome => {}
-            Found::Passed(msg) => {
-                let at = utc_stamp(msg.accepted_at().unwrap_or(msg.env.time));
-                let event = Event::new(&msg, at.clone());
-                if event.b["id"] == id.as_str() && event.valid() {
-                    missed.push((at, *msg));
-                } else {
-                    // Refused again, but the build has ended all the same.
-                    over.insert(id.clone());
-                }
-            }
-            Found::Nothing => {
-                let mut told = tasks.iter().filter_map(|t| self::told(picture, t, id));
-                if let Some(first) = told.next()
-                    && told.fold(first, Ord::max) < gone
-                {
-                    over.insert(id.clone());
-                }
-            }
-        }
-    }
-    Ok((missed, over))
-}
-/// EVT keeps an event this long. No build runs on for that time without progress, so
-/// where the last progress is older and EVT has no result, the result has left it.
-const EVT_DAYS: i64 = 14;
-// When the task was last told of the progress of a build.
-fn told(picture: &Picture, task: &Task, id: &str) -> Option<hgl_ai_kit::Time> {
-    parse_stamp(picture.work.get(task)?.build_told(id)?)
-}
-enum Found {
-    Passed(Box<Message>),
-    // In EVT, and still to be delivered.
-    ToCome,
-    Nothing,
-}
-async fn result_of(hub: &dyn Hub, id: &str, last: u64) -> hgl_ai_kit::hub::Result<Found> {
-    let Some(msg) = hub.fetch(&format!("result-{id}")).await? else {
-        return Ok(Found::Nothing);
-    };
-    if !msg.env.kind.starts_with("evt.builder.") || !pipeline::is_result(&msg.env.kind) {
-        return Ok(Found::Nothing);
-    }
-    // At the end of EVT only the consumer tells a refused one from one to come.
-    let passed = msg.place.seq < last || hub.settled(hub.identity(), "state", &msg.place).await?;
-    Ok(if passed {
-        Found::Passed(Box::new(msg))
-    } else {
-        Found::ToCome
-    })
-}
-// False: the index has another entry at that place.
-async fn index_missed(hub: &dyn Hub, at: &str, msg: &Message) -> Result<bool> {
-    let entry = json!({"message":msg.to_json(),"at":at});
-    match hub.doc_create(&entry_key(msg.place.seq), entry).await {
-        Ok(_) => {
-            tracing::warn!(event = %late::named(msg), "takes a result that was refused before");
-            Ok(true)
-        }
-        Err(HubError::Conflict { .. }) => Ok(false),
-        Err(e) => Err(e.into()),
-    }
 }
 
 // Replay already replaces keys that still have contributors. A failed

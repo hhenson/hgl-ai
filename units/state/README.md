@@ -323,19 +323,25 @@ a full fold, and the saved picture stays. If the picture was saved in between, i
 is saved again. With no copy, such as after a restart, the saved picture serves in
 the same way if it is from before those events.
 
-A result that a build of state refused is not in the index, so a later build that
-takes such results would not find it there. At the end of a full read by the writer,
-state asks EVT for the result of each build that still runs by the index, by its ID
-`result-<build>` (hgl-ai#7432):
-- One that it takes now gets its entry at its own place. At the end of EVT it must be
-  one that state's consumer has acknowledged: any other is still to be delivered.
-- One that it refuses again ends the build all the same, with no entry.
-- With no result, a build whose last progress is more than 14 days old is over. EVT
-  keeps an event for 14 days, and no build runs that long without progress.
+A result that a build of state refused is not in the index, so nothing there ends the
+build. At the end of a full read by the writer, state looks at each build that still runs
+by the index (hgl-ai#7432). `doc.builder.build.<id>` says whether it has ended, and EVT
+has its result by the ID `result-<id>`:
+- A result that state takes now gets its entry at its own place. At the end of EVT it must
+  be one that state's consumer has acknowledged: any other is still to be delivered.
+- Where state refuses the result again, or EVT has none and the record says that the build
+  has ended, there is no entry. The end is then folded on the last event before it: before
+  the place of the result, or before `ended_at` of the record.
+- A result that names another build counts as none. With no result and no record that says
+  that it ended, the build goes on.
 
-The history is then folded once more from memory. After a new entry the saved picture
-of another fold does not fit the index, so a way back reads everything once. A reading
-beside the writer does not look.
+The history is then folded once more from memory. After a new entry the saved picture of
+another fold does not fit the index, so a way back reads everything once.
+
+A start from a saved picture looks too, and reads everything if a build has ended. With no
+result in EVT it does so only 14 days after the end, as long as EVT keeps an event: until
+then the builder can still publish it. A reading beside the writer does not look, so the
+start that takes its picture over does.
 
 A full read of the index takes minutes. State does one when
 
@@ -352,6 +358,7 @@ A full read of the index takes minutes. State does one when
   has not read everything since its start: the old task can have documents
   that only a full read finds;
 - a turn, a decision or a notice after a late link contradicts the notes known;
+- a build has ended that the saved picture has running, as said above;
 - the saved picture does not fit: a part of it is missing, or the index has
   another event in what it covers;
 - a `rebuild` was asked for: it reads everything, and so does the next event, or
