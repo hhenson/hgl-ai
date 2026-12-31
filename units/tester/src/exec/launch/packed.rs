@@ -197,6 +197,20 @@ fn search_flags() -> rustix::fs::OFlags {
     DIRECTORY_FLAGS | search
 }
 
+fn open_link_dir(parent: &OwnedFd, name: &std::ffi::OsStr) -> io::Result<Option<OwnedFd>> {
+    use rustix::{
+        fs::{Mode, openat},
+        io::Errno,
+    };
+
+    // ENOTDIR can mean that the directory was replaced by a link.
+    match openat(parent, name, search_flags(), Mode::empty()) {
+        Ok(fd) => Ok(Some(fd)),
+        Err(Errno::NOENT) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// A resolved prefix. Cache directory identities without holding descriptors
 /// for ancestors or for branches that the resolution has left.
 struct Prefix {
@@ -216,14 +230,20 @@ impl Prefix {
             if name != "/" {
                 fd = openat(&fd, name, search_flags(), Mode::empty())?;
             }
-            let actual = fstat(&fd)?;
-            if !prefix.dir.as_ref().is_some_and(|expected| {
-                expected.st_dev == actual.st_dev && expected.st_ino == actual.st_ino
-            }) {
-                return Err(io::Error::other("directory changed during link resolution"));
-            }
+            prefix.verify(&fd)?;
         }
         Ok(fd)
+    }
+
+    fn verify(&self, fd: &OwnedFd) -> io::Result<()> {
+        let actual = rustix::fs::fstat(fd)?;
+        if self.dir.as_ref().is_some_and(|expected| {
+            expected.st_dev == actual.st_dev && expected.st_ino == actual.st_ino
+        }) {
+            Ok(())
+        } else {
+            Err(io::Error::other("directory changed during link resolution"))
+        }
     }
 }
 
@@ -403,6 +423,7 @@ impl Boundary {
 
         let root_fd = open("/", search_flags(), Mode::empty())?;
         let meta = fstat(&root_fd)?;
+        // Retain the nearest directory even when its child is missing or a file.
         let mut current = Some(root_fd);
         let root = Rc::new(Prefix {
             inside: self.is_workspace(&meta),
@@ -434,9 +455,13 @@ impl Boundary {
                 }
                 Component::ParentDir => {
                     if let Some(parent) = &prefix.parent {
+                        if let Some(fd) = prefix.dir.as_ref().and(current.as_ref()) {
+                            let above = openat(fd, "..", search_flags(), Mode::empty())?;
+                            parent.verify(&above)?;
+                            current = Some(above);
+                        }
                         at.pop();
                         prefix = parent.clone();
-                        current = None;
                     }
                     continue;
                 }
@@ -447,7 +472,7 @@ impl Boundary {
                 current = Some(prefix.reopen(&at)?);
             }
             at.push(name);
-            let dir = if let Some(parent) = &current {
+            let child = if let Some(parent) = prefix.dir.as_ref().and(current.as_ref()) {
                 match statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
                     Ok(meta) => match FileType::from_raw_mode(meta.st_mode) {
                         FileType::Symlink => {
@@ -476,12 +501,7 @@ impl Boundary {
                                 Err(Errno::INVAL) => {
                                     match statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
                                         Ok(meta) => match FileType::from_raw_mode(meta.st_mode) {
-                                            FileType::Directory => Some(openat(
-                                                parent,
-                                                name,
-                                                search_flags(),
-                                                Mode::empty(),
-                                            )?),
+                                            FileType::Directory => open_link_dir(parent, name)?,
                                             FileType::Symlink => return Err(Errno::INVAL.into()),
                                             _ => None,
                                         },
@@ -494,12 +514,7 @@ impl Boundary {
                         }
                         FileType::Directory => {
                             before_access(&at);
-                            // ENOTDIR can mean that the directory was replaced by a link.
-                            match openat(parent, name, search_flags(), Mode::empty()) {
-                                Ok(fd) => Some(fd),
-                                Err(Errno::NOENT) => None,
-                                Err(e) => return Err(e.into()),
-                            }
+                            open_link_dir(parent, name)?
                         }
                         _ => None,
                     },
@@ -511,8 +526,10 @@ impl Boundary {
             } else {
                 None
             };
-            current = dir;
-            let dir = current.as_ref().map(fstat).transpose()?;
+            let dir = child.as_ref().map(fstat).transpose()?;
+            if child.is_some() {
+                current = child;
+            }
             let inside = prefix.inside || dir.as_ref().is_some_and(|meta| self.is_workspace(meta));
             prefix = Rc::new(Prefix {
                 parent: Some(prefix),
