@@ -2843,12 +2843,16 @@ async fn owner_wait_before_a_tasks_first_pr_ignores_another_tasks_closure() {
             route["body"]["note"]["id"] = taken["body"]["note"].clone();
             let mut events = vec![park(), ready_for(17, &b), close_at(&b), taken, start, end];
             events.insert(if decision_first { 3 } else { 6 }, route);
+            if kind == "review" {
+                events.insert(0, readied("demo", 12));
+            }
+            let place = events.len() as u64;
             let last = events.pop().unwrap();
             for (i, event) in events.into_iter().enumerate() {
                 apply(&p, &c, event, i as u64 + 1).await;
             }
             for handler in [&p, &Projector::default()] {
-                apply(handler, &c, last.clone(), 7).await;
+                apply(handler, &c, last.clone(), place).await;
                 assert_eq!(get(&c, "task.demo.12").await["state"]["name"], "QUEUED");
             }
         }
@@ -9190,7 +9194,8 @@ async fn a_park_waits_for_the_cause_that_it_states() {
         (Some("room"), "room"),
         (Some("allowance"), "allowance"),
         (Some("family"), "family"),
-        (Some("review"), "review"),
+        // There is no Ready, so there is no review to wait for.
+        (Some("review"), "owner"),
     ] {
         let (_, c) = context();
         let p = Projector::default();
@@ -9217,12 +9222,15 @@ async fn a_park_for_a_review_outlives_a_change_of_the_pull_request() {
     for (cause, queued) in [("review", false), ("review", true), ("signoff", true)] {
         let (_, c) = context();
         let p = Projector::saving_every(1);
+        if cause == "review" {
+            apply(&p, &c, readied("demo", 12), 1).await;
+        }
         let (opened_at, park) = if queued {
-            let trigger = 1;
+            let trigger = 2;
             apply(&p, &c, labelled(&["ready"]), trigger).await;
             (trigger + 1, refused_at(cause, trigger))
         } else {
-            (1, park_for(cause))
+            (2, park_for(cause))
         };
         let mut opened = forge_pr_at("opened", &"a".repeat(40));
         opened["env"]["about"]["issue"] = json!(12);
@@ -9235,7 +9243,9 @@ async fn a_park_for_a_review_outlives_a_change_of_the_pull_request() {
         let task = get(&c, "task.demo.12").await;
         assert_eq!(task["pr"]["head"], "b".repeat(40));
         assert_waits(&task, cause, "");
-        assert_eq!(task["state"]["place"], parked_at);
+        // The push ends the wait of the Ready itself, and the park goes on with it.
+        let since = if cause == "review" { 1 } else { parked_at };
+        assert_eq!(task["state"]["place"], since);
     }
 }
 
@@ -9266,32 +9276,37 @@ fn review_asked() -> Value {
     v
 }
 
-/// The state after each event, the same from a warm fold and from a replay.
-async fn states(events: Vec<Value>) -> Vec<Value> {
-    let (_, c) = context();
-    let p = Projector::default();
-    let mut states = Vec::new();
-    for (event, seq) in events.into_iter().zip(1..) {
-        apply(&p, &c, event.clone(), seq).await;
-        let live = get(&c, "task.demo.12").await;
-        apply(&Projector::default(), &c, event, seq).await;
-        assert_eq!(get(&c, "task.demo.12").await, live, "place {seq}");
-        states.push(live["state"].clone());
-    }
-    states
+/// The task after each event.
+async fn tasks_after(events: &[Value]) -> Vec<Value> {
+    let steps = replay_steps(events).await;
+    let task = |step: &BTreeMap<String, Value>| {
+        let task = step.get("doc.state.task.demo.12");
+        task.cloned().unwrap_or_default()
+    };
+    steps.iter().map(task).collect()
+}
+
+async fn last_state(events: &[Value]) -> Value {
+    tasks_after(events).await.pop().unwrap()["state"].take()
+}
+
+fn reopened() -> [Value; 2] {
+    ["closed", "opened-with-text"].map(|name| {
+        let mut v = labelled(&[]);
+        v["body"] = example("evt.forge.issue.v1", name)["body"].take();
+        v["body"]["number"] = json!(12);
+        v
+    })
 }
 
 #[tokio::test]
 async fn a_seat_that_reports_in_after_a_blocked_turn_leaves_the_tasks_wait() {
     let ready = || readied("demo", 12);
-    for (name, before) in [
-        ("no review", vec![]),
-        ("a review without a Ready", vec![review_asked()]),
-        ("a Ready before the turn", vec![ready()]),
-        (
-            "a review of an earlier Ready",
-            vec![ready(), review_asked()],
-        ),
+    for before in [
+        vec![],
+        vec![review_asked()],
+        vec![ready()],
+        vec![ready(), review_asked()],
     ] {
         for noted in [true, false] {
             let [taken, start, mut end] = worker_turn("assign", "coordinator");
@@ -9302,22 +9317,38 @@ async fn a_seat_that_reports_in_after_a_blocked_turn_leaves_the_tasks_wait() {
                 events.push(example("evt.roles.blocked.v1", "blocked"));
             }
             events.extend([end, reports_in("held"), reports_in("idle")]);
-            let states = states(events).await;
-            let [.., ended, held, idle] = states.as_slice() else {
-                panic!("{name}: {states:?}")
+            let tasks = tasks_after(&events).await;
+            let [.., ended, held, idle] = tasks.as_slice() else {
+                panic!("{tasks:?}")
             };
-            assert_eq!(ended["for"], "owner", "{name}: {ended}");
-            assert_eq!(held["for"], "hold", "{name}: {held}");
-            assert_eq!(idle["for"], "owner", "{name}: {idle}");
-            assert_eq!(idle.get("detail"), ended.get("detail"), "{name}");
+            assert_eq!(ended["state"]["for"], "owner", "{ended}");
+            // `state` has the place and the time at which the wait began.
+            for later in [held, idle] {
+                for field in ["state", "waits", "open_waits"] {
+                    assert_eq!(later[field], ended[field], "{field}");
+                }
+            }
         }
     }
+}
+
+#[tokio::test]
+async fn a_held_seat_is_waited_for_once_a_note_waits_for_it() {
+    let [taken, start, end] = worker_turn("assign", "coordinator");
+    let mut next = taken.clone();
+    next["body"]["note"] = json!("note-0009-7c1e");
+    let events = [taken, start, end, reports_in("held"), next];
+    let tasks = tasks_after(&events).await;
+    assert_eq!(tasks[3]["state"], tasks[2]["state"]);
+    assert_waits(&tasks[4], "hold", "");
 }
 
 #[tokio::test]
 async fn a_task_waits_for_a_review_only_after_a_ready_that_no_block_followed() {
     let blocked = || example("evt.roles.blocked.v1", "blocked");
     let ready = || readied("demo", 12);
+    let binding = || bound("review", "reviewer");
+    let [closed, opened] = reopened();
     for (events, shown) in [
         (vec![review_asked()], json!(null)),
         (vec![review_asked(), ready()], json!("review")),
@@ -9325,9 +9356,38 @@ async fn a_task_waits_for_a_review_only_after_a_ready_that_no_block_followed() {
         (vec![blocked(), ready()], json!("review")),
         // A park is no turn's end: the review goes on.
         (vec![ready(), park()], json!("review")),
+        // A review with no Ready does not end the block either.
+        (vec![blocked(), binding()], json!("owner")),
+        (vec![blocked(), review_asked()], json!("owner")),
+        // A Ready of the earlier work, also one that came while it was over.
+        (
+            vec![ready(), closed.clone(), opened.clone(), binding()],
+            json!(null),
+        ),
+        (
+            vec![closed.clone(), ready(), opened.clone(), binding()],
+            json!(null),
+        ),
+        (vec![closed, opened, ready(), binding()], json!("review")),
     ] {
-        let states = states(events).await;
-        assert_eq!(states.last().unwrap()["for"], shown, "{states:?}");
+        let state = last_state(&events).await;
+        assert_eq!(state["for"], shown, "{state}");
+    }
+}
+
+#[tokio::test]
+async fn a_ready_that_the_forge_confirms_late_keeps_the_note_of_a_newer_block() {
+    let b = "b".repeat(40);
+    let blocked = example("evt.roles.blocked.v1", "blocked");
+    for (first, second, on) in [
+        (ready_for(12, &b), blocked.clone(), "owner"),
+        (blocked, ready_for(12, &b), "review"),
+    ] {
+        let mut events = vec![forge_pr_at("opened", &"a".repeat(40))];
+        events.extend([first, second, labelled(&["blocked"])]);
+        events.push(forge_pr_at("synchronized", &b));
+        let detail = if on == "owner" { "demo#41" } else { "" };
+        assert_waits(&json!({"state":last_state(&events).await}), on, detail);
     }
 }
 
@@ -9351,13 +9411,12 @@ async fn a_task_labelled_blocked_says_what_its_last_blocked_note_said() {
         // A later park has a cause of its own.
         (vec![blocked(), label(), park()], "waiting for a dependency"),
     ] {
-        let states = states(events).await;
-        let last = states.last().unwrap();
+        let last = last_state(&events).await;
         assert_waits(&json!({"state":last}), "owner", detail);
         assert_eq!(last["detail"] == "blocked", detail == "blocked");
     }
-    let ended = states(vec![blocked(), readied("demo", 12), label()]).await;
-    assert_eq!(ended[2]["for"], "review");
+    let ended = last_state(&[blocked(), readied("demo", 12), label()]).await;
+    assert_eq!(ended["for"], "review");
 }
 
 #[tokio::test]
