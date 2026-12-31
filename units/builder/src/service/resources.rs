@@ -69,6 +69,17 @@ impl Worker {
     }
 }
 
+fn apply_resource_limit(lane: &Lane, limit: u64) {
+    let previous = lane.resource_limit.get();
+    lane.resource_limit.set(limit);
+    if limit < previous
+        && let Err(error) =
+            crate::exec::resource::store::reduce(&lane.cfg.root.join("resource-store"), limit)
+    {
+        tracing::warn!(%error, "could not fully trim resource store after limit change");
+    }
+}
+
 impl Following {
     fn new(worker: Worker) -> Self {
         Self {
@@ -258,13 +269,8 @@ impl Following {
                         let rules = figures::Rules::unpooled(&cfg);
                         *lane.serial_jobs.write().unwrap() = rules;
                     }
+                    apply_resource_limit(&lane, figures::resource_store(&cfg));
                     lane.artifact_limit.set(artifacts);
-                    let limit = figures::resource_store(&cfg);
-                    let previous = lane.resource_limit.get();
-                    lane.resource_limit.set(limit);
-                    if limit < previous && let Err(error) = crate::exec::resource::store::reduce(&lane.cfg.root.join("resource-store"),limit) {
-                        tracing::warn!(%error,"could not fully trim resource store after limit change");
-                    }
                     slots.resize(cfg.slots.unwrap_or(cfg.concurrency.max(1)), tests);
                     Ok(unknown)
                 },
@@ -277,10 +283,11 @@ impl Following {
                 None => {
                     let mib = figures::artifacts_mib(lane.artifact_limit.get());
                     let rules = lane.serial_jobs.read().unwrap();
-                    let mut active = json!({"resource_store_mib":figures::artifacts_mib(lane.resource_limit.get()),"step_artifacts_mib":mib, "step_jobs": rules.jobs, "slots":rules.slots});
+                    let mut active = json!({"step_artifacts_mib":mib, "step_jobs": rules.jobs, "slots":rules.slots});
                     if !rules.jobs_by_step.is_empty() {
                         active["jobs_by_step"] = json!(&*rules.jobs_by_step);
                     }
+                    active["resource_store_mib"] = json!(figures::artifacts_mib(lane.resource_limit.get()));
                     (active, None)
                 }
             };
@@ -327,6 +334,62 @@ async fn missing_or_smaller_site_counts_do_not_refuse_the_rules() {
         .unwrap();
     accepted.unwrap();
     assert_eq!(active["jobs_by_step"]["test"], 5);
+}
+
+#[tokio::test(start_paused = true)]
+async fn resource_budget_changes_live_independently_of_step_artifacts() {
+    let root = tempfile::tempdir().unwrap();
+    let cfg = json!({"host":"build-a","root":root.path(),"tree":"unused","checks":"unused",
+        "toolchain":"example","resources":{"concurrency":0,"step_artifacts_mib":16}});
+    let lane = Lane::new(serde_json::from_value(cfg).unwrap())
+        .await
+        .unwrap();
+    let budget = lane.resource_limit.clone();
+    let following = Following::new(Worker::new(lane));
+    assert_eq!(budget.get(), 1024 << 20);
+    for (value, bytes) in [(4096, 4096u64 << 20), (0, u64::MAX)] {
+        let (accepted, (active, _)) = following
+            .apply(json!({"resource_store_mib":{"build-a":value}}))
+            .await
+            .unwrap();
+        assert!(accepted.unwrap().is_empty());
+        assert_eq!(active["resource_store_mib"], value);
+        assert_eq!(active["step_artifacts_mib"], 16);
+        assert_eq!(budget.get(), bytes);
+    }
+    let (refused, _) = following
+        .apply(json!({"resource_store_mib":{"build-a":1048577}}))
+        .await
+        .unwrap();
+    assert!(refused.is_err());
+    assert_eq!(budget.get(), u64::MAX);
+    let store = root.path().join("resource-store");
+    let idle = store.join("a".repeat(64));
+    let busy = store.join("b".repeat(64));
+    for entry in [&idle, &busy] {
+        std::fs::create_dir_all(entry).unwrap();
+        std::fs::File::create(entry.join("payload"))
+            .unwrap()
+            .set_len(2 << 20)
+            .unwrap();
+    }
+    let held = crate::lock::FileLock::lock(&store.join("bb")).unwrap();
+    following
+        .apply(json!({"resource_store_mib":{"build-a":2}}))
+        .await
+        .unwrap()
+        .0
+        .unwrap();
+    assert!(!idle.exists());
+    assert!(busy.exists());
+    drop(held);
+    following
+        .apply(json!({"resource_store_mib":{"build-a":1}}))
+        .await
+        .unwrap()
+        .0
+        .unwrap();
+    assert!(!busy.exists());
 }
 
 #[tokio::test(start_paused = true)]
@@ -396,60 +459,4 @@ async fn test_slots_follow_rules_by_host_and_repo_without_taking_a_place_while_w
     change(json!(1)).await.unwrap();
     drop(two.await.unwrap());
     assert_eq!(slots.counts(), (3, 0, 0));
-}
-
-#[tokio::test(start_paused = true)]
-async fn resource_budget_changes_live_independently_of_step_artifacts() {
-    let root = tempfile::tempdir().unwrap();
-    let cfg = json!({"host":"build-a","root":root.path(),"tree":"unused","checks":"unused",
-        "toolchain":"example","resources":{"concurrency":0,"step_artifacts_mib":16}});
-    let lane = Lane::new(serde_json::from_value(cfg).unwrap())
-        .await
-        .unwrap();
-    let budget = lane.resource_limit.clone();
-    let following = Following::new(Worker::new(lane));
-    assert_eq!(budget.get(), 1024 << 20);
-    for (value, bytes) in [(4096, 4096u64 << 20), (0, u64::MAX)] {
-        let (accepted, (active, _)) = following
-            .apply(json!({"resource_store_mib":{"build-a":value}}))
-            .await
-            .unwrap();
-        assert!(accepted.unwrap().is_empty());
-        assert_eq!(active["resource_store_mib"], value);
-        assert_eq!(active["step_artifacts_mib"], 16);
-        assert_eq!(budget.get(), bytes);
-    }
-    let (refused, _) = following
-        .apply(json!({"resource_store_mib":{"build-a":1048577}}))
-        .await
-        .unwrap();
-    assert!(refused.is_err());
-    assert_eq!(budget.get(), u64::MAX);
-    let store = root.path().join("resource-store");
-    let idle = store.join("a".repeat(64));
-    let busy = store.join("b".repeat(64));
-    for entry in [&idle, &busy] {
-        std::fs::create_dir_all(entry).unwrap();
-        std::fs::File::create(entry.join("payload"))
-            .unwrap()
-            .set_len(2 << 20)
-            .unwrap();
-    }
-    let held = crate::lock::FileLock::lock(&store.join("bb")).unwrap();
-    following
-        .apply(json!({"resource_store_mib":{"build-a":2}}))
-        .await
-        .unwrap()
-        .0
-        .unwrap();
-    assert!(!idle.exists());
-    assert!(busy.exists());
-    drop(held);
-    following
-        .apply(json!({"resource_store_mib":{"build-a":1}}))
-        .await
-        .unwrap()
-        .0
-        .unwrap();
-    assert!(!busy.exists());
 }
