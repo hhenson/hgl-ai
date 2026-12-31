@@ -103,9 +103,20 @@ fn reasons(prefix: &str, message: &str, room: usize) -> String {
         // A long test name should leave room for the reason itself.
         let mut text = cut(prefix, (room - need).min(room / 2));
         let available = room - text.len() - suffix.len();
-        text.push_str(&share(&blocks[..shown], available, |block, room| {
-            cut(block, room)
-        }));
+        match &blocks[..shown] {
+            [first, second] => {
+                // Reserve the second block's share, returning any unused space
+                // to the first before cutting it.
+                let space = available - 2;
+                let reserved = second.len().min(space / 2);
+                let first = cut(first, space - reserved);
+                text.push_str(&first);
+                text.push_str("; ");
+                text.push_str(&cut(second, space - first.len()));
+            }
+            [first] => text.push_str(&cut(first, available)),
+            _ => {}
+        }
         text.push_str(&suffix);
         return text;
     }
