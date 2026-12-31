@@ -287,6 +287,13 @@ impl OpenWait {
     }
 }
 
+// Work that runs, and the PR that its event named.
+#[derive(Clone, Serialize, Deserialize)]
+struct Progress {
+    row: Value,
+    pr: Option<u64>,
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct Work {
     row: Value,
@@ -299,7 +306,7 @@ pub(super) struct Work {
     closed_notes: BTreeSet<u64>,
     turns: BTreeMap<String, ActiveTurn>,
     #[serde(with = "saved::pairs")]
-    progress: BTreeMap<(String, String), Value>,
+    progress: BTreeMap<(String, String), Progress>,
     tests: BTreeSet<String>,
     workers: BTreeMap<String, Value>,
     #[serde(with = "saved::pairs")]
@@ -581,6 +588,11 @@ impl Work {
         self.waiting
             .keys()
             .any(|key| matches!(key, Wait::Work { pr: Some(n), .. } | Wait::Request { pr: Some(n), .. } if *n == number))
+    }
+    pub fn building_for_pr(&self, number: u64) -> bool {
+        self.progress
+            .iter()
+            .any(|((unit, _), p)| unit == "builder" && p.pr == Some(number))
     }
     fn block(&mut self, e: &Event, on: &str, detail: &str, fleet: &Fleet) {
         let place = e.msg.place.seq;
@@ -1379,10 +1391,16 @@ impl Work {
                     self.progress.remove(&(e.unit.into(), run.into()));
                 }
             }
+            // The build has its result, or its PR closed.
+            "evt.builder.progress" if e.over || e.pr().is_some_and(|key| table.closed(&key)) => {}
             "evt.builder.progress" | "evt.tester.progress" => {
                 let mut p = b.clone();
                 p["unit"] = json!(e.unit);
                 p["place"] = e.folded["place"].clone();
+                let p = Progress {
+                    row: p,
+                    pr: e.pr().map(|(_, n)| n),
+                };
                 self.progress
                     .insert((e.unit.into(), text(&b["work"]["id"]).into()), p);
             }
@@ -1485,7 +1503,7 @@ impl Work {
                 );
             }
         }
-        if self.progress.values().any(|p| p["unit"] == "builder") {
+        if self.progress.keys().any(|(unit, _)| unit == "builder") {
             return ("BUILDING", "", "", false);
         }
         if !self.tests.is_empty() || !self.progress.is_empty() {
@@ -1611,6 +1629,11 @@ impl Work {
         if !self.had_pr {
             self.had_pr = current.is_some() || table.closed_for(t, e);
         }
+        // Progress that names no PR is the task's own, and ends with its result.
+        let shown = self.progress.len();
+        self.progress.retain(|(unit, _), p| {
+            unit != "builder" || p.pr.is_none_or(|n| !table.closed(&(t.repo.clone(), n)))
+        });
         let prior_count = self.waiting.len();
         self.waiting.retain(|key, _| match key {
             Wait::Request { pr, .. } => pr.is_none_or(|n| table.accepts_pr(t, n, current)),
@@ -1621,7 +1644,7 @@ impl Work {
             }
             _ => true,
         });
-        let retired = self.waiting.len() != prior_count;
+        let retired = self.waiting.len() != prior_count || self.progress.len() != shown;
         // The PR fold already handles replacement, held bases and fresh
         // attempts with new IDs. Follow its active platform even on the
         // same PR and head, independently of non-gate work waits.
@@ -1803,7 +1826,7 @@ impl Work {
         list(
             &mut self.row,
             "progress",
-            self.progress.values().cloned().collect(),
+            self.progress.values().map(|p| p.row.clone()).collect(),
         );
         // An admitted custom test note or a seat clear can retire the
         // request without a tester verdict.
@@ -1993,6 +2016,9 @@ fn summary(e: &Event) -> Option<String> {
         _ if pipeline::is_result(e.kind) => {
             let status = if e.kind.ends_with("not_run") {
                 "not-run"
+            } else if b["proof"] == "compiled" {
+                // Compilation alone is no verdict of a test.
+                "compiled"
             } else {
                 text(&b["status"])
             };
