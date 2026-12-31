@@ -1149,3 +1149,43 @@ async fn a_rejected_result_copy_returns_the_delivery_and_releases_the_service() 
         journal["change"]
     );
 }
+
+#[tokio::test]
+async fn expiry_checks_revisions_and_reopen_restores_middle_parts_from_the_index() {
+    let (bus, mut c) = context();
+    let counted = rejection::RejectOnce::new(c.hub.clone());
+    c.hub = counted.clone();
+    bus.connect("rules")
+        .doc_create("doc.rules.rules", json!({}))
+        .await
+        .unwrap();
+    let p = Projector::saving_as("expiry", 1);
+    let issue = |name| {
+        let mut event = example("evt.forge.issue.v1", name);
+        event["env"]["about"]["repo"] = json!("demo");
+        event["body"]["number"] = json!(20);
+        event
+    };
+    let mut events = numbered((1..=3).map(dropped_note));
+    for (seq, event) in &events {
+        apply(&p, &c, event.clone(), *seq).await;
+    }
+    let key = format!("{TIMELINE}.2");
+    let removal = counted.hold_removal(&key);
+    let close = msg(issue("closed"), 4);
+    let changed = json!({"changed":true});
+    let (answer, ()) = tokio::join!(p.handle(&c, &close), async {
+        removal.reached.notified().await;
+        put(&c, &key, changed.clone()).await;
+        removal.open.notify_one();
+    });
+    assert!(matches!(answer, Handled::Stuck(_)));
+    assert_eq!(c.hub.doc_get(&key).await.unwrap().unwrap().value, changed);
+    apply(&p, &c, issue("closed"), 4).await;
+    assert!(parts(&c, TIMELINE).await.is_empty());
+    saved::entries(&counted);
+    apply(&Projector::saving_as("expiry", 1), &c, issue("opened"), 5).await;
+    assert!(saved::entries(&counted).contains(&1));
+    events.extend([(4, issue("closed")), (5, issue("opened"))]);
+    assert!(parts(&c, TIMELINE).await == folded_anew(&events, TIMELINE).await);
+}
