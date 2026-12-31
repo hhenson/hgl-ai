@@ -243,15 +243,8 @@ impl Plan {
         };
         let build_home = Path::new(parent).join("build");
         let agent = program("deploy")?;
-        for name in launch::agent_units(&agent.settings, "macos-arm64")? {
-            ensure!(
-                deploy
-                    .manifests
-                    .values()
-                    .any(|files| files.contains_key(&format!("{name}/unit.toml"))),
-                "missing archived unit manifest"
-            );
-        }
+        // Deploy takes the files of a version from its build record, so the stage needs none.
+        launch::agent_units(&agent.settings, "macos-arm64")?;
         ensure!(
             !agent.settings.contains_key("signer"),
             "deploy agent cannot sign"

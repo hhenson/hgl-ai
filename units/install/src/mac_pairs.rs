@@ -8,7 +8,9 @@
 //! The definitions and their place in the script come from v2's `write_plist_function` and
 //! `pair_config` (`crates/install/src/client/`).
 use crate::{
-    client::{Host, Policy, Role, SYSTEM_PATH, digest, installed_program, mac, service_path},
+    client::{
+        Host, Policy, Role, SYSTEM_PATH, Settings, digest, installed_program, mac, service_path,
+    },
     hub::{AGENT, DEPLOY},
     pair::{arguments, is_release},
     requests::WORKERS,
@@ -80,6 +82,27 @@ pub struct Part {
     home: String,
     /// The digests of the staged programs.
     programs: BTreeMap<String, String>,
+}
+
+impl Part {
+    fn login(&self) -> Login {
+        Login {
+            user: self.user.clone(),
+            uid: self.uid,
+            home: self.home.clone(),
+        }
+    }
+
+    /// It says nothing of a program of the seat home, which is measured there.
+    fn check(&self) -> Result<()> {
+        for name in self.programs.keys() {
+            ensure!(
+                WORKERS.contains(&name.as_str()),
+                "build.programs has {name}, which is not of the build home"
+            );
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
@@ -226,6 +249,20 @@ impl Login {
         plain(&self.home)?;
         Ok(())
     }
+
+    /// Whether this can be the build role beside `seat`.
+    fn beside(&self, seat: &Login) -> Result<()> {
+        self.check()?;
+        let parent = |home: &str| Path::new(home).parent().map(Path::to_owned);
+        ensure!(
+            self.uid != seat.uid
+                && self.user != seat.user
+                && self.home != seat.home
+                && parent(&self.home) == parent(&seat.home),
+            "[build] must be another login, with its home beside this one"
+        );
+        Ok(())
+    }
 }
 
 fn staged(host: &Host, name: &str) -> Result<String> {
@@ -259,6 +296,17 @@ pub fn build_part(host: &Host) -> Result<String> {
         programs,
     };
     Ok(toml::to_string(&BTreeMap::from([("build", part)]))?)
+}
+
+/// The services that `text`, printed by [`build_part`], has for the seat home of `host`.
+pub(crate) fn staged_workers(host: &Host, settings: &Settings, text: &str) -> Result<Vec<String>> {
+    let mut file: BTreeMap<String, Part> = toml::from_str(text)
+        .map_err(|_| anyhow::anyhow!("not what install mac-pairs --build prints"))?;
+    let part = file.remove("build").context("missing [build]")?;
+    ensure!(file.is_empty(), "[build] alone is expected");
+    part.check()?;
+    part.login().beside(&login(host, settings.user.clone())?)?;
+    Ok(part.programs.into_keys().collect())
 }
 
 pub fn script(host: &Host, plan: &Plan) -> Result<String> {
@@ -302,11 +350,7 @@ pub fn script(host: &Host, plan: &Plan) -> Result<String> {
         settings: digest(file.as_bytes()),
         units: units.into(),
         seat,
-        build: build.map(|b| Login {
-            user: b.user.clone(),
-            uid: b.uid,
-            home: b.home.clone(),
-        }),
+        build: build.map(Part::login),
         programs,
     })
 }
@@ -461,15 +505,9 @@ impl Plan {
         units
     }
 
-    /// The digests that `part` has for the workers of this plan. It says nothing of a program
-    /// of the seat home, which is measured there.
+    /// The digests that `part` has for the workers of this plan.
     fn of_build(&self, part: &Part) -> Result<BTreeMap<String, String>> {
-        for name in part.programs.keys() {
-            ensure!(
-                WORKERS.contains(&name.as_str()),
-                "build.programs has {name}, which is not of the build home"
-            );
-        }
+        part.check()?;
         let asked = self.services();
         let asked = asked.iter().map(|(name, _)| *name);
         Ok(asked
@@ -528,15 +566,7 @@ impl Plan {
             "give the builder or the tester together with [build], which install mac-pairs --build prints in their home"
         );
         if let Some(build) = &facts.build {
-            build.check()?;
-            let beside = |home: &str| Path::new(home).parent().map(Path::to_owned);
-            ensure!(
-                build.uid != facts.seat.uid
-                    && build.user != facts.seat.user
-                    && build.home != facts.seat.home
-                    && beside(&build.home) == beside(&facts.seat.home),
-                "[build] must be another login, with its home beside this one"
-            );
+            build.beside(&facts.seat)?;
         }
         Ok(())
     }
