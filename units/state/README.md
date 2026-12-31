@@ -360,6 +360,14 @@ A stop does not wait for a full read: the event comes again.
 A picture that cannot be saved is the warning `saved picture`.
 Where an event that state did not finish is the reason, it names the place.
 
+A rebuild tries at most `rebuild_attempts` times per delivery (1 to 255 in
+`[state]`, default 8). If hub errors persist, state logs the request, operation
+and cause. The kit delays redelivery while other requests proceed. The same
+request resumes from its journal. A new writer can keep the finished result
+in its own document and project events while the copy is unavailable.
+The kit receives no final answer until the result
+copy is safe.
+
 ### Beside a running state
 
 A build whose fold has no picture can read the history while another state goes on
