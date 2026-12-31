@@ -52,6 +52,11 @@ is due. The coordinator publishes it after saving the refusal and before
 clearing the step timer. The health check `task-documents` names the tasks
 that wait, and does not fail.
 
+Each wait or retry list has its own watch. If a watch ends or a read or
+wake fails, the coordinator logs the list key and error. After
+`accounts_look_seconds` it opens that watch again and reads the saved list.
+The other watches continue (#7471).
+
 A task takes a place of `tasks_in_hand` while its implementor is bound or about
 to be bound, with a turn running or not, until the task ends or the worker is
 cleared. So a blocked task with a bound implementor holds its place, but for
