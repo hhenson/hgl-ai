@@ -6,7 +6,7 @@ use tokio::time::Instant;
 pub(super) struct Recovery {
     first: Duration,
     cap: Duration,
-    limit: Duration,
+    pub limit: Duration,
     pub serial_wait: Duration,
     pub progress: Duration,
 }
@@ -24,9 +24,8 @@ impl Recovery {
         let limit = seconds("hub_away", 60, 3600);
         let cap = seconds("hub_retry_max", 8, 60).min(limit / 2);
         let first = seconds("hub_retry", 1, 60).min(cap);
-        // Shortening the wait is a second rollout step. Even an idle
-        // consumer can have a legacy process about to pull.
-        let serial_wait = seconds("serial_ack_wait", ACK_WAIT.as_secs(), ACK_WAIT.as_secs());
+        // Applied only with strict creation. A legacy durable keeps its wait.
+        let serial_wait = seconds("serial_ack_wait", 15, ACK_WAIT.as_secs());
         let progress = seconds("serial_progress", 5, 100).min(serial_wait / 3);
         Self {
             first,
@@ -37,13 +36,19 @@ impl Recovery {
         }
     }
 
-    /// Never cut a wait already granted to a holder or a queued pull.
-    pub fn wait_for(self, current: Duration, pending: usize, waiting: usize) -> Duration {
-        if pending != 0 || waiting != 0 {
-            current.max(self.serial_wait)
-        } else {
-            self.serial_wait
+    /// Only a strict create may use a short wait. On conflict the normal
+    /// create/update path always offers the legacy wait, even on a retry.
+    pub async fn serial<T, F: Future<Output = Result<Option<T>>>>(
+        self,
+        config: &pull::Config,
+        create: impl FnOnce(pull::Config) -> F,
+    ) -> Result<Option<T>> {
+        if config.max_ack_pending != 1 || self.serial_wait == ACK_WAIT {
+            return Ok(None);
         }
+        let mut short = config.clone();
+        short.ack_wait = self.serial_wait;
+        create(short).await
     }
 
     pub fn begin(self) -> Backoff {
@@ -57,23 +62,20 @@ impl Recovery {
 
     pub async fn run<T, F: Future<Output = Result<T>>>(
         self,
+        url: &str,
         what: &str,
         mut call: impl FnMut() -> F,
     ) -> Result<T> {
         let mut backoff = self.begin();
-        let mut result = call().await;
-        while let Err(error @ HubError::Unreachable { .. }) = result {
-            backoff.wait(what, error.clone()).await?;
-            result = match tokio::time::timeout_at(backoff.start + self.limit, call()).await {
-                Ok(answer) => answer,
-                Err(_) => {
-                    tracing::error!(what, elapsed = ?backoff.start.elapsed(), "hub retry unanswered, giving up");
-                    return Err(error);
+        loop {
+            match backoff.attempt(url, what, call()).await {
+                Err(e @ HubError::Unreachable { .. }) => backoff.wait(what, e).await?,
+                result => {
+                    backoff.answered(what);
+                    return result;
                 }
-            };
+            }
         }
-        backoff.answered(what);
-        result
     }
 }
 
@@ -85,10 +87,41 @@ pub(super) struct Backoff {
 }
 
 impl Backoff {
-    pub fn answered(&self, what: &str) {
+    pub fn deadline(&self) -> Instant {
+        self.start + self.settings.limit
+    }
+
+    pub fn expired(&self, url: &str, what: &str) -> HubError {
+        let elapsed = self.start.elapsed();
+        tracing::error!(what, ?elapsed, "hub unanswered, giving up");
+        HubError::Unreachable {
+            url: url.to_owned(),
+            reason: format!("{what}: no answer within {elapsed:?}"),
+        }
+    }
+
+    pub async fn attempt<T>(
+        &mut self,
+        url: &str,
+        what: &str,
+        call: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        if !self.retried {
+            self.start = Instant::now();
+        }
+        if Instant::now() >= self.deadline() {
+            return Err(self.expired(url, what));
+        }
+        tokio::time::timeout_at(self.deadline(), call)
+            .await
+            .map_err(|_| self.expired(url, what))?
+    }
+
+    pub fn answered(&mut self, what: &str) {
         if self.retried {
             tracing::info!(what, elapsed = ?self.start.elapsed(), "hub answered after retry");
         }
+        *self = self.settings.begin();
     }
 
     pub async fn wait(&mut self, what: &str, error: HubError) -> Result<()> {
@@ -143,6 +176,77 @@ impl Drop for Renewal {
     }
 }
 
+/// Poll once at the call site so issuing a pull keeps its ordering with
+/// subsequent hub calls. After that the runtime drives that one answer,
+/// including its conversion to a renewable delivery. No read ahead.
+pub(super) fn driven<T: Send + 'static>(input: BoxStream<'static, T>) -> BoxStream<'static, T> {
+    futures::stream::unfold(input, |mut input| async move {
+        if let std::task::Poll::Ready(item) = futures::poll!(input.next()) {
+            return item.map(|item| (item, input));
+        }
+        let slot = Arc::new(Mutex::new(Some(Slot { input, item: None })));
+        let worker = slot.clone();
+        let mut task = tokio::spawn(std::future::poll_fn(move |cx| {
+            let mut locked = worker.lock().unwrap();
+            if let Some(slot) = locked.as_mut() {
+                slot.item = std::task::ready!(slot.input.poll_next_unpin(cx));
+            }
+            std::task::Poll::Ready(())
+        }));
+        let pending = Pending {
+            slot,
+            task: task.abort_handle(),
+        };
+        (&mut task).await.expect("driving a hub pull");
+        let Slot { input, item } = pending.slot.lock().unwrap().take().unwrap();
+        item.map(|item| (item, input))
+    })
+    .boxed()
+}
+
+struct Slot<T> {
+    input: BoxStream<'static, T>,
+    item: Option<T>,
+}
+
+struct Pending<T> {
+    slot: Arc<Mutex<Option<Slot<T>>>>,
+    task: tokio::task::AbortHandle,
+}
+
+impl<T> Drop for Pending<T> {
+    fn drop(&mut self) {
+        // Drop in the reader's task. Its Returns scope must see both an
+        // outstanding pull and a received but as yet unread delivery.
+        self.task.abort();
+        drop(self.slot.lock().unwrap().take());
+    }
+}
+
+pub(super) fn serial_deliveries<T, U, F, Fut>(
+    input: BoxStream<'static, Result<T>>,
+    policy: Recovery,
+    progress: impl Fn(&T) -> F + Send + 'static,
+    deliver: impl Fn(T, Renewal) -> Result<U> + Send + 'static,
+) -> BoxStream<'static, Result<U>>
+where
+    T: Send + 'static,
+    U: Send + 'static,
+    F: FnMut() -> Fut + Send + 'static,
+    Fut: Future<Output = Result<()>> + Send,
+{
+    driven(
+        input
+            .map(move |result| {
+                result.and_then(|msg| {
+                    let renewal = Renewal::start(policy.progress, progress(&msg));
+                    deliver(msg, renewal)
+                })
+            })
+            .boxed(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -184,7 +288,7 @@ serial_progress = "8s"
         let mut stored = BTreeSet::new();
         let mut calls = 0;
         let result = Recovery::read(None)
-            .run("publishing", || {
+            .run("hub", "publishing", || {
                 calls += 1;
                 let new = stored.insert("one");
                 ready(if calls == 1 {
@@ -207,7 +311,7 @@ serial_progress = "8s"
             expected: 7,
         };
         let result: Result<()> = Recovery::read(None)
-            .run("updating", || {
+            .run("hub", "updating", || {
                 ready(if revision == 7 {
                     revision += 1;
                     Err(unanswered())
@@ -230,7 +334,7 @@ serial_progress = "8s"
         let start = Instant::now();
         let mut calls = Vec::new();
         let result: Result<()> = policy
-            .run("reading", || {
+            .run("hub", "reading", || {
                 calls.push(start.elapsed().as_secs());
                 ready(Err(unanswered()))
             })
@@ -246,7 +350,7 @@ serial_progress = "8s"
         let start = Instant::now();
         let mut calls = 0;
         let result: Result<()> = policy
-            .run("reading", || {
+            .run("hub", "reading", || {
                 calls += 1;
                 let first = calls == 1;
                 async move {
@@ -259,52 +363,142 @@ serial_progress = "8s"
             })
             .await;
         assert_eq!(calls, 2);
-        assert_eq!(result, Err(unanswered()));
+        assert!(matches!(result, Err(HubError::Unreachable { .. })));
         assert_eq!(start.elapsed(), policy.limit);
     }
 
-    fn short() -> Recovery {
-        Recovery {
-            serial_wait: Duration::from_secs(15),
-            ..Recovery::read(None)
-        }
-    }
-
-    // One pending message. Progress moves the hub's deadline only if
-    // another reader could not already have received it.
     #[tokio::test(start_paused = true)]
-    async fn a_long_job_keeps_the_delivery_until_the_holder_dies() {
-        let policy = short();
-        let wait = policy.wait_for(ACK_WAIT, 0, 0);
-        let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
-        let mut expires = Instant::now() + wait;
-        let holder = Renewal::start(policy.progress, move || {
-            sent.send(Instant::now()).unwrap();
-            ready(Ok(()))
-        });
-        for _ in 0..65 {
-            let progress = received.recv().await.unwrap();
-            assert!(progress < expires);
-            expires = progress + wait;
-        }
-        drop(holder);
-        assert_eq!(received.recv().await, None);
-        advance(Duration::from_secs(15)).await;
-        assert_eq!(Instant::now(), expires);
+    async fn a_pending_first_call_is_bounded() {
+        let policy = Recovery::read(None);
+        let start = Instant::now();
+        let result: Result<()> = policy.run("hub", "first", std::future::pending).await;
+        assert!(matches!(result, Err(HubError::Unreachable { .. })));
+        assert_eq!(start.elapsed(), policy.limit);
     }
 
     #[tokio::test(start_paused = true)]
-    async fn an_exchange_preserves_the_old_holders_full_wait() {
-        let opened = Instant::now();
-        let new = short();
-        let expires = opened + new.wait_for(ACK_WAIT, 1, 0);
-        advance(new.serial_wait * 3).await;
-        assert_eq!(
-            expires.duration_since(Instant::now()),
-            Duration::from_secs(255)
+    async fn successful_batches_do_not_spend_the_next_outage_budget() {
+        let policy = Recovery::read(None);
+        let mut b = policy.begin();
+        for _ in 0..3 {
+            advance(policy.limit / 2).await;
+            b.answered("batch");
+        }
+        let failed = b
+            .attempt("hub", "batch", ready(Err::<(), _>(unanswered())))
+            .await;
+        b.wait("batch", failed.unwrap_err()).await.unwrap();
+        b.attempt("hub", "batch", ready(Ok(()))).await.unwrap();
+    }
+
+    // One durable, one message. A waiting reader can receive it only on
+    // publication or when the previous delivery expires.
+    #[derive(Default)]
+    struct Broker {
+        wait: Option<Duration>,
+        pending: std::collections::VecDeque<tokio::sync::oneshot::Sender<u64>>,
+        expires: Option<Instant>,
+        delivered: u64,
+    }
+
+    impl Broker {
+        fn pull(&mut self) -> tokio::sync::oneshot::Receiver<u64> {
+            let (send, recv) = tokio::sync::oneshot::channel();
+            self.pending.push_back(send);
+            recv
+        }
+
+        fn dispatch(&mut self) {
+            let now = Instant::now();
+            if self.expires.is_some_and(|end| now < end) {
+                return;
+            }
+            if let Some(next) = self.pending.pop_front() {
+                self.delivered += 1;
+                self.expires = Some(now + self.wait.unwrap());
+                next.send(self.delivered).unwrap();
+            }
+        }
+
+        fn progress(&mut self, number: u64) {
+            self.dispatch();
+            assert_eq!(self.delivered, number);
+            self.expires = Some(Instant::now() + self.wait.unwrap());
+        }
+
+        async fn open(&mut self, legacy_arrives: bool) {
+            let config = pull::Config {
+                max_ack_pending: 1,
+                ack_wait: ACK_WAIT,
+                ..Default::default()
+            };
+            let strict = Recovery::read(None)
+                .serial(&config, |short| {
+                    if legacy_arrives {
+                        self.wait = Some(ACK_WAIT);
+                        self.dispatch();
+                    }
+                    // Strict creation never updates an existing different config.
+                    ready(Ok(match self.wait {
+                        Some(wait) if wait != short.ack_wait => None,
+                        _ => Some(short),
+                    }))
+                })
+                .await
+                .unwrap();
+            self.wait = Some(strict.unwrap_or(config).ack_wait);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_caller_renews_until_its_holder_dies() {
+        let mut hub = Broker::default();
+        hub.open(false).await;
+        let first = hub.pull();
+        let second = hub.pull();
+        let (progress, mut ticks) = tokio::sync::mpsc::unbounded_channel();
+        let input = futures::stream::once(async { Ok(first.await.unwrap()) }).boxed();
+        let mut reader = serial_deliveries(
+            input,
+            Recovery::read(None),
+            move |&number| {
+                let sent = progress.clone();
+                move || {
+                    sent.send(number).unwrap();
+                    ready(Ok(()))
+                }
+            },
+            |number, renewal| Ok((number, renewal)),
         );
-        assert_eq!(new.wait_for(ACK_WAIT, 0, 1), ACK_WAIT);
-        // Even between pulls the compatibility default protects old readers.
-        assert_eq!(Recovery::read(None).wait_for(ACK_WAIT, 0, 0), ACK_WAIT);
+        assert!(futures::poll!(reader.next()).is_pending());
+        hub.dispatch();
+        // Another handler wins the select. Nobody polls this reader.
+        for _ in 0..65 {
+            hub.progress(ticks.recv().await.unwrap());
+        }
+        let (number, holder) = reader.next().await.unwrap().unwrap();
+        assert_eq!(number, 1);
+        assert_eq!(hub.pending.len(), 1);
+        drop((reader, holder));
+        assert_eq!(ticks.recv().await, None);
+        advance(Duration::from_secs(15)).await;
+        hub.dispatch();
+        assert_eq!(second.await.unwrap(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_old_reader_can_win_during_creation_or_retry() {
+        let mut hub = Broker::default();
+        let old = hub.pull();
+        hub.open(true).await;
+        assert_eq!(old.await.unwrap(), 1);
+        let second = hub.pull();
+        hub.open(false).await;
+        advance(Duration::from_secs(45)).await;
+        hub.dispatch();
+        assert_eq!(hub.delivered, 1);
+        advance(Duration::from_secs(255)).await;
+        hub.dispatch();
+        assert_eq!(second.await.unwrap(), 2);
     }
 }

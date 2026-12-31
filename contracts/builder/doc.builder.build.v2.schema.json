@@ -10,6 +10,10 @@
       "minLength": 1,
       "maxLength": 512
     },
+    "note_owed": {
+      "description": "Added (hgl-ai#7373): this build ended as `not-run` and the builder owes its asker note.build.v2. The builder writes it in the same write as that end, for no other end, and never takes it off, so it says nothing of whether the note is out. The bridge reads it: while this is the last attempt at the ask in force, a note.assign does not end the wait (doc.bridge.seat.v3 asks). Absent, as from a builder that does not send the note yet: none is owed. evt.builder.not_run does not carry it.",
+      "const": true
+    },
     "automatic_retry": {
       "description": "The coordinator requested this retry. Without this stamp a retry may be manual and the lander leaves it alone.",
       "type": "boolean"

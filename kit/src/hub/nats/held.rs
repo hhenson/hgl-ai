@@ -107,6 +107,8 @@ pub(super) fn source(conn: Arc<Conn>, unit: &str, under: &str) -> impl Source + 
         stem: format!("$KV.{bucket}."),
         filter: format!("$KV.{bucket}.{under}>"),
         reader: None,
+        backoff: None,
+        failed_pull: false,
     }))
 }
 
@@ -117,11 +119,21 @@ struct Recovering(Following<Kept>);
 #[async_trait]
 impl Source for Recovering {
     async fn catch_up(&mut self, copy: &mut HeldCopy) -> Result<()> {
-        let mut backoff = self.0.bucket.conn.recovery.begin();
+        self.0.bucket.backoff = Some(self.0.bucket.conn.recovery.begin());
         loop {
+            self.0.bucket.failed_pull = false;
             match self.0.catch_up(copy).await {
                 Ok(()) => return Ok(()),
-                Err(e) => backoff.wait("reading held documents", e).await?,
+                Err(e) if !self.0.bucket.failed_pull => return Err(e),
+                Err(e) => {
+                    self.0
+                        .bucket
+                        .backoff
+                        .as_mut()
+                        .unwrap()
+                        .wait("reading held documents", e)
+                        .await?
+                }
             }
         }
     }
@@ -321,6 +333,8 @@ fn connects(conn: &Conn) -> u64 {
 
 /// The bucket on the hub.
 struct Kept {
+    backoff: Option<Backoff>,
+    failed_pull: bool,
     conn: Arc<Conn>,
     /// `doc.<unit>.`, `KV_<bucket>`, `$KV.<bucket>.` and the filter under it.
     of: String,
@@ -361,7 +375,16 @@ impl Bucket for Kept {
             filter_subject: self.filter.clone(),
             ..Default::default()
         };
-        let reader = self.conn.open(&self.stream, config).await?;
+        let reader = self
+            .backoff
+            .as_mut()
+            .unwrap()
+            .attempt(
+                &self.conn.url,
+                "opening held documents",
+                self.conn.open(&self.stream, config),
+            )
+            .await?;
         let due = reader.cached_info().num_pending;
         self.reader = Some((reader, 0));
         Ok(due)
@@ -399,7 +422,11 @@ impl Bucket for Kept {
             }
             Ok(given)
         });
-        let given = given.await?;
+        let backoff = self.backoff.as_mut().unwrap();
+        let given = backoff.attempt(&conn.url, &what, given).await;
+        self.failed_pull = given.is_err();
+        let given = given?;
+        backoff.answered(&what);
         let end = match given.len() {
             READ_BATCH => End::Full,
             1.. if began == connects(conn) => End::Reached,

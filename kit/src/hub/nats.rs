@@ -70,7 +70,7 @@ use crate::way::is_late;
 
 mod held;
 mod recovery;
-use recovery::{Recovery, Renewal};
+use recovery::{Backoff, Recovery, Renewal};
 
 /// Where a unit's account finds the hub's JetStream API (v2's `HUB_API_PREFIX`).
 pub const API_PREFIX: &str = "JS.HUB.API";
@@ -350,7 +350,7 @@ impl Conn {
     async fn check_publish(&self, subject: &str) -> Result<()> {
         let info = self
             .recovery
-            .run(USER_INFO, || user_info(&self.client, &self.url))
+            .run(&self.url, USER_INFO, || user_info(&self.client, &self.url))
             .await?;
         match may_publish(&info, subject) {
             true => Ok(()),
@@ -364,7 +364,7 @@ impl Conn {
         mut attempt: impl FnMut() -> F,
     ) -> Result<T> {
         self.recovery
-            .run(subject, || self.guarded(subject, attempt()))
+            .run(&self.url, subject, || self.guarded(subject, attempt()))
             .await
     }
 
@@ -450,7 +450,7 @@ impl Conn {
         let subject = format!("{API_PREFIX}.CONSUMER.CREATE.{NOTES}.{name}");
         let what = format!("opening {NOTES}/{name}");
         let s = self.stream(NOTES).await?;
-        self.retry(&subject, || async {
+        Box::pin(self.retry(&subject, || async {
             for _ in 0..REOPENS {
                 let made = past_the_limit(
                     || s.create_consumer_strict(config.clone()),
@@ -474,7 +474,7 @@ impl Conn {
                 }
             }
             Err(self.away(format!("{what}: consumer repeatedly disappeared")))
-        })
+        }))
         .await
     }
 
@@ -499,7 +499,8 @@ impl Conn {
             || current.headers_only
             || current.durable_name != config.durable_name
             || current.max_deliver != config.max_deliver
-            || current.ack_wait != config.ack_wait
+            || (current.ack_wait != config.ack_wait
+                && !(current.max_ack_pending == 1 && current.ack_wait < config.ack_wait))
             || current.deliver_policy != config.deliver_policy
         {
             return Err(HubError::Invalid(format!(
@@ -512,6 +513,7 @@ impl Conn {
         // Preserve the original subjects and other settings. JetStream
         // updates by name. Refuse to bind if the generation changed.
         current.max_ack_pending = UNCAPPED;
+        current.ack_wait = config.ack_wait;
         match stream.update_consumer(current).await {
             Ok(c) if c.cached_info().created == info.created => Ok(Some(c)),
             Ok(_) => Err(HubError::Invalid(format!(
@@ -525,19 +527,7 @@ impl Conn {
     /// Create or update the consumer `config` on `stream`, guarded on the subject that
     /// creates it, which names its filter: a durable where it has a durable name, else an
     /// ephemeral reader of a new name, waiting out the consumer limit.
-    async fn open(&self, stream: &str, mut config: pull::Config) -> Result<PullConsumer> {
-        if config.max_ack_pending == 1
-            && self.recovery.serial_wait < ACK_WAIT
-            && let Some(name) = &config.durable_name
-        {
-            config.ack_wait = match self.consumer_info(stream, name).await? {
-                Some(i) => {
-                    self.recovery
-                        .wait_for(i.config.ack_wait, i.num_ack_pending, i.num_waiting)
-                }
-                None => self.recovery.serial_wait,
-            };
-        }
+    async fn open(&self, stream: &str, config: pull::Config) -> Result<PullConsumer> {
         if stream == NOTES
             && config.max_ack_pending == UNCAPPED
             && let Some(name) = config.durable_name.clone()
@@ -563,8 +553,31 @@ impl Conn {
         let subject = format!("{API_PREFIX}.CONSUMER.CREATE.{stream}.{name}{filter}");
         let s = self.stream(stream).await?;
         let made = self.retry(&subject, || async {
-            let made = past_the_limit(|| s.create_consumer(config.clone()), at_limit);
             let what = format!("opening {stream}/{name}");
+            let strict = self.recovery.serial(&config, |short| {
+                let s = &s;
+                let what = &what;
+                async move {
+                    let made = past_the_limit(
+                        || s.create_consumer_strict(short.clone()),
+                        |e| {
+                            matches!(e.kind(), ConsumerCreateStrictErrorKind::JetStream(api)
+                            if api.error_code() == ErrorCode::MAXIMUM_CONSUMERS_LIMIT)
+                        },
+                    );
+                    match Box::pin(made).await {
+                        Ok(c) => Ok(Some(c)),
+                        Err(e) if e.kind() == ConsumerCreateStrictErrorKind::AlreadyExists => {
+                            Ok(None)
+                        }
+                        Err(e) => Err(self.failed(what, e)),
+                    }
+                }
+            });
+            if let Some(c) = Box::pin(strict).await? {
+                return Ok(c);
+            }
+            let made = past_the_limit(|| s.create_consumer(config.clone()), at_limit);
             Box::pin(made).await.map_err(|e| self.failed(&what, e))
         });
         made.await
@@ -607,7 +620,9 @@ impl NatsHub {
             })?;
         // The sender is the identity the hub knows the key as, not the file's word for it.
         let recovery = Recovery::read(settings::process_path().ok());
-        let info = recovery.run(USER_INFO, || user_info(&client, url)).await?;
+        let info = recovery
+            .run(url, USER_INFO, || user_info(&client, url))
+            .await?;
         let (known, host) = identity_of(&info)?;
         if known != cred.identity {
             let why = format!(
@@ -671,10 +686,35 @@ impl NatsHub {
     /// The deliveries of `reader`, settled on this connection.
     fn deliveries(&self, reader: Reader) -> Deliveries {
         let conn = self.conn.clone();
-        let serial = reader.config.max_ack_pending == 1;
-        pulled(reader)
-            .map(move |m| m.and_then(|m| delivery(m, conn.clone(), serial)))
-            .boxed()
+        if reader.config.max_ack_pending != 1 {
+            return recovery::driven(
+                pulled(reader)
+                    .map(move |m| m.and_then(|m| delivery(m, conn.clone(), None)))
+                    .boxed(),
+            );
+        }
+        let owner = conn.clone();
+        recovery::serial_deliveries(
+            pulled(reader),
+            conn.recovery,
+            move |msg| {
+                let reply = msg.reply.as_ref().map(|r| r.to_string());
+                let conn = owner.clone();
+                move || {
+                    let reply = reply.clone();
+                    let conn = conn.clone();
+                    async move {
+                        let reply =
+                            reply.ok_or_else(|| HubError::Invalid("missing ack subject".into()))?;
+                        conn.client
+                            .publish(reply, AckKind::Progress.into())
+                            .await
+                            .map_err(|e| conn.failed("extending serial delivery", e))
+                    }
+                }
+            },
+            move |msg, renewal| delivery(msg, conn.clone(), Some(renewal)),
+        )
     }
 
     /// The inbox `durable` on the note subjects `filters`.
@@ -698,7 +738,7 @@ impl NatsHub {
     /// before constructing an acker whose drop would immediately NAK the note.
     fn inbox_deliveries(&self, reader: Reader) -> Deliveries {
         let filters = reader.config.filter_subjects.clone();
-        let state = (pulled(reader), filters, self.conn.clone());
+        let state = (recovery::driven(pulled(reader)), filters, self.conn.clone());
         futures::stream::try_unfold(state, |(mut messages, filters, conn)| async move {
             let Some(msg) = messages.next().await.transpose()? else {
                 return Ok(None);
@@ -708,7 +748,7 @@ impl NatsHub {
                     "note delivered outside the seat's inbox subjects".into(),
                 ));
             }
-            let note = delivery(msg, conn.clone(), false)?;
+            let note = delivery(msg, conn.clone(), None)?;
             Ok(Some((note, (messages, filters, conn))))
         })
         .boxed()
@@ -785,26 +825,37 @@ impl NatsHub {
         };
         let what = format!("publishing {subject}");
         let conn = &self.conn;
-        let ack = conn
-            .retry(subject, || async {
-                let ack = conn.js.send_publish(subject.to_owned(), publish.clone()).await;
-                let ack = ack.map_err(|e| conn.failed(&what, e))?.await;
-                if let Some(expected) = expected_events_tail
-                    && matches!(&ack, Err(e) if e.kind() == jetstream::context::PublishErrorKind::WrongLastSequence)
-                {
-                    return self.duplicate_event_ack(subject, msg_id, expected).await;
-                }
-                ack.map_err(|e| match e.kind() {
-                    jetstream::context::PublishErrorKind::WrongLastSequence if first => {
-                        HubError::Conflict {
-                            key: subject.to_owned(),
-                            expected: 0,
-                        }
+        let send = || async {
+            let ack = conn
+                .js
+                .send_publish(subject.to_owned(), publish.clone())
+                .await;
+            let ack = ack.map_err(|e| conn.failed(&what, e))?.await;
+            if let Some(expected) = expected_events_tail
+                && matches!(&ack, Err(e) if e.kind() == jetstream::context::PublishErrorKind::WrongLastSequence)
+            {
+                return self.duplicate_event_ack(subject, msg_id, expected).await;
+            }
+            ack.map_err(|e| match e.kind() {
+                jetstream::context::PublishErrorKind::WrongLastSequence if first => {
+                    HubError::Conflict {
+                        key: subject.to_owned(),
+                        expected: 0,
                     }
-                    _ => conn.failed(&what, e),
-                })
+                }
+                _ => conn.failed(&what, e),
             })
-            .await;
+        };
+        // An immediate-deadline ask still stores once (hub_suite).
+        // No retry of that one send can start after the deadline.
+        let ack = if msg.env.until.is_some_and(|t| t <= self.clock.now()) && !msg.env.passed {
+            conn.recovery
+                .begin()
+                .attempt(&conn.url, &what, conn.guarded(subject, send()))
+                .await
+        } else {
+            conn.retry(subject, send).await
+        };
         let ack = match ack {
             Err(HubError::Conflict { .. }) if first => return Ok(None),
             ack => ack?,
@@ -933,6 +984,7 @@ impl NatsHub {
         reader: &PullConsumer,
         stream: &str,
         what: &str,
+        backoff: &mut Backoff,
         mut visit: impl FnMut(&jetstream::Message) -> bool,
     ) -> Result<bool> {
         let info = reader.cached_info();
@@ -957,8 +1009,14 @@ impl NatsHub {
                     Ok(false)
                 };
                 let late = |_| conn.away(format!("{what}: no answer in {CONNECT_TIMEOUT:?}"));
-                let batch = tokio::time::timeout(CONNECT_TIMEOUT, batch).await;
-                if batch.map_err(late)?? {
+                let batch = async {
+                    tokio::time::timeout(CONNECT_TIMEOUT, batch)
+                        .await
+                        .map_err(late)?
+                };
+                let found = backoff.attempt(&conn.url, what, batch).await?;
+                backoff.answered(what);
+                if found {
                     return Ok(true);
                 }
                 batches.pulled();
@@ -1039,7 +1097,7 @@ impl NatsHub {
             if last <= ids.through {
                 return Ok(());
             }
-            match self.read_ids_on(stream, last, ids).await {
+            match self.read_ids_on(stream, last, ids, &mut backoff).await {
                 Ok(true) => return Ok(()),
                 Ok(false) => incomplete += 1,
                 Err(e) => backoff.wait("reading message ids", e).await?,
@@ -1050,7 +1108,13 @@ impl NatsHub {
     }
 
     /// One read of [`Self::read_ids`]: whether it gave all that its reader was to give.
-    async fn read_ids_on(&self, stream: &str, last: u64, ids: &mut Ids) -> Result<bool> {
+    async fn read_ids_on(
+        &self,
+        stream: &str,
+        last: u64,
+        ids: &mut Ids,
+        backoff: &mut Backoff,
+    ) -> Result<bool> {
         let config = pull::Config {
             deliver_policy: match ids.through {
                 0 => DeliverPolicy::All,
@@ -1061,7 +1125,13 @@ impl NatsHub {
             headers_only: true,
             ..Default::default()
         };
-        let reader = self.conn.open(stream, config).await?;
+        let reader = backoff
+            .attempt(
+                &self.conn.url,
+                "opening headers",
+                self.conn.open(stream, config),
+            )
+            .await?;
         let due = reader.cached_info().num_pending;
         if due == 0 {
             // Those through `last` are deleted.
@@ -1070,7 +1140,7 @@ impl NatsHub {
         }
         let what = format!("reading {stream}");
         let (mut read, mut lost) = (0, false);
-        self.read_to_end(&reader, stream, &what, |m| {
+        self.read_to_end(&reader, stream, &what, backoff, |m| {
             match m.info() {
                 Ok(i) if i.consumer_sequence == read + 1 => {
                     read += 1;
@@ -1148,6 +1218,7 @@ trait Pull: Send + 'static {
     /// Whether the client is connected; away, it connects again by itself.
     fn connected(&self) -> bool;
     fn recovery(&self) -> Recovery;
+    fn url(&self) -> &str;
     fn resume_after_loss(&self) -> bool {
         false
     }
@@ -1291,6 +1362,8 @@ impl Reader {
             Some(pull_for) => pull_for.now(),
             None => MAX_PULL,
         };
+        // Leave time for the server to report an ordinary empty pull.
+        let kept = kept.min(self.conn.recovery.limit / 3);
         let conn = &self.conn;
         let inbox = async_nats::Subject::from(conn.client.new_inbox());
         let answers = conn.client.subscribe(inbox.clone()).await;
@@ -1370,6 +1443,9 @@ impl Pull for Reader {
         self.check_bucket().await
     }
 
+    fn url(&self) -> &str {
+        &self.conn.url
+    }
     fn recovery(&self) -> Recovery {
         self.conn.recovery
     }
@@ -1400,15 +1476,16 @@ fn pulled<P: Pull>(p: P) -> BoxStream<'static, Result<P::Item>> {
     futures::stream::unfold(Some((p, 0)), |state| async move {
         let (mut p, mut lost) = state?;
         let mut backoff = p.recovery().begin();
+        let url = p.url().to_owned();
         loop {
-            let failure = match p.pull().await {
+            let what = p.operation();
+            let failure = match backoff.attempt(&url, &what, p.pull()).await {
                 Ok(Some(m)) => {
                     backoff.answered(&p.operation());
                     return Some((Ok(m), Some((p, 0))));
                 }
                 Ok(None) => {
                     backoff.answered(&p.operation());
-                    backoff = p.recovery().begin();
                     lost = 0;
                     continue;
                 }
@@ -1420,7 +1497,7 @@ fn pulled<P: Pull>(p: P) -> BoxStream<'static, Result<P::Item>> {
                     return Some((Err(e), None));
                 }
                 if p.resume_after_loss()
-                    && let Err(e) = p.reopen().await
+                    && let Err(e) = backoff.attempt(&url, &what, p.reopen()).await
                 {
                     return Some((Err(e), None));
                 }
@@ -1431,7 +1508,7 @@ fn pulled<P: Pull>(p: P) -> BoxStream<'static, Result<P::Item>> {
                 return Some((Err(failure), None));
             }
             tracing::debug!("pulling: {failure}; making the consumer again");
-            match p.reopen().await {
+            match backoff.attempt(&url, &what, p.reopen()).await {
                 Ok(()) => {}
                 Err(e @ HubError::Unreachable { .. }) => {
                     // Not the consumer's failure: the hub's, which is waited out.
@@ -1450,7 +1527,7 @@ fn pulled<P: Pull>(p: P) -> BoxStream<'static, Result<P::Item>> {
 /// The documents of `unit` that a watch reads in `bucket`, as they are written and deleted.
 fn revisions(reader: Reader, unit: &str, bucket: &str) -> Revisions {
     let (of, stem) = (format!("doc.{unit}."), format!("$KV.{bucket}."));
-    pulled(reader)
+    recovery::driven(pulled(reader))
         // doc_delete publishes PURGE. Keep skipping raw DEL and server
         // markers so a watch waiting for a lost row sees its restoration.
         .try_filter(|m| {
@@ -1498,6 +1575,20 @@ fn place_of(msg: &jetstream::Message) -> Result<(Place, u64)> {
     Ok((place, delivered))
 }
 
+/// The deadline covers publication (including retries) and the reply.
+async fn request_before(
+    clock: &dyn Clock,
+    until: Time,
+    id: &str,
+    work: impl Future<Output = Result<Answer>>,
+) -> Result<Answer> {
+    tokio::select! {
+        biased;
+        () = clock.until(until) => Ok(Answer::NoAnswer { id: id.to_owned() }),
+        answer = work => answer,
+    }
+}
+
 /// `r`, the reply on the reply subject of the request `kind` of `id` whose binding is
 /// `bound`: of the reply kind, naming the request, and bound to what it fixed. A reply
 /// bound to other content is to another request under the id, which this one is not.
@@ -1523,7 +1614,11 @@ fn check_reply(
     Ok(Answer::Reply(Box::new(r)))
 }
 
-fn delivery(msg: jetstream::Message, conn: Arc<Conn>, serial: bool) -> Result<Delivery> {
+fn delivery(
+    msg: jetstream::Message,
+    conn: Arc<Conn>,
+    renewal: Option<Renewal>,
+) -> Result<Delivery> {
     let subject = msg.subject.to_string();
     let (place, delivered) = place_of(&msg)?;
     let message =
@@ -1534,19 +1629,6 @@ fn delivery(msg: jetstream::Message, conn: Arc<Conn>, serial: bool) -> Result<De
             reason,
         });
     let reply: Option<async_nats::Subject> = msg.reply.as_ref().map(|r| r.to_string().into());
-    let renewal = reply.clone().filter(|_| serial).map(|reply| {
-        let owner = conn.clone();
-        Renewal::start(conn.recovery.progress, move || {
-            let reply = reply.clone();
-            let conn = owner.clone();
-            async move {
-                conn.client
-                    .publish(reply, AckKind::Progress.into())
-                    .await
-                    .map_err(|e| conn.failed("extending serial delivery", e))
-            }
-        })
-    });
     let acker = NatsAck {
         renewal,
         // Copy just the reply subject. Even a slice of the wire buffer
@@ -1563,6 +1645,7 @@ fn delivery(msg: jetstream::Message, conn: Arc<Conn>, serial: bool) -> Result<De
 #[derive(Default)]
 struct Once {
     done: AtomicBool,
+    returning: AtomicBool,
     /// One settlement at a time: a second waits for the first's answer.
     one: tokio::sync::Mutex<()>,
 }
@@ -1573,9 +1656,25 @@ impl Once {
         if self.done() {
             return Ok(());
         }
+        if self.returning.load(Ordering::SeqCst) {
+            return Err(HubError::Invalid(
+                "prior return unconfirmed, cannot settle again".into(),
+            ));
+        }
         settle.await?;
         self.done.store(true, Ordering::SeqCst);
         Ok(())
+    }
+
+    // Called under run's lock. Set before polling the send so even
+    // cancellation cannot cause another return on drop.
+    async fn return_once(&self, send: impl Future<Output = Result<()>>) -> Result<()> {
+        self.returning.store(true, Ordering::SeqCst);
+        send.await
+    }
+
+    fn retired(&self) -> bool {
+        self.done() || self.returning.load(Ordering::SeqCst)
     }
 
     fn done(&self) -> bool {
@@ -1604,36 +1703,33 @@ impl NatsAck {
                 let reply = reply.ok_or_else(|| self.unsettled(what, "no ack subject"))?;
                 // A NAK may already have caused redelivery. Neither another
                 // NAK nor a progress signal should reach its next holder.
-                let returning = matches!(kind, AckKind::Nak(_));
-                if returning && let Some(renewal) = &self.renewal {
-                    renewal.stop();
-                }
-                let mut sent = false;
-                let result =
-                    self.conn
-                        .recovery
-                        .run(what, || {
-                            let probe = returning && sent;
-                            sent = true;
-                            let reply = reply.clone();
-                            async move {
-                                if probe {
-                                    // Even if the NAK was lost, expiry returns the message.
-                                    // Check that the hub answers without replaying it.
-                                    return user_info(&self.conn.client, &self.conn.url)
-                                        .await
-                                        .map(drop);
-                                }
-                                let asked = self.conn.client.request(reply, kind.into());
-                                match tokio::time::timeout(SIGNAL_WAIT, asked).await {
-                                    Ok(Ok(_)) => Ok(()),
-                                    Ok(Err(e)) => Err(self.unsettled(what, e)),
-                                    Err(_) => Err(self
-                                        .unsettled(what, format!("no answer in {SIGNAL_WAIT:?}"))),
-                                }
-                            }
-                        })
-                        .await;
+                let signal = || async {
+                    let asked = self.conn.client.request(reply.clone(), kind.into());
+                    match tokio::time::timeout(SIGNAL_WAIT, asked).await {
+                        Ok(Ok(_)) => Ok(()),
+                        Ok(Err(e)) => Err(self.unsettled(what, e)),
+                        Err(_) => Err(self.unsettled(what, format!("no answer in {SIGNAL_WAIT:?}"))),
+                    }
+                };
+                let policy = self.conn.recovery;
+                let result = if matches!(kind, AckKind::Nak(_)) {
+                    if let Some(renewal) = &self.renewal { renewal.stop(); }
+                    let start = tokio::time::Instant::now();
+                    // Wait for this specific confirmation for the whole
+                    // budget. A different successful RPC proves nothing.
+                    let request = async_nats::Request::new().payload(kind.into()).timeout(None);
+                    let send = async {
+                        self.conn.client.send_request(reply.clone(), request).await
+                            .map(drop).map_err(|e| self.unsettled(what, e))
+                    };
+                    let result = self.settled.return_once(policy.begin().attempt(&self.conn.url, what, send)).await;
+                    if result.is_err() {
+                        tracing::warn!(what, elapsed = ?start.elapsed(), "return unconfirmed, leaving redelivery to the hub");
+                    }
+                    result
+                } else {
+                    policy.run(&self.conn.url, what, signal).await
+                };
                 if result.is_ok()
                     && let Some(renewal) = &self.renewal
                 {
@@ -1662,7 +1758,7 @@ impl Acker for NatsAck {
 
     /// Not a settlement: bounded, as a hub that does not answer must not hold the caller.
     async fn in_progress(&self) -> Result<()> {
-        if self.settled.done() {
+        if self.settled.retired() {
             return Ok(());
         }
         let what = "extending";
@@ -1672,7 +1768,7 @@ impl Acker for NatsAck {
             .ok_or_else(|| self.unsettled(what, "no ack subject"))?;
         self.conn
             .recovery
-            .run(what, || async {
+            .run(&self.conn.url, what, || async {
                 self.conn
                     .client
                     .publish(reply.clone(), AckKind::Progress.into())
@@ -1695,7 +1791,7 @@ impl Drop for NatsAck {
     /// A delivery dropped unsettled, as by a reader that stopped, comes again at once.
     fn drop(&mut self) {
         drop(self.renewal.take());
-        if let (Some(reply), false) = (self.reply.take(), self.settled.done()) {
+        if let (Some(reply), false) = (self.reply.take(), self.settled.retired()) {
             let conn = self.conn.clone();
             returns::begin(async move {
                 if let Err(e) = conn.nak(reply).await {
@@ -2123,11 +2219,17 @@ impl Hub for NatsHub {
         msg.env.until = Some(until);
         msg.env.reply = Some(reply.clone());
         let bound = binding(&msg);
-        self.put_once(&msg.env.request_subject(), &format!("{subject}:{id}"), &msg)
-            .await?;
+        let destination = msg.env.request_subject();
+        let key = format!("{subject}:{id}");
+        let publish = self.put_once(&destination, &key, &msg);
+        if self.clock.now() >= until {
+            publish.await?;
+            return Ok(Answer::NoAnswer { id });
+        }
         // The reply, there already for an ask again, or to come; the reader is made
         // within the wait, so its making does not outlast `until`.
         let wait = async {
+            publish.await?;
             let config = pull::Config {
                 deliver_policy: DeliverPolicy::LastPerSubject,
                 filter_subject: reply.clone(),
@@ -2143,10 +2245,7 @@ impl Hub for NatsHub {
             }
             Ok(Answer::NoAnswer { id: id.clone() })
         };
-        tokio::select! {
-            answer = wait => answer,
-            () = self.clock.until(until) => Ok(Answer::NoAnswer { id: id.clone() }),
-        }
+        request_before(self.clock.as_ref(), until, &id, Box::pin(wait)).await
     }
 
     async fn requests(&self, unit: &str) -> Result<Deliveries> {
@@ -2402,10 +2501,12 @@ impl Hub for NatsHub {
             let mut backoff = conn.recovery.begin();
             let mut incomplete = 0;
             while incomplete <= REOPENS {
-                let reader = conn.open(&stream, config.clone()).await?;
+                let reader = backoff
+                    .attempt(&conn.url, &what, conn.open(&stream, config.clone()))
+                    .await?;
                 let mut found = None;
                 // The first that comes is the revision, or a later one where it is gone.
-                let whole = self.read_to_end(&reader, &stream, &what, |m| {
+                let whole = self.read_to_end(&reader, &stream, &what, &mut backoff, |m| {
                     let at = m.info().ok().filter(|i| i.stream_sequence == revision.0);
                     if let Some(i) = at
                         && is_put(m.headers.as_ref())
@@ -2534,10 +2635,16 @@ impl Hub for NatsHub {
         let mut backoff = self.conn.recovery.begin();
         let mut incomplete = 0;
         while incomplete <= REOPENS {
-            let reader = self.conn.open(&stream, config.clone()).await?;
+            let reader = backoff
+                .attempt(
+                    &self.conn.url,
+                    &what,
+                    self.conn.open(&stream, config.clone()),
+                )
+                .await?;
             // A key can come again, as what was done to it since.
             let mut out = BTreeSet::new();
-            let whole = self.read_to_end(&reader, &stream, &what, |m| {
+            let whole = self.read_to_end(&reader, &stream, &what, &mut backoff, |m| {
                 let key = m.subject.as_str().strip_prefix(&stem).unwrap_or_default();
                 if key.starts_with(keys) {
                     let name = format!("doc.{unit}.{key}");
@@ -2899,7 +3006,9 @@ mod tests {
         let given = gone.next().await.unwrap();
         assert!(given.reply.is_some(), "{given:?}");
         let last = info(of).await.delivered.last_active.unwrap();
-        let until = hub_time(last + ACK_WAIT);
+        let wait = info(of).await.config.ack_wait;
+        assert_eq!(wait, hub.conn.recovery.serial_wait);
+        let until = hub_time(last + wait);
         assert_eq!(former.until().await.unwrap(), until);
         // Given back, it comes here, and what this process has out is its own.
         hub.conn.nak(given.reply.unwrap()).await.unwrap();
@@ -2907,6 +3016,41 @@ mod tests {
         assert_eq!(info(of).await.num_ack_pending, 1);
         assert_eq!(former.until().await.unwrap(), None);
         mine.ack().await.unwrap();
+    }
+
+    #[cfg(feature = "integration")]
+    #[tokio::test]
+    async fn reopening_a_legacy_reader_never_shortens_its_wait() {
+        use crate::testing::layout::{LaidOut, Layout};
+        let layout = Layout::read(&crate::testing::data::contracts()).unwrap();
+        let server = LaidOut::start(&layout, &["state"]).await;
+        let hub = server
+            .connect("state", Arc::new(crate::ScriptedClock::at_epoch()))
+            .await
+            .unwrap();
+        let events = server.admin().get_stream(EVENTS).await.unwrap();
+        let filters = vec!["evt.state.legacy".to_owned()];
+        let config = hub.durable("legacy", filters.clone());
+        let old = events.create_consumer(config).await.unwrap();
+        let name = &old.cached_info().name;
+        // Even an idle legacy reader could pull at any moment.
+        let _new = hub.consume("legacy", &filters).await.unwrap();
+        assert_eq!(
+            events.consumer_info(name).await.unwrap().config.ack_wait,
+            ACK_WAIT
+        );
+        hub.publish(Draft::new("evt.state.legacy", serde_json::json!({})))
+            .await
+            .unwrap();
+        let mut batch = old.fetch().max_messages(1).messages().await.unwrap();
+        let message = batch.next().await.unwrap().unwrap();
+        let _again = hub.consume("legacy", &filters).await.unwrap();
+        let after = events.consumer_info(name).await.unwrap();
+        assert_eq!(
+            (after.config.ack_wait, after.num_ack_pending),
+            (ACK_WAIT, 1)
+        );
+        message.ack().await.unwrap();
     }
 
     #[cfg(feature = "integration")]
@@ -2945,6 +3089,7 @@ mod tests {
         drop((first.unwrap(), second.unwrap()));
         let unlimited = admin.consumer_info(name).await.unwrap();
         assert_eq!(unlimited.config.max_ack_pending, UNCAPPED);
+        assert_eq!(unlimited.config.ack_wait, ACK_WAIT);
         admin.delete_consumer(name).await.unwrap();
         let other = Seat::from_key("worker.impl.x.2")
             .unwrap()
@@ -3135,6 +3280,9 @@ mod tests {
             self.reopened.fetch_add(1, Ordering::SeqCst);
             self.reopens.pop_front().unwrap_or(Ok(()))
         }
+        fn url(&self) -> &str {
+            "hub"
+        }
         fn recovery(&self) -> Recovery {
             Recovery::read(None)
         }
@@ -3246,6 +3394,44 @@ mod tests {
         p.reopens = (0..n).map(|_| Err(away())).collect();
         let mut s = pulled(p);
         assert_eq!(next(&mut s).await, Some(Ok(4)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_request_deadline_cancels_a_publish_retry() {
+        let clock = crate::ScriptedClock::at_epoch();
+        let until = clock.now() + chrono::Duration::seconds(1);
+        let calls = AtomicU64::new(0);
+        let publish = Recovery::read(None).run("hub", "publishing request", || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(Err(away()))
+        });
+        let ask = request_before(&clock, until, "id", publish);
+        tokio::pin!(ask);
+        assert!(futures::poll!(&mut ask).is_pending());
+        clock.set(until);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(ask.await.unwrap(), Answer::NoAnswer { id: "id".into() });
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_lost_or_cancelled_return_is_neither_confirmed_nor_replayed() {
+        for cancelled in [true, false] {
+            let once = Once::default();
+            if cancelled {
+                let send = once.run(once.return_once(std::future::pending()));
+                assert!(futures::poll!(Box::pin(send)).is_pending());
+            } else {
+                assert_eq!(
+                    once.run(once.return_once(std::future::ready(Err(away()))))
+                        .await,
+                    Err(away())
+                );
+            }
+            assert!(once.retired());
+            assert!(!once.done());
+            assert!(once.run(async { panic!("replayed") }).await.is_err());
+        }
     }
 
     /// A settlement counts once it has succeeded: one that failed is made again, and
