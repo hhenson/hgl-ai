@@ -103,6 +103,9 @@ pub(super) async fn resume(
     let Some(mut picture) = load(hub, &head, reading).await? else {
         return no("the saved picture cannot be read");
     };
+    if given_again(hub, &picture, reading).await?.is_some() {
+        return no("an unskip gave an event again that the saved picture leaves out");
+    }
     picture.compare = head.compare;
     reading.began(format!(
         " from the picture saved at place {} and {} later events",

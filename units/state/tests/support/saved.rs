@@ -438,27 +438,37 @@ async fn a_late_link_after_a_start_with_another_number_shows_that_number() {
     assert_eq!(room["recent_s"], json!([70]));
 }
 
+/// The good examples of the contracts whose directory `of` takes, as events in order.
+pub(super) fn example_events(
+    of: impl Fn(&str) -> bool,
+) -> impl Iterator<Item = (&'static str, Message)> {
+    let files: Vec<_> = inputs::CONTRACTS
+        .keys()
+        .map(String::as_str)
+        .filter(|file| file.contains(".examples/ok/"))
+        .filter(|file| of(file.rsplit('/').nth(2).unwrap_or_default()))
+        .collect();
+    assert!(files.len() > 40, "{}", files.len());
+    files.into_iter().enumerate().filter_map(|(i, file)| {
+        let mut wire: Value = serde_json::from_str(&inputs::CONTRACTS[file]).unwrap();
+        wire["env"]["id"] = json!(format!("event-{i}"));
+        let place = Place::new("EVT", i as u64 + 1);
+        // An example can be of an envelope that the kit refuses before state.
+        let m = Message::decode(&serde_json::to_vec(&wire).unwrap(), place).ok()?;
+        Some((file, m))
+    })
+}
+
 #[tokio::test]
 async fn each_event_from_a_saved_picture_folds_as_in_one_run() {
     let (_, warm) = context();
     let (_, cold) = context();
     let one = Projector::default();
-    let ok = |file: &&String| {
-        let name = file.rsplit('/').nth(2).unwrap_or_default();
-        file.contains(".examples/ok/")
-            && (name.starts_with("evt.")
-                || ["up.v1.examples", "override-record.v1.examples"].contains(&name))
+    let of_any_unit = |name: &str| {
+        name.starts_with("evt.")
+            || ["up.v1.examples", "override-record.v1.examples"].contains(&name)
     };
-    let files: Vec<_> = inputs::CONTRACTS.keys().filter(ok).collect();
-    assert!(files.len() > 40, "{}", files.len());
-    for (i, file) in files.into_iter().enumerate() {
-        let mut wire: Value = serde_json::from_str(&inputs::CONTRACTS[file]).unwrap();
-        wire["env"]["id"] = json!(format!("event-{i}"));
-        let place = Place::new("EVT", i as u64 + 1);
-        // An example can be of an envelope that the kit refuses before state.
-        let Ok(m) = Message::decode(&serde_json::to_vec(&wire).unwrap(), place) else {
-            continue;
-        };
+    for (file, m) in example_events(of_any_unit) {
         let expected = one.handle(&warm, &m).await;
         // Each a restart: it has what was saved after the event before.
         let restarted = Projector::saving_every(1);

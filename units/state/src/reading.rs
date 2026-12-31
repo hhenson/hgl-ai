@@ -31,8 +31,11 @@ struct Now {
     unsaved: Option<String>,
     /// The place of the entry for which no picture is saved.
     unsettled: Option<u64>,
-    /// The history is read beside the writer: when the next entry's turn is.
-    beside: Option<Time>,
+    /// The history is read beside the writer.
+    beside: bool,
+    /// When the next entry's turn is. It outlasts a round, so that short ones do not
+    /// each begin with a read at once.
+    turn: Option<Time>,
 }
 
 /// How many entries of the index a second a reading beside the writer takes at most:
@@ -89,8 +92,8 @@ impl Reading {
         }
     }
     /// The entries are read beside the writer, at the pace of the setting. Until the drop.
-    pub fn beside(&self, clock: &dyn Clock) -> Beside<'_> {
-        self.now().beside = Some(clock.now());
+    pub fn beside(&self) -> Beside<'_> {
+        self.now().beside = true;
         Beside(self)
     }
     /// Wait until the next entry of the index may be read.
@@ -100,9 +103,12 @@ impl Reading {
         };
         let at = {
             let mut now = self.now();
-            let Some(next) = &mut now.beside else { return };
-            let at = (*next).max(clock.now() - LAG);
-            *next = at + reads.gap();
+            if !now.beside {
+                return;
+            }
+            let time = clock.now();
+            let at = now.turn.map_or(time, |next| next.max(time - LAG));
+            now.turn = Some(at + reads.gap());
             at
         };
         if at > clock.now() {
@@ -215,7 +221,7 @@ pub(super) struct Beside<'a>(&'a Reading);
 impl Drop for Beside<'_> {
     fn drop(&mut self) {
         let mut now = self.0.now();
-        now.beside = None;
+        now.beside = false;
         now.whole = None;
     }
 }

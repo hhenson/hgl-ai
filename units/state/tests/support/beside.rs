@@ -2,7 +2,7 @@
 use super::*;
 use hgl_ai_kit::clock::ScriptedClock;
 use hgl_ai_state::{BesideReads, Round, Shown};
-use saved::{entries, issue, overwrite, saved_folds, usable};
+use saved::{entries, example_events, issue, overwrite, saved_folds, usable};
 use std::collections::BTreeSet;
 
 /// The writer, and one that reads beside it on a connection of its own name.
@@ -121,18 +121,8 @@ async fn the_writer_goes_on_while_another_fold_reads_and_no_event_is_lost() {
 async fn every_kind_of_event_read_beside_leaves_a_picture_that_fits_the_documents() {
     let (bus, old, new, counted) = pair();
     let (first, second) = (Projector::saving_as("old", 1_000), of("new"));
-    let ok = |file: &&String| {
-        let name = file.rsplit('/').nth(2).unwrap_or_default();
-        file.contains(".examples/ok/") && name.starts_with("evt.")
-    };
     let (mut last, mut taken) = (0, 0);
-    for (i, file) in inputs::CONTRACTS.keys().filter(ok).enumerate() {
-        let mut wire: Value = serde_json::from_str(&inputs::CONTRACTS[file]).unwrap();
-        wire["env"]["id"] = json!(format!("event-{i}"));
-        let place = Place::new("EVT", i as u64 + 1);
-        let Ok(m) = Message::decode(&serde_json::to_vec(&wire).unwrap(), place) else {
-            continue;
-        };
+    for (file, m) in example_events(|name| name.starts_with("evt.")) {
         if first.handle(&old, &m).await == Handled::Done {
             last = m.place.seq;
             taken += 1;
@@ -174,6 +164,60 @@ async fn a_document_that_the_writer_folds_otherwise_is_mended_by_the_start_after
 }
 
 #[tokio::test]
+async fn a_document_that_the_writer_never_wrote_is_written_by_the_start_after() {
+    let (_, old, new, _) = pair();
+    let first = of("old");
+    apply(&first, &old, issue(101), 1).await;
+    apply(&first, &old, issue(102), 2).await;
+    let key = "doc.state.task.demo.101";
+    let good = old.hub.doc_get(key).await.unwrap().unwrap();
+    old.hub.doc_delete(key, good.revision).await.unwrap();
+    assert_eq!(round(&of("new"), &new).await, read(2, 2));
+    assert!(old.hub.doc_get(key).await.unwrap().is_none());
+    apply(&of("new"), &new, issue(103), 3).await;
+    assert_eq!(get(&old, "task.demo.101").await, good.value);
+}
+
+#[tokio::test]
+async fn a_retry_that_commits_after_its_epoch_began_is_not_missed() {
+    let mut skip = example("override-record.v1", "skip-done");
+    skip["env"]["kind"] = json!("evt.state.override");
+    skip["body"]["item"]["id"] = json!("event-1");
+    let mut unskip = skip.clone();
+    unskip["body"]["way"] = json!("unskip");
+    unskip["body"]["request"] = json!("give-again");
+    let (bus, old, new, _) = pair();
+    let (_, whole) = context();
+    let (first, one) = (of("old"), Projector::default());
+    let both = async |event: Value, seq: u64| {
+        apply(&first, &old, event.clone(), seq).await;
+        apply(&one, &whole, event, seq).await;
+    };
+    both(issue(101), 1).await;
+    both(skip, 2).await;
+    both(issue(103), 3).await;
+    let second = of("new");
+    let commit = bus.gate("put:doc.state.event.00000000000000000001");
+    let ((), ()) = tokio::join!(both(issue(101), 1), async {
+        commit.reached().await;
+        assert_eq!(round(&second, &new).await, read(3, 3));
+        commit.open();
+    });
+    // The saved picture is of the epoch that still holds, and without the event.
+    assert!(usable(&old, "new").await);
+    assert_eq!(round(&second, &new).await.waits, Some(1));
+    // Also for one that begins at that picture.
+    let restarted = of("new");
+    let found = round(&restarted, &new).await;
+    assert_eq!((found.added, found.waits), (3, Some(1)));
+    both(unskip, 4).await;
+    assert_eq!(round(&second, &new).await, read(4, 4));
+    apply(&of("new"), &new, issue(105), 5).await;
+    apply(&one, &whole, issue(105), 5).await;
+    assert_eq!(picture(&old).await, picture(&whole).await);
+}
+
+#[tokio::test]
 async fn a_restart_beside_the_writer_begins_at_the_saved_picture() {
     let (bus, old, new, counted) = pair();
     let first = of("old");
@@ -190,6 +234,10 @@ async fn a_restart_beside_the_writer_begins_at_the_saved_picture() {
     apply(&first, &old, issue(105), 5).await;
     assert_eq!(round(&again, &new).await, read(5, 1));
     assert_eq!(entries(&counted), [5]);
+    // With nothing new a restart tells of the picture that it found, and writes none.
+    let writes = bus.writes().len();
+    assert_eq!(round(&of("new"), &new).await, read(5, 0));
+    assert_eq!(bus.writes().len(), writes);
     only_pictures(&bus);
 }
 
@@ -336,8 +384,18 @@ async fn the_writer_removes_no_part_that_a_picture_saved_beside_it_names() {
     assert_eq!(saved_folds(&old).await, ["new", "old"]);
 }
 
-#[tokio::test]
-async fn the_setting_limits_the_reads_of_the_index() {
+/// A writer with `events` in the index, and a reader of `reads` entries a second. All
+/// is on one connection, whose reads are counted.
+async fn limited(
+    events: Vec<Value>,
+    reads: i64,
+) -> (
+    ScriptedClock,
+    Ctx,
+    Arc<rejection::RejectOnce>,
+    Projector,
+    Projector,
+) {
     let clock = ScriptedClock::at_epoch();
     let bus = MemoryHub::new(Arc::new(clock.clone()));
     let counted = rejection::RejectOnce::new(Arc::new(bus.connect("state")));
@@ -345,14 +403,20 @@ async fn the_setting_limits_the_reads_of_the_index() {
         unit: "state".into(),
         hub: counted.clone(),
     };
-    // The writer has no limit, whatever the setting is.
-    let limit = BesideReads::new(2).unwrap();
-    let first = of("old");
-    for seq in 1..=4 {
-        apply(&first, &c, issue(100 + seq), seq).await;
+    let writer = of("old");
+    for (event, seq) in events.into_iter().zip(1..) {
+        apply(&writer, &c, event, seq).await;
     }
     entries(&counted);
-    let second = Projector::configured(Shown::default(), limit);
+    let reads = BesideReads::new(reads).unwrap();
+    let reader = Projector::configured(Shown::default(), reads);
+    (clock, c, counted, writer, reader)
+}
+
+#[tokio::test]
+async fn the_setting_limits_the_reads_of_the_index() {
+    let events = (1..=4).map(|n| issue(100 + n)).collect();
+    let (clock, c, counted, _, second) = limited(events, 2).await;
     let mut reading = Box::pin(round(&second, &c));
     assert!(futures::poll!(&mut reading).is_pending());
     assert_eq!(entries(&counted), [1]);
@@ -363,5 +427,37 @@ async fn the_setting_limits_the_reads_of_the_index() {
         clock.advance(chrono::Duration::milliseconds(1));
         assert_eq!(futures::poll!(&mut reading).is_ready(), seq == 4);
         assert_eq!(entries(&counted), [seq]);
+    }
+}
+
+#[tokio::test]
+async fn short_rounds_share_one_limit() {
+    let (clock, c, counted, first, second) = limited(vec![issue(101)], 1).await;
+    round(&second, &c).await;
+    assert_eq!(entries(&counted), [1]);
+    for seq in 2..=3 {
+        apply(&first, &c, issue(100 + seq), seq).await;
+        entries(&counted);
+        let mut reading = Box::pin(round(&second, &c));
+        assert!(futures::poll!(&mut reading).is_pending());
+        assert!(entries(&counted).is_empty());
+        clock.advance(chrono::Duration::seconds(1));
+        assert!(futures::poll!(&mut reading).is_ready());
+        assert_eq!(entries(&counted), [seq]);
+    }
+}
+
+#[tokio::test]
+async fn the_limit_holds_for_what_a_skip_reads_again() {
+    let mut skip = example("override-record.v1", "skip-done");
+    skip["env"]["kind"] = json!("evt.state.override");
+    skip["body"]["item"]["id"] = json!("event-1");
+    let (clock, c, counted, _, second) = limited(vec![issue(101), skip], 1).await;
+    let mut reading = Box::pin(round(&second, &c));
+    // Both entries, the one that the skip names, and whether that was given again.
+    for (n, seq) in [1, 2, 1, 1].into_iter().enumerate() {
+        assert_eq!(futures::poll!(&mut reading).is_ready(), n == 3);
+        assert_eq!(entries(&counted), [seq]);
+        clock.advance(chrono::Duration::seconds(1));
     }
 }

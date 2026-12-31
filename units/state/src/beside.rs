@@ -10,10 +10,12 @@ pub struct Round {
     pub through: u64,
     /// The index entries that this round added, or all where it read everything.
     pub added: u64,
-    /// How far the picture that this instance saved reaches. None: it saved none.
+    /// How far the saved picture reaches that this one goes on from: saved by this
+    /// instance, or found there as it began. None: there is none.
     pub saved: Option<u64>,
-    /// The place of an event that the writer did not finish. Until it does, no
-    /// picture is saved and no round goes on.
+    /// The place of an event that the writer did not finish, or that an unskip gave
+    /// again and whose record has not come. Until then no picture is saved and no
+    /// round goes on.
     pub waits: Option<u64>,
 }
 
@@ -22,7 +24,9 @@ impl Projector {
     /// this build's own fold. The next round adds what came since. It writes no other
     /// document. After an error the next round begins at the saved picture.
     ///
-    /// The picture stays in memory without the writer. The first event that this
+    /// The picture stays in memory without the writer. It has every document only
+    /// where this instance read the whole history. One that began at a saved picture
+    /// has those that changed since. The first event that this
     /// instance then handles claims it, and begins at the saved picture.
     pub async fn read_beside(&self, hub: &dyn Hub) -> Result<Round> {
         let mut slot = self.0.slot.lock().await;
@@ -36,7 +40,7 @@ impl Projector {
         let writer =
             writer.context("no state has written here, so there is none to read beside")?;
         let epoch = text(&writer.value["epoch"]).to_owned();
-        let _beside = reading.beside(hub.clock().as_ref());
+        let _beside = reading.beside();
 
         let known = match slot.take() {
             Some(picture) if picture.epoch != epoch => {
@@ -44,7 +48,7 @@ impl Projector {
             }
             Some(picture) => {
                 if let Some(place) = picture.unsettled {
-                    if unfinished(hub, place).await? {
+                    if unfinished(hub, place, reading).await? {
                         let round = picture.round(0);
                         *slot = Some(picture);
                         return Ok(round);
@@ -76,6 +80,9 @@ impl Projector {
             }
         };
         picture.epoch = epoch;
+        if picture.unsettled.is_none() {
+            picture.unsettled = given_again(hub, &picture, reading).await?;
+        }
         self.save_beside(hub, &mut picture).await;
         let round = picture.round(picture.entries - before);
         *slot = Some(picture);
@@ -132,8 +139,8 @@ async fn add(
 
 /// Whether the writer still has to finish the event at `place`. The end of one that an
 /// unskip gave again begins an epoch.
-async fn unfinished(hub: &dyn Hub, place: u64) -> Result<bool> {
-    let entry = Entry::read(hub, place).await?;
+async fn unfinished(hub: &dyn Hub, place: u64, reading: &Reading) -> Result<bool> {
+    let entry = Entry::read(hub, place, reading).await?;
     Ok(entry.pending || entry.retried.is_some())
 }
 

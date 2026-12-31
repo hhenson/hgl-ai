@@ -693,6 +693,9 @@ struct Picture {
     compare: bool,
     // The last event that a full read left out.
     last_excluded: Option<Value>,
+    // By ID, the events that a skip keeps out: the place of each, and that of its
+    // skip. The retry of an unskip can commit without a new epoch: `given_again`.
+    skipped: BTreeMap<String, (u64, u64)>,
     // Pictures from before events missing a PR owner or build source, by place.
     #[serde(skip)]
     points: Vec<late::Point>,
@@ -902,7 +905,7 @@ impl Picture {
         }
     }
     // False means earlier evidence invalidated an indexed NOTE event.
-    async fn fold(&mut self, hub: &dyn Hub, e: &mut Event<'_>) -> Result<bool> {
+    async fn fold(&mut self, hub: &dyn Hub, e: &mut Event<'_>, reading: &Reading) -> Result<bool> {
         if self.ids.contains_key(&e.msg.env.id) {
             self.through = e.msg.place.seq;
             return Ok(true);
@@ -918,10 +921,10 @@ impl Picture {
                 .as_str()
                 .filter(|s| hgl_ai_kit::hub::is_id(s))
         {
-            if let Some(seq) = self.ids.get(id)
-                && let Some(doc) = hub.doc_get(&format!("doc.state.event.{seq:020}")).await?
+            if let Some(&seq) = self.ids.get(id)
+                && let Some(doc) = entry_doc(hub, seq, reading).await?
             {
-                self.fleet.skip(e, *seq, wire(&doc.value).clone());
+                self.fleet.skip(e, seq, wire(&doc.value).clone());
             } else if let Some(doc) = hub.doc_get(&format!("doc.state.aside.{id}")).await? {
                 // Even when the first index write failed, the kit keeps
                 // state's original wire and place for every unit's skip.
@@ -1199,6 +1202,19 @@ async fn retry_applied(hub: &dyn Hub, id: &str, matches_skip: bool) -> Result<bo
     Ok(aside.unskip.is_some_and(|take| take.given))
 }
 
+// The place of an event that `picture` leaves out for a skip, and that an unskip has
+// given again since. Its retry begins an epoch before it commits, and the next one
+// comes with the record of the unskip. A picture read in between holds in the first.
+async fn given_again(hub: &dyn Hub, picture: &Picture, reading: &Reading) -> Result<Option<u64>> {
+    for (id, &(seq, skip)) in &picture.skipped {
+        let retried = Entry::read(hub, seq, reading).await?.retried;
+        if retried.is_some() && retry_applied(hub, id, retried == Some(skip)).await? {
+            return Ok(Some(seq));
+        }
+    }
+    Ok(None)
+}
+
 const WRITER: &str = "doc.state.event.writer";
 async fn owns(hub: &dyn Hub, writer: u64) -> Result<bool> {
     Ok(hub
@@ -1268,8 +1284,8 @@ impl Entry {
             && Event::new(&self.msg, self.at.clone()).valid()
     }
 
-    async fn read(hub: &dyn Hub, seq: u64) -> Result<Self> {
-        let doc = hub.doc_get(&entry_key(seq)).await?;
+    async fn read(hub: &dyn Hub, seq: u64, reading: &Reading) -> Result<Self> {
+        let doc = entry_doc(hub, seq, reading).await?;
         let doc = doc.context("missing event")?;
         let msg = Message::decode(
             &serde_json::to_vec(wire(&doc.value))?,
@@ -1284,6 +1300,15 @@ impl Entry {
             retried: doc.value["retried_after"].as_u64(),
         })
     }
+}
+// Beside the writer each read of the index waits for its turn.
+async fn entry_doc(
+    hub: &dyn Hub,
+    seq: u64,
+    reading: &Reading,
+) -> hgl_ai_kit::hub::Result<Option<Doc>> {
+    reading.turn(hub.clock().as_ref()).await;
+    hub.doc_get(&entry_key(seq)).await
 }
 const INDEX_READS: usize = 64;
 
@@ -1306,14 +1331,13 @@ fn index_reads<'a>(
 ) -> futures::stream::BoxStream<'a, Result<Entry>> {
     use futures::{StreamExt, stream};
 
-    stream::iter(places)
-        .then(move |&seq| async move {
-            reading.turn(hub.clock().as_ref()).await;
-            seq
-        })
-        .map(move |seq| Entry::read(hub, seq))
-        .buffered(INDEX_READS)
-        .boxed()
+    stream::iter(
+        places
+            .iter()
+            .map(move |&seq| Entry::read(hub, seq, reading)),
+    )
+    .buffered(INDEX_READS)
+    .boxed()
 }
 
 async fn read_entries(
@@ -1373,6 +1397,7 @@ async fn replay(
     let mut history = Vec::with_capacity(total);
     let mut decisions = BTreeMap::new();
     let mut excluded = BTreeMap::new();
+    let mut skipped = BTreeMap::new();
     let mut pending_tail = None;
     let mut reads = index_reads(hub, &places, reading);
     reading.step("events read", 0, total).await;
@@ -1434,6 +1459,7 @@ async fn replay(
             }
             if !*applied {
                 excluded.insert(msg.env.id.clone(), json!({"id":id,"place":skip}));
+                skipped.insert(msg.env.id.clone(), (msg.place.seq, *skip));
             }
             if *applied && !take {
                 provisional = provisional.or(Some(msg.place.seq));
@@ -1477,7 +1503,7 @@ async fn replay(
             picture.entries += 1;
             if *applied {
                 let mut event = Event::new(msg, at.clone());
-                if !picture.fold(hub, &mut event).await? {
+                if !picture.fold(hub, &mut event, reading).await? {
                     *applied = false;
                     rediscover |= event.pr().is_some() && event.task().is_some();
                     excluded.insert(msg.env.id.clone(), event.folded);
@@ -1503,6 +1529,7 @@ async fn replay(
     }
     picture.unsettled = picture.unsettled.or(provisional);
     picture.pending_tail = pending_tail;
+    picture.skipped = skipped;
     picture.last_excluded = excluded
         .values()
         .max_by_key(|v| v["place"].as_u64())
@@ -1596,7 +1623,26 @@ async fn mend_other(
 
     let mut usual: BTreeMap<_, _> = picture.usual.all(reading.shown).into_iter().collect();
     for kind in KINDS {
-        let mut keys = hub.doc_keys(&format!("doc.state.{kind}.")).await?;
+        let prefix = format!("doc.state.{kind}.");
+        let mut keys = hub.doc_keys(&prefix).await?;
+        // This fold can give one that the other never wrote.
+        let there: BTreeSet<_> = keys.iter().map(String::as_str).collect();
+        let missing: Vec<_> = picture
+            .stored
+            .keys()
+            .filter(|key| key.starts_with(&prefix) && !there.contains(key.as_str()))
+            .filter(|key| !picture.dirty.contains(*key))
+            .cloned()
+            .collect();
+        for key in missing {
+            if let Some(doc) = usual.remove(&key) {
+                picture.docs.insert(key.clone(), Arc::new(doc));
+            }
+            if !picture.docs.contains_key(&key) {
+                return Ok(Some(key));
+            }
+            picture.dirty.insert(key);
+        }
         // The later events give the dirty ones.
         keys.retain(|key| !picture.dirty.contains(key) && !days::past(key, hub.clock().now()));
         let (what, total) = (format!("{kind} documents compared"), keys.len());
@@ -1984,7 +2030,7 @@ impl Projector {
             Some(mut p) if appends(&p) && Self::follows(Some(&p), msg) => {
                 p.pending_tail = None;
                 ensure!(
-                    p.fold(hub, &mut e).await?,
+                    p.fold(hub, &mut e, reading).await?,
                     "NOTE evidence changed after validation"
                 );
                 p.entries += 1;

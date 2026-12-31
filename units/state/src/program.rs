@@ -285,43 +285,45 @@ mod tests {
         }
     }
 
-    #[test]
-    fn only_the_service_reads_usual_durations() {
-        let table = |line: &str| {
-            format!("[state]\n{line}\n[state.hub]\nurl = \"hub\"\ncredential = \"key\"\n")
-        };
-        let path = std::path::Path::new("host.toml");
-        let read =
-            |line: &str| settings::parse_at::<Settings>(&table(line), path, "state").unwrap();
-        assert_eq!(read("").shown().unwrap(), Shown::default());
-        let seven = read("usual_durations = 7").shown().unwrap();
-        assert_eq!(seven, Shown::new(7).unwrap());
-        for bad in ["0", "-3", "51", "1.5", "\"many\"", "[]"] {
-            // A command takes the hub from the same table.
-            let settings = read(&format!("usual_durations = {bad}"));
-            assert_eq!(settings.hub.url, "hub", "{bad}");
-            let why = format!("{:#}", settings.shown().unwrap_err());
-            assert!(why.contains("usual_durations"), "{bad}: {why}");
-        }
-    }
-
-    #[test]
-    fn only_the_service_reads_beside_reads_per_second() {
+    /// `good` is a value that `key` takes and what it is then.
+    fn only_the_service_reads<T: Default + PartialEq + std::fmt::Debug>(
+        key: &str,
+        value: impl Fn(&Settings) -> Result<T>,
+        good: (i64, T),
+        bad: &[&str],
+    ) {
         let read = |line: &str| {
             let table =
                 format!("[state]\n{line}\n[state.hub]\nurl = \"hub\"\ncredential = \"key\"\n");
             let path = std::path::Path::new("host.toml");
             settings::parse_at::<Settings>(&table, path, "state").unwrap()
         };
-        assert_eq!(read("").beside().unwrap(), BesideReads::default());
-        let slow = read("beside_reads_per_second = 40").beside().unwrap();
-        assert_eq!(slow, BesideReads::new(40).unwrap());
-        for bad in ["0", "-3", "10001", "1.5", "\"many\""] {
-            let settings = read(&format!("beside_reads_per_second = {bad}"));
+        assert_eq!(value(&read("")).unwrap(), T::default());
+        let given = read(&format!("{key} = {}", good.0));
+        assert_eq!(value(&given).unwrap(), good.1);
+        for bad in bad {
+            // A command takes the hub from the same table.
+            let settings = read(&format!("{key} = {bad}"));
             assert_eq!(settings.hub.url, "hub", "{bad}");
-            let why = format!("{:#}", settings.beside().unwrap_err());
-            assert!(why.contains("beside_reads_per_second"), "{bad}: {why}");
+            let why = format!("{:#}", value(&settings).unwrap_err());
+            assert!(why.contains(key), "{bad}: {why}");
         }
+    }
+
+    #[test]
+    fn a_command_ignores_what_only_the_service_reads() {
+        only_the_service_reads(
+            "usual_durations",
+            Settings::shown,
+            (7, Shown::new(7).unwrap()),
+            &["0", "-3", "51", "1.5", "\"many\"", "[]"],
+        );
+        only_the_service_reads(
+            "beside_reads_per_second",
+            Settings::beside,
+            (40, BesideReads::new(40).unwrap()),
+            &["0", "-3", "10001", "1.5", "\"many\"", "[]"],
+        );
     }
 
     #[test]

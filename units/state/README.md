@@ -362,18 +362,23 @@ the pair of hgl-ai#7284.
 
 - It reads at most `beside_reads_per_second` entries of the index a second, from 1 to
   10,000, in `[state]` of the host file. Without it that is 250: a million events
-  take a little more than an hour. The writer's own reads have no limit, nor have the
-  list of the index and the parts of the picture. With a bad value the service does not
+  take a little more than an hour. The limit holds across rounds.
+  The writer's own reads have none, nor have the list of the index and the parts of the
+  picture. With a bad value the service does not
   start and the check `settings` of `state health` fails.
 - It saves after the first round, and then as often as the writer. A start of that fold
   then reads only the later events. It compares every document with the picture first,
-  since another build wrote them. One that differs, and that no later event gives, still
-  makes that start read everything. The picture that a round keeps in memory has every
-  document, but no start uses it yet.
+  since another build wrote them. One that differs or is
+  missing, and that no later event gives, still makes that start read everything.
+- The picture that a round keeps in memory has every document only if this process read
+  the whole history. After a restart from a saved picture it has those that changed
+  since, and the copies kept for late links. No start uses it yet.
 - A `skip`, an `unskip`, a `rebuild`, an event at an earlier place, or a late link that is
   too far back makes the next round read everything again.
 - An event that the writer did not finish holds the rounds back, and no picture is saved,
   until it is finished or skipped. As the last entry it is only left to the next round.
+  One that an `unskip` gave again holds them back until the record of the `unskip` comes.
+  A start does not use a saved picture that leaves out such an event.
 - Where the writer has the same fold, the round saves nothing: the writer does.
 - A round that is cut short while it saves leaves no picture of its fold. The next one
   reads everything, and the writer loses nothing.
