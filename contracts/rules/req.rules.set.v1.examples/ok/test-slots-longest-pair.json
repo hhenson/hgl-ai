@@ -1,0 +1,17 @@
+{
+  "env": {
+    "id": "rs-test-slots-longest",
+    "kind": "req.rules.set",
+    "v": 1,
+    "time": "20261231T190000Z",
+    "sender": "operator",
+    "until": "20261231T190500Z",
+    "reply": "_INBOX.operator.rs-test-slots-longest"
+  },
+  "body": {
+    "key": "builder.test_slots.build-host-aaaaaaaaaaaaaaaaaaaaa.demo.lib_rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+    "value": 2,
+    "reason": "two concurrent iterate builds",
+    "by": "operator"
+  }
+}

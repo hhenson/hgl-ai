@@ -1,0 +1,17 @@
+{
+  "env": {
+    "id": "rs-test-slots-repo-too-long",
+    "kind": "req.rules.set",
+    "v": 1,
+    "time": "20261231T190000Z",
+    "sender": "operator",
+    "until": "20261231T190500Z",
+    "reply": "_INBOX.operator.rs-test-slots-repo-too-long"
+  },
+  "body": {
+    "key": "builder.test_slots.build-host-aaaaaaaaaaaaaaaaaaaaa.demo.lib_rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+    "value": 1,
+    "reason": "a name past its limit",
+    "by": "operator"
+  }
+}
