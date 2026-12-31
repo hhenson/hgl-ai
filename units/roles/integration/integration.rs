@@ -486,6 +486,9 @@ fn role_helper() {
     std::process::exit(code);
 }
 
+/// The author's text in a Ready that a pass made, and what the role writes after it.
+const SAID: &str = "\n\ndone\n\nThe bridge added this result after the author's text above.";
+
 /// An outstanding ask whose id looks like a build's.
 const OTHER_ASK: &str = "20261218-120000-aa0001";
 
@@ -1223,7 +1226,7 @@ fn only_a_release_pass_at_the_clean_pushed_head_makes_ready_without_a_model() {
         let named = pr.map_or("Ready for task demo#12 at", |_| "Ready: demo#40 at");
         assert!(text.contains(named), "{text}");
         // What the author sent with the ask, since this turn has no model.
-        assert!(text.ends_with("\n\ndone"), "{text}");
+        assert!(text.contains(SAID), "{text}");
         assert_eq!(text.lines().nth(2), Some("Sooner."), "{text}");
         assert_eq!(sent["body"]["headline"], "Sooner.");
         assert!(ready.get("run").is_none());
@@ -1232,6 +1235,13 @@ fn only_a_release_pass_at_the_clean_pushed_head_makes_ready_without_a_model() {
     // A journal of the program before the headline: the Ready goes out without one.
     let journal = f.src.parent().unwrap().join("work.json");
     let whole = read(&journal);
+    // The author, who had no part in this turn, finds the run there.
+    assert_eq!(whole["passed"][0], json!(f.head()));
+    let passed = whole["passed"][1].as_str().unwrap();
+    assert!(
+        passed.contains("Test run 20261218-164000-5d3e7a (pass)"),
+        "{passed}"
+    );
     let mut older = whole.clone();
     older.as_object_mut().unwrap().remove("headline").unwrap();
     // And one whose headline is of another head.
@@ -1242,7 +1252,7 @@ fn only_a_release_pass_at_the_clean_pushed_head_makes_ready_without_a_model() {
         let ready = f.turn(&j);
         let body = &find(&ready, "evt.roles.ready").unwrap()["body"];
         assert!(body.get("headline").is_none(), "{body}");
-        assert!(body["text"].as_str().unwrap().ends_with("\n\ndone"));
+        assert!(body["text"].as_str().unwrap().contains(SAID));
     }
     fs::write(&journal, whole.to_string()).unwrap();
 

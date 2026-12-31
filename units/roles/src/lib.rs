@@ -49,6 +49,7 @@ mod service;
 mod soft_limit;
 mod target;
 mod test_writer;
+mod texts;
 mod triage;
 mod turn;
 mod way;
@@ -396,10 +397,14 @@ impl hgl_ai_kit::command::Command for Roles<'_> {
             && args[..at].iter().all(|word| word == "roles")
         {
             rt.block_on(debug::build_in_turn(env, &args[at + 1..]))
+        } else if let Some(at) = args.iter().take(2).position(|word| word == "text")
+            && args[..at].iter().all(|word| word == "roles")
+        {
+            rt.block_on(texts::send_in_turn(env, &args[at + 1..]))
         } else {
             anyhow::bail!(
                 "expected roles turn, roles follow, roles health, roles merge-again, roles run-tests, roles \
-                 run-build, note send, ask, act, issue new or record"
+                 run-build, roles text, note send, ask, act, issue new or record"
             )
         }
     }

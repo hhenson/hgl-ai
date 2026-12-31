@@ -213,6 +213,7 @@ mod tests {
             refresh: None,
             formatted: None,
             format_errors: None,
+            passed: None,
             merge: None,
             ready: &Ask::Plain,
             given: None,
