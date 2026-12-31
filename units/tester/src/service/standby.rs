@@ -145,22 +145,8 @@ impl Hub for Standby {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hgl_ai_kit::{Ctx, Handled, Service, Unit, hub::memory::MemoryHub};
+    use hgl_ai_kit::{hub::memory::MemoryHub, testing::hub_suite::stuck_service};
     use serde_json::json;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    struct Recovers(AtomicBool);
-
-    #[async_trait]
-    impl Unit for Recovers {
-        async fn handle(&self, _: &Ctx, _: &Message) -> Handled {
-            if self.0.swap(false, Ordering::Relaxed) {
-                Handled::Stuck("waiting to recover".into())
-            } else {
-                Handled::Done
-            }
-        }
-    }
 
     #[tokio::test(start_paused = true)]
     async fn standby_trims_recovered_history_after_ack() {
@@ -173,43 +159,33 @@ mod tests {
         let (standby, open) = worker.standby(hub.clone()).unwrap();
         open.send(true).unwrap();
 
-        let subject = "evt.tester.recovery";
-        let sent = hub.publish(Draft::new(subject, json!({}))).await.unwrap();
-        let name = format!("doc.tester.stuck.{}", sent.id);
-        let ack = memory.gate(&format!("ack:{}", sent.place));
-        let mut service = Service::new("tester", "v1", standby)
-            .boot(clock.now(), None)
-            .started(clock.now())
-            .consume(&[subject])
-            .start(Recovers(true.into()))
-            .await
-            .unwrap();
-
-        service.wait(|s| s.stuck.is_some()).await;
-        let stuck = hub.doc_get(&name).await.unwrap().unwrap();
+        let (mut service, place, stuck) = stuck_service("tester", hub.as_ref(), standby).await;
+        let name = &stuck.name;
+        let ack = memory.gate(&format!("ack:{place}"));
         clock.advance(chrono::Duration::seconds(30));
         ack.reached().await;
 
-        let past = hub.doc_get(&name).await.unwrap().unwrap();
+        let past = hub.doc_get(name).await.unwrap().unwrap();
         assert_eq!(past.value["hold"], "past");
         assert_eq!(
-            hub.doc_get_at(&name, stuck.revision).await.unwrap(),
+            hub.doc_get_at(name, stuck.revision).await.unwrap(),
             Some(stuck.clone())
         );
         let mut value = past.value.clone();
         value["newer"] = json!({"message": "keep the whole document"});
-        let revision = hub.doc_update(&name, value, past.revision).await.unwrap();
-        let newer = hub.doc_get(&name).await.unwrap().unwrap();
+        let revision = hub.doc_update(name, value, past.revision).await.unwrap();
+        let newer = hub.doc_get(name).await.unwrap().unwrap();
         assert_eq!(newer.revision, revision);
 
         ack.open();
         service.wait(|s| !s.handled.is_empty()).await;
 
-        assert_eq!(hub.doc_get_at(&name, stuck.revision).await.unwrap(), None);
+        assert_eq!(hub.doc_get_at(name, stuck.revision).await.unwrap(), None);
         assert_eq!(
-            hub.doc_get_at(&name, past.revision).await.unwrap(),
+            hub.doc_get_at(name, past.revision).await.unwrap(),
             Some(past)
         );
-        assert_eq!(hub.doc_get(&name).await.unwrap(), Some(newer));
+        assert_eq!(hub.doc_get(name).await.unwrap(), Some(newer));
+        service.stop().await.unwrap();
     }
 }
