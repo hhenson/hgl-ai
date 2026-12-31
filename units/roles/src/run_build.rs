@@ -166,7 +166,9 @@ pub fn no_place(repo: &str, cargo: bool) -> String {
     let way = if cargo {
         "compile and test in this turn"
     } else {
-        "read the change through, and say in Ready that nothing was compiled or tested"
+        "read the change through and run the checks that need no compiler, such as the format \
+         and the lists that a script checks. Say in Ready what you checked, and that nothing was \
+         compiled or tested"
     };
     format!(
         "no builder has a place for these builds of {repo} now (`builder.test_slots` of the \
@@ -581,7 +583,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn an_ask_is_one_request_and_each_answer_one_turn_with_its_summary() {
         for (text, unit, status, example, step) in [
-            ("", "build", "pass", "container-pass", "build"),
+            ("", "build", "pass", "container-pass", "fmt"),
             ("--tests unit", "build", "fail", "fail-with-excerpts", "fmt"),
             ("--tests unit", "test", "pass", "ready-pass", "unit"),
             ("--tests unit", "test", "fail", "fail-with-excerpts", "unit"),
@@ -614,6 +616,12 @@ mod tests {
                 body["build"] = json!(asked.id);
                 body["kind"] = json!("custom");
             }
+            if let Some(steps) = asked.plan["steps"].as_array() {
+                // The builder runs what was named.
+                let row = |name: &Value| json!({"name":name,"status":"pass","exit":0});
+                body["steps"] = steps.iter().map(row).collect();
+                body["total_steps"] = json!(steps.len());
+            }
             assert_eq!(body["status"], status);
             assert_eq!(body["steps"][0]["name"], step);
             assert_eq!(body["steps"][0]["status"], status);
@@ -630,6 +638,8 @@ mod tests {
             let service = farm.hub.connect(&format!("{service}.build-a"));
             service.send_note_to(&farm.seat, note).await.unwrap();
 
+            let asked_steps = asked.plan["steps"].as_array().cloned();
+            assert_eq!(asked_steps.is_some(), text.is_empty());
             let j = farm.wakes(&ask, &asked).await.expect("a turn");
             assert!(j.pass().is_none(), "no Ready is made of it");
             let mut kept = Some(asked);
@@ -651,6 +661,9 @@ mod tests {
                 relay: true,
             });
             assert!(prompt.contains(&kept.unwrap().told()), "{prompt}");
+            for name in asked_steps.iter().flatten() {
+                assert!(prompt.contains(&format!("\"name\":{name}")), "{prompt}");
+            }
             for part in summary.iter().chain(&excerpt) {
                 assert!(prompt.contains(part), "{part}: {prompt}");
             }

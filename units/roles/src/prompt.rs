@@ -211,6 +211,9 @@ fn skills(
     } else {
         let why = crate::run_build::no_place(j.repo(), cargo);
         let _ = writeln!(s, "Build and test\n- Now {why}.");
+        if cargo {
+            s.push_str("- The checks that need no compiler are of this turn too, such as the format and the lists that a script checks.\n");
+        }
     }
     if cargo {
         s.push_str(if builds {
@@ -239,7 +242,9 @@ fn skills(
             (false, true) => {
                 "compile the change and run the tests it touches in this turn before asking for Ready"
             }
-            (false, false) => "ask for Ready without a check of your own, and say so in it",
+            (false, false) => {
+                "ask for Ready after the checks that need no compiler, and say in it what you checked and what could not run"
+            }
         };
         let _ = writeln!(
             s,
@@ -1800,7 +1805,8 @@ mod tests {
         const BUILDS: &str = "`hgl-ai roles run-build --tests A,B`";
         const LOCAL: &str = "Run Cargo here";
         const NO_PLACE: &str = "`hgl-ai roles run-build` is refused in this turn";
-        const NOTHING: &str = "say in Ready that nothing was compiled";
+        const NOTHING: &str =
+            "run the checks that need no compiler, such as the format and the lists";
         const NO_COMPILER: &str = "not with a compiler of your own";
         const EITHER: &str = "or with the compiler of this turn";
         let host = crate::limits::HostFile::new();
@@ -1817,7 +1823,7 @@ mod tests {
                 false,
                 false,
                 &[NO_PLACE, NOTHING],
-                "without a check of your own",
+                "after the checks that need no compiler",
             ),
         ] {
             let limits = host.roles(&format!("author_cargo = {{ demo = {cargo} }}"));
@@ -1834,6 +1840,9 @@ mod tests {
                 }
                 assert_eq!(s.contains(stacked), on_push, "{stacked}: {s}");
                 assert!(s.contains("--kind ready"), "{s}");
+                // In each of them.
+                assert!(s.contains("need no compiler"), "{s}");
+                assert!(s.contains("the lists that a script checks"), "{s}");
             }
         }
     }

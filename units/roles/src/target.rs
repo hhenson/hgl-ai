@@ -298,23 +298,27 @@ impl Choice {
         }
         if body["arch"].is_null() && split(|step| step.arch.is_some()) {
             let os = body["platform"].as_str();
-            let own = (os == Some(&local.os)).then(|| local.arch());
-            // The one that runs all that is asked for, this host's first. Of a recipe with a
-            // step for each processor, this host's part is a whole build. Nothing here says
-            // which part another platform's builder could run.
-            let runs_all = |arch: &&str| {
-                let of_os = all.iter().filter(asked).filter(|s| s.runs_on(os, None));
-                of_os.into_iter().all(|step| step.runs_on(os, Some(arch)))
+            let runs_all = |arch: &str| {
+                let mut of_os = all.iter().filter(asked).filter(|s| s.runs_on(os, None));
+                of_os.all(|step| step.runs_on(os, Some(arch)))
             };
-            let each = own.into_iter().chain(["x86_64", "aarch64"]);
-            let arch = each.clone().find(runs_all).or(own);
-            body["arch"] = json!(arch.with_context(|| {
-                format!(
+            let arch = match ["x86_64", "aarch64"].map(runs_all) {
+                // The builder chooses.
+                [true, true] => None,
+                [true, false] => Some("x86_64"),
+                [false, true] => Some("aarch64"),
+                // Of a recipe with a step for each processor, this host's part is a whole build.
+                // Nothing here says which part another platform's builder could run.
+                [false, false] if os == Some(&local.os) => Some(local.arch()),
+                [false, false] => bail!(
                     "no one processor runs all of these steps of {path} for {}: name tests that \
                      one processor runs",
                     os.unwrap_or_default()
-                )
-            })?);
+                ),
+            };
+            if let Some(arch) = arch {
+                body["arch"] = json!(arch);
+            }
         }
         let (os, arch) = (body["platform"].as_str(), body["arch"].as_str());
         let fit = all.iter().filter(|s| s.runs_on(os, arch));
@@ -747,6 +751,25 @@ mod tests {
         assert_eq!(
             trial(Some(REPOSITORY), None, &["any"]).unwrap(),
             json!({"unit":REPOSITORY})
+        );
+        // A step of another platform says nothing of this one's processor.
+        let other = "[[step]]\nname = 'compile'\nrun = 'a'\n\
+            [[step]]\nname = 'lint'\nrun = 'a'\nplatforms = ['linux']\narch = ['x86_64']\n";
+        let build = |os: &str| {
+            let choice = Choice::new(Some(REPOSITORY.into()), Some(os.into())).unwrap();
+            let read = |_: &str| Ok(Some(other.to_owned()));
+            let local = Platform::parse("linux-x86_64").unwrap();
+            let body = choice.trial_of(true, |_| Ok(None), read, &local, ("demo", &[]));
+            body.unwrap()
+        };
+        assert_eq!(
+            build("macos"),
+            json!({"unit":REPOSITORY,"platform":"macos","steps":["compile"]})
+        );
+        assert_eq!(
+            build("linux"),
+            json!({"unit":REPOSITORY,"platform":"linux","arch":"x86_64",
+                "steps":["compile","lint"]})
         );
         for (unit, os, tests, why) in [
             (
