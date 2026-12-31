@@ -1026,16 +1026,21 @@ async fn a_pass_outlives_a_hub_that_is_away_as_it_ends() {
     assert_eq!(row["status"], "pass", "{row}");
     assert!(*missed.lock().unwrap() >= 3);
     site.worker.drained().await;
-    // Nothing said then whose build it was, so that progress is not told.
+    // The final count is told once, after ownership is confirmed again.
     let told = site
         .memory
         .stored()
         .into_iter()
         .map(|m| m.decode().unwrap());
-    let mut steps = told
+    let steps = told
         .filter(|m| m.env.kind == "evt.builder.progress")
         .map(|m| m.body["fields"][0].clone());
-    assert!(steps.all(|steps| steps["value"] != steps["total"]));
+    assert_eq!(
+        steps
+            .filter(|steps| steps["value"] == steps["total"])
+            .count(),
+        1
+    );
 }
 
 /// hgl-ai#6162: main has moved on since the former builder of the build chose it. And the

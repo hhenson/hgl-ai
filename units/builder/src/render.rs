@@ -2056,38 +2056,39 @@ demo/tester/macos-aarch64      1  2m05s  2m05s  2m05s  -
         let want = "\
 waits on host-a (owner 1734540000000000000)
 ready_placement = false
-WAIT               VALUE
-absent_for         45m
-alive_every        30s
-alive_for          2m
-artifact_cache     16
-artifact_copy      1m
-artifact_retry     5s
-build_limit        0s
-cap_grace          25s
-claim_late         1h
-claim_look         2m
-fault_known        7d
-fetch_main         10m
-keep_limit         1d
-keep_sweep         1m
-kept_bytes         68719476736
-kept_retry         30s
-left_look          10m
-left_measure       6h
-look_retry         30s
-owner_retry        30s
-ready_ask          30s
-remote_grace       10s
-reply_kept         30s
-reply_refusals     5
-reply_sweep_floor  1000
-reread             30s
-result_retry       15s
-rules_retry        30s
-standby_return     2s
-step_output        5s
-transfer_idle      5m
+WAIT                 VALUE
+absent_for           45m
+alive_every          30s
+alive_for            2m
+artifact_cache       16
+artifact_copy        1m
+artifact_retry       5s
+build_limit          0s
+cap_grace            25s
+claim_late           1h
+claim_look           2m
+fault_known          7d
+fetch_main           10m
+keep_limit           1d
+keep_sweep           1m
+kept_bytes           68719476736
+kept_retry           30s
+left_look            10m
+left_measure         6h
+look_retry           30s
+owner_retry          30s
+progress_per_minute  4
+ready_ask            30s
+remote_grace         10s
+reply_kept           30s
+reply_refusals       5
+reply_sweep_floor    1000
+reread               30s
+result_retry         15s
+rules_retry          30s
+standby_return       2s
+step_output          5s
+transfer_idle        5m
 ";
         assert_eq!(super::waits("host-a", &doc), want);
 
