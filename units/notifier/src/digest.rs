@@ -1211,21 +1211,19 @@ async fn prune_pending_bounded(
     }
 }
 
-/// Remove questions resolved by `evt.owner.answer` or matching asker `withdraw` in
-/// `(after_seq, through_seq]`.
+/// Remove questions resolved after the last checked place through the current tail.
 async fn prune_questions_evt(
     hub: &dyn Hub,
     questions: &mut Vec<Question>,
-    after_seq: u64,
-    through_seq: u64,
+    at: &mut u64,
     limit: std::num::NonZeroUsize,
 ) -> hub::Result<()> {
-    if questions.is_empty() || after_seq >= through_seq {
+    if questions.is_empty() {
         return Ok(());
     }
+    let tail = hub.events_tail().await?.seq;
     let filters = [ANSWER.to_owned(), QUESTION.to_owned()];
-    let mut at = after_seq;
-    walk_events(hub, &filters, &mut at, through_seq, limit, |step| {
+    walk_events(hub, &filters, at, tail, limit, |step| {
         if let EventStep::Event(m) = step {
             questions.retain(|q| {
                 let asked = Asked {
@@ -1246,7 +1244,7 @@ async fn prune_questions_evt(
 async fn prune_questions(
     hub: &dyn Hub,
     questions: &mut Vec<Question>,
-    after_seq: u64,
+    mut after_seq: u64,
     limit: std::num::NonZeroUsize,
 ) -> hub::Result<()> {
     let mut open = Vec::with_capacity(questions.len());
@@ -1256,11 +1254,7 @@ async fn prune_questions(
         }
     }
     *questions = open;
-    if questions.is_empty() {
-        return Ok(());
-    }
-    let tail = hub.events_tail().await?.seq;
-    prune_questions_evt(hub, questions, after_seq, tail, limit).await
+    prune_questions_evt(hub, questions, &mut after_seq, limit).await
 }
 
 struct QuestionScan {
@@ -1316,6 +1310,33 @@ pub(crate) struct Progress {
     from: Time,
     at: u64,
     scan: Scan,
+    suffix: Option<Suffix>,
+}
+
+/// Post-tick answers and withdrawals affect only this tick's candidates.
+/// Keep the surviving questions and their checked place together.
+struct Suffix {
+    at: u64,
+    open: Vec<Question>,
+}
+
+impl Suffix {
+    fn new(scan: &Scan, at: u64) -> Self {
+        let mut candidates = scan.p2_map.clone();
+        let open = scan
+            .p2_order
+            .iter()
+            .filter_map(|id| {
+                let (_, seat, title) = candidates.remove(id)?;
+                Some(Question {
+                    id: id.clone(),
+                    seat,
+                    title,
+                })
+            })
+            .collect();
+        Self { at, open }
+    }
 }
 
 /// Release the accumulated events once the item or empty window is durable.
@@ -1351,9 +1372,16 @@ async fn assemble_item(
             from,
             at: after_seq,
             scan: Scan::default(),
+            suffix: None,
         });
     }
-    let Progress { at, scan, .. } = saved.as_mut().expect("initialized above");
+    let Progress {
+        at, scan, suffix, ..
+    } = saved.as_mut().expect("initialized above");
+    if *at < through_seq {
+        // A later tick must include all event kinds up to its own boundary.
+        *suffix = None;
+    }
     walk_events(
         hub,
         &filters,
@@ -1371,25 +1399,33 @@ async fn assemble_item(
     )
     .await?;
 
-    // Preserve the routing decision made when each event was handled: an event that was
-    // delivered urgently already has `doc.notifier.item.<id>` on the hub, regardless of
-    // later rule changes.
-    let mut questions = Vec::new();
-    let mut open = scan.p2_map.clone();
-    for id in &scan.p2_order {
-        let Some((event_id, seat, title)) = open.remove(id) else {
-            continue;
-        };
-        if has_item(hub, &event_id).await? {
-            continue;
+    let suffix = suffix.get_or_insert_with(|| Suffix::new(scan, through_seq));
+    // Recheck live documents on each attempt. Only EVT resolutions are
+    // permanent for this window. An existing item preserves urgent routing.
+    let mut excluded = HashSet::new();
+    for q in &suffix.open {
+        let (event_id, _, _) = &scan.p2_map[&q.id];
+        if has_item(hub, event_id).await? || thread_closed(hub, &q.id).await? {
+            excluded.insert(q.id.clone());
         }
-        questions.push(Question {
-            id: id.clone(),
-            seat,
-            title,
-        });
     }
-    prune_questions(hub, &mut questions, through_seq, settings.tuning.batch()).await?;
+    let questions = if excluded.len() == suffix.open.len() {
+        Vec::new()
+    } else {
+        prune_questions_evt(
+            hub,
+            &mut suffix.open,
+            &mut suffix.at,
+            settings.tuning.batch(),
+        )
+        .await?;
+        suffix
+            .open
+            .iter()
+            .filter(|q| !excluded.contains(&q.id))
+            .cloned()
+            .collect()
+    };
 
     let mut landings = Vec::new();
     for (event_id, line) in &scan.landings {
@@ -2006,17 +2042,9 @@ mod tests {
         meta
     }
 
-    #[tokio::test]
-    async fn prepare_send_rescans_when_extra_questions_were_omitted_by_compaction() {
-        use hgl_ai_kit::{About, Clock as _, Draft, hub::memory::MemoryHub};
+    async fn publish_three_questions(bridge: &dyn Hub) -> u64 {
+        use hgl_ai_kit::{About, Draft};
         use serde_json::json;
-
-        let (bus, clock) = MemoryHub::scripted();
-        bus.unit("bridge", "bridge", true);
-        bus.grant("bridge", "evt.roles.>");
-        let bridge = bus.connect("bridge.host-a");
-        let owner = bus.connect("owner");
-        let hub = bus.connect("notifier");
 
         let mut last_seq = 0;
         for (i, id) in [(1, "q-00000001"), (2, "q-00000002"), (3, "q-00000003")] {
@@ -2036,6 +2064,22 @@ mod tests {
                 .from_seat("seat-a", "implementor");
             last_seq = bridge.publish(draft).await.unwrap().place.seq;
         }
+        last_seq
+    }
+
+    #[tokio::test]
+    async fn prepare_send_rescans_when_extra_questions_were_omitted_by_compaction() {
+        use hgl_ai_kit::{Clock as _, Draft, hub::memory::MemoryHub};
+        use serde_json::json;
+
+        let (bus, clock) = MemoryHub::scripted();
+        bus.unit("bridge", "bridge", true);
+        bus.grant("bridge", "evt.roles.>");
+        let bridge = bus.connect("bridge.host-a");
+        let owner = bus.connect("owner");
+        let hub = bus.connect("notifier");
+
+        let last_seq = publish_three_questions(&bridge).await;
 
         // Force ID truncation (`extra_questions > 0`) while retaining the first question.
         let now = clock.now();
@@ -2894,8 +2938,49 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn interrupted_reads_resume_without_settling() {
+    async fn interrupted_pruning_resumes_after_the_first_withdrawal() {
         use hgl_ai_kit::{About, Clock as _, Draft, hub::memory::MemoryHub};
+        use serde_json::json;
+
+        let (bus, clock) = MemoryHub::scripted();
+        bus.unit("bridge", "bridge", true);
+        bus.grant("bridge", "evt.roles.>");
+        let bridge = bus.connect("bridge.host-a");
+        let tick = publish_three_questions(&bridge).await;
+        let mut probe = LostReplyHub::new(std::sync::Arc::new(bus.connect("notifier")), None, None);
+        let queue = Queue::default();
+        let mut s = settings();
+        s.tuning.event_batch = 1;
+        let now = clock.now();
+        // Finish the prefix before injecting a failure in the suffix.
+        assemble_item(&probe, 0, tick, now, &s, &queue, SUMMARY_BYTES)
+            .await
+            .unwrap();
+        probe.reads.lock().unwrap().clear();
+        probe.interrupt_reads = true;
+        for id in ["q-00000001", "q-00000002"] {
+            let draft = Draft::new(QUESTION, json!({"type":"withdraw","reason":"obsolete"}))
+                .id(format!("withdraw-{id}"))
+                .about(About {
+                    ask: Some(id.into()),
+                    ..About::default()
+                })
+                .from_seat("seat-a", "implementor");
+            bridge.publish(draft).await.unwrap();
+        }
+        let attempt = || assemble_item(&probe, 0, tick, now, &s, &queue, SUMMARY_BYTES);
+        assert!(attempt().await.is_err());
+        assert_eq!(load(&probe).await.unwrap().0.through, 0);
+        let questions = attempt().await.unwrap().meta.summary.questions;
+        assert_eq!(probe.reads.lock().unwrap()[..], [tick, tick + 1, tick + 1]);
+        assert_eq!(questions.len(), 1);
+        assert_eq!(questions[0].id, "q-00000003");
+        assert_eq!(load(&probe).await.unwrap().0.through, 0);
+    }
+
+    #[tokio::test]
+    async fn interrupted_reads_resume_without_settling() {
+        use hgl_ai_kit::{Clock as _, Draft, hub::memory::MemoryHub};
         use serde_json::json;
         use std::sync::Arc;
         let (bus, clock) = MemoryHub::scripted();
@@ -2905,24 +2990,7 @@ mod tests {
 
         let hub: Arc<dyn Hub> = Arc::new(bus.connect("notifier"));
 
-        let mut last_seq = 0;
-        for (i, id) in [(1, "q-00000001"), (2, "q-00000002"), (3, "q-00000003")] {
-            let body = json!({
-                "type": "ask",
-                "title": format!("Question {i}"),
-                "priority": "p2",
-                "question": "Which?",
-            });
-            let about = About {
-                ask: Some(id.into()),
-                ..About::default()
-            };
-            let draft = Draft::new(QUESTION, body)
-                .id(format!("ask-{i}"))
-                .about(about)
-                .from_seat("seat-a", "implementor");
-            last_seq = bridge.publish(draft).await.unwrap().place.seq;
-        }
+        let last_seq = publish_three_questions(&bridge).await;
         let now = clock.now();
 
         let mut probe = LostReplyHub::new(hub, None, None);
@@ -2998,24 +3066,7 @@ mod tests {
         let owner = bus.connect("owner");
         let hub: Arc<dyn Hub> = Arc::new(bus.connect("notifier"));
 
-        let mut last_seq = 0;
-        for (i, id) in [(1, "q-00000001"), (2, "q-00000002"), (3, "q-00000003")] {
-            let body = json!({
-                "type": "ask",
-                "title": format!("Question {i}"),
-                "priority": "p2",
-                "question": "Which?",
-            });
-            let about = About {
-                ask: Some(id.into()),
-                ..About::default()
-            };
-            let draft = Draft::new(QUESTION, body)
-                .id(format!("ask-{i}"))
-                .about(about)
-                .from_seat("seat-a", "implementor");
-            last_seq = bridge.publish(draft).await.unwrap().place.seq;
-        }
+        let last_seq = publish_three_questions(&bridge).await;
         let now = clock.now();
         let prepared = assemble_item(
             hub.as_ref(),
