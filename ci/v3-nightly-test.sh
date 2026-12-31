@@ -3,9 +3,9 @@
 # repository root: sh ci/v3-nightly-test.sh
 set -eu
 root=$(pwd)
-# The nightly refuses a folder with other characters, which a task's TMPDIR may hold.
+# The nightly takes an absolute path of these characters; a task's TMPDIR may hold others.
 tmp=${TMPDIR:-/tmp}
-case $tmp in *[!A-Za-z0-9/._-]*) tmp=/tmp ;; esac
+case $tmp in [!/]* | *[!A-Za-z0-9/._-]*) tmp=/tmp ;; esac
 work=$(mktemp -d "$tmp/v3-nightly.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 export GATE_LOG="$work/calls" GATE="$work/gate" MEET="$work/meet"
