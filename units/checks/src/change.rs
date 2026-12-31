@@ -19,6 +19,7 @@ use serde_json::json;
 
 use crate::{
     batch::{self, Batch},
+    copies,
     diff::Diff,
     finding::{Finding, Report},
     options::Options,
@@ -184,6 +185,9 @@ pub fn check(input: &Input) -> Result<Report> {
             &diff,
         )?);
         report.extend(test_time::check(input.head.as_ref(), base.as_ref(), &diff)?);
+        report.extend(copies::check(input.head.as_ref(), base.as_ref(), &diff)?);
+        report.note(copies::SCOPE);
+        report.set("reads", json!({ "new-copy": ["rust"] }));
     }
     // A batch may cross areas where each member alone keeps the rule (hgl-ai#3075), and
     // each must keep it, also where the members' sum does. A request gives trees and no
@@ -249,6 +253,23 @@ pub fn check(input: &Input) -> Result<Report> {
         report.push(Finding::new("one-area", file, message));
     }
     Ok(report)
+}
+
+/// The findings of one rule on the change from `base` to `head`, for the tests of each rule.
+#[cfg(test)]
+pub(crate) fn found(
+    rule: &str,
+    base: crate::source::Mem,
+    head: crate::source::Mem,
+) -> Vec<Finding> {
+    let input = Input {
+        head: Box::new(head),
+        base: Some(Box::new(base)),
+        git: None,
+    };
+    let report = check(&input).unwrap();
+    let findings = report.findings().iter();
+    findings.filter(|f| f.rule == rule).cloned().collect()
 }
 
 #[cfg(test)]

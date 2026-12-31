@@ -1,0 +1,18 @@
+{
+  "env": {
+    "id": "req-move-0001",
+    "kind": "req.coordinator.move",
+    "v": 1,
+    "time": "20261231T100000Z",
+    "sender": "bridge.host-a",
+    "seat": "controller",
+    "role": "controller",
+    "until": "20261231T100100Z",
+    "reply": "_INBOX.bridge.move-0001"
+  },
+  "body": {
+    "account": "claude-b",
+    "model": "model-a",
+    "reason": "keep claude-a for the review of today"
+  }
+}

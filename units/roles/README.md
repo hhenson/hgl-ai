@@ -109,6 +109,7 @@ the host, or cannot be read, the host file's holds. `roles health` shows the hos
 | `record_bytes` | `24576` | 1024 to 1048576 | the bytes that `hgl-ai record` prints at most of a file |
 | `skill_bytes` | `4096` | 0 to 65536 | bytes for the skill index including its heading, zero disables it |
 | `record_answer` | `60s` | 5 s to 10 min | for the forge to give `hgl-ai record` its file |
+| `help_answer` | `10s` | 1 s to 60 s | for `hgl-ai help` to list the installed groups, and for each unit of `build`, `test` and `issues` to be started; a group without an answer counts as missing |
 | `ask_words` | `150` | 10 to 2000 | the words that a question to the owner (`hgl-ai ask`) has at most |
 | `merge_lost_lines` | `20` | 0 to 9223372036854775807 | unexpected main lines a merge can remove from one file at Ready |
 
@@ -615,9 +616,12 @@ The run has the turn in `HGL_AI_TURN_ID` and the repository in
 | 1 | refused, with the reason whole. It can say that the issue was made without its label |
 | 10 | no answer: the same command again is safe |
 
-The prompts of an implementor and a test writer name this, `hgl-ai issues find`,
-`hgl-ai issues show`, `hgl-ai build log` and `hgl-ai test log` where the run has a relay,
-and a debugger's names them always. A reviewer names
+The prompts of an implementor and a test writer name this where the run has a relay, and a
+debugger's always. They name `hgl-ai issues find`, `hgl-ai issues show`, `hgl-ai build log`
+and `hgl-ai test log` on the same terms, each only where its group is installed: `hgl-ai help
+--json`, asked once for each turn, lists it, and `hgl-ai GROUP --help` starts its unit's
+program. Every prompt keeps to that, and where it would name a command of a group that is
+missing, one line says so instead (#7236). A reviewer names
 follow-ups in the receipt. Of these its prompt has only `hgl-ai issues show`, to read
 an issue that a line names (#5160). It needs a bridge that sends `req.forge.find` as
 version 2 for every role (#5149).
@@ -1397,7 +1401,7 @@ payload:
 | --- | --- |
 | `git` | `git --version` runs with bounded stdout/stderr and reports a recognizable Git version |
 | `settings` | `[roles]` in the host file (or defaults when no default host file exists) parses cleanly and reports effective tuning values |
-| `tools` | `PATH` `hgl-ai` install root (and `HGL_AI_ROOT` when set) has valid `unit.toml` group registrations and executable `tree` and `cap` binaries |
+| `tools` | `PATH` `hgl-ai` install root (and `HGL_AI_ROOT` when set) has valid `unit.toml` group registrations and executable `tree` and `cap` binaries. Warns with the names of the groups `build`, `test` and `issues` that are missing |
 
 It exits `0` when no check fails, `1` when any check fails, and `2` on usage errors (unexpected
 arguments or `--request`).

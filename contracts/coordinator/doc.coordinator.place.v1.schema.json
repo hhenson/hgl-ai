@@ -1,0 +1,244 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "doc.coordinator.place.<seat>, the seat's name in the form of key-token.v1: where a standing role serves now, why and since when (hgl-ai#7215). Not from v2. Level: the task's. It belongs to the role, whatever model serves, and holds nothing of a session. It is there for a control seat that has a v3 row in doc.rules `seat`, and for no worker. Only the coordinator writes it, by revision, and it never writes the rule. The bridges read the place of the role's next turn here: a turn that runs ends where it started. With no document the role serves at the row's own account, model and effort. It holds all that evt.coordinator.place and note.place say of the last move, of the wait and of the end of a wait, and is written before them. `untold` names which of them may not be out yet. A write with something new to tell waits until it is gone. After a restart the coordinator looks up by their ids those that it names, and no others, and publishes what is missing. A move to a place with no room is one write with the move and `waits`, so no turn starts there in between.",
+  "type": "object",
+  "properties": {
+    "seat": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+      "description": "The control seat's name in doc.rules `seat`."
+    },
+    "role": {
+      "type": "string",
+      "pattern": "^[a-z][a-z-]{0,31}$",
+      "description": "The row's role. Open list: `controller`, `architect`, `designer`, `triage`, `screen`; a reader takes any other as \"other\"."
+    },
+    "number": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Rises by one with each move, and never falls. A bridge starts no turn of the role under a lower number than it has seen."
+    },
+    "place": {
+      "$ref": "./standing-place.v1.schema.json",
+      "description": "The place of the role's next turn, as the rules have it: the coordinator writes the copy again when they change its effort or its host (contracts/README.md, \"The places of a standing role\")."
+    },
+    "from": {
+      "$ref": "./standing-place.v1.schema.json",
+      "description": "The place before, as it was. Absent at the first."
+    },
+    "cause": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,31}$",
+      "description": "What made the last move, or the last write in place that took a pin or an ask. Open list: `start`, `margin`, `stop`, `spent`, `closed`, `back`, `pin`, `asked`, `rules`; a reader takes any other as \"other\". start: the row's own place, in the first document, with number 1. Leaving it is a move like any other. margin: a window of the place before came within `leave_pct` of its stop. stop: it reached the stop. spent: the vendor's limit was reached. closed: the account of the place before was signed out, held itself or by its host, reserved for another or over its limit of workers. back: an earlier place has room again. pin: the operator pinned it, also where the role was there already. A release changes neither this nor `reason` nor `request`, unless the role then moves. asked: the controller asked for it (req.coordinator.move), also where the role was there already. rules: the row no longer has the place before, or the account has another host now. A pin or an ask counts only for the write that took it, not while it only stands. A move that only follows the account to another host is always `rules`. Where several made one move, the first of this order counts: pin, asked, rules, spent, stop, closed, margin, back. A move that ends a wait is no exception: without a new pin, ask or change of the rules it says what the place before lacked. `back` is only from a place that has room."
+    },
+    "reason": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200,
+      "description": "One line for a person, such as the window with its figures. For the causes `pin` and `asked`: the asker's reason, cut to fit. No reader takes it apart."
+    },
+    "request": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,160}$",
+      "description": "For the causes `pin` and `asked`: the envelope id of the request."
+    },
+    "since": {
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+      "description": "When the coordinator wrote this place."
+    },
+    "rules": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "The revision of doc.rules that this was last decided by or copied from."
+    },
+    "pin": {
+      "$ref": "./standing-pin.v1.schema.json",
+      "description": "The operator's pin (override.coordinator.v3, `pin-seat`). While it stands the role stays at that account and model, also when the account's host changes, and waits where the place has no room. Absent: none. It ends by `release-seat`, or when the row no longer has the place. Taking it where the role is already sets `cause` to `pin`, with `reason` and `request`, under the same `number` and with no event."
+    },
+    "asked": {
+      "type": "object",
+      "description": "The controller's ask that keeps the role at this place (req.coordinator.move), whether it moved the role there or found it there. Taking it also sets `cause` to `asked`, with `reason` and `request`. It is a part of its own since a move that only follows the account to another host has the cause `rules` and keeps the ask. While it stands the role does not go back to an earlier place. Absent: none. It ends with the next move, unless that only follows the account to another host, and with a pin.",
+      "properties": {
+        "request": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,160}$",
+          "description": "The request's envelope id."
+        },
+        "at": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "When the coordinator took it."
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024,
+          "description": "The controller's reason, whole."
+        }
+      },
+      "required": [
+        "request",
+        "at",
+        "reason"
+      ]
+    },
+    "taken": {
+      "type": "array",
+      "description": "The overrides that were taken here and whose record (`doc.coordinator.override.<request>`) may not be stored yet, oldest first. The write that takes a pin or a release adds it. A later write drops an entry only once its record is there, so a pin or a release that comes in between loses nothing. An override whose id is here, asked again, changes nothing: the coordinator makes the same record from the entry and answers done. Absent: none.",
+      "items": {
+        "type": "object",
+        "properties": {
+          "request": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{1,160}$",
+            "description": "The override's envelope id."
+          },
+          "way": {
+            "enum": [
+              "pin-seat",
+              "release-seat"
+            ]
+          },
+          "at": {
+            "type": "string",
+            "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+            "description": "When the coordinator took it."
+          },
+          "before": {
+            "$ref": "./standing-pin.v1.schema.json",
+            "description": "The pin that it ended or replaced, as it was: the record's `before`. Absent: there was none."
+          }
+        },
+        "required": [
+          "request",
+          "way",
+          "at"
+        ],
+        "oneOf": [
+          {
+            "properties": {
+              "way": {
+                "const": "pin-seat"
+              }
+            }
+          },
+          {
+            "description": "A release always ends a pin.",
+            "properties": {
+              "way": {
+                "const": "release-seat"
+              }
+            },
+            "required": [
+              "before"
+            ]
+          }
+        ]
+      }
+    },
+    "wait": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "How many waits the role has had: the number of the one in `waits`, or of the last. Rises by one with each new wait, and never falls, also over a move. Absent: none yet. Required with `waited` too (reader check)."
+    },
+    "waits": {
+      "type": "object",
+      "description": "No place of the role has room, or the pinned one has none: no turn of it starts, whatever `untold` says. Absent: it serves.",
+      "properties": {
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "When the wait began. It stays while the wait lasts, also when `first` changes."
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "One line for a person: what each place lacks."
+        },
+        "first": {
+          "$ref": "./standing-first.v1.schema.json",
+          "description": "The place that has room first."
+        }
+      },
+      "required": [
+        "since",
+        "reason",
+        "first"
+      ]
+    },
+    "waited": {
+      "type": "object",
+      "description": "The last wait, where it ended without a move: what evt.coordinator.place says with `state` `room`. Kept until the next move or the next wait. Absent: none since then.",
+      "properties": {
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "When the wait began: its `waits.since`."
+        },
+        "ended": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "When it ended."
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "One line for a person: why there is room again. The event's `reason`."
+        }
+      },
+      "required": [
+        "since",
+        "ended",
+        "reason"
+      ]
+    },
+    "untold": {
+      "type": "array",
+      "description": "What this document says and the hub may not have yet, in the order in which it goes out: the event, then the note, which the controller's own seat does not get. moved: the last move. waits: the wait in `waits`. room: the end of the wait in `waited`. The write that makes one of them puts it here, and the coordinator takes it off once its event and note are out. A write with nothing new to tell leaves the list as it is: an effort, an ask or a pin in place, a release that moves nothing, a new `first`. It comes only while the list is absent too, so that what is still to go out is not changed. Absent: all is out, or there was nothing to tell, as at the first document. Then nothing is published again, however old it is, since the hub keeps an event and a note only for a time.",
+      "items": {
+        "enum": [
+          "moved",
+          "waits",
+          "room"
+        ]
+      }
+    }
+  },
+  "required": [
+    "seat",
+    "role",
+    "number",
+    "place",
+    "cause",
+    "reason",
+    "since",
+    "rules"
+  ],
+  "oneOf": [
+    {
+      "description": "It serves. `waited` may say how the last wait ended.",
+      "properties": {
+        "waits": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        }
+      }
+    },
+    {
+      "description": "It waits, and a wait before this one is kept no longer.",
+      "properties": {
+        "waited": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        }
+      },
+      "required": [
+        "waits",
+        "wait"
+      ]
+    }
+  ]
+}

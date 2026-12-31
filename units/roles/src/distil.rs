@@ -186,6 +186,7 @@ pub async fn turn(
     // As the bridge has it: a turn that prepares `none` runs no model.
     let (runs, base) = match &plan {
         Plan::Ask(_, rules) => {
+            crate::groups::read(env, j, control).await;
             let base = base::load(env, j, Ok(rules.clone()), &[], control).await;
             (session(j), base)
         }

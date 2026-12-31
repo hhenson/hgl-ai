@@ -98,7 +98,7 @@ pub struct Sync {
 }
 
 /// What hgl-ai#4343 added to a `[[release]]`. The rest of the entry is v2's.
-const ADDED: [&str; 11] = [
+const ADDED: [&str; 12] = [
     "repo",
     "cut",
     "note",
@@ -108,6 +108,7 @@ const ADDED: [&str; 11] = [
     "rehearsal",
     "github_release",
     "pypi",
+    "pypi_files",
     "platform",
     "package",
 ];
@@ -124,6 +125,7 @@ struct Added {
     rehearsal: Option<Rehearsal>,
     github_release: bool,
     pypi: Vec<String>,
+    pypi_files: Vec<String>,
     /// Read by the builder and by deploy; the schema has checked them.
     #[serde(rename = "platform")]
     _platform: Vec<toml::Value>,
@@ -143,6 +145,8 @@ pub struct Entry {
     pub rehearsal: Rehearsal,
     pub github_release: bool,
     pub pypi: Vec<String>,
+    /// The files that each of those packages has to have, as patterns with `{version}` and `*`.
+    pub pypi_files: Vec<String>,
     pub how: How,
 }
 
@@ -323,6 +327,7 @@ impl Entry {
             }),
             github_release: added.github_release,
             pypi: added.pypi,
+            pypi_files: added.pypi_files,
             how,
         };
         entry.check().with_context(|| entry.repo.clone())?;
@@ -380,6 +385,15 @@ impl Entry {
             self.pypi.iter().map(String::as_str),
             component,
             "PyPI packages",
+        )?;
+        ensure!(
+            self.pypi_files.is_empty() || !self.pypi.is_empty(),
+            "`pypi_files` is of the packages in `pypi`, and there are none"
+        );
+        unique(
+            self.pypi_files.iter().map(String::as_str),
+            |file| file.matches("{version}").count() == 1 && text(file),
+            "patterns of PyPI files",
         )
     }
 }
@@ -471,9 +485,25 @@ pub enum Target {
         /// GitHub Actions check run names required at the exact head before landing.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         checks: Vec<String>,
+        /// The platforms whose bottle the release page has to have, and those whose it may have.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        bottles: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        optional_bottles: Vec<String>,
         #[serde(default)]
         merge: bool,
     },
+}
+
+/// The extension of a checksum file.
+pub const SHA256: &str = "sha256";
+
+/// An archive of a release page. In the list its name has `{version}`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Archive {
+    pub name: String,
+    /// The extension of each file that has to be there beside it.
+    pub beside: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -646,6 +676,34 @@ impl Target {
         }
     }
 
+    /// The archives of a release page, one for each platform where the list has it so. A tap has
+    /// none.
+    pub fn archives(&self) -> Vec<Archive> {
+        let Self::GithubRelease {
+            assets,
+            companions,
+            targets,
+            ..
+        } = self
+        else {
+            return Vec::new();
+        };
+        let mut beside = vec![SHA256.to_owned()];
+        beside.extend(companions.iter().cloned());
+        let mut names = Vec::new();
+        for asset in assets {
+            match asset.contains("{target}") {
+                true => names.extend(targets.iter().map(|t| asset.replace("{target}", t))),
+                false => names.push(asset.clone()),
+            }
+        }
+        let archive = |name| Archive {
+            name,
+            beside: beside.clone(),
+        };
+        names.into_iter().map(archive).collect()
+    }
+
     fn validate(&self) -> Result<()> {
         match self {
             Self::GithubRelease {
@@ -689,9 +747,17 @@ impl Target {
                 checks,
                 template,
                 branch,
+                bottles,
+                optional_bottles,
                 ..
             } => {
                 ensure!(check_repo(repo), "invalid release repository name");
+                let plain = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_';
+                unique(
+                    bottles.iter().chain(optional_bottles).map(String::as_str),
+                    |on| !on.is_empty() && on.bytes().all(plain),
+                    "platforms of bottles",
+                )?;
                 unique(checks.iter().map(String::as_str), text, "tap checks")?;
                 ensure!(
                     template.as_deref().is_none_or(relative_path)

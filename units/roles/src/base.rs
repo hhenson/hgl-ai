@@ -179,6 +179,7 @@ fn kept(env: &Env, j: &Job) -> Value {
 
 /// The base of a turn that has not read the rules yet.
 pub async fn start(env: &Env, j: &Job, control: &mut Control<'_>) -> Base {
+    crate::groups::read(env, j, control).await;
     let rules = crate::lines::rules(control).await;
     load(env, j, rules.map_err(|e| e.to_string()), &[], control).await
 }

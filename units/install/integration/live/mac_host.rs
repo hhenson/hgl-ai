@@ -521,6 +521,7 @@ esac
         deploy.replace(&format!("manifests.{}", "a".repeat(40)), "manifests.bad"),
         format!("{deploy}\n[limits]\nprogram_mib=0\n"),
         format!("{deploy}\n[load]\nvolumes=[{{name='invalid volume',path='/v'}}]\n"),
+        format!("{deploy}\n[bridge.tuning]\nquiet_beats=0\n"),
     ] {
         assert!(!render(&plan, &bad).status.success());
     }
