@@ -186,6 +186,8 @@ pub fn check(input: &Input) -> Result<Report> {
         )?);
         report.extend(test_time::check(input.head.as_ref(), base.as_ref(), &diff)?);
         report.extend(copies::check(input.head.as_ref(), base.as_ref(), &diff)?);
+        report.note(copies::SCOPE);
+        report.set("reads", json!({ "new-copy": ["rust"] }));
     }
     // A batch may cross areas where each member alone keeps the rule (hgl-ai#3075), and
     // each must keep it, also where the members' sum does. A request gives trees and no

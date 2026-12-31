@@ -22,11 +22,16 @@ use crate::{
     source::Source,
     test_code::{test_code, test_directory},
 };
-use pieces::{MANY, Side, pieces};
+use pieces::{Side, pieces};
 
 const RULE: &str = "new-copy";
 /// The lines of the shortest run that is a copy.
 const RUN: usize = 10;
+/// The most places of one window in one file that are looked at for a report: a table may
+/// repeat a line thousands of times.
+const MANY: usize = 64;
+/// What a run says of its scope, also where it finds nothing.
+pub const SCOPE: &str = "new-copy reads Rust only: it says nothing of scripts (hgl-ai#7251)";
 
 type Window = [u32; RUN];
 

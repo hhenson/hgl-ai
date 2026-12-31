@@ -414,3 +414,63 @@ fn a_block_is_moved_as_often_as_it_goes() {
     let told = found(&[(A, &old)], &[(A, &old), (B, &blocks("new", 100))]);
     assert_eq!(told.len(), 100, "{told:?}");
 }
+
+#[test]
+fn a_whole_move_goes_before_its_parts() {
+    let apart = |lines: Range<usize>, name: &str| -> String {
+        let block = steps(lines);
+        (0..65).map(|n| format!("{block}{name}({n});\n")).collect()
+    };
+    let whole = steps(1..12);
+    let parts = [apart(1..11, "one"), apart(2..12, "two")].concat();
+    for old in [format!("{parts}{whole}"), format!("{whole}{parts}")] {
+        let base = [(A, whole.as_str()), (B, &old)];
+        assert_eq!(found(&base, &[(A, &whole), (C, &whole)]), []);
+        let twice = format!("{whole}between();\n{whole}");
+        let told = found(&base, &[(A, &whole), (C, &twice)]);
+        assert_eq!(told.len(), 1, "{told:?}");
+    }
+}
+
+#[test]
+fn pieces_are_the_longest_and_share_no_line() {
+    fn side(text: &[u32]) -> Side<'_> {
+        let open = vec![true; text.len() - RUN + 1];
+        Side { text, open }
+    }
+    let told = |left: &[u32], right: &[u32], one_text| -> Vec<(usize, usize, usize)> {
+        let pieces = pieces(side(left), side(right), one_text).into_iter();
+        pieces.map(|p| (p.left, p.right, p.lines)).collect()
+    };
+    let (block, other): (Vec<u32>, Vec<u32>) = ((1..31).collect(), (51..62).collect());
+    let left = [&block[..], &[99], &other].concat();
+    let right = [&other[..], &[98], &block[..12], &[97], &block].concat();
+    assert_eq!(told(&left, &right, false), [(0, 25, 30), (31, 0, 11)]);
+    let twice = [&block[..], &block].concat();
+    assert_eq!(told(&twice, &twice, true), [(0, 30, 30)]);
+    // One line over and over, in a time that does not grow with its square.
+    let same = vec![7; 50_000];
+    assert_eq!(told(&same, &same[..40_000], false)[0], (0, 0, 40_000));
+    assert_eq!(told(&same, &same, true), [(0, 25_000, 25_000)]);
+}
+
+#[test]
+fn a_run_that_passes_says_what_it_reads() {
+    let input = crate::source::Input {
+        head: Box::new(Mem::default()),
+        base: Some(Box::new(Mem::default())),
+        git: None,
+    };
+    let rules = [RULE.to_owned()];
+    let done = change::check(&input)
+        .unwrap()
+        .only(&rules)
+        .finish()
+        .unwrap();
+    assert!(
+        done.text.contains("new-copy reads Rust only"),
+        "{}",
+        done.text
+    );
+    assert_eq!(done.value["reads"]["new-copy"], serde_json::json!(["rust"]));
+}

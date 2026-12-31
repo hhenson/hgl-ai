@@ -254,7 +254,8 @@ whose `required-features` are not enabled by default — is excluded. Paused Tok
 
 `new-copy` (hgl-ai#7238, hgl-ai#5724): a change adds no run of 10 lines or more that stands
 elsewhere in the tree, or twice in the change. It reads Rust alone: a copy in a script or in
-another language is not told (hgl-ai#7251). Blank lines, comments, `use`
+another language is not told (hgl-ai#7251). Each run says so, also one that passes: a line of
+the text, and `"reads": {"new-copy": ["rust"]}` in the JSON. Blank lines, comments, `use`
 lines, attributes, lone brackets and spacing outside a string literal do not count. The
 finding names both places and the functions there. Not reported are
 
