@@ -1,8 +1,10 @@
 use crate::build::Summary;
+use crate::config::Failed;
 use crate::parse::xml;
+use crate::reason;
 use crate::redact::{redact_range, sensitive_ranges};
 use anyhow::Context;
-use hgl_ai_kit::failure_log::{self, CheckoutPaths};
+use hgl_ai_kit::failure_log::{self, CheckoutPaths, StepExcerpt};
 use hgl_ai_kit::redact::credentials;
 use serde_json::Value;
 use std::borrow::Cow;
@@ -12,7 +14,7 @@ use std::path::{Component, Path};
 
 pub const MAX: u64 = 64 << 10;
 // Redaction needs the complete source, including the start of a multiline match.
-const MAX_REDACTION_LINE: u64 = 4 << 20;
+pub(crate) const MAX_REDACTION_LINE: u64 = 4 << 20;
 pub(crate) const CHECKOUT_FILE: &str = "checkout-path";
 pub(crate) const MAX_STATUS: u64 = 4 << 20;
 
@@ -114,7 +116,13 @@ fn open_attempt(dir: &Path, id: &str) -> anyhow::Result<LogDir> {
 }
 
 /// Add excerpts from this attempt's final log inventory to the outgoing note.
-pub(crate) fn attach_failure_logs(path: &Path, id: &str, host: &str, body: &mut Value) {
+pub(crate) fn attach_failure_logs(
+    path: &Path,
+    id: &str,
+    host: &str,
+    limits: &Failed,
+    body: &mut Value,
+) {
     let Ok(dir) = open_attempt(path, id) else {
         return;
     };
@@ -141,21 +149,103 @@ pub(crate) fn attach_failure_logs(path: &Path, id: &str, host: &str, body: &mut 
     let checkout = checkout.map(|path| crate::exec::step_path(Path::new(path)));
     let checkout = checkout.as_deref();
     let paths = checkout.and_then(CheckoutPaths::new);
-    failure_log::attach(body, checkout, |step| {
+    let rows = match summary.tests.failures.is_empty() {
+        true => body.clone(),
+        false => Value::Null,
+    };
+    failure_log::attach_with_priority(body, checkout, |step| {
         if !summary.steps.iter().any(|row| {
             row.name == step && row.status == crate::build::StepStatus::Fail && row.log.is_some()
         }) {
             return None;
         }
-        read_in(
-            &dir,
-            &summary,
-            Some(step),
-            None,
-            LogView::Excerpt(paths.as_ref()),
-        )
-        .ok()
+        let view = LogView::Excerpt(paths.as_ref());
+        let tail = read_in(&dir, &summary, Some(step), None, view).ok()?;
+        let priority = reasons(&dir, &summary, &rows, step, limits, paths.as_ref());
+        Some(StepExcerpt {
+            priority: priority.into_iter().collect(),
+            tail,
+        })
     });
+}
+
+/// Why the tests of a failed step failed, from its own log and its reports, in at most the
+/// lines that one test has for it. A step without a named test is searched whole, and so is
+/// one whose reports alone name tests and give no reason.
+fn reasons(
+    dir: &LogDir,
+    summary: &Summary,
+    body: &Value,
+    step: &str,
+    limits: &Failed,
+    checkout: Option<&CheckoutPaths<'_>>,
+) -> Option<String> {
+    let mut files: Vec<(Option<String>, Vec<Range<u64>>)> = Vec::new();
+    let mut add = |source: Option<String>, part| match files.iter_mut().find(|f| f.0 == source) {
+        Some((_, parts)) => parts.push(part),
+        None => files.push((source, vec![part])),
+    };
+    for f in summary.tests.failures.iter().filter(|f| f.step == step) {
+        add(f.source.clone(), f.start..f.end);
+    }
+    if summary.tests.failures.is_empty() {
+        // A status that is too large to read has its failures in the result alone.
+        let rows = body["tests"]["failures"].as_array().into_iter().flatten();
+        for f in rows.filter(|f| f["step"] == step) {
+            if let (Some(start), Some(end)) = (f["start"].as_u64(), f["end"].as_u64()) {
+                add(f["source"].as_str().map(str::to_owned), start..end);
+            }
+        }
+    }
+    let whole = || (None, std::iter::once(0..u64::MAX).collect());
+    let reports = files.iter().all(|(source, _)| source.is_some());
+    if files.is_empty() {
+        files.push(whole());
+    }
+    let read = |files: &[(Option<String>, Vec<Range<u64>>)]| {
+        let open = |file: usize| open_output(dir, summary, step, files[file].0.as_deref());
+        let mut pool = reason::Pool::new(limits);
+        for (n, (source, parts)) in files.iter().enumerate() {
+            if pool.full() {
+                break;
+            }
+            // A report that is gone or not named by the run leaves the others.
+            let Some(file) = open(n) else { continue };
+            for part in parts {
+                let _ = (&file)
+                    .seek(SeekFrom::Start(part.start))
+                    .and_then(|_| pool.read(n, &file, part.clone(), source.is_some()));
+            }
+        }
+        let mut lines = Vec::new();
+        for (n, wanted) in pool.wanted(files.len()).into_iter().enumerate() {
+            if !wanted.is_empty()
+                && let Some(file) = open(n)
+                && let Ok(shown) =
+                    reason::show(file, &wanted, checkout, limits.failed_line_bytes as usize)
+            {
+                lines.extend(shown.concat());
+            }
+        }
+        (!lines.is_empty()).then(|| lines.join("\n"))
+    };
+    read(&files).or_else(|| reports.then(|| read(&[whole()])).flatten())
+}
+
+/// The log of a step, or one of its reports, by the checks of [`read_in`].
+fn open_output(
+    dir: &LogDir,
+    summary: &Summary,
+    step: &str,
+    source: Option<&str>,
+) -> Option<std::fs::File> {
+    let name = source.unwrap_or(step);
+    let opened = open_named(dir, summary, name).or_else(|e| {
+        // A large inventory gives each report on request alone.
+        let asked = source.and_then(|source| read_status(dir, Some(source)).ok()?);
+        asked.map_or(Err(e), |summary| open_named(dir, &summary, name))
+    });
+    opened.ok().map(|(file, _)| file)
 }
 
 /// A file that the run has by its records is not there, as while its output is removed.
@@ -262,6 +352,43 @@ fn read_in(
                 .name
         }
     };
+    let (mut f, len) = open_named(dir, summary, step)?;
+    let range = byte_range(bytes, len)?;
+    let redaction = match view {
+        LogView::Raw => None,
+        LogView::Shared => Some((None, Keep::Head)),
+        LogView::Excerpt(checkout) => Some((checkout, Keep::Tail)),
+    };
+    if let Some((checkout, keep)) = redaction {
+        let input = f.take(len);
+        let mut data = Vec::new();
+        read_redacted_ranges(
+            input,
+            &[Span {
+                range,
+                most: MAX as usize,
+                xml: false,
+            }],
+            checkout,
+            keep,
+            |_, part| {
+                data = part;
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        return Ok(data);
+    }
+    f.seek(SeekFrom::Start(range.start))
+        .map_err(|e| e.to_string())?;
+    let mut data = Vec::new();
+    f.take(range.end - range.start)
+        .read_to_end(&mut data)
+        .map_err(|e| e.to_string())?;
+    Ok(data)
+}
+
+/// The log of a step or a report that the summary names, and its length now.
+fn open_named(dir: &LogDir, summary: &Summary, step: &str) -> Result<(std::fs::File, u64), Unread> {
     let step = if step.starts_with(REFERENCE) {
         summary
             .steps
@@ -322,7 +449,7 @@ fn read_in(
     if !path.components().all(|c| matches!(c, Component::Normal(_))) {
         return Err("invalid log path".into());
     }
-    let mut f = open_file(dir, path).map_err(|e| Unread {
+    let f = open_file(dir, path).map_err(|e| Unread {
         gone: e.kind() == io::ErrorKind::NotFound,
         why: e.to_string(),
     })?;
@@ -330,51 +457,71 @@ fn read_in(
     if !metadata.is_file() {
         return Err("log is not a regular file".into());
     }
-    let len = metadata.len();
-    let range = byte_range(bytes, len)?;
-    let redaction = match view {
-        LogView::Raw => None,
-        LogView::Shared => Some((None, false)),
-        LogView::Excerpt(checkout) => Some((checkout, true)),
-    };
-    if let Some((checkout, keep_tail)) = redaction {
-        let mut one = read_redacted_ranges(f.take(len), &[range], checkout, keep_tail)
-            .map_err(|e| e.to_string())?;
-        return Ok(one.swap_remove(0));
+    Ok((f, metadata.len()))
+}
+
+/// What stays of a range that is longer than a reader takes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Keep {
+    /// Its first bytes.
+    Head,
+    /// Its last bytes.
+    Tail,
+    /// The first bytes of each of its lines.
+    Lines,
+}
+
+/// A part of an input to mask.
+pub(crate) struct Span {
+    pub range: Range<u64>,
+    /// The most masked bytes to keep of it, or of each of its lines.
+    pub most: usize,
+    /// Whether the reader decodes its entities. Otherwise they are text.
+    pub xml: bool,
+}
+
+/// Several parts of one input, in one pass, sorted by their starts. `done` takes each as
+/// soon as it is read.
+pub(crate) fn redacted_lines(
+    input: impl Read,
+    parts: &[Span],
+    checkout: Option<&CheckoutPaths<'_>>,
+    done: impl FnMut(usize, Vec<u8>),
+) -> io::Result<()> {
+    read_redacted_ranges(input, parts, checkout, Keep::Lines, done)
+}
+
+/// A line as text with the same offsets, also where a compiler emits a non-UTF-8 diagnostic.
+pub(crate) fn utf8(line: &mut [u8]) -> &str {
+    let mut at = 0;
+    while let Err(e) = std::str::from_utf8(&line[at..]) {
+        at += e.valid_up_to();
+        let count = e.error_len().unwrap_or(line.len() - at);
+        line[at..at + count].fill(b'?');
+        at += count;
     }
-    f.seek(SeekFrom::Start(range.start))
-        .map_err(|e| e.to_string())?;
-    let mut data = Vec::new();
-    f.take(range.end - range.start)
-        .read_to_end(&mut data)
-        .map_err(|e| e.to_string())?;
-    Ok(data)
+    std::str::from_utf8(line).unwrap()
 }
 
 // Snapshot length bounds a live read. A private-key block can start far
 // before the requested bytes. Track it while streaming complete lines.
 // A line too large to inspect safely is masked, even across buffers.
-/// Several ranges of one input, in one pass. Each gives at most [`MAX`] bytes.
-pub(crate) fn redacted_ranges(input: impl Read, ranges: &[Range<u64>]) -> io::Result<Vec<Vec<u8>>> {
-    read_redacted_ranges(input, ranges, None, false)
-}
-
 fn read_redacted_ranges(
     input: impl Read,
-    ranges: &[Range<u64>],
+    parts: &[Span],
     checkout: Option<&CheckoutPaths<'_>>,
-    keep_tail: bool,
-) -> io::Result<Vec<Vec<u8>>> {
+    keep: Keep,
+    mut done: impl FnMut(usize, Vec<u8>),
+) -> io::Result<()> {
     let mut reader = BufReader::new(input);
     let mut offset = 0u64;
-    let mut outputs = vec![Vec::new(); ranges.len()];
+    let mut outputs: Vec<Option<Vec<u8>>> = vec![Some(Vec::new()); parts.len()];
+    // Each part before this one is done.
+    let mut next = 0;
     let mut line = Vec::new();
     let mut private = false;
     let mut long = false;
-    let open = |range: &Range<u64>, output: &Vec<u8>, offset: u64| {
-        offset < range.end && (keep_tail || output.len() < MAX as usize)
-    };
-    while std::iter::zip(ranges, &outputs).any(|(r, o)| open(r, o, offset)) {
+    while next < parts.len() {
         line.clear();
         let n = (&mut reader)
             .take(MAX_REDACTION_LINE)
@@ -383,16 +530,9 @@ fn read_redacted_ranges(
             break;
         }
         let end = offset + n as u64;
-        let continued = n as u64 == MAX_REDACTION_LINE && !line.ends_with(b"\n");
-        // Preserve byte offsets when a compiler emits a non-UTF-8 diagnostic.
-        let mut at = 0;
-        while let Err(e) = std::str::from_utf8(&line[at..]) {
-            at += e.valid_up_to();
-            let count = e.error_len().unwrap_or(line.len() - at);
-            line[at..at + count].fill(b'?');
-            at += count;
-        }
-        let text = std::str::from_utf8(&line).unwrap();
+        let ends_line = line.ends_with(b"\n");
+        let continued = n as u64 == MAX_REDACTION_LINE && !ends_line;
+        let text = utf8(&mut line);
         let decoded = xml::unescape(text);
         let upper = decoded.to_ascii_uppercase();
         let began = upper.rfind("-----BEGIN ");
@@ -410,17 +550,29 @@ fn read_redacted_ranges(
                 private = false;
             }
         }
-        for (range, output) in std::iter::zip(ranges, &mut outputs) {
+        for (i, Span { range, most, xml }) in parts.iter().enumerate().skip(next) {
+            if range.start >= end {
+                break;
+            }
+            let Some(output) = &mut outputs[i] else {
+                continue;
+            };
             let start = (range.start.saturating_sub(offset) as usize).min(n);
             let stop = range.end.min(end).saturating_sub(offset) as usize;
-            if start >= stop || !open(range, output, offset) {
+            if start >= stop {
+                if range.end <= end {
+                    done(i, std::mem::take(output));
+                    outputs[i] = None;
+                }
                 continue;
             }
+            let line_end = stop == n && ends_line;
+            let before = output.len();
             if long || continued || was_private {
                 if !output.ends_with(b"[redacted]") {
                     output.extend_from_slice(b"[redacted]");
                 }
-                if !private && line[stop - 1] == b'\n' {
+                if !private && line_end {
                     output.push(b'\n');
                 }
             } else if let Some(relative) = checkout.and_then(|paths| {
@@ -431,15 +583,20 @@ fn read_redacted_ranges(
                 }
             }) {
                 // Both original views must pass credential masking before changing offsets.
-                if start == 0
-                    && stop == n
-                    && credentials(text) == text
-                    && credentials(&decoded) == decoded.as_ref()
-                {
+                let clean = credentials(text) == text && credentials(&decoded) == decoded.as_ref();
+                if let Some(paths) = checkout.filter(|_| clean && keep == Keep::Lines) {
+                    // A line, or one text of a report's line: it cuts no path.
+                    let part = text[start..stop].trim_end_matches('\n');
+                    let part = relative_part(paths, part, *xml);
+                    output.extend(redacted_excerpt(&part, 0..part.len()));
+                    if line_end {
+                        output.push(b'\n');
+                    }
+                } else if clean && start == 0 && stop == n {
                     output.extend(redacted_excerpt(&relative, 0..relative.len()));
                 } else {
                     output.extend_from_slice(b"[redacted]");
-                    if line[stop - 1] == b'\n' {
+                    if line_end {
                         output.push(b'\n');
                     }
                 }
@@ -447,22 +604,76 @@ fn read_redacted_ranges(
                 output.extend(redacted_excerpt(text, start..stop));
             }
             // Compact in batches so expansion cannot crowd out the end of the log.
-            if keep_tail && output.len() > 2 * MAX as usize {
-                retain_tail(output);
+            match keep {
+                Keep::Tail if output.len() > 2 * most => retain_tail(output),
+                Keep::Lines => shorten_line(output, before, *most),
+                _ => {}
             }
+            if range.end <= end || keep == Keep::Head && output.len() >= *most {
+                done(i, kept(std::mem::take(output), *most, keep));
+                outputs[i] = None;
+            }
+        }
+        while outputs.get(next).is_some_and(Option::is_none) {
+            next += 1;
         }
         long = continued;
         offset = end;
     }
-    for output in &mut outputs {
-        if keep_tail {
-            retain_tail(output);
-        } else {
-            output.truncate(MAX as usize);
+    for (i, output) in outputs.into_iter().enumerate() {
+        if let Some(output) = output {
+            done(i, kept(output, parts[i].most, keep));
         }
     }
-    Ok(outputs)
+    Ok(())
 }
+
+/// A text with the paths of the checkout made relative, and its entities still as entities
+/// if it is XML. One that is not keeps its text, and is masked if only decoding shows a path.
+fn relative_part(paths: &CheckoutPaths<'_>, part: &str, xml: bool) -> String {
+    let decoded = xml::unescape(part);
+    if xml && let Some(relative) = paths.repository_line(&decoded) {
+        return relative
+            .replace('&', "&amp;")
+            .replace('\n', "&#10;")
+            .replace('\r', "&#13;");
+    }
+    let relative = paths.repository_line(part);
+    let relative = relative.unwrap_or_else(|| part.to_owned());
+    match paths.repository_line(&xml::unescape(&relative)) {
+        Some(_) => "[redacted]".into(),
+        None => relative,
+    }
+}
+
+fn kept(mut output: Vec<u8>, most: usize, keep: Keep) -> Vec<u8> {
+    match keep {
+        Keep::Head => output.truncate(most),
+        Keep::Tail => retain_tail(&mut output),
+        Keep::Lines => {}
+    }
+    output
+}
+
+/// Keep the first `most` bytes of the line that starts at `start`, and its line break.
+fn shorten_line(output: &mut Vec<u8>, start: usize, most: usize) {
+    if output.len() - start <= most {
+        return;
+    }
+    let ended = output.ends_with(b"\n");
+    let mut end = start + most;
+    while output[end] & 0xc0 == 0x80 {
+        end -= 1;
+    }
+    // The rest of a long log must not stay allocated.
+    output.truncate(end);
+    output.shrink_to_fit();
+    output.extend_from_slice("…".as_bytes());
+    if ended {
+        output.push(b'\n');
+    }
+}
+
 fn retain_tail(output: &mut Vec<u8>) {
     let mut start = output.len().saturating_sub(MAX as usize);
     while output.get(start).is_some_and(|byte| byte & 0xc0 == 0x80) {
@@ -699,12 +910,173 @@ mod tests {
             std::fs::write(dir.join("suite.log"), format!("{diagnostic}\n{sibling}\n")).unwrap();
             let mut body = serde_json::to_value(&s).unwrap();
             body["errors"] = serde_json::json!([{"step": "suite", "message": diagnostic}]);
-            attach_failure_logs(&dir, "id", "host", &mut body);
+            attach_failure_logs(&dir, "id", "host", &Failed::default(), &mut body);
             assert_eq!(
                 body["failure_logs"][0]["text"],
                 "Diff in suite.rs:17:\nDiff in suite.rs:17:\n[redacted]\n"
             );
         }
+    }
+
+    /// hgl-ai#7234
+    #[test]
+    fn an_excerpt_starts_with_the_reasons_of_its_step() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().canonicalize().unwrap().join("id");
+        std::fs::create_dir(&dir).unwrap();
+        let pack = dir.join("work/artifacts/pack");
+        let error = format!("{}: error: token=hunter2", pack.join("a.cpp:3:5").display());
+        let place = format!("{}: error: no x", pack.join("b.cpp:3:5").display());
+        let head = format!("{place}\n\n{error}\n\n");
+        let log = format!("{head}{}the end\n", "warning: unused\n".repeat(9000));
+        std::fs::write(dir.join("suite.log"), &log).unwrap();
+        // One step names no test, and of the other the failed test is not at the error.
+        for (named, want) in [
+            (false, "b.cpp:3:5: error: no x\n[redacted]\n"),
+            (true, "why\n"),
+        ] {
+            let mut s = summary();
+            s.status = crate::build::BuildStatus::Fail;
+            let mut row = StepSummary::new("suite", StepStatus::Fail);
+            row.log = Some("suite.log".into());
+            s.steps.push(row);
+            if named {
+                s.tests.failures.push(crate::build::TestFailure {
+                    step: "suite".into(),
+                    name: "t".into(),
+                    message: "why".into(),
+                    start: head.len() as u64,
+                    end: log.len() as u64,
+                    source: None,
+                });
+            }
+            crate::store::write_final(&dir, &s).unwrap();
+            let mut body = serde_json::to_value(&s).unwrap();
+            attach_failure_logs(&dir, "id", "host", &Failed::default(), &mut body);
+            let text = body["failure_logs"][0]["text"].as_str().unwrap();
+            assert!(text.starts_with(want), "{}", &text[..200]);
+            assert_eq!(text.contains("no x"), !named);
+            assert!(text.ends_with("the end\n") && !text.contains("hunter2"));
+        }
+    }
+
+    /// hgl-ai#7234: also where the status is too large to hold the failures.
+    #[test]
+    fn an_excerpt_has_the_reasons_of_a_report() {
+        for (names, reason, want) in [
+            (1, "panicked", "thread 'a' panicked at a.rs:1:1:\nwhy "),
+            (40_000, "panicked", "thread 'a' panicked at a.rs:1:1:\nwhy "),
+            // A report that is gone leaves the step's log.
+            (1, "gone", "error: of the log\n"),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path().canonicalize().unwrap().join("id");
+            let report = "artifacts/suite/result.xml";
+            std::fs::create_dir_all(dir.join("artifacts/suite")).unwrap();
+            let head = "<testcase name=\"b\"/>\n";
+            let text = format!(
+                "{head}<testcase name=\"a\">\n<failure>thread 'a' panicked at a.rs:1:1:\nwhy token=hunter2\n</failure></testcase>"
+            );
+            if reason != "gone" {
+                std::fs::write(dir.join(report), &text).unwrap();
+            }
+            let log = format!("error: of the log\n\n{}", "passed\n".repeat(9000));
+            std::fs::write(dir.join("suite.log"), log).unwrap();
+            let mut s = summary();
+            s.status = crate::build::BuildStatus::Fail;
+            let mut row = StepSummary::new("suite", StepStatus::Fail);
+            row.log = Some("suite.log".into());
+            let other = |n| format!("artifacts/suite/{n:0100}.xml");
+            row.artifacts = (1..names).map(other).collect();
+            row.artifacts.push(report.into());
+            s.steps.push(row);
+            s.tests.failures.push(crate::build::TestFailure {
+                step: "suite".into(),
+                name: "a".into(),
+                message: "clipped".into(),
+                start: head.len() as u64,
+                end: text.len() as u64,
+                source: Some(report.into()),
+            });
+            crate::store::write_final(&dir, &s).unwrap();
+            assert_eq!(names > 1, dir.join(crate::store::LOG_INDEX).exists());
+            let mut body = serde_json::to_value(crate::summary::bounded(&s)).unwrap();
+            attach_failure_logs(&dir, "id", "host", &Failed::default(), &mut body);
+            let text = body["failure_logs"][0]["text"].as_str().unwrap();
+            assert!(text.contains(want), "{}", &text[..200]);
+            assert!(text.find(want) < text.find("clipped"));
+            assert!(!text.contains("hunter2"));
+        }
+    }
+
+    /// hgl-ai#7234: the path of a report's text is made relative, and no other shown.
+    #[cfg(unix)]
+    #[test]
+    fn a_text_of_a_reports_line_keeps_its_relative_path() {
+        let checkout = ["/", "home", "/fixture/checkout"].concat();
+        let paths = CheckoutPaths::new(&checkout).unwrap();
+        let text = format!("{checkout}/a.cpp:3: no x");
+        let line = format!("<failure file=\"{checkout}/b.cpp\" message=\"{text}\"/>\n");
+        let read = |line: &str, text: &str, xml| {
+            let start = line.find(text).unwrap() as u64;
+            let range = start..start + text.len() as u64;
+            let wanted = [reason::Wanted::Lines { range, xml }];
+            let shown = reason::show(line.as_bytes(), &wanted, Some(&paths), 300).unwrap();
+            shown.concat().join("|")
+        };
+        let of = |line: &str, text: &str| read(line, text, true);
+        assert_eq!(of(&line, &text), "a.cpp:3: no x");
+        let secret = line.replace("no x", "password=hunter2");
+        let text = text.replace("no x", "password=hunter2");
+        assert_eq!(of(&secret, &text), "[redacted]");
+        // Entities are decoded once in XML, and are text in a `CDATA` section and in a log.
+        let text = format!("{checkout}/a.cpp:3: &lt; &amp;lt;&#10;b");
+        let line = format!("<failure><![CDATA[{text}]]></failure>\n");
+        assert_eq!(read(&line, &text, true), "a.cpp:3: < &lt; b");
+        let raw = "a.cpp:3: &lt; &amp;lt;&#10;b";
+        assert_eq!(read(&line, &text, false), raw);
+        let whole = format!("{text}\n");
+        assert_eq!(read(&whole, &whole, false), raw);
+        // A path that only decoding shows.
+        let hidden = text.replace('/', "&#47;");
+        let line = line.replace(&text, &hidden);
+        assert_eq!(read(&line, &hidden, true), "a.cpp:3: < &lt; b");
+        assert_eq!(read(&line, &hidden, false), "[redacted]");
+    }
+
+    /// hgl-ai#7234: so that what takes it holds no more than it needs.
+    #[test]
+    fn a_part_is_given_away_before_the_next_one_is_read() {
+        struct Counted<'a>(&'a [u8], &'a std::cell::Cell<usize>);
+        impl Read for Counted<'_> {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                let n = self.0.read(out)?;
+                self.1.set(self.1.get() + n);
+                Ok(n)
+            }
+        }
+        let line = format!("{}\n", "x".repeat(100 << 10));
+        let log = line.repeat(5);
+        let part = |range, most| Span {
+            range,
+            most,
+            xml: false,
+        };
+        let of = |n: usize| {
+            let start = (n * line.len()) as u64;
+            part(start..start + line.len() as u64, usize::MAX)
+        };
+        // The second part starts in the first one and goes on after it.
+        let all = 0..2 * line.len() as u64;
+        let parts = [of(0), part(all, 10), of(3)];
+        let read = std::cell::Cell::new(0);
+        let mut seen = Vec::new();
+        redacted_lines(Counted(log.as_bytes(), &read), &parts, None, |n, masked| {
+            seen.push((n, masked.len(), read.get().div_ceil(line.len())));
+        })
+        .unwrap();
+        let long = line.len();
+        assert_eq!(seen, [(0, long, 2), (1, 2 * 14, 3), (2, long, 5)]);
     }
 
     #[test]

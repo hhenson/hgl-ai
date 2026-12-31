@@ -1483,3 +1483,438 @@ async fn an_end_whose_landing_left_evt_with_no_artifacts_on_record_is_left() {
         assert!(row["left"].is_string() && row["done"].is_null(), "{row}");
     }
 }
+
+/// State's document of the task, closed or open.
+async fn state_says(site: &Ended, issue: u64, closed: bool) {
+    let mut task = json!({"repo":"demo","issue":issue,"folded":{"place":1,"id":"e"}});
+    if closed {
+        task["closed_at"] = "2026-12-28T10:00:00Z".into();
+    }
+    let name = format!("doc.state.task.demo.{issue}");
+    let state = site.memory.connect("state");
+    owner::replace(&state, &name, task).await.unwrap();
+}
+
+/// Tree's row of a place of 1 MiB below `root`.
+fn standing(root: &std::path::Path, issue: u64) -> Value {
+    let dir = root.join(format!("demo-{issue}"));
+    std::fs::create_dir_all(dir.join("build")).unwrap();
+    std::fs::write(dir.join("build/out"), vec![1; 1 << 20]).unwrap();
+    json!({"key":format!("host-a=demo={issue}"),"kind":"task","host":"host-a","path":dir,
+        "task":{"repo":"demo","issue":issue},"created_at":"20261228T090000Z","life":0})
+}
+
+async fn left_doc(site: &Ended) -> Value {
+    site.worker.look_at_left(site.h.as_ref()).await.unwrap();
+    let name = format!("{}host-a", left::LEFT);
+    site.h.doc_get(&name).await.unwrap().unwrap().value
+}
+
+/// hgl-ai#7349: a left place is told with its size and reason until the operator's override
+/// removes it. That one saves what is not on the forge.
+#[tokio::test(start_paused = true)]
+async fn a_left_place_is_told_with_its_reason_and_size_until_it_is_removed() {
+    let site = Ended::again().await;
+    let places = tempfile::tempdir().unwrap();
+    let row = standing(places.path(), 12);
+    site.script.tree.lock().unwrap().list = Some(json!([row]));
+    assert!(site.worker.left_check().is_none());
+    site.build(FIRST, "pass", None, None).await;
+    let end = site.end("closed", 50).await;
+    site.handle(&end).await;
+
+    let told = left_doc(&site).await;
+    assert_eq!(
+        (&told["count"], &told["unmeasured"]),
+        (&json!(1), &json!(0))
+    );
+    let place = &told["places"][0];
+    assert_eq!(place["place"], TASK);
+    assert_eq!(place["reason"], site.row().await["left"]);
+    assert!(place["size_bytes"].as_u64().unwrap() >= 1 << 20, "{place}");
+    assert_eq!(told["size_bytes"], place["size_bytes"]);
+    assert_eq!(told["oldest"], place["since"]);
+    let check = site.worker.left_check().unwrap();
+    assert_eq!(check.level, hgl_ai_kit::Level::Warn);
+    assert!(check.fix.unwrap().contains("tree-remove --left host-a"));
+
+    // A size counts for `waits.left_measure`. What cannot be read then has none.
+    std::fs::remove_dir_all(places.path().join("demo-12")).unwrap();
+    assert_eq!(left_doc(&site).await["size_bytes"], told["size_bytes"]);
+    site.clock.advance(chrono::Duration::hours(6));
+    let again = left_doc(&site).await;
+    assert_eq!(again["unmeasured"], 1);
+    assert!(again["places"][0]["size_bytes"].is_null());
+    // The task is open again: its place is not left.
+    state_says(&site, 12, false).await;
+    assert_eq!(left_doc(&site).await["count"], 0);
+    state_says(&site, 12, true).await;
+    assert_eq!(left_doc(&site).await["count"], 1);
+
+    let (ask, ov) = salvage_request(&site);
+    let unpushed = |set: Option<bool>| {
+        let mut tree = site.script.tree.lock().unwrap();
+        let place = tree.place.as_mut().unwrap();
+        place.unpushed = set.unwrap_or(place.unpushed);
+        place.unpushed
+    };
+    unpushed(Some(true));
+    site.worker.way(site.h.clone(), &ask, &ov).await.unwrap();
+    let removed = site.script.tree.lock().unwrap().removed.clone();
+    assert_eq!(removed, [format!("{TASK} --salvage --id ask --life 7")]);
+    assert!(!unpushed(None));
+    site.script.tree.lock().unwrap().list = Some(json!([]));
+    assert_eq!(left_doc(&site).await["count"], 0);
+    assert_eq!(
+        site.worker.left_check().unwrap().level,
+        hgl_ai_kit::Level::Ok
+    );
+}
+
+/// The places from before the ends were proven by an opening have no `left` on record. State
+/// tells that their tasks are closed, which removes nothing by itself.
+#[tokio::test(start_paused = true)]
+async fn a_finished_place_that_no_end_is_on_record_for_is_told_too() {
+    let site = Ended::new().await;
+    let places = tempfile::tempdir().unwrap();
+    // 12: no end. 13: done, and it stands. 14: open. 15: a removal is owed. 16: no build here.
+    // 17: left, and a new build has not ended. 18: State has no such task. 19: unpushed work.
+    // 20: left, and State has no such task.
+    let issues = 12..=20;
+    let mut rows: Vec<_> = issues.map(|n| standing(places.path(), n)).collect();
+    rows[0]["user"] = json!({"kind":"build","build":SECOND});
+    let mut gate = standing(places.path(), 12);
+    gate["key"] = "host-a=demo=12=gate".into();
+    gate["path"] = places.path().join("none").to_str().unwrap().into();
+    rows.push(gate);
+    let pool = crate::lane::FIRST_POOL_TREE;
+    rows.push(standing(places.path(), pool));
+    rows.push(json!({"key":"host-a=demo","kind":"main","host":"host-a","repo":"demo"}));
+    site.script.tree.lock().unwrap().list = Some(rows.into());
+    for n in [12, 13, 14, 15, 17, 18, 19, 20, pool] {
+        let id = format!("20261218-163500-{:06x}", n % 1000);
+        let status = if n == 17 { "running" } else { "pass" };
+        site.build(&id, status, None, None).await;
+        site.change(&id, |r| r["issue"] = n.into()).await;
+    }
+    for n in 12..=19 {
+        if n != 18 {
+            state_says(&site, n, n != 14).await;
+        }
+    }
+    for (n, fields) in [
+        (13, json!({"done":true})),
+        (15, json!({})),
+        (17, json!({"left":"nothing proves it"})),
+        (20, json!({"left":"nothing proves it"})),
+        (19, json!({"waiting_for_salvage":true})),
+    ] {
+        let mut row = ended_with(site.h.as_ref(), 50, json!([])).await;
+        row["repo"] = "demo".into();
+        row["issue"] = n.into();
+        for (k, v) in fields.as_object().unwrap() {
+            row[k] = v.clone();
+        }
+        let name = landing::landing(site.h.as_ref(), "demo", n);
+        site.h.doc_create(&name, row).await.unwrap();
+    }
+    let told = left_doc(&site).await;
+    let mut found: Vec<_> = told["places"].as_array().unwrap().iter().collect();
+    found.sort_by_key(|p| p["issue"].as_u64());
+    let shown: Vec<_> = found
+        .iter()
+        .map(|p| (p["issue"].as_u64().unwrap(), p["in_use"] == true))
+        .collect();
+    assert_eq!(shown, [(12, true), (13, false), (19, false), (20, false)]);
+    let asked: Vec<_> = found.iter().map(|p| p["ask"].is_string()).collect();
+    assert_eq!(asked, [true, true, true, false]);
+    assert!(found[3]["hold"].as_str().unwrap().contains("as closed"));
+    assert!(found[0]["reason"].as_str().unwrap().contains("no end"));
+    assert_eq!(found[0]["since"], "20261228T100000Z");
+    assert!(
+        found[1]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("still stands")
+    );
+    assert!(
+        found[2]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("not on the forge")
+    );
+    assert!(site.script.tree.lock().unwrap().removed.is_empty());
+}
+
+/// hgl-ai#7349: the request for a listed place waits for the builder. What it was listed by
+/// has to hold when the builder comes to it, not when it was asked for.
+#[tokio::test(start_paused = true)]
+async fn a_listed_place_that_is_used_again_before_its_turn_is_not_removed() {
+    for change in ["none", "opened", "made again", "to be built"] {
+        let site = Ended::again().await;
+        let places = tempfile::tempdir().unwrap();
+        let mut row = standing(places.path(), 12);
+        row["life"] = 7.into();
+        let list = |row: &Value| site.script.tree.lock().unwrap().list = Some(json!([row]));
+        list(&row);
+        site.build(FIRST, "pass", None, None).await;
+        let end = site.end("closed", 50).await;
+        site.handle(&end).await;
+        state_says(&site, 12, true).await;
+        let ask = left_doc(&site).await["places"][0]["ask"].clone();
+        let ask = format!("{}-0-0", ask.as_str().unwrap());
+        assert!(hgl_ai_kit::hub::is_id(&ask), "{ask}");
+
+        let body = json!({"way":"tree-remove","item":{"host":"host-a","id":TASK},"reason":"full"});
+        let ov: Override = serde_json::from_value(body.clone()).unwrap();
+        let mut m = message(&body);
+        m.env.id = ask;
+        let other = site.worker.cleanup.clone().lock_owned().await;
+        let mut removal = Box::pin(site.worker.way(site.h.clone(), &m, &ov));
+        assert!(removal.as_mut().now_or_never().is_none());
+        match change {
+            "opened" => state_says(&site, 12, false).await,
+            "made again" => {
+                row["created_at"] = "20261229T090000Z".into();
+                list(&row);
+            }
+            "to be built" => site.build(SECOND, "queued", None, None).await,
+            _ => {}
+        }
+        drop(other);
+        let result = removal.await;
+        let removed = site.script.tree.lock().unwrap().removed.len();
+        if change == "none" {
+            result.unwrap();
+            // Asked again after a lost answer, it is the same removal.
+            site.worker.way(site.h.clone(), &m, &ov).await.unwrap();
+            assert_eq!(site.script.tree.lock().unwrap().removed.len(), 1);
+            continue;
+        }
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("no longer as it was listed"), "{error}");
+        assert_eq!(removed, 0, "{change}");
+        assert!(!site.worker.lane.is_fenced(TASK));
+    }
+}
+
+/// The place 12 is left, as an earlier builder recorded its end without the event of it.
+async fn undated(site: &Ended, root: &std::path::Path) -> Value {
+    let mut row = standing(root, 12);
+    row["life"] = 7.into();
+    site.script.tree.lock().unwrap().list = Some(json!([row]));
+    let name = landing::landing(site.h.as_ref(), "demo", 12);
+    let left = "an earlier builder recorded the end, without the event of it";
+    let end = json!({"repo":"demo","issue":12,"ended":true,"left":left});
+    site.h.doc_create(&name, end).await.unwrap();
+    state_says(site, 12, true).await;
+    row
+}
+
+/// Another process, as a bridge, can take the place after the builder's last look at it. Tree
+/// is told which one was seen: its opening where a build has it on record, or else its life.
+#[tokio::test(start_paused = true)]
+async fn a_place_that_is_replaced_after_the_last_look_is_not_removed() {
+    for recorded in [true, false] {
+        let site = Ended::new().await;
+        let places = tempfile::tempdir().unwrap();
+        let mut row = undated(&site, places.path()).await;
+        let opening = recorded.then_some("first");
+        site.build(FIRST, "pass", None, opening).await;
+        let seen = left_doc(&site).await["places"][0].clone();
+        assert_eq!(seen["opening"], json!(opening));
+        let body = json!({"way":"tree-remove","item":{"host":"host-a","id":TASK},"reason":"full"});
+        let ov: Override = serde_json::from_value(body.clone()).unwrap();
+        let mut m = message(&body);
+        m.env.id = format!("{}-0-0", seen["ask"].as_str().unwrap());
+        let write = site
+            .memory
+            .gate(&format!("create:doc.builder.salvage.{}", m.env.id));
+        let change = async {
+            write.reached().await;
+            // In the same life by an opening, and in a later one without.
+            if recorded {
+                site.open("second");
+            } else {
+                row["life"] = 8.into();
+                site.script.tree.lock().unwrap().list = Some(json!([row]));
+            }
+            write.open();
+        };
+        let (result, ()) = tokio::join!(site.worker.way(site.h.clone(), &m, &ov), change);
+        if recorded {
+            assert_eq!(result.unwrap_err().to_string(), "other-opening");
+            assert_eq!(site.place(), stands("second", 0));
+        } else {
+            // Tree refuses this life where a later one has the place.
+            let removed = site.script.tree.lock().unwrap().removed.clone();
+            let ends = format!("{TASK} --salvage --id {} --life 7", m.env.id);
+            assert_eq!(removed, [ends]);
+        }
+    }
+}
+
+/// The command for all places twice, through the kit. The first request came while no builder
+/// was up, so the kit refuses it as late, for good. The next one is another, and its result can
+/// be asked for by its ID once the place is off the list.
+#[tokio::test(start_paused = true)]
+async fn a_request_that_the_kit_refused_as_late_is_followed_by_another() {
+    let mut site = Ended::new().await;
+    (site.memory, site.clock) = MemoryHub::scripted();
+    site.memory.rights(&crate::rights(true));
+    site.memory.only("req.builder.override", &["operator"]);
+    site.h = Arc::new(site.memory.connect("builder.host-a"));
+    let places = tempfile::tempdir().unwrap();
+    undated(&site, places.path()).await;
+    site.build(FIRST, "pass", None, Some("first")).await;
+    left_doc(&site).await;
+
+    let op = site.memory.connect("operator");
+    let run = async |args: &[&str]| {
+        let args: Vec<_> = args.iter().map(|s| s.to_string()).collect();
+        crate::cli::client(&op, "override", &args, None).await
+    };
+    let bulk = ["tree-remove", "--left", "host-a", "--reason", "full"];
+    let asked = || {
+        let all = site.memory.stored().into_iter();
+        let all = all.filter_map(|s| s.decode().ok());
+        let all = all.filter(|m| m.env.kind == "req.builder.override");
+        all.map(|m| m.env.id).collect::<Vec<_>>()
+    };
+    let silent = async |args: &[&str]| {
+        let before = asked().len();
+        let time = async {
+            site.memory.until(|_| asked().len() > before).await;
+            site.clock.advance(chrono::Duration::minutes(6));
+            std::future::pending::<()>().await
+        };
+        tokio::select! {
+            done = run(args) => assert!(done.is_err()),
+            () = time => unreachable!(),
+        }
+        asked().pop().unwrap()
+    };
+    let first = silent(&bulk).await;
+    // The kit binds an ID to the reason too.
+    let other = silent(&["tree-remove", "--left", "host-a", "--reason", "other"]).await;
+    assert_ne!(first, other);
+
+    let mut service = Builder::service(site.h.clone())
+        .start(Builder::new(
+            Contracts::built().unwrap(),
+            site.worker.clone(),
+        ))
+        .await
+        .unwrap();
+    site.worker.admit();
+    let record = async |id: &str| {
+        let name = format!("doc.builder.override.{id}");
+        site.h.doc_get(&name).await.unwrap().map(|d| d.value)
+    };
+    let recorded = |h: &MemoryHub| {
+        let all = h.stored().into_iter();
+        all.filter(|s| s.subject == "evt.builder.override").count()
+    };
+    site.memory.until(|h| recorded(h) == 2).await;
+    assert_eq!(record(&first).await.unwrap()["outcome"], "refused");
+    assert_eq!(site.place(), stands("first", 0));
+
+    let second = format!("{}-1", first.strip_suffix("-0").unwrap());
+    let result = format!("doc.builder.tree-result.{second}");
+    let mut results = site.h.doc_watch(&result).await.unwrap();
+    let removal = async {
+        // The kit asks for the outcome again after its wait.
+        results.next().await.unwrap().unwrap();
+        service.wait(|s| !s.deferred.is_empty()).await;
+        site.clock.advance(chrono::Duration::seconds(30));
+    };
+    let (done, ()) = tokio::join!(run(&bulk), removal);
+    let done = done.unwrap();
+    assert_eq!(done.value[0]["state"], "removed", "{}", done.text);
+    assert_eq!(asked().pop().unwrap(), second);
+    assert_eq!(record(&second).await.unwrap()["outcome"], "done");
+    site.script.tree.lock().unwrap().list = Some(json!([]));
+    assert_eq!(left_doc(&site).await["count"], 0);
+    let again = ["tree-remove", TASK, "--reason", "full", "--id", &second];
+    run(&again).await.unwrap();
+    assert_eq!(site.script.tree.lock().unwrap().removed.len(), 1);
+    service.stop().await.unwrap();
+}
+
+/// Where tree may have begun on a place, no other request from the list follows, whatever its
+/// reason. The place of a later life is another.
+#[tokio::test(start_paused = true)]
+async fn a_place_whose_removal_has_no_recorded_answer_is_not_asked_for_again() {
+    // The plan's acknowledgement is lost, so tree was not asked, or tree's answer is.
+    for (call, fault, removed) in [("create", Fault::Lost, 0), ("put", Fault::Away, 1)] {
+        let site = Ended::new().await;
+        let places = tempfile::tempdir().unwrap();
+        let mut row = undated(&site, places.path()).await;
+        site.build(FIRST, "pass", None, Some("first")).await;
+        let ask = left_doc(&site).await["places"][0]["ask"].clone();
+        let ask = ask.as_str().unwrap();
+        let request = async |reason: &str| {
+            let item = json!({"host":"host-a","id":TASK});
+            let body = json!({"way":"tree-remove","item":item,"reason":reason});
+            let mut m = message(&body);
+            m.env.id = left::request_id(site.h.as_ref(), ask, &body).await.unwrap();
+            (m, serde_json::from_value::<Override>(body).unwrap())
+        };
+        let (first, ov) = request("full").await;
+        let plan = format!("doc.builder.salvage.{}", first.env.id);
+        let lost = Faulty::at(&site.h, call, &plan, fault, 1);
+        let error = site.worker.way(lost, &first, &ov).await.unwrap_err();
+        assert!(error.to_string().contains("no recorded answer"), "{error}");
+        let count = || site.script.tree.lock().unwrap().removed.len();
+        assert_eq!(count(), removed);
+
+        // By the list as it was before, and by the next one.
+        let (second, ov) = request("another reason").await;
+        assert_ne!(first.env.id, second.env.id);
+        let error = site.worker.way(site.h.clone(), &second, &ov).await;
+        let error = error.unwrap_err().to_string();
+        assert!(error.contains(&first.env.id), "{error}");
+        assert_eq!(count(), removed);
+        let place = left_doc(&site).await["places"][0].clone();
+        assert!(place["ask"].is_null());
+        assert!(place["hold"].as_str().unwrap().contains(&first.env.id));
+
+        row["life"] = 8.into();
+        site.script.tree.lock().unwrap().list = Some(json!([row]));
+        assert!(left_doc(&site).await["places"][0]["ask"].is_string());
+    }
+}
+
+/// The records of two places that stood on a full host (hgl-ai#7349): one has no event of its
+/// end, and one was not known to be open before it. Both are told, with the reason on record.
+#[tokio::test(start_paused = true)]
+async fn the_places_that_filled_a_host_are_told_with_the_reason_on_record() {
+    let site = Ended::new().await;
+    let places = tempfile::tempdir().unwrap();
+    let undated = "an earlier builder recorded the end, without the event of it";
+    let unopened = "no build has on record that the place was opened before the end";
+    let rows = [
+        (12, json!({"ended":true,"left":undated})),
+        (
+            13,
+            json!({"ended":true,"ended_at":"2026-12-28T13:09:24Z","ended_by":"end-1","left":unopened}),
+        ),
+    ];
+    let list: Vec<_> = rows.iter().map(|r| standing(places.path(), r.0)).collect();
+    site.script.tree.lock().unwrap().list = Some(list.into());
+    for (n, mut row) in rows {
+        row["repo"] = "demo".into();
+        row["issue"] = n.into();
+        let name = landing::landing(site.h.as_ref(), "demo", n);
+        site.h.doc_create(&name, row).await.unwrap();
+        state_says(&site, n, true).await;
+    }
+    let told = left_doc(&site).await;
+    assert_eq!(told["reasons"], json!({(undated):1,(unopened):1}));
+    let places = told["places"].as_array().unwrap();
+    assert!(places.iter().all(|p| p["ask"].is_string()), "{told}");
+    // Without a time of its end on record, a place has that of its closure in State.
+    let since = |n: usize| (places[n]["issue"].as_u64(), places[n]["since"].as_str());
+    assert_eq!(since(0), (Some(12), Some("20261228T100000Z")));
+    assert_eq!(since(1), (Some(13), Some("20261228T130924Z")));
+}
