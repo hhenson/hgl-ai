@@ -101,7 +101,10 @@ fn in_use(p: &Plan, hosts: &Hosts, unit: &str, version: &str) -> Set<String> {
     let ended = p.ended.values().map(|f| f.op());
     let ended = ended.filter(|op| op.unit == unit);
     let ended = ended.flat_map(|op| [&op.version, &op.prior]);
-    let all = installed.chain(ended).chain(p.wanted.get(unit));
+    let observed = hosts.values().filter_map(|host| host.observed.get(unit));
+    let observed = observed.map(|o| &o.version);
+    let wanted = p.wanted.get(unit);
+    let all = installed.chain(observed).chain(ended).chain(wanted);
     all.cloned().chain([version.to_owned()]).collect()
 }
 
@@ -169,6 +172,23 @@ mod tests {
             stdout: stdout.into(),
             ..Default::default()
         })
+    }
+
+    /// The installer takes a right away with the last version that has it.
+    #[test]
+    fn a_version_that_another_host_only_observes_keeps_its_rights() {
+        let observed = Observed {
+            version: "3".repeat(40),
+            place: "program hgl-ai-roles".into(),
+        };
+        let host = Host {
+            observed: Map::from([("roles".into(), observed)]),
+            ..Default::default()
+        };
+        let hosts = Hosts::from([("demo".into(), host)]);
+        let used = |unit: &str| in_use(&Plan::default(), &hosts, unit, "new");
+        assert_eq!(used("roles"), Set::from(["3".repeat(40), "new".into()]));
+        assert_eq!(used("bridge"), Set::from(["new".into()]));
     }
 
     // As units/install prints them.
