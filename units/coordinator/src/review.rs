@@ -886,6 +886,48 @@ impl History {
         Ok((pull, current, ready))
     }
 
+    /// The class and what it asks for by these settings. It needs no rules.
+    fn assessed(
+        &self,
+        task: &Task,
+        (pull, current): (&Pull, &Current<'_>),
+        files: &[String],
+        settings: &LandingSettings,
+    ) -> Result<(Requirement, Assessment), &'static str> {
+        let labels = self.issue_labels.as_ref().ok_or("missing issue labels")?;
+        let class = Requirement::parse(labels).ok_or("missing or ambiguous complexity and risk")?;
+        let pr_labels = pull.labels(current).ok_or("missing PR labels")?;
+        let assessment = settings.for_routing(&task.repo, files, labels, &pr_labels, class)?;
+        Ok((class, assessment))
+    }
+
+    /// What these settings ask for, if that is a lower tier than the step names.
+    pub fn lowered(&self, settings: &LandingSettings) -> Option<Assessment> {
+        let step = self.step.as_ref()?;
+        let told = step.choice.as_ref().ok()?;
+        let pull = self.pull.as_ref().filter(|p| p.number == told.pr)?;
+        let current = pull.current();
+        if current.head != Some(&told.head) {
+            return None;
+        }
+        let files = pull.paths(&current)?;
+        let now = self.assessed(&step.task, (pull, &current), files, settings);
+        let (_, now) = now.ok()?;
+        (now.tier < told.assessment.tier).then_some(now)
+    }
+
+    /// Put this in place of what the step asks for. Only for a step that is not on
+    /// record: it gets another ID, and still supersedes the last that is.
+    pub fn recall(&mut self, now: Assessment) {
+        if let Some(step) = &mut self.step
+            && let Ok(told) = &mut step.choice
+        {
+            told.assessment = now;
+            step.scope = Some(format!("tier-{}", scope(&step.task)));
+            step.mark = Some(crate::evt::unique());
+        }
+    }
+
     fn plan_item(
         &self,
         task: &Task,
@@ -900,10 +942,7 @@ impl History {
         if current.draft().ok_or("unknown draft at current head")? {
             return Err("draft PR".into());
         }
-        let labels = self.issue_labels.as_ref().ok_or("missing issue labels")?;
-        let class = Requirement::parse(labels).ok_or("missing or ambiguous complexity and risk")?;
-        let pr_labels = pull.labels(&current).ok_or("missing PR labels")?;
-        let assessment = settings.for_routing(&task.repo, files, labels, &pr_labels, class)?;
+        let (class, assessment) = self.assessed(task, (pull, &current), files, settings)?;
         let area = settings.area(&task.repo, files);
         let aside = self
             .writer_aside

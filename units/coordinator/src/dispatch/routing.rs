@@ -1373,26 +1373,29 @@ impl Handling<'_> {
         let step = row.review.step.as_ref();
         let saved = step.is_some_and(|s| s.scope == scope);
         let made = saved && step.is_some_and(|s| s.trigger == trigger);
-        // A stop can have come between the save and the publication. What is saved
-        // goes out as it is, by any trigger, before anything is judged.
+        // A stop can have come between the save and the publication. What is owed
+        // goes out by any trigger, before the rules are read.
+        let mut at = Some(*rev);
         if saved {
-            Self::publish_review(hub, row).await?;
+            self.publish_owed(hub, j, &mut at).await?;
         }
         let rules = rules(hub).await?;
+        let row = &*j.row;
         let retiered = row.review.retiered(&row.task, &rules, &self.landing);
         if !retiered && (!moved || made) {
+            *rev = at.unwrap_or(*rev);
             return Ok(());
         }
         // The new step names the one that it supersedes, so that has to be out too.
         if !saved {
-            Self::publish_review(hub, row).await?;
+            self.publish_owed(hub, j, &mut at).await?;
         }
         // Each refresh that changes the step gives it an ID of its own, also for the
         // same trigger.
         let row = &mut *j.row;
         row.review
             .refresh(&row.task, trigger, scope, &rules, &self.landing);
-        *rev = j.save(hub, Some(*rev)).await?;
+        *rev = j.save(hub, at).await?;
         Self::publish_review(hub, &j.row).await
     }
 
@@ -1469,16 +1472,19 @@ impl Handling<'_> {
         let (mut j, rev) =
             Journal::load(hub, &self.reading, task, None, tuning.history_reads).await?;
         let mut rev = rev.context("missing task pool")?;
-        if let Some(aside) = &mut j.row.review.writer_aside
+        if let Some(aside) = &j.row.review.writer_aside
             && !aside.published
         {
             let decision = aside.decision(task);
             if published(hub, &decision, None).await?.is_none() {
                 hub.publish(decision).await?;
             }
-            aside.published = true;
-            boxed(|| Self::publish_review(hub, &j.row)).await?;
-            rev = j.save(hub, Some(rev)).await?;
+            let mut saved = Some(rev);
+            boxed(|| self.publish_owed(hub, &mut j, &mut saved)).await?;
+            if let Some(aside) = &mut j.row.review.writer_aside {
+                aside.published = true;
+            }
+            rev = j.save(hub, saved).await?;
         }
         j.row.forge_conflicts = tuning.forge_conflicts == 1;
         boxed(|| self.judge_kept(hub, &mut j, &mut rev)).await?;

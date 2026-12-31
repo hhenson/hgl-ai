@@ -1472,6 +1472,25 @@ impl Handling<'_> {
         Ok(out)
     }
 
+    /// Publish the step that a stop can have kept off the record. The forge never
+    /// lowers a label, so a tier that the settings have withdrawn since does not go
+    /// out: the lower one takes its place. One on record stays as it is.
+    async fn publish_owed(
+        &self,
+        hub: &dyn Hub,
+        j: &mut Journal,
+        rev: &mut Option<Revision>,
+    ) -> Result<()> {
+        if let Some(now) = j.row.review.lowered(&self.landing)
+            && let Some(step) = &j.row.review.step
+            && hub.fetch(&step.id()).await?.is_none()
+        {
+            j.row.review.recall(now);
+            *rev = Some(j.save(hub, *rev).await?);
+        }
+        Self::publish_review(hub, &j.row).await
+    }
+
     async fn publish_review(hub: &dyn Hub, row: &Row) -> Result<()> {
         let Some(step) = &row.review.step else {
             return Ok(());
@@ -3245,7 +3264,7 @@ impl Handling<'_> {
         }
         // A skipped delivery may still owe its publication. A later step
         // must never supersede an ID that the hub hasn't recorded.
-        Self::publish_review(hub, &journal.row).await?;
+        boxed(|| self.publish_owed(hub, &mut journal, &mut revision)).await?;
         // A skipped bind, or one with no answer, still reserves room. Only
         // its own redelivery or `bind_again` retries it, so unrelated tasks
         // and completions can proceed.

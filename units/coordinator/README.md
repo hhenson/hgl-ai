@@ -822,7 +822,8 @@ does at each check, so both take the tier from the same `tier3_paths` (#7249).
 If the file gives a Ready change another tier, its next route publishes the
 candidate anew: at an event of the task, such as the lander's status, or at other
 rules. One that a stop kept off the record goes out at the next route, before any
-newer one. A file that cannot be read or parsed changes nothing, and the health
+newer one. If the file has withdrawn that tier since, the lower one goes out in its
+place, because the forge never lowers a label. A file that cannot be read or parsed changes nothing, and the health
 check `followed` warns of it. Replace the file whole, as `install landing FILE
 --policy` does: one cut between two rows can still parse, here and in the lander.
 

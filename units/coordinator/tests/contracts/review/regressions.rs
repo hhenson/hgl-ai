@@ -724,14 +724,17 @@ async fn a_path_listed_while_the_service_runs_raises_the_tier_of_a_ready_change(
     let (p, ctx, _a) = joined().await;
     // One service, which is not started again.
     let d = host.start(service());
-    let mut open = pr(7, "opened-with-files", HEAD, Some(12));
-    open.body["files"] = json!(["listed/a.json"]);
+    let open = |seq| {
+        let mut m = pr(seq, "opened-with-files", HEAD, Some(12));
+        m.body["files"] = json!(["listed/a.json"]);
+        m
+    };
     let rules = |seq| event("rules/evt.rules.changed.v1.examples/ok/set", seq);
     let tiers = |p: &Player| -> Vec<Value> {
         let told = candidates(p).into_iter();
         told.map(|m| m.body["tier"].clone()).collect()
     };
-    for m in [open, rules(8)] {
+    for m in [open(7), rules(8)] {
         assert_eq!(d.handle(&ctx, &m).await, Handled::Done);
     }
     // A path that is not of the list keeps the level.
@@ -763,14 +766,35 @@ async fn a_path_listed_while_the_service_runs_raises_the_tier_of_a_ready_change(
         assert_eq!(d.handle(&ctx, &rules(next)).await, Handled::Done);
         assert_eq!(tiers(&p)[before..], [2, 3]);
     }
+    // A raise that is untold when the path leaves the list never goes out, since the
+    // forge would keep its label: at another event, at the same one again, and at an
+    // event of the task, whose fold sends what is owed.
+    for (at, next) in [(20, rules(22)), (30, rules(31)), (40, open(42))] {
+        let before = tiers(&p).len();
+        list("\"elsewhere/\"");
+        assert_eq!(d.handle(&ctx, &rules(at)).await, Handled::Done);
+        list("\"listed/\"");
+        p.hub.cut("evt.coordinator.decision", 0);
+        assert!(matches!(
+            d.handle(&ctx, &rules(at + 1)).await,
+            Handled::Stuck(_)
+        ));
+        list("\"elsewhere/\"");
+        assert_eq!(d.handle(&ctx, &next).await, Handled::Done);
+        assert_eq!(tiers(&p)[before..], [2, 2]);
+        list("\"listed/\"");
+        assert_eq!(d.handle(&ctx, &rules(at + 3)).await, Handled::Done);
+        assert_eq!(tiers(&p)[before..], [2, 2, 3]);
+    }
     for pair in candidates(&p).windows(2) {
         assert_eq!(pair[1].body["supersedes"], pair[0].env.id);
     }
 
     // It is said once, and a file that does not parse changes nothing.
     std::fs::write(&landing, "[github.gate.demo").unwrap();
-    assert_eq!(d.handle(&ctx, &rules(14)).await, Handled::Done);
-    assert_eq!(tiers(&p), [2, 3, 2, 3, 2, 3]);
+    let before = tiers(&p);
+    assert_eq!(d.handle(&ctx, &rules(300)).await, Handled::Done);
+    assert_eq!(tiers(&p), before);
     let checks = d.checks(&ctx).await;
     let check = checks.iter().find(|c| c.name == "followed").unwrap();
     assert_eq!(check.level, hgl_ai_kit::way::Level::Warn);
