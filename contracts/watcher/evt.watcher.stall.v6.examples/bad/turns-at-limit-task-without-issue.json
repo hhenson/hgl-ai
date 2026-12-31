@@ -1,0 +1,29 @@
+{
+  "env": {
+    "id": "stall-turns-at-limit-host-a-20261231-104500",
+    "kind": "evt.watcher.stall",
+    "v": 6,
+    "time": "20261231T104510Z",
+    "sender": "watcher"
+  },
+  "body": {
+    "kind": "turns_at_limit",
+    "host": "host-a",
+    "turns": 3,
+    "tasks": [
+      {
+        "repo": "demo"
+      },
+      {
+        "repo": "demo",
+        "issue": 15
+      }
+    ],
+    "since": "20261231T104500Z",
+    "limit": {
+      "name": "turns_at_limit",
+      "seconds": 14400,
+      "turns": 3
+    }
+  }
+}
