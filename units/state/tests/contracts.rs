@@ -1,5 +1,10 @@
-use hgl_ai_kit::testing::contract;
-use std::{fs, path::PathBuf};
+use hgl_ai_kit::{
+    Hub,
+    testing::{contract, player::message_of},
+};
+use hgl_ai_state::token;
+use serde_json::Value;
+use std::{fs, path::PathBuf, sync::Arc};
 
 #[path = "support/inputs.rs"]
 mod inputs;
@@ -17,45 +22,171 @@ fn roots(staged: &Staged) -> Vec<PathBuf> {
         .collect()
 }
 
-// The kit plays every example on one hub. Independent turn examples reuse
-// NOTE places for unrelated tasks. Stage the contracts with one
-// original turn at a time so each gets its own stream and binding history.
-#[tokio::test]
-async fn service() {
-    let turns = ["v2", "v3"].map(|v| format!("bridge/evt.bridge.turn.{v}.examples/ok/"));
-    let of = |name: &str| turns.iter().position(|dir| name.starts_with(dir));
-    let staged = Staged::new(|name| of(name).is_none());
-    let roots = [staged.contracts()];
-    for dir in &turns {
-        fs::create_dir_all(roots[0].join(dir)).unwrap();
+const TURNS: [&str; 2] = [
+    "bridge/evt.bridge.turn.v2.examples/ok/",
+    "bridge/evt.bridge.turn.v3.examples/ok/",
+];
+
+/// Which of [`TURNS`] the file `name` is an example of.
+fn turn(name: &str) -> Option<usize> {
+    TURNS
+        .iter()
+        .position(|dir| name.starts_with(dir) && name.ends_with(".json"))
+}
+
+/// Whether the file `name` is an example of a message, which the player gives to the
+/// unit. The others are values, such as the documents that the unit reads.
+fn is_message(name: &str) -> bool {
+    name.split('/')
+        .find_map(|dir| dir.strip_suffix(".examples"))
+        .is_some_and(|id| message_of(id).is_some())
+}
+
+/// The contracts with the files that `keep` accepts, and no valid turn.
+fn without_turns(keep: impl Fn(&str) -> bool) -> Staged {
+    let staged = Staged::new(|name| turn(name).is_none() && keep(name));
+    for dir in TURNS {
+        fs::create_dir_all(staged.contracts().join(dir)).unwrap();
     }
+    staged
+}
+
+/// What the fold of the turn example `text` must have written on `hub` and has not. The
+/// kit checks only the documents that are written.
+async fn missing(hub: &dyn Hub, text: &str) -> Vec<String> {
+    let turn: Value = serde_json::from_str(text).unwrap();
+    let body = &turn["body"];
+    let seat = &body["seat"];
+    let part = |v: &Value| token(v.as_str().unwrap_or_default());
+    let task = seat["issue"]
+        .as_u64()
+        .map(|issue| format!("{}.{issue}", part(&seat["repo"])));
+    let mut keys = vec![format!("host.{}", part(&body["host"]))];
+    keys.extend(task.iter().map(|task| format!("task.{task}")));
+    // A seat is written once all that its contract requires is known. A broken
+    // turn can have none.
+    let has = |field: &&str| body[*field].is_string();
+    if seat.is_object()
+        && ["runtime", "family", "model"].iter().all(has)
+        && (seat["kind"] != "worker" || has(&"account"))
+    {
+        let named = [&seat["kind"], &seat["role"], &seat["name"]];
+        let named = named.into_iter().filter(|v| v.is_string()).map(part);
+        let address: Vec<_> = named.chain(task.clone()).collect();
+        keys.push(format!("seat.{}", address.join(".")));
+    }
+    let mut missing = Vec::new();
+    for key in keys {
+        let key = format!("doc.state.{key}");
+        if hub.doc_get(&key).await.unwrap().is_none() {
+            missing.push(key);
+        }
+    }
+    // Other examples can write the same documents. The row is of a turn, and
+    // only one valid turn is played.
+    if let Some(task) = task {
+        let key = format!("doc.state.timeline.{task}");
+        let doc = hub.doc_get(&key).await.unwrap();
+        let rows = doc.and_then(|doc| doc.value["rows"].as_array().cloned());
+        let is_turn = |row: &Value| row["kind"] == "evt.bridge.turn";
+        if !rows.is_some_and(|rows| rows.iter().any(is_turn)) {
+            missing.push(format!("{key}: the row of the turn"));
+        }
+    }
+    missing
+}
+
+/// Play what is staged and the turn example `name`, on a hub of their own. What is
+/// [`missing`] after it is a finding too.
+async fn play(staged: &Staged, name: &str, text: &str) -> contract::Report {
+    let target = staged.contracts().join(name);
+    fs::write(&target, text).unwrap();
+    let roots = [staged.contracts()];
+    let mut used: Option<Arc<dyn Hub>> = None;
+    let mut report = contract::service(&roots, &staged.unit(), |hub| {
+        used = Some(hub.clone());
+        hgl_ai_state::start(hub)
+    })
+    .await;
+    fs::remove_file(target).unwrap();
+    let hub = used.expect("the service was started");
+    let missing = missing(hub.as_ref(), text).await;
+    let missing = missing.iter().map(|what| format!("{name}: no {what}"));
+    report.findings.extend(missing);
+    report
+}
+
+// The kit plays every example on one hub. Independent turn examples reuse
+// NOTE places for unrelated tasks. Stage one original turn at a time so each
+// gets its own stream and binding history. The first is played with all other
+// examples, and the rest alone: the others need to be played only once.
+/// Play each turn example that `edit` gives a text for. The number of each version, and
+/// the findings.
+async fn play_turns(edit: impl Fn(&str, &str) -> Option<String>) -> ([usize; 2], Vec<String>) {
+    let whole = without_turns(|_| true);
+    let alone = without_turns(|name| !is_message(name));
     // The requests to rebuild a thread and a timeline name a task that no
     // example event is about. Open it.
     let events = "forge/evt.forge.issue.v1.examples/ok";
     let opened = &inputs::CONTRACTS[&format!("{events}/opened-with-text.json")];
-    let mut opened: serde_json::Value = serde_json::from_str(opened).unwrap();
+    let mut opened: Value = serde_json::from_str(opened).unwrap();
     opened["env"]["id"] = "issue-2449".into();
     opened["env"]["about"]["repo"] = "hgl-ai".into();
     opened["body"]["number"] = 2449.into();
     fs::write(
-        roots[0].join(events).join("opened-2449.json"),
+        whole.contracts().join(events).join("opened-2449.json"),
         opened.to_string(),
     )
     .unwrap();
     let mut counts = [0; 2];
-    for (name, text) in inputs::CONTRACTS.iter() {
-        let Some(version) = of(name).filter(|_| name.ends_with(".json")) else {
+    let mut findings = Vec::new();
+    let turns = inputs::CONTRACTS
+        .iter()
+        .filter(|(name, _)| turn(name).is_some());
+    for (n, (name, text)) in turns.enumerate() {
+        let Some(text) = edit(name, text) else {
             continue;
         };
-        let target = roots[0].join(name);
-        fs::write(&target, text).unwrap();
-        contract::service(&roots, &staged.unit(), hgl_ai_state::start)
-            .await
-            .assert_clean();
-        fs::remove_file(target).unwrap();
-        counts[version] += 1;
+        let first = n == 0;
+        let report = play(if first { &whole } else { &alone }, name, &text).await;
+        let examples = report.played.iter().filter(|p| p.contains(".examples/"));
+        assert_eq!(examples.count() > 1, first, "{name}: {:?}", report.played);
+        assert!(report.played.iter().any(|p| p.ends_with(name)), "{name}");
+        findings.extend(report.findings);
+        counts[turn(name).unwrap()] += 1;
     }
+    (counts, findings)
+}
+
+#[tokio::test]
+async fn service() {
+    let (counts, findings) = play_turns(|_, text| Some(text.to_owned())).await;
+    assert!(findings.is_empty(), "{findings:#?}");
     assert!(counts.iter().all(|&n| n > 0), "{counts:?}");
+}
+
+// `service` with only the last turn of each version, and both broken. Neither is the
+// first, so the other examples are not played again.
+#[tokio::test]
+async fn a_broken_turn_example_that_is_played_alone_is_found() {
+    let last = |version| {
+        let mut names = inputs::CONTRACTS.keys();
+        names.rfind(|name| turn(name) == Some(version)).unwrap()
+    };
+    let broken = [last(0).as_str(), last(1).as_str()];
+    let (counts, findings) = play_turns(|name, text| {
+        broken.contains(&name).then(|| {
+            let mut turn: Value = serde_json::from_str(text).unwrap();
+            turn["body"].as_object_mut().unwrap().remove("seat");
+            turn.to_string()
+        })
+    })
+    .await;
+    assert_eq!(counts, [1, 1]);
+    for name in broken {
+        let refused = |f: &String| f.contains(name) && f.contains("Refused");
+        assert!(findings.iter().any(refused), "{name}: {findings:#?}");
+    }
 }
 
 #[tokio::test]

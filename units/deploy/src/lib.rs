@@ -8,6 +8,7 @@ pub mod limits;
 pub mod local;
 pub mod mac;
 mod marker;
+pub mod pair;
 mod proof;
 pub mod proto;
 mod prune;

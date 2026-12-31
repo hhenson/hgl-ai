@@ -22,6 +22,8 @@ struct Replace {
 const OPERATOR: &str = "operator.toml";
 
 const MANIFESTS: &str = "manifests";
+/// What stage itself puts into `[deploy]`.
+pub(super) const RESERVED: [&str; 5] = ["host", "contracts", "hub", "credential", MANIFESTS];
 const RELEASE_LIST: &str = "release/release.toml";
 pub(super) const READERS: [&str; 2] = ["deploy", "deploy-agent"];
 
@@ -90,7 +92,7 @@ pub(super) fn deploy_settings(
 
 // A pinned profile cannot be completed later. Without these deploy either
 // does not load or rejects every order.
-fn check_deploy(settings: &toml::Table) -> Result<()> {
+pub(super) fn check_deploy(settings: &toml::Table) -> Result<()> {
     setting(settings, "repo")?;
     // Deploy's own HostKeys: unknown fields refuse to load.
     #[derive(Deserialize)]
@@ -640,22 +642,7 @@ esac
                 MANIFESTS.into(),
                 host.base.join(MANIFESTS).display().to_string().into(),
             );
-            // On a Mac the agent has the name of the bootstrap's job.
-            if is_agent(app) || host.role == Role::Seat {
-                self.check_agent(host, settings, table)?;
-            }
             self.add(path, Input::Text(toml::to_string(&cfg)?))?;
-        }
-        Ok(())
-    }
-
-    fn check_agent(&self, host: &Host, settings: &Settings, table: &toml::Table) -> Result<()> {
-        for unit in agent_units(table, platform())? {
-            ensure!(
-                self.archived(host, settings, &unit)?,
-                "no archived {} manifest for {unit}",
-                platform()
-            );
         }
         Ok(())
     }
@@ -668,37 +655,6 @@ esac
             .cloned()
             .chain(staged)
             .any(|path| path.starts_with(&root))
-    }
-
-    // Look at this input and at versions staged before it.
-    fn archived(&self, host: &Host, settings: &Settings, unit: &str) -> Result<bool> {
-        let root = host.base.join(MANIFESTS);
-        let staged = settings.files.keys().map(|key| host.home.join(key));
-        for path in self.0.keys().cloned().chain(staged) {
-            let dir = path.parent().and_then(Path::file_name);
-            if !path.starts_with(&root)
-                || !path.ends_with("unit.toml")
-                || dir.is_none_or(|name| name != unit)
-            {
-                continue;
-            }
-            let text = match self.0.get(&path) {
-                Some(Input::Text(text)) => text.clone(),
-                _ => host
-                    .managed
-                    .read(&path)?
-                    .context("missing staged manifest")?,
-            };
-            host.managed.release_below(&root);
-            if unit_manifest(&text)?
-                .platforms
-                .iter()
-                .any(|p| p == platform())
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
     }
 
     pub(super) fn service(
@@ -747,9 +703,15 @@ esac
             }
             "deploy" => {
                 deploy_settings(&mut table, &host.base, s, &credential)?;
+                // Deploy takes a version's files from its build record. It looks here too,
+                // and its health wants the directory.
+                let archive = host.base.join(MANIFESTS);
+                if host.managed.optional_dir(&archive)?.is_none() {
+                    host.managed.mkdir(&archive)?;
+                }
                 if agent {
                     ensure!(!p.settings.contains_key("signer"), "agent cannot sign");
-                    self.check_agent(host, settings, &p.settings)?;
+                    agent_units(&p.settings, platform())?;
                 } else {
                     check_deploy(&p.settings)?;
                     setting(&p.settings, "signer")?;
