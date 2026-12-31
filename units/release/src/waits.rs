@@ -10,7 +10,7 @@ use hgl_ai_kit::{Hub, hub::Revision, key_token};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::{published::Identity, run::Run, sources::wrong};
+use crate::{published::Compared, run::Run, sources::wrong};
 
 const PREFIX: &str = "doc.release.waits.";
 const ISSUES_PREFIX: &str = "doc.release.issues.";
@@ -103,7 +103,7 @@ pub struct Waits {
     pub awaited: Vec<Awaited>,
     /// The files of the release page that were read whole and compared.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub verified: Option<Vec<Identity>>,
+    pub verified: Option<Compared>,
     /// The head of the tap's pull request whose checks are waited for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tap: Option<TapHead>,

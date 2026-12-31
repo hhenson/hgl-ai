@@ -190,6 +190,8 @@ pub struct Out {
     pub first_commit: Option<String>,
     pub texts: BTreeMap<(String, String), String>,
     pub checks: Vec<Checked>,
+    /// At the look at the release page after so many more, the tap of this name gets this check.
+    pub starts_at_page: Option<(usize, &'static str, Checked)>,
     /// After so many more looks at the tag GitHub has it no more.
     pub tag_goes: Option<usize>,
 }
@@ -883,6 +885,14 @@ impl Publisher for World {
         published::can_check(r)
     }
     async fn released(&self, repo: &str, tag: &str) -> anyhow::Result<Option<Page>> {
+        self.of(repo, |_| ())?;
+        match self.out(repo, |out| out.starts_at_page.take()) {
+            Some((0, tap, check)) => self.out(tap, |out| out.checks.push(check)),
+            Some((looks, tap, check)) => self.out(repo, |out| {
+                out.starts_at_page = Some((looks - 1, tap, check));
+            }),
+            None => {}
+        }
         self.of(repo, |r| {
             let files = r.out.files.iter().enumerate();
             let files = files.map(|(at, (name, (text, is_other)))| {

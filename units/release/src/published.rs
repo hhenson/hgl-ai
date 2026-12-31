@@ -115,6 +115,13 @@ fn needed(archive: &Archive) -> Vec<String> {
         .collect()
 }
 
+/// Each file that may be there for an archive.
+fn named(archive: &Archive) -> Vec<String> {
+    let mut all = needed(archive);
+    all.push(sidecar(archive));
+    all
+}
+
 /// The archives of a target at a version.
 pub fn archives_at(target: &Target, version: &str) -> Vec<Archive> {
     let all = target.archives().into_iter();
@@ -134,6 +141,14 @@ pub struct Identity {
     /// `None`: it is not there whole.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
+}
+
+/// Files that were read whole and compared, and by which archives of the list. Of another list the
+/// same files are compared anew.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Compared {
+    pub files: Vec<Identity>,
+    pub archives: Vec<Archive>,
 }
 
 /// All files of a page, in the order of their names.
@@ -158,18 +173,32 @@ pub struct Wanted {
     /// The files of the bottles that have to be there, and of those that may be.
     pub bottles: Vec<String>,
     pub optional: Vec<String>,
+    /// The files of the targets whose check was set aside: nothing is said of them.
+    pub aside: BTreeSet<String>,
 }
 
-/// `None`: the list has no release page to check.
-pub fn wanted(r: &Entry, version: &str) -> Result<Option<Wanted>> {
+/// `None`: the list has no release page to check. `is_aside`: whether the check of the target of
+/// this name was set aside. That is of its own files alone. With no other target `targets` is
+/// empty.
+pub fn wanted(r: &Entry, version: &str, is_aside: impl Fn(&str) -> bool) -> Result<Option<Wanted>> {
     let mut wanted = Wanted::default();
+    let mut has_page = false;
+    let mut add = |wanted: &mut Wanted, name: &str, archives: Vec<Archive>| {
+        has_page = true;
+        match is_aside(name) {
+            true => wanted.aside.extend(archives.iter().flat_map(named)),
+            false => {
+                wanted.targets.push(name.to_owned());
+                wanted.archives.extend(archives);
+            }
+        }
+    };
     match &r.how {
         How::Sources(of) => {
             for target in &of.targets {
                 match target {
                     Target::GithubRelease { name, .. } => {
-                        wanted.targets.push(name.clone());
-                        wanted.archives.extend(archives_at(target, version));
+                        add(&mut wanted, name, archives_at(target, version));
                     }
                     Target::HomebrewTap {
                         formula,
@@ -189,13 +218,12 @@ pub fn wanted(r: &Entry, version: &str) -> Result<Option<Wanted>> {
                 if target.kind == AdapterTargetKind::GithubRelease
                     && let Aim::Files(archives) = of_adapter(target, version)?
                 {
-                    wanted.targets.push(target.name.clone());
-                    wanted.archives.extend(archives);
+                    add(&mut wanted, &target.name, archives);
                 }
             }
         }
     }
-    Ok((!wanted.targets.is_empty()).then_some(wanted))
+    Ok(has_page.then_some(wanted))
 }
 
 /// What the step `check-NAME` looks at.
@@ -286,6 +314,10 @@ pub fn can_check(r: &Entry) -> Result<()> {
         aim?;
     }
     Tap::of(r, "1")?;
+    ensure!(
+        r.pypi.is_empty() || !r.pypi_files.is_empty(),
+        "the list does not say in `pypi_files` which files a package of `pypi` has to have"
+    );
     Ok(())
 }
 
@@ -303,10 +335,10 @@ pub fn missing(wanted: &Wanted, page: &Page) -> Vec<String> {
 /// The files of the page that the list does not name. A checksum file beside its archive is
 /// named, also where it does not have to be there.
 pub fn unlisted(wanted: &Wanted, page: &Page) -> Vec<String> {
-    let archives = wanted.archives.iter();
-    let archives = archives.flat_map(|archive| [needed(archive), vec![sidecar(archive)]].concat());
-    let bottles = wanted.bottles.iter().chain(&wanted.optional).cloned();
-    let named: BTreeSet<String> = archives.chain(bottles).collect();
+    let archives = wanted.archives.iter().flat_map(named);
+    let bottles = wanted.bottles.iter().chain(&wanted.optional);
+    let others = bottles.chain(&wanted.aside).cloned();
+    let named: BTreeSet<String> = archives.chain(others).collect();
     let names = page.files.iter().map(|file| &file.asset.name);
     let others = names.filter(|name| !named.contains(*name));
     others.map(|name| line(name)).collect()
@@ -436,7 +468,9 @@ pub(crate) mod tests {
 
     fn wanted_of(repo: &str) -> Wanted {
         let list = List::own().unwrap();
-        wanted(list.release(repo).unwrap(), V).unwrap().unwrap()
+        wanted(list.release(repo).unwrap(), V, |_| false)
+            .unwrap()
+            .unwrap()
     }
 
     /// The files that v2's `release-run.conf` named for each repository.
@@ -451,7 +485,8 @@ pub(crate) mod tests {
         assert_eq!(bottles("hgl-compiler"), (bottle("hgl"), Vec::new()));
         assert_eq!(bottles("hgl-ai"), (Vec::new(), bottle("hgl-ai")));
         let list = List::own().unwrap();
-        assert_eq!(wanted(list.release("hgraph").unwrap(), V).unwrap(), None);
+        let hgraph = list.release("hgraph").unwrap();
+        assert_eq!(wanted(hgraph, V, |_| false).unwrap(), None);
         let mut compiler = Vec::new();
         for name in ["hgl", "hgl-debug"] {
             for on in ["macos-arm64", "linux-x86_64"] {
@@ -629,5 +664,12 @@ pub(crate) mod tests {
             // Its number at the Marketplace is still to be put into the list.
             assert_eq!(can.is_err(), r.repo == "hgl_jetbrains_plugin", "{can:?}");
         }
+        // The contract lets `pypi` stand alone. No package could pass then.
+        let own = include_str!("../release.toml");
+        let (before, rest) = own.split_once("pypi_files = [").unwrap();
+        let (_, after) = rest.split_once("]\n").unwrap();
+        let list = List::parse(&format!("{before}{after}"), "holder").unwrap();
+        let why = can_check(list.release("hgraph").unwrap()).unwrap_err();
+        assert!(why.to_string().contains("`pypi_files`"), "{why}");
     }
 }

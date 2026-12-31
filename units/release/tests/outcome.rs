@@ -3,12 +3,15 @@
 //! the scripted clock's. How the client reads each is in `github.rs`; the package index is in
 //! `publish.rs`, with the way there. The cases are those of v2's `test-release-run.sh`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use chrono::Duration;
 use hgl_ai_kit::{Hub, adaptor::stamp::sha256_hex, hub::new_id};
 use hgl_ai_release::{
-    formula,
+    List, formula,
     list::SHA256,
     prepare::Act,
     published::{self, Aim},
@@ -667,6 +670,121 @@ async fn a_whole_new_archive_after_the_merge_gets_no_tag() {
     let run = case.after(1).await;
     case.stopped(&run, "forge-tag", "Formula/hgl-debug.rb has the checksum");
     assert!(case.bench.world.synced().is_empty());
+
+    // It is mended on GitHub. The forge gets that before the tag.
+    let mended = "f".repeat(40);
+    let formulae = case.formulae();
+    case.tap(|out| {
+        for (file, text) in formulae {
+            let text = text.replace(&sum(&archive), &sum("another"));
+            out.texts.insert((mended.clone(), file), text);
+        }
+    });
+    case.bench.world.first(TAP, &mended);
+    assert_eq!(case.again().await["state"], "published");
+    assert_eq!(case.bench.world.main(TAP), mended);
+    assert_eq!(case.bench.world.synced(), case.to_forge());
+}
+
+/// The check is started again on the same head while the release page is read for the last time
+/// before the merge.
+#[tokio::test]
+async fn a_check_that_starts_again_at_the_last_look_is_waited_for() {
+    // The page is read by `check-assets`, and twice by the tap's step.
+    for looks in [1, 2] {
+        let case = Case::new().await;
+        let again = check(2, &case.head, None);
+        case.page(|out| out.starts_at_page = Some((looks, TAP, again)));
+        let run = case.look().await;
+        assert_eq!(step(&run, "tap")["state"], "open", "{looks}");
+        assert!(case.page(|out| out.starts_at_page.is_none()), "{looks}");
+        case.nothing_was_done();
+        let passed = check(2, &case.head, Some("success"));
+        case.tap(|out| out.checks[1] = passed);
+        assert_eq!(case.after(1).await["state"], "published", "{looks}");
+    }
+}
+
+/// The unit's own list with this text in the place of that.
+fn changed_list(from: &str, to: &str) -> Arc<List> {
+    let own = include_str!("../release.toml");
+    assert_eq!(own.matches(from).count(), 1, "{from}");
+    Arc::new(List::parse(&own.replace(from, to), OWN).unwrap())
+}
+
+/// The files are the same, and the list of the next version of the unit wants one more.
+#[tokio::test]
+async fn a_list_that_wants_more_is_held_against_the_same_files() {
+    let mut case = Case::of(OWN, Some("none")).await;
+    let checks = case.tap(|out| std::mem::take(&mut out.checks));
+    case.look().await;
+    case.tap(|out| out.checks = checks);
+    let more = "companions = [\"sigstore.json\", \"sbom.json\"]";
+    case.bench.list = changed_list("companions = [\"sigstore.json\"]", more);
+    let run = case.after(1).await;
+    assert_eq!(step(&run, "tap")["tries"], 1);
+    let run = case.after(60).await;
+    case.stopped(&run, "tap", "x86_64-unknown-linux-musl.tar.gz.sbom.json");
+    case.nothing_was_done();
+}
+
+/// Put aside the check of this target, as `settle` does.
+async fn set_aside(case: &Case, target: &str) {
+    let step = json!({
+        "name": format!("check-{target}"), "state": "set_aside", "at": "20261224T060000Z",
+        "override": "settle-1",
+    });
+    let change = |run: &mut Value| run["steps"].as_array_mut().unwrap().push(step);
+    case.bench.change(case.repo, change).await;
+}
+
+/// Of two targets on one page, and of two formulae.
+#[tokio::test]
+async fn a_check_that_is_set_aside_leaves_every_other_one() {
+    let from =
+        "assets = [\"hgl-{version}-{target}.tar.gz\", \"hgl-debug-{version}-{target}.tar.gz\"]\n";
+    let to = "assets = [\"hgl-{version}-{target}.tar.gz\"]\n\
+              targets = [\"macos-arm64\", \"linux-x86_64\"]\nchecksums = \"sha256\"\n\n\
+              [[release.target]]\nname = \"debug\"\nkind = \"github-release\"\n\
+              assets = [\"hgl-debug-{version}-{target}.tar.gz\"]\n";
+    for name in ["hgl", "hgl-debug"] {
+        let mut case = Case::new().await;
+        case.bench.list = changed_list(from, to);
+        set_aside(&case, "assets").await;
+        let side = format!("{name}-{V}-linux-x86_64.tar.gz.sha256");
+        case.page(|out| out.files.insert(side.clone(), ("wrong".into(), false)));
+        let run = case.look().await;
+        match name {
+            "hgl" => {
+                assert_eq!(run["state"], "published", "{run}");
+                let events = case.events();
+                let body = events.values().next().unwrap();
+                let aside = json!([{ "step": "check-assets", "override": "settle-1" }]);
+                assert_eq!(body["set_aside"], aside);
+            }
+            _ => {
+                case.stopped(&run, "check-debug", &side);
+                case.nothing_was_done();
+            }
+        }
+    }
+
+    // The last look before the tag does not repeat the one that was set aside.
+    for name in ["hgl-debug", "hgl"] {
+        let case = Case::new().await;
+        set_aside(&case, "tap-hgl-debug").await;
+        case.page(|out| out.tag_goes = Some(3));
+        let run = case.look().await;
+        assert_eq!(step(&run, "forge-tag")["tries"], 1);
+        case.page(|out| out.tag_goes = None);
+        let key = at(&"e".repeat(40), name);
+        case.tap(|out| *out.texts.get_mut(&key).unwrap() += "url\n");
+        let run = case.after(1).await;
+        match name {
+            "hgl-debug" => assert_eq!(run["state"], "published", "{run}"),
+            _ => case.stopped(&run, "forge-tag", "Formula/hgl.rb has a line"),
+        }
+    }
 }
 
 /// After a restart the copy of the released repository can be new.
@@ -764,10 +882,13 @@ async fn formulae_that_are_on_main_already_need_no_pull_request() {
 
     let case = Case::new().await;
     let formulae = case.formulae();
+    let main = case.bench.world.main(TAP);
     case.tap(|out| {
         out.pulls.clear();
         for (file, text) in formulae {
-            out.texts.insert(("main".into(), file), text);
+            out.texts
+                .insert(("main".into(), file.clone()), text.clone());
+            out.texts.insert((main.clone(), file), text);
         }
     });
     let run = case.look().await;

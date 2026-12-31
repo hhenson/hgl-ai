@@ -499,7 +499,7 @@ pub enum Target {
 pub const SHA256: &str = "sha256";
 
 /// An archive of a release page. In the list its name has `{version}`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Archive {
     pub name: String,
     /// The extension of each file that has to be there beside it.

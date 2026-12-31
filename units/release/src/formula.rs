@@ -212,6 +212,7 @@ mod tests {
     fn demo() -> Formula {
         Formula {
             name: "demo".into(),
+            target: "tap-demo".into(),
             template: None,
             archives: ["mac", "linux"]
                 .map(|on| format!("demo-{V}-{on}.tar.gz"))

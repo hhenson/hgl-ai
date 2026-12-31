@@ -18,6 +18,8 @@ const ACTIONS: &str = "github-actions";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Formula {
     pub name: String,
+    /// The target of the list, which names its check.
+    pub target: String,
     /// Its template in the released repository, where it has one.
     pub template: Option<String>,
     /// The archives that it installs from: each of them, and nothing else.
@@ -92,6 +94,7 @@ impl Tap {
                 branch: branch.replace("{version}", version),
                 formulae: vec![Formula {
                     name: formula.clone(),
+                    target: name.clone(),
                     template: template.clone(),
                     archives: its,
                     bottles: bottles.clone(),

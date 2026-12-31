@@ -28,8 +28,8 @@ use super::{
 use crate::{
     figures::Figures,
     formula,
-    list::Entry,
-    published::{self, Aim, Page, Wanted},
+    list::{Archive, Entry},
+    published::{self, Aim, Compared, Page, Wanted},
     run::{ProofState, StepState},
     schema,
     sources::{Foreign, Publisher, Wrong},
@@ -190,42 +190,55 @@ impl Preparer {
         Ok(Looked::On)
     }
 
-    /// The release page, each file of which was read and compared as it is there now. That is kept
-    /// by the number and the checksum of each file, so what came or was replaced since is read
-    /// too, and what did not change is read once.
+    /// The release page, with every file that the list names and no other, each of which was read
+    /// and compared as it is there now. The set is looked at each time. What was read is kept by
+    /// the number and the checksum of each file, so what came or was replaced since is read too,
+    /// and what did not change is read once.
     async fn verified(&self, out: &Out<'_>, held: &Held) -> Result<Page> {
         let page = out.page().await?;
-        let Some(wanted) = stops(published::wanted(out.r, &out.version))? else {
+        let is_aside = |name: &str| is_aside(held, name);
+        let wanted = stops(published::wanted(out.r, &out.version, is_aside))?;
+        // With each of its checks set aside nothing is asked of the page.
+        let Some(wanted) = wanted.filter(|wanted| !wanted.targets.is_empty()) else {
             return Ok(page);
         };
-        let is_aside = |name: &String| {
-            let step = held.run.step(&format!("check-{name}"));
-            step.is_some_and(|step| step.state == StepState::SetAside)
+        check_set(out, &wanted, &page)?;
+        let mut own = page.clone();
+        own.files
+            .retain(|file| !wanted.aside.contains(&file.asset.name));
+        let now = Compared {
+            files: published::identity(&own),
+            archives: wanted.archives,
         };
-        if wanted.targets.iter().any(is_aside) {
-            return Ok(page);
-        }
-        let now = published::identity(&page);
         let mut w = waits::of(self.hub.as_ref(), &held.run).await?;
         if w.waits.verified.as_ref() != Some(&now) {
-            check_files(out, &wanted, &page).await?;
+            check_bytes(out, &now.archives, &own).await?;
             w.waits.verified = Some(now);
             w.save(self.hub.as_ref()).await?;
         }
         Ok(page)
     }
 
-    /// Before the release counts as published: its files are still those that were compared, and
-    /// the tap's `main` has the formulae of these.
+    /// Before the release counts as published: its files are still those that were compared, the
+    /// tap's `main` on GitHub has the formulae of these, and the forge's tap is at that commit. A
+    /// formula whose own check was set aside is not looked at.
     async fn still_stands(&self, out: &Out<'_>, held: &Held) -> Result<()> {
-        if stops(published::wanted(out.r, &out.version))?.is_none() {
+        if stops(published::wanted(out.r, &out.version, |_| false))?.is_none() {
             return Ok(());
         }
         let page = self.verified(out, held).await?;
-        if let Some(tap) = stops(Tap::of(out.r, &out.version))? {
-            let right = out.formulae(self, &tap, None, &page, "main", false);
-            stops(right.await?)?;
-        }
+        let Some(mut tap) = stops(Tap::of(out.r, &out.version))? else {
+            return Ok(());
+        };
+        tap.formulae.retain(|of| !is_aside(held, &of.target));
+        let main = self.github.take_main(&tap.repo).await?;
+        let right = out.formulae(self, &tap, None, &page, &main, false);
+        stops(right.await?)?;
+        let there = self.tap_to_forge(&tap, None).await?;
+        ensure!(
+            there == main,
+            "the tap went on from {main} to {there} meanwhile, so it is looked at again"
+        );
         Ok(())
     }
 
@@ -339,17 +352,17 @@ impl Preparer {
                      it on GitHub, and the command goes on"
                 )));
             }
-            // Before the checks, since it can take long.
             self.is_on_forge(out).await?;
-            if let Some(next) = self.wait_for_checks(out, held, &tap, pull).await? {
-                return Ok(next);
-            }
             let now = published::identity(&self.verified(out, held).await?);
             ensure!(
                 now == published::identity(&page),
                 "the files of the release page changed meanwhile, so {what} is looked at again"
             );
             self.begin(held, TAP).await?;
+            // Last of all that is read: one can be started again on the same head.
+            if let Some(next) = self.wait_for_checks(out, held, &tap, pull).await? {
+                return Ok(next);
+            }
             let merged = out.publisher.merge(&tap.repo, pull.number, &pull.head);
             merged
                 .await
@@ -410,9 +423,9 @@ impl Preparer {
         Ok(Some(Looked::Waits(Some(next))))
     }
 
-    /// The forge's tap forward to GitHub's, once that has `commit`. A commit that only the
+    /// The forge's tap forward to GitHub's, once that has `commit`, and where it is then. A commit that only the
     /// forge's has stops it, as it stops the sync.
-    async fn tap_to_forge(&self, tap: &Tap, commit: Option<&str>) -> Result<()> {
+    async fn tap_to_forge(&self, tap: &Tap, commit: Option<&str>) -> Result<String> {
         let (forge, github) = (self.forge.as_ref(), self.github.as_ref());
         let repo = tap.repo.as_str();
         if let Some(commit) = commit {
@@ -431,7 +444,7 @@ impl Preparer {
             None => e.context(format!("the forge does not have the tap {repo}")),
         })?;
         tracing::info!(%repo, commit = %main, "the forge has the tap");
-        Ok(())
+        Ok(main)
     }
 
     // --- The end ------------------------------------------------------------------------
@@ -529,8 +542,8 @@ impl Preparer {
     async fn body(&self, out: &Out<'_>, held: &Held, packages: &[Link]) -> Result<Value> {
         let run = &held.run;
         let mut links = Vec::new();
-        let has_page =
-            out.r.github_release || stops(published::wanted(out.r, &out.version))?.is_some();
+        let has_page = out.r.github_release
+            || stops(published::wanted(out.r, &out.version, |_| false))?.is_some();
         let page = match has_page {
             // Without it the event is not made yet.
             true => Some(out.page().await?),
@@ -599,9 +612,14 @@ impl Preparer {
     }
 }
 
-/// The files of the release page: each that the list names is there, no other one is, and each
-/// is what its checksum says, by its bytes.
-async fn check_files(out: &Out<'_>, wanted: &Wanted, page: &Page) -> Result<()> {
+/// Whether the check of this target was set aside.
+fn is_aside(held: &Held, target: &str) -> bool {
+    let step = held.run.step(&format!("check-{target}"));
+    step.is_some_and(|step| step.state == StepState::SetAside)
+}
+
+/// The files of the release page: each that the list names is there, and no other one is.
+fn check_set(out: &Out<'_>, wanted: &Wanted, page: &Page) -> Result<()> {
     let missing = published::missing(wanted, page);
     ensure!(
         missing.is_empty(),
@@ -617,6 +635,11 @@ async fn check_files(out: &Out<'_>, wanted: &Wanted, page: &Page) -> Result<()> 
             others.join(", ")
         )));
     }
+    Ok(())
+}
+
+/// Each of these files is what its checksum says, by its bytes.
+async fn check_bytes(out: &Out<'_>, archives: &[Archive], page: &Page) -> Result<()> {
     let mut read = BTreeMap::new();
     for file in &page.files {
         let name = &file.asset.name;
@@ -624,5 +647,5 @@ async fn check_files(out: &Out<'_>, wanted: &Wanted, page: &Page) -> Result<()> 
         let sum = sum.with_context(|| format!("{name} of the release page cannot be read"))?;
         read.insert(name.clone(), sum);
     }
-    stops(published::compare(&wanted.archives, page, &read))
+    stops(published::compare(archives, page, &read))
 }

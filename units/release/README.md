@@ -349,14 +349,18 @@ Once the workflows ended well, the run goes on to its end by these steps, in thi
   stops. What is wrong stops it at once. A person puts it right where it is, and `again` goes on.
   Do not `abandon` a release that is out: its number would count as never released.
 - **Before the tag** the run stops, at `recheck`, if one of these steps could not be done: the list
-  names no `branch` or no `checks` for a formula or no `plugin` for the Marketplace, or
+  names no `branch` or no `checks` for a formula, no `pypi_files` for the packages of `pypi` or no
+  `plugin` for the Marketplace, or
   `index_base` or `market_base` is not set. What is out cannot be taken back.
 - **A file that the list does not name** is wrong. A checksum file beside its archive counts as
   named, and so does a bottle in `optional_bottles` of its formula, which can come later.
 - **What was compared is kept** by the number and the checksum of each file. The page is read again
   at each later step, right before the merge and right before the tag on the forge. A file that
   came or was replaced since is read whole too, with all that belongs to it, and the formulae on the
-  tap's `main` have to be those of the files that are there then.
+  tap's `main` have to be those of the files that are there then. The forge's tap is brought to that
+  commit before the tag. Which files have to be there is asked of the list each time.
+- **A check that was set aside** is that of one target. The files of another one, and the formula of
+  another one, are looked at all the same, also right before the tag.
 - **A signature** is not checked here. That its bundle is there is, and the workflow verifies it
   before it publishes.
 - **A formula** is Ruby that Homebrew runs. A line that names an address or a checksum in another
