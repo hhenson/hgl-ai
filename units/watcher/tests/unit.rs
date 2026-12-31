@@ -1572,6 +1572,23 @@ async fn multipart_forge_unit_document_is_assembled_and_withdrawn_ignored() {
     assert_eq!(merged["aside"][0]["message"]["env"]["id"], "m-part2");
 }
 
+const WAITING_HEAD: &str = "1f0d3c4b5a69788796a5b4c3d2e1f00112233445";
+
+/// A pull request that waits for its review since 11:00.
+async fn write_waiting_pr(state: &dyn Hub) {
+    state
+        .doc_create(
+            "doc.state.pr.demo.5",
+            json!({
+                "repo": "demo", "number": 5, "head": WAITING_HEAD, "draft": false,
+                "waits": { "on": "review", "since": "20261220T110000Z" },
+                "folded": { "place": 2, "id": "p5" }
+            }),
+        )
+        .await
+        .unwrap();
+}
+
 async fn write_heartbeat(scheduler: &dyn Hub, at: &str) -> hgl_ai_kit::Revision {
     scheduler
         .doc_create(
@@ -1612,19 +1629,7 @@ async fn service_tick_heartbeat_deadline_raised_limits_and_check_command() {
         .await
         .unwrap();
     let hb_rev = write_heartbeat(&sched_hub, "20261220T115900Z").await;
-    state_hub
-        .doc_create(
-            "doc.state.pr.demo.5",
-            json!({
-                "repo": "demo", "number": 5,
-                "head": "1f0d3c4b5a69788796a5b4c3d2e1f00112233445",
-                "draft": false,
-                "waits": { "on": "review", "since": "20261220T110000Z" },
-                "folded": { "place": 2, "id": "p5" }
-            }),
-        )
-        .await
-        .unwrap();
+    write_waiting_pr(&state_hub).await;
 
     // `watcher check` finds ready_stalled, publishes nothing, writes no ledger.
     let err = cmd::run_check(watcher_hub.as_ref()).await.unwrap_err();
@@ -1824,18 +1829,7 @@ async fn an_unchanged_tick_after_a_restart_is_silent_and_a_bad_picture_clears_no
         )
         .await
         .unwrap();
-    let head = "1f0d3c4b5a69788796a5b4c3d2e1f00112233445";
-    state
-        .doc_create(
-            "doc.state.pr.demo.5",
-            json!({
-                "repo": "demo", "number": 5, "head": head, "draft": false,
-                "waits": { "on": "review", "since": "20261220T110000Z" },
-                "folded": { "place": 2, "id": "p5" }
-            }),
-        )
-        .await
-        .unwrap();
+    write_waiting_pr(&state).await;
     let tick = |seq: u64| {
         let body = json!({
             "schedule": "watch",
@@ -1845,7 +1839,7 @@ async fn an_unchanged_tick_after_a_restart_is_silent_and_a_bad_picture_clears_no
         });
         Draft::new("evt.scheduler.tick", body).id(format!("tick-{seq}"))
     };
-    let key = format!("ready-stalled:demo#5:{head}:review");
+    let key = format!("ready-stalled:demo#5:{WAITING_HEAD}:review");
 
     let mut first = None;
     for seq in [1, 2] {
@@ -1878,11 +1872,33 @@ async fn an_unchanged_tick_after_a_restart_is_silent_and_a_bad_picture_clears_no
     assert_eq!(published(&mem).len(), 1);
 }
 
+/// A scripted clock that tells which times were waited for. A wait ends `late` after its
+/// time, by what `late` is as it begins: so of two deadlines of one time, one is the first.
+struct Waits {
+    clock: ScriptedClock,
+    late: std::sync::Mutex<TimeDelta>,
+    until: tokio::sync::watch::Sender<Vec<DateTime<Utc>>>,
+}
+
+#[async_trait::async_trait]
+impl Clock for Waits {
+    fn now(&self) -> DateTime<Utc> {
+        self.clock.now()
+    }
+
+    async fn until(&self, time: DateTime<Utc>) {
+        let late = *self.late.lock().unwrap();
+        self.until.send_modify(|times| times.push(time));
+        self.clock.until(time + late).await;
+    }
+}
+
 /// One hub for two instances of the service, with a pull request that waits too long and a
 /// scheduler that has just written its heartbeat.
 struct Pair {
     mem: MemoryHub,
     clock: ScriptedClock,
+    waits: Arc<Waits>,
     rules: hgl_ai_kit::Revision,
     beat: hgl_ai_kit::Revision,
 }
@@ -1890,7 +1906,12 @@ struct Pair {
 impl Pair {
     async fn new() -> Self {
         let clock = ScriptedClock::new(t("20261220T120000Z"));
-        let mem = MemoryHub::new(Arc::new(clock.clone()));
+        let waits = Arc::new(Waits {
+            clock: clock.clone(),
+            late: std::sync::Mutex::default(),
+            until: tokio::sync::watch::Sender::default(),
+        });
+        let mem = MemoryHub::new(waits.clone());
         let rules = mem
             .connect("rules")
             .doc_create(
@@ -1899,22 +1920,12 @@ impl Pair {
             )
             .await
             .unwrap();
-        mem.connect("state")
-            .doc_create(
-                "doc.state.pr.demo.5",
-                json!({
-                    "repo": "demo", "number": 5,
-                    "head": "1f0d3c4b5a69788796a5b4c3d2e1f00112233445", "draft": false,
-                    "waits": { "on": "review", "since": "20261220T110000Z" },
-                    "folded": { "place": 2, "id": "p5" }
-                }),
-            )
-            .await
-            .unwrap();
+        write_waiting_pr(&mem.connect("state")).await;
         let beat = write_heartbeat(&mem.connect("scheduler"), &utc_stamp(clock.now())).await;
         Self {
             mem,
             clock,
+            waits,
             rules,
             beat,
         }
@@ -1923,6 +1934,33 @@ impl Pair {
     async fn start(&self) -> hgl_ai_kit::Running {
         let hub = Arc::new(self.mem.connect("watcher"));
         service::start(hub).await.unwrap()
+    }
+
+    /// Start an instance, and wait until its deadline is armed for [`PASSED`] after the
+    /// heartbeat. It fires `late` after that.
+    async fn start_armed(&self, late: TimeDelta) -> hgl_ai_kit::Running {
+        *self.waits.late.lock().unwrap() = late;
+        self.waits.until.send_replace(Vec::new());
+        let mut waited = self.waits.until.subscribe();
+        let running = self.start().await;
+        let due = t("20261220T120000Z") + PASSED;
+        waited.wait_for(|u| u.contains(&due)).await.unwrap();
+        running
+    }
+
+    /// The scheduler writes its heartbeat again, and that clears its incident.
+    async fn beats_again(&self) {
+        let beat = json!({
+            "instance": "host-1:42", "lease": 1, "at": utc_stamp(self.clock.now()),
+            "schedules": 1, "armed": 1, "overdue": 0
+        });
+        self.mem
+            .connect("scheduler")
+            .doc_update("doc.scheduler.heartbeat", beat, self.beat)
+            .await
+            .unwrap();
+        let stale = |key: &String| key.starts_with("scheduler-stale:");
+        self.mem.until(|mem| !active(mem).iter().any(stale)).await;
     }
 
     async fn tick(&self, id: &str, schedule: &str) -> Place {
@@ -1959,6 +1997,9 @@ async fn handled(running: &mut hgl_ai_kit::Running, id: &str) {
     let done = status.handled.iter().find(|(_, done, _)| done == id);
     assert_eq!(done.unwrap().2, hgl_ai_kit::Handled::Done);
 }
+
+/// How long after the heartbeat of a [`Pair`] it is stale.
+const PASSED: TimeDelta = TimeDelta::seconds(121);
 
 /// Where the first tick of a [`Pair`] is stored: the start of the first instance is before it.
 const TICK_PLACE: &str = "EVT/2";
@@ -2041,7 +2082,7 @@ async fn two_deadlines_report_a_stopped_scheduler_once() {
     for lowered in [false, true] {
         let pair = Pair::new().await;
         let held = pair.mem.gate(&format!("create:{LEDGER_KEY}"));
-        let first = pair.start().await;
+        let first = pair.start_armed(TimeDelta::zero()).await;
         if lowered {
             pair.clock.advance(TimeDelta::seconds(60));
             let rules = json!({ "stall_limits": { "scheduler_stale": "30s" } });
@@ -2051,7 +2092,7 @@ async fn two_deadlines_report_a_stopped_scheduler_once() {
                 .await
                 .unwrap();
         } else {
-            pair.clock.advance(TimeDelta::seconds(121));
+            pair.clock.advance(PASSED);
         }
         held.reached().await;
         pair.clock.advance(TimeDelta::seconds(5));
@@ -2060,24 +2101,37 @@ async fn two_deadlines_report_a_stopped_scheduler_once() {
         held.open();
         second.stop().await.unwrap();
 
-        let beat = json!({
-            "instance": "host-1:42", "lease": 1, "at": utc_stamp(pair.clock.now()),
-            "schedules": 1, "armed": 1, "overdue": 0
-        });
-        pair.mem
-            .connect("scheduler")
-            .doc_update("doc.scheduler.heartbeat", beat, pair.beat)
-            .await
-            .unwrap();
-        pair.mem.until(|mem| active(mem).is_empty()).await;
+        pair.beats_again().await;
         first.stop().await.unwrap();
         assert_eq!(pair.kinds(), ["scheduler_stale"]);
         pair.ledger().await;
     }
 }
 
-/// An instance ends as its deadline reports, before or after each of its writes: the other
-/// one reports once.
+/// An instance is overtaken in a tick by the deadline of the other: its round starts again
+/// at once, each incident gives one event, and it is not stuck.
+#[tokio::test]
+async fn a_tick_that_the_other_deadline_overtakes_goes_on_at_once() {
+    let pair = Pair::new().await;
+    let held = pair.mem.gate(&format!("create:{LEDGER_KEY}"));
+    let mut first = pair.start().await;
+    pair.tick("tick-1", "watch").await;
+    held.reached().await;
+    let second = pair.start_armed(TimeDelta::zero()).await;
+    // The deadline of the first waits for the round of its tick.
+    pair.clock.advance(PASSED);
+    pair.mem.until(|mem| owed_by_write(mem) == [1, 0]).await;
+    assert_eq!(pair.kinds(), ["scheduler_stale"]);
+    held.open();
+    handled(&mut first, "tick-1").await;
+    first.stop().await.unwrap();
+    second.stop().await.unwrap();
+    assert_eq!(pair.kinds(), ["scheduler_stale", "ready_stalled"]);
+    assert_eq!(pair.ledger().await.active.len(), 2);
+}
+
+/// Both instances run with their deadlines armed, and one ends as it reports, before or
+/// after each of its writes: the other finishes, with one event, and keeps the deadline.
 #[tokio::test]
 async fn a_deadline_that_one_instance_leaves_half_done_gives_one_event() {
     for point in [
@@ -2088,17 +2142,20 @@ async fn a_deadline_that_one_instance_leaves_half_done_gives_one_event() {
     ] {
         let pair = Pair::new().await;
         let held = pair.mem.gate(&point);
-        let first = pair.start().await;
-        pair.clock.advance(TimeDelta::seconds(121));
+        let late = TimeDelta::seconds(5);
+        let first = pair.start_armed(TimeDelta::zero()).await;
+        let mut second = pair.start_armed(late).await;
+        pair.clock.advance(PASSED);
         held.reached().await;
-        pair.clock.advance(TimeDelta::seconds(5));
         // The deadline is no work of the service's messages: it ends with the service.
         first.stop().await.unwrap();
-        let mut second = pair.start().await;
+        pair.clock.advance(late);
         pair.mem.until(|mem| owed_by_write(mem) == [1, 0]).await;
+        assert_eq!(pair.kinds(), ["scheduler_stale"], "{point}");
         // A tick finds the same incident: of it, nothing new.
         pair.tick("tick-1", "watch").await;
         handled(&mut second, "tick-1").await;
+        pair.beats_again().await;
         second.stop().await.unwrap();
         assert_eq!(
             pair.kinds(),
