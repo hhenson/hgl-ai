@@ -524,6 +524,7 @@ pub(crate) mod fixtures {
             tables: toml::Table::new(),
             record_limit: crate::managed::READ_LIMIT,
             expired: Default::default(),
+            user: login,
         };
         let settings = install_workers(host, layout)?;
         let file = base.join("host.toml");
@@ -662,6 +663,7 @@ if [ "$1" = builder ]; then checks change; fi
             tables: toml::Table::new(),
             record_limit: crate::managed::READ_LIMIT,
             expired: Default::default(),
+            user: login,
         };
         let s: Stage = toml::from_str(
             "host='one'\nmachine='test'\nuser='worker'\nendpoint='nats://127.0.0.1:4222'\n[program]\n[tree]\nclone_url='https://example.invalid/{repo}'\n",
