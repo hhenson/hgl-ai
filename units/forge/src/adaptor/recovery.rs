@@ -7,6 +7,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+// JetStream charges the CAS header to the same limit as the JSON. Leave
+// room for the largest revision even on a create so later updates fit.
+const PAGE_BYTES: usize = MAX_DOC_BYTES
+    - b"NATS/1.0\r\nNats-Expected-Last-Subject-Sequence: \r\n\r\n".len()
+    - (u64::MAX.ilog10() as usize + 1);
+
 impl Ingress {
     pub(super) async fn recover<T, F: Future<Output = Result<T, HubError>>>(
         &self,
@@ -65,6 +71,67 @@ impl Ingress {
         Ok(self.entries(prefix).await?.into_keys().collect())
     }
 
+    // Only a durable advance proves that a Ready slot is spent. If the
+    // deletion fails, retain the slot for the normal recovery pass.
+    async fn legacy_slots(&self, prefix: &str, old: Vec<String>) -> crate::Result<Vec<String>> {
+        let mut cursors = BTreeMap::new();
+        let mut slots = Vec::new();
+        for slot in old {
+            let Some((key, seq)) = slot
+                .rsplit_once('.')
+                .filter(|(key, _)| key.starts_with(prefix))
+            else {
+                continue;
+            };
+            let seq = seq
+                .parse::<u64>()
+                .map_err(|_| crate::invalid(format!("invalid Ready slot {slot}")))?;
+            let next = match cursors.get(key) {
+                Some(&next) => next,
+                None => {
+                    let next = self
+                        .get(key)
+                        .await?
+                        .and_then(|doc| doc.value.as_u64())
+                        .unwrap_or_default();
+                    cursors.insert(key.to_owned(), next);
+                    next
+                }
+            };
+            if seq < next {
+                let Some(doc) = self.get(&slot).await? else {
+                    continue;
+                };
+                if self.hub.doc_delete(&slot, doc.revision).await.is_ok() {
+                    continue;
+                }
+            }
+            slots.push(slot);
+        }
+        Ok(slots)
+    }
+
+    // Commit links before their children. After a conflict or lost reply,
+    // merge again with the saved page and keep every existing token.
+    async fn import(&self, prefix: &str, work: &[String]) -> crate::Result<()> {
+        if work.is_empty() {
+            return Ok(());
+        }
+        let keys = work.iter().map(String::as_str).collect::<Vec<_>>();
+        let mut pending = vec![(root(prefix), 0, keys)];
+        while let Some((name, depth, keys)) = pending.pop() {
+            let children = self
+                .recover("import work page", &name, || {
+                    import_page(self.hub.as_ref(), &name, depth, &keys)
+                })
+                .await?;
+            for (slot, keys) in children {
+                pending.push((format!("{name}.{slot:x}"), depth + 1, keys));
+            }
+        }
+        Ok(())
+    }
+
     /// Import all old keys once. An interrupted import repeats safely. A stop
     /// after the flag leaves the ordinary recovery pass to prune stale markers.
     async fn entries(&self, prefix: &str) -> crate::Result<BTreeMap<String, String>> {
@@ -77,23 +144,22 @@ impl Ingress {
         );
         if self.get(&flag).await?.is_none() {
             let old = self.list(prefix).await?;
-            for key in old {
-                // No worker can retire a queue slot before load. For the
-                // other queues a null cursor or settled record needs no marker.
-                if prefix == "doc.forge.retry." {
-                    if !key.trim_start_matches(prefix).contains('.') {
-                        continue;
+            let work = if prefix == "doc.forge.retry." {
+                self.legacy_slots(prefix, old).await?
+            } else {
+                let mut live = Vec::new();
+                for key in old {
+                    if self
+                        .get(&key)
+                        .await?
+                        .is_some_and(|doc| !doc.value.is_null() && doc.value["settled"] != true)
+                    {
+                        live.push(key);
                     }
-                } else if self
-                    .get(&key)
-                    .await?
-                    .is_none_or(|doc| doc.value.is_null() || doc.value["settled"] == true)
-                {
-                    continue;
                 }
-                self.recover("index document", &key, || mark(hub, &key))
-                    .await?;
-            }
+                live
+            };
+            self.import(prefix, &work).await?;
             self.recover("finish index", &flag, || {
                 missed::create(hub, &flag, Value::Bool(true))
             })
@@ -144,6 +210,77 @@ fn decode(doc: Option<Doc>) -> Result<(Page, Option<Revision>), HubError> {
     Ok((page, Some(doc.revision)))
 }
 
+fn bytes(value: &impl Serialize) -> usize {
+    serde_json::to_vec(value).expect("serializable index").len()
+}
+
+async fn import_page<'a>(
+    hub: &dyn Hub,
+    name: &str,
+    depth: usize,
+    keys: &[&'a str],
+) -> Result<BTreeMap<usize, Vec<&'a str>>, HubError> {
+    loop {
+        let (mut page, revision) = decode(hub.doc_get(name).await?)?;
+        let mut children = BTreeMap::<usize, Vec<&str>>::new();
+        let mut used = bytes(&page);
+        let mut changed = false;
+        for &key in keys {
+            if page.entries.contains_key(key) {
+                continue;
+            }
+            let slot = crate::fact::digest(key)
+                .chars()
+                .nth(depth)
+                .and_then(|digit| digit.to_digit(16))
+                .ok_or_else(|| HubError::Invalid(format!("work index exhausted at {name}")))?
+                as usize;
+            if !page.children[slot] {
+                let token = new_id();
+                // Count the escaped strings, colon and optional comma once
+                // per pair instead of serializing the growing page each time.
+                let extra = bytes(&key) + bytes(&token) + 1 + usize::from(!page.entries.is_empty());
+                changed = true;
+                if used + extra <= PAGE_BYTES {
+                    page.entries.insert(key.to_owned(), token);
+                    used += extra;
+                    continue;
+                }
+                if page.entries.is_empty() {
+                    return Err(HubError::Invalid(format!(
+                        "work entry too large for {name}"
+                    )));
+                }
+                page.children[slot] = true;
+                used -= b"false".len() - b"true".len();
+            }
+            children.entry(slot).or_default().push(key);
+        }
+        if !changed {
+            return Ok(children);
+        }
+        debug_assert_eq!(used, bytes(&page));
+        match save_page(hub, name, page, revision).await {
+            Ok(_) => return Ok(children),
+            Err(HubError::Conflict { .. }) => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+async fn save_page(
+    hub: &dyn Hub,
+    name: &str,
+    page: Page,
+    revision: Option<Revision>,
+) -> Result<Revision, HubError> {
+    let value = serde_json::json!(page);
+    match revision {
+        Some(rev) => hub.doc_update(name, value, rev).await,
+        None => hub.doc_create(name, value).await,
+    }
+}
+
 enum Change<'a> {
     Read,
     Mark(&'a str),
@@ -173,8 +310,7 @@ async fn change(hub: &dyn Hub, key: &str, change: Change<'_>) -> Result<Option<S
                 Change::Mark(token) => {
                     let old = page.entries.insert(key.to_owned(), token.to_owned());
                     // A link changes false to true, so it always fits.
-                    if serde_json::to_vec(&page).expect("serializable index").len() > MAX_DOC_BYTES
-                    {
+                    if bytes(&page) > PAGE_BYTES {
                         if old.is_some() || page.entries.len() == 1 {
                             return Err(HubError::Invalid(format!(
                                 "work entry too large for {name}"
@@ -186,12 +322,7 @@ async fn change(hub: &dyn Hub, key: &str, change: Change<'_>) -> Result<Option<S
                     }
                 }
             }
-            let value = serde_json::json!(page);
-            let written = match revision {
-                Some(rev) => hub.doc_update(&name, value, rev).await,
-                None => hub.doc_create(&name, value).await,
-            };
-            match written {
+            match save_page(hub, &name, page, revision).await {
                 Ok(_) if descend => break,
                 Ok(_) => return Ok(None),
                 Err(HubError::Conflict { .. }) => continue,

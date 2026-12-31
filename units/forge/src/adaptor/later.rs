@@ -454,7 +454,8 @@ impl Hub for ServiceHub<'_> {
     }
 
     async fn stream_state(&self, of: &str) -> Result<StreamState> {
-        self.hub.stream_state(of).await
+        self.read("read stream", of, || self.hub.stream_state(of))
+            .await
     }
 
     async fn event_next(

@@ -570,3 +570,47 @@ async fn migrating_live_receipts_writes_the_page_once() {
         .count();
     assert_eq!(pages, 1);
 }
+
+#[tokio::test(start_paused = true)]
+async fn migration_resumes_after_a_lost_overflow_page_reply() {
+    use crate::adaptor::recovery as index;
+    let (bus, _) = MemoryHub::scripted();
+    let hub = bus.connect(ROLE);
+    let prefix = "doc.forge.receipt.";
+    let root = "doc.forge.owed.v2.receipt";
+    let key = "doc.forge.receipt.old";
+    hub.doc_create(key, json!({"settled":false})).await.unwrap();
+    // Fill the root exactly with an unrelated marker before backfill.
+    index::mark(&hub, "doc.forge.receipt.other").await.unwrap();
+    let doc = hub.doc_get(root).await.unwrap().unwrap();
+    let header = format!(
+        "NATS/1.0\r\nNats-Expected-Last-Subject-Sequence: {}\r\n\r\n",
+        u64::MAX
+    );
+    let padding = MAX_DOC_BYTES - header.len() - serde_json::to_vec(&doc.value).unwrap().len();
+    let mut page = doc.value;
+    let entries = page["entries"].as_object_mut().unwrap();
+    let other = "doc.forge.receipt.other";
+    let token = entries.remove(other).unwrap();
+    entries.insert(format!("{other}{}", "x".repeat(padding)), token);
+    hub.doc_update(root, page, doc.revision).await.unwrap();
+
+    let mut faults = binding::skip::fault::FailReads::new(Arc::new(bus.connect(ROLE)));
+    let digest = crate::fact::digest(key);
+    faults.lose_create = Some(format!("{root}.{}", &digest[..1]));
+    {
+        let ingress = fixture(Arc::new(faults), provider(Arc::new(Scripted::new(API))));
+        let mut load = std::pin::pin!(ingress.outstanding(prefix));
+        assert!(futures::poll!(load.as_mut()).is_pending());
+    }
+    let saved = index::ticket(&hub, key).await.unwrap().unwrap();
+    assert!(
+        hub.doc_get("doc.forge.indexed.v2.receipt")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let work = receiver(&bus).outstanding(prefix).await.unwrap();
+    assert!(work.iter().any(|name| name == key));
+    assert_eq!(index::ticket(&hub, key).await.unwrap(), Some(saved));
+}

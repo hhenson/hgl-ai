@@ -1573,9 +1573,11 @@ A fork sync uses only the base repository's current PR. A merge outside
 
 Startup indexes pending batches, Ready slots, receipts, tier changes and owner
 decisions in reusable pages under `doc.forge.owed.v2.*`. Each queue gets one
-migration scan, tracked by `doc.forge.indexed.v2.*`. Startup reads the pages
-directly so deleted slots and markers add no listing traffic. A page links
-to overflow pages by key digest when it reaches the hub document limit.
+migration scan, tracked by `doc.forge.indexed.v2.*`. Migration removes Ready
+slots below the saved cursor and batches remaining entries by page.
+Startup reads the pages directly so deleted slots and markers add no listing
+traffic. Pages reserve room for the revision header and link to overflow
+pages by key digest when the next entry would exceed the hub document limit.
 New work gets a fresh token before commit. A worker clears only its own
 token. Recovery checks the original when a stop left a token behind.
 Transient startup reads and deferred snapshots retry with exponential backoff
