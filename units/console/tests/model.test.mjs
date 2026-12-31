@@ -1428,7 +1428,7 @@ test("an active task matches its usual step duration by unit, falling back to th
       task(5, { name: "WAITING", for: "review", since: "20261223T114500Z" }),
       // WAITING fallback: builder review usual is 15 min -> 20 min is late.
       task(6, { name: "WAITING", for: "review", since: "20261223T114000Z" }),
-      // Reported block uses raw state (WAITING, owner): 40 min > 30 min -> late.
+      // Even with an owner row, a reported block has no usual duration.
       task(7, { name: "WAITING", for: "owner", detail: "blocked", since: "20261223T112000Z" }),
       // Unit row with usual_s 0 is preserved (does not fall back); hour-old task is late, 0s is on time.
       task(8, { name: "BUILDING", since: "20261223T110000Z" }),
@@ -1456,7 +1456,7 @@ test("an active task matches its usual step duration by unit, falling back to th
     "demo#4": ["40 min", 2_400_000, true],
     "demo#5": ["20 min", 1_200_000, false],
     "demo#6": ["15 min", 900_000, true],
-    "demo#7": ["30 min", 1_800_000, true],
+    "demo#7": ["", null, false],
     "demo#8": ["less than a minute", 0, true],
     "demo#11": ["less than a minute", 0, false],
   });
@@ -1468,6 +1468,34 @@ test("an active task matches its usual step duration by unit, falling back to th
   assert.deepEqual([single.usual, single.usualMs, single.late], ["30 min", 1_800_000, true]);
   const withoutNow = model.task(all, "demo.1", STATUS);
   assert.deepEqual([withoutNow.usual, withoutNow.usualMs, withoutNow.late], ["30 min", 1_800_000, false]);
+});
+
+test("owner waits and blocked tasks without a turn show the reason instead of a usual duration", () => {
+  const detail = "Waiting for access to the review queue";
+  const all = {
+    ...docs(
+      task(1, stopped(detail)),
+      task(2, stopped("blocked")),
+      task(3, { name: "WAITING", for: "review", detail, since: "20261223T100000Z" }, { labels: ["blocked"] }),
+      task(4, { name: "CODING", since: "20261223T100000Z" }, { labels: ["blocked"] }),
+    ),
+    ...asks("q-1", "demo#2"),
+    "doc.state.seat.worker.impl.demo.4": { turn: { started_at: "20261223T100000Z" } },
+    "doc.state.usual.demo": { rows: [
+      { state: "WAITING", for: "owner", usual_s: 1800 },
+      { state: "WAITING", for: "review", usual_s: 900 },
+      { state: "CODING", usual_s: 1800 },
+    ] },
+  };
+  const rows = model.tasks(all, STATUS, NOW).active;
+  const by = (r) => [r.detail, r.usual, r.usualMs, r.late];
+  assert.deepEqual(Object.fromEntries(rows.map((r) => [r.name, by(r)])), {
+    "demo#1": [detail, "", null, false],
+    "demo#2": ["blocked", "", null, false],
+    "demo#3": [detail, "", null, false],
+    "demo#4": ["", "30 min", 1_800_000, true],
+  });
+  assert.deepEqual(by(model.task(all, "demo.1", STATUS, [], NOW)), [detail, "", null, false]);
 });
 
 test("a task has the time of its present turn and the limit, not of its whole state", () => {
