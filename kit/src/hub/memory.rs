@@ -69,10 +69,16 @@ fn is_cut(name: &str) -> bool {
     if let Some((call, of)) = name.split_once(':') {
         return match call {
             "ack" => of.split_once('/').is_some_and(|(stream, seq)| {
-                [EVENTS, NOTES, REQUESTS].contains(&stream) && seq.parse::<u64>().is_ok()
+                // As a `Place` is written: from 1, with no sign and no leading zero.
+                let written = |n: u64| n > 0 && n.to_string() == seq;
+                [EVENTS, NOTES, REQUESTS].contains(&stream) && seq.parse().is_ok_and(written)
             }),
-            "reader" => of.split_once('/').is_some_and(|(stream, durable)| {
-                [EVENTS, NOTES].contains(&stream) && !durable.is_empty()
+            "reader" => of.split_once('/').is_some_and(|(stream, name)| {
+                name.split_once('~').is_some_and(|(identity, durable)| {
+                    let identity = identity.replace('+', ".");
+                    super::check_reader(&identity, durable, stream).is_ok()
+                        && super::nats::consumer_name(&identity, durable) == name
+                })
             }),
             "stream" => of == EVENTS || of.strip_prefix("KV_doc_").is_some_and(is_token),
             "newest" => check_under(of).is_ok(),
@@ -2545,6 +2551,7 @@ mod tests {
             "reply.a.x",
             "ack:NOTE/1",
             "reader:EVT/a~a",
+            "reader:NOTE/bridge+host-a~desk",
             "stream:EVT",
             "stream:KV_doc_a",
             "newest:doc.a.x.",
@@ -2562,9 +2569,16 @@ mod tests {
             "alive.a.x",
             "ack:NOTE",
             "ack:KV_doc_a/1",
+            "ack:NOTE/0",
+            "ack:NOTE/01",
+            "ack:NOTE/+1",
             "nak:NOTE/1",
             "put:doc.a.x",
             "reader:REQ/a~a",
+            "reader:EVT/state",
+            "reader:EVT/~state",
+            "reader:EVT/state~",
+            "reader:EVT/bridge.host-a~state",
             "stream:NOTE",
             "newest:doc.a.x",
         ] {
