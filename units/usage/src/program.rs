@@ -25,6 +25,8 @@ struct Settings {
     seat_days: usize,
     #[serde(default = "default_cache_bytes")]
     done_cache_bytes: usize,
+    #[serde(default = "crate::spent::default_retry")]
+    spent_retry_s: std::num::NonZeroU32,
 }
 
 fn default_cache_bytes() -> usize {
@@ -239,11 +241,13 @@ impl Command for Usage {
             hub: cfg,
             seat_days,
             done_cache_bytes,
+            spent_retry_s,
         } = if order.is_some() {
             Settings {
                 hub: settings::load_from(&path, "hub")?,
                 seat_days: default_seat_days(),
                 done_cache_bytes: default_cache_bytes(),
+                spent_retry_s: crate::spent::default_retry(),
             }
         } else {
             settings::load_from(&path, "usage")?
@@ -264,10 +268,15 @@ impl Command for Usage {
                     return order.send(&hub).await;
                 }
                 if serve {
-                    crate::service::start_cached(Arc::new(hub), seat_days, done_cache_bytes)
-                        .await?
-                        .join()
-                        .await?;
+                    crate::service::start_cached(
+                        Arc::new(hub),
+                        seat_days,
+                        done_cache_bytes,
+                        spent_retry_s,
+                    )
+                    .await?
+                    .join()
+                    .await?;
                     return Ok(Done::new(serde_json::Value::Null, ""));
                 }
                 if let Some(parsed) = parsed {

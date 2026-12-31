@@ -6,12 +6,15 @@
 //! turn and publishes `evt.usage.spent.v1` idempotently under a deterministic event id.
 
 use anyhow::{Result, bail};
+use futures::StreamExt;
 use hgl_ai_kit::clock::parse_stamp;
 use hgl_ai_kit::hub::{is_host, is_seat};
 use hgl_ai_kit::{About, Draft, Hub, HubError, Message, Place, Revision, Seat, StreamState, Time};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::num::NonZeroU32;
+use std::sync::Arc;
 
 use crate::record::{Runtime, UsageRecord, check_account, check_profile, check_stamp};
 use crate::task::{Bound, Earlier, Task, TaskUsage};
@@ -304,7 +307,7 @@ const HISTORY: &str = "doc.usage.spent-history";
 
 /// The previous version can still publish after startup. Extend the import
 /// through a fixed tail on a miss, without waiting for a quiet event stream.
-pub(crate) async fn migrate(hub: &dyn Hub) -> Result<()> {
+pub(crate) async fn migrate(hub: &dyn Hub) -> Result<StreamState> {
     let cursor = hub.doc_get(HISTORY).await?;
     let state = hub.stream_state(SPENT).await?;
     let stream = state.created;
@@ -313,7 +316,7 @@ pub(crate) async fn migrate(hub: &dyn Hub) -> Result<()> {
         .filter(|doc| doc.value["stream"] == json!(stream))
         .and_then(|doc| doc.value["through"].as_u64());
     if after == Some(state.last) {
-        return Ok(());
+        return Ok(state);
     }
     let mut earlier = refusals(&state, after.unwrap_or_default());
     while let Some(msg) = earlier.next(hub).await? {
@@ -321,21 +324,28 @@ pub(crate) async fn migrate(hub: &dyn Hub) -> Result<()> {
             continue;
         }
         let key = receipt_name(&msg.env.id);
-        let held = hub.doc_get(&key).await?;
-        if held
-            .as_ref()
-            .is_some_and(|doc| doc.value["stream"] == json!(stream) && doc.value["sent"] == true)
-        {
-            continue;
-        }
         let receipt = Receipt {
             stream,
             after: msg.place.seq - 1,
             sent: true,
         };
-        // A racing writer can only have installed its own receipt. A pending
-        // one checks its own range independently of the import cursor.
-        store::put_rev(hub, &key, held.as_ref(), json!(receipt)).await?;
+        loop {
+            let held = hub.doc_get(&key).await?;
+            // Check after taking the revision. A replacement's receipt
+            // written after this check will instead lose us the CAS.
+            anyhow::ensure!(
+                hub.stream_state(SPENT).await?.created == stream,
+                "event stream replaced during spent migration"
+            );
+            if held.as_ref().is_some_and(|doc| {
+                doc.value["stream"] == json!(stream) && doc.value["sent"] == true
+            }) || store::put_rev(hub, &key, held.as_ref(), json!(receipt))
+                .await?
+                .is_some()
+            {
+                break;
+            }
+        }
     }
     anyhow::ensure!(
         hub.stream_state(SPENT).await?.created == stream,
@@ -348,7 +358,7 @@ pub(crate) async fn migrate(hub: &dyn Hub) -> Result<()> {
         json!({"stream":stream,"through":state.last}),
     )
     .await?;
-    Ok(())
+    Ok(state)
 }
 
 fn refusals(state: &StreamState, after: u64) -> Earlier {
@@ -380,14 +390,21 @@ pub async fn publish_if_spent(hub: &dyn Hub, msg: &Message) -> Result<bool> {
         return Ok(false);
     };
     let id = event_id(&turn.turn_id, &turn.at);
-    let key = receipt_name(&id);
+    let Some(event) = prepare(hub, &turn, &id).await? else {
+        return Ok(false);
+    };
+    publish(hub, &id, &event, None).await
+}
+
+async fn publish(hub: &dyn Hub, id: &str, event: &Draft, origin: Option<Time>) -> Result<bool> {
+    let key = receipt_name(id);
     let mut published = false;
-    let mut draft: Option<Draft> = None;
-    let mut imported = false;
-    let mut contested = false;
     loop {
         let held = hub.doc_get(&key).await?;
-        let state = hub.stream_state(SPENT).await?;
+        let mut state = hub.stream_state(SPENT).await?;
+        if origin.is_some_and(|stream| stream != state.created) {
+            return Ok(published);
+        }
         let receipt = held
             .as_ref()
             .map(|doc| serde_json::from_value::<Receipt>(doc.value.clone()))
@@ -396,7 +413,7 @@ pub async fn publish_if_spent(hub: &dyn Hub, msg: &Message) -> Result<bool> {
             if receipt.sent {
                 return Ok(published);
             }
-            if confirmed(hub, &state, receipt.after, &id).await? {
+            if confirmed(hub, &state, receipt.after, id).await? {
                 let done = Receipt {
                     sent: true,
                     ..receipt
@@ -409,18 +426,15 @@ pub async fn publish_if_spent(hub: &dyn Hub, msg: &Message) -> Result<bool> {
                 }
                 continue;
             }
-        } else if !imported && hub.doc_get(HISTORY).await?.is_some() {
-            migrate(hub).await?;
-            imported = true;
-            continue;
-        }
-        let Some(event) = &draft else {
-            draft = prepare(hub, &turn, &id).await?;
-            if draft.is_none() {
-                return Ok(false);
+        } else {
+            // Reserve exactly the tail we verified, even if more events
+            // arrived during import. A receipt imported here defeats our CAS.
+            let through = migrate(hub).await?;
+            if through.created != state.created {
+                continue;
             }
-            continue;
-        };
+            state = through;
+        }
         let pending = Receipt {
             stream: state.created,
             after: state.last,
@@ -429,18 +443,12 @@ pub async fn publish_if_spent(hub: &dyn Hub, msg: &Message) -> Result<bool> {
         let Some(rev) = store::put_rev(hub, &key, held.as_ref(), json!(pending)).await? else {
             continue;
         };
-        // Fence a delayed sender when possible. If unrelated traffic takes
-        // the slot, reconcile first and then append under the deterministic
-        // ID without requiring the whole stream to stand still.
-        let send = if contested {
-            event.clone()
-        } else {
-            event.clone().expected_events_tail(state.last)
-        };
+        // Even a retry may be delayed past the duplicate window.
+        let send = event.clone().expected_events_tail(state.last);
         let sent = match hub.publish(send).await {
             Ok(sent) => sent,
-            Err(HubError::Conflict { .. }) if !contested => {
-                contested = true;
+            Err(HubError::Conflict { .. }) => {
+                tokio::task::yield_now().await;
                 continue;
             }
             Err(e) => return Err(e.into()),
@@ -522,4 +530,127 @@ async fn prepare(hub: &dyn Hub, turn: &SpentTurn, id: &str) -> Result<Option<Dra
         });
     }
     Ok(Some(draft))
+}
+
+const PENDING: &str = "doc.usage.spent-pending.";
+
+#[derive(Serialize, Deserialize)]
+struct Pending {
+    stream: Time,
+    body: Value,
+    about: Option<About>,
+}
+
+/// Resolve the login while handling the turn. A later account change must
+/// not change the refusal, even if another instance finishes publication.
+pub(crate) async fn enqueue(hub: &dyn Hub, msg: &Message) -> Result<()> {
+    let Some(turn) = read_turn(msg) else {
+        return Ok(());
+    };
+    let id = event_id(&turn.turn_id, &turn.at);
+    let name = format!("{PENDING}{id}");
+    let stream = hub.stream_state(SPENT).await?.created;
+    if hub
+        .doc_get(&receipt_name(&id))
+        .await?
+        .is_some_and(|doc| doc.value["stream"] == json!(stream) && doc.value["sent"] == true)
+    {
+        return Ok(());
+    }
+    let Some(event) = prepare(hub, &turn, &id).await? else {
+        return Ok(());
+    };
+    let pending = Pending {
+        stream,
+        body: event.body,
+        about: event.about,
+    };
+    loop {
+        let held = hub.doc_get(&name).await?;
+        if held
+            .as_ref()
+            .is_some_and(|doc| doc.value["stream"] == json!(stream))
+            || hub.stream_state(SPENT).await?.created != stream
+        {
+            return Ok(());
+        }
+        if store::put_rev(hub, &name, held.as_ref(), json!(pending))
+            .await?
+            .is_some()
+        {
+            return Ok(());
+        }
+    }
+}
+
+async fn deliver(hub: &dyn Hub, name: &str) -> Result<()> {
+    let Some(doc) = hub.doc_get(name).await? else {
+        return Ok(());
+    };
+    let pending: Pending = serde_json::from_value(doc.value)?;
+    let id = name.strip_prefix(PENDING).expect("watched prefix");
+    let mut event = Draft::new(SPENT, pending.body).id(id);
+    event.about = pending.about;
+    publish(hub, id, &event, Some(pending.stream)).await?;
+    match hub.doc_delete(name, doc.revision).await {
+        Ok(()) | Err(HubError::Conflict { .. }) => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// A new watch includes outstanding work. Reopen on failure so no
+/// redelivery of the source turn is needed after an interrupted send.
+async fn watch(hub: &dyn Hub, delay: chrono::Duration) -> Result<()> {
+    let mut changes = hub.doc_watch_all(PENDING).await?;
+    let clock = hub.clock();
+    let mut retry = None;
+    loop {
+        // Keep serving other refusals if one uncertain range cannot be read.
+        let change = if let Some(at) = retry {
+            tokio::select! {
+                biased;
+                () = clock.until(at) => return Ok(()),
+                next = changes.next() => next,
+            }
+        } else {
+            changes.next().await
+        };
+        let Some(change) = change else {
+            bail!("spent watch ended")
+        };
+        let doc = change?;
+        if !doc.is_deleted()
+            && let Err(error) = deliver(hub, &doc.name).await
+        {
+            tracing::warn!(name = %doc.name, %error, "retrying pending quota refusal");
+            retry.get_or_insert_with(|| clock.now() + delay);
+        }
+    }
+}
+
+pub(crate) struct Publisher(tokio::task::JoinHandle<()>);
+
+pub(crate) fn default_retry() -> NonZeroU32 {
+    NonZeroU32::new(30).unwrap()
+}
+
+impl Publisher {
+    pub(crate) fn start(hub: Arc<dyn Hub>, retry: NonZeroU32) -> Self {
+        Self(tokio::spawn(async move {
+            let clock = hub.clock();
+            let delay = chrono::Duration::seconds(i64::from(retry.get()));
+            loop {
+                if let Err(error) = watch(hub.as_ref(), delay).await {
+                    tracing::warn!(%error, "reopening quota refusal watch");
+                    clock.until(clock.now() + delay).await;
+                }
+            }
+        }))
+    }
+}
+
+impl Drop for Publisher {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }

@@ -60,6 +60,7 @@ enum RewriteJournal {
 /// another one writes meanwhile is met by revision (hgl-ai#7296).
 pub struct UsageService {
     write_lock: Mutex<()>,
+    publisher: Option<spent::Publisher>,
     done: Mutex<rollup::DoneCache>,
     /// How many days `doc.usage.seat` shows.
     seat_days: NonZeroUsize,
@@ -80,15 +81,22 @@ pub async fn start(hub: Arc<dyn Hub>) -> hub::Result<Running> {
 /// subsequent reading or rewrite can erase their recovery evidence, and counting the runs
 /// and turns from before usage first read them.
 pub async fn start_with(hub: Arc<dyn Hub>, seat_days: NonZeroUsize) -> hub::Result<Running> {
-    start_cached(hub, seat_days, rollup::MAX_PUBLIC_BYTES).await
+    start_cached(
+        hub,
+        seat_days,
+        rollup::MAX_PUBLIC_BYTES,
+        spent::default_retry(),
+    )
+    .await
 }
 
 pub(crate) async fn start_cached(
     hub: Arc<dyn Hub>,
     seat_days: NonZeroUsize,
     cache_bytes: usize,
+    spent_retry_s: std::num::NonZeroU32,
 ) -> hub::Result<Running> {
-    let svc = UsageService::with_cache(seat_days, cache_bytes);
+    let mut svc = UsageService::with_cache(seat_days, cache_bytes);
     let ready = async {
         svc.settle_all_pending(hub.as_ref()).await?;
         cost::settle_pending(hub.as_ref()).await?;
@@ -104,6 +112,7 @@ pub(crate) async fn start_cached(
             Err(other) => HubError::Invalid(other.to_string()),
         });
     }
+    svc.publisher = Some(spent::Publisher::start(hub.clone(), spent_retry_s));
     Service::new("usage", env!("CARGO_PKG_VERSION"), hub)
         .consume(&[
             "evt.bridge.account",
@@ -206,6 +215,7 @@ impl UsageService {
     fn with_cache(seat_days: NonZeroUsize, cache_bytes: usize) -> Self {
         Self {
             write_lock: Mutex::default(),
+            publisher: None,
             done: Mutex::new(rollup::DoneCache::new(cache_bytes)),
             seat_days,
         }
@@ -378,8 +388,14 @@ impl UsageService {
 
     async fn handle_spent(&self, hub: &dyn Hub, msg: &Message) -> Handled {
         let _guard = self.write_lock.lock().await;
-        match spent::publish_if_spent(hub, msg).await {
-            Ok(_) => Handled::Done,
+        let result = if self.publisher.is_some() {
+            spent::enqueue(hub, msg).await
+        } else {
+            // A standalone handler has no background worker.
+            spent::publish_if_spent(hub, msg).await.map(drop)
+        };
+        match result {
+            Ok(()) => Handled::Done,
             Err(e) => Handled::Stuck(format!("{e:#}")),
         }
     }

@@ -626,8 +626,18 @@ async fn upgrade_imports_legacy_spent_before_and_after_the_initial_scan() {
 
 #[tokio::test]
 async fn unrelated_events_at_publication_do_not_stall_spent() {
+    contend(false).await;
+}
+
+#[tokio::test]
+async fn a_delayed_retry_cannot_duplicate_a_competing_send() {
+    contend(true).await;
+}
+
+async fn contend(competing_sender: bool) {
     let (b, msg) = refusal(bench()).await;
-    let send = b.svc.handle(&b.ctx, &msg);
+    let hub = b.ctx.hub.as_ref();
+    let send = spent::publish_if_spent(hub, &msg);
     tokio::pin!(send);
     let first = b.bus.gate("publish:evt.usage.spent");
     let second = b.bus.gate("publish:evt.usage.spent");
@@ -635,20 +645,136 @@ async fn unrelated_events_at_publication_do_not_stall_spent() {
         () = first.reached() => {}
         _ = &mut send => panic!("missed first publication"),
     }
+    hub.publish(Draft::new("evt.usage.cost", json!({})))
+        .await
+        .unwrap();
+    first.open();
+    tokio::select! {
+        () = second.reached() => {}
+        _ = &mut send => panic!("missed retry"),
+    }
+    if competing_sender {
+        assert!(spent::publish_if_spent(hub, &msg).await.unwrap());
+        b.clock.advance(chrono::Duration::days(3));
+    } else {
+        hub.publish(Draft::new("evt.usage.cost", json!({})))
+            .await
+            .unwrap();
+    }
+    second.open();
+    assert_eq!(send.await.unwrap(), !competing_sender);
+    assert_eq!(b.spent_events().len(), 1);
+}
+
+#[tokio::test]
+async fn legacy_send_during_resolution_is_covered_even_after_a_cut() {
+    let b = bench();
+    hgl_ai_usage::start(b.ctx.hub.clone())
+        .await
+        .unwrap()
+        .stop()
+        .await
+        .unwrap();
+    let (b, msg) = refusal(b).await;
+    let hub = b.ctx.hub.as_ref();
+    let gate = b.bus.gate("get:doc.usage.account.claude.5e1f0c2a9b77");
+    let send = spent::publish_if_spent(hub, &msg);
+    tokio::pin!(send);
+    tokio::select! {
+        () = gate.reached() => {}
+        _ = &mut send => panic!("missed account lookup"),
+    }
+    let id = spent::event_id(
+        msg.body["id"].as_str().unwrap(),
+        msg.body["ended_at"].as_str().unwrap(),
+    );
+    hub.publish(Draft::new(spent::SPENT, json!({})).id(&id))
+        .await
+        .unwrap();
+    b.bus.cut(spent::SPENT, 0);
+    gate.open();
+    assert!(!send.await.unwrap());
+    b.clock.advance(chrono::Duration::days(3));
+    assert!(!spent::publish_if_spent(hub, &msg).await.unwrap());
+    assert_eq!(
+        b.bus
+            .stored()
+            .iter()
+            .filter(|m| m.subject == spent::SPENT)
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn an_old_import_cannot_replace_a_new_streams_receipt() {
+    let (b, msg) = refusal(bench()).await;
+    let hub = b.ctx.hub.as_ref();
+    assert!(spent::publish_if_spent(hub, &msg).await.unwrap());
+    let key = format!("doc.usage.spent-receipt.{}", b.spent_events()[0].env.id);
+    let receipt = hub.doc_get(&key).await.unwrap().unwrap();
+    hub.doc_delete(&key, receipt.revision).await.unwrap();
+    let fault = super::fail_read(&b.ctx, "gate-spent-read");
+    let gate = b.bus.gate("get:doc.usage.test-spent-read");
+    let import = spent::publish_if_spent(fault.as_ref(), &msg);
+    tokio::pin!(import);
+    tokio::select! {
+        () = gate.reached() => {}
+        _ = &mut import => panic!("missed import"),
+    }
+    b.bus.remake_stream(hgl_ai_kit::hub::EVENTS);
+    assert!(spent::publish_if_spent(hub, &msg).await.unwrap());
+    let fresh = hub.doc_get(&key).await.unwrap().unwrap();
+    gate.open();
+    assert!(import.await.is_err());
+    assert_eq!(hub.doc_get(&key).await.unwrap().unwrap(), fresh);
+    b.clock.advance(chrono::Duration::days(3));
+    assert!(!spent::publish_if_spent(hub, &msg).await.unwrap());
+    assert_eq!(b.spent_events().len(), 1);
+}
+
+#[tokio::test]
+async fn legacy_catch_up_runs_outside_the_reader_and_resumes_after_stop() {
+    let b = bench();
+    hgl_ai_usage::start(b.ctx.hub.clone())
+        .await
+        .unwrap()
+        .stop()
+        .await
+        .unwrap();
+    let fault = super::fail_read(&b.ctx, "gate-spent-read");
+    let mut service = hgl_ai_usage::start(fault).await.unwrap();
+    let gate = b.bus.gate("get:doc.usage.test-spent-read");
     b.ctx
         .hub
         .publish(Draft::new("evt.usage.cost", json!({})))
         .await
         .unwrap();
-    first.open();
-    let result = tokio::select! {
-        () = second.reached() => {
-            b.ctx.hub.publish(Draft::new("evt.usage.cost",json!({}))).await.unwrap();
-            second.open();
-            send.await
-        }
-        result = &mut send => result,
-    };
-    assert_eq!(result, Handled::Done);
+    let (b, _) = refusal(b).await;
+    tokio::select! {
+        () = gate.reached() => {}
+        status = service.wait(|s|s.stuck.is_some()) => panic!("turn stuck: {:?}",status.stuck),
+    }
+    b.publish(
+        "evt.bridge.account",
+        1,
+        "next-reading",
+        "host-a",
+        account_reading("host-a", "claude-a", "abcdef123456", None),
+    )
+    .await;
+    let status = service
+        .wait(|s| s.stuck.is_some() || s.handled.iter().any(|(_, id, _)| id == "next-reading"))
+        .await;
+    assert_eq!(status.stuck, None);
+    assert!(b.spent_events().is_empty());
+    service.stop().await.unwrap();
+    let restarted = hgl_ai_usage::start(b.ctx.hub.clone()).await.unwrap();
+    b.bus
+        .until(|bus| bus.stored().iter().any(|m| m.subject == spent::SPENT))
+        .await;
+    gate.open();
+    restarted.stop().await.unwrap();
     assert_eq!(b.spent_events().len(), 1);
+    assert_eq!(b.spent_events()[0].body["account"], "5e1f0c2a9b77");
 }

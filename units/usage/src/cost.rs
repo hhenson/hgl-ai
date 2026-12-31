@@ -2595,11 +2595,8 @@ pub async fn settle_pending(hub: &dyn Hub) -> Result<()> {
         let (repo, pr): (String, u64) = serde_json::from_value(doc.value)?;
         let (_, state) = load::<PrState>(hub, &pr_state_name(&repo, pr)?).await?;
         if !state.repo.is_empty() && may_be_empty(&state) {
-            // A create can be in flight even after another publisher deleted
-            // the output. Only its writer can retire this marker while absent.
-            if hub.doc_get(&cost_doc_name(&repo, pr)?).await?.is_none() {
-                continue;
-            }
+            // An absent output completes a delete. A delayed create is
+            // independently recoverable by public name in settle_unmarked.
             publish_pr(hub, &repo, pr)
                 .await?
                 .map_err(anyhow::Error::msg)?;

@@ -1368,8 +1368,7 @@ fn rewrite_req(
 }
 
 /// Wrapper hub that injects a single `Unreachable` error on `doc_get` or drops one
-/// `doc_update` ack after committing the write to the underlying hub. It has no bounded reads
-/// of the stream, and no `fetch` where `fail_get` names that.
+/// `doc_update` ack after committing the write to the underlying hub. It allows bounded reads only for spent events, and no `fetch` where `fail_get` names that.
 struct FaultHub {
     inner: Arc<dyn Hub>,
     fail_get: std::sync::Mutex<Option<String>>,
@@ -1437,6 +1436,26 @@ impl Hub for FaultHub {
             return Err(hgl_ai_kit::HubError::Invalid("a read of the stream".into()));
         }
         self.inner.fetch(id).await
+    }
+    async fn event_next(
+        &self,
+        filters: &[String],
+        after: &Place,
+        through: &Place,
+    ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::EventStep> {
+        if filters != ["evt.usage.spent"] {
+            return Err(hgl_ai_kit::HubError::Invalid(
+                "unexpected bounded read".into(),
+            ));
+        }
+        let step = self.inner.event_next(filters, after, through).await?;
+        if self.fail_get.lock().unwrap().as_deref() == Some("gate-spent-read") {
+            self.inner.doc_get("doc.usage.test-spent-read").await?;
+        }
+        Ok(step)
+    }
+    async fn doc_watch_all(&self, prefix: &str) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Revisions> {
+        self.inner.doc_watch_all(prefix).await
     }
     async fn stream_state(&self, of: &str) -> hgl_ai_kit::hub::Result<hgl_ai_kit::StreamState> {
         self.inner.stream_state(of).await

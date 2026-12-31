@@ -1569,7 +1569,7 @@ async fn failed_corrective_delete_recovers_on_redelivery_and_restart() {
         ));
         assert!(b.cost("demo", 41).await.is_none());
 
-        // A restart overlaps the delayed create. It cannot retire that writer.
+        // Startup clears the marker. Public names must cover the delayed create.
         cost::settle_pending(b.ctx.hub.as_ref()).await.unwrap();
         // Permit the stale create (after=1) and fail the corrective delete.
         b.bus.cut("doc.usage.cost.demo.41", 1);
@@ -1583,7 +1583,7 @@ async fn failed_corrective_delete_recovers_on_redelivery_and_restart() {
             let h = json!({"through": 10});
             hub.doc_create("doc.usage.cost-history", h).await.unwrap();
             assert!(
-                !hub.doc_keys("doc.usage.cost-pending.")
+                hub.doc_keys("doc.usage.cost-pending.")
                     .await
                     .unwrap()
                     .is_empty()
@@ -1767,4 +1767,21 @@ async fn legacy_publisher_can_resurrect_an_empty_pr_after_migration() {
             .unwrap()
             .is_none()
     );
+}
+
+#[tokio::test]
+async fn restart_retires_a_marker_left_after_the_delete() {
+    let b = bench();
+    let hub = b.ctx.hub.as_ref();
+    let key = "doc.usage.cost-pr.demo.41";
+    let marker = "doc.usage.cost-pending.demo.41";
+    hub.doc_create(key, json!({"repo":"demo","pr":41}))
+        .await
+        .unwrap();
+    hub.doc_create(marker, json!(["demo", 41])).await.unwrap();
+    cost::settle_pending(hub).await.unwrap();
+    assert!(hub.doc_get(marker).await.unwrap().is_none());
+    let fault = super::fail_read(&b.ctx, key);
+    cost::settle_pending(fault.as_ref()).await.unwrap();
+    assert!(fault.fail_get.lock().unwrap().is_some());
 }

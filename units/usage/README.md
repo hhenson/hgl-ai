@@ -187,8 +187,8 @@ For the tokens of a task, copied and adapted from v2 at `69318a31`:
   over 128 characters are cut with a SHA-256 suffix as in `doc.usage.seat.v1`.
 - The first start counts what the hub still has; `doc.usage.cost-history` marks it done.
 - Last-link changes and concurrent creates keep separate `doc.usage.cost-pending.*`
-  markers. Startup retains evidence for a delayed create while its output is absent.
-  Older writers leave no marker. To catch those creates too, startup compares public
+  markers. Startup clears settled markers even when the output is absent.
+  To catch delayed creates and older writers without markers, startup compares public
   names with `doc.usage.cost-permanent.*` and reads private state for candidates.
   Only irreversible links or events can establish that a PR cannot become empty.
 
@@ -213,11 +213,15 @@ For the tokens of a task, copied and adapted from v2 at `69318a31`:
   publication rather than emitting an invalid event.
 - The event id is `allowance-spent-<24 hex>` (SHA-256 of `<turn_id>\0<ended_at>`),
   recorded in `doc.usage.spent-receipt.<id>` with the event stream creation time.
-  Startup and receipt misses import spent events since the saved stream position
-  to cover older writers during a roll. The first send checks the stream tail.
-  If other traffic wins that place, usage checks for the refusal through a fixed
-  tail and retries by ID without requiring a quiet stream. After a lost reply
-  it checks the whole uncertain range, even past the duplicate window.
+  The service saves the resolved refusal in `doc.usage.spent-pending.<id>`
+  before acknowledging the turn. A separate publisher watches these documents,
+  including those left by a stop. It retries a failed watch or delivery after
+  `spent_retry_s` seconds in `[usage]` (positive, default 30).
+- Startup and the publisher import spent events since the saved stream position
+  to cover older writers during a roll. Every send requires the verified tail.
+  If traffic wins that place or the reply is lost, the publisher checks the
+  uncertain range before retrying, even past the duplicate window. Account
+  readings can proceed during this check.
 
 ## Per-model and per-host records
 
