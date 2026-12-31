@@ -60,15 +60,17 @@ pub async fn cas(
 }
 
 // v2 runbook archive: an existing entry is success only for identical content.
-async fn once(h: &dyn Hub, key: &str, value: Value) -> Result<bool> {
+// Return the hub's write time for a previous entry, None for a fresh write.
+async fn once(h: &dyn Hub, key: &str, value: Value) -> Result<Option<Time>> {
     if cas(h, key, value.clone(), None).await?.is_none() {
-        ensure!(
-            h.doc_get(key).await?.is_some_and(|d| d.value == value),
-            "history disagrees with committed change"
-        );
-        return Ok(false);
+        let previous = h
+            .doc_get(key)
+            .await?
+            .filter(|d| d.value == value)
+            .context("history disagrees with committed change")?;
+        return Ok(Some(previous.created));
     }
-    Ok(true)
+    Ok(None)
 }
 // A bucket write can be visible before finish archives it. Never restore a
 // review policy from that write alone, or from a different revision's event.
@@ -237,10 +239,16 @@ async fn finish(h: &dyn Hub, claim: Revision, plan: Plan) -> Result<Option<Value
         // an edit whose request id was lost from the retained event.
         archive["request"] = event["request"].clone();
     }
-    let new_archive = once(h, &revision_key(revision.0), archive).await?;
+    let archived = once(h, &revision_key(revision.0), archive).await?;
     let id = format!("rules-rev-{revision}");
-    // Only recovery after the archive write may need to scan the stream.
-    if new_archive || h.fetch(&id).await?.is_none() {
+    // Publication follows the immutable archive. Its age bounds the event's
+    // age even for an old tick. Fall back to lookup on clock disagreement.
+    let retry_safe = archived.is_none_or(|created| {
+        (h.clock().now() - created)
+            .to_std()
+            .is_ok_and(|age| age < hgl_ai_kit::testing::layout::DUPLICATE_WINDOW)
+    });
+    if retry_safe || h.fetch(&id).await?.is_none() {
         h.publish(Draft::new("evt.rules.changed", event.clone()).id(id))
             .await?;
     }

@@ -2417,3 +2417,14 @@ async fn stuck_account_report_names_the_failed_read() {
     assert!(why.contains("failed at get:doc.rules.login."), "{why}");
     assert_eq!(Rules.handle(&ctx, &report).await, Handled::Done);
 }
+
+#[test]
+fn stuck_detail_keeps_context_and_masks_the_cause() {
+    let err = anyhow::anyhow!("read failed\ntoken=fixture end").context("loading journal");
+    assert_eq!(
+        stuck(&err),
+        Handled::Stuck(
+            r"rules change incomplete: loading journal: read failed\n[redacted] end".into()
+        )
+    );
+}

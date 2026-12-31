@@ -1,6 +1,15 @@
 use super::*;
 use chrono::Duration;
 
+async fn handle_with_reader(ctx: &Ctx, event: &Message) {
+    assert_eq!(
+        Rules
+            .handle_with_waiver_readers(ctx, event, &["reviewed"])
+            .await,
+        Handled::Done
+    );
+}
+
 fn stored() -> Value {
     serde_json::from_str(include_str!(
         "../../../../contracts/rules/doc.rules.v2.examples/ok/waiver.json"
@@ -212,7 +221,7 @@ async fn head_cleanup_works_on_either_side_of_state_folding() {
                 .await
                 .unwrap();
         } else {
-            assert_eq!(Rules.handle(&ctx, &older).await, Handled::Done);
+            handle_with_reader(&ctx, &older).await;
         }
         if legacy == "replacement-open" {
             let key = format!("doc.rules.waiver-head.demo.13.{waived_head}");
@@ -221,7 +230,7 @@ async fn head_cleanup_works_on_either_side_of_state_folding() {
                 .await
                 .unwrap();
         } else if let Some(replacement) = replacement {
-            assert_eq!(Rules.handle(&ctx, &replacement).await, Handled::Done);
+            handle_with_reader(&ctx, &replacement).await;
             // Simulate a PR-only marker newer than the explicit replacement
             // binding, as an older writer could leave behind.
             if stale_link {
@@ -238,7 +247,7 @@ async fn head_cleanup_works_on_either_side_of_state_folding() {
                 .await
                 .unwrap();
             let corrected = forge.read_at(&corrected.place).await.unwrap().unwrap();
-            assert_eq!(Rules.handle(&ctx, &corrected).await, Handled::Done);
+            handle_with_reader(&ctx, &corrected).await;
             if legacy == "same-second" {
                 clock.advance(Duration::seconds(1));
             }
@@ -249,7 +258,7 @@ async fn head_cleanup_works_on_either_side_of_state_folding() {
                 .await
                 .unwrap();
             let repeated = forge.read_at(&repeated.place).await.unwrap().unwrap();
-            assert_eq!(Rules.handle(&ctx, &repeated).await, Handled::Done);
+            handle_with_reader(&ctx, &repeated).await;
             clock.advance(Duration::seconds(1));
         }
         let archived = ok(&ctx, &set("archive", "tasks_in_hand", json!(2))).await;
@@ -279,7 +288,7 @@ async fn head_cleanup_works_on_either_side_of_state_folding() {
             .await
             .unwrap();
         let newer = forge.read_at(&newer.place).await.unwrap().unwrap();
-        assert_eq!(Rules.handle(&ctx, &newer).await, Handled::Done);
+        handle_with_reader(&ctx, &newer).await;
         if legacy == "supplement" {
             assert_eq!(current(&ctx).await["waivers"], stored()["waivers"]);
             for (id, n, head) in [
@@ -294,7 +303,7 @@ async fn head_cleanup_works_on_either_side_of_state_folding() {
                     .await
                     .unwrap();
                 let event = forge.read_at(&sent.place).await.unwrap().unwrap();
-                assert_eq!(Rules.handle(&ctx, &event).await, Handled::Done);
+                handle_with_reader(&ctx, &event).await;
                 assert_eq!(current(&ctx).await["waivers"], stored()["waivers"]);
             }
             let receipt = ctx
@@ -332,7 +341,7 @@ async fn head_cleanup_works_on_either_side_of_state_folding() {
                 .await
                 .unwrap();
             let moved = forge.read_at(&moved.place).await.unwrap().unwrap();
-            assert_eq!(Rules.handle(&ctx, &moved).await, Handled::Done);
+            handle_with_reader(&ctx, &moved).await;
             if legacy == "same-second" {
                 assert_eq!(current(&ctx).await["waivers"], stored()["waivers"]);
             } else {
@@ -356,9 +365,9 @@ async fn head_cleanup_works_on_either_side_of_state_folding() {
                 .await
                 .unwrap();
             let returned = forge.read_at(&returned.place).await.unwrap().unwrap();
-            assert_eq!(Rules.handle(&ctx, &returned).await, Handled::Done);
+            handle_with_reader(&ctx, &returned).await;
             // A late replay cannot displace the newer push while the task link is missing.
-            assert_eq!(Rules.handle(&ctx, &older).await, Handled::Done);
+            handle_with_reader(&ctx, &older).await;
             state.doc_create(task, row).await.unwrap();
             state
                 .doc_create(
@@ -422,7 +431,7 @@ async fn an_untagged_push_can_end_a_waiver_when_the_pr_itself_is_the_task() {
             .await
             .unwrap();
         let event = forge.read_at(&found.place).await.unwrap().unwrap();
-        assert_eq!(Rules.handle(&ctx, &event).await, Handled::Done);
+        handle_with_reader(&ctx, &event).await;
     }
     assert!(current(&ctx).await.get("waivers").is_none());
 }

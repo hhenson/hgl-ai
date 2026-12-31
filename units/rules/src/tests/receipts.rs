@@ -175,7 +175,7 @@ async fn recent_publication_retries_without_a_history_lookup() {
 }
 
 #[tokio::test]
-async fn at_the_duplicate_window_recovery_checks_history_before_publishing() {
+async fn recovery_checks_history_at_the_window_boundary_or_on_clock_reversal() {
     let (bus, clock) = MemoryHub::scripted();
     let cut = fault::FailOnce::new(context(&bus).hub);
     let edit = set("change", "tasks_in_hand", json!(2));
@@ -187,17 +187,18 @@ async fn at_the_duplicate_window_recovery_checks_history_before_publishing() {
     );
     assert!(cut.fired());
     assert_eq!(bus.stored().len(), 1);
-
-    clock.advance(
-        chrono::Duration::from_std(hgl_ai_kit::testing::layout::DUPLICATE_WINDOW).unwrap(),
-    );
-    cut.arm("fetch:rules-rev-", 0, false);
-    assert!(
-        store::apply(cut.as_ref(), store::Input::Initialize)
-            .await
-            .is_err()
-    );
-    assert!(cut.fired());
+    let window = chrono::Duration::from_std(hgl_ai_kit::testing::layout::DUPLICATE_WINDOW).unwrap();
+    let written = clock.now();
+    for age in [-window, window] {
+        clock.set(written + age);
+        cut.arm("fetch:rules-rev-", 0, false);
+        assert!(
+            store::apply(cut.as_ref(), store::Input::Initialize)
+                .await
+                .is_err()
+        );
+        assert!(cut.fired());
+    }
     store::apply(cut.as_ref(), store::Input::Initialize)
         .await
         .unwrap();

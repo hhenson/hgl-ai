@@ -150,6 +150,14 @@ pauses of up to a minute, also past its `until`: the write may have landed.
 A refusal is final. `doc.rules.archive.rN` retains the document and event
 beyond the bucket history. Login reports are ordered by event position.
 
+On recovery the writer republishes under the same event ID while the archive
+is younger than the hub duplicate window. At the deadline or later, or if
+the archive appears to be in the future, it checks for the event first.
+
+While no service reads task waivers, PR events leave no waiver history.
+Before enabling the first proof, define when to remove push receipts,
+heads and bindings.
+
 On rollback keep a refusal-aware rules reader. New refusals use
 `refusal_fingerprint` even in a pending journal outcome. The reader at
 `f3a08bb2` rejects those IDs as already used. Earlier receipts containing
