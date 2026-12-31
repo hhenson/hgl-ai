@@ -16,6 +16,7 @@ use crate::{
     again::{self, Later, RUN},
     events::NotRun,
 };
+use futures::StreamExt;
 use hgl_ai_kit::Time;
 
 /// The work of one ask of a worker, for as long as the task lasts.
@@ -439,6 +440,85 @@ async fn tell(
 
 pub(super) const RUNS: &str = "doc.tester.run.";
 
+/// The records of this kind that `ours` takes, made in the second of the work
+/// `since` or later, with so many `reads` at once. No key names an ask, so this
+/// goes through the work of every task since then: only for what is rare.
+pub(super) async fn made_since(
+    hub: &dyn Hub,
+    (prefix, since): (&str, &str),
+    reads: usize,
+    ours: impl Fn(&Value) -> bool,
+) -> Result<Vec<Value>> {
+    let mut keys = hub.doc_keys(prefix).await?;
+    keys.retain(|key| {
+        let id = key.strip_prefix(prefix).unwrap_or_default();
+        id.get(..15) >= since.get(..15)
+    });
+    let mut docs = futures::stream::iter(keys)
+        .map(|key| async move { hub.doc_get(&key).await })
+        .buffered(reads);
+    let mut found = Vec::new();
+    while let Some(doc) = docs.next().await {
+        if let Some(doc) = doc?
+            && doc.name.strip_prefix(prefix) == doc.value["id"].as_str()
+            && ours(&doc.value)
+        {
+            found.push(doc.value);
+        }
+    }
+    Ok(found)
+}
+
+/// The attempt that no other one follows. The links order those made in the same
+/// second: `again_of` of a Ready build, `retry_of` of a test run.
+fn newest_try(tries: &[Value]) -> Option<&Value> {
+    let over = |old: &Value| {
+        tries.iter().any(|r| {
+            let links = [&r["again_of"], &r["retry_of"], &r["replaces"]];
+            r["id"] != old["id"]
+                && (links.contains(&&old["id"]) || r["id"] == old["replaced"]["by"])
+        })
+    };
+    let last = tries.iter().filter(|r| !over(r));
+    last.max_by_key(|r| r["id"].as_str())
+}
+
+/// The head of a Ready build that this open ask still waits for, by its active
+/// attempt: the bridge keeps the first reference while others take over. None if
+/// that attempt or its release run was stopped or given up. One that failed
+/// counts: its own note is on the way to the worker.
+pub(super) async fn builds_at(
+    hub: &dyn Hub,
+    ask: &Value,
+    reruns: &[Rerun],
+    reads: usize,
+) -> Result<Option<String>> {
+    let (Some(id), Some(first)) = (ask["id"].as_str(), ask["ref"].as_str()) else {
+        return Ok(None);
+    };
+    let ours = |b: &Value| b["asked"]["request"]["env"]["id"] == id;
+    let builds = made_since(hub, ("doc.builder.build.", first), reads, ours).await?;
+    let build = newest_try(&builds);
+    let mut over = build.is_some_and(|b| b["status"] == "stopped")
+        || reruns.iter().any(|r| r.given_up(false, id, build));
+    if let Some(made) = build.filter(|b| b["status"] == "pass")
+        && let Some(made) = made["id"].as_str()
+    {
+        let ours = |r: &Value| {
+            let event = &r["asked"]["event"];
+            event["ask"] == id && event["build"] == made
+        };
+        let runs = made_since(hub, (RUNS, made), reads, ours).await?;
+        if let Some(run) = newest_try(&runs) {
+            over |= run["status"] == "stopped"
+                || reruns.iter().any(|r| r.given_up(true, id, Some(run)));
+        }
+    }
+    let head = ask["head"].as_str();
+    let head = head.or_else(|| build?["head"].as_str());
+    Ok(head.filter(|_| !over).map(str::to_owned))
+}
+
 /// The EVT of the event that says of this build or test run that it was not run,
 /// where an earlier version saved its place alone.
 pub(super) async fn not_run_in(hub: &dyn Hub, test: bool, id: &str, seq: u64) -> Result<Origin> {
@@ -507,6 +587,15 @@ impl Rerun {
             return Ok(Wait::Over);
         }
         Ok(folded.map_or(Wait::Hidden, |_| Wait::Stands))
+    }
+
+    /// Whether this was the last word on the active attempt at this ask. Without
+    /// a record of any attempt it is of the ask.
+    fn given_up(&self, test: bool, ask: &str, active: Option<&Value>) -> bool {
+        self.test == test
+            && self.ask.as_deref() == Some(ask)
+            && matches!(self.next, Next::Told)
+            && active.is_none_or(|active| active["id"] == self.id.as_str())
     }
 
     /// Whether the same ask has newer work on record: the same again, or for a
