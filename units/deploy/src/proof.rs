@@ -449,16 +449,32 @@ impl Plan {
         }
     }
 
-    /// Somebody asked for this version, and it is not on every host yet: the request waits,
-    /// or it ended once it had moved some host.
-    pub(crate) fn rolling(&self, unit: &str, version: &str) -> bool {
+    /// A host has another version than the request was to replace. What it moved stays, and
+    /// it takes no other host back.
+    pub(crate) fn stop_roll(&mut self, unit: &str, version: &str) {
+        let places = self.places.get_or_insert_default();
+        if let Some((_, at)) = places.rolls.get(unit).filter(|(v, _)| v == version) {
+            let last = places.rolled.get_or_insert_default();
+            let last = last.entry(unit.into()).or_default();
+            *last = (*last).max(*at);
+        }
+    }
+
+    /// A request for this version is under way, and it can take a host back from the installed
+    /// one: it set the target, and that is what it was to replace. Or it ended once it had
+    /// moved some host, and not every one has had the version yet.
+    pub(crate) fn rolling(&self, unit: &str, version: &str, installed: &String) -> bool {
         let Some((_, at)) = self.roll_of(unit).filter(|(v, _)| v == version) else {
             return false;
         };
-        let asked = |r: &Roll| r.unit == unit && r.version == version && r.signed.is_none();
+        let own = |r: &&Roll| r.unit == unit && r.version == version && r.set_at.is_some();
+        let mut asked = self.asks.values().filter(own).peekable();
+        if asked.peek().is_some() {
+            return asked.any(|r| r.prior.as_ref().is_none_or(|prior| prior == installed));
+        }
         let places = self.places.as_ref();
         let last = places.and_then(|p| p.rolled.as_ref()?.get(unit));
-        last.is_none_or(|last| last < at) || self.asks.values().any(asked)
+        last.is_none_or(|last| last < at)
     }
 
     // The latest landing and what is wanted, from the landings and the last

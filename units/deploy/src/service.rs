@@ -807,10 +807,13 @@ impl Deploy {
                 {
                     let reason = "wrong prior version";
                     p.close(id, reason, &stamp(h));
+                    p.stop_roll(&r.unit, &r.version);
                     bail!(reason);
                 }
                 if signed_target.is_none() {
                     p.set_target(id);
+                    // Where every host has it by now, the request ends in this round.
+                    p.finish_rolls(&hosts);
                 }
             }
             let units: Vec<_> = if let Some(op) = signed_target {

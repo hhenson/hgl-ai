@@ -1044,8 +1044,10 @@ async fn a_set_that_the_service_cannot_read_keeps_no_old_preview() {
 
 #[tokio::test(start_paused = true)]
 async fn a_place_in_an_earlier_event_stream_makes_no_version_newer() {
-    for by_request in [false, true] {
+    for request in ["none", "satisfied", "completed"] {
+        let by_request = request == "completed";
         let farm = Farm::new(false).await;
+        farm.land("tester", 3).await;
         for _ in 0..10 {
             farm.landing("tester", 3).await;
         }
@@ -1070,11 +1072,21 @@ async fn a_place_in_an_earlier_event_stream_makes_no_version_newer() {
             assert!(old.flight.is_none() && old.asks.is_empty());
             assert_eq!(old.roll_of("builder").unwrap().0, version(1));
         }
+        if request == "satisfied" {
+            // The only host has that version, so the request ends in the round that takes it.
+            let body = json!({"unit":"builder","version":version(1)});
+            let draft = Draft::new("req.deploy.roll", body);
+            let hub = farm.as_("operator");
+            ask(&hub, Duration::from_secs(30), draft).await.unwrap();
+            old = farm.tick().await;
+            assert!(old.flight.is_none() && old.asks.is_empty());
+            assert_eq!(old.roll_of("builder").unwrap().0, version(1));
+        }
         running.stop().await.unwrap();
 
         farm.hub.remake_stream("EVT");
         farm.land("builder", 2).await;
-        farm.installed(&[("builder", 2)]).await;
+        farm.installed(&[("builder", 2), ("tester", 3)]).await;
         // Other landings take the old places, up to that of the last tick.
         for _ in 0..old.seq {
             farm.landing("tester", 3).await;
@@ -1086,8 +1098,62 @@ async fn a_place_in_an_earlier_event_stream_makes_no_version_newer() {
         assert!(p.flight.is_none() && p.ways.is_empty());
         let why = &p.stalled["builder"];
         assert!(why.starts_with("installed is newer: "), "{why}");
+        if by_request {
+            // Another request has its turn first, and it needs no order. This one is about
+            // a version that the host no longer has.
+            let hub = farm.as_("operator");
+            for (id, body) in [
+                ("a", json!({"unit":"tester","version":version(3)})),
+                (
+                    "b",
+                    json!({"unit":"builder","version":version(1),"prior":version(4)}),
+                ),
+            ] {
+                let draft = Draft::new("req.deploy.roll", body).id(id);
+                ask(&hub, Duration::from_secs(30), draft).await.unwrap();
+            }
+            let p = farm.tick().await;
+            assert!(p.flight.is_none() && !p.asks.contains_key("a"));
+            assert!(p.asks["b"].set_at.is_none());
+            let why = &p.stalled["builder"];
+            assert!(why.starts_with("installed is newer: "), "{why}");
+            let p = farm.tick().await;
+            assert_eq!(p.closed.last().unwrap().reason, "wrong prior version");
+            assert!(p.flight.is_none() && farm.tick().await.flight.is_none());
+        }
         running.stop().await.unwrap();
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_that_finds_another_prior_version_takes_no_further_host_back() {
+    const OTHER: &str = "doc.deploy.host.other";
+    let farm = Farm::new(false).await;
+    farm.set("limits = { landings = 5 }");
+    for n in [1, 2, 4] {
+        farm.land("builder", n).await;
+    }
+    farm.installed(&[("builder", 4)]).await;
+    farm.host(OTHER, &[("builder", 4)]).await;
+    let running = farm.start().await;
+    farm.tick().await;
+    let body = json!({"unit":"builder","version":version(1),"prior":version(4)});
+    let hub = farm.as_("operator");
+    let draft = Draft::new("req.deploy.roll", body);
+    ask(&hub, Duration::from_secs(30), draft).await.unwrap();
+    let p = farm.tick().await;
+    assert_eq!((ordered(&p).1, ordered(&p).2), (&*version(1), "demo"));
+    farm.completed(&p).await;
+    // Somebody gives the other host a version that the request does not name.
+    farm.host(OTHER, &[("builder", 2)]).await;
+    let p = farm.tick().await;
+    assert_eq!(p.closed.last().unwrap().reason, "wrong prior version");
+    let p = farm.tick().await;
+    assert_eq!(p.wanted["builder"], version(1));
+    assert!(p.flight.is_none());
+    let why = &p.stalled["builder"];
+    assert!(why.starts_with("installed is newer: "), "{why}");
+    running.stop().await.unwrap();
 }
 
 #[test]
@@ -1124,7 +1190,13 @@ fn a_roll_takes_a_newer_host_back_until_every_host_has_had_it() {
         ..Default::default()
     };
     p.asks.insert("again".into(), roll);
-    assert!(!newer(&p));
+    // Nobody has compared its prior version yet.
+    assert!(newer(&p));
+    for (prior, stays) in [(None, false), (Some(2), false), (Some(4), true)] {
+        let roll = p.asks.get_mut("again").unwrap();
+        (roll.set_at, roll.prior) = (Some(5), prior.map(version));
+        assert_eq!(newer(&p), stays, "{prior:?}");
+    }
     p.asks.clear();
     assert!(newer(&p));
     // A later one that ends without its roll leaves the finished one as it was.
@@ -1133,6 +1205,10 @@ fn a_roll_takes_a_newer_host_back_until_every_host_has_had_it() {
     assert!(newer(&p));
     p.set_roll("builder", Some((version(1), 9)));
     assert!(!newer(&p));
+    p.stop_roll("builder", &version(0));
+    assert!(!newer(&p));
+    p.stop_roll("builder", &version(1));
+    assert!(newer(&p));
 }
 
 #[tokio::test(start_paused = true)]

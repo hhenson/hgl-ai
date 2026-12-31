@@ -75,7 +75,7 @@ impl Plan {
         wanted: &str,
     ) -> Option<Age> {
         let installed = installed.filter(|v| *v != wanted)?;
-        if self.rolling(unit, wanted) {
+        if self.rolling(unit, wanted, installed) {
             return None;
         }
         let of = (unit.to_owned(), installed.clone(), build.to_owned());
