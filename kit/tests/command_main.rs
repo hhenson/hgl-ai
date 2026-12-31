@@ -47,6 +47,11 @@ impl command::Command for Probe {
 fn main() -> ExitCode {
     match std::env::args().nth(1).as_deref() {
         Some("serve" | "fail" | "progress") => return command::main(&Probe),
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        Some("nofile") => {
+            raising_the_soft_limit_preserves_the_hard_limit_and_is_idempotent();
+            return ExitCode::SUCCESS;
+        }
         Some("parse") => {
             let ctx = command::parse_process(&[], &mut io::empty()).unwrap();
             assert!(!ctx.env.contains_key(std::ffi::OsStr::new("NOTIFY_SOCKET")));
@@ -70,6 +75,11 @@ fn main() -> ExitCode {
         }
         cmd.output().unwrap()
     };
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let nofile = child("nofile", false);
+        assert!(nofile.status.success(), "{nofile:?}");
+    }
     let parsed = child("parse", false);
     assert!(parsed.status.success(), "{parsed:?}");
     let served = child("serve", false);
@@ -96,4 +106,29 @@ fn main() -> ExitCode {
     assert!(interrupted.status.success(), "{interrupted:?}");
     assert!(interrupted.stderr.is_empty());
     ExitCode::SUCCESS
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn raising_the_soft_limit_preserves_the_hard_limit_and_is_idempotent() {
+    use hgl_ai_kit::nofile::{Limits, in_force, limits, raise, set};
+
+    let initial = limits().unwrap();
+    let given = Limits {
+        soft: (initial.soft / 2).min(256),
+        ..initial
+    };
+    set(given).unwrap();
+    assert_eq!(limits().unwrap(), given);
+
+    let raised = raise(given).unwrap().unwrap();
+    let after = limits().unwrap();
+    assert!(raised > given.soft);
+    assert_eq!(after.soft, raised);
+    assert_eq!(after.hard, given.hard);
+    let effective = in_force().unwrap();
+    assert!(effective > given.soft && effective <= raised);
+    assert_eq!(raise(after).unwrap(), None);
+
+    set(given).unwrap();
+    assert_eq!(limits().unwrap(), given);
 }
