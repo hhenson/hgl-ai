@@ -836,6 +836,10 @@ impl Bridge {
     }
 
     pub(super) async fn reconcile(&mut self) -> Result<()> {
+        self.reconcile_with(None).await
+    }
+
+    pub(super) async fn reconcile_with(&mut self, leases: Option<&bound::Leases>) -> Result<()> {
         let _pass = self.waiting.pass().await;
         let bus = self.bus.waiting();
         self.free_left();
@@ -905,7 +909,8 @@ impl Bridge {
                 bound.refuse_ways(&bus, &self.opts).await;
             }
         }
-        self.reconcile_bound(current && !self.state.stopped).await;
+        self.reconcile_bound(current && !self.state.stopped, leases)
+            .await?;
         self.list_unread();
         Ok(())
     }

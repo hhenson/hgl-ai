@@ -23,7 +23,11 @@ async fn a_request_deadline_kills_and_reaps_the_group_leader() {
                 child.as_mut().unwrap().wait().await?;
                 Ok(Value::Null)
             },
-            async |slot| terminate(slot, &kit::clock::UtcClock, tuning::beat()).await,
+            async |slot| {
+                Sessions::default()
+                    .terminate("follow", slot, &kit::clock::UtcClock, tuning::beat())
+                    .await
+            },
         );
         tokio::pin!(request);
         assert!(futures::poll!(&mut request).is_pending());
@@ -82,7 +86,22 @@ async fn a_follow_deadline_releases_the_nested_groups_claim() {
             }
             let claim = dir.path().join("claim");
             assert!(!FileLock::is_free(&claim).unwrap());
-            terminate(&mut Some(child), &kit::clock::UtcClock, tuning::beat())
+            let sessions = Sessions::default();
+            let expired = kit::ScriptedClock::at_epoch();
+            assert!(
+                sessions
+                    .terminate(
+                        "follow",
+                        &mut Some(child),
+                        &expired,
+                        chrono::Duration::zero()
+                    )
+                    .await
+                    .is_err()
+            );
+            assert!(!FileLock::is_free(&claim).unwrap());
+            sessions
+                .retry("follow", &kit::clock::UtcClock, tuning::beat())
                 .await
                 .unwrap();
             assert!(FileLock::is_free(&claim).unwrap());

@@ -342,6 +342,11 @@ struct PendingWrite {
 }
 
 impl Record {
+    async fn renew(&mut self, bus: &Bus) -> Result<()> {
+        self.reconcile(bus).await?;
+        self.save(bus, self.value.clone()).await
+    }
+
     /// The document of the seat `name`, not read yet.
     fn unknown(name: &str) -> Self {
         Self {
@@ -737,22 +742,24 @@ impl Bridge {
                     mailbox: forwarded,
                     stops,
                     beat,
-                    expiry: beat + chrono::Duration::seconds(60),
+                    expiry: bound::Leases::cutoff(beat),
                 }));
             }
             late = start => late?,
         };
-        let mut beat = clock.now() + chrono::Duration::seconds(30);
+        let mut beat = clock.now() + tuning::beat();
         let mut follows = follow::Watch::default();
         // Each call of a control seat below waits a short outage out, up to
         // `expiry`. A worker's fail alone, and are made again at a beat.
         let bus = self.bus.waiting();
         let link = self.bus.link.clone().context("no link to the hub")?;
         link.serves();
+        let mut refreshed = beat;
         loop {
             // A hanging refresh must release the seat before another host
             // may acquire it. The hub revision still fences a late write.
-            let expiry = beat + chrono::Duration::seconds(60);
+            let expiry = refreshed.max(bound::Leases::cutoff(beat));
+            let leases = bound::Leases::new(beat, expiry);
             link.runs(self.runs_turn());
             self.state.worker_until = Some(self.worker_deadline(beat, expiry));
             let step = async {
@@ -867,14 +874,16 @@ impl Bridge {
                 }
                 follows.dispatch(&mut self).await;
                 self.bus.bound.kin.pass();
-                self.reconcile().await?;
+                leases.schedule(beat);
+                self.reconcile_with(Some(&leases)).await?;
                 Ok::<_, anyhow::Error>(Flow::On)
             };
             let flow = tokio::select! {
                 biased;
-                () = clock.until(expiry) => return Err(link.overdue().into()),
+                () = leases.expired(&*clock) => return Err(link.overdue().into()),
                 flow = step => flow?,
             };
+            refreshed = leases.expiry();
             match flow {
                 Flow::On => {}
                 Flow::Over => return Ok(None),

@@ -17,6 +17,7 @@ const ANY_TREE: &str = "*";
 #[derive(Default)]
 pub(super) struct Documents {
     pub turns: routing::Index,
+    pub sessions: chores::Sessions,
     open: Mutex<BTreeMap<String, Weak<tokio::sync::Mutex<Record>>>>,
     /// The claims on trees that a recovery found, for the next pass of the loop to free.
     pub left: Mutex<Vec<claims::Claim>>,
@@ -64,7 +65,7 @@ enum Maintenance {
 }
 
 type Verdict = (Vec<Value>, Vec<Value>);
-type Checked = (Verdict, BTreeMap<String, Revision>);
+type Checked = (Verdict, replies::Reads);
 
 /// Only the loop polls this future. A beat can interrupt a proof between
 /// any two reads without losing its place or starting a background task.
@@ -120,22 +121,14 @@ impl Judgment {
             }
             // Check both the seat and the records behind a resumed proof.
             // Admission still checks the reply again before claiming it.
-            reads.insert(self.key.clone(), self.at);
-            let hub = bus.hub.clone();
+            reads.remember(self.key.clone(), self.at);
+            let bus = bus.clone();
             self.checking = true;
             self.work = Box::pin(async move {
-                let checks = futures::stream::iter(reads)
-                    .map(|(key, at)| {
-                        let hub = hub.clone();
-                        async move {
-                            matches!(hub.doc_get(&key).await,Ok(Some(doc)) if doc.revision==at)
-                        }
-                    })
-                    .buffer_unordered(feed::AHEAD);
-                let current = checks.all(futures::future::ready).await;
+                let current = reads.current(&bus).await;
                 (
                     if current { verdict } else { Verdict::default() },
-                    BTreeMap::new(),
+                    replies::Reads::default(),
                 )
             });
         }
@@ -174,7 +167,14 @@ impl Judgment {
     }
 }
 
+struct Statement {
+    at: Revision,
+    number: u64,
+    send: futures::future::BoxFuture<'static, Result<()>>,
+}
+
 pub(super) struct Bound {
+    statement: Option<Statement>,
     maintenance: Maintenance,
     pub name: String,
     seat: Seat,
@@ -248,9 +248,31 @@ pub(super) async fn state_once(
     number: &Value,
     body: Value,
 ) -> Result<()> {
+    state_at(bus, what, seat, number, body, None).await
+}
+
+async fn state_at(
+    bus: &Bus,
+    what: &str,
+    seat: &str,
+    number: &Value,
+    body: Value,
+    at: Option<Revision>,
+) -> Result<()> {
     bus.check("evt.bridge.seat.v1", &body)?;
     let id = format!("{what}-{:x}", Sha256::digest(format!("{seat}\0{number}")));
     if bus.hub.fetch(&id).await?.is_none() {
+        if let Some(at) = at {
+            let live = bus
+                .hub
+                .doc_get(&seat::document(seat))
+                .await?
+                .context("worker disappeared")?;
+            ensure!(
+                live.revision == at && bindings::host(&live.value) == Some(bus.host()?),
+                "worker changed before binding statement"
+            );
+        }
         bus.hub
             .publish(Draft::new("evt.bridge.seat", body).id(id))
             .await?;
@@ -326,7 +348,7 @@ pub(super) fn control_role(rules: &Value, name: &str) -> Value {
     }
 }
 
-async fn state_bound(bus: &Bus, name: &str, binding: &Value, rules: &Value) -> Result<()> {
+fn bound_body(name: &str, binding: &Value, rules: &Value) -> Result<Value> {
     let mut body = seat_event(name, binding, rules, "bound")?;
     let mut bound = json!({"number":binding["number"],"host":binding["host"]});
     for (key, from) in [
@@ -340,7 +362,18 @@ async fn state_bound(bus: &Bus, name: &str, binding: &Value, rules: &Value) -> R
         }
     }
     body["binding"] = bound;
-    state_once(bus, "bound", name, &binding["number"], body).await
+    Ok(body)
+}
+
+async fn state_bound(bus: &Bus, name: &str, binding: &Value, rules: &Value) -> Result<()> {
+    state_once(
+        bus,
+        "bound",
+        name,
+        &binding["number"],
+        bound_body(name, binding, rules)?,
+    )
+    .await
 }
 
 /// What stands in the way of a turn in a tree.
@@ -354,12 +387,102 @@ pub(super) enum Tree {
     Busy,
 }
 
+/// Renewal during a worker claim uses the same control records, including
+/// those already locked by the claim. Only a completed pass moves the cutoff.
+pub(super) struct Leases {
+    next: Mutex<Time>,
+    expiry: Mutex<Time>,
+}
+
+impl Leases {
+    pub(super) fn cutoff(beat: Time) -> Time {
+        beat + chrono::Duration::seconds(60)
+    }
+    pub(super) fn new(next: Time, expiry: Time) -> Self {
+        Self {
+            next: Mutex::new(next),
+            expiry: Mutex::new(expiry),
+        }
+    }
+    pub(super) fn schedule(&self, beat: Time) {
+        *self.next.lock().unwrap() = beat;
+    }
+    pub(super) fn expiry(&self) -> Time {
+        *self.expiry.lock().unwrap()
+    }
+    pub(super) async fn expired(&self, clock: &dyn kit::Clock) {
+        loop {
+            let cutoff = self.expiry();
+            clock.until(cutoff).await;
+            if clock.now() >= self.expiry() {
+                return;
+            }
+        }
+    }
+}
+
+type Locked = tokio::sync::Mutex<tokio::sync::OwnedMutexGuard<Record>>;
+
+impl Admission {
+    #[cfg(test)]
+    pub(super) fn with_control(doc: Document) -> Self {
+        Self {
+            seats: vec![doc],
+            ..Default::default()
+        }
+    }
+
+    /// Poll the admission in place, without releasing any claim or
+    /// rerunning a proof. The enclosing lease timer guards refresh itself.
+    pub(super) async fn during<T>(
+        &self,
+        bus: &Bus,
+        leases: &Leases,
+        controls: &[(String, Document)],
+        work: impl Future<Output = T>,
+    ) -> Result<T> {
+        let clock = bus.hub.clock();
+        tokio::pin!(work);
+        loop {
+            let next = *leases.next.lock().unwrap();
+            tokio::select! {
+                biased;
+                ()=clock.until(next)=>{},
+                result=&mut work=>return Ok(result),
+            }
+            if bus.stopping() {
+                return Ok(work.await);
+            }
+            let start = clock.now();
+            let waiting = bus.waiting();
+            for (name, doc) in controls {
+                let held = self
+                    .locked
+                    .lock()
+                    .unwrap()
+                    .get(name)
+                    .and_then(Weak::upgrade);
+                if let Some(held) = held {
+                    let mut record = held.lock().await;
+                    record.renew(&waiting).await?;
+                } else {
+                    doc.lock().await.renew(&waiting).await?;
+                }
+            }
+            let beat = start + tuning::beat();
+            leases.schedule(beat);
+            *leases.expiry.lock().unwrap() = Leases::cutoff(beat);
+        }
+    }
+}
+
 /// Where a wait on a worker's tree is written: the records of the topics of
 /// its task and of the control seats. A turn of the worker is admitted with
 /// them held, so an ask is either seen there or written after the turn
 /// (review 12329 item 7).
 #[derive(Default)]
 pub(super) struct Admission {
+    locked: Mutex<BTreeMap<String, Weak<Locked>>>,
     seats: Vec<Document>,
     topics: Vec<Document>,
     /// The control seats of this host that another bridge of it may serve. Their
@@ -373,7 +496,7 @@ pub(super) struct Admission {
 
 /// What an admission holds.
 pub(super) struct Held {
-    _records: Vec<tokio::sync::OwnedMutexGuard<Record>>,
+    _records: Vec<Arc<Locked>>,
     /// For the turn to keep while its command runs: no bridge of this host frees a claim
     /// there then, which takes the lock that roles needs.
     pub tree: Option<Arc<SeatLock>>,
@@ -407,7 +530,16 @@ impl Admission {
                 tracing::warn!("{} is not read for an admission: {error:#}", record.name);
                 return None;
             }
-            let scoped = replies::scoped(bus, &record.value).await.ok()?;
+            let value = record.value.clone();
+            let name = seat::name_of(&record.name).to_owned();
+            let record = Arc::new(tokio::sync::Mutex::new(record));
+            if !all {
+                self.locked
+                    .lock()
+                    .unwrap()
+                    .insert(name, Arc::downgrade(&record));
+            }
+            let scoped = replies::scoped(bus, &value).await.ok()?;
             if list(&scoped, "asks")
                 .iter()
                 .any(|a| dispatch::waiting(a) && (all || task(a)))
@@ -536,6 +668,7 @@ impl Trees {
             .iter()
             .filter(|(name, of, _)| of == task && other(name));
         Admission {
+            locked: Default::default(),
             seats: seats.map(|(_, doc)| doc.clone()).collect(),
             topics: topics.map(|(_, _, doc)| doc.clone()).collect(),
             elsewhere: self.elsewhere.clone(),
@@ -576,6 +709,7 @@ impl Bound {
             name: name.into(),
             seat,
             maintenance: Maintenance::Beat,
+            statement: None,
             doc: bus.bound.open(name),
             seen,
             at,
@@ -729,6 +863,7 @@ impl Bound {
     async fn set_aside(&mut self, error: &anyhow::Error) {
         tracing::warn!("{} is set aside until the next beat: {error:#}", self.name);
         self.maintenance = Maintenance::Beat;
+        self.statement = None;
         self.wrong = Some(format!("{error:#}"));
         if let Some(unread) = seat::Unread::of(error) {
             self.unread = Some(unread.clone());
@@ -803,6 +938,27 @@ impl Bound {
         Ok(())
     }
 
+    async fn statement(&mut self, bus: &Bus, binding: &Value, rules: &Value) -> Result<()> {
+        let number = binding["number"]
+            .as_u64()
+            .context("missing binding number")?;
+        if self
+            .statement
+            .as_ref()
+            .is_none_or(|s| s.at != self.at || s.number != number)
+        {
+            let body = bound_body(&self.name, binding, rules)?;
+            let (bus, name, at) = (bus.clone(), self.name.clone(), self.at);
+            let send = Box::pin(async move {
+                state_at(&bus, "bound", &name, &json!(number), body, Some(at)).await
+            });
+            self.statement = Some(Statement { at, number, send });
+        }
+        let result = (&mut self.statement.as_mut().unwrap().send).await;
+        self.statement = None;
+        result
+    }
+
     /// What a bind or a bridge before this one left unstated: decided ends,
     /// and the binding that this host now has.
     async fn settle(&mut self, bus: &Bus, rules: &Value) -> Result<()> {
@@ -819,8 +975,10 @@ impl Bound {
             // A later beat rechecks ownership before stating any binding.
             self.maintenance = Maintenance::Statements;
         }
-        self.look(bus).await?;
-        self.ack_settled(bus).await?;
+        if self.statement.is_none() {
+            self.look(bus).await?;
+            self.ack_settled(bus).await?;
+        }
         if !self.here(host) {
             return self.leave().await;
         }
@@ -855,7 +1013,7 @@ impl Bound {
             alone.as_object_mut().map(|b| b.remove("void"));
             let fits = runnable(&self.name, &json!({"bindings":[alone]}), &Value::Null).is_ok();
             if !self.cleared() && !ran && fits {
-                state_bound(bus, &self.name, &binding, rules).await?;
+                self.statement(bus, &binding, rules).await?;
             }
             self.stated.insert(binding["number"].as_u64().unwrap());
         }
@@ -881,6 +1039,7 @@ impl Bound {
             self.maintenance = Maintenance::Observe;
         }
         if self.maintenance == Maintenance::Observe {
+            self.statement = None;
             if self.watch.is_none() {
                 self.watch = Some(bus.hub.doc_watch(&seat::document(&self.name)).await?);
             }
@@ -2441,7 +2600,17 @@ impl Bridge {
         }
     }
 
-    pub(super) async fn reconcile_bound(&mut self, start: bool) {
+    pub(super) async fn reconcile_bound(
+        &mut self,
+        start: bool,
+        leases: Option<&Leases>,
+    ) -> Result<()> {
+        let controls: Vec<_> = self
+            .seats
+            .iter()
+            .filter(|(_, s)| s.held.is_none())
+            .map(|(n, s)| (n.clone(), s.doc.clone()))
+            .collect();
         let host = self.opts.host.clone();
         let listed = self.listed();
         for name in &listed {
@@ -2476,7 +2645,11 @@ impl Bridge {
                 }
                 bound.advertise(bus, state).await
             };
-            if let Err(error) = step.await {
+            let done = match leases {
+                Some(leases) => admission.during(bus, leases, &controls, step).await?,
+                None => step.await,
+            };
+            if let Err(error) = done {
                 bound.set_aside(&error).await;
             }
             // One that is not served yet stays wrong until it is.
@@ -2496,6 +2669,7 @@ impl Bridge {
                 self.start_chore(&name);
             }
         }
+        Ok(())
     }
 
     pub(super) async fn advertise_bound(&mut self) {
@@ -2664,6 +2838,39 @@ mod tests {
         assert!(!worker.judge_until(&bus, Some(now)).await);
         assert!(worker.ended.is_empty() && worker.given_up.is_empty());
         assert!(worker.judge_until(&bus, Some(now + tuning::beat())).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_binding_statement_can_span_beats_and_checks_ownership_before_publish() {
+        let (bus, _, hub) = Bus::test_hub();
+        let name = "worker.impl.demo.12";
+        let key = seat::document(name);
+        let host = bus.host().unwrap();
+        let binding =
+            json!({"number":1,"step":"bind-1","host":host,"account":"login","model":"model-a"});
+        let value = json!({"seat":seat::parts(name).unwrap(),"repo":"demo","issue":12,"bindings":[binding]});
+        let at = bus.hub.doc_create(&key, value.clone()).await.unwrap();
+        let mut worker = Bound::open(&bus, name, value.clone(), at);
+        let rules = json!({"accounts":{"login":{"host":host,"runtime":"codex"}},"models":{"model-a":{"family":"gpt"}}});
+        let gate = hub.gate("publish:evt.bridge.seat");
+        tokio::select! {
+            ()=gate.reached()=>{},
+            result=worker.statement(&bus,&binding,&rules)=>panic!("missed publish {result:?}"),
+        }
+        let repeated = hub.gate(&format!("get:{key}"));
+        gate.open();
+        tokio::select! {
+            ()=repeated.reached()=>panic!("restarted a pending publication"),
+            result=worker.statement(&bus,&binding,&rules)=>result.unwrap(),
+        }
+        repeated.open();
+        let mut moved = value;
+        moved["bindings"][0]["host"] = json!("elsewhere");
+        bus.hub.doc_update(&key, moved, at).await.unwrap();
+        let mut other = binding;
+        other["number"] = json!(2);
+        assert!(worker.statement(&bus, &other, &rules).await.is_err());
+        assert_eq!(hub.stored().len(), 1);
     }
 
     #[tokio::test(start_paused = true)]

@@ -1186,7 +1186,14 @@ impl Open {
 }
 
 fn note_row(view: &View, open: Open) -> Result<Value> {
-    let why = view.why(&open, &open.at())?;
+    let why = if open.unread && open.revision.is_none() {
+        Why::new(
+            "held",
+            "The note document cannot be decoded. Its revision is unknown. Restore the document before taking action.",
+        )
+    } else {
+        view.why(&open, &open.at())?
+    };
     let Open {
         note,
         seat,
@@ -2547,6 +2554,16 @@ mod tests {
         let invalid = Err(kit::HubError::Invalid("invalid JSON".into()));
         let open = Open::resolve(&bus, note, invalid).unwrap().unwrap();
         assert!(open.unread && open.revision.is_none());
+        let bus = Bus {
+            hub: rig.p.connect("operator"),
+            ..bus
+        };
+        let mut history = History::default();
+        let view = View::read(&bus, None, &mut history, &[]).await.unwrap();
+        let row = note_row(&view, open).unwrap();
+        let text = row["text"].as_str().unwrap();
+        assert!(text.contains("revision is unknown"));
+        assert!(!text.contains("override"));
     }
 
     #[tokio::test(start_paused = true)]

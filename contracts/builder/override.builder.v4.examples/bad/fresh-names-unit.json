@@ -1,0 +1,18 @@
+{
+  "env": {
+    "id": "01JFH000000000000000000603",
+    "kind": "req.builder.override",
+    "v": 4,
+    "time": "20261231T150000Z",
+    "sender": "operator",
+    "until": "20261231T150500Z",
+    "reply": "_INBOX.operator.603"
+  },
+  "body": {
+    "way": "fresh",
+    "item": {
+      "id": "builder"
+    },
+    "reason": "names a unit, not a build"
+  }
+}

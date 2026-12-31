@@ -42,11 +42,63 @@ tokio::task_local! {
 }
 
 tokio::task_local! {
-    static READS: std::cell::RefCell<BTreeMap<String, Revision>>;
+    static READS: std::cell::RefCell<Reads>;
+}
+
+#[derive(Default)]
+pub(super) struct Reads {
+    docs: BTreeMap<String, Option<Revision>>,
+    groups: BTreeMap<(String, String), Vec<String>>,
+}
+
+impl Reads {
+    pub(super) fn remember(&mut self, name: String, at: Revision) {
+        self.docs.entry(name).or_insert(Some(at));
+    }
+
+    pub(super) async fn current(self, bus: &Bus) -> bool {
+        let index = &bus.bound.kin;
+        for ((of, key), names) in self.groups {
+            let followed = index.known.lock().unwrap().followed;
+            let current = if followed {
+                // A grant from an earlier pass cannot vouch for a new retry.
+                let Ok(state) = bus.hub.stream_state(&format!("{of}>")).await else {
+                    return false;
+                };
+                let known = index.known.lock().unwrap();
+                let Some(group) = known.of.get(&of) else {
+                    return false;
+                };
+                if group.created != Some(state.created) || group.through < state.last {
+                    return false;
+                }
+                group.of(&key)
+            } else {
+                let Ok(found) = index.listed(bus, &of, &key).await else {
+                    return false;
+                };
+                found
+            };
+            if current != names {
+                return false;
+            }
+        }
+        futures::stream::iter(self.docs)
+            .map(|(key, at)| async move {
+                matches!(bus.hub.doc_get(&key).await,Ok(doc) if doc.as_ref().map(|d|d.revision)==at)
+            })
+            .buffer_unordered(feed::AHEAD)
+            .all(futures::future::ready)
+            .await
+    }
+}
+
+fn remember(doc: &Doc) {
+    let _ = READS.try_with(|reads| reads.borrow_mut().remember(doc.name.clone(), doc.revision));
 }
 
 /// Remember the first revision read, even if origin reads a record again.
-pub(super) async fn tracked<T>(look: impl Future<Output = T>) -> (T, BTreeMap<String, Revision>) {
+pub(super) async fn tracked<T>(look: impl Future<Output = T>) -> (T, Reads) {
     READS
         .scope(Default::default(), async {
             let result = look.await;
@@ -951,12 +1003,7 @@ async fn record(bus: &Bus, of: &str, id: &str) -> Result<Option<Value>> {
     let Some(doc) = bus.hub.doc_get(&format!("{of}{id}")).await? else {
         return Ok(None);
     };
-    let _ = READS.try_with(|reads| {
-        reads
-            .borrow_mut()
-            .entry(doc.name.clone())
-            .or_insert(doc.revision);
-    });
+    remember(&doc);
     let value = doc.value;
     let taken = if of == BUILDS {
         bus.check("doc.builder.build.v2", &value).is_ok()
@@ -1189,9 +1236,23 @@ async fn kindred(bus: &Bus, of: &str, work: &Value) -> Result<Vec<Value>> {
     } else {
         index.listed(bus, of, &key).await?
     };
+    let _ = READS.try_with(|reads| {
+        reads
+            .borrow_mut()
+            .groups
+            .entry((of.to_owned(), key.clone()))
+            .or_insert_with(|| names.clone());
+    });
     let mut found = Vec::new();
     for name in names {
         let doc = bus.hub.doc_get(&name).await?;
+        let _ = READS.try_with(|reads| {
+            reads
+                .borrow_mut()
+                .docs
+                .entry(name)
+                .or_insert_with(|| doc.as_ref().map(|d| d.revision));
+        });
         found.extend(doc.map(|doc| doc.value).filter(|r| kin_of(r) == key));
     }
     Ok(found)
@@ -2840,7 +2901,45 @@ mod tests {
                 .is_none()
         );
 
-        let (begun, job) = begin(&current).await;
+        // Keep the control record locked through both admission proofs.
+        // The refresh must still advance its lease before the note claim.
+        let (begun, job) = if prefix == RUNS {
+            use kit::Clock;
+            let control = seat::document("desk");
+            let value = desk();
+            let at = bus.hub.doc_create(&control, value.clone()).await.unwrap();
+            let doc = bus.bound.open("desk");
+            {
+                let mut r = doc.lock().await;
+                r.revision = Some(at);
+                r.value = value;
+            }
+            let guard = bound::Admission::with_control(doc.clone());
+            let leases = bound::Leases::new(
+                rig.clock.now() + tuning::beat(),
+                rig.clock.now() + tuning::beat() + tuning::beat(),
+            );
+            let renew = [("desk".to_string(), doc)];
+            let gates: Vec<_> = (0..4)
+                .map(|_| rig.memory.gate(&format!("get:{RUNS}{LATER}")))
+                .collect();
+            let held = guard.hold(&bus).await.unwrap();
+            let pass = guard.during(&bus, &leases, &renew, begin(&current));
+            tokio::pin!(pass);
+            for gate in gates {
+                tokio::select! {
+                    ()=gate.reached()=>{rig.clock.advance(tuning::beat());gate.open();}
+                    _=&mut pass=>panic!("missed proof read"),
+                }
+            }
+            let result = pass.await.unwrap();
+            assert!(leases.expiry() > rig.clock.now());
+            drop(held);
+            assert!(bus.hub.doc_get(&control).await.unwrap().unwrap().revision > at);
+            result
+        } else {
+            begin(&current).await
+        };
         assert!(matches!(begun, work::Begun::Started));
         let admitted = bus.hub.doc_get(&key).await.unwrap().unwrap();
         assert!(outstanding(&admitted.value).as_array().unwrap().is_empty());
@@ -3994,6 +4093,27 @@ mod tests {
         });
         rig.put(RUNS, &answer).await;
         assert!(rig.proves(&ask, &of(&answer)).await.is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_resumed_proof_rejects_a_new_or_changed_competing_attempt() {
+        for existing in [true, false] {
+            let rig = Rig::new();
+            let run = direct(LATER, LATER);
+            rig.put(RUNS, &run).await;
+            let mut other = changed(&run, |r| {
+                r["id"] = json!(STRAY);
+                r["status"] = json!("stopped");
+            });
+            if existing {
+                rig.put(RUNS, &other).await;
+            }
+            let (clear, reads) = tracked(sole(&rig.bus, RUNS, &run)).await;
+            assert!(clear.unwrap());
+            other["ready_rebuild"] = json!(true);
+            rig.put(RUNS, &other).await;
+            assert!(!reads.current(&rig.bus).await);
+        }
     }
 
     #[tokio::test(start_paused = true)]
