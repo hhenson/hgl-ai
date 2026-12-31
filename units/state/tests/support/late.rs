@@ -162,7 +162,7 @@ async fn the_saved_picture_stays_through_a_late_link() {
     apply(&Projector::default(), &c, opening(), 5).await;
     let read = entries(&hub);
     assert!(read.iter().all(|&at| at > 3), "{read:?}");
-    assert_eq!(get(&c, "picture.head").await["through"], 3);
+    assert_eq!(get(&c, HEAD).await["through"], 3);
     assert_eq!(get(&c, "thread.demo.17").await["reviews"][0]["id"], 45);
 
     // Saved between them: it is saved again with the link.
@@ -176,7 +176,7 @@ async fn the_saved_picture_stays_through_a_late_link() {
     }
     apply(&p, &c, review(), 4).await;
     apply(&Projector::default(), &whole, review(), 4).await;
-    assert_eq!(get(&c, "picture.head").await["through"], 4);
+    assert_eq!(get(&c, HEAD).await["through"], 4);
     drop(p);
     entries(&hub);
     apply(&Projector::saving_every(4), &c, opening(), 5).await;
@@ -189,7 +189,7 @@ async fn the_saved_picture_stays_through_a_late_link() {
     let reviews = thread["reviews"].as_array().unwrap();
     assert_eq!(reviews.len(), 1);
     assert_eq!(reviews[0]["id"], 45);
-    assert_eq!(get(&c, "picture.head").await["through"], 5);
+    assert_eq!(get(&c, HEAD).await["through"], 5);
     entries(&hub);
     let next = forge_pr_at("read", &head());
     apply(&Projector::default(), &c, next, 6).await;
@@ -281,7 +281,7 @@ async fn a_late_link_after_a_retry_keeps_the_retry_apart() {
     assert_eq!(get(&c, &entry(1)).await["retried_after"], 2);
     assert!(get(&c, &entry(4)).await["retried_after"].is_null());
     // The outcome of the retry is not recorded, so no picture is saved.
-    assert!(get(&c, "picture.head").await["through"].is_null());
+    assert!(get(&c, HEAD).await["through"].is_null());
     assert_eq!(picture(&c).await, picture(&whole).await);
 }
 
