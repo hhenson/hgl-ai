@@ -290,13 +290,30 @@ impl Lock {
 }
 
 pub(super) fn open_lock(file: &Path) -> io::Result<fs::File> {
-    fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
+    let mut lock = fs::OpenOptions::new();
+    lock.write(true).create(true).truncate(false).mode(0o600);
+    open_regular(lock, file, "the lock is no regular file")
+}
+
+/// Open `file` and never wait for it, as for the other end of a FIFO. Anything but a
+/// regular file is refused as `invalid`, and no link is followed.
+fn open_regular(
+    mut options: fs::OpenOptions,
+    file: &Path,
+    invalid: &'static str,
+) -> io::Result<fs::File> {
+    let file = options
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(file)
+        .map_err(|e| match e.raw_os_error() {
+            // A FIFO that nobody reads, and a link.
+            Some(libc::ENXIO | libc::ELOOP) => io::Error::other(invalid),
+            _ => e,
+        })?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other(invalid));
+    }
+    Ok(file)
 }
 
 // A process forked meanwhile can still share the descriptor: closing ours
@@ -710,6 +727,16 @@ fn selected(dir: &Path, b: &Binding, session: &str) -> Result<Tag, Refusal> {
 /// Hold the binding and select its session. One that is not there may be
 /// one that was forgotten.
 fn hold_session(login: &Path, b: &Binding, session: &str) -> Result<(Held, Tag), Refusal> {
+    hold_session_with(login, b, session, || {})
+}
+
+/// `looking` runs just before the record is read for a binding with no directory.
+fn hold_session_with(
+    login: &Path,
+    b: &Binding,
+    session: &str,
+    looking: impl FnOnce(),
+) -> Result<(Held, Tag), Refusal> {
     let refused = |dir: Option<&Held>, e| {
         if is_forgotten(login, b, dir, session) {
             Refusal::new("forgotten", "the session was forgotten")
@@ -722,6 +749,7 @@ fn hold_session(login: &Path, b: &Binding, session: &str) -> Result<(Held, Tag),
     let mut claim = claim(login, b).map_err(|e| Refusal::io("binding", e))?;
     let Some(dir) = claim.held.take() else {
         let none = Refusal::new("no-session", "not a session of this binding");
+        looking();
         return Err(refused(None, none));
     };
     settle(login, b, &dir);
@@ -738,15 +766,19 @@ fn is_forgotten(login: &Path, b: &Binding, dir: Option<&Held>, session: &str) ->
     if dir.is_some_and(|dir| dir.is_saved(session)) {
         return false;
     }
-    let record = binding_path(login, login::forgotten_mark(login, b)).and_then(fs::File::open);
-    match (record, dir) {
+    match (open_record(login, b), dir) {
         (Ok(record), _) => has_line(record, session).unwrap_or(false),
         (Err(e), Some(dir)) if e.kind() == io::ErrorKind::PermissionDenied => {
             open_session_file(&dir.join(CARRIED))
                 .and_then(|copy| has_line(copy, session))
                 .unwrap_or(false)
         }
-        _ => false,
+        (Err(e), _) => {
+            if e.kind() != io::ErrorKind::NotFound {
+                tracing::warn!("reading the forgotten record: {e}");
+            }
+            false
+        }
     }
 }
 
@@ -776,8 +808,47 @@ fn has_line(text: impl Read, wanted: &str) -> io::Result<bool> {
     }
 }
 
+fn open_record(login: &Path, b: &Binding) -> io::Result<fs::File> {
+    let mark = binding_path(login, login::forgotten_mark(login, b))?;
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    open_regular(options, &mark, "the forgotten record is no regular file")
+}
+
 fn read_record(login: &Path, b: &Binding) -> io::Result<String> {
-    fs::read_to_string(binding_path(login, login::forgotten_mark(login, b))?)
+    io::read_to_string(open_record(login, b)?)
+}
+
+/// Add the name and the id of `tag` to the record, in one step and only where they are not
+/// there: a forget that fails later comes again. The caller holds the binding.
+fn note_forgotten(login: &Path, b: &Binding, tag: &Tag) -> io::Result<()> {
+    let mut text = Vec::new();
+    match open_record(login, b) {
+        Ok(mut record) => {
+            record.read_to_end(&mut text)?;
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let before = text.len();
+    for entry in [&tag.name, &tag.id] {
+        if has_line(text.as_slice(), entry)? {
+            continue;
+        }
+        if text.last().is_some_and(|end| *end != b'\n') {
+            text.push(b'\n');
+        }
+        text.extend_from_slice(entry.as_bytes());
+        text.push(b'\n');
+    }
+    if text.len() == before {
+        return Ok(());
+    }
+    let mark = binding_path(login, login::forgotten_mark(login, b))?;
+    let records = mark.parent().unwrap();
+    private_dir(records)?;
+    let records = rustix::fs::openat(rustix::fs::CWD, records, DIR, rustix::fs::Mode::empty())?;
+    write_at(&records, &b.key(), &text)
 }
 
 /// Carry the forgotten record into the held binding, for the confined turn
@@ -995,7 +1066,7 @@ fn updated_record(
     saved: impl Fn(&str) -> bool,
 ) -> io::Result<Option<(PathBuf, String)>> {
     let mark = binding_path(login, login::forgotten_mark(login, b))?;
-    let text = match fs::read_to_string(&mark) {
+    let text = match read_record(login, b) {
         Ok(text) => text,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
@@ -1025,6 +1096,11 @@ fn ended_dir(login: &Path) -> io::Result<PathBuf> {
 /// The end of a task in a directory's name, in UTC: `20261223T153856123Z`.
 const ENDED: &str = "%Y%m%dT%H%M%S%3fZ";
 
+/// Where a transcript is put together, among the ended ones and with no end in its name.
+/// Only the holder of [`lock_ended`] has it, so one that is there before was cut off, and
+/// its binding still has all of it.
+const STAGED: &str = ".staged";
+
 /// Held while a transcript moves in and while old ones are deleted, so that a time of
 /// `0d` takes none from under its move. No binding's key begins with a dot.
 fn lock_ended(login: &Path) -> io::Result<Lock> {
@@ -1033,24 +1109,18 @@ fn lock_ended(login: &Path) -> io::Result<Lock> {
     Lock::wait(open_lock(&file)?)
 }
 
-/// Make the directory for what ended `now`, which no earlier transcript has: a second
-/// one of the same millisecond is `<binding>.again-2.<end>`, with the same time to go.
-fn new_ended(login: &Path, binding: &str, now: DateTime<Utc>) -> io::Result<PathBuf> {
-    use std::os::unix::fs::DirBuilderExt as _;
-    let ended = ended_dir(login)?;
-    private_dir(&ended)?;
+/// Publish what is staged as what ended `now`, under a name that no earlier transcript
+/// has: a second one of the same millisecond is `<binding>.again-2.<end>`, with the same
+/// time to go. The caller holds [`lock_ended`], so the name stays free.
+fn publish_ended(ended: &Path, binding: &str, now: DateTime<Utc>) -> io::Result<()> {
     let end = now.format(ENDED);
     let mut to = ended.join(format!("{binding}.{end}"));
     let mut n = 1;
-    loop {
-        match fs::DirBuilder::new().mode(0o700).create(&to) {
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                n += 1;
-                to = ended.join(format!("{binding}.again-{n}.{end}"));
-            }
-            made => return made.map(|()| to),
-        }
+    while transaction::there(&to)? {
+        n += 1;
+        to = ended.join(format!("{binding}.again-{n}.{end}"));
     }
+    fs::rename(ended.join(STAGED), to)
 }
 
 /// Give the owner all permissions on `name` in `at`, and never on what a link there
@@ -1074,14 +1144,16 @@ fn open_up_at(at: &OwnedFd, name: &std::ffi::OsStr) -> io::Result<()> {
     }
 }
 
-/// The held binding's conversations, opened without following a link, and with the
-/// permissions that a turn took from the owner. `None`: a turn left no directory there.
-fn open_conversations(dir: &Held) -> io::Result<Option<OwnedFd>> {
+/// The held binding's conversations after the directory that they are in, opened without
+/// following a link, and with the permissions that a turn took from the owner. `None`: a
+/// turn left no directory there.
+fn open_conversations(dir: &Held) -> io::Result<Option<(OwnedFd, OwnedFd)>> {
     use rustix::{
         fs::{Mode, fchmod, openat},
         io::Errno,
     };
     let mut at = dir.lock.0.as_fd().try_clone_to_owned()?;
+    let mut parent = None;
     for name in Path::new(CONVERSATIONS) {
         let open = || openat(&at, name, DIR, Mode::empty());
         let opened = match open() {
@@ -1099,17 +1171,23 @@ fn open_conversations(dir: &Held) -> io::Result<Option<OwnedFd>> {
             opened => opened?,
         };
         fchmod(&next, Mode::RWXU)?;
-        at = next;
+        parent = Some(std::mem::replace(&mut at, next));
     }
-    Ok(Some(at))
+    Ok(parent.map(|parent| (parent, at)))
 }
 
 /// Move the conversations out of the held binding, before that goes, and nothing else:
 /// it is the turn's whole home. A link among them could lead a reader to a file that it
 /// must not see, and a second name can be that of a sign-in.
-fn keep(login: &Path, dir: &Held, now: DateTime<Utc>) -> io::Result<()> {
+///
+/// They go together, since a database without its log lacks messages: checked copies are
+/// staged, one rename publishes them, and only then does the binding lose its own. Cut off
+/// before the publication, this leaves the binding whole. Cut off between that and the
+/// next rename, the next forget keeps a second whole transcript. `copied` runs after each
+/// copy.
+fn keep(login: &Path, dir: &Held, now: DateTime<Utc>, mut copied: impl FnMut()) -> io::Result<()> {
     use rustix::fs::{AtFlags, Dir, FileType, renameat, statat};
-    let Some(from) = open_conversations(dir)? else {
+    let Some((parent, from)) = open_conversations(dir)? else {
         return Ok(());
     };
     let mut files = Vec::new();
@@ -1123,7 +1201,6 @@ fn keep(login: &Path, dir: &Held, now: DateTime<Utc>) -> io::Result<()> {
             continue;
         }
         let stat = statat(&from, name, AtFlags::SYMLINK_NOFOLLOW)?;
-        // Counted before any moves: removing one of two names leaves the other single.
         if FileType::from_raw_mode(stat.st_mode as _) == FileType::RegularFile && stat.st_nlink == 1
         {
             files.push(name.to_owned());
@@ -1135,21 +1212,68 @@ fn keep(login: &Path, dir: &Held, now: DateTime<Utc>) -> io::Result<()> {
     // The binding's directory name, which also tells keys apart that differ in case.
     let name = dir.file_name().unwrap().to_string_lossy();
     let _lock = lock_ended(login)?;
-    let to = new_ended(login, &name, now)?;
-    for name in files {
-        let kept = to.join(&name);
-        renameat(&from, &name, rustix::fs::CWD, &kept)?;
-        // No turn reaches it here, so what it is now stays so.
-        let meta = kept.symlink_metadata()?;
-        if meta.is_file() && meta.nlink() == 1 {
-            fs::set_permissions(&kept, fs::Permissions::from_mode(0o600))?;
-        } else {
-            transaction::remove(&kept)?;
+    let ended = ended_dir(login)?;
+    let staged = ended.join(STAGED);
+    transaction::remove(&staged)?;
+    private_dir(&staged)?;
+    let published = (|| {
+        let mut any = false;
+        for name in &files {
+            any |= copy_checked(&from, name, &staged.join(name))?;
+            copied();
         }
+        if any {
+            publish_ended(&ended, &name, now)
+        } else {
+            fs::remove_dir(&staged)
+        }
+    })();
+    if let Err(e) = published {
+        // It can have filled the disk. The next one to hold the lock tries again.
+        let _ = transaction::remove(&staged);
+        return Err(e);
     }
-    // Only an empty one goes.
-    let _ = fs::remove_dir(&to);
-    Ok(())
+    // All at once, so that a forget that fails after this keeps none of them again.
+    let conversations = Path::new(CONVERSATIONS).file_name().unwrap();
+    let aside = format!("conversations.{}", uuid::Uuid::new_v4());
+    Ok(renameat(&parent, conversations, &parent, aside)?)
+}
+
+/// Copy the conversation file `name` in `from` to `to`, with its time. `false`: it is no
+/// longer a file with this name alone.
+fn copy_checked(from: &OwnedFd, name: &str, to: &Path) -> io::Result<bool> {
+    use rustix::{
+        fs::{Mode, OFlags, openat},
+        io::Errno,
+    };
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let open = || openat(from, name, flags, Mode::empty());
+    let opened = match open() {
+        Err(Errno::ACCESS) => {
+            open_up_at(from, name.as_ref())?;
+            open()
+        }
+        opened => opened,
+    };
+    let file = match opened {
+        Err(Errno::NOENT | Errno::LOOP) => return Ok(false),
+        opened => fs::File::from(opened?),
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.nlink() != 1 {
+        return Ok(false);
+    }
+    let mut copy = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(to)?;
+    // No more than there is now: a writer could go on for ever.
+    io::copy(&mut file.take(meta.len()), &mut copy)?;
+    copy.set_modified(meta.modified()?)?;
+    // The binding's own goes next.
+    copy.sync_all()?;
+    Ok(true)
 }
 
 /// Delete the transcripts of the tasks that ended `keep` or longer before `now`. One that
@@ -1160,7 +1284,8 @@ pub fn expire(login: &Path, keep: Duration, now: DateTime<Utc>) -> io::Result<()
         entries => entries?,
     };
     let _lock = lock_ended(login)?;
-    let mut failed = Ok(());
+    // What a forget that was cut off had staged.
+    let mut failed = transaction::remove(&ended_dir(login)?.join(STAGED));
     for entry in entries {
         let entry = entry?;
         let name = entry.file_name();
@@ -1238,20 +1363,14 @@ pub fn forget(login: &Path, b: &Binding, now: DateTime<Utc>) -> std::io::Result<
         tracing::warn!("forgetting with an unrecovered import: {e}");
     }
     settle(login, b, &dir);
-    let tag = read_tag(&dir.join(TAG), b);
-    let mark = binding_path(login, login::forgotten_mark(login, b))?;
-    if let Some(parent) = mark.parent() {
-        private_dir(parent)?;
+    // Which step failed, for the operator: the bridge tries again and again.
+    let failed =
+        |step: &'static str| move |e: io::Error| io::Error::new(e.kind(), format!("{step}: {e}"));
+    if let Some(tag) = read_tag(&dir.join(TAG), b) {
+        note_forgotten(login, b, &tag).map_err(failed("noting what is forgotten"))?;
     }
-    if let Some(tag) = &tag {
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&mark)?;
-        writeln!(f, "{}\n{}", tag.name, tag.id)?;
-    }
-    keep(login, &dir, now)?;
-    transaction::remove(&dir)?;
+    keep(login, &dir, now, || {}).map_err(failed("keeping the transcript"))?;
+    transaction::remove(&dir).map_err(failed("removing the binding"))?;
     Ok(true)
 }
 
@@ -1352,6 +1471,55 @@ mod tests {
         assert_eq!(ended(login).len(), 1);
         expire(login, days(14), at(end + 86_400)).unwrap();
         assert!(ended(login).is_empty());
+    }
+
+    /// #7900: a database and its log are one transcript, wherever a forget is cut off.
+    #[test]
+    fn a_forget_that_is_cut_off_splits_no_transcript() {
+        let root = tempfile::tempdir().unwrap();
+        let login = root.path();
+        let b = worker();
+        let files = [
+            ("C1.db", &b"SQLite format 3\0data"[..]),
+            ("C1.db-wal", b"log"),
+        ];
+        let whole = |dir: &Path| {
+            assert_eq!(dir.read_dir().unwrap().count(), files.len());
+            for (name, bytes) in files {
+                assert_eq!(fs::read(dir.join(name)).unwrap(), bytes, "{name}");
+            }
+        };
+        for stop_after in [1, 2] {
+            import_as(login, b"C1\nSQLite format 3\0data").unwrap();
+            let held = prepare(login, &b).unwrap();
+            let conversations = held.join(CONVERSATIONS);
+            fs::write(conversations.join("C1.db-wal"), "log").unwrap();
+            let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut copies = 0;
+                keep(login, &held, at(0), || {
+                    copies += 1;
+                    assert!(copies < stop_after, "stopped");
+                })
+            }));
+            assert!(stopped.is_err());
+            whole(&conversations);
+            let staged = ended_dir(login).unwrap().join(STAGED);
+            assert_eq!(ended(login), [staged]);
+            // Whoever is next clears it.
+            if stop_after == 1 {
+                expire(login, Duration::from_secs(60), at(1)).unwrap();
+                assert!(ended(login).is_empty());
+            }
+            // Published, and then stopped before the binding goes.
+            keep(login, &held, at(1), || {}).unwrap();
+            drop(held);
+            assert!(super::forget(login, &b, at(2)).unwrap());
+            let kept = ended(login);
+            assert_eq!(kept.len(), 1);
+            whole(&kept[0]);
+            expire(login, Duration::ZERO, at(2)).unwrap();
+            assert!(ended(login).is_empty());
+        }
     }
 
     /// A second end in the same millisecond replaces no transcript.
@@ -1868,28 +2036,107 @@ mod tests {
         assert!(!directory(login, &b).unwrap().join(SAVED).exists());
     }
 
-    /// The lock is kept while the record is read for a binding with no
-    /// directory: a FIFO in the record's place stops the export there.
+    /// The lock is kept while the record is read for a binding with no directory.
     #[test]
     fn a_refusal_without_a_directory_holds_the_binding_to_its_end() {
         let root = tempfile::tempdir().unwrap();
         let login = root.path();
         let b = worker();
-        let mark = binding_path(login, login::forgotten_mark(login, &b)).unwrap();
-        private_dir(mark.parent().unwrap()).unwrap();
-        let name = std::ffi::CString::new(mark.to_str().unwrap()).unwrap();
+        import_as(login, b"C1\ndata").unwrap();
+        assert!(forget(login, &b).unwrap());
+        let mut other = None;
+        let refused = hold_session_with(login, &b, "C1", || {
+            other = claim(login, &b).err().map(|e| e.to_string());
+        });
+        assert_eq!(refused.err().unwrap().code, Some("forgotten"));
+        assert!(other.unwrap().contains("in use by another command"));
+    }
+
+    fn fifo(path: &Path) {
+        private_dir(path.parent().unwrap()).unwrap();
+        let name = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
         // SAFETY: the name is a valid C string.
         assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
-        std::thread::scope(|s| {
-            let refused = s.spawn(|| export(login, &b, "C1", &login.join("out")).err().unwrap());
-            // Opens once the export has opened it to read.
-            let mut record = fs::OpenOptions::new().write(true).open(&mark).unwrap();
-            let other = claim(login, &b).err().map(|e| e.to_string());
-            record.write_all(b"C1\n").unwrap();
-            drop(record);
-            assert_eq!(refused.join().unwrap().code, Some("forgotten"));
-            assert!(other.unwrap().contains("in use by another command"));
-        });
+    }
+
+    /// #7900: an open of a FIFO waits for its other end, before any lock is tried.
+    #[test]
+    fn a_lock_that_is_no_file_is_refused_at_once() {
+        let root = tempfile::tempdir().unwrap();
+        let login = root.path();
+        let b = worker();
+        let lock = login.join("sessions/.locks").join(b.key());
+        fifo(&lock);
+        let refused = || claim(login, &b).err().unwrap().to_string();
+        assert_eq!(refused(), "the lock is no regular file");
+        // With a reader the open succeeds.
+        let reader = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&lock)
+            .unwrap();
+        assert_eq!(refused(), "the lock is no regular file");
+        drop(reader);
+        fs::remove_file(&lock).unwrap();
+        std::os::unix::fs::symlink("elsewhere", &lock).unwrap();
+        let refused = open_lock(&lock).unwrap_err().to_string();
+        assert_eq!(refused, "the lock is no regular file");
+        assert!(!lock.with_file_name("elsewhere").exists());
+    }
+
+    #[test]
+    fn a_forgotten_record_that_is_no_file_holds_up_no_command() {
+        let root = tempfile::tempdir().unwrap();
+        let login = root.path();
+        let b = worker();
+        let mark = login::forgotten_mark(login, &b);
+        fifo(&mark);
+        let out = login.join("bundle");
+        let refused = export(login, &b, "C1", &out).err().unwrap();
+        assert_eq!(refused.code, Some("no-session"));
+        let refused = import_as(login, b"C1\ndata").unwrap_err().error;
+        assert!(refused.contains("no regular file"), "{refused}");
+        fs::remove_file(&mark).unwrap();
+        import_as(login, b"C1\ndata").unwrap();
+        fifo(&mark);
+        carry_forgotten(login, &b, &prepare(login, &b).unwrap());
+        let refused = forget(login, &b).unwrap_err().to_string();
+        assert_eq!(
+            refused,
+            "noting what is forgotten: the forgotten record is no regular file"
+        );
+        fs::remove_file(&mark).unwrap();
+        assert!(forget(login, &b).unwrap());
+    }
+
+    /// #7900: the bridge asks again for a forget that failed.
+    #[test]
+    fn a_forget_that_fails_again_and_again_notes_its_session_once() {
+        let root = tempfile::tempdir().unwrap();
+        let login = root.path();
+        let b = worker();
+        let tag = import_as(login, b"C1\ndata").unwrap();
+        // An earlier session, in a line that was cut off before its end.
+        let mark = login::forgotten_mark(login, &b);
+        private_dir(mark.parent().unwrap()).unwrap();
+        fs::write(&mark, "C0").unwrap();
+        // A file in the way, also for a privileged user.
+        let ended = ended_dir(login).unwrap();
+        fs::write(&ended, "").unwrap();
+        let noted = format!("C0\n{}\nC1\n", tag.name);
+        for _ in 0..3 {
+            let error = forget(login, &b).unwrap_err().to_string();
+            assert!(error.starts_with("keeping the transcript: "), "{error}");
+            assert!(!error.contains(login.to_str().unwrap()), "{error}");
+            assert_eq!(fs::read_to_string(&mark).unwrap(), noted);
+        }
+        fs::remove_file(&ended).unwrap();
+        assert!(forget(login, &b).unwrap());
+        assert_eq!(fs::read_to_string(&mark).unwrap(), noted);
+        for session in ["C0", "C1", &tag.name] {
+            let refused = resume(login, &b, session, "model").err().unwrap();
+            assert_eq!(refused.code, Some("forgotten"), "{session}");
+        }
     }
 
     #[test]

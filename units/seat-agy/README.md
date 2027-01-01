@@ -50,7 +50,8 @@ updates that file reads the host file again under a lock, so an older value neve
 replaces a newer one. `where` copies it into the binding for a confined run.
 
 The adaptor runs without a hub identity and receives no `doc.rules.v2` record.
-Usage checks up to eight new log tails for the signed-in account and keeps up to
+Usage looks for the signed-in account in what the newest eight logs that grew have
+gained. It opens no other log, and says so when it cannot read one (#7900). It keeps up to
 20 unparsed lines per reading, clipped to 240 characters each. The program,
 account selection, login directories and credentials are controlled locally.
 
@@ -111,7 +112,11 @@ The last four are there only when something is wrong.
 `<login>/sessions/.ended/<binding>.<end, UTC>/` and deletes the rest of the
 directory, the login names too (#4655). A person reads them there. No run
 continues them. Links, files with a second name and anything else there go. A
-second end in the same millisecond is `<binding>.again-2.<end, UTC>`.
+second end in the same millisecond is `<binding>.again-2.<end, UTC>`. Copies are put
+together in `sessions/.ended/.staged` and published by one rename, so a database and its
+log stay together (#7900). The next `forget`, `where` or `usage` clears what one that was
+cut off left there; the binding still has all of it. A `forget` that fails names the step
+and can be repeated: it notes a name or id once.
 
 - `forget`, `where` and `usage` delete what ended `keep_transcripts` ago or
   longer (default `14d`), also after the native login is removed. The bridge
@@ -164,7 +169,8 @@ transfer remain for #2450. Both `describe` and `accepts` advertise no transfer b
 One command at a time holds a binding: a turn to its end, `where`, `export`,
 `import` and `forget`. Another is refused at once (#2801). It locks
 `sessions/.locks/<binding>`, which stays when the directory is moved or removed,
-and the directory itself. Cap opens only the directory to a confined turn, which
+and the directory itself. A lock or forgotten record that is no regular file is never
+waited for (#7900). Cap opens only the directory to a confined turn, which
 has that lock alone and cannot move it. A turn writes its tag and capture through
 the held directory, so one whose directory was replaced fails and writes nothing
 to the successor.
