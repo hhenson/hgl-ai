@@ -9,6 +9,27 @@ human-readable summary of what is in force on a builder
 it, and why its table was refused, or the full JSON document with
 `--json`. A refusal names the key and never its value.
 
+The Unix builder also follows `builder.waits.<host>` in `doc.rules.rules`.
+Rules use whole seconds and override individual fields. Removing an override
+uses the current host file or the default below. If the resulting waits
+fail validation, the previous rules stay in force. `builder resources`
+shows rules refusals and `builder waits` shows the effective waits and host
+file refusals.
+
+The same rules watch supplies these figures. See `builder resources --json`.
+
+| Path | Fallback and effect |
+| --- | --- |
+| `builder.peer_slots.<host>.<peer>` | Configured peer slots, with zero counted as one. An override caps the peer's own live slot count when available. |
+| `builder.probe_ms.<host>` | `remote.lan.probe_ms` (800 ms by default). Applies to new probe phases. Cached routes keep their existing lifetimes. |
+| `builder.source_cache_bytes.<host>` | Host file or 8 GiB. Applies at the next local source cache trim. Zero keeps only active trees. |
+| `builder.cxx_history_rows.<host>` | Host file or 1024 commits per local C++ cache seed lookup page. |
+| `builder.source.<host>` | Local source traversal limits. Rules can lower the ceilings of 200,000 entries, 4 GiB expanded and 32 path components. The builder refuses larger values. Cached trees also have to meet the limits. |
+
+Peer identities, LAN addresses, SSH and executable paths remain in local
+configuration. Rules preserve identity verification, archive containment
+checks and the compressed archive size ceiling.
+
 | Key | Default | Range | What it is |
 | --- | --- | --- | --- |
 | `keep_limit` | `24h` | 1 s to 24 h | longest reservation from acceptance |

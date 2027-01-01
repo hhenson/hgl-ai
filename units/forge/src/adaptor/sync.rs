@@ -67,12 +67,6 @@ async fn timeline(repo: &ForgejoForge, api: &str, pr: u64) -> Result<Value, Stat
     rows.map(Value::Array).map_err(super::read::provider_error)
 }
 
-/// Every record that the forge shows of the pull request.
-pub(super) async fn records(repo: &ForgejoForge, pr: u64) -> Result<Value, StatusCode> {
-    let api = repo.repo_api(&repo.repo).map_err(|_| UPSTREAM)?;
-    timeline(repo, &api, pr).await
-}
-
 /// The last push of these records and the head that it names, if it names one.
 /// None: there is no such record.
 pub(super) fn latest_push(rows: &Value) -> Result<Option<(u64, Option<String>)>, StatusCode> {

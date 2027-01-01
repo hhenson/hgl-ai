@@ -230,7 +230,7 @@ async fn the_labels_of_a_webhook_are_kept_before_the_forge_is_read_for_it() {
         let failed = late(&rig, kind, "label_updated", number).await;
         assert_eq!(failed, Err(StatusCode::BAD_GATEWAY), "{kind}");
         let doc = rig.doc().await.unwrap().value;
-        valid("doc.forge.risk.v1", &doc);
+        valid("doc.forge.risk.v2", &doc);
         assert_eq!(doc["state"], "refreshing", "{kind}");
         assert_eq!(seen(&doc), row(number, None), "{kind}");
     }
@@ -384,36 +384,69 @@ async fn the_pr_retry_keeps_the_order_when_its_timeline_changed() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_owner_removal_seen_in_a_doubtful_read_is_never_new_again() {
-    let rig = Rig::new().await;
-    rig.idle().await;
-    rig.world(|w| {
-        // Only the binding names the task. No closing lookup sees the ID.
-        w.edit("", DATE);
-        w.item(12)
-            .timeline
-            .extend([event(243259, false, "tier-2", DATE, owner()), Value::Null]);
-        w.at("issues/12/timeline?page=0", 2, |w| {
-            w.item(12).timeline.pop();
+async fn an_owner_removal_seen_in_a_doubtful_or_partial_read_is_never_new_again() {
+    const NEXT: &str = "issues/12/timeline?limit=30&page=2";
+    for partial in [false, true] {
+        let rig = Rig::new().await;
+        rig.idle().await;
+        rig.world(|w| {
+            // Only the binding names the task. No closing lookup sees the ID.
+            w.edit("", DATE);
+            let timeline = &mut w.item(12).timeline;
+            if partial {
+                // At the size of a page the next one is asked for too, and it fails.
+                timeline.extend((0..28).map(|i| json!({"id":300 + i,"type":"comment"})));
+                timeline.push(event(243259, false, "tier-2", DATE, owner()));
+                assert_eq!(timeline.len(), 30);
+                w.down = vec![NEXT];
+            } else {
+                timeline.extend([event(243259, false, "tier-2", DATE, owner()), Value::Null]);
+                w.at("issues/12/timeline?page=0", 2, |w| {
+                    w.item(12).timeline.pop();
+                });
+            }
         });
-    });
-    let doc = asked(&rig, "doubt").await;
-    assert_eq!(state(&doc, 12), "unknown");
-    assert!(
-        reached(&doc)
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|row| row["number"] == 12 && row["last"] == 243259)
-    );
-    rig.world(|w| {
-        w.item(12).labels = vec!["tier-2".into()];
-        w.at("issues/12/labels", 2, |w| w.item(12).labels.clear());
-    });
-    for id in ["changed", "stable"] {
-        let doc = asked(&rig, id).await;
+        let doc = asked(&rig, "doubt").await;
         assert_eq!(state(&doc, 12), "unknown");
-        assert_eq!(seen(&doc), [(12, "tier-2".into(), Some(243260))]);
+        let last = reached(&doc);
+        let mut last = last.as_array().unwrap().iter();
+        assert!(last.any(|row| row["number"] == 12 && row["last"] == 243259));
+        rig.world(|w| {
+            w.down.clear();
+            w.item(12).labels = vec!["tier-2".into()];
+            w.at("issues/12/labels", 2, |w| w.item(12).labels.clear());
+        });
+        for id in ["changed", "stable"] {
+            let doc = asked(&rig, id).await;
+            assert_eq!(state(&doc, 12), "unknown");
+            assert_eq!(seen(&doc), [(12, "tier-2".into(), Some(243260))]);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_null_row_in_the_timeline_of_the_removal_leaves_the_ordinary_order() {
+    for null in [false, true] {
+        let rig = Rig::new().await;
+        rig.idle().await;
+        rig.world(|w| {
+            w.edit("", DATE);
+            w.item(12).labels = vec!["tier-2".into()];
+            w.at("issues/12/timeline?page=0", 1, move |w| {
+                let item = w.item(12);
+                item.labels.clear();
+                item.timeline
+                    .push(event(243259, false, "tier-2", DATE, owner()));
+                // It can be the record of a later addition.
+                item.timeline.extend(null.then_some(Value::Null));
+            });
+        });
+        let doc = asked(&rig, "changed").await;
+        assert_eq!(state(&doc, 12), "unknown");
+        let from = if null { 243260 } else { 243259 };
+        assert_eq!(seen(&doc), [(12, "tier-2".into(), Some(from))]);
+        let doc = asked(&rig, "stable").await;
+        assert_eq!(state(&doc, 12), if null { "unknown" } else { "known" });
     }
 }
 

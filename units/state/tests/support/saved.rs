@@ -651,6 +651,37 @@ async fn a_row_of_another_build_in_between_makes_the_next_start_read_everything(
 }
 
 #[tokio::test]
+async fn a_document_whose_write_lost_its_answer_is_read_and_not_written_again() {
+    const TASK: &str = "doc.state.task.demo.101";
+    let (_, c) = context();
+    let counted = rejection::RejectOnce::new(c.hub.clone());
+    let held = Ctx {
+        unit: "state".into(),
+        hub: counted.clone(),
+    };
+    let p = Projector::default();
+    apply(&p, &held, issue(101), 1).await;
+    let before = c.hub.doc_get(TASK).await.unwrap().unwrap();
+    counted.lose_answer(TASK);
+    let mut next = issue(101);
+    next["body"]["title"] = json!("another title");
+    let cut = p.handle(&held, &msg(next.clone(), 2)).await;
+    assert!(!matches!(cut, Handled::Done), "{cut:?}");
+    let written = c.hub.doc_get(TASK).await.unwrap().unwrap();
+    assert!(written.revision > before.revision);
+
+    // The same program tries again, or a new one that has no picture.
+    for p in [p, Projector::default()] {
+        apply(&p, &held, next.clone(), 2).await;
+        let now = c.hub.doc_get(TASK).await.unwrap().unwrap();
+        assert_eq!(
+            (now.revision, &now.value),
+            (written.revision, &written.value)
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_usual_row_of_another_build_is_mended_without_a_full_read() {
     let (bus, c) = context();
     let p = Projector::saving_every(1);
@@ -1135,4 +1166,214 @@ async fn regression_corrupt_part_is_replaced_on_first_restart() {
             .unwrap();
         assert_eq!(entries(&counted).contains(&1), first);
     }
+}
+
+#[tokio::test]
+async fn invalid_rules_warn_without_stopping_startup_or_heartbeats() {
+    let Expiry {
+        bus,
+        c,
+        clock,
+        rules,
+        rev,
+    } = expiry().await;
+    let issue = example("evt.forge.issue.v1", "closed");
+    let mut service = hgl_ai_state::start(c.hub.clone()).await.unwrap();
+    give(&bus, &mut service, issue, 1).await;
+    service.stop().await.unwrap();
+    clock.advance(chrono::Duration::minutes(5));
+    let bad = rules
+        .doc_update("doc.rules.rules", json!({"queue_priority":true}), rev)
+        .await
+        .unwrap();
+    let p = Projector::default();
+    let mut service = start_with(c.hub.clone(), p.clone()).await.unwrap();
+    let warns = |checks: Vec<hgl_ai_kit::Check>| {
+        checks
+            .iter()
+            .any(|check| check.detail.contains("invalid rules"))
+    };
+    assert!(warns(p.checks(&c).await));
+    let heartbeat = example("evt.bridge.host.v1", "host");
+    let place = give(&bus, &mut service, heartbeat.clone(), 2).await;
+    assert_eq!(get(&c, "host.host-a").await["folded"]["place"], place);
+    assert!(get(&c, "timeline.hgl-ai.2385").await["done_at"].is_string());
+    assert!(warns(p.checks(&c).await));
+    rules
+        .doc_update("doc.rules.rules", json!({}), bad)
+        .await
+        .unwrap();
+    give(&bus, &mut service, heartbeat, 3).await;
+    assert!(!warns(p.checks(&c).await));
+    assert!(
+        c.hub
+            .doc_get("doc.state.timeline.hgl-ai.2385")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    service.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn health_answers_while_retention_restores_the_index() {
+    for reopen in [true, false] {
+        let Expiry {
+            bus,
+            c,
+            clock,
+            rules,
+            rev,
+        } = expiry().await;
+        bus.only("req.*.health", &["operator"]);
+        let p = Projector::default();
+        let mut service = start_with(c.hub.clone(), p.clone()).await.unwrap();
+        let first = give(
+            &bus,
+            &mut service,
+            example("evt.forge.issue.v1", "closed"),
+            1,
+        )
+        .await;
+        clock.advance(chrono::Duration::minutes(5));
+        let heartbeat = example("evt.bridge.host.v1", "host");
+        give(&bus, &mut service, heartbeat.clone(), 2).await;
+        let event = if reopen {
+            example("evt.forge.issue.v1", "opened")
+        } else {
+            rules
+                .doc_update("doc.rules.rules", json!({"timeline_kept":"1h"}), rev)
+                .await
+                .unwrap();
+            heartbeat
+        };
+        let gate = bus.gate(&format!("get:doc.state.event.{first:020}"));
+        let (place, ()) = tokio::join!(give(&bus, &mut service, event, 3), async {
+            gate.reached().await;
+            let reason = if reopen {
+                "task reopened"
+            } else {
+                "retention was extended"
+            };
+            assert!(p.checks(&c).await[0].detail.contains(reason));
+            let check = health(&bus.connect("operator")).await;
+            assert_eq!(check["level"], "warn");
+            let detail = check["detail"].as_str().unwrap();
+            assert!(
+                detail.contains("given-3 at EVT") && detail.contains("timeline"),
+                "{detail}"
+            );
+            gate.open();
+        });
+        assert!(place > first);
+        assert_eq!(health(&bus.connect("operator")).await["level"], "ok");
+        service.stop().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn reopening_with_invalid_rules_restores_only_the_reopened_timeline() {
+    let Expiry {
+        c,
+        clock,
+        rules,
+        rev,
+        ..
+    } = expiry().await;
+    let p = Projector::default();
+    let mut closed = example("evt.forge.issue.v1", "closed");
+    apply(&p, &c, closed.clone(), 1).await;
+    closed["body"]["number"] = json!(2386);
+    apply(&p, &c, closed, 2).await;
+    clock.advance(chrono::Duration::minutes(5));
+    apply(&p, &c, issue(102), 3).await;
+    let first = "doc.state.timeline.hgl-ai.2385";
+    let other = "doc.state.timeline.hgl-ai.2386";
+    for key in [first, other] {
+        assert!(c.hub.doc_get(key).await.unwrap().is_none());
+    }
+    rules
+        .doc_update("doc.rules.rules", json!({"queue_priority":true}), rev)
+        .await
+        .unwrap();
+    apply(&p, &c, example("evt.forge.issue.v1", "opened"), 4).await;
+    let restored = c.hub.doc_get(first).await.unwrap().unwrap();
+    assert_eq!(restored.value["rows"].as_array().unwrap().len(), 2);
+    assert!(
+        p.checks(&c)
+            .await
+            .iter()
+            .any(|check| check.detail.contains("invalid rules"))
+    );
+    assert!(c.hub.doc_get(other).await.unwrap().is_none());
+}
+
+/// The documents, without the index, the saved pictures and the service's own.
+async fn documents(c: &Ctx) -> BTreeMap<String, Value> {
+    let docs = c.hub.doc_list("doc.state.", 8).await.unwrap();
+    let apart = |name: &str| {
+        let own = ["event.", "picture.", "alive."];
+        own.iter()
+            .any(|of| name["doc.state.".len()..].starts_with(of))
+    };
+    let docs = docs.into_iter().filter(|doc| !apart(&doc.name));
+    docs.map(|doc| (doc.name, doc.value)).collect()
+}
+
+// `near` decides which events a full read folds with no document of a task.
+#[tokio::test]
+async fn a_full_read_gives_what_event_by_event_gives() {
+    let (_, live) = context();
+    let p = Projector::default();
+    let examples = example_events(|name| name.starts_with("evt."));
+    let examples: Vec<_> = examples.map(|(_, m)| m.to_json()).collect();
+    // These fill parts of a timeline and of a thread that then gets shorter.
+    let large = (1..=5).flat_map(|n| [whole::dropped_note(n), whole::comment(n)]);
+    let mut shorter = whole::comment(4);
+    shorter["body"]["body"] = json!("b");
+    let events = examples.iter().cloned().chain(large).chain([shorter]);
+    let events = events.chain(examples.iter().cloned()).chain([issue(9_001)]);
+    for (seq, event) in (1..).zip(events) {
+        p.handle(&live, &msg(event, seq)).await;
+    }
+    let index = live.hub.doc_list("doc.state.event.", 8).await.unwrap();
+    assert!(index.len() > 100, "{}", index.len());
+    let docs = documents(&live).await;
+    let mut pictures = Vec::new();
+    for near in [1, 40, 1_000_000] {
+        let (bus, c) = context();
+        let rules = json!({"timeline_kept":"9999d","state":{"near":near}});
+        let of_rules = bus.connect("rules");
+        of_rules.doc_create("doc.rules.rules", rules).await.unwrap();
+        for doc in index.iter().filter(|d| !d.name.ends_with(".writer")) {
+            c.hub
+                .doc_create(&doc.name, doc.value.clone())
+                .await
+                .unwrap();
+        }
+        let p = Projector::saving_as("whole", 1);
+        let running = hgl_ai_state::start_with(c.hub.clone(), p).await.unwrap();
+        running.stop().await.unwrap();
+        let found = documents(&c).await;
+        for (key, doc) in &docs {
+            assert_eq!(found.get(key), Some(doc), "{near}: {key}");
+        }
+        let more: Vec<_> = found
+            .keys()
+            .filter(|key| !docs.contains_key(*key))
+            .collect();
+        assert!(more.is_empty(), "{near}: {more:?}");
+        let head = c.hub.doc_get("doc.state.picture.head.whole").await;
+        let mut picture = head.unwrap().unwrap().value["sections"].take();
+        // `near` also decides how many copies for late links there are.
+        let sections = picture.as_array_mut().unwrap();
+        sections
+            .retain(|s| s["name"] != "docs" && !s["name"].as_str().unwrap().starts_with("point/"));
+        pictures.push(picture);
+    }
+    assert!(docs.contains_key("doc.state.timeline.demo.20.3"));
+    assert!(docs.contains_key("doc.state.thread.demo.17.2"));
+    // A part is named by its digest.
+    assert_eq!(pictures[0], pictures[2]);
+    assert_eq!(pictures[1], pictures[2]);
 }

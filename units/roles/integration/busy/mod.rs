@@ -278,6 +278,25 @@ fn a_kept_ready_that_cannot_be_dropped_is_not_asked_for_and_stays() {
     f.sends_kept(5);
 }
 
+#[test]
+fn replaying_a_kept_ready_rechecks_the_review_limits() {
+    let f = Fixture::new();
+    f.keeps_ready();
+    f.host_file("[roles]\n[seat-codex]\nmax_prompt_chars = 10\n");
+    let result = f.while_held_with(
+        &again(&assign(), 3),
+        &prepared::ARGS,
+        |bridge| {
+            assert!(prepared::serve(bridge, prepared::accept).is_some());
+            review_rules(bridge, "host-a");
+        },
+        |_| panic!("a model ran"),
+    );
+    refused_ready(&f, &result, "10 characters");
+    assert!(!f.journal_has("unsent"));
+    assert_eq!(f.run.runs().len(), 1);
+}
+
 /// The repeated note can come before the round end was paid: its turn pays, and sends.
 #[test]
 fn the_turn_that_pays_and_has_the_same_request_sends_the_ready_build() {

@@ -126,15 +126,23 @@ So a message that sends no new work asks for each prefix once, and each piece of
 adds at most two readings, however many tasks wait or have a request out. A question to
 the owner that opens between the last reading and the send can still be missed.
 
-The tasks' rows stay in memory between messages. They are good for one revision of
-`doc.coordinator.pool`, which each save moves on. If the pool is at another revision,
-another instance wrote, and all rows are read again. The first message that loads the pool
-reads them all, and none after it does. What picks among the tasks gets the rows of those
-that have not ended. A row of another is looked up by its task.
+Each save of `doc.coordinator.pool` commits the current task and the set of open
+archived tasks together. A cold reader or one that sees another writer's revision
+loads only those rows. It reads ended tasks by name. A legacy pool gets its set
+from a complete archive listing. Reopening checkpoints completed EVT ranges of
+`history_reads` places, including skips, in the lifetime's own stream.
+
+Retries refresh held builder and tester documents by original ask and Ready
+fences by build. The first lookup loads the prefix. A retry cancelled before
+sending leaves its budget intact. Each task has one wake at the earliest due
+time. Repeated late replies and missing seat folds show the task, cause and
+age per request in `land-asks` or `run-asks`. An open step reports a masked error
+bounded by `step_reason_bytes` when delivery fails after a bind.
 
 The other units' documents stay in memory too, in one held set of the kit
 (`Hub::doc_hold`) for each of `doc.bridge.seat.`, `doc.state.task.`, `doc.state.pr.`,
-`doc.owner.thread.` and `doc.usage.account.` (#4861, `src/dispatch/held.rs`). Each reading
+`doc.owner.thread.`, `doc.usage.account.`, `doc.builder.build.` and `doc.tester.run.`
+(#4861, `src/dispatch/held.rs`). Each reading
 asks the set anew, and gets all that the hub had then: a set that is behind holds the
 message up, and is never used as it was. A document is parsed when it changes. The open
 pull requests, the tasks with a slot, the tasks with a worker that is not cleared and the

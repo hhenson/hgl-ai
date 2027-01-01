@@ -412,14 +412,16 @@ pub async fn gives_again_what_is_not_acknowledged(f: &dyn Fixture) {
 /// Stuck on what it is first given, and has it when it is given again: the times at which
 /// the hub took each.
 struct Jams(
-    tokio::sync::mpsc::UnboundedSender<Option<crate::Time>>,
+    Option<tokio::sync::mpsc::UnboundedSender<Option<crate::Time>>>,
     std::sync::atomic::AtomicBool,
 );
 
 #[async_trait]
 impl Unit for Jams {
     async fn handle(&self, _: &Ctx, m: &Message) -> crate::Handled {
-        self.0.send(m.accepted_at()).unwrap();
+        if let Some(given) = &self.0 {
+            given.send(m.accepted_at()).unwrap();
+        }
         match self.1.swap(false, std::sync::atomic::Ordering::SeqCst) {
             true => crate::Handled::Stuck("jammed".into()),
             false => crate::Handled::Done,
@@ -442,7 +444,7 @@ pub async fn keeps_the_time_of_a_message_set_aside(f: &dyn Fixture) {
         .boot(clock.now(), None)
         .started(clock.now())
         .consume(&["evt.aside.jam"])
-        .start(Jams(tx, true.into()))
+        .start(Jams(Some(tx), true.into()))
         .await
         .unwrap();
     service.wait(|s| s.stuck.is_some()).await;
@@ -2849,6 +2851,40 @@ pub async fn reads_events_to_a_fixed_place(f: &dyn Fixture) {
         "{tail:?}"
     );
 
+    // Stop between batches and resume from just the returned place. Two
+    // matching filters must give the same record once.
+    let filters = ["evt.bounds.y".into(), "evt.*.y".into()];
+    let limit = std::num::NonZeroUsize::new(3).unwrap();
+    let batch = hub
+        .event_batch(&filters, &start, &through, limit)
+        .await
+        .unwrap();
+    assert_eq!(batch, read[..3]);
+    let at = batch.last().unwrap().place().unwrap();
+    assert_eq!(
+        hub.event_batch(&filters, at, &through, limit)
+            .await
+            .unwrap(),
+        read[3..]
+    );
+    assert!(
+        hub.event_batch(&filters, &through, &through, limit)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        hub.event_batch(&filters, &sent[3], &later, limit)
+            .await
+            .unwrap(),
+        tail
+    );
+    assert!(
+        hub.event_batch(&["note.>".into()], &start, &through, limit)
+            .await
+            .is_err()
+    );
+
     // The durable reader is where it was: one done, one in hand.
     assert_eq!((held.place(), held.delivered), (&sent[1], 1));
     assert!(hub.settled("bounds", "held", &sent[0]).await.unwrap());
@@ -2869,6 +2905,18 @@ pub async fn reads_events_to_a_fixed_place(f: &dyn Fixture) {
         (&read[0], &read[2], &read[4]),
         (&gap(0), &gap(2), &gap(4)),
         "{read:?}"
+    );
+    let sparse = hub
+        .event_batch(
+            &["evt.bounds.z".into()],
+            &start,
+            &through,
+            std::num::NonZeroUsize::new(5).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(&sparse[..], [EventStep::Gap { .. }, EventStep::Passed(p), EventStep::Gap { .. }, EventStep::Event(m), EventStep::Gap { .. }] if p == &sent[1] && m.place == sent[3])
     );
     // One done stays done once its record is gone.
     assert!(hub.settled("bounds", "held", &sent[0]).await.unwrap());
@@ -2925,6 +2973,10 @@ pub async fn keeps_documents_at_revisions(f: &dyn Fixture) {
     assert_eq!(then.value, json!({ "n": 1 }));
     hub.doc_create("doc.docs.item.b", json!(1)).await.unwrap();
     hub.doc_create("doc.docs.other", json!(1)).await.unwrap();
+    let listed = hub.doc_list("doc.docs.item.", 4).await.unwrap();
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0], hub.doc_get(name).await.unwrap().unwrap());
+    assert_eq!(listed[1].name, "doc.docs.item.b");
     assert_eq!(
         hub.doc_keys("doc.docs.item.").await.unwrap(),
         ["doc.docs.item.a", "doc.docs.item.b"]
@@ -3235,6 +3287,28 @@ async fn a_purge_cannot_cross_bucket_replacement(f: &dyn Fixture) {
     );
 }
 
+/// Publish a jam event through the underlying `aside` hub and start a service on
+/// its wrapped connection. Return the running service, the event's place, and
+/// the stuck document once the service has recorded it. The next delivery succeeds.
+pub async fn start_wrapped_recovery(
+    hub: &dyn Hub,
+    wrapped: Arc<dyn Hub>,
+    clock: &ScriptedClock,
+) -> (Running, Place, Doc) {
+    let sent = hub.publish(event("evt.aside.jam", 1)).await.unwrap();
+    let name = format!("doc.aside.stuck.{}", sent.id);
+    let mut service = Service::new("aside", "v1", wrapped)
+        .boot(clock.now(), None)
+        .started(clock.now())
+        .consume(&["evt.aside.jam"])
+        .start(Jams(None, true.into()))
+        .await
+        .unwrap();
+    service.wait(|s| s.stuck.is_some()).await;
+    let stuck = hub.doc_get(&name).await.unwrap().unwrap();
+    (service, sent.place, stuck)
+}
+
 #[cfg(test)]
 #[tokio::test]
 async fn a_wrapped_service_trims_after_recovery() {
@@ -3245,26 +3319,19 @@ async fn a_wrapped_service_trims_after_recovery() {
         made: Default::default(),
         apply: Default::default(),
     });
-    let sent = hub.publish(event("evt.aside.jam", 1)).await.unwrap();
-    let name = format!("doc.aside.stuck.{}", sent.id);
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-    let mut service = Service::new("aside", "v1", wrapped)
-        .boot(f.clock.now(), None)
-        .started(f.clock.now())
-        .consume(&["evt.aside.jam"])
-        .start(Jams(tx, true.into()))
-        .await
-        .unwrap();
-    service.wait(|s| s.stuck.is_some()).await;
-    let stuck = hub.doc_get(&name).await.unwrap().unwrap();
+    let (mut service, place, stuck) =
+        start_wrapped_recovery(hub.as_ref(), wrapped, f.clock()).await;
+    let name = &stuck.name;
     f.clock.advance(chrono::Duration::seconds(30));
-    service.wait(|s| !s.handled.is_empty()).await;
+    service
+        .wait(|s| s.handled.iter().any(|(handled, _, _)| handled == &place))
+        .await;
     assert_eq!(
-        hub.doc_get(&name).await.unwrap().unwrap().value["hold"],
+        hub.doc_get(name).await.unwrap().unwrap().value["hold"],
         "past"
     );
     assert!(
-        hub.doc_get_at(&name, stuck.revision)
+        hub.doc_get_at(name, stuck.revision)
             .await
             .unwrap()
             .is_none()

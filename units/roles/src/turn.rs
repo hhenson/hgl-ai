@@ -47,6 +47,12 @@ pub(crate) fn claim_lock(env: &Env, key: &str) -> Result<File> {
 }
 
 pub(crate) fn state_dir(env: &Env) -> Result<PathBuf> {
+    let dir = state_path(env)?;
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+pub(crate) fn state_path(env: &Env) -> Result<PathBuf> {
     let absolute = |name: &str| {
         env.get(std::ffi::OsStr::new(name))
             .map(PathBuf::from)
@@ -56,7 +62,6 @@ pub(crate) fn state_dir(env: &Env) -> Result<PathBuf> {
         .or_else(|| absolute("HOME").map(|p| p.join(".local/state")))
         .context("missing roles state directory")?
         .join("hgl-ai/roles");
-    std::fs::create_dir_all(&dir)?;
     Ok(dir)
 }
 
@@ -523,6 +528,47 @@ impl Checkout {
             }
         }
     }
+    async fn review_limits(
+        &self,
+        env: &Env,
+        j: &Job,
+        rules: &Result<Value, String>,
+        control: &mut Control<'_>,
+    ) -> Result<crate::review::ReviewLimits> {
+        // A direct invocation has no farm rules or coordinator to send Ready to.
+        let Some(bridge) = control.bridge.clone() else {
+            return Ok(crate::review::ReviewLimits::default());
+        };
+        let rules = rules
+            .as_ref()
+            .map_err(|why| anyhow::anyhow!("Cannot check review size for Ready: {why}"))?;
+        ensure!(control.ended().is_none(), "ended before Ready");
+        let state = if crate::review::needs_review_labels(rules) {
+            let token = hgl_ai_kit::hub::key_token(j.repo()).map_err(anyhow::Error::msg)?;
+            let key = format!("doc.state.task.{token}.{}", j.issue());
+            control
+                .step(document(&bridge, &key))
+                .await
+                .context("Cannot check review size for Ready without task state")?
+        } else {
+            Value::Null
+        };
+        let labels = state["labels"].as_array().map(Vec::as_slice);
+        let class = prompt::task_class(j, &self.meta);
+        crate::review::ready_limits(
+            env,
+            rules,
+            &j.binding.host,
+            &crate::review::ReviewTask {
+                repo: j.repo(),
+                issue: j.issue(),
+                class,
+                author_family: &j.binding.family,
+                labels,
+            },
+        )
+    }
+
     async fn check_ready(
         &self,
         j: &Job,
@@ -987,7 +1033,13 @@ pub async fn turn(
     let mut control = Control::new(j, replies);
     control.bridge = bridge;
     control.stop = crate::child::Stop::new(env);
-    match execute(env, j, out, &mut control).await {
+    let turn = execute(env, j, out, &mut control);
+    let result = if j.role == "implementor" {
+        crate::limits::live::scope(&j.binding.host, turn).await
+    } else {
+        turn.await
+    };
+    match result {
         Ok(v) => v,
         Err(e) if e.to_string() == "in-use" => {
             json!({"messages":[],"outcome":"busy","why":single_line(&format!("{e:#}"),512)})
@@ -1332,7 +1384,16 @@ async fn run_held(
         && let Some(ready) = control.step(ck.unsent(j, &start)).await
         && control.ended().is_none()
     {
-        return unsent_turn(j, &ck, (start, checkpoint), ready, (result, draft), control).await;
+        return unsent_turn(
+            env,
+            j,
+            &ck,
+            (start, checkpoint),
+            ready,
+            (result, draft),
+            control,
+        )
+        .await;
     }
     // This is a read-only turn. A stale pass must never publish edits it
     // discovered, or push a head to make its own precondition true.
@@ -1397,14 +1458,27 @@ async fn run_held(
             (Ok(()), Cause::Pass(pass)) => ck.keep_pass(pass, &start, control).await,
             _ => None,
         };
-        match (fits, &ck.file.branch) {
-            (Err(e), _) => fail(j, &mut result, &e.to_string(), None),
+        let review_size = if fits.is_ok() && waiting.is_empty() && ck.file.branch.is_some() {
+            let rules = crate::lines::rules(control)
+                .await
+                .map_err(|e| e.to_string());
+            let limits = ck.review_limits(env, j, &rules, control).await;
+            crate::review::check_review_size(&ck.trees, &start, limits, control).await
+        } else {
+            Ok(())
+        };
+        match (control.ended(), fits, review_size, &ck.file.branch) {
+            (Some((why, ending)), _, _, _) => {
+                fail(j, &mut result, &why, Some(ending));
+            }
+            (None, Err(e), _, _) => fail(j, &mut result, &e.to_string(), None),
+            (None, Ok(()), Err(e), _) => refuse_ready(j, &mut result, &start, &e.to_string()),
             // The answer starts a turn of the model, which can change the work or ask again.
-            (Ok(()), _) if !waiting.is_empty() => {
+            (None, Ok(()), Ok(()), _) if !waiting.is_empty() => {
                 tracing::warn!("the pass makes no Ready. {}", ask::refusal(&waiting));
             }
             // The branch that `check_ready` read on the forge.
-            (Ok(()), Some(branch)) => {
+            (None, Ok(()), Ok(()), Some(branch)) => {
                 let work = work::read_work(&ck.dir)?;
                 let here = |kept: Option<(String, String)>| {
                     kept.filter(|(head, _)| *head == start)
@@ -1433,7 +1507,7 @@ async fn run_held(
                     }
                 }
             }
-            (Ok(()), None) => fail(j, &mut result, "the task has no branch", None),
+            (None, Ok(()), Ok(()), None) => fail(j, &mut result, "the task has no branch", None),
         }
         // Pass or fail, the reply ended its wait.
         result["handoff"] = ck.handoff(j, &end, json!(j.waits()));
@@ -1442,7 +1516,9 @@ async fn run_held(
         return Ok(result);
     }
     // Only a read, so it waits for no leave, and an end meanwhile leaves no debt.
-    let base = base::start(env, j, control).await;
+    let rules = base::read_rules(env, j, control).await;
+    let limit = ck.review_limits(env, j, &rules, control).await;
+    let base = base::load(env, j, rules, &[], control).await;
     let elsewhere = ck.elsewhere(j, control).await;
     if control.ended().is_some() {
         return Ok(ck.held_back(j, result, draft, &start, "", control));
@@ -1598,6 +1674,13 @@ async fn run_held(
         Some((choice, said)) if end["refusal"].is_null() => {
             let check = ck.check_ready(j, head, &choice, &said.text);
             let checked = control.step(check).await;
+            let checked = match checked {
+                Ok(ready) => crate::review::check_review_size(&ck.trees, head, limit, control)
+                    .await
+                    .map(|()| ready)
+                    .map_err(|e| e.to_string()),
+                Err(why) => Err(why),
+            };
             Some(checked.and_then(|ready| {
                 ck.send_ready(j, head, ready, said)
                     .map_err(|e| e.to_string())
@@ -1659,6 +1742,7 @@ async fn run_held(
 /// The work is on the forge by now, so it can send the message with no model. `at` is the
 /// start, with the checkpoint of an owed round end.
 async fn unsent_turn(
+    env: &Env,
     j: &Job,
     ck: &Checkout,
     (start, checkpoint): (String, Option<Value>),
@@ -1688,9 +1772,18 @@ async fn unsent_turn(
     }
     let end = json!({"head":start,"branch":"task","pushed":true,"commits":[]});
     draft.round_end(&end, true);
-    match ck.send_ready(j, &start, ready, unsent.said) {
-        Ok(message) => result["messages"] = json!([message]),
-        Err(e) => refuse_ready(j, &mut result, &start, &e.to_string()),
+    let rules = crate::lines::rules(control)
+        .await
+        .map_err(|e| e.to_string());
+    let limits = ck.review_limits(env, j, &rules, control).await;
+    let checked = crate::review::check_review_size(&ck.trees, &start, limits, control).await;
+    if let Some((why, ending)) = control.ended() {
+        fail(j, &mut result, &why, Some(ending));
+    } else {
+        match checked.and_then(|()| ck.send_ready(j, &start, ready, unsent.said)) {
+            Ok(message) => result["messages"] = json!([message]),
+            Err(e) => refuse_ready(j, &mut result, &start, &e.to_string()),
+        }
     }
     result["handoff"] = ck.handoff(j, &end, json!(j.waits()));
     result["round_end"] = end;
@@ -1827,17 +1920,6 @@ async fn review_turn(
     let base = base::start(env, j, control).await;
     ensure!(control.ended().is_none(), "ended before the run");
     let draft = record::Draft::new(j);
-    let prepared = prepared::request(
-        (&j.turn_id, j.binding.number),
-        false,
-        Some(&review.head),
-        session(j),
-    );
-    let refused = control.prepare(&prepared).await.denied();
-    if refused.is_some() || control.ended().is_some() {
-        let (result, why) = (json!({"messages":[]}), refused.unwrap_or_default());
-        return Ok(ck.held_back(j, result, draft, &review.head, &why, control));
-    }
     let handler = TurnHandler {
         env,
         job: j,
@@ -1861,7 +1943,19 @@ async fn review_turn(
         Kind::Read => prompt::read(j, review, &scope, &limits, relay),
     };
     let mut prompt = prompt::start(&base) + &task;
-    scope.append_diff(&ck.trees, review, &mut prompt)?;
+    let limit = crate::review::prompt_limit(env, &j.binding.runtime)?;
+    scope.append_diff(&ck.trees, review, &mut prompt, limit)?;
+    let prepared = prepared::request(
+        (&j.turn_id, j.binding.number),
+        false,
+        Some(&review.head),
+        session(j),
+    );
+    let refused = control.prepare(&prepared).await.denied();
+    if refused.is_some() || control.ended().is_some() {
+        let (result, why) = (json!({"messages":[]}), refused.unwrap_or_default());
+        return Ok(ck.held_back(j, result, draft, &review.head, &why, control));
+    }
     ck.forget_given(j)?;
     let mut run = Run::default();
     if let Err(e) =

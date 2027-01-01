@@ -35,12 +35,12 @@ function helpers() {
 }
 
 /** The page at `address`, with the invented threads and unit owner played by the test. */
-async function shown(t, address, settings = {}) {
+async function shown(t, address, settings = {}, initial = docs) {
   const played = owner();
   const page = await open(chrome, web, { find: played.find, ...settings });
   t.after(page.close);
   const all = whole({ draw_ms: 0, glide_ms: 0, pr_url: "https://forge.example/{repo}/pulls/{n}", issue_url: "https://forge.example/{repo}/issues/{n}" });
-  page.say({ ...all, docs: { ...all.docs, ...docs } });
+  page.say({ ...all, docs: { ...all.docs, ...initial } });
   await page.run(helpers);
   await page.run(async (to) => {
     await until(() => document.querySelector("main > *"));
@@ -48,6 +48,25 @@ async function shown(t, address, settings = {}) {
   }, address);
   return { page, played };
 }
+
+test("only opening a thread reads its words, and a new summary refreshes them", options, async (t) => {
+  const key = `doc.owner.thread.${OTHER}`;
+  const requests = [];
+  let full = { ...docs[key], seq: 1 };
+  const brief = () => ({ ...full, messages: full.messages.map(({ body, ...rest }) => rest) });
+  const { page } = await shown(t, "#threads", { thread(id) { requests.push(id); return full; } }, { ...docs, [key]: brief() });
+  await page.run(() => until(() => all(".day").length));
+  assert.deepEqual(requests, []);
+  await page.run(async (id) => {
+    location.hash = "#thread/" + id;
+    await until(() => texts("#messages").join("").includes("Which builds"));
+  }, OTHER);
+  full = { ...full, seq: 2, messages: [...full.messages, { ...full.messages[0], id: "m-2", body: "A new reply" }] };
+  page.say(update({ [key]: brief() }));
+  await page.run(() => until(() => texts("#messages").join("").includes("A new reply")));
+  assert.deepEqual(requests, [OTHER, OTHER]);
+  assert.deepEqual(page.errors, []);
+});
 
 /** The list, once it has so many `days`. A low window has not the end of it, and so three. */
 async function listed(t, settings, days = 4) {
@@ -198,4 +217,70 @@ test("pictures, light, dark and on a phone", { skip: options.skip || (process.en
     // Nothing is wider than the window.
     assert.ok(await page.run(() => document.documentElement.scrollWidth <= innerWidth), look);
   }
+});
+
+test("a failed first history read still follows a one-message thread window through retry", options, async (t) => {
+  const key = "doc.owner.thread." + LONG;
+  const one = (n) => ({ ...docs[key], seq: n, older: n - 1, messages: [docs[key].messages.find((m) => m.id === `m-${n}`)] });
+  const full = one(30);
+  const { page, played } = await shown(t, "#thread/" + LONG, { thread: () => full }, { [key]: one(29) });
+  played.lost = true;
+  await page.run(async () => {
+    await until(() => document.querySelector('[data-read="older"]'));
+    press('[data-read="older"]');
+    await until(() => document.querySelector("[data-retry]"));
+  });
+  page.say(update({ [key]: { ...full, messages: full.messages.map(({ body, ...m }) => m) } }));
+  await page.run(() => until(() => document.querySelector('[data-row="m-30"]')));
+  played.lost = false;
+  await page.run(async () => {
+    press("[data-retry]");
+    await until(() => document.querySelector('[data-row="m-24"]'));
+  });
+  assert.deepEqual(await page.run(() => all("#messages > li").map((e) => e.dataset.row)),
+    ["m-24", "m-25", "m-26", "m-27", "m-28", "m-29", "m-30"]);
+});
+
+test("older messages keep their anchor when a new summary arrives before the reply", options, async (t) => {
+  const key = "doc.owner.thread." + LONG;
+  const full = { ...docs[key], seq: 2, messages: [...docs[key].messages, { ...docs[key].messages.at(-1), id: "m-31" }] };
+  const { page } = await shown(t, "#thread/" + LONG, { thread: () => full });
+  await page.run(async () => {
+    await until(() => document.querySelector('[data-read="older"]'));
+    const read = window.fetch;
+    window.fetch = (url, ...args) => new Promise((resolve) => {
+      const resume = () => resolve(read(url, ...args));
+      if (url === "api/find") window.historyReply = resume;
+      else if (url.startsWith("api/threads/")) window.wordsReply = resume;
+      else resume();
+    });
+    press('[data-read="older"]');
+  });
+  page.say(update({ [key]: { ...full, messages: full.messages.map(({ body, ...m }) => m) } }));
+  await page.run(async () => {
+    await until(() => window.wordsReply);
+    window.historyReply();
+    await until(() => document.querySelector('[data-row="m-16"]'));
+    window.wordsReply();
+    await until(() => document.querySelector('[data-row="m-31"]'));
+  });
+  assert.equal(await page.run(() => all("#messages > li").length), 16);
+  assert.deepEqual(page.errors, []);
+});
+
+test("a failed outcome read can be retried while the question stays collapsed", options, async (t) => {
+  const key = "doc.owner.thread." + ASKED;
+  const message = { ...docs[key].messages[0], outcome: true };
+  const full = { ...docs[key], seq: 2, messages: [message] };
+  let calls = 0;
+  const { page } = await shown(t, "#questions", { thread: () => ++calls === 1 ? { ...full, seq: 1 } : full },
+    { [key]: { ...full, messages: [{ ...message, body: undefined }] } });
+  await page.run(async () => {
+    await until(() => document.querySelector("[data-words]")?.checkVisibility());
+    press("[data-words]");
+    await until(() => document.querySelector(".ask .became")?.textContent.includes("Every week"));
+  });
+  assert.equal(calls, 2);
+  assert.equal(await page.run(() => document.querySelector(".ask details").open), false);
+  assert.deepEqual(page.errors, []);
 });

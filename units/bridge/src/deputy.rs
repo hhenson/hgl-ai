@@ -593,6 +593,16 @@ pub(super) fn pay(next: &mut Value, note: &str) -> bool {
     had
 }
 
+/// Put back the row of a turn that was given back ([`give_back`]), in place of one for the
+/// notes that this turn had no room for.
+pub(super) fn owe_again(next: &mut Value, row: Value) {
+    let notes = list(&row, "notes").iter().chain(row.get("note"));
+    for note in notes.filter_map(Value::as_str) {
+        pay(next, note);
+    }
+    owe(next, row);
+}
+
 /// Note in the turn that the event `id` of it goes out.
 pub(super) fn says(turn: &mut Value, id: &str) {
     let mut said = list(turn, "spoke").to_vec();
@@ -799,19 +809,13 @@ impl Forget {
     async fn ask(&self) -> (Vec<Value>, Result<()>) {
         let mut left = Ok(());
         let mut gone = Vec::new();
-        let clock = self.bus.hub.clock();
         for session in &self.sessions {
             let runtime = session["runtime"].as_str().unwrap_or_default();
             // A seat without a topic has no number, and roles names its session by 1.
             let request = json!({"account":session["account"],
                 "binding":{"seat":self.seat,"number":1}});
-            let done = tokio::select! {
-                biased;
-                done = chores::forget(&self.bus, &self.adaptors, runtime, &request) => done,
-                () = clock.until(clock.now() + self.limit) => {
-                    Err(anyhow::anyhow!("seat-{runtime} forget took too long (usage_limit_s)"))
-                }
-            };
+            let done =
+                chores::forget(&self.bus, self.limit, &self.adaptors, runtime, &request).await;
             match done {
                 Ok(()) => gone.push(session.clone()),
                 Err(error) => left = Err(error),

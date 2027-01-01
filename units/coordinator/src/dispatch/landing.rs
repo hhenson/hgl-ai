@@ -1398,7 +1398,7 @@ impl Handling<'_> {
                 land.without_hold = !ask.join.hold;
                 rev = put(hub, j, &land, rev).await?;
             }
-            unchanged(hub, ask.rules, rev).await?;
+            unchanged(hub, &task, ask.rules, rev).await?;
             hub.publish(land.decision(&task)).await?;
         }
         if !matches!(land.state, Standing::Asking) {
@@ -1426,7 +1426,7 @@ impl Handling<'_> {
             return Ok(Asked::Changed);
         }
         let wait = std::time::Duration::from_secs(tuning.land_ask_seconds as u64);
-        unchanged(hub, ask.rules, rev).await?;
+        unchanged(hub, &task, ask.rules, rev).await?;
         let sent = clock.now();
         if ask.join.until.is_some_and(|end| sent >= end) {
             return Ok(Asked::Changed);
@@ -1477,7 +1477,11 @@ impl Handling<'_> {
                 if faults > 0 {
                     put(hub, j, &land, rev).await?;
                 }
-                Ok(Asked::Later(Later::Record(due())))
+                Ok(Asked::Later(Later::Waiting(
+                    due(),
+                    land.request.clone(),
+                    "late lander reply",
+                )))
             }
             // The fault is the lander's own, and it did not take the ask. It
             // keeps this answer to the id, so the next try has another (#3407).
@@ -1640,10 +1644,10 @@ fn again(reply: &Reply) -> bool {
 }
 
 /// Every request rests on the rules and the row that were judged.
-async fn unchanged(hub: &dyn Hub, rules: Revision, rev: Revision) -> Result<()> {
-    let at = async |key| Ok::<_, anyhow::Error>(hub.doc_get(key).await?.map(|d| d.revision));
+async fn unchanged(hub: &dyn Hub, task: &Task, rules: Revision, rev: Revision) -> Result<()> {
+    routing::inputs::check(hub, task, rules, None, &routing::inputs::Step::Landing).await?;
     ensure!(
-        at(RULES).await? == Some(rules) && at(KEY).await? == Some(rev),
+        hub.doc_get(KEY).await?.is_some_and(|d| d.revision == rev),
         "landing inputs changed"
     );
     Ok(())

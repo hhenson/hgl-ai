@@ -237,6 +237,11 @@ pub(super) struct Memory {
     whole: Whole,
     /// First label the subject's otherwise consistent history cannot explain.
     missing: Option<Key>,
+    /// The rows that the document had when this attempt began.
+    began: BTreeSet<Key>,
+    /// The rows that took the id of a removal as `from`, with that id and the
+    /// `from` that they have without it.
+    removed: BTreeMap<Key, (u64, u64)>,
     /// What this attempt itself saw.
     saw: BTreeSet<Key>,
     /// The subjects whose timeline this attempt read further than any before.
@@ -253,8 +258,11 @@ pub(super) struct Memory {
 impl Memory {
     /// What the next result has to account for, from the document it replaces.
     pub fn of(doc: &Value) -> Self {
+        let rows = Rows::read(&doc["seen"]);
         let mut memory = Self {
-            rows: Rows::read(&doc["seen"]),
+            began: rows.of.keys().cloned().collect(),
+            removed: BTreeMap::new(),
+            rows,
             whole: whole(&doc["seen"]),
             missing: None,
             saw: BTreeSet::new(),
@@ -329,13 +337,17 @@ impl Memory {
         }
     }
 
-    /// A label disappeared between the two name reads. Only a removal
-    /// beyond everything read before the first lookup can explain that.
-    pub fn removed_between(&mut self, who: &IssueRef, label: &str, id: u64) {
+    /// A label disappeared between the two name reads, and the whole timeline
+    /// between them, up to `last`, has its removal. Only one beyond everything
+    /// read before that timeline can explain it. Call this before [`Self::place`].
+    pub fn removed_between(&mut self, who: &IssueRef, label: &str, id: u64, last: u64) {
+        let key = key(who, label);
         if id > self.rows.last.get(who).copied().unwrap_or(0)
-            && let Some(row) = self.rows.of.get_mut(&key(who, label))
+            && let Some(row) = self.rows.of.get_mut(&key)
         {
+            // Never less than it was: each earlier `from` less one was read.
             row.from = Some(id);
+            self.removed.insert(key, (id, last + 1));
         }
     }
 
@@ -498,18 +510,40 @@ impl Memory {
         }
     }
 
-    /// What the attempt saw, for a document that gets no result of it.
-    pub fn unread(mut self) -> Sighting {
+    /// What the attempt saw, for a document that gets no result of it. Only where
+    /// the pull request `moved` does a removal between the two name reads still
+    /// give its order, and only to a row that was there when the attempt began.
+    pub fn unread(mut self, moved: bool) -> Sighting {
+        let mut removed = BTreeMap::new();
+        for (key, (id, ordinary)) in self.removed {
+            // A later sighting or record has changed any other.
+            if let Some(row) = self.rows.of.get_mut(&key)
+                && row.from == Some(id)
+            {
+                row.from = Some(ordinary);
+                if moved && self.began.contains(&key) {
+                    removed.insert(key, id);
+                }
+            }
+        }
         self.rows.of.retain(|key, _| self.saw.contains(key));
         let read = |who: &IssueRef| self.reached.contains(who);
         self.rows.last.retain(|who, _| read(who));
-        Sighting(self.rows)
+        Sighting {
+            rows: self.rows,
+            removed,
+        }
     }
 }
 
 /// Labels that were seen, and how far timelines were read, with no result that
 /// accounts for them.
-pub(super) struct Sighting(Rows);
+pub(super) struct Sighting {
+    rows: Rows,
+    /// The rows that take the id of a removal as `from`, if the document is
+    /// still the one that the attempt began.
+    removed: BTreeMap<Key, u64>,
+}
 
 impl Sighting {
     /// An event shows these labels. It can be late, so it gives no order.
@@ -518,30 +552,38 @@ impl Sighting {
         for label in names.iter().filter_map(Value::as_str) {
             rows.add(who, label, None);
         }
-        Self(rows)
+        Self {
+            rows,
+            removed: BTreeMap::new(),
+        }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.of.is_empty() && self.0.last.is_empty()
+        self.rows.of.is_empty() && self.rows.last.is_empty()
     }
 
+    /// `unchanged`: the document is still at the revision of the attempt's begin.
     pub fn write(&self, value: &mut Value, unchanged: bool) {
         let mut all = Rows::read(&value["seen"]);
-        for (who, names) in &self.0.names {
+        for (who, names) in &self.rows.names {
             for name in names {
                 all.name(name.clone(), who);
             }
         }
-        for (who, last) in &self.0.last {
+        for (who, last) in &self.rows.last {
             all.reached(who, *last);
         }
-        for (key, row) in &self.0.of {
-            // This attempt already merged the row at begin. Reapplying
-            // its unordered copy would erase the order we just learned.
-            if unchanged {
-                all.of.remove(key);
-            }
+        for (key, row) in &self.rows.of {
+            let old = all.of.get(key).and_then(|old| old.from);
             all.merge(key.clone(), row.clone());
+            // A row that has the id already has it from this same write, whose
+            // answer was lost: no record before the attempt had that id.
+            if let Some(id) = self.removed.get(key)
+                && (unchanged || old == Some(*id))
+                && let Some(row) = all.of.get_mut(key)
+            {
+                row.from = Some(*id);
+            }
         }
         let whole = whole(&value["seen"]);
         all.write(value, whole, LIMIT);
@@ -558,14 +600,51 @@ mod tests {
         let mut doc = json!({});
         let event = Sighting::shown(&who, &[json!("tier-2")]);
         event.write(&mut doc, false);
-        let mut memory = Memory::of(&doc);
-        memory.see(&who, "tier-2");
-        memory.removed_between(&who, "tier-2", 243259);
-        memory.place(&who, 243259);
-        let retry = memory.unread();
+        let retry = removed(&doc, &who).unread(true);
         event.write(&mut doc, false);
         retry.write(&mut doc, false);
         assert!(doc["seen"]["labels"][0].get("from").is_none());
         assert_eq!(doc["seen"]["timelines"][0]["last"], 243259);
+    }
+
+    /// An attempt that reads the label, its removal and then no label.
+    fn removed(doc: &Value, who: &IssueRef) -> Memory {
+        let mut memory = Memory::of(doc);
+        memory.see(who, "tier-2");
+        memory.removed_between(who, "tier-2", 243259, 243259);
+        memory.place(who, 243259);
+        memory
+    }
+
+    #[test]
+    fn a_discarded_attempt_orders_only_a_row_of_its_own_begin() {
+        let who = IssueRef::new("owner/demo", 40);
+        let from = |doc: &Value| doc["seen"]["labels"][0]["from"].as_u64();
+        let mut began = json!({});
+        Sighting::shown(&who, &[json!("tier-2")]).write(&mut began, false);
+        // The pull request moved, and the document is the attempt's own.
+        let mut doc = began.clone();
+        let retry = removed(&began, &who).unread(true);
+        retry.write(&mut doc, true);
+        assert_eq!(from(&doc), Some(243259));
+        // The answer was lost, so the same write is made at a newer revision.
+        let written = doc.clone();
+        retry.write(&mut doc, false);
+        assert_eq!(doc, written);
+        // It ended for another reason.
+        let mut doc = began.clone();
+        removed(&began, &who).unread(false).write(&mut doc, true);
+        assert_eq!(from(&doc), None);
+        // The label had no row yet.
+        let mut doc = json!({});
+        let retry = removed(&doc, &who).unread(true);
+        retry.write(&mut doc, true);
+        assert_eq!(from(&doc), Some(243260));
+        // At a newer revision an ordered row gets the ordinary order.
+        let mut doc = json!({"seen":{"whole":true,"labels":[
+            {"full_repo":"owner/demo","number":40,"label":"tier-2","from":7}]}});
+        let retry = removed(&doc, &who).unread(true);
+        retry.write(&mut doc, false);
+        assert_eq!(from(&doc), Some(243260));
     }
 }

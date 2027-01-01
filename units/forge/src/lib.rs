@@ -325,7 +325,13 @@ impl ForgejoForge {
     /// than a page, and is taken as whole. Forgejo 15 does not cut page zero, and to ask
     /// for the next page of every short timeline would double the reads of nearly all.
     async fn timeline_opt(&self, issue: &str) -> Result<Option<Vec<Value>>> {
-        self.timeline_part(issue, "").await
+        self.timeline_seen(issue, &mut 0).await
+    }
+
+    /// As [`Self::timeline_opt`]. `most` rises to the greatest id that an answer had,
+    /// also where the read then fails.
+    async fn timeline_seen(&self, issue: &str, most: &mut u64) -> Result<Option<Vec<Value>>> {
+        self.timeline_part(issue, "", most).await
     }
 
     /// The records of [`Self::timeline`] that were made or changed from `since` on, and up to
@@ -341,15 +347,25 @@ impl ForgejoForge {
         if let Some(before) = before {
             filter = format!("{filter}&before={before}");
         }
-        let rows = self.timeline_part(issue, &filter).await?;
+        let rows = self.timeline_part(issue, &filter, &mut 0).await?;
         rows.ok_or_else(|| not_found(TIMELINE))
     }
 
-    async fn timeline_part(&self, issue: &str, filter: &str) -> Result<Option<Vec<Value>>> {
+    async fn timeline_part(
+        &self,
+        issue: &str,
+        filter: &str,
+        most: &mut u64,
+    ) -> Result<Option<Vec<Value>>> {
+        let mut note = |rows: &[Value]| {
+            let ids = rows.iter().filter_map(|row| row["id"].as_u64());
+            *most = ids.fold(*most, u64::max);
+        };
         let whole = format!("{issue}/timeline?page=0{filter}");
         let Some(rows) = self.timeline_rows(&whole).await? else {
             return Ok(None);
         };
+        note(&rows);
         let size = rows.len();
         if !FORGE_PAGES.contains(&size) {
             return Ok(Some(rows));
@@ -357,6 +373,7 @@ impl ForgejoForge {
         let changed = || Error::ListingChanged(TIMELINE.into());
         let next = format!("{issue}/timeline?limit={size}&page=2{filter}");
         let next = self.timeline_rows(&next).await?.ok_or_else(changed)?;
+        note(&next);
         let has_next = |rows: &[Value]| {
             let mut next = next.iter().filter(|row| !row.is_null());
             next.all(|row| rows.iter().any(|own| own["id"] == row["id"]))
@@ -366,6 +383,7 @@ impl ForgejoForge {
         }
         // It can have come between the two reads. Then it is in the list now.
         let rows = self.timeline_rows(&whole).await?.ok_or_else(changed)?;
+        note(&rows);
         if !has_next(&rows) {
             return Err(resp(TIMELINE, "the forge gave only a part of it"));
         }

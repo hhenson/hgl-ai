@@ -41,7 +41,7 @@ use std::time::Duration;
 use async_nats::StatusCode;
 use async_nats::jetstream::{
     self, AckKind, ErrorCode,
-    consumer::{AckPolicy, DeliverPolicy, FromConsumer, PullConsumer, pull},
+    consumer::{AckPolicy, DeliverPolicy, FromConsumer, IntoConsumerConfig, PullConsumer, pull},
     context::Publish,
     kv,
     message::StreamMessage,
@@ -69,7 +69,9 @@ use crate::hub::{
 use crate::settings::{self, Every};
 use crate::way::is_late;
 
+mod direct;
 mod held;
+pub mod maintenance;
 
 /// Where a unit's account finds the hub's JetStream API (v2's `HUB_API_PREFIX`).
 pub const API_PREFIX: &str = "JS.HUB.API";
@@ -190,19 +192,42 @@ pub struct NatsHub {
     conn: Arc<Conn>,
     nkey: String,
     clock: Arc<dyn Clock>,
+    /// API subjects refused on this connection, each reported once.
+    fallback: Mutex<BTreeSet<String>>,
     stores: tokio::sync::Mutex<HashMap<String, kv::Store>>,
+    #[cfg(feature = "integration")]
+    subject_reads: AtomicU64,
+    #[cfg(feature = "integration")]
+    header_reads: [AtomicU64; 2],
+    #[cfg(feature = "integration")]
+    body_reads: AtomicU64,
+    #[cfg(feature = "integration")]
+    deletion_reads: AtomicU64,
     /// What [`NatsHub::find`] has read of [`EVENTS`] and of [`NOTES`].
     ids: [tokio::sync::Mutex<Ids>; 2],
 }
 
 /// The message ids of a stream, read once: a stream of many messages is not read from
 /// its start for each fetch (hgl-ai#4308).
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 struct Ids {
-    /// Stream creation and connection generation. A file restore preserves creation.
-    life: Option<(time::OffsetDateTime, u64)>,
+    #[serde(skip)]
+    line: u64,
+    /// When the stream was made: one made again has other messages at its places.
+    made: Option<i128>,
     /// Every message through this sequence has been read.
     through: u64,
+    /// The last header seen and its storage timestamp. A restore can reuse
+    /// sequence numbers on the same server, even with the same creation time.
+    anchor: Option<(u64, i128)>,
+    /// Keep the old boundary until the suffix has been validated, even
+    /// if the pull or the following INFO is interrupted.
+    previous: Option<(u64, i128)>,
+    /// Intervals skipped by the header reader or removed after a body lookup.
+    /// An older snapshot can put these back without changing the anchor.
+    gaps: Vec<(u64, u64)>,
+    /// The stream's first sequence, below which no place is kept.
+    from: u64,
     /// Stream order, sharing the id with the lookup table.
     order: std::collections::VecDeque<(u64, Arc<str>)>,
     /// The first and the last place of each id.
@@ -210,6 +235,7 @@ struct Ids {
     /// Only repeated ids need links from one copy to the next.
     next: HashMap<u64, u64>,
     #[cfg(test)]
+    #[serde(skip)]
     expiry_visits: usize,
 }
 
@@ -223,7 +249,31 @@ impl Ids {
         self.places.get(id).map(|p| p.0)
     }
 
+    fn skip_to(&mut self, last: u64) {
+        if last > self.through {
+            let first = self.from.max(self.through + 1);
+            if first <= last {
+                self.gaps.push((first, last));
+            }
+            self.through = last;
+        }
+    }
+
+    /// A reader opened after INFO can deliver a newer record first.
+    /// Record the gap through the captured tail and leave that record for
+    /// the next bounded read.
+    fn header(&mut self, last: u64, seq: u64, time: i128, id: Option<&str>) -> bool {
+        if seq > last {
+            self.skip_to(last);
+        } else {
+            self.anchor = Some((seq, time));
+            self.add(id, seq);
+        }
+        self.through == last
+    }
+
     fn add(&mut self, id: Option<&str>, seq: u64) {
+        self.skip_to(seq - 1);
         if let Some(id) = id {
             let key: Arc<str> = id.into();
             self.order.push_back((seq, key.clone()));
@@ -240,6 +290,17 @@ impl Ids {
 
     /// The first copy was deleted, possibly from the middle of the stream.
     fn lost_first(&mut self, id: &str, seq: u64) {
+        if let Some((_, last)) = self.gaps.last_mut()
+            && last.checked_add(1) == Some(seq)
+        {
+            *last = seq;
+        } else {
+            self.gaps.push((seq, seq));
+        }
+        self.unlink(id, seq);
+    }
+
+    fn unlink(&mut self, id: &str, seq: u64) {
         if let Some(next) = self.next.remove(&seq) {
             self.places.get_mut(id).unwrap().0 = next;
         } else {
@@ -260,9 +321,59 @@ impl Ids {
             let (seq, id) = self.order.pop_front().unwrap();
             // A body read may already have discovered a hole here.
             if self.first(&id) == Some(seq) {
-                self.lost_first(&id, seq);
+                self.unlink(&id, seq);
             }
         }
+        if from > self.from {
+            self.gaps.retain(|&(_, last)| last >= from);
+            self.from = from;
+        }
+    }
+}
+
+/// One bounded lookup, including any suffix read after a cached body expired.
+struct Lookup<'a> {
+    id: &'a str,
+    last: u64,
+    initial_gaps: usize,
+    lost_body: bool,
+}
+
+impl<'a> Lookup<'a> {
+    fn new(id: &'a str, last: u64, ids: &Ids) -> Self {
+        Self {
+            id,
+            last,
+            initial_gaps: ids.gaps.len(),
+            lost_body: false,
+        }
+    }
+
+    /// Each deletion advances along the indexed chain, independently of
+    /// the retry budget for a stream replacement.
+    async fn retained<T, F>(
+        &mut self,
+        ids: &mut Ids,
+        mut read: impl FnMut(u64) -> F,
+    ) -> Result<Option<T>>
+    where
+        F: Future<Output = Result<Option<T>>> + Send,
+    {
+        while let Some(seq) = ids.first(self.id) {
+            if let Some(value) = read(seq).await? {
+                return Ok(Some(value));
+            }
+            ids.lost_first(self.id, seq);
+            self.lost_body = true;
+        }
+        Ok(None)
+    }
+
+    /// A new header gap could hide the requested ID. A duplicate may have
+    /// arrived before that header or a known body expired. Historical gaps
+    /// alone must not make an ordinary miss chase a busy stream.
+    fn retry_miss(&self, ids: &Ids, tail: u64) -> bool {
+        tail > self.last && (self.lost_body || ids.gaps.len() > self.initial_gaps)
     }
 }
 
@@ -280,6 +391,7 @@ impl std::fmt::Debug for NatsHub {
 struct Conn {
     client: async_nats::Client,
     js: jetstream::Context,
+    create_for: Mutex<Every>,
     identity: String,
     url: String,
     denials: Arc<Denials>,
@@ -457,14 +569,11 @@ impl Conn {
         let s = self.stream(stream).await?;
         self.guarded(&subject, async {
             for _ in 0..REOPENS {
-                let made = past_the_limit(
-                    || s.create_consumer_strict(config.clone()),
-                    |e| {
-                        matches!(e.kind(), ConsumerCreateStrictErrorKind::JetStream(api)
-                        if api.error_code() == ErrorCode::MAXIMUM_CONSUMERS_LIMIT)
-                    },
-                );
-                match Box::pin(made).await {
+                let made = self.create(stream, &subject, &config, "create");
+                match Box::pin(made)
+                    .await
+                    .map_err(jetstream::stream::ConsumerCreateStrictError::from)
+                {
                     Ok(consumer) => return Ok(consumer),
                     Err(e) if e.kind() == ConsumerCreateStrictErrorKind::AlreadyExists => {}
                     Err(e) => return Err(self.failed(&what, e)),
@@ -565,7 +674,22 @@ impl Conn {
     ) -> Result<Option<PullConsumer>> {
         match stream.update_consumer(config).await {
             Ok(c) if c.cached_info().created == created => Ok(Some(c)),
-            Ok(_) => Err(HubError::Invalid(format!("{what}: replaced during update"))),
+            Ok(c) => {
+                // After a restart JetStream 2.15.3 can reply with the recovery
+                // time and the old settings. INFO has the original creation
+                // time and the applied settings. Bind with that snapshot too.
+                let name = c.cached_info().name.clone();
+                drop(c);
+                let Some(info) = Box::pin(self.consumer_info(NOTES, &name)).await? else {
+                    return Ok(None);
+                };
+                if info.created != created {
+                    return Err(HubError::Invalid(format!("{what}: replaced during update")));
+                }
+                let current = pull::Config::try_from_consumer_config(info.config.clone())
+                    .map_err(|e| self.failed(what, e))?;
+                Ok(Some(PullConsumer::new(current, info, self.js.clone())))
+            }
             Err(e) if e.kind() == ConsumerUpdateErrorKind::DoesNotExist => Ok(None),
             Err(e) => Err(self.failed(what, e)),
         }
@@ -597,13 +721,52 @@ impl Conn {
         };
         let name = name.unwrap_or_default();
         let subject = format!("{API_PREFIX}.CONSUMER.CREATE.{stream}.{name}{filter}");
-        let s = self.stream(stream).await?;
-        let made = past_the_limit(|| s.create_consumer(config.clone()), at_limit);
-        let made = self.guarded(&subject, async {
+        self.guarded(&subject, async {
             let what = format!("opening {stream}/{name}");
-            Box::pin(made).await.map_err(|e| self.failed(&what, e))
-        });
-        made.await
+            Box::pin(self.create(stream, &subject, &config, ""))
+                .await
+                .map_err(|e| self.failed(&what, e))
+        })
+        .await
+    }
+
+    // async-nats 0.42 uses Client::request for CREATE, so Context::set_timeout
+    // cannot extend it. Send the same JetStream request with its own deadline.
+    async fn create(
+        &self,
+        stream: &str,
+        subject: &str,
+        config: &pull::Config,
+        action: &str,
+    ) -> std::result::Result<PullConsumer, ConsumerError> {
+        use jetstream::response::Response;
+        let payload = serde_json::json!({
+            "stream_name": stream, "config": config.clone().into_consumer_config(), "action": action
+        })
+        .to_string();
+        let info = retry_create(
+            || create_wait(&mut self.create_for.lock().unwrap()),
+            || async {
+                let request = async_nats::Request::new()
+                    .payload(payload.clone().into())
+                    .timeout(None);
+                let reply = self
+                    .client
+                    .send_request(subject.to_owned(), request)
+                    .await
+                    .map_err(jetstream::context::RequestError::from)?;
+                match serde_json::from_slice(&reply.payload)
+                    .map_err(|_| ConsumerErrorKind::Other)?
+                {
+                    Response::Ok::<jetstream::consumer::Info>(info) => Ok(info),
+                    Response::Err { error } => Err(ConsumerErrorKind::JetStream(error).into()),
+                }
+            },
+        )
+        .await?;
+        let config = pull::Config::try_from_consumer_config(info.config.clone())
+            .map_err(|_| ConsumerErrorKind::InvalidConsumerType)?;
+        Ok(PullConsumer::new(config, info, self.js.clone()))
     }
 }
 
@@ -614,11 +777,32 @@ impl NatsHub {
         Self::connect_with(url, &credential, clock).await
     }
 
+    /// As [`Self::connect`], for a unit that goes on where the hub is slow to answer: each
+    /// write and read of one document has `wait`, in place of the client's 5 and 10 s.
+    /// A write without an answer is not sent again, and may be there.
+    pub async fn connect_waiting(
+        url: &str,
+        seed_file: &Path,
+        clock: Arc<dyn Clock>,
+        wait: Duration,
+    ) -> Result<Self> {
+        Self::open(url, &Credential::read(seed_file)?, clock, Some(wait)).await
+    }
+
     /// Connect to `url` with `credential`.
     pub async fn connect_with(url: &str, cred: &Credential, clock: Arc<dyn Clock>) -> Result<Self> {
+        Self::open(url, cred, clock, None).await
+    }
+
+    async fn open(
+        url: &str,
+        cred: &Credential,
+        clock: Arc<dyn Clock>,
+        wait: Option<Duration>,
+    ) -> Result<Self> {
         let denials = Arc::new(Denials::default());
         let seen = denials.clone();
-        let client = async_nats::ConnectOptions::new()
+        let client = waiting(async_nats::ConnectOptions::new(), wait)
             .name(format!("hgl-ai {}", cred.identity))
             .connection_timeout(CONNECT_TIMEOUT)
             // An identity may subscribe to its own inbox only (hgl-ai#111).
@@ -652,7 +836,8 @@ impl NatsHub {
             return Err(HubError::Invalid(why));
         }
         let conn = Conn {
-            js: jetstream::with_prefix(client.clone(), API_PREFIX),
+            js: context(&client, wait),
+            create_for: Mutex::new(create_setting(settings::process_path().ok())),
             client,
             identity: known,
             url: url.to_owned(),
@@ -665,9 +850,112 @@ impl NatsHub {
             conn: Arc::new(conn),
             nkey: cred.public_key(),
             clock,
+            fallback: Mutex::default(),
             stores: tokio::sync::Mutex::default(),
+            #[cfg(feature = "integration")]
+            subject_reads: Default::default(),
+            #[cfg(feature = "integration")]
+            header_reads: Default::default(),
+            #[cfg(feature = "integration")]
+            body_reads: Default::default(),
+            #[cfg(feature = "integration")]
+            deletion_reads: Default::default(),
             ids: Default::default(),
         })
+    }
+
+    /// Raw subject requests, EVT headers and NOTE headers read on this connection.
+    #[cfg(feature = "integration")]
+    pub fn read_counts(&self) -> (u64, u64, u64) {
+        (
+            self.subject_reads.load(Ordering::Relaxed),
+            self.header_reads[0].load(Ordering::Relaxed),
+            self.header_reads[1].load(Ordering::Relaxed),
+        )
+    }
+
+    /// Raw by-sequence requests and bulk deletion lists on this connection.
+    #[cfg(feature = "integration")]
+    pub fn index_reads(&self) -> (u64, u64) {
+        (
+            self.body_reads.load(Ordering::Relaxed),
+            self.deletion_reads.load(Ordering::Relaxed),
+        )
+    }
+
+    /// A private, signed snapshot for the same credential and running server.
+    /// The caller controls checkpoint frequency and storage. No payloads are saved.
+    /// Only streams with full subject access are included.
+    pub async fn checkpoint_ids(&self, credential: &Credential) -> Result<Vec<u8>> {
+        if credential.public_key() != self.nkey {
+            return Err(HubError::Invalid("wrong checkpoint credential".into()));
+        }
+        let events = self.ids[0].lock().await;
+        let notes = self.ids[1].lock().await;
+        let line = connects(&self.conn);
+        let server = self.conn.client.server_info().server_id;
+        // Header reads cover the whole stream. A partial export would make
+        // a denied ID look absent on resume, so omit that stream entirely.
+        let current = |ids: &Ids, filter: &str| {
+            ids.line == line && ids.made.is_some() && self.conn.check_read(filter).is_ok()
+        };
+        let data = (
+            "kit.ids.v1",
+            &server,
+            current(&events, "evt.>").then_some(&*events),
+            current(&notes, "note.>").then_some(&*notes),
+        );
+        let data = serde_json::to_vec(&data).map_err(|e| HubError::Invalid(e.to_string()))?;
+        let signature = credential
+            .keypair()
+            .sign(&data)
+            .map_err(|e| HubError::Invalid(e.to_string()))?;
+        if server.is_empty() || line != connects(&self.conn) {
+            return Err(self
+                .conn
+                .away("connection changed during checkpoint".into()));
+        }
+        let mut bytes = signature;
+        bytes.extend(data);
+        Ok(bytes)
+    }
+
+    /// Install a checkpoint before the first fetch. Ignore stale or damaged
+    /// bytes. Each stream is checked against live INFO before any lookup.
+    pub fn with_id_checkpoint(mut self, bytes: &[u8]) -> Self {
+        // Ed25519 signatures are 64 bytes.
+        let Some((signature, data)) = bytes.split_at_checked(64) else {
+            return self;
+        };
+        let Ok(key) = nkeys::KeyPair::from_public_key(&self.nkey) else {
+            return self;
+        };
+        if key.verify(data, signature).is_err() {
+            return self;
+        }
+        type Snapshot = (String, String, Option<Ids>, Option<Ids>);
+        let Ok((version, server, events, notes)) = serde_json::from_slice::<Snapshot>(data) else {
+            return self;
+        };
+        let line = connects(&self.conn);
+        if version == "kit.ids.v1"
+            && !server.is_empty()
+            && server == self.conn.client.server_info().server_id
+        {
+            for (slot, (saved, filter)) in self
+                .ids
+                .iter_mut()
+                .zip([(events, "evt.>"), (notes, "note.>")])
+            {
+                if let Some(mut ids) = saved
+                    && self.conn.check_read(filter).is_ok()
+                {
+                    ids.line = line;
+                    *slot.get_mut() = ids;
+                }
+            }
+        }
+        self
     }
 
     /// A reader of the consumer `config` on `stream`, made again where the hub loses it.
@@ -1008,6 +1296,101 @@ impl NatsHub {
         conn.guarded(&subject, read).await
     }
 
+    async fn next_subject(&self, filter: &str, first: u64) -> Result<Option<StreamMessage>> {
+        #[cfg(feature = "integration")]
+        self.subject_reads.fetch_add(1, Ordering::Relaxed);
+        let subject = format!("{API_PREFIX}.STREAM.MSG.GET.{EVENTS}");
+        let conn = &self.conn;
+        let stream = conn.stream(EVENTS).await?;
+        let found = conn.guarded(&subject, async {
+            match stream.get_first_raw_message_by_subject(filter, first).await {
+                Ok(raw) => Ok(Some(raw)),
+                Err(e) if e.kind() == jetstream::stream::RawMessageErrorKind::NoMessageFound => {
+                    Ok(None)
+                }
+                Err(e) => Err(conn.failed(&format!("reading {EVENTS}/{first}"), e)),
+            }
+        });
+        found.await
+    }
+
+    /// A matching creation time and tail alone cannot distinguish a
+    /// restored snapshot from the original stream. Check the last indexed
+    /// record and any holes a restore might have filled.
+    async fn same_history(
+        &self,
+        stream: &str,
+        state: &jetstream::stream::State,
+        ids: &Ids,
+    ) -> Result<bool> {
+        for (seq, time) in [ids.previous, ids.anchor].into_iter().flatten() {
+            if seq < state.first_sequence {
+                continue;
+            }
+            let stored = if seq == state.last_sequence {
+                Some(state.last_timestamp.unix_timestamp_nanos())
+            } else {
+                self.raw(stream, seq)
+                    .await?
+                    .map(|m| m.time.unix_timestamp_nanos())
+            };
+            if stored != Some(time) {
+                return Ok(false);
+            }
+        }
+        if !ids
+            .gaps
+            .iter()
+            .any(|&(_, last)| last >= state.first_sequence)
+        {
+            return Ok(true);
+        }
+        // STREAM.INFO can return all deleted sequences in one reply. Check
+        // interval lengths so even a long purge needs no per-place requests.
+        #[derive(serde::Deserialize)]
+        struct Details {
+            first_seq: u64,
+            last_seq: u64,
+            #[serde(default)]
+            deleted: Vec<u64>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Reply {
+            state: Details,
+        }
+        let subject = format!("{API_PREFIX}.STREAM.INFO.{stream}");
+        let conn = &self.conn;
+        #[cfg(feature = "integration")]
+        self.deletion_reads.fetch_add(1, Ordering::Relaxed);
+        let reply = conn
+            .guarded(&subject, async {
+                let response = conn
+                    .client
+                    .request(subject.clone(), r#"{"deleted_details":true}"#.into())
+                    .await
+                    .map_err(|e| conn.failed("reading stream deletions", e))?;
+                serde_json::from_slice::<Reply>(&response.payload)
+                    .map_err(|e| conn.away(format!("reading {stream} deletions: {e}")))
+            })
+            .await?;
+        let Details {
+            first_seq,
+            last_seq,
+            mut deleted,
+        } = reply.state;
+        if first_seq < ids.from || last_seq < ids.through {
+            return Ok(false);
+        }
+        deleted.sort_unstable();
+        Ok(ids.gaps.iter().all(|&(first, last)| {
+            let first = first.max(first_seq);
+            first > last
+                || (deleted.partition_point(|&seq| seq <= last)
+                    - deleted.partition_point(|&seq| seq < first)) as u64
+                    == last - first + 1
+        }))
+    }
+
     /// The first message of `stream` whose `Nats-Msg-Id` is `id`, fetched whole
     /// (`event_find`). Each header is read once and its id kept. One whose subject the key
     /// does not read is refused.
@@ -1022,34 +1405,48 @@ impl NatsHub {
                 continue;
             }
             let last = info.state.last_sequence;
-            let life = Some((info.created, line));
-            if ids.life != life || last < ids.through {
+            let made = Some(info.created.unix_timestamp_nanos());
+            if ids.line != line
+                || ids.made != made
+                || last < ids.through
+                || info.state.first_sequence < ids.from
+                // A failed suffix read left two boundaries. Validate both
+                // before replacing the older one. Otherwise the final check
+                // below covers the entire lookup in one pass.
+                || (ids.previous.is_some() && !self.same_history(stream, &info.state, &ids).await?)
+            {
                 *ids = Ids {
-                    life,
+                    line,
+                    made,
                     ..Ids::default()
                 };
             }
+            ids.previous = None;
             ids.drop_below(info.state.first_sequence);
-            if ids.first(id).is_none() {
+            let read = |seq| self.raw(stream, seq);
+            let mut lookup = Lookup::new(id, last, &ids);
+            let mut raw = lookup.retained(&mut ids, read).await?;
+            if raw.is_none() && last > ids.through {
+                ids.previous = ids.anchor;
                 self.read_ids(stream, last, &mut ids).await?;
+                raw = lookup.retained(&mut ids, read).await?;
             }
-            // Check a miss too. On error or cancellation the partial index
-            // retains its old generation so the next call will discard it.
-            if line != connects(&self.conn) {
+            let now = self.conn.stream_info(stream).await?;
+            if now.created != info.created
+                || now.state.last_sequence < ids.through
+                || now.state.first_sequence < ids.from
+                || !self.same_history(stream, &now.state, &ids).await?
+                || line != connects(&self.conn)
+            {
+                *ids = Ids::default();
                 continue;
             }
-            let Some(seq) = ids.first(id) else {
-                return Ok(None);
-            };
-            let raw = self.raw(stream, seq).await?;
-            if line != connects(&self.conn) {
-                continue;
-            }
+            ids.previous = None;
             match raw {
+                // Keep the prefix and take a fresh bounded tail.
+                None if lookup.retry_miss(&ids, now.state.last_sequence) => continue,
+                None => return Ok(None),
                 Some(raw) if msg_id(&raw.headers) == Some(id) => return self.found(stream, raw),
-                // It expired between the header and body reads. Check for a
-                // later copy, including any appended since the last read.
-                None => ids.lost_first(id, seq),
                 Some(_) => *ids = Ids::default(),
             }
         }
@@ -1065,6 +1462,8 @@ impl NatsHub {
     }
 
     async fn raw(&self, stream: &str, seq: u64) -> Result<Option<StreamMessage>> {
+        #[cfg(feature = "integration")]
+        self.body_reads.fetch_add(1, Ordering::Relaxed);
         let conn = &self.conn;
         let from = conn.stream(stream).await?;
         let subject = format!("{API_PREFIX}.STREAM.MSG.GET.{stream}");
@@ -1112,7 +1511,7 @@ impl NatsHub {
         let due = reader.cached_info().num_pending;
         if due == 0 {
             // Those through `last` are deleted.
-            ids.through = last;
+            ids.skip_to(last);
             return Ok(true);
         }
         let what = format!("reading {stream}");
@@ -1121,7 +1520,14 @@ impl NatsHub {
             match m.info() {
                 Ok(i) if i.consumer_sequence == read + 1 => {
                     read += 1;
-                    ids.add(m.headers.as_ref().and_then(msg_id), i.stream_sequence);
+                    #[cfg(feature = "integration")]
+                    self.header_reads[usize::from(stream == NOTES)].fetch_add(1, Ordering::Relaxed);
+                    return ids.header(
+                        last,
+                        i.stream_sequence,
+                        i.published.unix_timestamp_nanos(),
+                        m.headers.as_ref().and_then(msg_id),
+                    );
                 }
                 _ => lost = true,
             }
@@ -1132,7 +1538,11 @@ impl NatsHub {
             true => Err(self
                 .conn
                 .away(format!("{what}: a message after {} was lost", ids.through))),
-            false => Ok(read >= due),
+            false if ids.through == last || read >= due => {
+                ids.skip_to(last);
+                Ok(true)
+            }
+            false => Ok(false),
         }
     }
 
@@ -1927,25 +2337,70 @@ fn is_the_hubs_state(refusal: &jetstream::Error) -> bool {
     refusal.code() >= 500
 }
 
-/// `create` again after each pause while it is refused at the consumer limit; any other
-/// answer, and the last refusal, is returned (`reader::past_the_limit`).
-async fn past_the_limit<T, E: std::fmt::Display, F>(
-    mut create: impl FnMut() -> F,
-    at_limit: fn(&E) -> bool,
-) -> std::result::Result<T, E>
-where
-    F: Future<Output = std::result::Result<T, E>>,
-{
-    for pause in LIMIT_PAUSES_MS {
-        match create().await {
-            Err(e) if at_limit(&e) => {
-                tracing::debug!("no consumer slot for a reader, retrying in {pause} ms: {e}");
-                tokio::time::sleep(Duration::from_millis(pause)).await;
-            }
-            answer => return answer,
-        }
+/// A read of one document is a request of the client, a write one of the context.
+fn waiting(
+    options: async_nats::ConnectOptions,
+    wait: Option<Duration>,
+) -> async_nats::ConnectOptions {
+    match wait {
+        Some(_) => options.request_timeout(wait),
+        None => options,
     }
-    create().await
+}
+
+fn context(client: &async_nats::Client, wait: Option<Duration>) -> jetstream::Context {
+    let mut js = jetstream::with_prefix(client.clone(), API_PREFIX);
+    if let Some(wait) = wait {
+        js.set_timeout(wait);
+    }
+    js
+}
+
+fn create_setting(file: Option<PathBuf>) -> Every {
+    Every::new(file, "create_for", 60, 600)
+}
+
+fn create_wait(setting: &mut Every) -> Duration {
+    let previous = setting.secs;
+    if let Some(why) = setting.reread() {
+        tracing::warn!(%why, "opening reader");
+    } else if setting.secs <= CONNECT_TIMEOUT.as_secs() {
+        setting.secs = previous;
+        tracing::warn!(
+            "opening reader: [kit] create_for must exceed {CONNECT_TIMEOUT:?}, keeping {previous}s"
+        );
+    }
+    Duration::from_secs(setting.secs)
+}
+
+/// A lost reply can leave a live consumer. Replay the same named request
+/// (JetStream CreateConsumer binds an identical configuration).
+async fn retry_create<T, F>(
+    mut wait: impl FnMut() -> Duration,
+    mut create: impl FnMut() -> F,
+) -> std::result::Result<T, ConsumerError>
+where
+    F: Future<Output = std::result::Result<T, ConsumerError>>,
+{
+    let mut limits = LIMIT_PAUSES_MS.into_iter();
+    let mut timeouts = [500_u64, 1000, 2000].into_iter();
+    loop {
+        let answer = tokio::time::timeout(wait(), create())
+            .await
+            .unwrap_or_else(|_| Err(ConsumerErrorKind::TimedOut.into()));
+        let Err(e) = answer else { return answer };
+        let base = if at_limit(&e) {
+            limits.next()
+        } else if e.kind() == ConsumerErrorKind::TimedOut {
+            timeouts.next()
+        } else {
+            None
+        };
+        let Some(base) = base else { return Err(e) };
+        let pause = base + uuid::Uuid::new_v4().as_u128() as u64 % base;
+        tracing::debug!("opening reader, retrying in {pause} ms: {e}");
+        tokio::time::sleep(Duration::from_millis(pause)).await;
+    }
 }
 
 fn at_limit(e: &ConsumerError) -> bool {
@@ -2386,24 +2841,7 @@ impl Hub for NatsHub {
         let Some(first) = first_after(after, through)? else {
             return Ok(EventStep::End);
         };
-        let subject = format!("{API_PREFIX}.STREAM.MSG.GET.{EVENTS}");
-        let conn = &self.conn;
-        let stream = conn.stream(EVENTS).await?;
-        // Every subject of the stream, so that a place with no event is told from one
-        // whose event the filters pass by.
-        let found = conn.guarded(&subject, async {
-            match stream
-                .get_first_raw_message_by_subject("evt.>", first)
-                .await
-            {
-                Ok(raw) => Ok(Some(raw)),
-                Err(e) if e.kind() == jetstream::stream::RawMessageErrorKind::NoMessageFound => {
-                    Ok(None)
-                }
-                Err(e) => Err(conn.failed(&format!("reading {EVENTS}/{first}"), e)),
-            }
-        });
-        let found = found.await?;
+        let found = self.next_subject("evt.>", first).await?;
         if let Some(gap) = gap_before(first, found.as_ref().map(|raw| raw.sequence), through) {
             return Ok(gap);
         }
@@ -2414,6 +2852,80 @@ impl Hub for NatsHub {
             return Ok(EventStep::Passed(place));
         }
         Ok(event_step(subject, &raw.payload, place))
+    }
+
+    async fn event_batch(
+        &self,
+        filters: &[String],
+        after: &Place,
+        through: &Place,
+        limit: std::num::NonZeroUsize,
+    ) -> Result<Vec<EventStep>> {
+        check_event_filters(filters)?;
+        for f in filters {
+            self.conn.check_read(f)?;
+        }
+        let Some(first) = first_after(after, through)? else {
+            return Ok(Vec::new());
+        };
+        let line = connects(&self.conn);
+        let before = self.conn.stream_info(EVENTS).await?;
+        let dense = |s: &jetstream::stream::State| {
+            s.messages > 0 && s.last_sequence.checked_sub(s.first_sequence) == Some(s.messages - 1)
+        };
+        let end = through
+            .seq
+            .min(first.saturating_add(limit.get() as u64 - 1));
+        if end > before.state.last_sequence
+            || !dense(&before.state)
+            || filters.is_empty()
+            || first < before.state.first_sequence
+        {
+            // A filtered GET cannot locate interior deletions or prove
+            // coverage beyond the tail observed before the first GET.
+            let steps = super::individual_steps(self, filters, after, through, limit).await?;
+            let now = self.conn.stream_info(EVENTS).await?;
+            if line != connects(&self.conn) || before.created != now.created {
+                return Err(self.conn.away("EVT changed during batch".into()));
+            }
+            return Ok(steps);
+        }
+        // Merge the next match of each filter. Overlapping filters advance
+        // together, and a quiet filter is queried only once.
+        let mut next = Vec::new();
+        for f in filters {
+            next.push(self.next_subject(f, first).await?);
+        }
+        let mut steps = Vec::new();
+        for seq in first..=end {
+            let mut matched = None;
+            for (f, head) in filters.iter().zip(&mut next) {
+                if head.as_ref().is_some_and(|m| m.sequence == seq) {
+                    matched = head.take();
+                    if seq < end {
+                        *head = self.next_subject(f, seq + 1).await?;
+                    }
+                }
+            }
+            steps.push(if let Some(raw) = matched {
+                self.conn.check_read(raw.subject.as_str())?;
+                let place = stored_place(EVENTS, seq, raw.time)?;
+                event_step(raw.subject.as_str(), &raw.payload, place)
+            } else {
+                EventStep::Passed(Place::new(EVENTS, seq))
+            });
+        }
+        // A deletion during the merge could otherwise look like a passed event.
+        let now = self.conn.stream_info(EVENTS).await?;
+        if line != connects(&self.conn)
+            || before.created != now.created
+            || !dense(&now.state)
+            || now.state.first_sequence > first
+            || now.state.last_sequence < end
+        {
+            return Err(self.conn.away("EVT changed during batch".into()));
+        }
+        Ok(steps)
     }
 
     async fn reader_state(
@@ -2625,28 +3137,45 @@ impl Hub for NatsHub {
     }
 
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
-        let (unit, keys) = check_prefix(prefix)?;
-        let bucket = bucket(unit);
-        // Of the keys under the whole tokens of the prefix: an identity may read no others.
-        let under = match keys.rsplit_once('.') {
-            Some((under, _)) if check_kv_key(under).is_ok() => format!("{under}."),
-            _ => String::new(),
+        let query = direct::Prefix::new(prefix)?;
+        match self.direct(&query, |name, _| Ok(name)).await? {
+            Some(keys) => Ok(keys),
+            None => self.consumer_keys(prefix, &query).await,
+        }
+    }
+
+    async fn doc_list(&self, prefix: &str, reads: usize) -> Result<Vec<Doc>> {
+        let query = direct::Prefix::new(prefix)?;
+        let decode = |name: String, reply| {
+            let m = StreamMessage::try_from(reply)
+                .map_err(|e| self.conn.failed("reading a document", e))?;
+            doc_of(&name, &m.payload, m.sequence, m.time)
         };
+        match self.direct(&query, decode).await? {
+            Some(docs) => Ok(docs),
+            None => super::read_list(self, self.consumer_keys(prefix, &query).await?, reads).await,
+        }
+    }
+}
+
+impl NatsHub {
+    async fn consumer_keys(&self, prefix: &str, query: &direct::Prefix<'_>) -> Result<Vec<String>> {
+        let (unit, keys) = (query.unit, query.keys);
         let config = pull::Config {
             deliver_policy: DeliverPolicy::LastPerSubject,
-            filter_subject: format!("$KV.{bucket}.{under}>"),
+            filter_subject: query.filter.clone(),
             headers_only: true,
             ..Default::default()
         };
-        let stream = format!("KV_{bucket}");
-        let stem = format!("$KV.{bucket}.");
+        let stream = query.stream.as_str();
+        let stem = query.stem.as_str();
         let what = format!("listing {prefix}");
         for _ in 0..=REOPENS {
-            let reader = self.conn.open(&stream, config.clone()).await?;
+            let reader = self.conn.open(stream, config.clone()).await?;
             // A key can come again, as what was done to it since.
             let mut out = BTreeSet::new();
-            let whole = self.read_to_end(&reader, &stream, &what, |m| {
-                let key = m.subject.as_str().strip_prefix(&stem).unwrap_or_default();
+            let whole = self.read_to_end(&reader, stream, &what, |m| {
+                let key = m.subject.as_str().strip_prefix(stem).unwrap_or_default();
                 if key.starts_with(keys) {
                     let name = format!("doc.{unit}.{key}");
                     match is_put(m.headers.as_ref()) {
@@ -2750,6 +3279,84 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_expires_before_its_header_on_a_cold_or_resumed_read() {
+        for resumed in [false, true] {
+            let mut ids = Ids::default();
+            if resumed {
+                ids.add(Some("base"), 1);
+                let bytes = serde_json::to_vec(&ids).unwrap();
+                ids = serde_json::from_slice(&bytes).unwrap();
+            }
+            ids.drop_below(1);
+            // INFO includes the first copy, still outside the index.
+            let last = ids.through + 1;
+            let lookup = Lookup::new("copy", last, &ids);
+            assert_eq!(ids.first("copy"), None);
+
+            // Append its duplicate and expire the original before opening
+            // the reader. Its first header is already beyond the bound.
+            let tail = last + 1;
+            assert!(ids.header(last, tail, 10, Some("copy")));
+            assert_eq!(ids.through, last);
+            assert_eq!(ids.first("copy"), None);
+            assert!(!lookup.retry_miss(&ids, last));
+            assert!(lookup.retry_miss(&ids, tail));
+
+            if !resumed {
+                ids.drop_below(tail);
+            }
+            let ordinary = Lookup::new("missing", tail, &ids);
+            assert!(ids.header(tail, tail, 10, Some("copy")));
+            assert_eq!(ids.first("copy"), Some(tail));
+            assert!(!ordinary.retry_miss(&ids, tail + 1));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_copy_appended_before_expiry_is_in_the_next_bounded_read() {
+        let mut ids = Ids::default();
+        ids.add(Some("copy"), 1);
+        let mut stream = vec![Some("copy")];
+        let mut lookup = Lookup::new("copy", ids.through, &ids);
+        let read = |seq| {
+            assert_eq!(seq, 1);
+            stream.push(Some("copy"));
+            stream[0] = None;
+            std::future::ready(Ok(stream[0]))
+        };
+        assert_eq!(lookup.retained(&mut ids, read).await.unwrap(), None);
+        let tail = stream.len() as u64;
+        assert!(lookup.retry_miss(&ids, tail));
+        assert!(!Lookup::new("missing", 1, &ids).retry_miss(&ids, tail));
+        ids.drop_below(2);
+        ids.add(stream[1], tail);
+        let read = |seq| std::future::ready(Ok(stream[seq as usize - 1]));
+        let mut next = Lookup::new("copy", tail, &ids);
+        assert_eq!(next.retained(&mut ids, read).await.unwrap(), Some("copy"));
+    }
+
+    #[tokio::test]
+    async fn deleted_interior_copies_do_not_exhaust_reopens() {
+        let mut ids = Ids::default();
+        ids.add(Some("other"), 1);
+        for seq in 2..=6 {
+            ids.add(Some("copy"), seq);
+        }
+        let bytes = serde_json::to_vec(&ids).unwrap();
+        let mut saved: Ids = serde_json::from_slice(&bytes).unwrap();
+        let read = |seq: u64| std::future::ready(Ok((seq == 6).then_some(seq)));
+        assert_eq!(
+            Lookup::new("copy", 6, &saved)
+                .retained(&mut saved, read)
+                .await
+                .unwrap(),
+            Some(6)
+        );
+        assert_eq!(saved.first("copy"), Some(6));
+        assert_eq!(saved.first("other"), Some(1));
+    }
+
+    #[test]
     fn a_deleted_copy_exposes_the_next_even_after_more_headers_arrive() {
         let mut ids = Ids::default();
         ids.add(Some("other"), 1);
@@ -2757,6 +3364,8 @@ mod tests {
         assert_eq!(ids.first("a"), Some(2));
         ids.add(Some("a"), 3);
         ids.add(Some("a"), 4);
+        let bytes = serde_json::to_vec(&ids).unwrap();
+        let mut ids: Ids = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(ids.first("a"), Some(2));
         ids.lost_first("a", 2);
         assert_eq!(ids.first("a"), Some(3));
@@ -2848,13 +3457,94 @@ mod tests {
         store.put("other", "1".into()).await.unwrap();
         assert_eq!(names().await.unwrap(), left[2..]);
 
-        // Nothing was written, but an older copy may be there since the connection was lost.
+        // The same anchor after a restart lets the copy go on.
         let was = held.newest().await.unwrap();
         assert!(Arc::ptr_eq(&was, &held.newest().await.unwrap()));
         server.while_stopped(|_| ()).await;
         let is = held.newest().await.unwrap();
         assert_eq!(was, is);
-        assert!(!Arc::ptr_eq(&was[left[2]], &is[left[2]]));
+        assert!(Arc::ptr_eq(&was[left[2]], &is[left[2]]));
+    }
+
+    #[cfg(feature = "integration")]
+    #[tokio::test]
+    async fn repeated_named_create_binds_the_same_ephemeral_reader() {
+        use crate::testing::layout::{LaidOut, Layout};
+        let layout = Layout::read(&crate::testing::data::contracts()).unwrap();
+        let server = LaidOut::start(&layout, &["state"]).await;
+        let hub = server
+            .connect("state", Arc::new(crate::ScriptedClock::at_epoch()))
+            .await
+            .unwrap();
+        let stream = "KV_doc_state";
+        let name = crate::hub::new_id();
+        let config = pull::Config {
+            name: Some(name.clone()),
+            filter_subject: "$KV.doc_state.by.>".into(),
+            deliver_policy: DeliverPolicy::LastPerSubject,
+            ack_policy: AckPolicy::None,
+            inactive_threshold: READER_IDLE,
+            memory_storage: true,
+            ..Default::default()
+        };
+        let subject = format!(
+            "{API_PREFIX}.CONSUMER.CREATE.{stream}.{name}.{}",
+            config.filter_subject
+        );
+        let create = || hub.conn.create(stream, &subject, &config, "");
+        let first = create().await.unwrap();
+        let second = create().await.unwrap();
+        assert_eq!(second.cached_info().name, name);
+        assert_eq!(first.cached_info().created, second.cached_info().created);
+        let admin = server.admin().get_stream(stream).await.unwrap();
+        assert_eq!(admin.cached_info().state.consumer_count, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_waits_for_an_answer_as_long_as_it_was_told() {
+        for (wait, write, read) in [(None, 5, 10), (Some(Duration::from_secs(60)), 60, 60)] {
+            // Nothing listens there, so nothing answers.
+            let options = async_nats::ConnectOptions::new().retry_on_initial_connect();
+            let client = waiting(options, wait).connect("127.0.0.1:1").await.unwrap();
+            let started = tokio::time::Instant::now();
+            let sent = context(&client, wait)
+                .publish("a", "1".into())
+                .await
+                .unwrap();
+            assert!(is_unreachable(&sent.await.unwrap_err()));
+            assert_eq!(started.elapsed().as_secs(), write);
+            let started = tokio::time::Instant::now();
+            client.request("a", "1".into()).await.unwrap_err();
+            assert_eq!(started.elapsed().as_secs(), read);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn creation_has_a_live_deadline_and_bounded_jittered_retries() {
+        let dir = crate::testing::hub_process::OwnedDir::new("kit-create").unwrap();
+        let file = dir.path().join("host.toml");
+        let mut setting = create_setting(Some(file.clone()));
+        assert_eq!(create_wait(&mut setting), Duration::from_secs(60));
+        for (text, secs) in [("12s", 12), ("5s", 12), ("601s", 12)] {
+            std::fs::write(&file, format!("[kit]\ncreate_for = \"{text}\"\n")).unwrap();
+            assert_eq!(create_wait(&mut setting), Duration::from_secs(secs));
+        }
+        let mut starts = Vec::new();
+        let result = retry_create(
+            || create_wait(&mut setting),
+            || {
+                starts.push(tokio::time::Instant::now());
+                std::future::pending::<std::result::Result<(), ConsumerError>>()
+            },
+        )
+        .await;
+        assert_eq!(result.unwrap_err().kind(), ConsumerErrorKind::TimedOut);
+        assert_eq!(starts.len(), 4);
+        for (pair, base) in starts.windows(2).zip([500, 1000, 2000]) {
+            let elapsed = (pair[1] - pair[0]).as_millis();
+            assert!((12000 + base..12000 + 2 * base).contains(&elapsed));
+        }
+        assert_eq!(starts[3].elapsed(), Duration::from_secs(12));
     }
 
     #[test]
@@ -3103,6 +3793,43 @@ mod tests {
         mine.ack().await.unwrap();
     }
 
+    #[cfg(feature = "integration")]
+    #[tokio::test]
+    async fn restored_note_readers_can_be_retired_and_bound_in_place() {
+        use crate::testing::layout::{LaidOut, Layout};
+        let layout = Layout::read(&crate::testing::data::contracts()).unwrap();
+        let id = "bridge.host-a";
+        let mut server = LaidOut::start(&layout, &[id]).await;
+        let seat = Seat::from_key("worker.impl.x.1").unwrap();
+        let long = Duration::from_secs(14 * 86_400);
+        let short = Duration::from_secs(3600);
+        let hub = server.connect(id, Arc::new(crate::UtcClock)).await.unwrap();
+        let stream = server.admin().get_stream(NOTES).await.unwrap();
+        let info = async |key| stream.consumer_info(&consumer_name(id, key)).await.unwrap();
+        for key in ["retire", "bind"] {
+            drop(hub.expiring_note_inbox(key, &seat, long).await.unwrap());
+        }
+        let retired = info("retire").await.created;
+        let bound = info("bind").await.created;
+        drop(hub);
+        server.while_stopped(|_| {}).await;
+
+        let hub = server.connect(id, Arc::new(crate::UtcClock)).await.unwrap();
+        assert!(hub.retire_note_reader("retire", short, true).await.unwrap());
+        let after = info("retire").await;
+        assert_eq!(after.created, retired);
+        assert_eq!(after.config.inactive_threshold, short);
+
+        let mut wanted = hub.durable("bind", seat.note_filters().unwrap());
+        wanted.max_ack_pending = UNCAPPED;
+        let reader = hub.conn.open(NOTES, wanted).await.unwrap();
+        let after = info("bind").await;
+        assert_eq!(after.created, bound);
+        assert_eq!(after.config.inactive_threshold, Duration::ZERO);
+        assert_eq!(reader.cached_info().created, after.created);
+        assert_eq!(reader.cached_info().config, after.config);
+    }
+
     /// With the rights that the tree's own layout gives a bridge.
     #[cfg(feature = "integration")]
     #[tokio::test]
@@ -3161,7 +3888,9 @@ mod tests {
         drop(hub.expiring_note_inbox("seat", &next, long).await.unwrap());
         let (replacement, _) = limit(&hub).await;
         let refused = hub.conn.retire(stale, short).await;
-        assert!(matches!(refused, Err(HubError::Invalid(_))), "{refused:?}");
+        assert!(
+            matches!(refused, Err(HubError::Invalid(e)) if e.contains("replaced during update"))
+        );
         assert_eq!(limit(&hub).await, (replacement, short));
         assert_eq!(hub.note_readers().await.unwrap(), own);
     }
@@ -3190,7 +3919,7 @@ mod tests {
         // Losing a capped consumer after INFO asks the opener to retry.
         assert!(
             hub.conn
-                .bind_inbox(&stream, capped, &config)
+                .bind_inbox(&stream, capped.clone(), &config)
                 .await
                 .unwrap()
                 .is_none()
@@ -3219,6 +3948,16 @@ mod tests {
         let after = admin.consumer_info(name).await.unwrap();
         assert_eq!(after.config.filter_subjects, other);
         assert_eq!(after.config.max_ack_pending, 1);
+
+        // A stale capped snapshot does require a write. Even an identical
+        // configuration after the update cannot prove it is the same reader.
+        let result = hub.conn.bind_inbox(&stream, capped, &config).await;
+        assert!(
+            matches!(result, Err(HubError::Invalid(e)) if e.contains("replaced during update"))
+        );
+        let updated = admin.consumer_info(name).await.unwrap();
+        assert_eq!(updated.created, after.created);
+        assert_eq!(updated.config.max_ack_pending, UNCAPPED);
     }
 
     #[cfg(feature = "integration")]
@@ -3278,17 +4017,17 @@ mod tests {
         ConsumerErrorKind::JetStream(api).into()
     }
 
-    /// Run `past_the_limit` against a hub that refuses `refusals` times with `code`.
+    /// Run `retry_create` against a hub that refuses `refusals` times with `code`.
     async fn run(code: u64, refusals: usize) -> (bool, usize, Duration) {
         let started = tokio::time::Instant::now();
         let mut calls = 0;
-        let answer = past_the_limit(
+        let answer = retry_create(
+            || Duration::from_secs(60),
             || {
                 calls += 1;
                 let refused = calls <= refusals;
                 async move { if refused { Err(refusal(code)) } else { Ok(()) } }
             },
-            at_limit,
         )
         .await;
         (answer.is_ok(), calls, started.elapsed())
@@ -3298,7 +4037,7 @@ mod tests {
     async fn a_reader_refused_at_the_limit_is_retried_until_a_slot_is_free() {
         let (ok, calls, waited) = run(10026, 3).await;
         assert_eq!((ok, calls), (true, 4));
-        assert_eq!(waited, Duration::from_millis(100 + 200 + 400));
+        assert!((700..1400).contains(&waited.as_millis()));
     }
 
     #[tokio::test(start_paused = true)]

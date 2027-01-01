@@ -69,7 +69,7 @@ async fn started(memory: &MemoryHub, site: &Site) -> Ownership {
     // look at the landings is the end of what the builder does on a wake.
     let heard = wakes() - before + before.min(1);
     assert!(heard > 0);
-    let end = format!("keys:doc.builder.retire.{}.", site.worker.lane.cfg.host);
+    let end = format!("newest:doc.builder.retire.{}.", site.worker.lane.cfg.host);
     let mut look = memory.gate(&end);
     for _ in 1..heard {
         look.reached().await;
@@ -323,4 +323,77 @@ async fn a_look_that_hangs_keeps_neither_the_warning_nor_health_waiting() {
     let check = a.worker.claims_check();
     assert!(check.detail.starts_with("not known: "), "{check:?}");
     ownership.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn placement_health_reports_the_failed_watch_until_it_reopens() {
+    for (prefix, fault, cause) in [
+        (PREFIX, Fault::Away, "watch_all"),
+        ("doc.tester.run.", Fault::Lost, "watch_all"),
+        (PREFIX, Fault::Short, "EOF"),
+    ] {
+        let (memory, clock) = fleet();
+        let site = Site::new(&memory, LINUX).await;
+        let h = Faulty::at(&site.h, "watch_all", prefix, fault, 1);
+        let builder = Builder::new(Contracts::built().unwrap(), site.worker.clone());
+        let ctx = Ctx {
+            unit: "builder".into(),
+            hub: h.clone(),
+        };
+        let follows = site.worker.follow_fences(&h);
+        tokio::pin!(follows);
+        assert!(follows.as_mut().now_or_never().is_none());
+        let checks = builder.checks(&ctx).await;
+        assert!(
+            checks.iter().any(|c| c.level == Level::Warn
+                && c.detail.contains(prefix)
+                && c.detail.contains(cause)),
+            "{checks:?}"
+        );
+        clock.advance(
+            chrono::Duration::from_std(site.worker.lane.cfg.waits.get().look_retry).unwrap(),
+        );
+        assert!(follows.as_mut().now_or_never().is_none());
+        assert!(
+            !builder
+                .checks(&ctx)
+                .await
+                .iter()
+                .any(|c| c.level == Level::Warn && c.detail.contains(prefix))
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn startup_reads_only_unsettled_claims_individually() {
+    let (memory, _) = fleet();
+    let site = Site::new(&memory, LINUX).await;
+    let h = site.h.as_ref();
+    for id in [FIRST, SECOND, THIRD] {
+        let asked = json!({"event":{"id":"landing","body":{"id":id}}});
+        let claim = json!({"host":MAC,"asked":asked,"landing":7});
+        h.doc_create(&claim_doc(id), claim).await.unwrap();
+        let mut row = record(id, "pass");
+        row["host"] = MAC.into();
+        row["purpose"] = "artifact".into();
+        row["asked"] = asked;
+        row["landing"] = 7.into();
+        row["published"] = (id != SECOND).into();
+        if id == THIRD {
+            row["asked"]["event"]["id"] = "other".into();
+        }
+        h.doc_create(&key(id), row).await.unwrap();
+    }
+    let reads = Arc::new(Mutex::new(BTreeSet::new()));
+    let seen = reads.clone();
+    let hub = Faulty::picked(&site.h, move |call, name, _| {
+        if call == "get" {
+            seen.lock().unwrap().insert(name.to_owned());
+        }
+        Fault::No
+    });
+    site.worker.resume_artifacts(hub, true).await.unwrap();
+    let reads = reads.lock().unwrap();
+    assert!(reads.contains(&claim_doc(SECOND)) && reads.contains(&claim_doc(THIRD)));
+    assert!(!reads.iter().any(|name| name.ends_with(FIRST)), "{reads:?}");
 }

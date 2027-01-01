@@ -106,8 +106,15 @@ impl Row {
                 }
             }
             self.one_more.date(hub, saved).await?;
+            let mut changes = None;
+            for offer in &mut self.refused_offers {
+                offer
+                    .revision
+                    .date(hub, saved, Some(&offer.binding), &mut changes)
+                    .await?;
+            }
             if let Some(step) = &mut self.pending {
-                step.date(hub, saved).await?;
+                step.date(hub, saved, &mut changes).await?;
             }
             if let Some(wait) = &mut self.deferred {
                 wait.date(hub, saved).await?;

@@ -1,5 +1,12 @@
 use super::*;
 
+#[cfg(feature = "integration")]
+tokio::task_local! {
+    /// Set while the timer of [Lander::recheck_risk] waits. It runs beside the rounds, so a
+    /// scripted clock must not take its wait for the end of one.
+    pub static RISK_RETRY: ();
+}
+
 impl Lander {
     /// It ends only with an error, as where EVT was made again: this run holds
     /// places of the old one in many hands. The two are polled side by side: a
@@ -23,6 +30,7 @@ impl Lander {
                 return Err(e);
             }
             self.save_seats().await;
+            let _ = self.settings.refresh_rules(self.hub.as_ref()).await;
             let figures = self.settings.current().figures;
             {
                 let mut history = self.history.lock().await;
@@ -83,12 +91,84 @@ impl Lander {
     }
 
     pub(super) async fn keep(&self, name: String) {
+        let repo = self.repo(&name);
+        tokio::select! {
+            () = self.rounds(name) => {}
+            () = self.recheck_risk(&repo) => {}
+        }
+    }
+
+    /// Wait one retry interval after each attempt, rotating held roots. Neither the slot
+    /// nor the landing loop waits for Forge. A restart reads the journal.
+    pub(super) async fn recheck_risk(&self, repo: &Repo) {
+        let mut last = String::new();
+        loop {
+            let figures = self.settings.current().figures;
+            let clock = self.hub.clock();
+            let retry = clock.until(self.now() + seconds(figures.retry_seconds));
+            #[cfg(feature = "integration")]
+            let retry = RISK_RETRY.scope((), retry);
+            retry.await;
+            let (ask, stay, until) = {
+                let slot = repo.slot.lock().await;
+                let Some(journal) = slot.journal.as_ref() else {
+                    continue;
+                };
+                let held = &journal.review_wait().risk;
+                let roots = journal
+                    .queue()
+                    .asks()
+                    .iter()
+                    .filter(|a| held.contains_key(&a.request));
+                let Some(ask) = roots.min_by_key(|a| (a.request <= last, &a.request)) else {
+                    continue;
+                };
+                (
+                    ask.clone(),
+                    held[&ask.request].stay,
+                    journal
+                        .until()
+                        .min(self.now() + seconds(figures.risk_seconds)),
+                )
+            };
+            last = ask.request.clone();
+            let target = Target {
+                repo: &ask.repo,
+                pr: ask.pr,
+                head: &ask.head,
+                issue: ask.task(),
+                main: "",
+            };
+            match risk::recheck(self.hub.as_ref(), target, stay, until).await {
+                Ok(true) => repo.news.send_modify(|n| *n += 1),
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::debug!(pr = ask.pr, why = %redact(&e.to_string()), "held risk refresh deferred")
+                }
+            }
+        }
+    }
+
+    async fn rounds(&self, name: String) {
         let mut news = self.repo(&name).news.subscribe();
         let mut lane = Lane::new(name);
+        let mut warned = BTreeSet::<String>::new();
         loop {
             news.borrow_and_update();
-            let figures = self.settings.current().figures;
             let result = self.round(&mut lane).await;
+            let figures = self.settings.current().figures;
+            // Give each PR its own health entry and room for its reason.
+            let alarms = lane.stale_evidence(self.now(), figures.not_ready_seconds);
+            for key in &warned {
+                if !alarms.contains_key(key) {
+                    self.note(key, None);
+                }
+            }
+            warned.clear();
+            for (key, why) in alarms {
+                self.note(&key, Some(why));
+                warned.insert(key);
+            }
             let retry = lane.retry_delay(&figures);
             let held = result.as_ref().is_err_and(held_elsewhere);
             let (wait, why) = match result {
@@ -141,7 +221,8 @@ impl Lander {
         lane.train_recheck_at = None;
         lane.gate_wait = None;
         lane.refused_push = false;
-        let s = self.settings.current();
+        let rules = self.settings.refresh_rules(self.hub.as_ref()).await;
+        let s = self.settings.for_repo(&lane.repo);
         let r = self.repo(&lane.repo);
         // An error leaves the workspace, with the history that it has fetched.
         let held = lane.remotes.as_ref();
@@ -188,8 +269,7 @@ impl Lander {
             follow::end(self.hub.as_ref(), &lane.repo).await?;
             lane.served = true;
         }
-        (lane.batch, lane.flow_destination) =
-            Batch::for_repo(self.hub.as_ref(), &lane.repo, &s).await?;
+        (lane.batch, lane.flow_destination) = Batch::for_repo(rules, &lane.repo, &s)?;
         let mut trouble = None;
         lane.stuck = None;
         lane.unread = false;

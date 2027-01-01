@@ -659,6 +659,20 @@ async fn speed_filters_by_repo_unit_platform_and_limit_and_renders_table() {
     assert!(limited.text.contains("10s"));
 
     let newest = speed("--limit 1").await;
+    {
+        use crate::service::{Fault, Faulty};
+        let bus: Arc<dyn Hub> = Arc::new(hub.connect("operator"));
+        let short = Faulty::unheld(&bus, move |call, name, _| {
+            if call == "get" && name.ends_with(&id(0)) {
+                Fault::Invalid
+            } else {
+                Fault::No
+            }
+        });
+        let args = ["--limit".to_owned(), "1".to_owned()];
+        let one = client(short.as_ref(), "speed", &args, None).await.unwrap();
+        assert_eq!(one.value, newest.value);
+    }
     assert_eq!(
         newest.value,
         json!({
@@ -880,6 +894,58 @@ async fn a_standby_returns_its_first_request_after_the_last_good_wait() {
     assert_eq!(hub.events(&place), [Ev::Nak(wait)]);
     asked.abort();
 }
+#[tokio::test(start_paused = true)]
+async fn a_standby_refreshes_the_host_baseline_before_following_rules() {
+    let (hub, _) = hub();
+    let root = tempfile::tempdir().unwrap();
+    let mut cfg = host_a(root.path());
+    cfg.waits = Live::of(root.path().join("missing.toml"));
+    let lock = crate::lock::FileLock::try_lock(&root.path().join("builder.lock"))
+        .unwrap()
+        .unwrap();
+    let builder = Arc::new(hub.connect("builder.host-a"));
+    let name = waits_doc("host-a");
+    let posted = |seconds| {
+        let duration = format!("{seconds}s");
+        json!({"owner":1, "host_file":{"alive_for":duration}, "in_force":{"alive_for":duration}})
+    };
+    let previous = builder.doc_create(&name, posted(120)).await.unwrap();
+    let rules = hub.connect("rules");
+    rules
+        .doc_create(
+            "doc.rules.rules",
+            json!({"builder":{"waits":{"host-a":{"alive_every":90}}}}),
+        )
+        .await
+        .unwrap();
+
+    let mut served = std::pin::pin!(serve(
+        builder.clone(),
+        cfg,
+        stream::pending(),
+        Default::default()
+    ));
+    tokio::select! {
+        ended = &mut served => panic!("{ended:?}"),
+        () = hub.until(|h| h.stored().iter().any(|s| s.subject == "evt.builder.up")) => {}
+    }
+    let newest = builder
+        .doc_update(&name, posted(300), previous)
+        .await
+        .unwrap();
+    let mut waits = builder.doc_watch(&name).await.unwrap();
+    assert_eq!(waits.next().await.unwrap().unwrap().revision, newest);
+    drop(lock);
+
+    let applied = tokio::select! {
+        ended = &mut served => panic!("{ended:?}"),
+        applied = waits.next() => applied.unwrap().unwrap().value,
+    };
+    assert_eq!(applied["host_file"]["alive_for"], "300s");
+    assert_eq!(applied["in_force"]["alive_for"], "300s");
+    assert_eq!(applied["in_force"]["alive_every"], "90s");
+}
+
 /// hgl-ai#3027, hgl-ai#3940
 #[tokio::test(start_paused = true)]
 async fn serve_goes_on_after_a_hub_error_that_ended_its_requests() {

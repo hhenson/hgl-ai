@@ -208,6 +208,14 @@ impl RunState {
     }
 }
 
+pub(super) fn holds(value: &Value) -> Result<Vec<Hold>> {
+    let holds = value["dispatch_hold"]
+        .get("holds")
+        .cloned()
+        .unwrap_or(json!([]));
+    Ok(serde_json::from_value(holds)?)
+}
+
 impl Bridge {
     pub(super) fn read_rules(&self, value: &Value) -> Result<(Vec<SeatConfig>, Vec<Hold>)> {
         self.bus.check("doc.rules.v2", value)?;
@@ -230,11 +238,7 @@ impl Bridge {
             }
         }
         seats.extend(deputy::config(value, &self.opts.host));
-        let holds = value["dispatch_hold"]
-            .get("holds")
-            .cloned()
-            .unwrap_or(json!([]));
-        Ok((seats, serde_json::from_value(holds)?))
+        Ok((seats, holds(value)?))
     }
 
     pub(super) async fn reload(&mut self, doc: Doc) -> Result<()> {
@@ -391,7 +395,6 @@ mod tests {
             file: None,
             played: None,
             played_tree: None,
-            seat_alive_s: None,
         };
         let rules = json!({"accounts":{"login":{"host":"one","runtime":"codex"}},
             "models":{"model-a":{"family":"claude"}}});

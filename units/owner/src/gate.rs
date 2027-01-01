@@ -2207,7 +2207,8 @@ impl Work {
                     }
                     Err(e) => {
                         self.late().insert(LIST.into(), e.to_string());
-                        held.insert(LIST.into(), clock.now() + live.refresh().act_wait());
+                        let wait = live.effective(hub).await.act_wait();
+                        held.insert(LIST.into(), clock.now() + wait);
                     }
                 }
             }
@@ -2228,7 +2229,8 @@ impl Work {
                     };
                     if let Some(why) = why {
                         tracing::warn!(act = name, %why, "an act has no end yet");
-                        held.insert(name.clone(), clock.now() + live.refresh().act_wait());
+                        let wait = live.effective(hub).await.act_wait();
+                        held.insert(name.clone(), clock.now() + wait);
                         self.late().insert(name, why);
                     } else {
                         self.late().remove(&name);
@@ -2353,7 +2355,7 @@ fn is_late(reply: &Reply) -> bool {
 
 /// Send what is on its way, as it was written down.
 async fn send(hub: &dyn Hub, thread: &str, id: &str, live: &Live) -> Result<Sent> {
-    let tuning = live.refresh();
+    let tuning = live.effective(hub).await;
     let limits = &tuning.limits();
     let until = hub.clock().now() + tuning.act_wait();
     // The state before the act: one that is left over is then seen as that also where the

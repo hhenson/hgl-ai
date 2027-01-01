@@ -33,6 +33,9 @@ use std::sync::Arc;
 #[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ReviewWait {
     pub since: Option<Time>,
+    /// Requested reads agreed on a gap. Ordinary review success cannot clear it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub risk: BTreeMap<String, crate::risk::Persistent>,
     pub excluded: BTreeMap<String, BTreeSet<String>>,
     /// Roots held before testing. Older records contain only the exclusion
     /// map, so keep their original review requirement on replay.
@@ -535,7 +538,7 @@ mod landed;
 mod renew;
 mod train;
 pub use gate::{Asked, Gate, Work, Works};
-pub(crate) use gate::{current_visit, platforms};
+pub(crate) use gate::{Survey, current_visit, platforms};
 pub(crate) use landed::landed_id;
 pub(crate) use renew::{NotRenewed, Renewal, Renewed};
 use train::SavedTrain;
@@ -1108,7 +1111,13 @@ impl std::error::Error for PushRefused {}
 
 impl Proving {
     pub async fn wait(&self, gate: &Gate<'_>) -> Result<Proof> {
-        gate.prove(self.hub.as_ref(), &self.ask, self.until).await
+        gate.prove(self.hub.as_ref(), &self.ask, self.until, false)
+            .await
+    }
+
+    pub(crate) async fn train(&self, gate: &Gate<'_>) -> Result<Proof> {
+        gate.prove(self.hub.as_ref(), &self.ask, self.until, true)
+            .await
     }
 }
 

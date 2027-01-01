@@ -1,0 +1,9 @@
+{
+  "purpose": "main",
+  "batch": "main-20261231-01",
+  "repo": "demo",
+  "head": "1111111111111111111111111111111111111111",
+  "unit": "cli",
+  "platform": "linux",
+  "arch": "x86_64"
+}

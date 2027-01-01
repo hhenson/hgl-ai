@@ -133,8 +133,18 @@ struct Posted {
 /// With a bad table: the last good waits, which the hub still has from the builder before.
 pub(crate) async fn restore_waits(h: &dyn Hub, host: &str, waits: &Live) -> Result<()> {
     let last = h.doc_get(&waits_doc(host)).await?;
-    if let Some(last) = last.and_then(|d| serde_json::from_value::<Posted>(d.value).ok()) {
-        waits.restore(last.shown.in_force);
+    if let Some(baseline) = last.and_then(|doc| {
+        // Before live overrides, the effective waits were the host-file baseline.
+        // New rows always distinguish a missing baseline with an explicit null.
+        let legacy = doc.value.get("host_file").is_none();
+        let last: Posted = serde_json::from_value(doc.value).ok()?;
+        if legacy {
+            Some(last.shown.in_force)
+        } else {
+            last.shown.host_file
+        }
+    }) {
+        waits.restore(baseline);
     }
     Ok(())
 }
@@ -415,6 +425,11 @@ impl Worker {
         if !all && main.is_none() || self.handed_over() {
             return;
         }
+        let keep = all.then(|| {
+            let mut ids = self.beside_builds();
+            ids.extend(self.kept.0.lock().unwrap().keys().cloned());
+            ids
+        });
         let rest = self.cleanup_attempt(h, async {
             let writing = self
                 .slots
@@ -431,7 +446,12 @@ impl Worker {
                     } else {
                         None
                     };
-                    [None, shells.err().map(|error| error.to_string()), commands]
+                    let cleanup = keep.and_then(|ids| lane.exec.clean_older(&ids).err());
+                    [
+                        cleanup.map(|e| format!("{e:?}")),
+                        shells.err().map(|error| error.to_string()),
+                        commands,
+                    ]
                 })
                 .await?)
         });
@@ -651,12 +671,24 @@ impl Worker {
 
     /// Read the waits again when it is time, and show a change. `shown` is what the hub
     /// has, `None` after a write that failed.
-    async fn next_waits(&self, h: &dyn Hub, owner: i64, shown: &mut Option<Shown>) {
+    async fn next_waits(
+        &self,
+        h: &dyn Hub,
+        owner: i64,
+        shown: &mut Option<Shown>,
+        changes: &mut tokio::sync::watch::Receiver<Shown>,
+        reread_from: &mut Time,
+    ) {
         let cfg = &self.lane.cfg;
         let clock = h.clock();
-        cfg.waits.pause(clock.as_ref(), |w| w.reread).await;
-        cfg.waits.reread();
-        let now = cfg.waits.shown();
+        tokio::select! {
+            () = cfg.waits.pause_since(clock.as_ref(), *reread_from, |w| w.reread) => {
+                cfg.waits.reread();
+                *reread_from = clock.now();
+            }
+            _ = changes.changed() => {}
+        }
+        let now = changes.borrow_and_update().clone();
         if shown.as_ref() == Some(&now) {
             return;
         }
@@ -684,6 +716,17 @@ impl Worker {
     }
     pub async fn start(&self, h: Bus) -> Result<tokio::task::JoinHandle<Result<()>>> {
         self.check_identity(h.as_ref())?;
+        let cfg = &self.lane.cfg;
+        restore_waits(h.as_ref(), &cfg.host, &cfg.waits).await?;
+        self.start_with_restored_waits(h).await
+    }
+
+    /// Start after the caller has restored the host baseline, before following any rules.
+    pub(crate) async fn start_with_restored_waits(
+        &self,
+        h: Bus,
+    ) -> Result<tokio::task::JoinHandle<Result<()>>> {
+        self.check_identity(h.as_ref())?;
         *self.own.lock().unwrap() = Some(h.clone());
         // Before the first command, and before anything here is ended or freed.
         let beside = self.look_beside(h.as_ref()).await?;
@@ -695,9 +738,6 @@ impl Worker {
         let (epoch, generation) = claim(h.as_ref(), &owner, known).await?;
         self.generation
             .store(generation, std::sync::atomic::Ordering::SeqCst);
-        // Before the first command.
-        let cfg = &self.lane.cfg;
-        restore_waits(h.as_ref(), &cfg.host, &cfg.waits).await?;
         let lane = self.lane.clone();
         let gone = beside.gone();
         tokio::task::spawn_blocking(move || {
@@ -722,7 +762,8 @@ impl Worker {
             "successor took over"
         );
         // Only a start that has taken over shows its waits: the next one may restore them.
-        let first = self.lane.cfg.waits.shown();
+        let mut wait_changes = self.lane.cfg.waits.changes();
+        let first = wait_changes.borrow_and_update().clone();
         post_waits(h.as_ref(), &self.lane.cfg.host, epoch, &first).await?;
         let mut shown = Some(first);
         let mut artifacts = if h.host().is_some() {
@@ -796,8 +837,17 @@ impl Worker {
                 }
             };
             let waits = async {
+                let mut reread_from = h.clock().now();
                 loop {
-                    worker.next_waits(h.as_ref(), epoch, &mut shown).await;
+                    worker
+                        .next_waits(
+                            h.as_ref(),
+                            epoch,
+                            &mut shown,
+                            &mut wait_changes,
+                            &mut reread_from,
+                        )
+                        .await;
                 }
             };
             tokio::select! {
@@ -866,6 +916,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn effective_rules_without_a_host_baseline_are_not_restored() {
+        let (memory, _) = MemoryHub::scripted();
+        let h = memory.connect("builder");
+        let dir = tempfile::tempdir().unwrap();
+        let live = Live::of(dir.path().join("missing.toml"));
+        let mut last = Shown::default();
+        last.in_force.standby_return = std::time::Duration::from_secs(45);
+        post_waits(&h, "host-a", 1, &last).await.unwrap();
+
+        restore_waits(&h, "host-a", &live).await.unwrap();
+        assert_eq!(live.get(), crate::waits::Waits::default());
+        assert!(live.shown().host_file.is_none());
+    }
+
+    #[tokio::test]
     async fn a_standby_has_the_last_good_waits_and_takes_up_a_change() {
         let (memory, clock) = MemoryHub::scripted();
         let h = memory.connect("builder");
@@ -877,6 +942,8 @@ mod tests {
         };
         let mut last = Shown::default();
         last.in_force.standby_return = std::time::Duration::from_secs(9);
+        last.host_file = Some(last.in_force.clone());
+        last.in_force.standby_return = std::time::Duration::from_secs(45);
         post_waits(&h, "host-a", 1, &last).await.unwrap();
         let posted = h.doc_get(&waits_doc("host-a")).await.unwrap().unwrap();
 

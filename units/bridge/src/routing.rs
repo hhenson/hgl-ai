@@ -59,16 +59,91 @@ pub(super) async fn route(bus: &Bus, msg: &Message) -> Result<Route> {
     }
 }
 
-/// The document of the seat that has the turn `turn`, also by the id of the run alone
-/// that settles a turn cut short.
+/// A held snapshot is current at each lookup. Reuse its index between
+/// writes. Never forward on the strength of the index alone.
+#[derive(Default)]
+pub(super) struct Index {
+    held: tokio::sync::OnceCell<kit::Held>,
+    entries: Mutex<Entries>,
+}
+
+#[derive(Default)]
+struct Entries {
+    source: std::sync::Weak<BTreeMap<String, Arc<Doc>>>,
+    ids: BTreeMap<String, (String, Revision)>,
+}
+
+fn ids(value: &Value) -> impl Iterator<Item = &str> {
+    [&value["turn"]["id"], &value["turn"]["first"]["id"]]
+        .into_iter()
+        .filter_map(Value::as_str)
+}
+
+impl Index {
+    async fn candidate(
+        &self,
+        hub: &dyn Hub,
+        id: &str,
+    ) -> kit::hub::Result<Option<(String, Revision)>> {
+        let held = self
+            .held
+            .get_or_try_init(|| hub.doc_hold(seat::SEATS))
+            .await?;
+        let docs = held.newest().await?;
+        let mut entries = self.entries.lock().unwrap();
+        if !entries.source.ptr_eq(&Arc::downgrade(&docs)) {
+            entries.ids.clear();
+            for (key, doc) in docs.iter() {
+                for id in ids(&doc.value) {
+                    entries
+                        .ids
+                        .entry(id.into())
+                        .or_insert_with(|| (key.clone(), doc.revision));
+                }
+            }
+            entries.source = Arc::downgrade(&docs);
+        }
+        Ok(entries.ids.get(id).cloned())
+    }
+}
+
 async fn turn_of(bus: &Bus, turn: &Value) -> Result<Option<Doc>> {
-    for key in bus.hub.doc_keys(seat::SEATS).await? {
-        if let Some(doc) = bus.hub.doc_get(&key).await?
-            && (doc.value["turn"]["id"] == *turn || doc.value["turn"]["first"]["id"] == *turn)
-        {
-            return Ok(Some(doc));
+    let id = turn.as_str().context("missing turn id")?;
+    match bus.bound.turns.candidate(&*bus.hub, id).await {
+        Ok(None) => return Ok(None),
+        Ok(Some((key, at))) => {
+            if let Ok(Some(doc)) = bus.hub.doc_get(&key).await
+                && doc.revision == at
+                && ids(&doc.value).any(|i| i == id)
+            {
+                return Ok(Some(doc));
+            }
+        }
+        Err(error) => tracing::warn!("turn index unavailable: {error}"),
+    }
+    scan(bus, id).await
+}
+
+/// A bad row invalidates a held set. An unrelated bad row does not
+/// invalidate a live match, but prevents a definitive negative answer.
+async fn scan(bus: &Bus, id: &str) -> Result<Option<Doc>> {
+    let keys = bus.hub.doc_keys(seat::SEATS).await?;
+    scan_keys(bus, id, keys).await
+}
+
+async fn scan_keys(bus: &Bus, id: &str, keys: Vec<String>) -> Result<Option<Doc>> {
+    let mut unread = false;
+    for key in keys {
+        match bus.hub.doc_get(&key).await {
+            Ok(Some(doc)) if ids(&doc.value).any(|i| i == id) => return Ok(Some(doc)),
+            Ok(_) => {}
+            Err(_) => {
+                tracing::warn!("cannot read {key} during turn lookup");
+                unread = true;
+            }
         }
     }
+    ensure!(!unread, "incomplete turn lookup");
     Ok(None)
 }
 
@@ -200,6 +275,46 @@ mod tests {
     use super::*;
     use kit::{Clock, testing::player::Player};
 
+    #[tokio::test(start_paused = true)]
+    async fn both_turn_ids_and_a_miss_bypass_unrelated_seats() {
+        let (bus, _, hub) = Bus::test_hub();
+        let other = seat::document("a");
+        let key = seat::document("z");
+        bus.hub.doc_create(&other, json!({})).await.unwrap();
+        let at = bus
+            .hub
+            .doc_create(&key, json!({"turn":{"id":"again","first":{"id":"first"}}}))
+            .await
+            .unwrap();
+        let gate = hub.gate(&format!("get:{other}"));
+        for id in ["again", "first", "absent"] {
+            let turn = json!(id);
+            let result = tokio::select! { ()=gate.reached()=>panic!("read unrelated seat"), result=turn_of(&bus,&turn)=>result.unwrap() };
+            assert_eq!(result.map(|d| d.revision), (id != "absent").then_some(at));
+        }
+        bus.hub.doc_delete(&key, at).await.unwrap();
+        assert!(turn_of(&bus, &json!("first")).await.unwrap().is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_bad_read_does_not_hide_a_match_but_makes_a_miss_uncertain() {
+        let bus = Bus::test_bus();
+        let key = seat::document("desk");
+        bus.hub
+            .doc_create(&key, json!({"turn":{"id":"live"}}))
+            .await
+            .unwrap();
+        // A malformed key makes the memory hub return Invalid, like a
+        // non-JSON value on JetStream.
+        let keys = vec!["invalid".into(), key.clone()];
+        let found = scan_keys(&bus, "live", keys.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.name, key);
+        assert!(scan_keys(&bus, "gone", keys).await.is_err());
+    }
+
     /// The owner's unit ends a run or a wait, and asks for nothing else.
     #[tokio::test(start_paused = true)]
     async fn the_owner_ends_a_run_or_a_wait_and_answers_no_warning() {
@@ -311,7 +426,6 @@ mod tests {
             file: None,
             played: None,
             played_tree: None,
-            seat_alive_s: None,
         };
         let running = Bridge::start(owner.clone(), opts, p.clock.now(), None)
             .await

@@ -737,6 +737,16 @@ struct Held {
     retry_until: Option<crate::Time>,
 }
 
+/// The consumer and place that must have settled before maintenance can trim this key.
+pub(crate) fn past_delivery(id: &str, bytes: &[u8]) -> Option<(String, Place)> {
+    let held: Held = serde_json::from_slice(bytes).ok()?;
+    (held.hold == Hold::Past
+        && held.message.pointer("/env/id")?.as_str()? == id
+        && held.place.seq != 0
+        && crate::hub::is_sender(&held.consumer))
+    .then_some((held.consumer, held.place))
+}
+
 /// How the unit has a delivery, by its stuck document as [`Runner::begin`] read it.
 #[derive(Debug, Clone, Copy)]
 enum Had {
@@ -2842,6 +2852,16 @@ impl Hub for Fence {
         self.hub.event_next(filters, after, through).await
     }
 
+    async fn event_batch(
+        &self,
+        filters: &[String],
+        after: &Place,
+        through: &Place,
+        limit: std::num::NonZeroUsize,
+    ) -> Result<Vec<crate::EventStep>> {
+        self.hub.event_batch(filters, after, through, limit).await
+    }
+
     async fn reader_state(
         &self,
         identity: &str,
@@ -2906,6 +2926,10 @@ impl Hub for Fence {
 
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
         self.hub.doc_keys(prefix).await
+    }
+
+    async fn doc_list(&self, prefix: &str, reads: usize) -> Result<Vec<Doc>> {
+        self.hub.doc_list(prefix, reads).await
     }
 }
 

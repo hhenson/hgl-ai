@@ -921,9 +921,10 @@ mod tests {
         let digest = "a".repeat(64);
         let claim = |build: &str| {
             let base = Path::new(build).join("hgl-ai-sources");
-            let claim = crate::exec::source::claim(&base, &digest).unwrap();
-            let mut holds = local.source_holds.lock().unwrap();
-            holds.push((build.into(), claim.hold));
+            let claim = crate::exec::source::claim(&base, &digest, &Cancel::default()).unwrap();
+            let mut source_ws = ws.clone();
+            source_ws.build = build.into();
+            local.keep_sources(&source_ws, vec![claim.hold], None);
             claim.dir
         };
         let other = tmp.path().join("other").display().to_string();

@@ -64,12 +64,25 @@ impl Worker {
         let weight = follow_weight(self.lane.clone(), h.clone());
         #[cfg(not(unix))]
         let weight = async {};
+        let refresh = refresh_progress_rate(self.lane.clone());
         let task = tokio::spawn(async move {
-            tokio::join!(wake, weight, following.run(h, watch));
+            tokio::join!(wake, weight, refresh, following.run(h, watch));
         });
         if let Some(former) = self.figures.lock().unwrap().replace(task) {
             former.abort();
         }
+    }
+}
+
+/// Detect host-file edits even while the driver and publisher have no work.
+async fn refresh_progress_rate(lane: Arc<Lane>) {
+    if lane.cfg.host_file.is_none() {
+        return;
+    }
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let lane = lane.clone();
+        let _ = tokio::task::spawn_blocking(move || lane.figures()).await;
     }
 }
 
@@ -82,20 +95,20 @@ async fn weigh(lane: &Arc<Lane>) {
     }
 }
 
-/// Keep the weight of the steps' slice as the host file has it, also while long steps run
+/// Keep the weight of the steps' slice at the effective value, also while long steps run
 /// and nothing else reads the file. A failed try is made again.
 #[cfg(unix)]
 async fn follow_weight(lane: Arc<Lane>, h: Bus) {
     if !lane.has_slice() {
         return;
     }
-    let mut file = lane.step_figure_changes();
+    let mut weight = lane.cpu_weight_changes();
     loop {
         let wait = lane.figures().rules_retry_seconds;
         let clock = h.clock();
         let until = clock.now() + chrono::Duration::seconds(wait.into());
         tokio::select! {
-            Ok(()) = file.changed() => {}
+            Ok(()) = weight.changed() => {}
             () = clock.until(until) => {}
         }
         weigh(&lane).await;
@@ -432,9 +445,9 @@ impl Following {
             "slot_pid":std::process::id(), "running":line.running(),
             "running_short":line.running_short(),
             "draining":line.draining, "step_starts":line.starts,
-            "queue_stall_seconds":self.lane.cfg.queue_stall_seconds,
+            "queue_stall_seconds":self.good["figures"]["queue_stall_seconds"],
         });
-        if waiting > 0 && (used as u64) < line.limit() {
+        if line.waiting_can_use_free_place() {
             row["idle_since"] = self
                 .written
                 .as_ref()
@@ -636,9 +649,13 @@ mod tests {
         }
 
         fn whole_file(&self, resources: &str) {
+            self.write_file("", resources);
+        }
+
+        fn write_file(&self, figures: &str, resources: &str) {
             let dir = self.dir.path();
             let text = format!(
-                "[tester]\nhost='test-a'\nroot={dir:?}\nrules_retry_seconds=60\n\
+                "[tester]\nhost='test-a'\nroot={dir:?}\nrules_retry_seconds=60\n{figures}\n\
                  [tester.resources]\nconcurrency=1\n{resources}\n"
             );
             std::fs::write(dir.join("host.toml"), text).unwrap();
@@ -703,33 +720,45 @@ mod tests {
     /// Builds with the recipe of the saved passes, with another and with none.
     const SAME: &str = "20261218-170000-00000a";
     const CHANGED: &str = "20261218-170000-00000b";
+    const DIFFERENT_STEP: &str = "20261218-170000-00000d";
+    const SILENT: &str = "20261218-170000-00000e";
     const UNREADABLE: &str = "20261218-170000-00000c";
 
     fn recipe_of(build: &str) -> String {
         match build {
             UNREADABLE => "no recipe".into(),
+            DIFFERENT_STEP => recipe_of(SAME).replace("run='test'", "run='other'"),
             _ => format!("# {build}\nrepo='demo'\n[[step]]\nname='suite'\nrun='test'\n"),
         }
     }
 
     /// The builder answers each read of a recipe.
-    async fn serve_recipes(memory: &MemoryHub) {
+    async fn serve_recipes(memory: &MemoryHub) -> UnboundedReceiver<String> {
         use base64::{Engine, engine::general_purpose::STANDARD};
         memory.unit("builder", "builder", true);
         memory.only("req.builder.artifact", &["tester"]);
         let builder = memory.connect("builder.test-a");
         let mut asks = builder.requests("builder").await.unwrap();
+        let (served, seen) = unbounded_channel();
         tokio::spawn(async move {
             while let Some(d) = asks.next().await {
                 let d = d.unwrap();
                 let m = d.message.clone().unwrap();
-                let text = recipe_of(m.body["id"].as_str().unwrap());
+                let id = m.body["id"].as_str().unwrap();
+                if id == SILENT {
+                    d.ack().await.unwrap();
+                    let _ = served.send(id.to_owned());
+                    continue;
+                }
+                let text = recipe_of(id);
                 let value = json!({"size":text.len(),"mode":0o644,"data":STANDARD.encode(text)});
                 let reply = Reply::value(value).body(&m.env.id);
                 builder.answer(&m, reply).await.unwrap();
                 d.ack().await.unwrap();
+                let _ = served.send(id.to_owned());
             }
         });
+        seen
     }
 
     /// Runs that wait while a long one has the only ordinary place, and saved passes of
@@ -740,12 +769,13 @@ mod tests {
         following: Following,
         cancel: Cancel,
         long: line::Turn,
+        served: UnboundedReceiver<String>,
     }
 
     impl Queue {
         async fn new(passes: &[(&str, u64)]) -> Self {
             let site = Site::new();
-            serve_recipes(&site.memory).await;
+            let served = serve_recipes(&site.memory).await;
             let w = site.start();
             let cancel = Cancel::default();
             let long = w.enter("long");
@@ -757,6 +787,7 @@ mod tests {
                 following,
                 cancel,
                 long,
+                served,
             };
             for (n, (unit, minutes)) in passes.iter().enumerate() {
                 queue.passed(n, unit, *minutes, SAME).await;
@@ -807,7 +838,7 @@ mod tests {
 
         async fn learns(&self, r: &Value, build: &str) {
             let h = self.site.h.as_ref();
-            self.w.learn_usual(h, r, &Self::build(build)).await;
+            self.w.learn_usual(h, r, &Self::build(build), None).await;
         }
 
         /// The same with its usual time looked up.
@@ -891,7 +922,7 @@ mod tests {
         q.site.h.doc_create(&key(id), r.clone()).await.unwrap();
         // The way that a run goes: it learns its usual time while it waits.
         let build = Queue::build(SAME);
-        q.w.wait_for_place(q.site.h.as_ref(), &r, &build, &turn, &q.cancel)
+        q.w.wait_for_place(q.site.h.as_ref(), &r, &build, &turn, &q.cancel, None)
             .await
             .unwrap();
         let row = q.shown().await;
@@ -986,20 +1017,128 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn passes_by_another_recipe_say_nothing_about_a_run() {
-        let q = Queue::new(&[("quick", 2)]).await;
-        let (changed, turn) = q.enters(1, "quick", "ready");
-        q.learns(&changed, CHANGED).await;
-        assert!(!q.starts(&turn));
-        drop(turn);
-        q.passed(1, "quick", 3, CHANGED).await;
-        let (changed, turn) = q.enters(2, "quick", "ready");
-        q.learns(&changed, CHANGED).await;
+    async fn earlier_passes_count_when_the_selected_steps_stay_the_same() {
+        let mut q = Queue::new(&[]).await;
+        let builder = q.site.memory.connect("builder.test-a");
+        for (n, build_id, minutes) in [(0, SAME, 2), (1, SILENT, 40)] {
+            q.passed(n, "quick", minutes, build_id).await;
+            let h = q.site.h.as_ref();
+            let mut build: Value = serde_json::from_str(include_str!(
+                "../../../../contracts/builder/doc.builder.build.v2.examples/ok/artifact-files.json"
+            ))
+            .unwrap();
+            build["id"] = build_id.into();
+            build["repo"] = "demo".into();
+            build["host"] = "test-a".into();
+            builder
+                .doc_create(&format!("{}{build_id}", lane::BUILDS), build)
+                .await
+                .unwrap();
+            let pass_id = key(&format!("20261217-181500-{n:06}"));
+            let mut pass = h.doc_get(&pass_id).await.unwrap().unwrap();
+            pass.value["build"] = build_id.into();
+            h.doc_update(&pass_id, pass.value, pass.revision)
+                .await
+                .unwrap();
+        }
+
+        let (changed, turn) = q.enters(1, "quick", "gate");
+        let build = Queue::build(CHANGED);
+        let lookup = q.w.learn_usual(q.site.h.as_ref(), &changed, &build, None);
+        let advance = async {
+            let mut seen = BTreeSet::new();
+            for _ in 0..3 {
+                seen.insert(q.served.recv().await.unwrap());
+            }
+            assert_eq!(seen, [CHANGED, SAME, SILENT].map(str::to_owned).into());
+            q.site.clock.advance(chrono::Duration::seconds(300));
+        };
+        tokio::join!(lookup, advance);
         assert!(q.starts(&turn));
+        drop(turn);
+
+        let h = q.site.h.as_ref();
+        let silent = h
+            .doc_get(&key("20261217-181500-000001"))
+            .await
+            .unwrap()
+            .unwrap();
+        h.doc_delete(&silent.name, silent.revision).await.unwrap();
+        let (changed, turn) = q.enters(2, "quick", "gate");
+        q.learns(&changed, DIFFERENT_STEP).await;
+        assert!(!q.starts(&turn));
     }
 
     #[tokio::test(start_paused = true)]
-    async fn no_extra_places_let_the_short_run_in_one_finish() {
+    async fn a_waiting_gate_reports_the_full_short_lane_once_at_the_live_threshold() {
+        let mut q = Queue::new(&[("quick", 2)]).await;
+        let short = q.waits(1, "quick").await;
+        assert!(q.starts(&short));
+        let (gate, _gate_turn) = q.enters(2, "quick", "gate");
+        q.learns(&gate, SAME).await;
+        let h = q.site.h.as_ref();
+        let id = field(&gate, "id").unwrap().to_owned();
+        h.doc_create(&key(&id), gate).await.unwrap();
+        let mut wait = Box::pin(q.w.keep_stated(h, &id));
+        assert!(futures::poll!(&mut wait).is_pending());
+        let before = get(h, &id).await.unwrap();
+        assert!(
+            !before.value["reason"]
+                .as_str()
+                .unwrap()
+                .contains("extra short places")
+        );
+
+        q.site.clock.advance(chrono::Duration::seconds(20));
+        assert!(futures::poll!(&mut wait).is_pending());
+        assert_eq!(get(h, &id).await.unwrap().revision, before.revision);
+        drop(wait);
+        amend(h, &id, |r| {
+            line::clear_for_requeue(r);
+            Ok(true)
+        })
+        .await
+        .unwrap();
+        q.site.file("short_wait_seconds=21");
+        q.following.reread(h).await;
+        let mut wait = Box::pin(q.w.keep_stated(h, &id));
+        assert!(futures::poll!(&mut wait).is_pending());
+        assert_eq!(
+            get(h, &id).await.unwrap().value["place_wait"]["since"],
+            before.value["place_wait"]["since"]
+        );
+
+        q.site.clock.advance(chrono::Duration::seconds(1));
+        assert!(futures::poll!(&mut wait).is_pending());
+        let warned = get(h, &id).await.unwrap();
+        assert!(
+            warned.value["reason"]
+                .as_str()
+                .unwrap()
+                .contains("extra short places are full, occupied by 20261218-181500-000001")
+        );
+        drop(wait);
+        let handed = amend(h, &id, |r| {
+            line::clear_for_requeue(r);
+            Ok(true)
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            handed.value["reason"],
+            warned.value["place_wait"]["warning"]
+        );
+        let mut wait = Box::pin(q.w.keep_stated(h, &id));
+        assert!(futures::poll!(&mut wait).is_pending());
+        let resumed = get(h, &id).await.unwrap();
+        assert_eq!(resumed.value["place_wait"], warned.value["place_wait"]);
+        q.site.clock.advance(chrono::Duration::seconds(180));
+        assert!(futures::poll!(&mut wait).is_pending());
+        assert_eq!(get(h, &id).await.unwrap().revision, resumed.revision);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn turning_off_extra_places_leaves_existing_short_runs_in_place() {
         let mut q = Queue::new(&[("quick", 2)]).await;
         let first = q.waits(1, "quick").await;
         assert!(q.starts(&first));
@@ -1007,12 +1146,10 @@ mod tests {
         let row = q.shown().await;
         assert_eq!(row["running_short"], json!(["20261218-181500-000001"]));
         assert_eq!(row["in_force"]["figures"]["short_slots"], 0);
-        let second = q.waits(2, "quick").await;
+        let second = q.waits(2, "unknown").await;
         assert!(!q.starts(&second));
         drop(first);
         assert!(!q.starts(&second));
-        q.rules(json!({})).await;
-        assert!(q.starts(&second));
     }
 
     #[tokio::test(start_paused = true)]
@@ -2026,6 +2163,58 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_host_edit_releases_pending_progress_while_the_driver_is_quiet() {
+        use crate::service::progress::{Change, Changes, enqueue, next_change};
+        use std::time::Duration;
+        use tokio::time::{Instant, advance};
+
+        let site = Site::new();
+        let w = site.start();
+        w.follow_figures(site.h.clone()).await;
+        let mut rate = w.lane.progress_rate();
+        let mut observed_rate = rate.clone();
+        assert_eq!(*rate.borrow(), 4);
+        let (send, mut queued) = tokio::sync::watch::channel(Changes::default());
+        let last = Instant::now();
+        enqueue(
+            &send,
+            Change {
+                passed: 3,
+                failed: 1,
+                left: 2,
+                suite: None,
+            },
+            false,
+        );
+        let pending = next_change(&mut queued, Some(last), &mut rate);
+        tokio::pin!(pending);
+        assert!(futures::poll!(&mut pending).is_pending());
+        advance(Duration::from_secs(5)).await;
+        assert!(futures::poll!(&mut pending).is_pending());
+
+        site.write_file("progress_per_minute=12", "step_reserve_gib=0");
+        let delivered = tokio::select! {
+            biased;
+            changed = observed_rate.changed() => {
+                changed.unwrap();
+                std::task::Poll::Pending
+            }
+            change = &mut pending => std::task::Poll::Ready(change),
+        };
+        // The blocking reader can notify either observer first.
+        assert_eq!(*observed_rate.borrow(), 12);
+        let delivered = match delivered {
+            std::task::Poll::Pending => futures::poll!(&mut pending),
+            ready => ready,
+        };
+        let std::task::Poll::Ready(Some(change)) = delivered else {
+            panic!("the updated rate should release pending progress");
+        };
+        assert_eq!((change.passed, change.failed, change.left), (3, 1, 2));
+        w.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_host_file_that_is_bad_alone_is_refused_also_under_a_good_set() {
         let site = Site::new();
         site.set(json!({"step_reserve_gib":{"test-a":0}})).await;
@@ -2092,19 +2281,26 @@ mod tests {
         );
         assert_eq!(start["in_force"]["figures"]["after_failure_minutes"], 5);
 
+        assert_eq!(start["queue_stall_seconds"], 180);
+
         // Rules document overrides the host file for this host only.
         let good = site
             .set(json!({
                 "after_failure": {"test-a": "stop", "test-b": "go-on"},
                 "after_failure_minutes": {"test-a": 10},
+                "queue_stall_seconds": {"test-a": 20},
+                "step_poll_ms": {"test-a": 200},
             }))
             .await;
         let row = next().await;
+        assert_eq!(row["queue_stall_seconds"], 20);
+        assert_eq!(row["in_force"]["figures"]["step_poll_ms"], 200);
         assert_eq!(row["in_force"]["figures"]["after_failure"], "stop");
         assert_eq!(row["in_force"]["figures"]["after_failure_minutes"], 10);
         assert_eq!(
             row["in_force"]["set"],
-            json!({"after_failure": "stop", "after_failure_minutes": 10})
+            json!({"after_failure": "stop", "after_failure_minutes": 10,
+                "queue_stall_seconds": 20, "step_poll_ms": 200})
         );
         assert_eq!(row["in_force"]["rules_revision"], good);
         assert_eq!(row["refused"], Value::Null);
@@ -2124,6 +2320,7 @@ mod tests {
             .await;
         let refused = next().await;
         assert_eq!(refused["in_force"], row["in_force"]);
+        assert_eq!(refused["queue_stall_seconds"], 20);
         assert_eq!(refused["refused"]["rules_revision"], bad);
 
         // Host file change takes effect once rules clear the override.
@@ -2141,6 +2338,8 @@ mod tests {
         );
         site.set(json!({})).await;
         let reverted = next().await;
+        assert_eq!(reverted["queue_stall_seconds"], 180);
+        assert_eq!(reverted["in_force"]["figures"]["step_poll_ms"], 1000);
         assert_eq!(reverted["in_force"]["figures"]["after_failure"], "go-on");
         assert_eq!(reverted["in_force"]["figures"]["after_failure_minutes"], 3);
         assert_eq!(reverted["refused"], Value::Null);

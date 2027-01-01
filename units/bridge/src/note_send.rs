@@ -50,6 +50,9 @@ pub(super) struct Handler {
     pub read: Option<kit::About>,
     /// The thread of the note that started the turn, where that names one.
     pub thread: Option<String>,
+    /// States the start of a control seat's own turn once its command runs. None: the turn
+    /// states that itself, once it is prepared.
+    pub starts: Option<Bus>,
     /// Its answer went out, or may have.
     answered: AtomicBool,
     warning: Arc<Mutex<Option<String>>>,
@@ -244,6 +247,7 @@ impl Handler {
             confirmed: Default::default(),
             read: None,
             thread: None,
+            starts: None,
             answered: AtomicBool::new(false),
             warning,
             said: Default::default(),
@@ -1096,8 +1100,8 @@ fn relay_reply(request: &Value, result: Result<Value>) -> Value {
     json!({"error":refusal(&error)})
 }
 
-/// Why the bridge refused, in one line. Only its own words are given: an error
-/// of the hub, or of a library, shows no detail.
+/// Why the bridge refused, on one line. Only its own words are given:
+/// an error of the hub, or of a library, shows no detail.
 fn refusal(error: &anyhow::Error) -> String {
     if error.chain().any(|e| e.is::<kit::HubError>()) {
         return "the hub did not carry out the command".into();
@@ -1111,7 +1115,11 @@ fn refusal(error: &anyhow::Error) -> String {
         .or_else(|| error.downcast_ref::<&'static str>().copied());
     own.map_or_else(
         || "command refused for this turn".into(),
-        |why| redact::single_line(why, 1024),
+        |why| {
+            // The client prints the decoded value as plain text.
+            let escaped = redact::escape(&redact::redact(why));
+            redact::cut(escaped.replace(r"\'", "'"), 1024)
+        },
     )
 }
 
@@ -1382,6 +1390,7 @@ mod relay_tests {
         let doc = Arc::new(tokio::sync::Mutex::new(Record {
             name: "doc.bridge.seat.control.desk".into(),
             revision: None,
+            lease: None,
             writing: None,
             value: json!({"seat":cfg.seat(),"serving":kit::testing::player::PLAYED_HOST,"turn":{"id":turn,"end_id":"end","notes":["one"],"started_at":"20261219T120000Z"}}),
         }));
@@ -1426,6 +1435,7 @@ mod relay_tests {
         let doc = Arc::new(tokio::sync::Mutex::new(Record {
             name: key,
             revision: None,
+            lease: None,
             writing: None,
             value: Value::Null,
         }));
@@ -2215,6 +2225,7 @@ mod relay_tests {
         *handler.doc.lock().await = Record {
             name: key,
             revision: Some(written.unwrap()),
+            lease: None,
             writing: None,
             value,
         };
@@ -2619,6 +2630,7 @@ mod relay_tests {
             ready: false,
             read: None,
             tree: None,
+            undo: Default::default(),
         }
     }
 
@@ -2710,6 +2722,7 @@ mod relay_tests {
             let doc = Arc::new(tokio::sync::Mutex::new(Record {
                 name: seat::document("desk"),
                 revision: None,
+                lease: None,
                 writing: None,
                 value: json!({"seat": cfg.seat(), "serving": host, "turn": job.turn}),
             }));
@@ -2857,6 +2870,7 @@ mod relay_tests {
             let doc = Arc::new(tokio::sync::Mutex::new(Record {
                 name: key,
                 revision: Some(rev),
+                lease: None,
                 writing: None,
                 value: seat_doc,
             }));
@@ -2867,6 +2881,7 @@ mod relay_tests {
                     unread: Default::default(),
                     ends: Default::default(),
                     held: None,
+                    keeper: None,
                     renewed: false,
                     done: None,
                     known: Default::default(),
@@ -3189,6 +3204,7 @@ mod relay_tests {
             let doc = Arc::new(tokio::sync::Mutex::new(Record {
                 name: key,
                 revision: Some(rev),
+                lease: None,
                 writing: None,
                 value: seat_doc,
             }));
@@ -3245,7 +3261,7 @@ mod relay_tests {
             // The turn's end still goes out.
             if bound {
                 assert!(
-                    work::finish(&bus, &doc, &job.id, &out, false)
+                    work::finish(&bus, &doc, (&job.id, &job.id), &out, false)
                         .await
                         .unwrap()
                 );
@@ -3255,6 +3271,7 @@ mod relay_tests {
                     unread: Default::default(),
                     ends: Default::default(),
                     held: None,
+                    keeper: None,
                     renewed: false,
                     done: None,
                     known: Default::default(),
@@ -3932,6 +3949,7 @@ mod relay_tests {
             unread: Default::default(),
             ends: Default::default(),
             held: None,
+            keeper: None,
             renewed: false,
             done: None,
             known: Default::default(),
@@ -4051,6 +4069,7 @@ mod relay_tests {
             unread: Default::default(),
             ends: Default::default(),
             held: None,
+            keeper: None,
             renewed: false,
             done: None,
             known: Default::default(),
@@ -4263,6 +4282,7 @@ mod relay_tests {
                     unread: Default::default(),
                     ends: Default::default(),
                     held: None,
+                    keeper: None,
                     renewed: false,
                     done: None,
                     known: Default::default(),
@@ -4533,7 +4553,6 @@ mod relay_tests {
             file: None,
             played: None,
             played_tree: None,
-            seat_alive_s: None,
         };
         let successor = Bus {
             hub: p.connect("bridge.second"),

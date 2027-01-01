@@ -1,5 +1,5 @@
 //! The two retained documents of each open pull request: its risk,
-//! `doc.forge.risk.*` (contracts/forge/doc.forge.risk.v1), and the owner's
+//! `doc.forge.risk.*` (contracts/forge/doc.forge.risk.v2), and the owner's
 //! review, `doc.forge.owner-review.*`. Each has its own queue, with one worker
 //! that makes every attempt: it writes `refreshing`, reads the forge, and commits
 //! what it read at that revision. A document is current only after that second write.
@@ -42,7 +42,9 @@ pub(crate) fn watched(doc: &Value) -> impl Iterator<Item = Target> {
     known.map(|issue| (issue.full_repo, issue.number))
 }
 
-const UNACCOUNTED: &str = "the history does not account for this subject's first label in seen";
+/// The lander's refusal states this as it is, beside the labels.
+const UNACCOUNTED: &str = "the history does not account for this subject's first label in seen. \
+    The owner has to add and remove that label again on the forge";
 
 /// The writer puts the unexplained label first among its subject's rows.
 /// Only a committed read has that order. A webhook can rewrite it afterwards.
@@ -317,7 +319,7 @@ pub(super) struct Queue {
     kind: Kind,
     /// The full name of each configured repository.
     full: BTreeMap<String, String>,
-    figures: Source<Figures>,
+    pub(in crate::adaptor) figures: Source<Figures>,
     state: Mutex<State>,
     wake: Notify,
     #[cfg(test)]
@@ -1015,6 +1017,8 @@ struct Begun {
     /// The last result there, complete or not.
     read: Option<Value>,
     memory: Memory,
+    /// The pull request changed while it was read.
+    moved: bool,
 }
 
 // The place is the hub's and comes before any read of the forge. Whatever an
@@ -1074,6 +1078,7 @@ async fn begin(
                     complete,
                     read,
                     memory,
+                    moved: false,
                 });
             }
             Err(HubError::Conflict { .. }) => (),
@@ -1109,7 +1114,7 @@ async fn attempt(ingress: &Ingress, queue: &Queue, target: &Target, taken: &mut 
         return outcome;
     }
     // No result says what this attempt saw, so the document itself does.
-    let sighting = begun.memory.unread();
+    let sighting = begun.memory.unread(begun.moved);
     if sighting.is_empty() {
         return outcome;
     }
@@ -1154,7 +1159,10 @@ async fn result(
     };
     let evidence = match seen {
         Seen::Read(evidence) => evidence,
-        Seen::Moved => return Outcome::Again,
+        Seen::Moved => {
+            begun.moved = true;
+            return Outcome::Again;
+        }
         Seen::Unreadable(why) => return Outcome::Failed(why),
         Seen::Closed => return gone(hub, queue, repo, target, task, begun).await,
     };
