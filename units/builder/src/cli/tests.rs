@@ -806,10 +806,20 @@ async fn a_change_tells_what_its_builds_and_runs_waited_compiled_and_ran() {
 
     // `speed` splits its builds the same way, and a reused one is none of them.
     let speed = client(&op, "speed", &["--limit=9".to_owned()], None).await;
-    let group = &speed.unwrap().value["demo/kit/linux-x86_64"];
+    let speed = speed.unwrap();
+    let group = &speed.value["demo/kit/linux-x86_64"];
     assert_eq!(group["count"], 3);
     let compiled = json!({"count": 2, "median_ms": 10_000.0, "p90_ms": 20_000});
     assert_eq!(group["compiled"], compiled);
+
+    // hgl-ai#8446: the split is of the time from the ask, and the row says that time too,
+    // beside the time of the builds alone.
+    assert_eq!(group["median_ms"], 30_000.0);
+    let total = json!({"count": 3, "median_ms": 58_000.0, "p90_ms": 60_000});
+    assert_eq!(group["total"], total);
+    for name in ["BUILD P50", "BUILD P90", "BUILD MAX", "TOTAL P50/P90"] {
+        assert!(speed.text.contains(name), "{name}: {}", speed.text);
+    }
 }
 
 /// hgl-ai#5451
