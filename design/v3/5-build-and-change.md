@@ -8,7 +8,8 @@ Status: agreed by the owner, 2026-12-18.
 contracts/<unit>/<name>.v1.schema.json     the schema of one contract
 contracts/<unit>/<name>.v1.examples/ok/    messages every reader must accept
 contracts/<unit>/<name>.v1.examples/bad/   messages every reader must refuse
-kit/                                       the kit
+kit/                                       the kit: the library whose list is every unit
+libs/<name>/                               a library: lib.toml lists its users
 units/<unit>/unit.toml                     what the unit is
 units/<unit>/recipe.toml                   how it is built; any platform left out
 units/<unit>/tests.toml                    its release tests, which the tester runs
@@ -42,9 +43,11 @@ spelling is settled with the contracts (hgl-ai#2386).
 
 1. **No workspace sits over the units.** Each unit has its own manifest and lock file. A
    build of one unit reads no other unit's source.
-2. **The kit is a published version.** A unit names the kit by the commit of `main` it was
-   proven at, in its lock file. A change to the kit changes no unit until that unit takes
-   the new commit, in a change of its own.
+2. **The kit and the libraries are read from the same commit,** by path in the unit's own
+   tree (V4). A unit builds against the libraries that list it and no other. The
+   gate of a library is the library itself and each user that it lists, a unit or another
+   library. The gate of the kit is the kit and every unit. A gate rolls nothing: a unit that
+   runs takes the change with its own next version (workflow 6).
 3. **Contracts are read from the same commit.** That is safe because a contract only grows
    inside a major version (V5), and `checks` refuses a change to one that does anything
    else. A unit names the major version it uses, such as `builder.built.v1`, and nothing
@@ -200,9 +203,9 @@ the change that adds the record still builds the package.
 
 `checks` runs first, in seconds, before any compile:
 
-- the change touches one unit, or the contracts, or the kit, or documents. This is the one
+- the change touches one unit, or one library, or the contracts, or the kit, or documents. This is the one
   rule of a change: it runs in each build of a task's change, and not in a build of `main`
-  for an artifact or a release;
+  for an artifact or a release. A library is not yet an area of its own there (hgl-ai#8458);
 - a contract change inside a major version only adds, and adds an example for what it
   adds; a new major version is new files beside the old; a major version's files are
   removed only when no `unit.toml` names it;
@@ -224,8 +227,8 @@ the change that adds the record still builds the package.
 ## The change unit
 
 **One change, one unit (V6).** A pull request touches exactly one of: one directory under
-`units/`, `contracts/`, `kit/`, or documents. `checks` refuses anything else when the pull
-request opens. The rule is strict: a contract change and the unit that provides it are two
+`units/` or `libs/`, `contracts/`, `kit/`, or documents. `checks` refuses anything else when the pull
+request opens; for `libs/` it does so once hgl-ai#8458 has landed. The rule is strict: a contract change and the unit that provides it are two
 changes (owner, 2026-12-18). Only the operator's override or the owner's own hand can land
 a change that crosses units. It is recorded as that, and each unit that it touches is
 built and proven for itself (workflow 6).
@@ -242,8 +245,8 @@ built and proven for itself (workflow 6).
    still consumes the old one, so a pinned host holds the retirement back. Last, the old
    version's files leave `contracts/`, which `checks` allows when no `unit.toml` names it.
 
-A change to the kit follows the same shape: the kit, then each unit that needs the new
-commit.
+A change to the kit or a library follows the same shape: the kit or the library, then each
+unit that uses what is new.
 
 **The order is tracked on the forge and worked by the coordinator.** The feature is a
 parent issue with its changes listed in order. Each change is an issue that names its unit
@@ -273,7 +276,7 @@ line, and a change to `proto` alone selects 47 of the 74 gate steps on Linux.
 | --- | --- |
 | Repositories | One repository, hgl-ai. A unit is a directory, not a repository (owner, 2026-12-18). |
 | Workspaces | None over the units. No shared lock file, no shared version. |
-| Versioning | A unit's version is a commit of `main` that changed it. Nothing is bumped by hand. The kit is named by commit. A contract's major version is in its name. |
+| Versioning | A unit's version is a commit of `main` that changed it. Nothing is bumped by hand. The kit and the libraries have no version: a unit builds with those of its own commit. A contract's major version is in its name. |
 | Contracts | Every boundary has a schema and examples. A contract only grows. Two major versions are served side by side while readers move, and the old one is served until no installed or kept version reads it. |
 | The gate | Finds the unit from the changed paths. Builds it by its build recipe and tests it by its release test recipe, on each platform of its gate. States each result for the head and `main` in hand; uses the work of an earlier build or test run only when all that it reads is the same. |
 | The builder | Builds in the task's tree, which keeps its build output. A compile cache for third-party packages, shared across units and keyed by a build fingerprint. Artifacts for each build. A landed unit's are kept by version and by build. |
