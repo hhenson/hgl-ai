@@ -3011,6 +3011,20 @@ pub async fn keeps_documents_at_revisions(f: &dyn Fixture) {
     assert_eq!(listed.len(), 2);
     assert_eq!(listed[0], hub.doc_get(name).await.unwrap().unwrap());
     assert_eq!(listed[1].name, "doc.docs.item.b");
+    for reads in [0, 1, 4] {
+        let rows = hub.doc_rows("doc.docs.item.", reads).await.unwrap();
+        let rows: Vec<_> = rows.map(Result::unwrap).collect().await;
+        assert_eq!(
+            rows,
+            listed
+                .clone()
+                .into_iter()
+                .map(crate::DocRow::Doc)
+                .collect::<Vec<_>>()
+        );
+    }
+    let none = hub.doc_rows("doc.docs.none.", 4).await.unwrap();
+    assert_eq!(none.count().await, 0);
     assert_eq!(
         hub.doc_keys("doc.docs.item.").await.unwrap(),
         ["doc.docs.item.a", "doc.docs.item.b"]

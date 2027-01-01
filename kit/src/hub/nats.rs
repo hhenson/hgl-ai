@@ -58,11 +58,11 @@ use sha2::Digest;
 use crate::clock::{Clock, Time, whole_second_up};
 use crate::hub::cred::Credential;
 use crate::hub::{
-    Acker, Answer, Deliveries, Delivery, Doc, DocWrite, Draft, EVENTS, EventStep, HOST_PREFIX,
-    Held, Hub, HubError, Malformed, Message, NOTES, NoteInbox, NoteTarget, Place, ReplyTarget,
-    Result, Revision, Revisions, Seat, SendReceipt, StreamState, binding, bucket_made_again,
-    check_durable, check_event_filters, check_inbox_filters, check_kv_key, check_limit,
-    check_message_stream, check_name, control_inbox_filters, covers, event_step,
+    Acker, Answer, Deliveries, Delivery, Doc, DocRow, DocRows, DocWrite, Draft, EVENTS, EventStep,
+    HOST_PREFIX, Held, Hub, HubError, Malformed, Message, NOTES, NoteInbox, NoteTarget, Place,
+    ReplyTarget, Result, Revision, Revisions, Seat, SendReceipt, StreamState, UnreadDoc, binding,
+    bucket_made_again, check_durable, check_event_filters, check_inbox_filters, check_kv_key,
+    check_limit, check_message_stream, check_name, control_inbox_filters, covers, event_step,
     expiring_control_filters, expiring_note_filters, first_after, gap_before, is_host, is_sender,
     is_token, matches, needs_host, reply_kind, returns, stream_and_subject, unit_of,
 };
@@ -2488,6 +2488,18 @@ fn doc_of(name: &str, bytes: &[u8], revision: u64, created: time::OffsetDateTime
     })
 }
 
+/// [`doc_of`] for a listing, which goes on past a value that is not JSON.
+fn row_of(name: &str, bytes: &[u8], revision: u64, created: time::OffsetDateTime) -> DocRow {
+    match doc_of(name, bytes, revision, created) {
+        Ok(doc) => DocRow::Doc(doc),
+        Err(e) => DocRow::Unread(UnreadDoc {
+            name: name.to_owned(),
+            revision: Some(Revision(revision)),
+            reason: e.to_string(),
+        }),
+    }
+}
+
 /// `doc.<unit>.<key>`: the unit a token, and the key a bucket key, `a/b=c` too.
 pub(super) fn check_doc(name: &str) -> Result<(&str, &str)> {
     let invalid = || HubError::Invalid(format!("{name:?} is not a doc.<unit>.<key>"));
@@ -3155,6 +3167,23 @@ impl Hub for NatsHub {
             Some(docs) => Ok(docs),
             None => super::read_list(self, self.consumer_keys(prefix, &query).await?, reads).await,
         }
+    }
+
+    async fn doc_rows<'a>(&'a self, prefix: &str, reads: usize) -> Result<DocRows<'a>> {
+        let query = direct::Prefix::new(prefix)?;
+        if let Some(rows) = self.direct_rows(prefix, &query, reads).await? {
+            return Ok(rows);
+        }
+        let names = self.consumer_keys(prefix, &query).await?;
+        Ok(super::read_rows(names, reads, move |name| async move {
+            let (unit, key) = check_doc(&name)?;
+            match self.entry(&bucket(unit), key, &name).await? {
+                Some(e) if e.operation == kv::Operation::Put => {
+                    Ok(row_of(&name, &e.value, e.revision, e.created))
+                }
+                _ => Err(super::moved(&name)),
+            }
+        }))
     }
 }
 
