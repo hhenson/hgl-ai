@@ -141,8 +141,10 @@ seat's.
   result is handled and the result's messages are sent, also between the tries of a start. The
   other turns there share it. A turn with no such tree has none.
 - A turn whose command has started adds the socket of its endpoint and its request file, both
-  until its result is handled, and the connections to the endpoint and two pipes, which close
-  with the command. Between the tries of a start none of these is open.
+  until its result is handled, and two pipes, which close with the command. It also adds the
+  connections to the endpoint: one whose request is being answered as the command ends stays
+  until that is done, before the result is handled. Between the tries of a start none of these
+  is open.
 - A result can add one temporary file, for the text of its closing message
   (`role_service/output.rs`). There is none where the text is empty or over the limit, or where
   the file cannot be made or written, as with no open file left. It closes once the turn's end
