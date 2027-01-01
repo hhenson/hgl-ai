@@ -13,6 +13,10 @@ use hgl_ai_kit::{
 };
 use serde_json::json;
 
+use again::ask_again;
+
+#[path = "sample_unit/again.rs"]
+mod again;
 #[path = "../src/testing/data.rs"]
 mod data;
 
@@ -216,21 +220,8 @@ async fn a_way_of_the_unit_is_given_the_request() {
     let done = Reply::value(json!({ "set_aside": marks }));
     let reply = player.reply(&id).unwrap();
     assert_eq!(Reply::of(&reply.body).unwrap(), (id.clone(), done.clone()));
-    let again = json!({
-        "env": { "id": id, "kind": "req.marker.override", "v": 1, "time": "20261218T000000Z",
-                 "sender": OPERATOR, "until": "20261218T010000Z", "reply": "_INBOX.operator.again" },
-        "body": body,
-    });
-    let again = serde_json::to_vec(&again).unwrap();
-    player.hub.inject("req.marker.override", again);
-    running
-        .wait(|s| s.answered.iter().filter(|a| **a == id).count() == 2)
-        .await;
-    let reply = player.hub.take_reply("_INBOX.operator.again").unwrap();
-    assert_eq!(
-        Reply::of(&reply.body).unwrap(),
-        (id.clone(), done.repeated())
-    );
+    let again = ask_again(&player, &mut running, "marker", &id, body).await;
+    assert_eq!(again, done.repeated());
     let record = player
         .hub
         .stored()
