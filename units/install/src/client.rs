@@ -15,7 +15,7 @@ mod tuning;
 use crate::{
     files,
     managed::Managed,
-    refusal::{Found, Root, look},
+    refusal::{Found, Root, look, parsed, real_home, typed},
     sys::{Cmd, RealSystem, System, Within, shell_quote},
 };
 use anyhow::{Context, Result, ensure};
@@ -554,6 +554,11 @@ pub fn digest(bytes: &[u8]) -> String {
 /// A program or a file beside it. Stage takes one of at most `limit` MiB. An installed one
 /// has none, for stage took it.
 fn image(path: &Path, limit: Option<u32>) -> Result<Vec<u8>> {
+    image_of(path, limit, unsafe { libc::geteuid() })
+}
+
+/// The same, with the login `uid` that an installed one belongs to.
+fn image_of(path: &Path, limit: Option<u32>, uid: u32) -> Result<Vec<u8>> {
     let installed = limit.is_none();
     if !installed {
         ensure!(
@@ -568,20 +573,22 @@ fn image(path: &Path, limit: Option<u32>) -> Result<Vec<u8>> {
         .open(path)
         .with_context(|| format!("cannot open the program {}", path.display()))?;
     let m = file.metadata()?;
-    let found = Found::new(&m).file().filled().closed();
-    found.accept("unsafe program", path)?;
-    if let Some(mib) = limit {
-        ensure!(
-            m.len() <= u64::from(mib) << 20,
-            "{} is larger than {mib} MiB (limits.program_mib)",
-            path.display()
-        );
-    }
-    if installed {
-        let found = Found::new(&m).owner(unsafe { libc::geteuid() });
-        let found = found.exactly(0o700).one_link();
-        found.accept("unsafe installed program", path)?;
-    }
+    let found = Found::new(&m).file().filled();
+    let found = if installed {
+        // No other bit is set, so nobody else can write it either.
+        found.owner(uid).exactly(0o700).one_link()
+    } else {
+        let most = limit.unwrap_or_default();
+        let fits = m.len() <= u64::from(most) << 20;
+        let large = format!("it is larger than {most} MiB (limits.program_mib)");
+        found.closed().also(fits, large)
+    };
+    let what = if installed {
+        "unsafe installed program"
+    } else {
+        "unsafe program"
+    };
+    found.accept(what, path)?;
     let mut bytes = vec![];
     file.take(m.len() + 1).read_to_end(&mut bytes)?;
     ensure!(
@@ -640,6 +647,14 @@ fn host_digest(text: Option<&str>) -> String {
         .unwrap_or_else(|| "absent".into())
 }
 
+fn host_file(base: &Path, home: &Path) -> PathBuf {
+    base.join(if base == home {
+        "host.toml"
+    } else {
+        "bridge/host.toml"
+    })
+}
+
 // Accept either side of an interrupted host file rename. Before the first
 // stage the Linux host file must be exactly the reviewed bootstrap stub.
 pub fn verify_host(managed: &Managed, base: &Path, home: &Path, text: Option<&str>) -> Result<()> {
@@ -652,14 +667,11 @@ pub fn verify_host(managed: &Managed, base: &Path, home: &Path, text: Option<&st
         );
     }
     let Some(text) = text else { return Ok(()) };
-    let tables: toml::Table =
-        toml::from_str(text).map_err(|e| anyhow::anyhow!("invalid host file: {}", e.message()))?;
+    let file = host_file(base, home);
+    let tables: toml::Table = parsed(text, "invalid host file", &file)?;
     if let Some(meta) = tables.get("install") {
         ensure!(journal.is_some(), "missing host generation");
-        let settings: Settings = meta
-            .clone()
-            .try_into()
-            .map_err(|e| anyhow::anyhow!("invalid install record: {}", e.message()))?;
+        let settings: Settings = typed(meta.clone(), "invalid install record in", &file)?;
         launch::verify(managed, base, home, &settings)?;
         mac::verify_contracts(base, &settings)?;
     } else {
@@ -794,12 +806,12 @@ impl Program {
 
 impl Stage {
     // The plan applies these inputs to a fresh home. Stage keeps any existing
-    // figures that the new table does not name. `tables` is the host file.
+    // figures that the new table does not name. `tables` is what the host file `file` has.
     fn configure(
         &self,
         role: Role,
         settings: &mut Settings,
-        tables: &toml::Table,
+        (tables, file): (&toml::Table, &Path),
     ) -> Result<Tables> {
         if let Some(limits) = self.limits {
             settings.limits = limits.over(settings.limits, role)?;
@@ -833,10 +845,7 @@ impl Stage {
             && let Some(now) = tables.get("load")
             && !now.as_table().is_some_and(toml::Table::is_empty)
         {
-            let now: load::Load = now
-                .clone()
-                .try_into()
-                .map_err(|e| anyhow::anyhow!("invalid [load] in the host file: {}", e.message()))?;
+            let now: load::Load = typed(now.clone(), "invalid [load] in", file)?;
             now.table(most()?).context(
                 "this stage would leave the host with too long a [load]: give a shorter one too",
             )?;
@@ -847,7 +856,8 @@ impl Stage {
     fn fresh_inputs(&self, role: Role) -> Result<()> {
         role.inputs(self)?;
         self.check_endpoint()?;
-        self.configure(role, &mut Settings::default(), &toml::Table::new())?;
+        let none = (&toml::Table::new(), Path::new("host.toml"));
+        self.configure(role, &mut Settings::default(), none)?;
         launch::manifest_inputs(&self.manifests)
     }
 
@@ -895,12 +905,7 @@ impl Host {
         mac: bool,
         lock_as: fn(File) -> Result<files::DirectoryLock>,
     ) -> Result<Self> {
-        ensure!(
-            home.is_absolute()
-                && !home.as_os_str().as_encoded_bytes().contains(&b':')
-                && home.canonicalize()? == home,
-            "expected canonical service home"
-        );
+        real_home(&home, "invalid service home")?;
         let uid = unsafe { libc::geteuid() };
         let managed = Managed::new(&home, uid);
         let base = if mac {
@@ -909,28 +914,26 @@ impl Host {
             home.join(".local/share/hgl-v3")
         };
         let root = managed.dir(&base)?;
-        files::child_dir(&root, "bin", false)?;
+        files::child_dir(&root, &base.join("bin"), false)?;
         let role = if mac {
             files::directory(&home, false)?;
-            mac::adopt(&root)?
+            mac::adopt(&root, &home)?
         } else {
-            files::child_dir(&root, "logins", false)?;
+            files::child_dir(&root, &base.join("logins"), false)?;
             Role::Hub
         };
-        let (lock, file) = if mac {
-            (root, home.join("host.toml"))
+        let file = host_file(&base, &home);
+        let lock = if mac {
+            root
         } else {
-            files::child_dir(&root, "bridge", false)?;
-            (
-                files::child_dir(&root, "nats", false)?,
-                base.join("bridge/host.toml"),
-            )
+            files::child_dir(&root, &base.join("bridge"), false)?;
+            files::child_dir(&root, &base.join("nats"), false)?
         };
         let lock = lock_as(lock).context("installation in progress")?;
         let previous = managed.read(&file)?;
         verify_host(&managed, &base, &home, previous.as_deref())?;
-        let tables: toml::Table = toml::from_str(previous.as_deref().unwrap_or_default())
-            .map_err(|e| anyhow::anyhow!("invalid host file: {}", e.message()))?;
+        let text = previous.as_deref().unwrap_or_default();
+        let tables: toml::Table = parsed(text, "invalid host file", &file)?;
         if let Some(settings) = tables.get("install") {
             role.holds(&settings.clone().try_into()?)?;
         }
@@ -978,13 +981,9 @@ impl Host {
     }
 
     pub fn settings(&self) -> Result<Settings> {
-        let settings: Settings = self
-            .tables
-            .get("install")
-            .context("stage the host first")?
-            .clone()
-            .try_into()
-            .map_err(|e| anyhow::anyhow!("invalid install settings: {}", e.message()))?;
+        let record = self.tables.get("install");
+        let record = record.context("stage the host first")?.clone();
+        let settings: Settings = typed(record, "invalid install settings in", &self.file)?;
         ensure!(
             settings.user == (self.user)()? && is_host(&settings.host),
             "wrong service login"
@@ -1181,13 +1180,16 @@ impl Host {
     pub fn credential(&self, role: &str, identity: &str) -> Result<Credential> {
         let dir = self.credentials();
         self.managed.dir(&dir)?;
-        let data = files::read_at(
-            &files::directory(&dir, false)?,
-            &format!("{role}.cred"),
-            16384,
-        )?;
-        let c = crate::hub::credential(std::str::from_utf8(&data)?, "invalid credential")?;
-        ensure!(c.identity == identity, "wrong credential");
+        let at = dir.join(format!("{role}.cred"));
+        let data = files::read_at(&files::directory(&dir, false)?, &at, 16384)?;
+        let text = std::str::from_utf8(&data);
+        let text = text.with_context(|| format!("{} is not UTF-8", at.display()))?;
+        let c = crate::hub::credential(text, "invalid credential", &at)?;
+        ensure!(
+            c.identity == identity,
+            "wrong credential {}: it is not of {identity}",
+            at.display()
+        );
         Ok(c)
     }
 
@@ -1284,7 +1286,8 @@ impl Host {
             read("generation")? == name && crate::hub::endpoint(&conf)? == s.endpoint,
             "pending or foreign hub generation"
         );
-        let admin = crate::hub::credential(&read("admin.cred")?, "invalid administrator")?;
+        let admin = root.join("admin.cred");
+        let admin = crate::hub::credential(&read("admin.cred")?, "invalid administrator", &admin)?;
         ensure!(admin.identity == "admin", "wrong admin");
         let layout = &crate::rights::in_force(&self.managed, &root, &admin.public_key(), layout)?;
         let hosts: Vec<_> = conf
@@ -1476,7 +1479,7 @@ impl Host {
             crate::doctor::landing(&policy, &self.home, &self.root)?;
             settings.landing = Some(policy);
         }
-        let new = s.configure(self.role, &mut settings, &self.tables)?;
+        let new = s.configure(self.role, &mut settings, (&self.tables, &self.file))?;
         if let Some(load) = new.load {
             self.tables.insert("load".into(), load);
         }
@@ -1915,7 +1918,7 @@ mod tests {
     #[test]
     fn a_refused_program_is_named_with_what_is_wrong() {
         use crate::refusal::tests::{chmod, file, place, why};
-        let (_dir, root, _) = place();
+        let (_dir, root, uid) = place();
         let path = root.join("program");
         let at = path.display();
         let gone = why(installed_program(&path));
@@ -1935,11 +1938,120 @@ mod tests {
             why(installed_program(&path)),
             format!("unsafe installed program {at}: its mode is 0755, not 0700")
         );
+        // All at once.
+        chmod(&path, 0o722);
+        std::fs::hard_link(&path, root.join("second")).unwrap();
+        assert_eq!(
+            why(image_of(&path, None, uid + 1)),
+            format!(
+                "unsafe installed program {at}: UID {uid} owns it, not {}, and its mode is 0722, \
+                 not 0700, and it has 2 hard links, not 1",
+                uid + 1
+            )
+        );
+        assert_eq!(
+            why(image(&path, Some(0))),
+            format!(
+                "unsafe program {at}: its mode 0722 lets others write it, and it is larger than 0 \
+                 MiB (limits.program_mib)"
+            )
+        );
+        std::fs::remove_file(root.join("second")).unwrap();
         chmod(&path, 0o700);
         installed_program(&path).unwrap();
         assert_eq!(
             why(image(Path::new("bin/program"), Some(1))),
             "absolute path required: bin/program"
+        );
+    }
+
+    /// The cause is there, and the text of the file is not.
+    #[test]
+    fn a_malformed_file_of_a_host_is_named_with_the_cause() {
+        use crate::{
+            client::mac::home::{Home, SEAT_DIRS, put},
+            refusal::tests::why,
+        };
+        let says = |said: String, start: &str| {
+            let cause = said.strip_prefix(start).unwrap_or_else(|| panic!("{said}"));
+            assert!(!cause.is_empty() && !said.contains("s3cret"), "{said}");
+        };
+        let home = Home::new(SEAT_DIRS).unwrap();
+        let file = home.path.join("host.toml");
+        let journal = home.path.join(".host-generation");
+        let write = |text: &str| {
+            put(&file, text, 0o600).unwrap();
+            put(&journal, &host_digest(Some(text)), 0o600).unwrap();
+        };
+        let at = file.display();
+        write("key = s3cret\n");
+        says(why(home.open()), &format!("invalid host file {at}: "));
+        write("[install]\nhost = ['s3cret']\n");
+        says(
+            why(home.open()),
+            &format!("invalid install record in {at}: "),
+        );
+        fs::remove_file(&file).unwrap();
+        fs::remove_file(&journal).unwrap();
+
+        let mut host = home.open().unwrap();
+        let wrong = toml::Value::Table(toml::from_str("host = ['s3cret']").unwrap());
+        host.tables.insert("install".into(), wrong);
+        says(
+            why(host.settings()),
+            &format!("invalid install settings in {at}: "),
+        );
+
+        // So is a stage that keeps a [load] of this file.
+        let stage = "host='one'\nmachine='box'\nuser='svc'\nendpoint='nats://h:1'\n";
+        let stage = format!("{stage}[bridge.tuning]\nload_volumes = 1\n");
+        let stage: Stage = toml::from_str(&stage).unwrap();
+        let tables = toml::from_str("[load]\nvolumes = 's3cret'").unwrap();
+        let kept = stage.configure(Role::Seat, &mut Settings::default(), (&tables, &file));
+        let said = why(kept);
+        assert!(
+            said.starts_with(&format!("invalid [load] in {at}: ")),
+            "{said}"
+        );
+
+        let key = host.credentials().join("builder.cred");
+        let read = || why(host.credential("builder", "builder"));
+        let at = key.display();
+        put(&key, "seed = s3cret\n", 0o600).unwrap();
+        says(read(), &format!("invalid credential {at}: "));
+        let other = Credential::generate("tester").unwrap();
+        put(&key, &other.render(), 0o600).unwrap();
+        assert_eq!(
+            read(),
+            format!("wrong credential {at}: it is not of builder")
+        );
+        put(&key, "s3cret", 0o640).unwrap();
+        assert_eq!(
+            read(),
+            format!("unsafe private file {at}: its mode is 0640, not 0600")
+        );
+    }
+
+    #[test]
+    fn a_service_home_is_refused_with_the_check_that_failed() {
+        use crate::refusal::tests::{place, why};
+        let (_dir, root, _) = place();
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&root, &link).unwrap();
+        assert_eq!(
+            why(Host::open_at(link.clone(), true)),
+            format!(
+                "invalid service home {}: its real path is {}",
+                link.display(),
+                root.display()
+            )
+        );
+        let gone = root.join("gone");
+        let said = why(Host::open_at(gone.clone(), true));
+        assert!(
+            said.starts_with(&format!("invalid service home {}: ", gone.display()))
+                && said.contains("os error 2"),
+            "{said}"
         );
     }
 

@@ -1,7 +1,7 @@
 // Keep the directories checked at preflight open. Walk from the service home
 // without following links and reject a different directory on subsequent use.
 use crate::refusal::Found;
-use anyhow::{Context as _, Result, bail, ensure};
+use anyhow::{Context as _, Result, ensure};
 use hgl_ai_kit::hub::new_id;
 use rustix::{
     fs::{
@@ -159,18 +159,10 @@ impl Managed {
         Ok(())
     }
 
-    /// How the owner, the mode or the links differ from those of what is made here.
+    /// How the owner, the mode and the links differ from those of what is made here.
     pub fn unlike(&self, m: &Metadata, wanted: u32) -> Option<String> {
-        let mode = m.mode() & 0o777;
-        if m.uid() != self.uid {
-            Some(format!("UID {} owns it, not {}", m.uid(), self.uid))
-        } else if mode != wanted {
-            Some(format!("its mode is {mode:04o}, not {wanted:04o}"))
-        } else if m.is_file() && m.nlink() != 1 {
-            Some("it has another hard link".into())
-        } else {
-            None
-        }
+        let found = Found::new(m).owner(self.uid).mode(wanted);
+        found.one_link().wrong()
     }
 
     pub fn read(&self, path: &Path) -> Result<Option<String>> {
@@ -181,14 +173,8 @@ impl Managed {
             Err(e) => return Err(e).with_context(|| format!("cannot open {}", path.display())),
         };
         let m = file.metadata()?;
-        let wrong = if m.is_file() {
-            self.unlike(&m, 0o600)
-        } else {
-            Some("it is no plain file".into())
-        };
-        if let Some(wrong) = wrong {
-            bail!("unsafe managed file {}: {wrong}", path.display());
-        }
+        let found = Found::new(&m).file().owner(self.uid).mode(0o600);
+        found.one_link().accept("unsafe managed file", path)?;
         let at = path.display();
         let bytes = crate::files::read_bounded(file, READ_LIMIT as u64);
         let bytes = bytes.with_context(|| format!("cannot read {at}"))?;
@@ -266,19 +252,20 @@ impl Managed {
 
     pub fn check_store(&self, root: &Path) -> Result<()> {
         let parent = self.dir(root)?;
+        let at = &root.join("store");
         let dir = match openat(&parent, "store", DIRECTORY, Mode::empty()) {
             Ok(fd) => File::from(fd),
             Err(Errno::NOENT) => return Ok(()),
-            Err(e) => return Err(e).with_context(|| no_folder(&root.join("store"))),
+            Err(e) => return Err(e).with_context(|| no_folder(at)),
         };
-        self.check(&root.join("store"), &dir)?;
-        check_tree(
-            &dir,
-            self.uid,
-            parent.metadata()?.dev(),
-            Path::new(""),
-            Access::WRITE_OK,
-        )
+        self.check(at, &dir)?;
+        let tree = Tree {
+            at,
+            uid: self.uid,
+            device: parent.metadata()?.dev(),
+            access: Access::WRITE_OK,
+        };
+        tree.check(&dir, Path::new(""))
     }
 }
 
@@ -308,71 +295,70 @@ fn requires_directory(path: &Path) -> bool {
 
 // Cold images may be mounted read-only. Keep the same ownership,
 // device, type and traversal requirements as the active store.
-pub(crate) fn check_snapshot(dir: &File) -> Result<()> {
-    check_tree(
-        dir,
-        unsafe { libc::geteuid() },
-        dir.metadata()?.dev(),
-        Path::new(""),
-        Access::READ_OK,
-    )
+pub(crate) fn check_snapshot(dir: &File, at: &Path) -> Result<()> {
+    let tree = Tree {
+        at,
+        uid: unsafe { libc::geteuid() },
+        device: dir.metadata()?.dev(),
+        access: Access::READ_OK,
+    };
+    tree.check(dir, Path::new(""))
 }
 
-fn check_tree(dir: &File, uid: u32, device: u64, relative: &Path, access: Access) -> Result<()> {
-    let m = dir.metadata()?;
-    let at = crate::files::place(dir);
-    let all = m.mode() & 0o700 == 0o700;
-    Found::new(&m)
-        .also(relative.components().count() < 64, "it is too deep")
-        .owner(uid)
-        .device(device)
-        .closed()
-        .also(all, "its owner cannot read, write and enter it")
-        .accept("unsafe store directory", &at)?;
-    accessat(dir, ".", access | Access::EXEC_OK, AtFlags::EACCESS)
-        .with_context(|| format!("this login cannot use {}", at.display()))?;
-    let device_id = rustix::fs::fstat(dir)?.st_dev;
-    for entry in Dir::read_from(dir)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        if matches!(name.to_bytes(), b"." | b"..") {
-            continue;
+/// A store at the path `at`, and what each folder and file in it must meet.
+struct Tree<'a> {
+    at: &'a Path,
+    uid: u32,
+    device: u64,
+    access: Access,
+}
+
+impl Tree<'_> {
+    /// The folder `dir` of the store, which is `relative` to it, and all below.
+    fn check(&self, dir: &File, relative: &Path) -> Result<()> {
+        let m = dir.metadata()?;
+        // No slash at the end of the store's own path.
+        let at: PathBuf = self.at.join(relative).components().collect();
+        let all = m.mode() & 0o700 == 0o700;
+        Found::new(&m)
+            .also(relative.components().count() < 64, "it is too deep")
+            .owner(self.uid)
+            .device(self.device)
+            .closed()
+            .also(all, "its owner cannot read, write and enter it")
+            .accept("unsafe store directory", &at)?;
+        accessat(dir, ".", self.access | Access::EXEC_OK, AtFlags::EACCESS)
+            .with_context(|| format!("this login cannot use {}", at.display()))?;
+        let entries = Dir::read_from(dir);
+        for entry in entries.with_context(|| format!("cannot list {}", at.display()))? {
+            let entry = entry.with_context(|| format!("cannot list {}", at.display()))?;
+            let name = entry.file_name();
+            if matches!(name.to_bytes(), b"." | b"..") {
+                continue;
+            }
+            let below = Path::new(std::ffi::OsStr::from_bytes(name.to_bytes()));
+            let (path, at) = (relative.join(below), at.join(below));
+            let stat = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW);
+            let stat = stat.with_context(|| format!("cannot look at {}", at.display()))?;
+            let kind = FileType::from_raw_mode(stat.st_mode);
+            let (folder, file) = (kind == FileType::Directory, kind == FileType::RegularFile);
+            let placed = !file || !requires_directory(&path);
+            Found::of(&stat)
+                .also(folder || file, "it is no plain file or folder")
+                .also(placed, "it is a file in place of a JetStream directory")
+                .owner(self.uid)
+                .device(self.device)
+                .closed()
+                .one_link()
+                .accept("unsafe store entry", &at)?;
+            if folder {
+                let child = openat(dir, name, DIRECTORY, Mode::empty());
+                let child = File::from(child.with_context(|| no_folder(&at))?);
+                self.check(&child, &path)?;
+            }
         }
-        let stat = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
-        let path = relative.join(std::ffi::OsStr::from_bytes(name.to_bytes()));
-        let entry = at.join(std::ffi::OsStr::from_bytes(name.to_bytes()));
-        let (entry, owner) = (entry.display(), stat.st_uid);
-        ensure!(
-            owner == uid,
-            "foreign store entry {entry}: UID {owner} owns it, not {uid}"
-        );
-        ensure!(
-            stat.st_dev == device_id,
-            "foreign store entry {entry}: it is on another file system"
-        );
-        ensure!(
-            stat.st_mode & 0o022 == 0,
-            "foreign store entry {entry}: its mode {:04o} lets others write it",
-            stat.st_mode & 0o7777
-        );
-        match FileType::from_raw_mode(stat.st_mode) {
-            FileType::Directory => {
-                let child = File::from(openat(dir, name, DIRECTORY, Mode::empty())?);
-                check_tree(&child, uid, device, &path, access)?;
-            }
-            FileType::RegularFile if stat.st_nlink == 1 => {
-                ensure!(
-                    !requires_directory(&path),
-                    "file in place of JetStream directory: {entry}"
-                );
-            }
-            FileType::RegularFile => {
-                bail!("redirected store entry {entry}: it has another hard link")
-            }
-            _ => bail!("redirected or special store entry {entry}: it is no plain file or folder"),
-        }
+        Ok(())
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -406,6 +392,16 @@ mod tests {
             why(managed.read(&path)),
             format!("unsafe managed file {file_at}: its mode is 0644, not 0600")
         );
+        // All at once.
+        fs::hard_link(&path, home.join("second")).unwrap();
+        assert_eq!(
+            why(managed.read(&path)),
+            format!(
+                "unsafe managed file {file_at}: its mode is 0644, not 0600, and it has 2 hard \
+                 links, not 1"
+            )
+        );
+        fs::remove_file(home.join("second")).unwrap();
         chmod(&path, 0o600);
         assert_eq!(
             why(managed.write(&path, "new", Some("other"))),
@@ -417,6 +413,14 @@ mod tests {
             said.starts_with(&format!("{file_at} is not UTF-8: ")),
             "{said}"
         );
+        // A failed open of a secret, as the command prints it.
+        let link = sub.join("link");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        let e = crate::client::secret(&home, &link).unwrap_err();
+        for said in [crate::failure(&e, false), crate::failure(&e, true)] {
+            let at = format!("cannot open {}: ", link.display());
+            assert!(said.contains(&at) && said.contains("os error"), "{said}");
+        }
         for said in [why(managed.dir(&path)), why(managed.optional_dir(&path))] {
             assert!(
                 said.starts_with(&format!("cannot open the folder {file_at}: "))
@@ -442,19 +446,28 @@ mod tests {
         file(&path, "", 0o620);
         assert_eq!(
             check(),
-            format!("foreign store entry {at}: its mode 0620 lets others write it")
+            format!("unsafe store entry {at}: its mode 0620 lets others write it")
         );
-        chmod(&path, 0o600);
+        // All at once.
         fs::hard_link(&path, home.join("second")).unwrap();
         assert_eq!(
             check(),
-            format!("redirected store entry {at}: it has another hard link")
+            format!(
+                "unsafe store entry {at}: its mode 0620 lets others write it, and it has 2 hard \
+                 links, not 1"
+            )
+        );
+        chmod(&path, 0o600);
+        assert_eq!(
+            check(),
+            format!("unsafe store entry {at}: it has 2 hard links, not 1")
         );
         fs::remove_file(&path).unwrap();
         std::os::unix::fs::symlink(&home, &path).unwrap();
-        // The mode of a link is 0777 on Linux, which is refused first.
+        // The mode of a link is 0777 on Linux, which is refused too.
         let said = check();
-        assert!(said.contains(&format!("store entry {at}: it")), "{said}");
+        let wanted = format!("unsafe store entry {at}: it is no plain file or folder");
+        assert!(said.starts_with(&wanted), "{said}");
         fs::remove_file(&path).unwrap();
         fs::create_dir(&path).unwrap();
         chmod(&path, 0o500);
@@ -463,15 +476,15 @@ mod tests {
             format!("unsafe store directory {at}: its owner cannot read, write and enter it")
         );
         chmod(&path, 0o700);
-        let other = check_tree(
-            &File::open(&store).unwrap(),
-            uid + 1,
-            0,
-            Path::new(""),
-            Access::READ_OK,
-        );
+        let open = File::open(&store).unwrap();
+        let tree = Tree {
+            at: &store,
+            uid: uid + 1,
+            device: 0,
+            access: Access::READ_OK,
+        };
         assert_eq!(
-            why(other),
+            why(tree.check(&open, Path::new(""))),
             format!(
                 "unsafe store directory {}: UID {uid} owns it, not {}, and it is on another \
                  file system",
@@ -484,9 +497,16 @@ mod tests {
         assert_eq!(
             check(),
             format!(
-                "file in place of JetStream directory: {}",
+                "unsafe store entry {}: it is a file in place of a JetStream directory",
                 streams.display()
             )
+        );
+        // The path is the caller's own.
+        let given = why(check_snapshot(&open, Path::new("/given/store")));
+        assert_eq!(
+            given,
+            "unsafe store entry /given/store/jetstream: it is a file in place of a JetStream \
+             directory"
         );
     }
 }

@@ -5,22 +5,7 @@ use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
-
-/// Where an open file or folder is, for a message alone.
-pub(super) fn place(file: &File) -> PathBuf {
-    #[cfg(target_os = "macos")]
-    let path = rustix::fs::getpath(file).ok().map(|path| {
-        use std::os::unix::ffi::OsStringExt;
-        std::ffi::OsString::from_vec(path.into_bytes()).into()
-    });
-    #[cfg(not(target_os = "macos"))]
-    let path = {
-        use std::os::fd::AsRawFd;
-        fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()
-    };
-    path.unwrap_or_else(|| "(a path that the system does not tell)".into())
-}
+use std::path::Path;
 
 fn private(dir: &File, path: &Path) -> Result<()> {
     let m = dir.metadata();
@@ -63,13 +48,13 @@ pub(super) fn read_bounded(file: File, limit: u64) -> std::io::Result<Option<Vec
     Ok((bytes.len() as u64 <= limit).then_some(bytes))
 }
 
-pub(super) fn read_private(file: File, limit: u64) -> Result<Vec<u8>> {
-    let at = place(&file);
+/// What the private file `file` holds. `at` is its path, for a message alone.
+pub(super) fn read_private(file: File, at: &Path, limit: u64) -> Result<Vec<u8>> {
     let m = file.metadata();
     let m = m.with_context(|| format!("cannot inspect {}", at.display()))?;
     let found = Found::new(&m).file().owner(unsafe { libc::geteuid() });
     let found = found.one_link().mode(0o600).at_most(limit);
-    found.accept("unsafe private file", &at)?;
+    found.accept("unsafe private file", at)?;
     let bytes = read_bounded(file, limit);
     let bytes = bytes.with_context(|| format!("cannot read {}", at.display()))?;
     let bytes = bytes.with_context(|| {
@@ -84,8 +69,9 @@ pub(super) fn read_private(file: File, limit: u64) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub(super) fn child_dir(parent: &File, name: &str, create: bool) -> Result<File> {
-    let at = place(parent).join(name);
+/// The private folder at the path `at`, as the entry of its last name in the open `parent`.
+pub(super) fn child_dir(parent: &File, at: &Path, create: bool) -> Result<File> {
+    let name = name_of(at)?;
     if create {
         match mkdirat(parent, name, Mode::RWXU) {
             Ok(()) | Err(rustix::io::Errno::EXIST) => (),
@@ -104,15 +90,20 @@ pub(super) fn child_dir(parent: &File, name: &str, create: bool) -> Result<File>
         )
         .with_context(|| format!("cannot open the private folder {}", at.display()))?,
     );
-    private(&dir, &at)?;
+    private(&dir, at)?;
     Ok(dir)
 }
 
-pub(super) fn read_at(parent: &File, name: &str, limit: u64) -> Result<Vec<u8>> {
-    let file = open_at(parent, name.as_ref());
-    let file =
-        file.with_context(|| format!("cannot open {}", place(parent).join(name).display()))?;
-    read_private(file, limit)
+/// The private file at the path `at`, as the entry of its last name in the open `parent`.
+pub(super) fn read_at(parent: &File, at: &Path, limit: u64) -> Result<Vec<u8>> {
+    let file = open_at(parent, name_of(at)?);
+    let file = file.with_context(|| format!("cannot open {}", at.display()))?;
+    read_private(file, at, limit)
+}
+
+fn name_of(at: &Path) -> Result<&OsStr> {
+    at.file_name()
+        .with_context(|| format!("no name in {}", at.display()))
 }
 
 // Closing the last local descriptor is insufficient if a simultaneous
@@ -146,26 +137,25 @@ impl Drop for DirectoryLock {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::refusal::tests::{chmod, file, place as scratch, why};
+    use crate::refusal::tests::{chmod, file, place, why};
 
     #[test]
     fn a_folder_or_file_that_is_not_private_is_refused_by_its_path() {
-        let (_dir, root, _) = scratch();
-        assert_eq!(place(&File::open(&root).unwrap()), root);
+        let (_dir, root, _) = place();
         let open = directory(&root, false).unwrap();
         let sub = root.join("sub");
-        child_dir(&open, "sub", true).unwrap();
+        child_dir(&open, &sub, true).unwrap();
         chmod(&sub, 0o750);
         let said = format!(
             "unsafe private folder {}: its mode is 0750, not 0700",
             sub.display()
         );
         assert_eq!(why(directory(&sub, true)), said);
-        assert_eq!(why(child_dir(&open, "sub", true)), said);
+        assert_eq!(why(child_dir(&open, &sub, true)), said);
 
         let path = root.join("key");
         file(&path, "s3cret", 0o640);
-        let read = |limit| why(read_at(&open, "key", limit));
+        let read = |limit| why(read_at(&open, &path, limit));
         let at = format!("unsafe private file {}: ", path.display());
         assert_eq!(
             read(3),
@@ -174,21 +164,42 @@ mod tests {
         file(&path, "", 0o600);
         assert_eq!(read(3), format!("{at}it is empty"));
 
+        // The path is the caller's own, so a system that tells none of an open file is no loss.
+        let given = Path::new("/given");
+        file(&path, "s3cret", 0o640);
+        for said in [
+            why(read_at(&open, &given.join("key"), 9)),
+            why(read_private(
+                File::open(&path).unwrap(),
+                &given.join("key"),
+                9,
+            )),
+        ] {
+            assert_eq!(
+                said,
+                "unsafe private file /given/key: its mode is 0640, not 0600"
+            );
+        }
+        assert_eq!(
+            why(child_dir(&open, &given.join("sub"), false)),
+            "unsafe private folder /given/sub: its mode is 0750, not 0700"
+        );
+
         // What the system said stays.
         let none = root.join("none/below");
         for (said, at, cause) in [
             (
-                why(read_at(&open, "none", 3)),
+                why(read_at(&open, &root.join("none"), 3)),
                 root.join("none"),
                 "os error 2",
             ),
             (
-                why(child_dir(&open, "none", false)),
+                why(child_dir(&open, &root.join("none"), false)),
                 root.join("none"),
                 "os error 2",
             ),
             (
-                why(child_dir(&open, "key", false)),
+                why(child_dir(&open, &path, false)),
                 path.clone(),
                 "os error 20",
             ),

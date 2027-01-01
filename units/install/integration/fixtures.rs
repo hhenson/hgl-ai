@@ -517,7 +517,10 @@ fn store_files_cannot_replace_jetstream_directories() -> Result<()> {
         let at = path.canonicalize()?;
         assert_eq!(
             error.to_string(),
-            format!("file in place of JetStream directory: {}", at.display())
+            format!(
+                "unsafe store entry {}: it is a file in place of a JetStream directory",
+                at.display()
+            )
         );
         assert_eq!(fs::read_to_string(&path)?, "preserve");
         fs::remove_file(&path)?;

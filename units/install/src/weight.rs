@@ -247,7 +247,7 @@ pub mod tests {
         let outside = dir.path().join("outside.conf");
         fs::hard_link(&file, &outside).unwrap();
         let err = drop_ins(&unit).unwrap_err();
-        assert!(format!("{err:#}").contains("another hard link"));
+        assert!(format!("{err:#}").contains("it has 2 hard links"));
         fs::remove_file(&outside).unwrap();
         put(&outside, WEIGHT);
         symlink(&outside, &second).unwrap();

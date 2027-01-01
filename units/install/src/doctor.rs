@@ -230,6 +230,18 @@ fn shared_policy(host: &Host, s: &Settings) -> Result<()> {
     readers_agree(host, s, policy)
 }
 
+/// Doctor's row of the archive of manifests.
+pub(crate) fn manifests_row(found: Result<()>) -> Check {
+    match found {
+        Ok(()) => Check::ok("deploy manifests", "archive matches reviewed digests"),
+        Err(e) => Check::fail(
+            "deploy manifests",
+            format!("{e:#}"),
+            "stage the reviewed manifests, see step 4 of the install guide",
+        ),
+    }
+}
+
 /// Doctor's row of the landing policy, where a reader of it is staged.
 pub fn policy_row(host: &Host, s: &Settings) -> Option<Check> {
     let staged = |role: &&str| s.program.contains_key(*role);
@@ -933,14 +945,7 @@ pub async fn run(host: &Host) -> Result<(Vec<Check>, bool)> {
         || s.program.contains_key("deploy-agent")
         || host.has_archive(&s)
     {
-        checks.push(match host.check_manifests(&s) {
-            Ok(()) => Check::ok("deploy manifests", "archive matches reviewed digests"),
-            Err(e) => Check::fail(
-                "deploy manifests",
-                e.to_string(),
-                "stage the reviewed manifests, see step 4 of the install guide",
-            ),
-        });
+        checks.push(manifests_row(host.check_manifests(&s)));
     }
     checks.extend(crate::isolation::worker_checks(host, &s));
     checks.extend(crate::tools::checks(&system, host, &s));

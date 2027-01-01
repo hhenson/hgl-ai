@@ -129,7 +129,7 @@ fn bindings(
         let found = Found::new(&m).file().owner(dir.metadata()?.uid());
         let found = found.mode(0o600).one_link();
         found.accept("unsafe login credential", &key)?;
-        files::child_dir(&dir, "sessions", true)?;
+        files::child_dir(&dir, &login.join("sessions"), true)?;
         login.join("sessions")
     } else {
         root.to_owned()
@@ -198,7 +198,7 @@ fn role_check(host: &Host, s: &Settings, profile: &str, account: Option<&str>) -
     );
     let groups: Value = serde_json::from_slice(&files::read_at(
         &files::directory(&binding, false)?,
-        "groups",
+        &binding.join("groups"),
         1 << 20,
     )?)?;
     ensure!(
@@ -299,17 +299,50 @@ pub fn worker_checks(host: &Host, s: &Settings) -> Vec<Check> {
         .filter(|unit| s.program.contains_key(*unit))
         .map(|unit| {
             let name = format!("{unit} confinement");
-            if worker_check(host, s, unit).is_ok() {
-                Check::ok(name, "step can use commands but cannot open service files")
-            } else {
-                Check::fail(
+            match worker_check(host, s, unit) {
+                Ok(()) => Check::ok(name, "step can use commands but cannot open service files"),
+                Err(e) => Check::fail(
                     name,
-                    "step confinement unverified",
+                    format!("step confinement unverified: {e:#}"),
                     "check cap, command tree and private service paths",
-                )
+                ),
             }
         })
         .collect()
+}
+
+fn places_row(account: &str, probe: Result<()>) -> Check {
+    let name = format!("{account} shared places");
+    match probe {
+        Ok(()) => Check::ok(name, "shared task write verified"),
+        Err(e) => Check::fail(
+            name,
+            format!("task places unavailable: {e:#}"),
+            "check the further-user setup",
+        ),
+    }
+}
+
+/// What a role can reach, with the login of `account` if one is given.
+fn role_row(host: &Host, s: &Settings, profile: &str, account: Option<&str>) -> Check {
+    let found = role_check(host, s, profile, account);
+    match (account, found) {
+        (None, Ok(())) => Check::ok(profile, "confinement verified on disposable files"),
+        (None, Err(e)) => Check::fail(
+            profile,
+            format!("confinement unverified: {e:#}"),
+            "check cap, host file, scratch, binding and checkout grants",
+        ),
+        (Some(account), Ok(())) => Check::ok(
+            format!("{profile} {account}"),
+            "selected credential grant and session isolation",
+        ),
+        (Some(account), Err(e)) => Check::fail(
+            format!("{profile} {account}"),
+            format!("session isolation unverified: {e:#}"),
+            "verify the selected login and cap grants before admission",
+        ),
+    }
 }
 
 /// `s` has the logins of the host file. Those with a file of their own count too.
@@ -351,55 +384,28 @@ pub fn checks(host: &Host, s: &Settings) -> Vec<Check> {
             Ok(()) => Check::ok(name, "current login allowance"),
             Err(e) => Check::fail(
                 name,
-                e.to_string(),
+                format!("{e:#}"),
                 "check the login and adaptor as its user",
             ),
         });
         if login.user != s.user {
-            let name = format!("{account} shared places");
             let probe = crate::login::adaptor(host, s, &login.user, &login.runtime)
                 .and_then(|cmd| crate::places::check(host, &cmd));
-            out.push(if probe.is_ok() {
-                Check::ok(name, "shared task write verified")
-            } else {
-                Check::fail(
-                    name,
-                    "task places unavailable",
-                    "check the further-user setup",
-                )
-            });
+            out.push(places_row(account, probe));
         }
     }
     for profile in ["implementor", "reviewer"] {
-        if role_check(host, s, profile, None).is_err() {
-            out.push(Check::fail(
-                profile,
-                "confinement unverified",
-                "check cap, host file, scratch, binding and checkout grants",
-            ));
-        } else {
-            out.push(Check::ok(
-                profile,
-                "confinement verified on disposable files",
-            ));
-        }
+        out.push(role_row(host, s, profile, None));
         for (account, login) in &s.logins {
-            let name = format!("{profile} {account}");
             out.push(
                 if login.user != s.user || login.runtime != "claude" || !login.login_dir {
                     Check::fail(
-                        name,
+                        format!("{profile} {account}"),
                         "unsupported confined login profile",
                         "verify binding and allowance through bridge before admission (#2684)",
                     )
-                } else if role_check(host, s, profile, Some(account)).is_ok() {
-                    Check::ok(name, "selected credential grant and session isolation")
                 } else {
-                    Check::fail(
-                        name,
-                        "session isolation unverified",
-                        "verify the selected login and cap grants before admission",
-                    )
+                    role_row(host, s, profile, Some(account))
                 },
             );
         }
@@ -417,6 +423,7 @@ pub fn checks(host: &Host, s: &Settings) -> Vec<Check> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hgl_ai_kit::Level;
 
     #[test]
     fn a_refused_login_is_named_with_what_is_wrong() {
@@ -433,6 +440,88 @@ mod tests {
                 key.display()
             )
         );
+    }
+
+    /// Each is refused before a program starts.
+    #[test]
+    fn the_row_of_doctor_says_which_file_is_refused() {
+        use crate::{
+            client::{
+                digest,
+                mac::home::{BUILD_DIRS, Home, SEAT_DIRS, put},
+            },
+            refusal::tests::why,
+        };
+        let cap = |home: &Home| {
+            put(&home.path.join("bin/cap"), "cap", 0o700).unwrap();
+            let mut s = Settings::default();
+            s.host = "one".into();
+            s.program.insert("cap".into(), digest(b"cap"));
+            s
+        };
+        let home = Home::new(&format!("{SEAT_DIRS} logins/one")).unwrap();
+        let key = home.path.join("logins/one/.credentials.json");
+        put(&key, "s3cret", 0o644).unwrap();
+        let s = cap(&home);
+        let host = home.open().unwrap();
+        let row = role_row(&host, &s, "reviewer", Some("one"));
+        assert_eq!(
+            (row.level, &*row.detail),
+            (
+                Level::Fail,
+                &*format!(
+                    "session isolation unverified: unsafe login credential {}: its mode is 0644, \
+                     not 0600",
+                    key.display()
+                )
+            )
+        );
+        let key = host.credentials().join("bridge.one.cred");
+        put(&key, "s3cret", 0o640).unwrap();
+        let row = role_row(&host, &s, "reviewer", None);
+        assert_eq!(
+            row.detail,
+            format!(
+                "confinement unverified: unsafe private file {}: its mode is 0640, not 0600",
+                key.display()
+            )
+        );
+
+        let home = Home::new(BUILD_DIRS).unwrap();
+        let mut s = cap(&home);
+        s.program.insert("builder".into(), String::new());
+        let host = home.open().unwrap();
+        let row = || {
+            let rows = worker_checks(&host, &s);
+            assert!(rows.len() == 1 && rows[0].level == Level::Fail);
+            rows[0].detail.clone()
+        };
+        files::directory(&home.path.join("services"), true).unwrap();
+        files::directory(&home.path.join("build"), true).unwrap();
+        let config = home.path.join("services/builder.toml");
+        put(&config, "", 0o644).unwrap();
+        assert_eq!(
+            row(),
+            format!(
+                "step confinement unverified: unsafe managed file {}: its mode is 0644, not 0600",
+                config.display()
+            )
+        );
+        put(&config, "", 0o600).unwrap();
+        let key = host.credentials().join("builder.one.cred");
+        put(&key, "s3cret\n", 0o600).unwrap();
+        let said = row();
+        let at = format!(
+            "step confinement unverified: invalid credential {}: ",
+            key.display()
+        );
+        assert!(said.starts_with(&at) && !said.contains("s3cret"), "{said}");
+
+        let refused = crate::refusal::look(&home.path.join("none")).map(drop);
+        let cause = why(crate::refusal::look(&home.path.join("none")));
+        let row = places_row("one", refused);
+        assert_eq!(row.detail, format!("task places unavailable: {cause}"));
+        assert!(cause.contains("os error 2"));
     }
 
     #[test]

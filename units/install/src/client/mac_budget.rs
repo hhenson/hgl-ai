@@ -197,10 +197,10 @@ pub(super) fn read_stage(stage: &Path) -> Result<(Stage, String)> {
     let file = File::options()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(stage)?;
-    let bytes = files::read_private(file, 65536)?;
-    let stage: Stage = toml::from_str(std::str::from_utf8(&bytes)?)
-        .map_err(|_| anyhow::anyhow!("invalid stage"))?;
+        .open(stage)
+        .with_context(|| format!("cannot open {}", stage.display()))?;
+    let bytes = files::read_private(file, stage, 65536)?;
+    let stage = crate::refusal::parsed(std::str::from_utf8(&bytes)?, "invalid stage", stage)?;
     Ok((stage, digest(&bytes)))
 }
 

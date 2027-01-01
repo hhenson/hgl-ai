@@ -2,7 +2,6 @@
 //! registry and work in task directories, without access to either home.
 use crate::{
     client::Host,
-    files,
     refusal::{Found, above},
     sys::{Cmd, System},
 };
@@ -60,7 +59,7 @@ fn inspect(path: &Path) -> Result<fs::Metadata> {
         .with_context(|| format!("cannot inspect task places: {}", path.display()))
 }
 
-fn of_mode(m: &fs::Metadata, gid: u32, mode: u32) -> Found<'_> {
+fn of_mode(m: &fs::Metadata, gid: u32, mode: u32) -> Found {
     let found = Found::new(m).folder().owner(unsafe { libc::geteuid() });
     found.group(gid).exactly(mode)
 }
@@ -110,11 +109,10 @@ const DIR: OFlags = OFlags::DIRECTORY
 
 // The other login controls entries below the probe. Pin the directory,
 // refuse links and special files, and never write to an existing file.
-pub(crate) fn check_source(dir: &File, gid: u32, content: &[u8]) -> Result<()> {
+pub(crate) fn check_source(dir: &File, at: &Path, gid: u32, content: &[u8]) -> Result<()> {
     let m = dir.metadata()?;
-    let at = files::place(dir);
     let found = Found::new(&m).group(gid).exactly(TASK_MODE);
-    found.accept("unshared directory", &at)?;
+    found.accept("unshared directory", at)?;
     let at = at.join("source");
     let file = openat(
         dir,
@@ -159,7 +157,7 @@ pub fn check(host: &Host, cmd: &Cmd) -> Result<()> {
             "further user cannot share task places"
         );
         let nested = File::from(openat(&dir, "nested", DIR, Mode::empty())?);
-        check_source(&nested, group()?, b"turn")
+        check_source(&nested, &path.join("nested"), group()?, b"turn")
     })();
     fs::remove_dir_all(path)?;
     result
@@ -173,7 +171,7 @@ pub fn probe(name: &str) -> Result<()> {
     );
     let path = Path::new(ROOT).join(".tasks").join(name);
     let dir = File::from(open(&path, DIR, Mode::empty())?);
-    check_source(&dir, group()?, b"bridge")?;
+    check_source(&dir, &path, group()?, b"bridge")?;
     mkdirat(&dir, "nested", Mode::RWXU | Mode::RWXG)?;
     let nested = openat(&dir, "nested", DIR, Mode::empty())?;
     let mut file = File::from(openat(
@@ -204,7 +202,14 @@ mod tests {
         );
         let source = root.join("source");
         file(&source, "text", 0o600);
-        let check = || why(check_source(&File::open(&root).unwrap(), gid, b"other"));
+        let check = || {
+            why(check_source(
+                &File::open(&root).unwrap(),
+                &root,
+                gid,
+                b"other",
+            ))
+        };
         assert_eq!(
             check(),
             format!("unshared directory {at}: its mode is 0700, not {TASK_MODE:04o}")

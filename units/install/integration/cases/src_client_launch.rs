@@ -130,13 +130,16 @@ pub(crate) mod fixtures {
             assert_eq!(home.join("private").metadata()?.mode() & 0o777, 0o600);
         }
         let nested = File::open(checkout.join("nested"))?;
-        crate::places::check_source(&File::open(&checkout)?, gid, b"bridgechanged")?;
-        crate::places::check_source(&nested, gid, b"turnresumed")?;
+        crate::places::check_source(&File::open(&checkout)?, &checkout, gid, b"bridgechanged")?;
+        crate::places::check_source(&nested, &checkout.join("nested"), gid, b"turnresumed")?;
         fs::set_permissions(
             checkout.join("nested/source"),
             fs::Permissions::from_mode(0o600),
         )?;
-        assert!(crate::places::check_source(&nested, gid, b"turnresumed").is_err());
+        assert!(
+            crate::places::check_source(&nested, &checkout.join("nested"), gid, b"turnresumed")
+                .is_err()
+        );
         Ok(())
     }
 

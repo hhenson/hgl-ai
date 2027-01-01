@@ -233,7 +233,7 @@ impl Owner<'_> {
     ) -> Result<()> {
         let root = Path::new(ROOT);
         let tmp = self.at(&root.join(format!("{NEW}{name}")));
-        if tmp.symlink_metadata().is_ok() {
+        if crate::refusal::seen(&tmp)?.is_some() {
             fs::remove_dir_all(&tmp)?;
         }
         let over = new.hands_over.unwrap_or(HANDS_OVER.contains(&name));

@@ -94,12 +94,12 @@ fn exactly(mode: u32, wanted: u32) -> bool {
 }
 
 /// [`files::directory`] and [`files::child_dir`] let the bits above 0777 pass.
-fn private(dir: &File) -> Result<()> {
+fn private(dir: &File, at: &Path) -> Result<()> {
     let mode = dir.metadata()?.mode();
     ensure!(
         exactly(mode, 0o700),
         "{} is not a private directory (0700, and no bit above it): its mode is {:04o}",
-        files::place(dir).display(),
+        at.display(),
         mode & 0o7777
     );
     Ok(())
@@ -214,7 +214,7 @@ impl Login {
             self.root.display()
         );
         for name in DIRS {
-            files::child_dir(&root, name, true)?;
+            files::child_dir(&root, &self.root.join(name), true)?;
         }
         drop(root);
         let host = self.open()?;
@@ -261,8 +261,11 @@ impl Login {
         let name = "single-user stack";
         let fix = "run install prepare --single-user. It changes no directory that is there: \
                    give one of yours the mode 0700";
-        let whole = |dir: Result<File>| dir.and_then(|dir| private(&dir).map(|()| dir));
-        let root = match whole(files::directory(&self.root, false)) {
+        let whole = |dir: Result<File>, at: &Path| {
+            let dir = dir?;
+            private(&dir, at).map(|()| dir)
+        };
+        let root = match whole(files::directory(&self.root, false), &self.root) {
             Ok(root) => root,
             Err(e) => {
                 let why = format!("{}: {e:#}", self.root.display());
@@ -270,7 +273,8 @@ impl Login {
             }
         };
         let bad = DIRS.iter().filter_map(|dir| {
-            let e = whole(files::child_dir(&root, dir, false)).err()?;
+            let at = self.root.join(dir);
+            let e = whole(files::child_dir(&root, &at, false), &at).err()?;
             Some(Check::fail(name, format!("{dir}: {e:#}"), fix))
         });
         let mut out: Vec<_> = bad.collect();
@@ -340,9 +344,10 @@ impl Login {
     /// `create` makes it.
     fn log(&self, app: &str, create: bool) -> Result<()> {
         let root = files::directory(&self.root, false)?;
-        let logs = files::child_dir(&root, "logs", false)?;
-        for (name, dir) in [("the stack", &root), ("logs", &logs)] {
-            private(dir).context(name)?;
+        let logs_at = self.root.join("logs");
+        let logs = files::child_dir(&root, &logs_at, false)?;
+        for (name, dir, at) in [("the stack", &root, &self.root), ("logs", &logs, &logs_at)] {
+            private(dir, at).context(name)?;
         }
         let mut flags = OFlags::WRONLY | OFlags::APPEND | OFlags::CLOEXEC;
         flags |= OFlags::NOFOLLOW | OFlags::NONBLOCK;
@@ -363,7 +368,7 @@ impl Login {
             Err(e) => Some(format!("cannot open it: {e}")),
         };
         if let Some(wrong) = wrong {
-            let at = files::place(&logs).join(&name);
+            let at = logs_at.join(&name);
             anyhow::bail!(
                 "{} is not a private file (0600) with one name: {wrong}",
                 at.display()
@@ -718,7 +723,7 @@ impl Login {
         )];
         if let Err(e) = self.alone() {
             let fix = "keep one of the two installations";
-            out.push(Check::fail("other installation", e.to_string(), fix));
+            out.push(Check::fail("other installation", format!("{e:#}"), fix));
         }
         out
     }
@@ -731,7 +736,7 @@ impl Login {
             out.push(row);
             if staged && let Err(e) = self.log(app, false) {
                 let fix = "move it away, then run install stop and install apply --single-user";
-                out.push(Check::fail(format!("{app} log"), e.to_string(), fix));
+                out.push(Check::fail(format!("{app} log"), format!("{e:#}"), fix));
             }
             if runs && WORKERS.contains(&app) {
                 let program = host.base.join("services/bin").join(app);
@@ -757,7 +762,11 @@ impl Login {
 pub(crate) fn rows(sys: &dyn System, host: &Host, s: &Settings) -> Vec<Check> {
     match Login::of(host) {
         Ok(login) => login.rows(sys, host, s),
-        Err(e) => vec![Check::fail("single-user Mac", e.to_string(), "check HOME")],
+        Err(e) => vec![Check::fail(
+            "single-user Mac",
+            format!("{e:#}"),
+            "check HOME",
+        )],
     }
 }
 
@@ -1298,24 +1307,29 @@ pub(super) mod tests {
         let log = stack.login.root.join("logs/bridge.log");
         let own = stack.login.home.join("notes");
         put(&own, "mine", 0o600)?;
-        let refused = || -> Result<()> {
-            stack.refused(&s, "logs/bridge.log is not a private file");
+        let refused = |wrong: &str| -> Result<()> {
+            let said = format!(
+                "{} is not a private file (0600) with one name: {wrong}",
+                log.display()
+            );
+            stack.refused(&s, &said);
             assert!(stack.agents().is_empty());
             let rows = rows_at(&stack, &s)?;
             let row = rows.iter().find(|row| row.name == "bridge log");
-            assert_eq!(row.context("no row")?.level, Level::Fail);
+            let row = row.context("no row")?;
+            assert!(row.level == Level::Fail && row.detail.contains(&said));
             fs::remove_file(&log)?;
             Ok(())
         };
         std::os::unix::fs::symlink(&own, &log)?;
-        refused()?;
+        refused("cannot open it: ")?;
         fs::hard_link(&own, &log)?;
-        refused()?;
+        refused("it has 2 hard links, not 1")?;
         put(&log, "", 0o644)?;
-        refused()?;
+        refused("its mode is 0644, not 0600")?;
         put(&log, "", 0o600)?;
         if keeps(&log, 0o4600)? {
-            refused()?;
+            refused("its mode is 4600, not 0600")?;
         } else {
             fs::remove_file(&log)?;
         }

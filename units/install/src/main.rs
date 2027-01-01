@@ -268,6 +268,16 @@ fn error_exit(e: &anyhow::Error) -> ExitCode {
     }
 }
 
+/// What a command says of its failure, with every cause. A cause that can hold a credential is
+/// left out where the error is made, so none is left out here.
+fn failure(e: &anyhow::Error, json: bool) -> String {
+    if json {
+        serde_json::json!({"ok":false,"error":format!("{e:#}")}).to_string()
+    } else {
+        format!("Error: {e:#}")
+    }
+}
+
 fn main() -> ExitCode {
     let Ok(exe) = std::env::current_exe() else {
         return ExitCode::FAILURE;
@@ -292,9 +302,9 @@ async fn cli() -> ExitCode {
         Ok(code) => code,
         Err(e) => {
             if json {
-                println!("{}", serde_json::json!({"ok":false,"error":e.to_string()}));
+                println!("{}", failure(&e, json));
             } else {
-                eprintln!("Error: {e}");
+                eprintln!("{}", failure(&e, json));
             }
             error_exit(&e)
         }

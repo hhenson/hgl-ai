@@ -514,7 +514,7 @@ pub fn install(
     let dir = host.base.join("logins");
     if user == settings.user {
         let root = files::directory(&dir, false)?;
-        files::child_dir(&root, account, true)?;
+        files::child_dir(&root, &dir.join(account), true)?;
         let path = dir.join(format!(".request-{}", hgl_ai_kit::hub::new_id()));
         let request = json!({"account":account,"by":by}).to_string();
         host.managed.write(&path, &request, None)?;
@@ -531,7 +531,7 @@ pub fn install(
         );
         host.managed.remove_temp(&path)?;
         result?;
-        files::child_dir(&root, account, false)?;
+        files::child_dir(&root, &dir.join(account), false)?;
     } else {
         interact(cmd.args(["login", account, by]), account, pasted, step)?;
     }

@@ -29,12 +29,12 @@ const PRIVATE: [&str; 6] = ["work", "logs", "cache", "credentials", "cargo", "to
 /// What a build home may hold besides the workers.
 const TOOLS: [&str; 5] = ["cap", "tree", "checks", "cli", "install"];
 
-fn private(root: &File, name: &str) -> Result<File> {
-    files::child_dir(root, name, false).with_context(|| format!("{name} of this home"))
+fn private(root: &File, home: &Path, name: &str) -> Result<File> {
+    files::child_dir(root, &home.join(name), false).with_context(|| format!("{name} of this home"))
 }
 
-/// Which role the home at `root` has. The other role's directories refuse it.
-pub(super) fn adopt(root: &File) -> Result<Role> {
+/// Which role the home has, which is open as `root`. The other role's directories refuse it.
+pub(super) fn adopt(root: &File, home: &Path) -> Result<Role> {
     let any = |names: &[&str]| -> Result<bool> {
         for name in names {
             match statat(root, *name, AtFlags::SYMLINK_NOFOLLOW) {
@@ -47,7 +47,7 @@ pub(super) fn adopt(root: &File) -> Result<Role> {
     };
     if any(&[single_user::MARK])? {
         for name in single_user::DIRS {
-            private(root, name)?;
+            private(root, home, name)?;
         }
         return Ok(Role::Single);
     }
@@ -55,16 +55,16 @@ pub(super) fn adopt(root: &File) -> Result<Role> {
         (true, true) => anyhow::bail!("this home has directories of both the seat and build roles"),
         (false, true) => {
             for name in PRIVATE {
-                private(root, name)?;
+                private(root, home, name)?;
             }
             for job in WORKERS {
-                requested(root, job)?;
+                requested(root, home, job)?;
             }
             Ok(Role::Build)
         }
         _ => {
-            files::child_dir(root, "logins", false)?;
-            queue(root, "bridge")?;
+            files::child_dir(root, &home.join("logins"), false)?;
+            queue(root, home, "bridge")?;
             Ok(Role::Seat)
         }
     }
@@ -74,12 +74,12 @@ pub(super) fn adopt(root: &File) -> Result<Role> {
 /// 0700, and a start that is past that check cannot write here.
 const HELD: u32 = 0o500;
 
-/// The queue of `job`, and whether a stage holds it or was cut off while it did.
-fn queue(root: &File, job: &str) -> Result<(File, bool)> {
+/// The queue of `job` in `home`, which is open as `root`, and whether a stage holds it or was cut off while it did.
+fn queue(root: &File, home: &Path, job: &str) -> Result<(File, bool)> {
     let name = format!("queue-{job}");
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
     let open = || -> Result<(File, bool)> {
-        let at = files::place(root).join(&name);
+        let at = home.join(&name);
         let opened = openat(root, &name, flags, Mode::empty());
         let opened = opened.with_context(|| format!("cannot open the folder {}", at.display()));
         let dir = File::from(opened?);
@@ -112,7 +112,7 @@ impl Hold {
         let root = host.managed.dir(&host.base)?;
         let mut hold = Self::default();
         for &job in host.role.queues() {
-            let found = queue(&root, job);
+            let found = queue(&root, &host.base, job);
             if let Ok((_, true)) = found {
                 hold.left.extend(found.map(|(dir, _)| dir));
                 continue;
@@ -122,7 +122,7 @@ impl Hold {
             }
             let own = found.and_then(|(dir, _)| {
                 ensure!(
-                    !requested(&root, job)?,
+                    !requested(&root, &host.base, job)?,
                     "queue-{job} held a request when this stage began. Empty the queue and stop {job} first"
                 );
                 #[cfg(test)]
@@ -177,7 +177,7 @@ pub(crate) fn held(host: &Host) -> Vec<Check> {
     let Ok(root) = host.managed.dir(&host.base) else {
         return vec![];
     };
-    let held = |job: &&&str| matches!(queue(&root, job), Ok((_, true)));
+    let held = |job: &&&str| matches!(queue(&root, &host.base, job), Ok((_, true)));
     let row = |job: &&str| {
         Check::fail(
             format!("{job} queue"),
@@ -189,18 +189,22 @@ pub(crate) fn held(host: &Host) -> Vec<Check> {
 }
 
 /// Whether the queue of `job` holds the request that lets launchd start it.
-fn requested(root: &File, job: &str) -> Result<bool> {
+fn requested(root: &File, home: &Path, job: &str) -> Result<bool> {
     let name = format!("queue-{job}");
-    let (queue, _) = queue(root, job)?;
+    let (queue, _) = queue(root, home, job)?;
     let mut found = false;
     for entry in Dir::read_from(&queue)? {
         let entry = entry?;
         match entry.file_name().to_bytes() {
             b"." | b".." => continue,
             b"ready" => {}
-            _ => anyhow::bail!("unexpected entry in {name}"),
+            other => anyhow::bail!(
+                "unexpected entry in {}: {}",
+                home.join(&name).display(),
+                String::from_utf8_lossy(other).escape_debug()
+            ),
         }
-        let at = files::place(&queue).join("ready");
+        let at = home.join(&name).join("ready");
         let request = files::open_at(&queue, "ready".as_ref());
         let request = request.with_context(|| format!("cannot open {}", at.display()))?;
         let m = request.metadata()?;
@@ -981,7 +985,7 @@ fn at_boot(name: &str) -> PathBuf {
 
 /// Whether launchd will start `app` as soon as its program is there.
 pub(super) fn waits(host: &Host, app: &str) -> Result<bool> {
-    requested(&host.managed.dir(&host.base)?, app)
+    requested(&host.managed.dir(&host.base)?, &host.base, app)
 }
 
 /// Where root keeps what deploy rolls on this Mac, beside the homes (`install mac-pairs`).
@@ -1103,7 +1107,8 @@ fn no_process(sys: &dyn System, host: &Host, app: &str) -> bool {
 /// What changes in the queue of `app` with each request that comes or goes, also with one that
 /// does both between two looks.
 fn queue_stamp(host: &Host, app: &str) -> Result<[i64; 5]> {
-    let m = private(&host.managed.dir(&host.base)?, &format!("queue-{app}"))?.metadata()?;
+    let root = host.managed.dir(&host.base)?;
+    let m = private(&root, &host.base, &format!("queue-{app}"))?.metadata()?;
     let inode = i64::try_from(m.ino())?;
     Ok([inode, m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()])
 }
@@ -1536,7 +1541,7 @@ mod tests {
         let queue_at = home.path.join("queue-builder");
         chmod(&queue_at, 0o750);
         assert_eq!(
-            why(queue(&root, "builder")),
+            why(queue(&root, &home.path, "builder")),
             format!(
                 "queue-builder of this home: unsafe queue {}: its mode is 0750, not 0700",
                 queue_at.display()
@@ -1546,7 +1551,7 @@ mod tests {
         let ready = queue_at.join("ready");
         put(&ready, "", 0o620)?;
         assert_eq!(
-            why(requested(&root, "builder")),
+            why(requested(&root, &home.path, "builder")),
             format!(
                 "unsafe request {}: its mode 0620 lets others write it",
                 ready.display()

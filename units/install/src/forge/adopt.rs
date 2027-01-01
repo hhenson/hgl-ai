@@ -116,9 +116,9 @@ fn ini_path(s: &ForgeServer) -> String {
     format!("{}/custom/conf/app.ini", s.data_dir.trim_end_matches('/'))
 }
 
-fn pinned(dir: &File, name: &str, pin: &str) -> Result<String> {
-    let bytes =
-        files::read_at(dir, name, 1 << 20).with_context(|| format!("missing or unsafe {name}"))?;
+fn pinned(dir: &File, root: &Path, name: &str, pin: &str) -> Result<String> {
+    let bytes = files::read_at(dir, &root.join(name), 1 << 20);
+    let bytes = bytes.with_context(|| format!("missing or unsafe {name}"))?;
     ensure!(digest(&bytes) == pin, "{name} digest mismatch");
     ensure!(!bytes.contains(&0), "invalid {name}");
     String::from_utf8(bytes).map_err(|_| anyhow::anyhow!("invalid {name}"))
@@ -130,8 +130,8 @@ pub fn check(root: &Path, f: ForgeInstall) -> Result<()> {
     // on some platforms. Open the same final name with O_NOFOLLOW in all cases.
     let root: PathBuf = root.components().collect();
     let dir = files::DirectoryLock::acquire(files::directory(&root, false)?)?;
-    let text = pinned(&dir, "app.ini", &f.app_ini_sha256)?;
-    let unit = pinned(&dir, "forge.service", &f.unit_sha256)?;
+    let text = pinned(&dir, &root, "app.ini", &f.app_ini_sha256)?;
+    let unit = pinned(&dir, &root, "forge.service", &f.unit_sha256)?;
     let sandbox = super::service::reviewed_sandbox(
         &unit,
         &f.binary,
@@ -382,13 +382,18 @@ mod tests {
         let (_dir, root, _) = place();
         file(&root.join("app.ini"), "x", 0o644);
         let dir = File::open(&root).unwrap();
-        let said = why(pinned(&dir, "app.ini", ""));
+        let said = why(pinned(&dir, &root, "app.ini", ""));
         assert!(
             said.starts_with("missing or unsafe app.ini: ")
                 && said.ends_with("app.ini: its mode is 0644, not 0600"),
             "{said}"
         );
-        let said = why(pinned(&dir, "none", ""));
+        // So does what the command prints, in both forms.
+        let e = pinned(&dir, &root, "app.ini", "").unwrap_err();
+        assert_eq!(crate::failure(&e, false), format!("Error: {said}"));
+        let json: serde_json::Value = serde_json::from_str(&crate::failure(&e, true)).unwrap();
+        assert_eq!(json, serde_json::json!({"ok": false, "error": said}));
+        let said = why(pinned(&dir, &root, "none", ""));
         assert!(said.contains("os error 2"), "{said}");
     }
 

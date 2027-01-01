@@ -116,11 +116,13 @@ fn from_root(root: &Root, principal: &str, name: &str) -> Result<Option<String>>
     let above = Found::new(&above).folder().owner(root.uid).closed().wrong();
     let above = above.map(|wrong| format!("its folder: {wrong}"));
     let own = Found::new(&state).file().owner(root.uid).closed();
-    if let Some(wrong) = own.one_link().wrong().or(above) {
+    let wrong: Vec<_> = own.one_link().wrong().into_iter().chain(above).collect();
+    if !wrong.is_empty() {
         anyhow::bail!(
-            "{} must be a plain file that only root can change ({wrong}). As root: install \
+            "{} must be a plain file that only root can change ({}). As root: install \
              {principal} FILE again",
-            file.display()
+            file.display(),
+            wrong.join(", and ")
         );
     }
     let text = std::fs::read_to_string(&file);
@@ -440,8 +442,9 @@ jetstream {{
     }
 }
 
-/// The credential in `text`. `what` names it where it is refused, with the cause.
-pub fn credential(text: &str, what: &str) -> Result<Credential> {
+/// The credential in `text`, which the file `path` holds. `what` names it where it is refused,
+/// with the path and the cause.
+pub fn credential(text: &str, what: &str, path: &Path) -> Result<Credential> {
     Credential::parse(text).map_err(|e| {
         // The cause quotes a bad `user` line. A seed can stand there by mistake, so it stays out.
         let quotes = e.contains('"');
@@ -450,7 +453,7 @@ pub fn credential(text: &str, what: &str) -> Result<Credential> {
         } else {
             &e
         };
-        anyhow!("{what}: {e}")
+        anyhow!("{what} {}: {e}", path.display())
     })
 }
 
@@ -918,10 +921,10 @@ mod tests {
                 "the seed of admin is not an NKey seed",
             ),
         ] {
-            let said = why(credential(&text, "invalid admin key"));
+            let said = why(credential(&text, "invalid admin key", Path::new("/keys/a")));
             assert!(!said.contains(&seed));
             assert!(
-                said.starts_with("invalid admin key: ") && said.contains(cause),
+                said.starts_with("invalid admin key /keys/a: ") && said.contains(cause),
                 "{cause}"
             );
         }
@@ -953,9 +956,18 @@ mod tests {
         chmod(&path, 0o644);
         chmod(&root.kept, 0o777);
         said(&root, "its folder: its mode 0777 lets others write it");
+        // Both at once.
+        chmod(&path, 0o664);
+        said(
+            &root,
+            "its mode 0664 lets others write it, and its folder: its mode 0777 lets others \
+             write it",
+        );
+        chmod(&path, 0o644);
         chmod(&root.kept, 0o755);
         root.uid = uid + 1;
-        said(&root, &format!("UID {uid} owns it, not {}", uid + 1));
+        let other = format!("UID {uid} owns it, not {}", uid + 1);
+        said(&root, &format!("{other}, and its folder: {other}"));
     }
 
     #[test]

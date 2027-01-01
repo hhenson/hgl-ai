@@ -229,7 +229,7 @@ impl Owner<'_> {
             // The first that its login gets, so it also shows a run that was cut off.
             let key = own.home.join(crate::console::key_file(other));
             ensure!(
-                self.at(&key).symlink_metadata().is_err(),
+                seen(&self.at(&key))?.is_none(),
                 "{} is there, so {login} is the login of the {other}. The {name} needs a login \
                  and a home of its own",
                 key.display()
@@ -277,7 +277,7 @@ impl Owner<'_> {
         self.no_sign_in(login, own)?;
         let rule = format!("/etc/sudoers.d/hgl-v3-{login}");
         ensure!(
-            self.at(Path::new(&rule)).symlink_metadata().is_err(),
+            seen(&self.at(Path::new(&rule)))?.is_none(),
             "{rule} lets the bridge run agents as {login}"
         );
         let mut all = vec![account.to_owned()];
@@ -312,7 +312,7 @@ impl Owner<'_> {
     fn own_home(&self, own: &User) -> Result<()> {
         self.protected(&own.home)?;
         let at = self.at(&own.home);
-        if at.symlink_metadata().is_err() {
+        if seen(&at)?.is_none() {
             fs::DirBuilder::new()
                 .mode(0o700)
                 .create(&at)
@@ -327,7 +327,7 @@ impl Owner<'_> {
     /// An empty home of root's, as a run leaves it that is interrupted before the `chown`.
     fn unclaimed(&self, own: &User) -> Result<bool> {
         let at = self.at(&own.home);
-        let m = at.symlink_metadata()?;
+        let m = look(&at)?;
         Ok(m.is_dir()
             && m.uid() == self.uid
             && m.mode() & 0o7777 == 0o700
@@ -343,25 +343,34 @@ impl Owner<'_> {
         });
         let home = own.home.display();
         let inside = inside.with_context(|| format!("it is not in {home}"))?;
-        let whole = fs::canonicalize(self.at(&own.home)).and_then(|home| {
-            let real = fs::canonicalize(self.at(path))?;
-            Ok((real == home.join(inside), real.symlink_metadata()?))
-        });
-        let Ok((straight, m)) = whole else {
-            bail!("it is not there");
+        let real = |path: &Path, none: &str| match fs::canonicalize(self.at(path)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!("{none}"),
+            real => real.with_context(|| format!("cannot find where {} leads", path.display())),
         };
-        ensure!(straight, "it is reached by a link");
+        let home = real(&own.home, &format!("{home} is not there"))?;
+        let real = real(path, "it is not there")?;
+        ensure!(real == home.join(inside), "it is reached by a link");
+        let m = look(&real)?;
         let mode = m.mode() & 0o7777;
+        // What its owner may do beyond that is the owner's own affair.
         let found = Found::new(&m).file().one_link().owner(own.uid);
-        let found = found.also(mode & 0o477 == 0o400, format!("its mode is {mode:04o}"));
+        let found = found
+            .also(
+                mode & 0o400 != 0,
+                format!("its mode {mode:04o} does not let its owner read it"),
+            )
+            .also(
+                mode & 0o077 == 0,
+                format!("its mode {mode:04o} gives others access"),
+            );
         if let Some(wrong) = found.wrong() {
-            bail!("it must be a plain file of the login's own, with mode 0600: {wrong}");
+            bail!("it must be a plain file that the login alone can use: {wrong}");
         }
         Ok(())
     }
 
     pub(super) fn closed_home(&self, own: &User) -> Result<()> {
-        let m = self.at(&own.home).symlink_metadata()?;
+        let m = look(&self.at(&own.home))?;
         let found = Found::new(&m).folder().owner(own.uid).exactly(0o700);
         if let Some(wrong) = found.wrong() {
             bail!(
@@ -385,9 +394,7 @@ impl Owner<'_> {
             place.display()
         );
         ensure!(
-            self.at(&place.with_extension("service.d"))
-                .symlink_metadata()
-                .is_err(),
+            seen(&self.at(&place.with_extension("service.d")))?.is_none(),
             "{service} has overrides, which this command does not know"
         );
         Ok(there)
@@ -532,7 +539,7 @@ impl Owner<'_> {
         self.one_service(NAME, login, &own)?;
         self.no_way_in(login, &own, account, &plan.agents)?;
         self.protected(&own.home)?;
-        if self.at(&own.home).symlink_metadata().is_ok() && !self.unclaimed(&own)? {
+        if seen(&self.at(&own.home))?.is_some() && !self.unclaimed(&own)? {
             self.closed_home(&own)?;
         }
         let mut wrong = vec![];
@@ -967,7 +974,10 @@ mod tests {
         fs::create_dir(host.file(HOME)).unwrap();
         fs::write(host.file(HOME).join("x"), "").unwrap();
         fs::set_permissions(host.file(HOME), fs::Permissions::from_mode(0o750)).unwrap();
-        assert!(host.run().unwrap_err().contains("mode 0700"));
+        let said = host.run().unwrap_err();
+        let wanted = "/var/lib/page must be the login's own directory, with mode 0700: its mode is \
+                      0750, not 0700";
+        assert!(said.contains(wanted), "{said}");
     }
 
     #[test]
@@ -976,7 +986,10 @@ mod tests {
         let home = host.file(HOME);
         fs::create_dir(&home).unwrap();
         fs::set_permissions(&home, fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(host.run().unwrap_err().contains("mode 0700"));
+        let said = host.run().unwrap_err();
+        let wanted = "/var/lib/page must be the login's own directory, with mode 0700: its mode is \
+                      0755, not 0700";
+        assert!(said.contains(wanted), "{said}");
         let ran = host.ran.borrow();
         assert!(!ran.iter().any(|(l, _)| l.contains(" install ")));
         drop(ran);
@@ -1001,6 +1014,11 @@ mod tests {
         put(&home.join("open"), 0o640);
         std::os::unix::fs::symlink(&elsewhere, home.join("link")).unwrap();
         put(&home.join("own"), 0o600);
+        put(&home.join("shut"), 0o200);
+        put(&home.join("both"), 0o600);
+        fs::hard_link(home.join("both"), home.join("second")).unwrap();
+        put(&home.join("both"), 0o040);
+        put(&home.join("read"), 0o400);
         let go = |path: &str| {
             host.plan(&format!(
                 "port = 900\n{USERS}[settings.sign_in.github]\nsecret_file = '{path}'\n"
@@ -1013,7 +1031,19 @@ mod tests {
             ("other", "not in /var/lib/page"),
             ("~/none", "not there"),
             ("~/link", "by a link"),
-            ("~/open", "with mode 0600: its mode is 0640"),
+            ("~/open", "its mode 0640 gives others access"),
+            ("~/shut", "its mode 0200 does not let its owner read it"),
+            (
+                "~/both",
+                "can use: it has 2 hard links, not 1, and its mode 0040 does not let its owner \
+                 read it, and its mode 0040 gives others access",
+            ),
+            // Another failure is no absence.
+            (
+                "~/own/below",
+                "cannot find where /var/lib/page/own/below leads: ",
+            ),
+            ("~/own/below", "os error 20"),
         ] {
             let said = go(path).unwrap_err();
             assert!(
@@ -1023,6 +1053,8 @@ mod tests {
             assert!(!said.contains("s3cret") && !host.file(KEPT).exists());
         }
         go("~/own").unwrap();
+        // Its owner needs to read it, and no more.
+        go("~/read").unwrap();
         go("/var/lib/page/own").unwrap();
     }
 

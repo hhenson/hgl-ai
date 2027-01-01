@@ -97,12 +97,12 @@ echo "$owner $group""#
                 .output()?;
             let error = String::from_utf8(out.stderr)?;
             if !out.status.success() {
-                ensure!(
-                    error == format!("unsafe task places: {}\n", places.display()),
-                    "{error}"
-                );
+                // What is wrong, after the path.
+                let at = format!("unsafe task places: {}: ", places.display());
+                let wrong = error.strip_prefix(&at).and_then(|w| w.strip_suffix('\n'));
+                return Ok((false, wrong.with_context(|| error.clone())?.to_owned()));
             }
-            Ok((out.status.success(), String::from_utf8(out.stdout)?))
+            Ok((true, String::from_utf8(out.stdout)?))
         };
         // The state that each step of the script leaves.
         let run = |owner: &str| {
@@ -123,9 +123,23 @@ echo "$owner $group""#
             set(0o700)?;
             assert_eq!((run(owner)?, mode()?), (done.clone(), 0o750));
         }
-        for (owner, other) in [("502", 0o700), ("0", 0o755), ("0", 0o750), ("501", 0o770)] {
+        let group = "its group is root, not hgl-v3-places, and UID";
+        for (owner, other, wrong) in [
+            (
+                "502",
+                0o700,
+                format!("{group} 502 owns it, not 501, and its mode is 700, not 750"),
+            ),
+            (
+                "0",
+                0o755,
+                format!("{group} 0 owns it, not 501, and its mode is 755, not 750"),
+            ),
+            ("0", 0o750, format!("{group} 0 owns it, not 501")),
+            ("501", 0o770, "its mode is 770, not 750".into()),
+        ] {
             set(other)?;
-            assert!(!run(owner)?.0, "{owner} {other:o}");
+            assert_eq!(run(owner)?, (false, wrong), "{owner} {other:o}");
             assert_eq!(mode()?, other);
         }
         set(0o700)?;
@@ -137,14 +151,28 @@ echo "$owner $group""#
         assert!(!run("0")?.0 && !run("501")?.0);
         fs::remove_file(places.join("\n"))?;
         assert!(!run_with("0", "root", "ls() { return 1; }")?.0);
-        assert!(!run_with("501", "staff", "")?.0);
+        assert_eq!(
+            run_with("501", "staff", "")?,
+            (
+                false,
+                "its group is staff, not hgl-v3-places, and its mode is 700, not 750".into()
+            )
+        );
         assert_eq!(mode()?, 0o700);
         assert_eq!(run("501")?, done);
         fs::remove_dir(&places)?;
         let target = temp.path().join("target");
         fs::DirBuilder::new().mode(0o700).create(&target)?;
         std::os::unix::fs::symlink(&target, &places)?;
-        assert!(!run("0")?.0);
+        let (done, wrong) = run("0")?;
+        assert!(!done && wrong.starts_with("it is a link, and "), "{wrong}");
+        fs::remove_file(&places)?;
+        fs::write(&places, "")?;
+        let (done, wrong) = run("501")?;
+        assert!(
+            !done && wrong.starts_with("it is not a folder, and its mode is "),
+            "{wrong}"
+        );
         Ok(())
     }
 }

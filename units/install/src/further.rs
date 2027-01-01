@@ -42,11 +42,7 @@ fn passwd_home(uid: u32) -> Result<PathBuf> {
             CStr::from_ptr((*found).pw_dir).to_bytes(),
         ))
     };
-    ensure!(
-        home.is_absolute() && home.canonicalize()? == home && !home.to_string_lossy().contains(':'),
-        "invalid account home {}: it must be the real absolute path, without a colon",
-        home.display()
-    );
+    crate::refusal::real_home(&home, "invalid account home")?;
     above(&home, Path::new("/"), 0, "unprotected home parent")?;
     Ok(home)
 }
@@ -57,8 +53,8 @@ pub(crate) fn target(home: &Path, runtime: &str, turn: bool) -> Result<Command> 
         "unsupported runtime"
     );
     let root = files::directory(home, false)?;
-    files::child_dir(&root, "bin", false)?;
-    files::read_at(&root, "host.toml", 1 << 20)?;
+    files::child_dir(&root, &home.join("bin"), false)?;
+    files::read_at(&root, &home.join("host.toml"), 1 << 20)?;
     let program = if turn {
         "confined-turn".to_string()
     } else {
@@ -143,8 +139,9 @@ fn request(
     let mut payload = match words {
         ["login", name, by @ ("device" | "pasted")] if account_ok(name) => {
             let root = files::directory(home, false)?;
-            let logins = files::child_dir(&root, "logins", false)?;
-            files::child_dir(&logins, name, true)?;
+            let at = home.join("logins");
+            let logins = files::child_dir(&root, &at, false)?;
+            files::child_dir(&logins, &at.join(name), true)?;
             serde_json::json!({"account":name,"by":by})
         }
         [
@@ -193,17 +190,23 @@ fn request(
         .arg("--json")
         .status()?;
     if status.success() && words[0] == "export" {
-        let file = File::options()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&bundle)
-            .with_context(|| format!("cannot open the export {}", bundle.display()))?;
-        let m = file.metadata()?;
-        let found = Found::new(&m).file().one_link().at_most(limit);
-        found.accept("invalid export", &bundle)?;
-        io::copy(&mut file.take(limit), output)?;
+        export(&bundle, limit, output)?;
     }
     Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
+}
+
+/// Pass on what the adaptor left in `bundle`.
+fn export(bundle: &Path, limit: u64, output: &mut impl Write) -> Result<()> {
+    let file = File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(bundle)
+        .with_context(|| format!("cannot open the export {}", bundle.display()))?;
+    let m = file.metadata()?;
+    let found = Found::new(&m).file().one_link().at_most(limit);
+    found.accept("invalid export", bundle)?;
+    io::copy(&mut file.take(limit), output)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -228,6 +231,36 @@ mod tests {
         );
         chmod(&path, 0o700);
         target(&home, "codex", false).unwrap();
+    }
+
+    #[test]
+    fn a_refused_export_is_named_with_what_is_wrong() {
+        let (_dir, root, _) = place();
+        let bundle = root.join("bundle");
+        let at = bundle.display();
+        let gone = why(export(&bundle, 4, &mut vec![]));
+        assert!(
+            gone.starts_with(&format!("cannot open the export {at}: "))
+                && gone.contains("os error 2"),
+            "{gone}"
+        );
+        file(&bundle, "text", 0o600);
+        let mut out = vec![];
+        export(&bundle, 4, &mut out).unwrap();
+        assert_eq!(out, b"text");
+        fs::hard_link(&bundle, root.join("second")).unwrap();
+        let mut out = vec![];
+        assert_eq!(
+            why(export(&bundle, 3, &mut out)),
+            format!(
+                "invalid export {at}: it has 2 hard links, not 1, and it has 4 bytes, more than 3"
+            )
+        );
+        fs::remove_file(&bundle).unwrap();
+        fs::create_dir(&bundle).unwrap();
+        let said = why(export(&bundle, u64::MAX, &mut out));
+        assert_eq!(said, format!("invalid export {at}: it is no plain file"));
+        assert!(out.is_empty());
     }
 }
 

@@ -168,7 +168,7 @@ pub fn check(home: &Path, given: &Files) -> Result<()> {
 /// Write the settings, and reach the hub with the console's key from its login.
 pub async fn files(home: &Path, given: &Files) -> Result<()> {
     let table = settings(home, given)?;
-    files::child_dir(&files::directory(home, false)?, SIGN_IN, true)?;
+    files::child_dir(&files::directory(home, false)?, &home.join(SIGN_IN), true)?;
     write(home, HOST_FILE, &toml::to_string(&table)?)?;
     reaches(home, NAME, &given.url).await
 }

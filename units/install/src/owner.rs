@@ -8,7 +8,7 @@ use crate::{
     files::DirectoryLock,
     limits::Limits,
     receiver,
-    refusal::Found,
+    refusal::{Found, look, seen},
     sys::{Cmd, System},
     worker::{Login, Worker, basic},
 };
@@ -430,6 +430,24 @@ fn text(path: &Path) -> Result<&str> {
 
 /// The file that the owner gives a command, which nobody but `uid`, root, may change. It
 /// names what root restarts and what the forge runs.
+/// The forge's settings at `path`, which the forge knows as `ini`.
+fn forge_settings(path: &Path, ini: &str) -> Result<(String, fs::Metadata)> {
+    let mut file = fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .with_context(|| format!("cannot read {ini}"))?;
+    let m = file.metadata()?;
+    let found = Found::new(&m).file().one_link().at_most(1 << 20);
+    if let Some(wrong) = found.wrong() {
+        bail!("{ini} is not a plain file that can be its settings: {wrong}");
+    }
+    let mut text = String::new();
+    let read = std::io::Read::read_to_string(&mut file, &mut text);
+    read.with_context(|| format!("cannot read {ini}"))?;
+    Ok((text, m))
+}
+
 fn owners_file<T: serde::de::DeserializeOwned>(path: &Path, uid: u32) -> Result<T> {
     let mut file = fs::File::options()
         .read(true)
@@ -754,7 +772,7 @@ impl Owner<'_> {
     fn protected(&self, path: &Path) -> Result<()> {
         for dir in path.ancestors().skip(1) {
             let dir = self.at(dir);
-            if let Ok(m) = dir.symlink_metadata() {
+            if let Some(m) = seen(&dir)? {
                 let found = Found::new(&m).folder().owner(self.uid).closed();
                 if let Some(wrong) = found.wrong() {
                     bail!(
@@ -774,7 +792,7 @@ impl Owner<'_> {
     fn there(&self, path: &Path) -> Result<Option<Vec<u8>>> {
         self.protected(path)?;
         let at = self.at(path);
-        let Ok(m) = at.symlink_metadata() else {
+        let Some(m) = seen(&at)? else {
             return Ok(None);
         };
         let found = Found::new(&m).file().owner(self.uid).closed().one_link();
@@ -784,7 +802,10 @@ impl Owner<'_> {
                 path.display()
             );
         }
-        Ok(Some(fs::read(&at)?))
+        let bytes = fs::read(&at);
+        Ok(Some(bytes.with_context(|| {
+            format!("cannot read {}", path.display())
+        })?))
     }
 
     /// True if the same file is there. Another one is never replaced.
@@ -1120,20 +1141,7 @@ impl Owner<'_> {
     /// The forge's settings, read as what they are: a plain file that the
     /// forge's user may have replaced.
     fn settings(&self, forge: &Forge) -> Result<(String, fs::Metadata)> {
-        let path = self.at(Path::new(&forge.ini));
-        let mut file = fs::File::options()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&path)
-            .with_context(|| format!("cannot read {}", forge.ini))?;
-        let m = file.metadata()?;
-        let found = Found::new(&m).file().one_link().at_most(1 << 20);
-        if let Some(wrong) = found.wrong() {
-            bail!("{} is not a plain file: {wrong}", forge.ini);
-        }
-        let mut text = String::new();
-        std::io::Read::read_to_string(&mut file, &mut text)?;
-        Ok((text, m))
+        forge_settings(&self.at(Path::new(&forge.ini)), &forge.ini)
     }
 
     /// Replace the forge's settings in one step, with the same owner and mode.
@@ -2351,6 +2359,73 @@ mod tests {
 
     /// hgl-ai#4411: a child that another thread starts holds a copy of each descriptor of
     /// this process until it runs its program.
+    #[test]
+    fn a_refused_file_of_root_is_named_with_what_is_wrong() {
+        use crate::refusal::tests::{chmod, file, why};
+        let host = Host::new();
+        let owner = Owner {
+            sys: &host,
+            uid: unsafe { libc::geteuid() },
+            base: host.file("base"),
+            installer: host.file("installer"),
+        };
+        let path = Path::new("/etc/f/rule");
+        let there = || owner.there(path);
+        assert!(there().unwrap().is_none());
+        file(&host.file("base/etc/f/rule"), "x", 0o664);
+        fs::hard_link(host.file("base/etc/f/rule"), host.file("second")).unwrap();
+        assert_eq!(
+            why(there()),
+            "/etc/f/rule is not a plain file that only root can change: its mode 0664 lets \
+             others write it, and it has 2 hard links, not 1"
+        );
+        let dir = host.file("base/etc/f");
+        chmod(&dir, 0o775);
+        assert_eq!(
+            why(there()),
+            format!(
+                "{} is not a directory that only root can change: its mode 0775 lets others \
+                 write it",
+                dir.display()
+            )
+        );
+        chmod(&dir, 0o755);
+        // What cannot be looked at is not taken for absent.
+        let below = Path::new("/etc/f/rule/below/file");
+        for said in [why(owner.there(below)), why(owner.protected(below))] {
+            assert!(
+                said.starts_with("cannot look at ") && said.contains("os error 20"),
+                "{said}"
+            );
+        }
+    }
+
+    #[test]
+    fn refused_settings_of_the_forge_are_named_with_what_is_wrong() {
+        use crate::refusal::tests::{file, place, why};
+        let (_dir, root, _) = place();
+        let path = root.join("app.ini");
+        let read = || forge_settings(&path, "/etc/f/app.ini");
+        let gone = why(read());
+        assert!(
+            gone.starts_with("cannot read /etc/f/app.ini: ") && gone.contains("os error 2"),
+            "{gone}"
+        );
+        file(&path, "[server]", 0o640);
+        assert_eq!(read().unwrap().0, "[server]");
+        fs::hard_link(&path, root.join("second")).unwrap();
+        let large = fs::File::options().write(true).open(&path).unwrap();
+        large.set_len((1 << 20) + 1).unwrap();
+        assert_eq!(
+            why(read()),
+            "/etc/f/app.ini is not a plain file that can be its settings: it has 2 hard links, \
+             not 1, and it has 1048577 bytes, more than 1048576"
+        );
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(why(read()).ends_with(": it is no plain file"));
+    }
+
     #[test]
     fn a_lock_ends_with_its_run_and_not_with_a_copy_of_it() {
         let dir = OwnedDir::new("lock").unwrap();
