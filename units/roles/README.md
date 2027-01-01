@@ -75,16 +75,41 @@ the message of what a wait ended names the value. All are durations but
 `git_busy_tries`, `diagnostic_bytes`, `turn_gib`, `cargo_build_jobs`, `rust_test_threads`,
 `clone_url`, `record_repos`, `record_bytes`, `skill_bytes`, `ask_words` and `merge_lost_lines`.
 
-For an implementor, `roles.cargo_build_jobs.HOST` and `roles.rust_test_threads.HOST` of
-`doc.rules` go before the host file's two settings. HOST is the binding's host. They come
-with the turn's one read of the rules at its start: a change holds from the next turn, and
-a turn that runs keeps what it has. Where the rules have no whole number from 1 to 256 for
-the host, or cannot be read, the host file's holds. `roles health` shows the host file's.
+An implementor turn applies `doc.rules` overrides at its existing rules read. Set
+`roles.SETTING.HOST` using the binding's host. Rules waits are whole seconds.
+The table gives host-file fallbacks and ranges. Removing an override restores
+the file value or the default at the next rules read. If a value is invalid,
+including when an inherited bundle limit makes the range inconsistent, roles
+keeps the last usable operating overrides for that host. If those overrides
+conflict with the local bundle limits at the rules read, the turn uses its local
+values. A turn with a bundle override keeps the effective pair from that read.
+The values in force
+for a wait or bundle appear in its diagnostic or prompt. `roles health` shows
+the local settings and the last usable operating overrides, with any refusal.
+
+The first relay request uses the file's `relay_answer`. Initial
+`tree make` uses the file's `prepare_answer`, and the later seat `where` probe
+can use the rules override. Initial help and group discovery precede the rules
+read, so `help_answer` stays local. Initial checkout Git commands use the local
+`forge_answer`, `child_grace`, `child_kill_wait` and `git_busy_tries` where those
+limits apply. Bootstrap error output uses the local `diagnostic_bytes`. Initial
+and standalone run recovery use local `run_grace`,
+`run_kill_wait` and `run_poll_ms`. Other roles, including triage and distil,
+use local settings. The hard and soft turn deadlines have no rules keys.
+`record_repos` and `clone_url` are local-only. They control which repositories
+the turn can read and where authenticated Git credentials may be sent.
+
+The existing Cargo settings take precedence by host for
+`roles.cargo_build_jobs.HOST` and `roles.rust_test_threads.HOST`, and by
+host and repository for `roles.author_cargo.HOST.REPO`. Absent or unusable
+Cargo entries inherit the host file or the defaults below.
 
 | Setting | Default | Range | What it is |
 | --- | --- | --- | --- |
 | `run_grace` | `15s` | 11 s to 5 min | between TERM and KILL for a run that outlived its role (cap needs up to 10 s) |
 | `run_kill_wait` | `5s` | 1 s to 60 s | for that run to be gone after KILL |
+| `prepare_answer` | `10m` | 1 s to 1 h | for each `tree make` and seat `where`. After an interrupted make the role asks tree to free the possible claim |
+| `state_sweep` | `24h` | 1 min to 168 h | between sweeps of layer records and settled closes older than 30 days. The first sweep moves old records into `expiring`. Locks and follow records stay in place |
 | `forge_answer` | `10m` | 10 s to 1 h | for one Git command that waits on the forge, but for those of `hgl-ai record` |
 | `child_grace` | `5s` | 1 s to 60 s | between TERM and KILL for a command that is ended, so that Git removes its lock files |
 | `child_kill_wait` | `5s` | 1 s to 60 s | for that command's process group to be gone after KILL |
@@ -94,7 +119,7 @@ the host, or cannot be read, the host file's holds. `roles health` shows the hos
 | `checkout_git` | `5m` | 0 s to 1 h | for another Git process in the checkout to end, before the commit is given up; `0s` tries once |
 | `checkout_git_retry` | `2s` | 1 s to 60 s | between two tries of that commit |
 | `merge_main` | `true` | `true`, `false` | whether the role brings the task's branch up to date with `main` |
-| `author_cargo` | `{}` | a table: a repository's name, `true` or `false` | whether the authors of that repository compile in their own turns on this host; one that is not named does |
+| `author_cargo` | `{}` | a table: a repository's name, `true` or `false` | whether the authors of that repository compile in their own turns on this host, unless the rules have `roles.author_cargo.HOST.REPO`; one that neither names does |
 | `bundle_least` | `4` | 2 to 50, at most `bundle_most` | the smallest usual size of a bundle, in issues |
 | `bundle_most` | `8` | 2 to 50 | the largest size of a bundle, in issues |
 | `comment_bytes` | `65536` | 1024 to 8388608 | the bytes of a task's comments that one prompt has at most, and so of its reviews, and of their findings |
@@ -112,7 +137,7 @@ the host, or cannot be read, the host file's holds. `roles health` shows the hos
 | `record_answer` | `60s` | 5 s to 10 min | for the forge to give `hgl-ai record` its file |
 | `help_answer` | `10s` | 1 s to 60 s | for `hgl-ai help` to list the installed groups, and for each unit of `build`, `test` and `issues` to be started; a group without an answer counts as missing |
 | `ask_words` | `150` | 10 to 2000 | the words that a question to the owner (`hgl-ai ask`) has at most |
-| `merge_lost_lines` | `20` | 0 to 9223372036854775807 | unexpected main lines a merge can remove from one file at Ready |
+| `merge_lost_lines` | `20` | 0 to 9007199254740991 in rules, up to 9223372036854775807 in the file | unexpected main lines a merge can remove from one file at Ready |
 
 A journal beside the checkout records the writer and starting head before
 launch. The bridge supplies the end envelope ID in `owed.turn` to finish an
@@ -121,6 +146,10 @@ last pushed head in the handoff. If the commit itself is blocked, the role
 checkpoints the earlier writer's eligible changes before launching a repair.
 If that checkpoint fails, the role keeps the earlier writer's journal and
 refuses to launch the replacement.
+The handoff also names the task's branch and the host of its tree. A turn on another
+host asks tree for that branch (#7381). On the same host tree's own record is in force.
+A handoff from before this names neither, and tree then names a new place's branch from
+the title: see "Ways out".
 `owed.writer` names the turn that owes the round end, by its turn ID (#2976).
 It stands where the journal has lost its writer or has the end's ID in its
 place. Another writer in the journal is a conflict: the turn ends
@@ -355,6 +384,7 @@ It is no Ready: no Ready follows from its result, and `note.build` or `note.test
 
 - `--unit` and `--platform` choose as for a Ready. Of the platforms one is asked for, without alternatives.
 - `--tests` names steps of the unit's `tests.toml`. A name that is not there, or whose step does not run on the platform and processor asked for, is refused, as the tester would give no result for it.
+- A named step whose `on` lacks `main` is refused too, also beside others that would run: the run of named tests would skip it, and could still pass (#7437). The refusal names each such step, its `on` and whether a Ready or the landing runs it, for the unit `repository` with the limits of its test plan: platform, paths and a release cut.
 - Without `--tests` the request names each step of the unit's `recipe.toml` that runs on the platform: the builder refuses an author's `iterate` build that names nothing. Both files of `kit`, `contracts` and a unit that has none yet are those of its plan, `units/builder/plans/REPO/UNIT/`, as the checkout has it.
 - For the unit `repository` the builder chooses the host. The request names this host's platform where it names build steps or the steps differ by platform, and a processor where they differ by that: the one that alone runs all that is asked for on that platform. Where both do, the builder chooses. A recipe with steps for each processor gets this host's. For another platform it is refused then, as nothing here says which processor a builder there has.
 - The command looks in the checkout, so that a wrong name can be corrected, and the round end again at the pushed commit, which decides.
@@ -368,21 +398,22 @@ A build that did not run gives no note (`evt.builder.not_run`, note.build.v1), s
 The coordinator asks for it again a number of times, or not at all where the request is invalid, and then tells the controller.
 #7373 is to give the author the reason.
 
-`[roles] author_cargo` switches a repository of a host from compiling in the turn to these builds:
+The rule `roles.author_cargo.HOST.REPO` switches a repository of a host from compiling in the turn to these builds. Give them a place first (units/builder/docs/shares.md):
 
-```toml
-[roles]
-author_cargo = { hgl-ai = false }
+```sh
+hgl-ai rules set builder.test_slots.HOST.REPO N --reason TEXT
+hgl-ai rules set roles.author_cargo.HOST.REPO false --reason TEXT
 ```
 
-It is read once for each turn, for the prompt and the sandbox alike.
-Then the author gets no Cargo directories, and its prompt does not have the local checks below. Each implementor's prompt has `skills/build-and-test.md` where a builder has a place, and with a compiler in the turn it says that either way will do. Without a place it names the compiler of the turn alone, or neither: then the author still runs the checks that need no compiler, and says in Ready what it checked and what could not run.
-Set `builder.test_slots.HOST.REPO` of the rules first (units/builder/docs/shares.md).
+`true` switches it back, also where the host file has `false`. HOST is the binding's host.
+Without an entry for the host and the repository, or where the rules cannot be read, `[roles] author_cargo` of the host file holds, as in `author_cargo = { hgl-ai = false }`, and without that the author compiles.
+The turn reads the rules once, at its start, and has one answer for the prompt, the sandbox and `run-build`. A change holds from the next turn, with no restart, and a turn that runs keeps what it has.
+Where compiling is off, the author gets no Cargo directories, and its prompt does not have the local checks below. Each implementor's prompt has `skills/build-and-test.md` where a builder has a place, and with a compiler in the turn it says that either way will do. Without a place it names the compiler of the turn alone, or neither: then the author still runs the checks that need no compiler, and says in Ready what it checked and what could not run.
 Directories that a task has already stay until tree removes the task.
 
 ## Local checks before Ready
 
-This holds where `author_cargo` is on for the repository, as it is by default.
+This holds where `author_cargo` is on for the repository on the host, as it is by default.
 
 Before each Ready the implementor runs the changed crates' test programs,
 the project's list checks and the cases the issue names (#6517). It fixes
@@ -828,6 +859,7 @@ place once and then says KEY and REPO#N. `anew` stands for this, with KEY as
 | The same, and `reopen` says `not-removed`: the turn is of an earlier life of the task | `hgl-ai bridge override drop NOTE --at REVISION` where the note still waits. For what the task needs now: `hgl-ai coordinator override step REPO#N assign`, or `review` as below at the head of now. For a sign-off or a contract read `hgl-ai coordinator why REPO#N` shows it; the old head is not landed |
 | A submodule has edits, or commits that its forge lacks, so that no removal goes | In the checkout on the host: push them to the submodule's forge, or drop them. Then `tree remove` again |
 | The tree is at another branch than the request's | `anew`: the new place is made at the request's branch. Only where the clean checkout is on that branch already, and the forge has it, does `hgl-ai bridge override tree set-branch KEY BRANCH` do |
+| A task moved to another host with a handoff that names no branch, and its new place is on a branch named from the title | In the checkout on the new host, between turns: `git push origin HEAD:BRANCH` with the task's branch, then `git switch -c BRANCH`. Then `hgl-ai bridge override tree set-branch KEY BRANCH --reason TEXT`. The next round end records the branch, and later moves keep it |
 | A closing turn cannot remove the place, or its round end is owed | `hgl-ai bridge override tree remove KEY`, or `anew` for the debt |
 | A merge of `main` was spoiled | The worker's own `hgl-ai roles merge-again` |
 | Another Git process, a held lock, or a tree in use | None is needed: it is tried again |
@@ -879,7 +911,18 @@ and the head have several, it compares main with the tree of their merge,
 and the prompt says so and names any file that conflicts. A stack or
 fix delta starts at its exact predecessor. Text that is not UTF-8 is shown
 with replacement characters, and the prompt names its files. An unreadable
-patch or a prompt over 16 MiB fails preparation.
+patch or a prompt over the selected seat's limit fails preparation before
+the run. Roles counts the entire prompt, including the diff. The host table's
+`max_prompt` sets the UTF-8 byte limit, which defaults to 16 MiB. For Codex,
+`max_prompt_chars` separately limits Unicode scalar values and defaults to
+1,048,576.
+
+At Ready, roles checks the full diff against the task class's review offers.
+Every stage of a fitting review path needs an offer that meets both limits.
+Roles uses its host's settings for local offers and runtime defaults for remote
+ones. If the rules cannot be read through the bridge, Ready is refused. An
+oversized diff stops Ready with its size and the seat limits so the author can
+split the change. The reviewer checks its own limits with the actual prompt.
 
 `note send --kind receipt --body-file -` takes one JSON review on stdin.
 The role checks the receipt against the request, binding and clean checkout.
@@ -1451,8 +1494,9 @@ payload:
 
 | Check | What it verifies |
 | --- | --- |
-| `git` | `git --version` runs with bounded stdout/stderr and reports a recognizable Git version |
+| `git` | `git --version` runs within `help_answer` with bounded stdout/stderr and reports a recognizable Git version |
 | `settings` | `[roles]` in the host file (or defaults when no default host file exists) parses cleanly and reports effective tuning values |
+| `rules-settings` | Last usable operating overrides and any refusal, when a turn has read the rules |
 | `tools` | `PATH` `hgl-ai` install root (and `HGL_AI_ROOT` when set) has valid `unit.toml` group registrations and executable `tree` and `cap` binaries. Warns with the names of the groups `build`, `test` and `issues` that are missing |
 
 It exits `0` when no check fails, `1` when any check fails, and `2` on usage errors (unexpected

@@ -44,6 +44,7 @@ the times in milliseconds and the positive job count.
 | `step_max_parallel` | 8 | The steps that one build runs at a time. |
 | `step_poll_ms` | 1000 | How often a waiting build looks again for what another builder process released. |
 | `step_artifacts_mib` | 256 | What the artifacts of one step may take together, and each packed program or test file alone. 0: no limit. |
+| `resource_store_mib` | 1024 | Total retained resource archives per host, also without a step pool. Lowering the limit evicts idle entries immediately. Zero removes the limit. |
 | `step_wait_report_gib` | 4 | How far a memory figure of the pool moves before a waiting build writes its record again. 0: each move counts. |
 | `build_cpu_weight` | 100 | Linux: the CPU weight of an ordinary build, 1 to 10000. See [Shares of the processors](shares.md#shares-of-the-processors). |
 | `gate_cpu_weight` | 400 | Linux: the CPU weight of the gate of a landing, 1 to 10000. |
@@ -53,7 +54,9 @@ peak of its recent runs plus the margin, scaled by `step_count_percent`
 and rounded up to bytes, at most its limit or the pool. Estimates for extra
 jobs stay whole. The memory limit is unchanged.
 The runs that count are those of the same repository, unit, step and
-purpose on this host, passed or failed. A step that was stopped does not count.
+purpose on this host, passed or failed. Until this purpose has a measurement,
+take the same number of recent runs across purposes here. A step that was
+stopped does not count.
 
 - On Linux, waiting checks share one second of memory readings. Two
   passes over the processes bracket the available memory reading for

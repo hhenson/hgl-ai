@@ -27,6 +27,9 @@ use crate::way::{Reply, State};
 /// Set by roles in a control seat's turn: the address of the turn's relay.
 pub const RELAY_ENV: &str = "HGL_AI_RELAY";
 
+/// Seconds for one read or list, including connection setup.
+const READ_WAIT_ENV: &str = "HGL_AI_RELAY_READ_WAIT_S";
+
 /// Environment variable for the per-turn bridge note credential.
 pub const NOTE_TOKEN_ENV: &str = "HGL_AI_NOTE_TOKEN";
 
@@ -73,6 +76,7 @@ fn over_tcp(address: SocketAddr) -> Dial {
 pub struct RelayHub {
     address: SocketAddr,
     dial: Dial,
+    read_wait_s: u32,
     token: String,
     clock: Arc<dyn Clock>,
 }
@@ -107,8 +111,19 @@ impl RelayHub {
                     "{RELAY_ENV} is set and {NOTE_TOKEN_ENV} holds no token of a turn"
                 ))
             })?;
+        let read_wait_s = match env.get(&OsString::from(READ_WAIT_ENV)) {
+            None => 30,
+            Some(value) => value
+                .to_str()
+                .and_then(|s| s.parse::<u32>().ok())
+                .filter(|&n| n > 0)
+                .ok_or_else(|| {
+                    HubError::Invalid(format!("{READ_WAIT_ENV} must be positive whole seconds"))
+                })?,
+        };
         Ok(Some(Self {
             address,
+            read_wait_s,
             dial: over_tcp(address),
             token: token.to_owned(),
             clock,
@@ -154,14 +169,24 @@ impl RelayHub {
 
     /// An operation with no effect: without an answer nothing was done.
     async fn ask(&self, operation: &str, value: Value, what: &str) -> Result<Value> {
-        let stream = self.connect().await?;
-        match self
-            .exchange(stream, &self.operation(operation, value))
-            .await
-        {
-            Ok(Line::Ok(ok)) => Ok(ok),
-            Ok(Line::Error(why, _)) => Err(refused(what, &why)),
-            Err(why) => Err(self.unreachable(why)),
+        let seconds = self.read_wait_s;
+        let until = self.clock.now() + chrono::Duration::seconds(seconds.into());
+        let call = async {
+            let stream = self.connect().await?;
+            self.exchange(stream, &self.operation(operation, value))
+                .await
+                .map_err(|why| self.unreachable(why))
+        };
+        let line = tokio::select! {
+            biased;
+            () = self.clock.until(until) => return Err(self.unreachable(
+                format!("{operation} {what}: no answer in {seconds}s")
+            )),
+            result = call => result?,
+        };
+        match line {
+            Line::Ok(ok) => Ok(ok),
+            Line::Error(why, _) => Err(refused(what, &why)),
         }
     }
 
@@ -724,6 +749,70 @@ mod tests {
             );
             assert_eq!(exit_code_for(&e.into()), EXIT_FAIL);
         }
+    }
+
+    #[tokio::test]
+    async fn the_read_limit_includes_connecting() {
+        let clock = ScriptedClock::at_epoch();
+        let mut vars = env(&[
+            (RELAY_ENV, NOWHERE),
+            (NOTE_TOKEN_ENV, TOKEN),
+            (READ_WAIT_ENV, "0"),
+        ]);
+        let open =
+            |vars: &BTreeMap<OsString, OsString>| RelayHub::of(vars, Arc::new(clock.clone()));
+        assert!(matches!(open(&vars), Err(HubError::Invalid(_))));
+        vars.insert(READ_WAIT_ENV.into(), "7".into());
+        let mut relay = open(&vars).unwrap().unwrap();
+        relay.dial = Arc::new(|| Box::pin(std::future::pending()));
+        let call = relay.doc_get("doc.rules.a");
+        tokio::pin!(call);
+        assert!(futures::poll!(&mut call).is_pending());
+        clock.advance(chrono::Duration::seconds(7));
+        assert!(matches!(futures::poll!(&mut call),
+            std::task::Poll::Ready(Err(HubError::Unreachable { reason, .. }))
+            if reason.contains("read") && reason.contains("7s")));
+    }
+
+    #[tokio::test]
+    async fn a_read_ends_even_if_the_relay_keeps_the_line_open() {
+        stalled_line("read").await;
+    }
+
+    #[tokio::test]
+    async fn a_list_ends_even_if_the_relay_keeps_the_line_open() {
+        stalled_line("list").await;
+    }
+
+    async fn stalled_line(operation: &str) {
+        let clock = ScriptedClock::at_epoch();
+        let (dial, mut taken) = in_memory();
+        let relay = relay_at(&(NOWHERE.to_owned(), Some(dial)), &clock);
+        let call = async {
+            match operation {
+                "read" => relay.doc_get("doc.rules.a").await.map(drop),
+                _ => relay.doc_keys("doc.rules.").await.map(drop),
+            }
+        };
+        tokio::pin!(call);
+        assert!(futures::poll!(&mut call).is_pending());
+        let mut peer = taken.next().await.unwrap();
+        let line = read_line(&mut peer).await.unwrap();
+        assert!(
+            serde_json::from_slice::<Value>(&line)
+                .unwrap()
+                .get(operation)
+                .is_some()
+        );
+        peer.write_all(b"{").await.unwrap();
+        assert!(futures::poll!(&mut call).is_pending());
+        clock.advance(chrono::Duration::minutes(5));
+        let result = futures::poll!(&mut call);
+        assert!(
+            matches!(&result, std::task::Poll::Ready(Err(HubError::Unreachable { reason, .. }))
+                if reason.contains(operation)),
+            "{result:?}"
+        );
     }
 
     #[tokio::test]

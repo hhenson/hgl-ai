@@ -109,9 +109,9 @@ impl Worker {
             return Ok(doc);
         }
         if way == "end" {
-            let mut rows = records(h).await?.into_iter();
-            if let Some(old) = rows.find(|r| r["replacement"]["id"] == id) {
-                let run = &old["replacement"];
+            let rows = self.history(h).await?;
+            if let Some(old) = rows.values().find(|d| d.value["replacement"]["id"] == id) {
+                let run = &old.value["replacement"];
                 ensure!(
                     self.acts_for(h, run, way).await?,
                     "this tester queues run {id} itself: end it then"
@@ -135,7 +135,7 @@ impl Worker {
             }
             self.acts_for(h, &d.value, "end").await?;
             let mut r = d.value;
-            line::clear(&mut r);
+            line::clear_finished(&mut r);
             let host = r["host"].as_str().unwrap_or("unknown");
             let why = format!("ended: tester {host} will not come back");
             not_run(&mut r, &why, Some("ended"));

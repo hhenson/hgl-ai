@@ -11,10 +11,11 @@
 //!
 //! A turn can end on a spent allowance long before the next reading shows it
 //! (#4135). Until a reading from after that turn, its account counts as spent.
-use crate::{Rules, Task, UsageRecord};
+use crate::evt::{At, Origin};
+use crate::{Binding, Rules, Task, UsageRecord};
 use anyhow::Result;
 use futures::{FutureExt, StreamExt};
-use hgl_ai_kit::{Hub, HubError, Revision, Time, clock::parse_stamp};
+use hgl_ai_kit::{Doc, Hub, HubError, Revision, Time, clock::parse_stamp};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -33,6 +34,15 @@ pub(crate) const SIGNED_OUT: &str = "signed-out";
 pub struct Login {
     pub host: String,
     pub login: String,
+}
+
+impl From<&Binding> for Login {
+    fn from(binding: &Binding) -> Self {
+        Self {
+            host: binding.host.clone(),
+            login: binding.account.clone().unwrap_or_default(),
+        }
+    }
 }
 
 /// What a bridge read of a login.
@@ -86,11 +96,46 @@ struct Signed {
     at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     observed: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin: Option<Origin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    observed_origin: Option<Origin>,
     signed_in: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     account: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     initial: bool,
+}
+
+impl Signed {
+    fn undated(&self) -> bool {
+        self.origin.is_none() || (self.observed.is_some() && self.observed_origin.is_none())
+    }
+
+    fn date(&mut self, state: &hgl_ai_kit::StreamState, saved: Time) {
+        let date = |seq| Origin::legacy(state, seq, Some(saved));
+        if let Some(seq) = self.observed {
+            self.observed_origin.get_or_insert_with(|| date(seq));
+        }
+        // A change cannot be younger than its last observation.
+        let origin = if self.observed_origin == Some(Origin::GONE) {
+            Origin::GONE
+        } else {
+            date(self.at)
+        };
+        self.origin.get_or_insert(origin);
+    }
+
+    fn change(&self) -> At {
+        At::of(self.at, self.origin)
+    }
+
+    fn last(&self) -> At {
+        match self.observed {
+            Some(seq) => At::of(seq, self.observed_origin),
+            None => self.change(),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -123,25 +168,63 @@ struct Wait {
 }
 
 impl Known {
-    fn decode(value: serde_json::Value) -> Result<Self> {
-        let saved: Saved = serde_json::from_value(value)?;
+    fn from_saved(saved: Saved) -> Self {
         let waits = saved.waits.into_iter().map(|w| (w.task, w.short));
         let logins = saved.logins.into_iter().map(|k| (k.login, k.signed));
-        Ok(Self {
+        Self {
             waits: waits.collect(),
             accounts: saved.accounts,
             logins: logins.collect(),
             ran_out: saved.ran_out,
             ran_out_by_host: saved.ran_out_by_host,
-        })
+        }
     }
 
     async fn read(hub: &dyn Hub) -> Result<(Self, Option<Revision>)> {
-        Ok(match hub.doc_get(WAITS).await? {
-            Some(d) if d.is_deleted() => (Self::default(), Some(d.revision)),
-            Some(d) => (Self::decode(d.value)?, Some(d.revision)),
-            None => (Self::default(), None),
-        })
+        Self::from_doc(hub, hub.doc_get(WAITS).await?).await
+    }
+
+    // Persist the inference while the old places are still beyond today's
+    // tail. Later readings may see a longer EVT and a newer document date.
+    async fn from_doc(hub: &dyn Hub, mut doc: Option<Doc>) -> Result<(Self, Option<Revision>)> {
+        while let Some(mut d) = doc {
+            if d.is_deleted() {
+                return Ok((Self::default(), Some(d.revision)));
+            }
+            let mut saved = Saved::deserialize(&d.value)?;
+            let mut revision = d.revision;
+            if saved.logins.iter().any(|k| k.signed.undated()) {
+                // The watcher and dispatch can see the same revision at
+                // different EVT tails. Serialize from the first tail read
+                // through its CAS so a later inference cannot win the race.
+                // Already dated documents never take this lock.
+                static MIGRATION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+                let _migration = MIGRATION.lock().await;
+                let state = hub.stream_state("evt.forge.pr").await?;
+                for (i, kept) in saved.logins.iter_mut().enumerate() {
+                    if kept.signed.undated() {
+                        kept.signed.date(&state, d.created);
+                        // Leave all other fields, including unknown ones, intact.
+                        let raw = &mut d.value["logins"][i];
+                        raw["origin"] = serde_json::to_value(kept.signed.origin)?;
+                        if kept.signed.observed.is_some() {
+                            raw["observed_origin"] =
+                                serde_json::to_value(kept.signed.observed_origin)?;
+                        }
+                    }
+                }
+                match hub.doc_update(WAITS, d.value, revision).await {
+                    Ok(written) => revision = written,
+                    Err(HubError::Conflict { .. }) => {
+                        doc = hub.doc_get(WAITS).await?;
+                        continue;
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            return Ok((Self::from_saved(saved), Some(revision)));
+        }
+        Ok((Self::default(), None))
     }
 
     fn signed_out(&self) -> BTreeSet<Login> {
@@ -150,23 +233,26 @@ impl Known {
     }
 
     /// Order every observation, and advance the account revision only on a change.
-    fn hear(&mut self, reading: &Reading, at: u64) {
+    fn hear(&mut self, reading: &Reading, at: At) {
         let signed_in = reading.account.is_some();
         self.accounts.extend(reading.account.clone());
         match self.logins.get_mut(&reading.login) {
-            Some(old) if old.observed.unwrap_or(old.at) < at => {
+            Some(old) if at.newer(&old.last()) => {
                 if old.signed_in != signed_in
                     || (old.account.is_some() && old.account != reading.account)
                 {
                     *old = Signed {
-                        at,
+                        at: at.seq,
+                        origin: at.origin,
                         observed: None,
+                        observed_origin: None,
                         signed_in,
                         account: reading.account.clone(),
                         initial: false,
                     };
                 } else {
-                    old.observed = Some(at);
+                    old.observed = Some(at.seq);
+                    old.observed_origin = at.origin;
                     if old.account.is_none() {
                         old.account.clone_from(&reading.account);
                     }
@@ -176,8 +262,10 @@ impl Known {
                 self.logins.insert(
                     reading.login.clone(),
                     Signed {
-                        at,
+                        at: at.seq,
+                        origin: at.origin,
                         observed: None,
+                        observed_origin: None,
                         signed_in,
                         account: reading.account.clone(),
                         initial: true,
@@ -196,10 +284,10 @@ pub(crate) fn account(runtime: &str, account: &str) -> String {
 
 /// Record that an account has readings, and whether its login is signed in.
 /// A sign-in or account change offers work again, including on redelivery.
-pub(crate) async fn heard(hub: &dyn Hub, reading: &Reading, at: u64) -> Result<bool> {
+pub(crate) async fn heard(hub: &dyn Hub, reading: &Reading, at: At) -> Result<bool> {
     let known = update(hub, |known| known.hear(reading, at)).await?;
     let signed = known.logins.get(&reading.login);
-    Ok(signed.is_some_and(|s| s.signed_in && !s.initial && s.at == at))
+    Ok(signed.is_some_and(|s| s.signed_in && !s.initial && s.change().same_place(&at)))
 }
 
 /// The logins whose newest reading says that they are signed out.
@@ -223,12 +311,12 @@ pub(crate) async fn admission_state(
         .logins
         .iter()
         .filter(|(_, signed)| !signed.initial)
-        .map(|(login, signed)| (login.clone(), signed.at))
+        .map(|(login, signed)| (login.clone(), signed.change()))
         .collect();
     Ok((known.signed_out(), waiting(known.waits), changes))
 }
 
-type LoginChanges = BTreeMap<Login, u64>;
+pub(crate) type LoginChanges = BTreeMap<Login, At>;
 
 #[cfg(test)]
 #[test]
@@ -241,17 +329,17 @@ fn unchanged_observation_orders_delayed_account_changes() {
         },
         account: Some("account-a".into()),
     };
-    known.hear(&reading, 10);
-    known.hear(&reading, 30);
+    known.hear(&reading, At::of(10, None));
+    known.hear(&reading, At::of(30, None));
     reading.account = Some("account-b".into());
-    known.hear(&reading, 20);
+    known.hear(&reading, At::of(20, None));
     reading.account = None;
-    known.hear(&reading, 25);
+    known.hear(&reading, At::of(25, None));
     let signed = &known.logins[&reading.login];
     assert_eq!(signed.account.as_deref(), Some("account-a"));
     assert_eq!(signed.at, 10);
     assert_eq!(signed.observed, Some(30));
-    known.hear(&reading, 40);
+    known.hear(&reading, At::of(40, None));
     assert!(known.signed_out().contains(&reading.login));
     assert_eq!(known.logins[&reading.login].at, 40);
 }
@@ -458,12 +546,7 @@ pub(crate) async fn watch(hub: Arc<dyn Hub>, kept: crate::Kept) -> Result<()> {
         tokio::select! {
             doc = lists.next() => {
                 let Some(doc) = doc else { return Ok(()) };
-                let doc = doc?;
-                known = if doc.is_deleted() {
-                    Known::default()
-                } else {
-                    Known::decode(doc.value)?
-                };
+                known = Known::from_doc(hub.as_ref(), Some(doc?)).await?.0;
             }
             doc = account => {
                 let Some(doc) = doc else { return Ok(()) };

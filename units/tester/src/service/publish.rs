@@ -110,6 +110,7 @@ pub(super) async fn settle(worker: &Worker, h: &dyn Hub, r: &Value) -> Result<()
         "claims",
         "night_pending",
         "fingerprint",
+        "place_wait",
         "test_plan",
         "kept_gate",
         "version",
@@ -178,8 +179,12 @@ pub(super) async fn settle(worker: &Worker, h: &dyn Hub, r: &Value) -> Result<()
             }
             let mut verdict = body.clone();
             verdict["word"] = r["status"].clone();
+            // v1 has no Ready on a merged tree. A Ready of the head alone keeps v1,
+            // as its build event does.
+            let merged = r["purpose"] == "ready" && r["base_sha"].is_string();
             h.publish(
                 Draft::new("evt.tester.verdict", verdict)
+                    .v(if merged { 2 } else { 1 })
                     .id(format!("run-{id}-v"))
                     .about(about.clone()),
             )

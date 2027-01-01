@@ -104,11 +104,11 @@ export function step(name, reason) {
   return STEPS[name] ?? name ?? "";
 }
 
-/**
- * Whether all that state says is that a seat reported a block: not why, and not whether other
- * work or a person ends it. The coordinator's words replace this one where it could escalate.
- */
-const reported = ({ state }) => state?.name === "WAITING" && state.for === "owner" && state.detail === "blocked";
+const labelledBlocked = (t) => t.labels?.some((l) => l.toLowerCase() === "blocked");
+
+/** A label can also accompany a coordinator decision. Only the marker identifies a report. */
+const reported = (t) => t.state?.name === "WAITING" && t.state.for === "owner"
+  && t.state.detail === "blocked";
 
 /**
  * The task's state, with a reported block by a word of its own. `asked`: a question about the
@@ -317,7 +317,9 @@ export function row(key, t, status, title = "", asked = false, locale = [], docs
   const landed = t.landed && stateName === "DONE";
   // The title of a fault says what was wrong, so alone it reads as if that had landed.
   const fixed = landed && PRIORITY.test(title) ? "Fixed: " : "";
-  const usualSec = docs && !t.closed_at && activeTask(stateName, state?.for) ? usualFor(docs, t, area) : null;
+  const stopped = t.state?.for === "owner" || (labelledBlocked(t) && !busy.has(key));
+  const usualSec = docs && !stopped && !t.closed_at && activeTask(stateName, state?.for)
+    ? usualFor(docs, t, area) : null;
   const usualMs = usualSec === null ? null : usualSec * 1000;
   // Eligibility can change without a change of state.
   const since = stateName === "QUEUED" ? null : state?.since ?? null;
@@ -413,7 +415,7 @@ export function themes(docs, status, now, locale = []) {
     .sort(([, a], [, b]) => a.issue - b.issue)
     .map(([key, t]) => ({
       ...row(key, t, status, titled(docs, key), asked.has(key), locale, docs, now),
-      stopped: t.labels.some((l) => l.toLowerCase() === "blocked"),
+      stopped: labelledBlocked(t),
     }));
   const within = (r, most) => now - time(r.since) < most * 3_600_000;
   const told = landed.filter((r) => within(r, WEEK)).map((r) => ({ ...r, title: docs[TASK + r.key].headline ?? r.title }));
@@ -581,7 +583,7 @@ function became({ answer, messages = [] }) {
   else if (answer.dropped) out.push({ at: null, says: `Nobody takes it: ${answer.dropped}`, bad: true });
   else out.push({ at: null, says: "Still on its way to who asked" });
   const came = messages.findLast((m) => m.outcome);
-  if (came) out.push({ at: time(came.at), says: came.body });
+  if (came) out.push({ at: time(came.at), says: came.body ?? "See the thread for the outcome." });
   return out;
 }
 
@@ -613,7 +615,7 @@ export function questions(docs, status) {
       answer: q.answer ? answered(q) : "",
       became: q.answer ? became(q) : [],
       ended: ENDED[q.state] ?? "",
-      messages: (q.messages ?? []).map((m) => ({ who: m.sender === "owner" ? "You" : m.sender, at: time(m.at), says: m.body })),
+      messages: (q.messages ?? []).map((m) => ({ who: m.sender === "owner" ? "You" : m.sender, at: time(m.at), says: m.body ?? "" })),
       older: q.older ?? 0,
     };
   });
@@ -1000,6 +1002,7 @@ export function proposals(docs, status, now) {
       since: p.at,
       at: time(p.at),
       ended: time(p.ended_at),
+      needsWords: p.act === "pass" && t.messages?.some((m) => m.id === p.message && m.body === undefined),
       facts: facts(p, t, docs, status),
       became: outcome(p, t, status),
       // It changes what the deputy may do.
@@ -1231,20 +1234,23 @@ function progress(docs) {
 
 const leftOut = (row) => row.selection === "unrelated" || Boolean(row.trigger_skip);
 
+export const FIRST_TEST_DAYS = 8;
+
 /**
  * How many first tests of a task failed: a line for each repository, with its platforms. `rows`
  * are the first tests, as the console found them; `null`: it has not read them all yet. One
  * whose record states no end is in neither span and is counted as `undated`.
  */
-export function firstTests(rows, now) {
-  const spans = [["day", now - DAY, now], ["before", now - 8 * DAY, now - DAY]];
+export function firstTests(rows, now, days = FIRST_TEST_DAYS) {
+  const start = now - days * DAY;
+  const spans = [["day", now - DAY, now], ["before", start, now - DAY]];
   const share = (of) => Object.fromEntries(spans.map(([name, from, to]) => {
     const ended = of.filter((r) => time(r.at) > from && time(r.at) <= to);
     const failed = ended.filter((r) => r.failed).length;
     return [name, { failed, ended: ended.length, share: ended.length ? `${Math.round((100 * failed) / ended.length)}%` : "" }];
   }));
   const by = (of, field) => [...new Set(of.map((r) => r[field]))].sort(text).map((name) => [name, of.filter((r) => r[field] === name)]);
-  const shown = (rows ?? []).filter((r) => !r.at || (time(r.at) > now - 8 * DAY && time(r.at) <= now));
+  const shown = (rows ?? []).filter((r) => !r.at || (time(r.at) > start && time(r.at) <= now));
   return by(shown, "repo").map(([repo, all]) => [repo, all, all.filter((r) => r.at)]).map(([repo, all, of]) => ({
     repo,
     ...share(of),

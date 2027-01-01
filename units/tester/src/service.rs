@@ -81,6 +81,12 @@ fn shorten_failures(run: &mut Value) -> bool {
     more
 }
 
+/// The longest reason that the ended run `r` has room for.
+fn reason_room(r: &Value) -> Result<usize> {
+    let rest = serde_json::to_vec(r)?.len() + (1 << 10);
+    Ok(RUN_LIMIT.saturating_sub(rest).max(HUB_MESSAGE))
+}
+
 fn fit_result(run: &mut Value) -> Result<()> {
     // The output is also in the log. A verdict and its rows are only here.
     while serde_json::to_vec(run)?.len() > RUN_LIMIT && shorten_failures(run) {}
@@ -256,12 +262,12 @@ async fn visible_after(h: &dyn Hub, name: &str, previous: Option<Revision>) -> R
     }
 }
 fn next_id(m: &Message, part: &str) -> String {
-    let hash = crate::lane::digest(format!("{}:{part}", m.env.id).as_bytes());
-    format!(
-        "{}-{:06x}",
-        m.env.time.format("%Y%m%d-%H%M%S"),
-        hash & 0xffffff
-    )
+    run_id(&m.env.id, m.env.time, part)
+}
+
+fn run_id(event: &str, time: hgl_ai_kit::Time, part: &str) -> String {
+    let hash = crate::lane::digest(format!("{event}:{part}").as_bytes());
+    format!("{}-{:06x}", time.format("%Y%m%d-%H%M%S"), hash & 0xffffff)
 }
 
 pub struct Tester {
@@ -304,7 +310,7 @@ impl Tester {
             }
             "evt.builder.built" => {
                 // Validate the declared version without falling back to an older reader.
-                ensure!(matches!(m.env.v, 1..=3), "unsupported version");
+                ensure!(matches!(m.env.v, 1..=4), "unsupported version");
                 format!("evt.builder.built.v{}", m.env.v)
             }
             kind => format!("{kind}.v1"),
@@ -505,7 +511,7 @@ pub async fn records(h: &dyn Hub) -> Result<Vec<Value>> {
 }
 use crate::client::summary::HUB_MESSAGE;
 use crate::{
-    build::{BuildStatus, ReuseKind, StepStatus, Summary},
+    build::{BuildStatus, NotRunCause, ReuseKind, StepStatus, Summary},
     exec::{Cancel, launch::RECOVERY},
     lane::{self, Lane, field, task},
     plan,
@@ -540,11 +546,18 @@ mod standby;
 type Active = Arc<Mutex<HashMap<String, (Cancel, tokio::sync::watch::Receiver<bool>)>>>;
 enum Recovery {
     Nights,
+    OutputScan,
     BindingList(Arc<BTreeSet<String>>),
     Binding(Arc<BTreeSet<String>>, Option<Revision>),
     Run,
     Finish(Box<Result<Summary>>),
     Replacement(Value),
+}
+
+fn retry_delays() -> impl Iterator<Item = chrono::Duration> {
+    std::iter::successors(Some(chrono::Duration::seconds(1)), |delay| {
+        Some((*delay * 2).min(chrono::Duration::minutes(1)))
+    })
 }
 
 // Set the first deadline before spawning background work. A stop can
@@ -557,8 +570,8 @@ async fn retry_on_clock<T, F: Future<Output = Result<Option<T>>>>(
     stop: impl Future<Output = T>,
     mut attempt: impl FnMut() -> F,
 ) -> T {
-    let mut delay = chrono::Duration::seconds(1);
-    let mut next = start + delay;
+    let mut delays = retry_delays();
+    let mut next = start + delays.next().unwrap();
     tokio::pin!(stop);
     loop {
         tokio::select! {
@@ -571,8 +584,7 @@ async fn retry_on_clock<T, F: Future<Output = Result<Option<T>>>>(
             Ok(None) => {}
             Err(e) => tracing::warn!(%id,%e,"still recovering run"),
         }
-        delay = (delay * 2).min(chrono::Duration::minutes(1));
-        next = clock.now() + delay;
+        next = clock.now() + delays.next().unwrap();
     }
 }
 
@@ -739,6 +751,7 @@ pub struct Worker {
     intake: Arc<tokio::sync::Mutex<Intake>>,
     // The saved runs of all testers.
     history: Arc<tokio::sync::OnceCell<hgl_ai_kit::Held>>,
+    builds: Arc<tokio::sync::OnceCell<hgl_ai_kit::Held>>,
     // Serialize closure and watch cleanup. A blocking removal or startup
     // takeover can outlive its caller, so shutdown also waits on this lock.
     root_cleanup: Arc<tokio::sync::Mutex<()>>,
@@ -797,6 +810,7 @@ impl Worker {
             line: Arc::new(tokio::sync::watch::Sender::new(line::Line::with(limits))),
             intake: Default::default(),
             history: Default::default(),
+            builds: Default::default(),
             root_cleanup: Default::default(),
             cleanups: Default::default(),
             discovery: Default::default(),
@@ -820,7 +834,7 @@ impl Worker {
         self.check_identity(h.as_ref())?;
         let lane = self.lane.clone();
         let held = self.root_cleanup.clone().lock_owned().await;
-        tokio::task::spawn_blocking(move || {
+        let local = tokio::task::spawn_blocking(move || {
             let _held = held;
             #[cfg(unix)]
             {
@@ -836,7 +850,7 @@ impl Worker {
             lane.prepare_scratch();
             // What a kill left: the commands of those runs have ended.
             lane.clear_scratch(None);
-            Ok::<(), anyhow::Error>(())
+            Ok::<_, anyhow::Error>(lane::unmarked_runs(&lane.cfg.root))
         })
         .await??;
         // This tester has the root alone and no run has begun, so a lock file that nobody
@@ -844,17 +858,23 @@ impl Worker {
         if let Err(e) = self.lane.live.others() {
             tracing::warn!(%e, "could not remove the lock files of ended runs");
         }
-        let saved = self.history(h.as_ref()).await?;
-        let mut rows: Vec<_> = saved.values().map(|d| d.value.clone()).collect();
+        let local = local.unwrap_or_else(|e| {
+            tracing::warn!(%e,"local test output needs another scan");
+            self.retry(h.clone(), "local test output".into(), Recovery::OutputScan);
+            BTreeSet::new()
+        });
+        let saved = retry_unreachable(h.as_ref(), PREFIX, || self.history(h.as_ref())).await?;
+        let rows = saved.values().map(|d| &d.value);
+        let mut recovered = HashMap::new();
         let mut intake = Intake::starting();
         let known: BTreeSet<_> = rows
-            .iter()
+            .clone()
             .filter_map(|r| r["id"].as_str().map(str::to_owned))
             .collect();
         // Reserve promised replacements before recovery can create gate retries.
         let mut missing = Vec::new();
         let mut returns = Vec::new();
-        for r in &rows {
+        for r in rows.clone() {
             if let Ok(id) = field(r, "id") {
                 self.register(&mut intake, id, r);
             }
@@ -867,7 +887,7 @@ impl Worker {
             }
         }
         *self.intake.lock().await = intake;
-        for r in &mut rows {
+        for r in rows.clone() {
             if !self.owns(r) {
                 if self.former(r)
                     && let Ok(id) = field(r, "id")
@@ -886,6 +906,9 @@ impl Worker {
             }
             let Ok(id) = field(r, "id") else { continue };
             if r["status"] == "queued" || r["published"] == true {
+                if r["published"] == true && Self::disposable(r) && local.contains(id) {
+                    self.schedule_cleanup(&h, id);
+                }
                 continue;
             }
             if r["status"] == "running"
@@ -901,10 +924,17 @@ impl Worker {
             }
             // A saved result can add measurements that were absent at the crash.
             if r["status"] == "running" {
-                *r = get(h.as_ref(), id).await?.value;
+                let doc = retry_unreachable(h.as_ref(), id, || get(h.as_ref(), id)).await?;
+                recovered.insert(id, doc.value);
             }
         }
-        self.lane.learn(&rows);
+        self.lane.learn(rows.map(|r| {
+            r["id"]
+                .as_str()
+                .and_then(|id| recovered.get(id))
+                .unwrap_or(r)
+        }));
+        drop(saved);
         for (next, run) in missing {
             self.submit_replacement(h.clone(), &next, run).await;
         }
@@ -940,7 +970,7 @@ impl Worker {
                     watcher.watch_claims(&bus).await;
                 }
             };
-            tokio::join!(peers, watcher.watch_kept(&bus));
+            tokio::join!(peers, watcher.watch_builds(&bus));
         }));
         // A blocked queue write must not delay unrelated runs or startup.
         for (id, worker) in returns {
@@ -1003,10 +1033,11 @@ impl Worker {
                 || async {
                     match &work {
                         Recovery::Nights => worker.restore_nights(h.as_ref()).await,
+                        Recovery::OutputScan => worker.rescan_output(&h).await,
                         Recovery::BindingList(known) => worker.restore_prefix(&h, &id, known).await,
-                        Recovery::Binding(known, intent) => {
+                        Recovery::Binding(known, expected) => {
                             return worker
-                                .restore_binding(h.as_ref(), &id, known, *intent)
+                                .restore_binding(h.as_ref(), &id, known, *expected)
                                 .await;
                         }
                         Recovery::Finish(outcome) => worker.finish(h.as_ref(), &id, outcome).await,
@@ -1144,6 +1175,31 @@ impl Worker {
     fn shared(&self, text: &str, max: usize) -> String {
         self.lane
             .with_roots(|roots| crate::redact::shared(text, roots, max))
+    }
+    /// The reason that refuses the named tests of `r`. The asker corrects the request from
+    /// it, so where the record has no room for all of `why`, the run's log has it.
+    fn refusal(&self, r: &Value, why: &str) -> Result<String> {
+        let room = reason_room(r)?;
+        let whole = self.shared(why, usize::MAX);
+        if whole.len() <= room {
+            return Ok(whole);
+        }
+        let id = field(r, "id")?;
+        let rest = match self.lane.keep_refusal(r, why) {
+            Ok(bytes) => {
+                let part = crate::log::MAX;
+                format!(
+                    "; the whole reason has {bytes} bytes, read {part} at a time: \
+                     `hgl-ai test log {id} --bytes 0-{part}`, then {part}-{} and so on",
+                    2 * part
+                )
+            }
+            Err(e) => {
+                tracing::warn!(%id, %e, "could not keep the whole reason");
+                "; the rest of the reason could not be saved".into()
+            }
+        };
+        Ok(self.shared(why, room.saturating_sub(rest.len())) + &rest)
     }
     fn check_submission(r: &Value) -> Result<(&str, Option<crate::asker::Asker>)> {
         let id = field(r, "id")?;
@@ -1385,7 +1441,11 @@ impl Worker {
             () = cancelled(cancel) => bail!("ended"),
             permit = self.ending.get(id.into()).acquire_owned() => drop(permit?),
         }
-        let mut d = get(h.as_ref(), id).await?;
+        let mut d = tokio::select! {
+            biased;
+            () = cancelled(cancel) => bail!("ended"),
+            read = retry_unreachable(h.as_ref(), id, || get(h.as_ref(), id)) => read?,
+        };
         if d.value["status"] != "queued"
             || !d.value["night_pending"].is_null()
             || !self.current(&d.value)
@@ -1434,6 +1494,16 @@ impl Worker {
             r["kind"] != "release" || r["full"].is_null() || r["full"] == plan::full(r, &b),
             "build leaves out other steps than its event says"
         );
+        let empty = tokio::select! {
+            biased;
+            () = cancelled(cancel) => bail!("ended"),
+            result = self.lane.release_recipe(h.as_ref(), r, &b, false) => result?,
+        };
+        if let lane::ReleaseRecipe::Empty(steps, revision) = empty {
+            self.finish_empty(h, r, &b, cancel, begun, (steps, revision))
+                .await?;
+            return Ok(());
+        }
         if r["kind"] == "release" && r["purpose"] != "nightly" {
             let name = crate::admit::identity(r, &b)?;
             d = advance(h.as_ref(), id, self.claim(), |r| {
@@ -1457,11 +1527,42 @@ impl Worker {
         }
         let r = &d.value;
         let repo = r["repo"].as_str().unwrap_or_default();
-        let mut turn = self.enter_run(id, repo, crate::lane::landing(r));
+        let check_ready = Lane::needs_ready_recipe(r, &b);
+        let mut turn = self.enter_run_checking(id, repo, crate::lane::landing(r), check_ready);
+        let checked = if check_ready {
+            // A queued Ready needs this artifact for execution anyway. Keep its
+            // entry ineligible until the recipe establishes that it has work.
+            let empty = line::beside(
+                async {
+                    tokio::select! {
+                        biased;
+                        () = cancelled(cancel) => bail!("ended"),
+                        result = self.lane.release_recipe(h.as_ref(), r, &b, true) => result,
+                    }
+                },
+                self.keep_stated(h.as_ref(), id),
+            )
+            .await?;
+            match empty {
+                lane::ReleaseRecipe::Empty(steps, revision) => {
+                    drop(turn);
+                    self.finish_empty(h, r, &b, cancel, begun, (steps, revision))
+                        .await?;
+                    return Ok(());
+                }
+                lane::ReleaseRecipe::Runnable(recipe) => {
+                    turn.recipe_checked();
+                    Some(*recipe)
+                }
+                lane::ReleaseRecipe::Unchecked => bail!("Ready recipe was not checked"),
+            }
+        } else {
+            None
+        };
         let follow = admission::follow_gate(self, h.as_ref(), id, r);
         line::beside(
             async {
-                self.wait_for_place(h.as_ref(), r, &b, &turn, cancel)
+                self.wait_for_place(h.as_ref(), r, &b, &turn, cancel, checked.as_ref())
                     .await?;
                 // The newer build can be known before its event has ended this run.
                 replaced::check(h.as_ref(), r, &b).await?;
@@ -1492,7 +1593,7 @@ impl Worker {
                     biased;
                     _ = self.quieted() => None,
                     result = line::beside(
-                        self.lane.prepare(h.as_ref(), r, dir.clone(), &fetch, send),
+                        self.lane.prepare(h.as_ref(), r, dir.clone(), &fetch, send, checked.map(|recipe| (&b, recipe))),
                         progress::fetching(h.as_ref(), id, self.claim(), updates.clone()),
                     ) => Some(result),
                 };
@@ -1501,6 +1602,10 @@ impl Worker {
                     progress::stop_fetch(&fetch, updates).await;
                     return self.give_back(h.clone(), id, dir, cancel).await;
                 };
+                if prepared.is_err() {
+                    // A failed fetch may still have a blocking sibling using work.
+                    progress::stop_fetch(&fetch, updates).await;
+                }
                 let result = async {
                     let job = prepared?;
                     advance(h.as_ref(), id, self.claim(), |r| {
@@ -1651,7 +1756,7 @@ impl Worker {
             && self.return_marker(id).try_exists()?
         {
             d.value["status"] = "queued".into();
-            line::clear(&mut d.value);
+            line::clear_for_requeue(&mut d.value);
             d.value.as_object_mut().unwrap().remove("taking");
             d.revision = h.doc_update(&d.name, d.value.clone(), d.revision).await?;
         }
@@ -1724,6 +1829,30 @@ impl Worker {
             self.count_return(id);
         } else if !pending(&saved.value) {
             self.retire_return(id)?;
+        }
+        Ok(())
+    }
+
+    async fn finish_empty(
+        &self,
+        h: Bus,
+        r: &Value,
+        b: &Value,
+        cancel: &Cancel,
+        begun: &AtomicBool,
+        (steps, revision): (Vec<crate::build::StepSummary>, u64),
+    ) -> Result<()> {
+        let id = field(r, "id")?;
+        replaced::check(h.as_ref(), r, b).await?;
+        self.check_open(h.as_ref(), r, cancel).await?;
+        begun.store(true, Ordering::Relaxed);
+        if let Some(d) = self.begin(h.as_ref(), id, None).await? {
+            let mut summary: Summary = serde_json::from_value(d.value)?;
+            summary.status = BuildStatus::Pass;
+            summary.recipe_rev = Some(revision);
+            summary.total_steps = Some(steps.len() as u32);
+            summary.steps = steps;
+            self.finish_job(h, id, Ok(summary)).await;
         }
         Ok(())
     }
@@ -1869,7 +1998,7 @@ impl Worker {
                 .get(id)
                 .is_some_and(|(c, _)| c.is_cancelled());
         // What it waited for is no reason of its end.
-        line::clear(&mut r);
+        line::clear_finished(&mut r);
         let ended = anyhow::anyhow!("ended");
         let void = match cancelled {
             true => Some(&ended),
@@ -1918,7 +2047,11 @@ impl Worker {
                 if s.status == BuildStatus::Fail {
                     r["kept"] = true.into()
                 }
-                if !judged(&r) {
+                if s.not_run_cause == Some(NotRunCause::InvalidRequest)
+                    && let Some(why) = &s.reason
+                {
+                    r["reason"] = self.refusal(&r, why)?.into()
+                } else if !judged(&r) {
                     r["reason"] = self
                         .shared(
                             &bounded
@@ -1934,8 +2067,14 @@ impl Worker {
                 tracing::warn!(%id, %error, %cause, "run ends without a result");
                 // The error itself tells the cause, not what is left to share.
                 let whole = e.to_string();
-                let reason = self.shared(&crate::recipe::told(e), 240);
+                let refused = e.downcast_ref::<crate::driver::NoPlan>();
+                let refused = refused.is_some_and(|e| e.invalid);
+                let reason = match refused {
+                    true => self.refusal(&r, &whole)?,
+                    false => self.shared(&crate::recipe::told(e), 240),
+                };
                 let cause = match whole.as_str() {
+                    _ if refused => Some("invalid-request"),
                     "ended" | "tester restarted" => Some("ended"),
                     "no tester for this platform" => Some("no-tester"),
                     _ => None,
@@ -1961,21 +2100,71 @@ impl Worker {
         if let Err(e) = self.retire_return(id) {
             tracing::warn!(%id, %e, "could not retire queue return");
         }
-        if r["published"] == true {
-            return Ok(());
-        }
-        if r["taking"] == true {
+        if r["published"] != true && r["taking"] == true {
             ensure!(!self.lane.launcher.fenced(), "retaining claim, {RECOVERY}");
             if r["freed"] != true && task(&r).is_some() {
                 publish::mark(h, id, "freed").await?;
             }
         }
-        let prune = task(&r).is_none() && r["status"] == "pass" && r["taking"] == true;
-        announce(self, h, r).await?;
+        // A transfer clears taking, but a previous attempt here can
+        // still have output even if the final attempt never took a directory.
+        let prune = Self::disposable(&r);
+        let diagnostic = r["status"] != "pass";
+        if r["published"] != true {
+            announce(self, h, r).await?;
+        }
         if prune {
-            let _ = lane::age_out(&self.lane.cfg.root, id);
+            // A job can publish from inside its own active registration.
+            // Defer removal until its last local copy and live lock are gone.
+            let bus = self.serving.lock().unwrap().clone();
+            if let Some(bus) = bus
+                && self.active.lock().unwrap().contains_key(id)
+            {
+                self.schedule_cleanup(&bus, id);
+            } else {
+                self.retire_output(id, diagnostic).await?;
+            }
         }
         Ok(())
+    }
+
+    fn disposable(r: &Value) -> bool {
+        task(r).is_none()
+            && (r["status"] == "pass"
+                || (lane::shared(r) && matches!(r["status"].as_str(), Some("not-run" | "stopped"))))
+    }
+
+    async fn rescan_output(&self, h: &Bus) -> Result<()> {
+        let held = self.root_cleanup.clone().lock_owned().await;
+        let root = self.lane.cfg.root.clone();
+        let ids = tokio::task::spawn_blocking(move || {
+            let _held = held;
+            lane::unmarked_runs(&root)
+        })
+        .await??;
+        for id in ids {
+            self.schedule_cleanup(h, &id);
+        }
+        Ok(())
+    }
+
+    async fn retire_output(&self, id: &str, diagnostic: bool) -> Result<()> {
+        let held = self.root_cleanup.clone().lock_owned().await;
+        ensure!(!self.lane.launcher.fenced(), RECOVERY);
+        let root = self.lane.cfg.root.clone();
+        let id = id.to_owned();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let _held = held;
+            if lane::unmarked(&root, &id)? {
+                if diagnostic {
+                    lane::retire_copy(&root, &id)?;
+                } else {
+                    lane::age_out(&root, &id)?;
+                }
+            }
+            Ok(())
+        })
+        .await?
     }
     fn former(&self, r: &Value) -> bool {
         !self.owns(r)
@@ -1984,10 +2173,10 @@ impl Worker {
                 .is_some_and(|rows| rows.iter().any(|row| self.owns(row)))
     }
 
-    /// A run outside a task that another host took over and passed. Its result is sent,
+    /// A run outside a task that another host took over and settled. Its result is sent,
     /// so what an earlier attempt left here is no longer evidence.
     fn superseded(&self, r: &Value) -> bool {
-        self.former(r) && task(r).is_none() && r["published"] == true && r["status"] == "pass"
+        self.former(r) && Self::disposable(r) && r["published"] == true
     }
 
     /// Whether this host still runs such a run, or has output of it that cannot age out.
@@ -1995,7 +2184,8 @@ impl Worker {
         self.superseded(r)
             && field(r, "id").is_ok_and(|id| {
                 self.active.lock().unwrap().contains_key(id)
-                    || lane::unmarked(&self.lane.cfg.root, id)
+                    // A failed probe needs the same retry job as missing markers.
+                    || lane::unmarked(&self.lane.cfg.root, id).unwrap_or(true)
             })
     }
 
@@ -2035,12 +2225,12 @@ impl Worker {
         let attempt = || async {
             if let Some(row) = h.doc_get(&key(id)).await? {
                 ensure!(row.value["id"] == id, "run key mismatch");
-                self.clean_former(h, &row.value).await?;
+                self.clean_output(h, &row.value).await?;
             }
             Ok(Some(()))
         };
         if let Err(e) = attempt().await {
-            tracing::warn!(%id, %e, "former run needs cleanup");
+            tracing::warn!(%id, %e, "published or former run needs cleanup");
             let clock = h.clock();
             let start = clock.now();
             retry_on_clock(clock, start, id, std::future::pending(), attempt).await;
@@ -2049,7 +2239,7 @@ impl Worker {
 
     // A closed run stays closed even after another assignment of its task.
     // Only its own directory and index belong to the former attempt.
-    async fn clean_former(&self, h: &dyn Hub, r: &Value) -> Result<()> {
+    async fn clean_output(&self, h: &dyn Hub, r: &Value) -> Result<()> {
         if self.former(r)
             && let Some(t) = task(r)
             && (r["gone"] == true || r["closed"] == true || closing::is_closed(h, &t).await?)
@@ -2059,21 +2249,17 @@ impl Worker {
             let name = t.to_string();
             self.remove_local(t, vec![id.into()]).await?;
             self.intake.lock().await.forget(&name, id);
-        } else if self.left_behind(r) {
+        } else if self.superseded(r) {
             let id = field(r, "id")?.to_owned();
             self.stop_local(&id).await;
-            let held = self.root_cleanup.clone().lock_owned().await;
-            ensure!(!self.lane.launcher.fenced(), RECOVERY);
-            let root = self.lane.cfg.root.clone();
-            tokio::task::spawn_blocking(move || -> Result<()> {
-                let _held = held;
-                // The job can have ended before it made any output.
-                if lane::unmarked(&root, &id) {
-                    lane::age_out(&root, &id)?;
-                }
-                Ok(())
-            })
-            .await??;
+            self.retire_output(&id, r["status"] != "pass").await?;
+        } else if self.owns(r) && r["published"] == true && Self::disposable(r) {
+            let id = field(r, "id")?;
+            let active = self.active.lock().unwrap().get(id).cloned();
+            if let Some((_, mut done)) = active {
+                let _ = done.wait_for(|v| *v).await;
+            }
+            self.retire_output(id, r["status"] != "pass").await?;
         }
         Ok(())
     }
@@ -2160,14 +2346,35 @@ impl Worker {
                 // for a definitive read of the leader.
                 intake.reserved.insert(id.clone());
                 drop(intake);
-                leader = match read_leader().await {
+                // An unchanged read can race a delayed update. Fence that
+                // revision with its original value before freeing the id.
+                let expected = leader.revision;
+                let resolve = || async {
+                    let mut current = read_leader().await?;
+                    ensure!(current.revision >= expected, "stale replacement read");
+                    if matches!(e, HubError::Unreachable { .. }) && current.revision == expected {
+                        match h
+                            .doc_update(&current.name, current.value.clone(), expected)
+                            .await
+                        {
+                            Ok(rev) => current.revision = rev,
+                            Err(HubError::Conflict { .. }) => {
+                                current = read_leader().await?;
+                                ensure!(current.revision > expected, "stale replacement read");
+                            }
+                            Err(error) => return Err(error.into()),
+                        }
+                    }
+                    Ok::<_, anyhow::Error>(current)
+                };
+                leader = match resolve().await {
                     Ok(current) => current,
                     Err(read) => {
                         tracing::warn!(%id, %e, %read, "replacement commit uncertain");
                         let clock = h.clock();
                         let start = clock.now();
                         retry_on_clock(clock, start, &id, std::future::pending(), || async {
-                            read_leader().await.map(Some)
+                            resolve().await.map(Some)
                         })
                         .await
                     }
@@ -2303,42 +2510,8 @@ impl Worker {
                     && b["status"] == "pass"
                     && b["test"].is_object() =>
             {
-                // Even a peer on another platform must be able to record a
-                // placed Ready if the chosen tester never saw the event.
-                let claims = self.claims(h, b);
-                if !claims && b["purpose"] != "ready" {
-                    return Ok(());
-                }
-                let build = field(b, "id")?;
-                let mut id = next_id(m, build);
-                let mut r = plan::event(h, &self.lane.cfg.host, &id, m, b).map_err(refusal)?;
-                // No later try would make room for a result.
-                let (_, asker) = Self::check_submission(&r).map_err(refusal)?;
-                let placed = match &asker {
-                    Some(asker) => self.check_asked(h, &r, asker).await?,
-                    None => false,
-                };
-                if placed {
-                    r["host"] = r["builder"].clone();
-                    closing::date(h, &mut r).await?;
-                } else if !claims {
-                    return Ok(());
-                }
-                // `unskip` gives the event once, so a lost answer is no refusal.
-                retry_unreachable(h, &id, || self.note_gate(h, &r)).await?;
-                // An event that is published again has a later time. Its run keeps the first.
-                id = retry_unreachable(h, &id, || self.bind(h, m, build)).await?;
-                r["id"] = id.clone().into();
-                if !placed
-                    && h.host().is_some()
-                    && let Some(saved) = self.existing_or_peer_claim(h, &key(&id), b).await?
-                    && !self.owns(&saved.value)
-                {
-                    Self::check_replay(&saved.value, &r)?;
-                } else {
-                    self.queue_checked(h, &r, &id, true).await?;
-                }
-                retry_unreachable(h, &id, || self.drop_replaced(h, &r)).await?;
+                self.automatic(h, b, &m.env.id, m.env.time, m.env.about.as_ref())
+                    .await?;
             }
             "evt.scheduler.tick" if b["schedule"] == "nightly" => {
                 self.plan_night(h, m).await?;
@@ -2466,6 +2639,22 @@ mod tests {
             doc = writes.next() => assert_eq!(doc.unwrap().unwrap().value["id"], ask.body["id"]),
         }
         assert_eq!(DERIVATIONS.with(|count| count.get()), 1);
+    }
+
+    /// hgl-ai#7431
+    #[test]
+    fn a_refusal_whose_rest_cannot_be_saved_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = serde_json::from_value(json!({"host":"test-a","root":dir.path()})).unwrap();
+        let w = Worker::new(Lane::new(cfg).unwrap());
+        // The run has no directory for a log.
+        let r = json!({"id":"20261218-181500-6e7f80"});
+        assert_eq!(w.refusal(&r, "no step a").unwrap(), "no step a");
+        let why = format!("no step {}", "a, ".repeat(RUN_LIMIT / 3));
+        let told = w.refusal(&r, &why).unwrap();
+        assert!(told.starts_with("no step a, a, "));
+        assert!(told.ends_with("…; the rest of the reason could not be saved"));
+        assert!(told.len() <= reason_room(&r).unwrap());
     }
 
     #[tokio::test(start_paused = true)]
@@ -2863,18 +3052,20 @@ mod tests {
             (rows.len(), rows[0]["message"].as_str().unwrap().to_owned())
         };
         let blocks: String = (0..5000).map(|n| format!("error: e{n}\n")).collect();
-        let closing = "[reasons 5001, shown 5000; output: LOG]";
-        let (rows, message) = fitted(200, &format!("why\n{blocks}{closing}"));
+        let closing = |n| {
+            format!(
+                "[reasons 5001, shown {n}; parser 1; block lines {}; output: LOG]",
+                vec!["1"; n].join(",")
+            )
+        };
+        let (rows, message) = fitted(200, &format!("why\n{blocks}{}", closing(5000)));
         let left = message.matches("error: ").count();
         assert!(rows == 200 && message.starts_with("why\nerror: e0\n"));
-        assert!(message.ends_with(&format!(
-            "\n[reasons 5001, shown at most {}; output: LOG]",
-            left + 1
-        )));
+        assert!(message.ends_with(&closing(left)));
         // The line that names the log goes after all other output, and before a test does.
-        let bare = format!("why\nerror: {}\n{closing}", "e".repeat(60));
-        let closed = "why\n[reasons 5001, shown at most 1; output: LOG]";
-        assert_eq!(fitted(10_300, &bare), (10_300, closed.to_owned()));
+        let bare = format!("why\nerror: {}\n{}", "e".repeat(60), closing(1));
+        let closed = "why\n[reasons 5001, shown 0; parser 1; block lines -; output: LOG]";
+        assert_eq!(fitted(8_000, &bare), (8_000, closed.to_owned()));
         assert_eq!(fitted(18_000, &bare), (18_000, "why".to_owned()));
 
         // Without more output to lose, the first tests stay.

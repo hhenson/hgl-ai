@@ -22,7 +22,9 @@ struct Settings {
     usual_durations: Option<Value>,
     /// The same.
     beside_reads_per_second: Option<Value>,
+    /// setting: 7200 | no | move: service handoff wait #7284
     handoff_seconds: Option<Value>,
+    rebuild_attempts: Option<Value>,
 }
 impl Settings {
     fn load(ctx: &Ctx) -> Result<Self> {
@@ -41,11 +43,19 @@ impl Settings {
     fn shown(&self) -> Result<Shown> {
         number(&self.usual_durations, "usual_durations", Shown::new)
     }
+    fn attempts(&self) -> Result<crate::rebuild::Attempts> {
+        number(
+            &self.rebuild_attempts,
+            "rebuild_attempts",
+            crate::rebuild::Attempts::new,
+        )
+    }
     fn beside(&self) -> Result<BesideReads> {
         let name = "beside_reads_per_second";
         number(&self.beside_reads_per_second, name, BesideReads::new)
     }
 }
+
 fn number<T: Default>(
     given: &Option<Value>,
     name: &str,
@@ -57,27 +67,6 @@ fn number<T: Default>(
     let number = given.as_i64();
     new(number.with_context(|| format!("[state]: {name} is not a whole number"))?)
         .context("[state]")
-}
-
-// Running::stop_unless lets lease loss cut the drain as well. Keep the
-// same [kit] stop_for range and last good value as Running::stop_in_time.
-pub(super) fn stop_for(previous: chrono::Duration) -> chrono::Duration {
-    #[derive(serde::Deserialize)]
-    struct Kit {
-        stop_for: Option<String>,
-    }
-    let Ok(kit) =
-        settings::process_path().and_then(|path| settings::load_from::<Kit>(&path, "kit"))
-    else {
-        return previous;
-    };
-    let Some(value) = kit.stop_for else {
-        return chrono::Duration::seconds(60);
-    };
-    settings::parse_duration(&value)
-        .filter(|d| (1..=3600).contains(&d.as_secs()))
-        .map(|d| chrono::Duration::seconds(d.as_secs() as i64))
-        .unwrap_or(previous)
 }
 
 pub struct Program;
@@ -97,6 +86,7 @@ impl Command for Program {
                     match settings
                         .shown()
                         .and_then(|_| settings.beside())
+                        .and_then(|_| settings.attempts())
                         .and_then(|_| settings.handoff())
                     {
                         Ok(_) => Check::ok("settings", "[state.hub] loaded"),
@@ -148,9 +138,10 @@ impl Command for Program {
                     let cfg = &settings.hub;
                     let (shown, beside) = (settings.shown()?, settings.beside()?);
                     let limit = settings.handoff()?;
+                    let attempts = settings.attempts()?;
                     let clock = Arc::new(UtcClock);
                     let hub = NatsHub::connect(&cfg.url, &cfg.credential_path()?, clock).await?;
-                    let projector = Projector::configured(shown, beside);
+                    let projector = Projector::configured_with_attempts(shown, beside, attempts);
                     crate::serve(Arc::new(hub), projector, limit, stops()?).await?;
                     return Ok(Done::new(Value::Null, ""));
                 }
@@ -371,6 +362,13 @@ mod tests {
             Shown::default(),
             (7, Shown::new(7).unwrap()),
             &["0", "-3", "51", "1.5", "\"many\"", "[]"],
+        );
+        only_the_service_reads(
+            "rebuild_attempts",
+            Settings::attempts,
+            crate::rebuild::Attempts::default(),
+            (3, crate::rebuild::Attempts::new(3).unwrap()),
+            &["0", "-3", "256", "1.5", "\"many\"", "[]"],
         );
         only_the_service_reads(
             "beside_reads_per_second",

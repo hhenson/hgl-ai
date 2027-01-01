@@ -280,7 +280,12 @@ impl Worker {
         let history = self.history(h).await?;
         let rows = values(&history);
         let here = self.package(&rows, &d.value, &missing.unit, &missing.version);
-        if here.is_none() && self.replaced_among(h, &d.value, &rows).await?.is_none() {
+        if here.is_none()
+            && self
+                .replaced_among(h, &d.value, rows.iter().copied())
+                .await?
+                .is_none()
+        {
             self.save_openings(h, d).await;
             return Ok(error);
         }
@@ -313,7 +318,11 @@ impl Worker {
             }
             replaced = true;
         }
-        Ok(replaced && self.replaced_among(h, r, &rows).await?.is_some())
+        Ok(replaced
+            && self
+                .replaced_among(h, r, rows.iter().copied())
+                .await?
+                .is_some())
     }
 
     /// Free the checkout of the build `d` and queue it again as `waiting`, its record from
@@ -629,7 +638,7 @@ impl Worker {
                     );
                     self.phase(h.as_ref(), &mut d, "admission").await?;
                     drop(slot.take());
-                    suspended = deadline::suspend(h.as_ref());
+                    suspended = deadline::suspend();
                     released = true;
                     Ok(())
                 },
@@ -642,7 +651,7 @@ impl Worker {
                     None
                 }
                 Admitted::Answer(leader, how) => {
-                    deadline::resume(h.as_ref(), suspended.take());
+                    drop(suspended.take());
                     // The leader packed the same builds, and one can be replaced since.
                     if self.repacks(h.as_ref(), r).await? {
                         let again = self.queue_again(h.as_ref(), &mut d, waiting, None);
@@ -700,7 +709,7 @@ impl Worker {
                     // A stop can have come as the place was given, or comes in the next lines.
                     let both = both.filter(|_| !self.starts_none());
                     if both.is_some() {
-                        deadline::resume(h.as_ref(), suspended.take());
+                        drop(suspended.take());
                     }
                     self.settle_done(h.as_ref(), id, &mut row).await?;
                     waits_no_more(&mut d.value);

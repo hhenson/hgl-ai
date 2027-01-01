@@ -276,6 +276,9 @@ impl Hub for Standby {
     async fn doc_delete(&self, name: &str, revision: Revision) -> Result<()> {
         self.hub.doc_delete(name, revision).await
     }
+    async fn doc_purge_before(&self, name: &str, keep: Revision, created: Time) -> Result<()> {
+        self.hub.doc_purge_before(name, keep, created).await
+    }
     async fn doc_watch(&self, name: &str) -> Result<Revisions> {
         self.hub.doc_watch(name).await
     }
@@ -295,6 +298,82 @@ mod tests {
     use super::*;
     use hgl_ai_kit::hub::memory::MemoryHub;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn standby_trims_recovered_history_after_ack_and_keeps_newer_writes() {
+        struct Recover(AtomicBool);
+
+        #[async_trait]
+        impl Unit for Recover {
+            async fn handle(&self, _: &Ctx, _: &Message) -> Handled {
+                if self.0.swap(false, Ordering::Relaxed) {
+                    Handled::Stuck("waiting to recover".into())
+                } else {
+                    Handled::Done
+                }
+            }
+        }
+
+        let (memory, clock) = MemoryHub::scripted();
+        memory.rights(&crate::rights(false));
+        let writer = Arc::new(memory.connect("builder"));
+        let (standby, open) = hub(writer.clone(), Live::default(), true);
+        open.send_replace(true);
+        let event = "evt.lander.landed";
+        let sent = memory
+            .connect("lander")
+            .publish(Draft::new(event, json!({})))
+            .await
+            .unwrap();
+        let ack = memory.gate(&format!("ack:{}", sent.place));
+        let name = format!("doc.builder.stuck.{}", sent.id);
+        let retry = chrono::Duration::seconds(30);
+        let mut service = hgl_ai_kit::Service::new("builder", "v1", standby)
+            .boot(clock.now(), None)
+            .started(clock.now())
+            .consume(&[event])
+            .retry(retry)
+            .start(Recover(AtomicBool::new(true)))
+            .await
+            .unwrap();
+
+        service.wait(|s| s.stuck.is_some()).await;
+        let stuck = writer.doc_get(&name).await.unwrap().unwrap();
+        assert_eq!(stuck.value["hold"], "stuck");
+        clock.advance(retry);
+        ack.reached().await;
+        let past = writer.doc_get(&name).await.unwrap().unwrap();
+        assert_eq!(past.value["hold"], "past");
+        assert_eq!(
+            writer.doc_get_at(&name, stuck.revision).await.unwrap(),
+            Some(stuck.clone())
+        );
+
+        let mut value = past.value.clone();
+        value["why"] = json!("newer write");
+        let newer = writer
+            .doc_update(&name, value, past.revision)
+            .await
+            .unwrap();
+        let current = writer.doc_get(&name).await.unwrap().unwrap();
+        assert_eq!(current.revision, newer);
+        ack.open();
+        service.wait(|s| !s.handled.is_empty()).await;
+
+        assert!(
+            writer
+                .doc_get_at(&name, stuck.revision)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            writer.doc_get_at(&name, past.revision).await.unwrap(),
+            Some(past)
+        );
+        assert_eq!(writer.doc_get(&name).await.unwrap(), Some(current));
+        service.stop().await.unwrap();
+    }
 
     /// A wait that is given up does not keep the lock that it then gets.
     #[tokio::test]

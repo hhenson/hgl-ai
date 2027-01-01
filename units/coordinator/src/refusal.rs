@@ -376,6 +376,10 @@ impl Refusals {
         self.heard.get(request)
     }
 
+    pub fn later_status(&self, pr: u64, at: At) -> bool {
+        self.heard.values().any(|a| a.pr == pr && a.at().newer(&at))
+    }
+
     /// Keep an operator's drop, whether or not its entry was seen here.
     /// True if it is new.
     pub fn dropped(&mut self, a: &Answer, now: Option<&Visit>) -> bool {

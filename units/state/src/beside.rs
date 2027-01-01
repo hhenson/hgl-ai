@@ -1,6 +1,5 @@
 //! Read the history beside the writer, for a build that is to take over from it. The
-//! writer goes on as if nobody read: this claims nothing, and writes only the saved
-//! picture of its own fold.
+//! reader writes its own saved picture and the mark for part reclamation.
 use super::*;
 
 /// What a round of [`Projector::read_beside`] came to.
@@ -21,16 +20,17 @@ pub struct Round {
 
 impl Projector {
     /// Fold what the index has now, beside the running writer, and save that under
-    /// this build's own fold. The next round adds what came since. It writes no other
-    /// document. After an error the next round begins at the saved picture.
+    /// this build's own fold. The next round adds what came since. After an error
+    /// the next round begins at the saved picture.
     ///
     /// The picture stays in memory without the writer. It has every document only
     /// where this instance read the whole history. One that began at a saved picture
-    /// has those that changed since. The first event that this
-    /// instance then handles claims it, and begins at the saved picture.
+    /// has those that changed since. On takeover the service claims the writer
+    /// and adds the last entries to this picture.
     pub async fn read_beside(&self, hub: &dyn Hub) -> Result<Round> {
         let mut slot = self.0.slot.lock().await;
-        let reading = &self.0.reading;
+        let reading = self.limits(hub, true).await;
+        let reading = &reading;
         ensure!(
             slot.as_ref().is_none_or(|p| p.writer == 0),
             "this instance is the writer, and reads nothing beside itself"
@@ -46,7 +46,8 @@ impl Projector {
             Some(picture) if picture.epoch != epoch => {
                 Err("a skip, an unskip or a rebuild came after the picture".into())
             }
-            Some(picture) => {
+            Some(mut picture) => {
+                picture.trim_points(reading.policy.points);
                 if let Some(place) = picture.unsettled {
                     if unfinished(hub, place, reading).await? {
                         let round = picture.round(0);
@@ -64,7 +65,7 @@ impl Projector {
                 .await?
                 .map(|picture| (picture.saved, picture)),
         };
-        let (before, mut picture) = match known {
+        let (mut before, mut picture) = match known {
             Ok(known) => known,
             Err(why) => {
                 reading.whole(&why, None);
@@ -80,10 +81,14 @@ impl Projector {
             }
         };
         picture.epoch = epoch;
+        // Save marks only for documents this fold would publish.
+        if timeline::retain(hub, &mut picture, reading, None, None).await? {
+            before = 0;
+        }
         if picture.unsettled.is_none() {
             picture.unsettled = given_again(hub, &picture, reading).await?;
         }
-        self.save_beside(hub, &mut picture).await;
+        self.save_beside(hub, &mut picture, reading).await;
         let round = picture.round(picture.entries - before);
         *slot = Some(picture);
         Ok(round)
@@ -94,7 +99,7 @@ impl Projector {
     pub(super) async fn caught_up(&self, hub: &dyn Hub) -> Result<bool> {
         let slot = self.0.slot.lock().await;
         let picture = slot.as_ref().context("missing standby picture")?;
-        let pace = self.0.reading.beside_reads.unwrap_or_default().per_second();
+        let pace = self.limits(hub, false).await.policy.beside.per_second();
         let writer = hub.doc_get(WRITER).await?.context("missing writer")?;
         let index = places(hub).await?;
         let covered = index.partition_point(|&seq| seq <= picture.through);
@@ -103,8 +108,7 @@ impl Projector {
             && (index.len() - covered) as u64 <= pace)
     }
 
-    async fn save_beside(&self, hub: &dyn Hub, picture: &mut Picture) {
-        let reading = &self.0.reading;
+    async fn save_beside(&self, hub: &dyn Hub, picture: &mut Picture, reading: &Reading) {
         let first = picture.saved == 0 && picture.entries > 0;
         let due = first || picture.resave || picture.entries >= picture.saved + self.0.every.0;
         reading.unsettled(picture.unsettled);
@@ -188,7 +192,12 @@ pub(super) async fn take_over(
         {
             return restore(hub, None, None, reading).await;
         }
-        if p.whole || mend_other(hub, &mut p, reading).await?.is_none() {
+        // Expired timelines may still be stored by the old writer, even
+        // when this process folded every event. Let publication remove them.
+        if (p.whole && !p.timelines.has_expired()
+            || mend_other(hub, &mut p, reading).await?.is_none())
+            && builds::ended(hub, &p, p.through, false).await?.is_empty()
+        {
             p.resave = true;
             return Ok(p);
         }

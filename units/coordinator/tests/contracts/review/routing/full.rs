@@ -808,3 +808,112 @@ async fn a_landing_alert_does_not_replace_a_review_waiting_for_room() {
     }
     keeps_contracts(&mut p, &unit);
 }
+
+/// demo#12 waits for either account. While other#77 picks a reviewer,
+/// only a change affecting demo's claim should divert it from codex-b.
+#[tokio::test]
+async fn a_competing_repository_can_narrow_its_claim_during_a_pick() {
+    for (repo, saved) in [
+        ("demo", false),
+        ("third", false),
+        ("demo", true),
+        ("third", true),
+    ] {
+        let (p, unit, ctx, first) = asking_two_codex(1, |r| {
+            r["mix"] = json!([
+                {"role":"review","class":"complex","models":[
+                    {"model":NEON,"accounts":["codex-b"]},
+                    {"model":SOL,"accounts":["codex-c"]}
+                ]},
+                {"role":"impl","class":"complex","models":[{"model":"model-a","accounts":["claude-a"]}]}
+            ]);
+            let mut policy = policy(14);
+            let mut rule = policy["rule"][0].clone();
+            rule["path"].as_array_mut().unwrap().truncate(1);
+            let mut rows = Vec::new();
+            for name in ["demo", "other", "third"] {
+                rule["id"] = json!(name);
+                rule["when"] = json!({"repo":[name]});
+                rule["path"][0]["stage"][0]["reviewer"] = json!(name);
+                policy["reviewers"][name] = json!({"model":[NEON, SOL]});
+                rows.push(rule.clone());
+            }
+            policy["rule"] = json!(rows);
+            r["review"] = policy;
+        }).await;
+        exhaust(&p, &ctx, "codex-b", NEON, 1).await;
+        exhaust(&p, &ctx, "codex-c", SOL, 1).await;
+        let answering = p.answer_requests(&unit).await;
+        waits(&p, &ctx, &first, "allowance").await;
+        assert_eq!(
+            wait_entry(&ctx, 12).await["waiting"]["review"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+
+        let worker = json!({"kind":"worker","role":"impl","repo":"other","issue":77});
+        p.connect("bridge.host-a")
+            .doc_create(
+                "doc.bridge.seat.worker.impl.other.77",
+                json!({"seat":worker,"repo":"other","issue":77,"bindings":[
+                {"number":1,"host":"host-a","account":"claude-a","model":"model-a"}]}),
+            )
+            .await
+            .unwrap();
+        labels(&p, &ctx, 30, "other", 77, "sensitive").await;
+        let mut second = prepare_pr_in(&p, &ctx, "other", 77, 41).await;
+        p.clock.advance(chrono::Duration::hours(1));
+        inject(&p, &mut second);
+
+        let rules = p.connect("rules");
+        let key = "doc.rules.rules";
+        let mut doc = rules.doc_get(key).await.unwrap().unwrap();
+        let old = doc.revision;
+        let point: altered::Call = if saved {
+            |name, value| {
+                name == "doc.coordinator.pool"
+                    && value["row"]["task"]["repo"] == "other"
+                    && value["row"]["routing"]["review"]["bind"] == true
+            }
+        } else {
+            |name, revision| name == "doc.rules.rules" && revision.is_number()
+        };
+        let racing = altered::during(
+            &ctx,
+            point,
+            Box::pin(async move {
+                if saved {
+                    // Narrow the rule to SOL after the order is saved. The
+                    // same NEON pick still fits, but needs fresh approval.
+                    let index = if repo == "demo" { 0 } else { 2 };
+                    doc.value["review"]["rule"][index]["path"][0]["stage"][0]["reviewer"] =
+                        json!("sol");
+                } else {
+                    doc.value["review"]["reviewers"][repo]["model"] = json!([NEON]);
+                }
+                rules.doc_update(key, doc.value, old).await.unwrap();
+            }),
+        );
+        give(&racing, &second).await;
+        let new = ctx.hub.doc_get(key).await.unwrap().unwrap().revision;
+        assert_ne!(old, new);
+        let reviews = decisions(&p, "review");
+        assert_eq!(reviews.len(), 1);
+        let revision = if repo == "demo" { new } else { old };
+        let account = if repo == "demo" && !saved {
+            "codex-c"
+        } else {
+            "codex-b"
+        };
+        assert_eq!(reviews[0].body["binding"]["account"], account, "{repo}");
+        assert!(
+            reviews[0].body["reason"]
+                .as_str()
+                .unwrap()
+                .starts_with(&format!("rules r{}:", revision.0))
+        );
+        assert!(answering.findings().is_empty());
+    }
+}

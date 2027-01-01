@@ -289,7 +289,7 @@ async fn rows_that_another_instance_wrote_replace_the_kept_ones() {
     let (counting, calls) = counted(&ctx);
     assert_eq!(d.handle(&counting, &changed).await, Handled::Done);
     assert_eq!(assigned(&p), [FIRST, 77, 66, 88]);
-    assert_eq!(reads(&calls.lock().unwrap()).get(ROWS), Some(&1));
+    assert_eq!(reads(&calls.lock().unwrap()).get(ROWS), None);
     assert!(answering.findings().is_empty());
 }
 
@@ -647,4 +647,97 @@ async fn recheck_reads_each_set_once_for_forty_refusals() {
     handled(&p, &ctx, &d, &wake, 0).await;
     assert_eq!(assigned(&p), [FIRST]);
     assert!(answering.findings().is_empty());
+}
+
+/// An ordinary status offers no place. A rules event does ask about
+/// capacity, but a repeated refusal needs no rotation through the pool.
+async fn waiting_cost(waiting: u64, repo_limit: bool) -> [usize; 3] {
+    let (p, unit, ctx, first) = setup().await;
+    let limit = if repo_limit { 10 } else { 1 };
+    roomy(&p, limit).await;
+    if repo_limit {
+        for key in ctx.hub.doc_keys("doc.state.pr.").await.unwrap() {
+            revise(&p, "state", &key, |r| r["repo"] = json!("other")).await;
+        }
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            r["fleet"] = json!({"open_prs":{"hgl-ai":1}});
+        })
+        .await;
+    }
+    let answering = p.answer_requests(&unit).await;
+    let d = dispatch();
+    assert_eq!(d.handle(&ctx, &first).await, Handled::Done);
+    written(&p, 0).await;
+    for n in 1..=waiting {
+        let queued = label(&p, &first, n + 1, ("hgl-ai", 100 + n)).await;
+        assert_eq!(d.handle(&ctx, &queued).await, Handled::Done);
+    }
+    assert_eq!(room::waits_for(&p), vec![json!("room"); waiting as usize]);
+    let status = example("lander/evt.lander.status.v1.examples/ok/ready.json");
+    let mut status = Message::decode(
+        &serde_json::to_vec(&status).unwrap(),
+        Place::new("EVT", 100),
+    )
+    .unwrap();
+    let (counting, calls) = counted(&ctx);
+    let mut costs = [0; 3];
+    for (index, cost) in costs.iter_mut().enumerate() {
+        let m = match index {
+            0 => status.clone(),
+            1 => {
+                status.place.seq += 1;
+                status.env.id = "same-status".into();
+                status.clone()
+            }
+            _ => room_for(&p, limit, 102).await,
+        };
+        assert_eq!(d.handle(&counting, &m).await, Handled::Done);
+        let calls = std::mem::take(&mut *calls.lock().unwrap());
+        *cost = calls.len();
+        assert!(rows_read(&calls).is_empty(), "{calls:?}");
+        assert!(*cost < 40, "{calls:?}");
+    }
+    assert_eq!(assigned(&p), [FIRST]);
+    assert!(answering.findings().is_empty());
+    costs
+}
+
+#[tokio::test]
+async fn a_status_and_a_full_pool_cost_the_same_with_sixty_waiting() {
+    for repo_limit in [false, true] {
+        let one = waiting_cost(1, repo_limit).await;
+        assert_eq!(waiting_cost(60, repo_limit).await, one, "{repo_limit}");
+    }
+}
+
+#[tokio::test]
+async fn cold_and_external_pool_reads_leave_ended_evidence_alone() {
+    use sha2::{Digest, Sha256};
+    let (p, unit, ctx, m) = setup().await;
+    let own = p.connect("coordinator");
+    let text = json!({"revision":1,"row":{"task":{"repo":"hgl-ai","issue":55},
+        "work":{"class":null,"writers":["claude"],"asks":{},"ended":true},
+        "label_id":null,"pending":null,"deferred":null}})
+    .to_string();
+    let part = format!("doc.coordinator.evidence.{:x}", Sha256::digest(&text));
+    let key = format!("{ROWS}hgl-ai.55");
+    own.doc_create(&part, json!(text)).await.unwrap();
+    own.doc_create(&key, json!({"parts":[part],"comparisons":[]}))
+        .await
+        .unwrap();
+    roomy(&p, 1).await;
+    let _answering = p.answer_requests(&unit).await;
+    let writer = dispatch();
+    assert_eq!(writer.handle(&ctx, &m).await, Handled::Done);
+    let reader = dispatch();
+    let mut costs = Vec::new();
+    for seq in [10, 20] {
+        let other = label(&p, &m, seq, ("hgl-ai", seq)).await;
+        assert_eq!(writer.handle(&ctx, &other).await, Handled::Done);
+        let rules = room_for(&p, 1, seq + 1).await;
+        let (calls, _) = spent(&p, &ctx, &reader, &rules).await;
+        let counts = reads(&calls);
+        costs.push([&key, &part].map(|k| counts.get(k.as_str()).copied().unwrap_or_default()));
+    }
+    assert_eq!(costs, [[0, 0], [0, 0]]);
 }

@@ -1,6 +1,6 @@
 # Waits and their settings
 
-`[builder.waits]` sets the builder's waits, each a duration such as `30s`
+`[builder.waits]` sets the builder's waits and limits. Durations are written as `30s`
 or `2m`. A running builder reads the table again, so a change needs no
 restart. A bad table is refused as a whole and the last good one stays in
 force, also over a restart. `builder waits [--host HOST]` prints a
@@ -9,17 +9,39 @@ human-readable summary of what is in force on a builder
 it, and why its table was refused, or the full JSON document with
 `--json`. A refusal names the key and never its value.
 
+The Unix builder also follows `builder.waits.<host>` in `doc.rules.rules`.
+Rules use whole seconds and override individual fields. Removing an override
+uses the current host file or the default below. If the resulting waits
+fail validation, the previous rules stay in force. `builder resources`
+shows rules refusals and `builder waits` shows the effective waits and host
+file refusals.
+
+The same rules watch supplies these figures. See `builder resources --json`.
+
+| Path | Fallback and effect |
+| --- | --- |
+| `builder.peer_slots.<host>.<peer>` | Configured peer slots, with zero counted as one. An override caps the peer's own live slot count when available. |
+| `builder.probe_ms.<host>` | `remote.lan.probe_ms` (800 ms by default). Applies to new probe phases. Cached routes keep their existing lifetimes. |
+| `builder.source_cache_bytes.<host>` | Host file or 8 GiB. Applies at the next local source cache trim. Zero keeps only active trees. |
+| `builder.cxx_history_rows.<host>` | Host file or 1024 commits per local C++ cache seed lookup page. |
+| `builder.source.<host>` | Local source traversal limits. Rules can lower the ceilings of 200,000 entries, 4 GiB expanded and 32 path components. The builder refuses larger values. Cached trees also have to meet the limits. |
+
+Peer identities, LAN addresses, SSH and executable paths remain in local
+configuration. Rules preserve identity verification, archive containment
+checks and the compressed archive size ceiling.
+
 | Key | Default | Range | What it is |
 | --- | --- | --- | --- |
 | `keep_limit` | `24h` | 1 s to 24 h | longest reservation from acceptance |
 | `kept_bytes` | 68719476736 | nonnegative bytes | total room for kept packs on this host |
 | `transfer_idle` | `5m` | 1 s to 24 h | durable protection for a named test transfer between requests, renewed in the second half of the interval |
 | `keep_sweep` | `60s` | 1 s to 24 h | between checks for expired reservations and deferred pruning |
+| `progress_per_minute` | 4 | nonnegative integer | ordinary progress events per rolling minute per build. First, step starts and final progress bypass the limit. |
 | `reread` | `30s` | 1 s to 1 h | between two reads of this table |
 | `ready_ask` | `30s` | 1 s to 5 min | for the coordinator's choice of a Ready's host ([Placement](placement.md#placement)); the asker's own deadline ends it earlier |
 | `kept_retry` | `30s` | 1 s to 1 h | between checks for missed task ends and retries to free checkouts that remote commands may still write |
 | `owner_retry` | `30s` | 1 s to 1 h | between two tries to take a queued build, or to state what it waits for, after the hub did not answer |
-| `build_limit` | `0s` | 0 s to 7 days | from taking a slot to the result, including preparation, steps, packing and cleanup. Zero uses ten times the usual duration, with a 15 minute minimum. A change counts from the original start. |
+| `build_limit` | `0s` | 0 s to 7 days | from taking a slot to the result, excluding time spent solely waiting for a place, step admission or a resource lock. Preparation, running steps, packing and cleanup count. Zero uses ten times the usual duration, with a 15 minute minimum. A change keeps the time already spent. |
 | `fetch_main` | `10m` | 10 s to 1 h | for one fetch of main, which other builds of the repository wait for, and of main of a pinned repository; a running fetch keeps the one it started with |
 | `remote_grace` | `10s` | 6 s to 20 s | between TERM and KILL for what a remote command left; a running command keeps the one it started with |
 | `step_output` | `5s` | 1 s to 60 s | for the rest of a remote step's output once its session has ended; an error about a missing cap result names it if it ran out |

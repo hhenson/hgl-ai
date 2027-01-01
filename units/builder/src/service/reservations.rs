@@ -380,7 +380,7 @@ impl Worker {
             r["reason"] = "incomplete compilation or pack".into();
             return self.save(h, d).await;
         }
-        let _guard = self.pack_changes.lock().await;
+        let _guard = deadline::waiting(self.pack_changes.lock()).await;
         let (bytes, digest) = match self.verify_pack(h, &d.value).await {
             Ok(bytes) => bytes,
             Err(error) if error.is::<HubError>() => return Err(error),
@@ -482,7 +482,11 @@ impl Worker {
         }
         // The run, including a run on an alias, spans multiple artifact
         // requests and local opens. Its durable row also covers a restart.
-        let runs = h.doc_hold("doc.tester.run.").await?.newest().await?;
+        let held = self
+            .tester_runs
+            .get_or_try_init(|| h.doc_hold("doc.tester.run."))
+            .await?;
+        let runs = held.newest().await?;
         Ok(runs.values().any(|doc| {
             let run = &doc.value;
             pending(run)

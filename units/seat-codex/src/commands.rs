@@ -1,7 +1,7 @@
 //! The nine seat commands and health. The kit writes every line and final result.
 
 use std::ffi::OsStr;
-use std::io::{self, BufRead, Read as _, Write};
+use std::io::{self, BufRead, Write};
 use std::os::fd::{AsFd as _, BorrowedFd};
 use std::path::{Path, PathBuf};
 
@@ -163,17 +163,8 @@ impl SeatCodex {
             .config(ctx)
             .map_err(|e| cannot_start(format!("{e:#}")))?;
         let ready = run::check(&cfg, &args).map_err(cannot_start)?;
-        let mut prompt = Vec::new();
-        stdin
-            .take(run::MAX_PROMPT as u64 + 1)
-            .read_to_end(&mut prompt)
-            .map_err(|e| cannot_start(format!("reading the prompt: {e}")))?;
-        if prompt.len() > run::MAX_PROMPT {
-            return Err(cannot_start(format!(
-                "the prompt is over {} bytes",
-                run::MAX_PROMPT
-            )));
-        }
+        let prompt =
+            run::read_prompt(stdin, cfg.max_prompt, cfg.max_prompt_chars).map_err(cannot_start)?;
 
         // Finish the run and reap its process tree even after a reader goes away.
         let mut written = Ok(());
@@ -187,7 +178,8 @@ impl SeatCodex {
         if success {
             Ok(done(value))
         } else {
-            Err(WithValue::new(anyhow!("run failed"), value).into())
+            let why = value["error"].as_str().unwrap_or("run failed");
+            Err(WithValue::new(anyhow!("{why}"), value).into())
         }
     }
 

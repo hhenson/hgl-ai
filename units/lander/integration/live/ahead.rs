@@ -1291,6 +1291,7 @@ mod train {
         assert_eq!(refusals.len(), 3);
         for (event, pr) in refusals.iter().zip([34, 36, 38]) {
             assert_eq!(event.body["kind"], "CONFLICT");
+            assert!(event.body.get("blocking_member").is_none());
             assert_eq!(event.body["main"], main);
             assert_eq!(
                 event.body["line"],
@@ -2555,25 +2556,33 @@ mod train {
     }
 
     /// The renewal fails at the receipt, then after it, and goes on. It states
-    /// no landing again and does not take the ask under way as landed.
+    /// no landing again and keeps the readable ask waiting at a new revision.
     async fn receipt_repaired(run: &mut Run, members: &[Staged], at: u64) -> Result<()> {
         use super::super::queue_renew::{answered, done};
         let (key, expected) = receipt_of(members);
+        let h = run.fleet.hub("lander");
+        let raw = h.doc_get(KEY).await?.unwrap().value;
+        let request = format!("land-{}", members.last().unwrap().pr);
+        let mut waiting = raw["asks"].as_array().unwrap().last().unwrap().clone();
+        assert_eq!(waiting["request"], request);
+        assert!(raw["accepted"][&request].is_object());
+        assert_eq!(raw.get("dropping"), Some(&Value::Null));
+        waiting["revision"] = json!(waiting["revision"].as_u64().unwrap() + 1);
+        waiting.as_object_mut().unwrap().remove("under_way");
         let before = stated(&run.hub, LANDED);
         run.hub.cut(&key, 0);
         run.hub.cut(RENEWAL_PLAN, 0);
         let (reply, tries) = answered(&run.fleet, &mut run.running, at).await?;
         done(reply);
         assert_eq!(tries, 2);
-        let doc = run.fleet.hub("lander").doc_get(&key).await?.unwrap();
+        let doc = h.doc_get(&key).await?.unwrap();
         assert_eq!(doc.value, expected);
         let writes = run.hub.writes();
         assert_eq!(writes.iter().filter(|w| w.name == key).count(), 1);
         assert_eq!(stated(&run.hub, LANDED), before);
-        let refused = stated(&run.hub, REFUSED);
-        assert_eq!(refused.len(), 1);
-        let last = members.last().unwrap().pr;
-        assert_eq!(refused[0].body["request"], format!("land-{last}"));
+        assert!(stated(&run.hub, REFUSED).is_empty());
+        let saved = h.doc_get(KEY).await?.unwrap().value;
+        assert!(saved["asks"].as_array().unwrap().contains(&waiting));
         Ok(())
     }
 

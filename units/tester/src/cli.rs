@@ -1518,6 +1518,12 @@ mod list_and_speed {
             words(&["--repo", "other", "--limit", "1"]),
         ] {
             let done = client(cut.as_ref(), "list", &args, None).await.unwrap();
+            // One key listing and exactly two reads through the last match.
+            assert_eq!(
+                cut.document_calls
+                    .swap(0, std::sync::atomic::Ordering::SeqCst),
+                3
+            );
             assert_eq!(done.value[0]["id"], "20261218-100004-000004");
         }
         assert!(cut.doc_get(older).await.is_err());
@@ -2215,8 +2221,8 @@ mod flakes_and_resources {
             "in_force":{"figures":{"slots":2,"short_slots":1,"short_minutes":6,"step_jobs":8},
             "pool_bytes":null},"refused":null,"unknown":[]});
         h.doc_create(&format!("{IN_FORCE}test-c"), c).await.unwrap();
-        let extra = ask(&h, "resources", &["test-c"]).await;
-        let line = format!("test-c 2 2 3 1/1 6 8 - - - - ok; in extra slots: {id}");
-        assert_eq!(cells(&extra.text), [line]);
+        let reserved = ask(&h, "resources", &["test-c"]).await;
+        let line = format!("test-c 2 2 3 1/1 6 8 - - - - ok; in extra short slots: {id}");
+        assert_eq!(cells(&reserved.text), [line]);
     }
 }

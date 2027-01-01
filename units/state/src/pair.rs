@@ -67,7 +67,6 @@ async fn own(
             r = listen(hub.clone(),&projector,false) => r?,
         },
     };
-    let drain = program::stop_for(Duration::seconds(60));
     let start = async {
         let current = lock_get(hub.as_ref(), OWNER).await?;
         ensure!(
@@ -100,18 +99,11 @@ async fn own(
         _ = running.wait(|_| false) => Ok(()),
         r = work => r,
     };
-    // Dropping a stop future detaches the runner. Let stop_unless abort
-    // and join it on either lease loss or the kit's drain deadline.
-    let until = clock.now() + program::stop_for(drain);
+    // The kit cuts work at its configured deadline and waits for returns.
+    // Only lease loss aborts and joins the entire runner, including cleanup.
     let mut renewal = Ok(());
-    let cut = async {
-        tokio::select! {
-            biased;
-            r = &mut renew => renewal = r,
-            () = clock.until(until) => tracing::warn!("state drain deadline reached"),
-        }
-    };
-    if let Some(ended) = running.stop_unless(cut).await {
+    let lost = async { renewal = renew.await };
+    if let Some(ended) = running.stop_in_time_unless(lost).await {
         ended?;
     }
     renewal?;

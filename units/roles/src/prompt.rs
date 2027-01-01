@@ -60,7 +60,7 @@ pub enum Merge {
 
 // v2 task_class. An assignment sets the class, a sendback only raises
 // it. A replay in the same stream must not undo a more recent change.
-fn task_class<'a>(job: &'a Job, file: &'a Value) -> Option<&'a str> {
+pub(crate) fn task_class<'a>(job: &'a Job, file: &'a Value) -> Option<&'a str> {
     let mut class = file["class"].as_str();
     let mut at = file["class_seq"].as_u64().map(|seq| {
         (
@@ -1879,14 +1879,21 @@ mod tests {
                 "after the checks that need no compiler",
             ),
         ] {
-            let limits = host.roles(&format!("author_cargo = {{ demo = {cargo} }}"));
-            for on_push in [false, true] {
+            for (on_push, by_rule) in [(false, false), (true, false), (false, true), (true, true)] {
+                // A rule goes before the host file, which says the opposite then.
+                let own = cargo != by_rule;
+                let limits = host.roles(&format!("author_cargo = {{ demo = {own} }}"));
                 let mut v = example("assign");
                 if on_push {
                     v["flow"] = json!({"id":"stack","rev":8,"needs":[]});
                 }
                 let job = Job::parse(&v).unwrap();
                 job.places.set(builds).unwrap();
+                if by_rule {
+                    let host = &job.binding.host;
+                    let rule = json!({"author_cargo":{host:{"demo":cargo}}});
+                    job.figures.set(rule).unwrap();
+                }
                 let s = told_of(&job, None, &limits);
                 for part in [BUILDS, LOCAL, NO_PLACE, NOTHING, NO_COMPILER, EITHER] {
                     assert_eq!(s.contains(part), has.contains(&part), "{part}: {s}");

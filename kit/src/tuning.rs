@@ -26,6 +26,9 @@ pub const MOST_RECEIPTS: u32 = 64;
 /// The most `load_volumes`. Each look at a volume has a thread of its own.
 pub const MOST_VOLUMES: u32 = 64;
 
+/// The least `note_reader_idle_s`, 14 days: longer than a task waits.
+pub const LEAST_NOTE_READER_IDLE_S: u32 = 14 * 24 * HOUR_S;
+
 const HOUR_S: u32 = 3600;
 /// The key that is taken and is no figure.
 const NO_EFFECT: &str = "held_notes";
@@ -44,10 +47,15 @@ pub struct Tuning {
     pub debt_retry_s: u32,
     /// A cleared worker's inbox closes after this many beats with no note.
     pub quiet_beats: u32,
+    /// The hub removes a seat's note reader that no bridge has pulled from for this
+    /// long. At least [`LEAST_NOTE_READER_IDLE_S`].
+    pub note_reader_idle_s: u32,
     /// What a bound worker does now is stated at once when it changes, and
     /// again after this many beats without a change. Every reader of the event
     /// pays for each.
     pub state_beats: u32,
+    /// A control seat repeats its unchanged state after this many seconds.
+    pub seat_alive_s: u32,
     /// A late note for a clearing that is not marked yet is looked at again
     /// after this.
     pub late_note_s: u32,
@@ -126,7 +134,9 @@ impl Default for Tuning {
             close_again_s: 30,
             debt_retry_s: HOUR_S,
             quiet_beats: 10,
+            note_reader_idle_s: LEAST_NOTE_READER_IDLE_S,
             state_beats: 20,
+            seat_alive_s: 600,
             late_note_s: 30,
             hub_retry_s: 2,
             seat_lease_s: LEAST_LEASE_S,
@@ -154,6 +164,30 @@ impl Default for Tuning {
             wait_receipts: 32,
         }
     }
+}
+
+macro_rules! tuning_fields {
+    ($($field:ident),+ $(,)?) => {
+        fn rows(&self) -> [(&'static str, u32); 30] {
+            [$((stringify!($field), self.$field)),+]
+        }
+
+        /// Apply the optional values returned by `value_for` and validate the result.
+        ///
+        /// The callback receives each numeric field name in display order. Return
+        /// `None` for a missing override or a field that must stay host-local.
+        pub fn with_overrides(
+            mut self,
+            mut value_for: impl FnMut(&'static str) -> Option<u32>,
+        ) -> Result<Self> {
+            $(
+                if let Some(value) = value_for(stringify!($field)) {
+                    self.$field = value;
+                }
+            )+
+            self.valid()
+        }
+    };
 }
 
 impl Tuning {
@@ -186,6 +220,8 @@ impl Tuning {
             format!("hub_retry_s is over {BEAT_S}, the beat")
         } else if self.seat_lease_s < LEAST_LEASE_S {
             format!("seat_lease_s is under {LEAST_LEASE_S}, so a seat could have two bridges")
+        } else if self.note_reader_idle_s < LEAST_NOTE_READER_IDLE_S {
+            format!("note_reader_idle_s is under {LEAST_NOTE_READER_IDLE_S}, 14 days")
         } else if self.return_after() > ACK_WAIT {
             // The next start keeps the order of what came before it for no longer.
             format!(
@@ -212,37 +248,37 @@ impl Tuning {
         Err(invalid(&wrong))
     }
 
-    fn rows(&self) -> [(&'static str, u32); 28] {
-        [
-            ("close_again_s", self.close_again_s),
-            ("debt_retry_s", self.debt_retry_s),
-            ("quiet_beats", self.quiet_beats),
-            ("state_beats", self.state_beats),
-            ("late_note_s", self.late_note_s),
-            ("hub_retry_s", self.hub_retry_s),
-            ("seat_lease_s", self.seat_lease_s),
-            ("usage_every_s", self.usage_every_s),
-            ("usage_min_s", self.usage_min_s),
-            ("usage_limit_s", self.usage_limit_s),
-            ("usage_age_s", self.usage_age_s),
-            ("return_after_s", self.return_after_s),
-            ("load_every_s", self.load_every_s),
-            ("load_history_every_s", self.load_history_every_s),
-            ("load_history_s", self.load_history_s),
-            ("load_history_rows", self.load_history_rows),
-            ("load_volumes", self.load_volumes),
-            ("load_silent_after", self.load_silent_after),
-            ("host_every_s", self.host_every_s),
-            ("hub_store_wait_s", self.hub_store_wait_s),
-            ("hub_store_answer_bytes", self.hub_store_answer_bytes),
-            ("volume_wait_s", self.volume_wait_s),
-            ("helper_report_s", self.helper_report_s),
-            ("repositories_every_s", self.repositories_every_s),
-            ("repositories_wait_s", self.repositories_wait_s),
-            ("tree_limit_s", self.tree_limit_s),
-            ("override_wait_s", self.override_wait_s),
-            ("wait_receipts", self.wait_receipts),
-        ]
+    tuning_fields! {
+        close_again_s,
+        debt_retry_s,
+        quiet_beats,
+        note_reader_idle_s,
+        state_beats,
+        seat_alive_s,
+        late_note_s,
+        hub_retry_s,
+        seat_lease_s,
+        usage_every_s,
+        usage_min_s,
+        usage_limit_s,
+        usage_age_s,
+        return_after_s,
+        load_every_s,
+        load_history_every_s,
+        load_history_s,
+        load_history_rows,
+        load_volumes,
+        load_silent_after,
+        host_every_s,
+        hub_store_wait_s,
+        hub_store_answer_bytes,
+        volume_wait_s,
+        helper_report_s,
+        repositories_every_s,
+        repositories_wait_s,
+        tree_limit_s,
+        override_wait_s,
+        wait_receipts,
     }
 
     pub fn override_wait(&self) -> TimeDelta {
@@ -261,12 +297,20 @@ impl Tuning {
         Duration::from_secs(self.return_after_s.into())
     }
 
+    pub fn note_reader_idle(&self) -> Duration {
+        Duration::from_secs(self.note_reader_idle_s.into())
+    }
+
     pub fn hub_retry(&self) -> TimeDelta {
         TimeDelta::seconds(self.hub_retry_s.into())
     }
 
     pub fn seat_lease(&self) -> TimeDelta {
         TimeDelta::seconds(self.seat_lease_s.into())
+    }
+
+    pub fn seat_alive(&self) -> TimeDelta {
+        TimeDelta::seconds(self.seat_alive_s.into())
     }
 
     pub fn host_every(&self) -> TimeDelta {
@@ -309,6 +353,16 @@ mod tests {
     }
 
     #[test]
+    fn control_seat_seconds_are_independent_of_worker_beats() {
+        let workers = read("state_beats = 3").unwrap();
+        assert_eq!(workers.seat_alive(), TimeDelta::seconds(600));
+
+        let seats = read("seat_alive_s = 47").unwrap();
+        assert_eq!(seats.seat_alive(), TimeDelta::seconds(47));
+        assert_eq!(seats.state_beats, 20);
+    }
+
+    #[test]
     fn each_figure_is_shown_and_may_not_be_0() {
         // The parser's error lists every key that the type takes.
         let error = toml::from_str::<Tuning>("other = 1").unwrap_err();
@@ -317,7 +371,18 @@ mod tests {
             .filter(|key| !["other", NO_EFFECT].contains(key))
             .collect();
         assert_eq!(keys, Tuning::default().rows().map(|(key, _)| key));
-        let shown = Tuning::default().to_string();
+        let defaults = Tuning::default();
+        let mut visited = Vec::new();
+        let unchanged = defaults
+            .with_overrides(|key| {
+                visited.push(key);
+                None
+            })
+            .unwrap();
+        assert_eq!(visited, keys);
+        assert_eq!(unchanged, defaults);
+
+        let shown = defaults.to_string();
         for key in keys {
             assert!(shown.contains(&format!("{key} ")), "{key}: {shown}");
             let said = read(&format!("{key} = 0")).unwrap_err().to_string();
@@ -325,16 +390,45 @@ mod tests {
                 said,
                 format!("invalid settings: [bridge.tuning] {key} is 0")
             );
+            let overridden = defaults.with_overrides(|name| (name == key).then_some(0));
+            assert_eq!(overridden.unwrap_err().to_string(), said);
         }
+    }
+
+    #[test]
+    fn overrides_are_validated_together_on_top_of_host_values() {
+        let host = read("quiet_beats = 3\noverride_wait_s = 20").unwrap();
+        let overlaid = host
+            .with_overrides(|key| match key {
+                "load_every_s" | "load_history_every_s" => Some(900),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            overlaid,
+            Tuning {
+                load_every_s: 900,
+                load_history_every_s: 900,
+                ..host
+            }
+        );
+        let error = host
+            .with_overrides(|key| (key == "load_every_s").then_some(900))
+            .unwrap_err();
+        assert!(error.to_string().contains("load_every_s is over"));
     }
 
     #[test]
     fn a_host_sets_figures_up_to_their_bounds() {
         for good in [
             "quiet_beats = 3",
+            "seat_alive_s = 1",
+            "seat_alive_s = 4294967295",
             "hub_retry_s = 30",
             "seat_lease_s = 120",
             "seat_lease_s = 121",
+            "note_reader_idle_s = 1209600",
+            "note_reader_idle_s = 1209601",
             "return_after_s = 300",
             "load_every_s = 600",
             "load_history_every_s = 300",
@@ -363,6 +457,10 @@ mod tests {
         for (bad, why) in [
             ("hub_retry_s = 31", "hub_retry_s is over 30"),
             ("seat_lease_s = 119", "seat_lease_s is under 120"),
+            (
+                "note_reader_idle_s = 1209599",
+                "note_reader_idle_s is under 1209600",
+            ),
             ("return_after_s = 301", "return_after_s is over 300"),
             ("load_every_s = 601", "load_every_s is over load_history"),
             ("load_history_every_s = 299", "load_history_s is over"),

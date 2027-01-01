@@ -158,6 +158,7 @@ async fn an_early_webhook_gives_an_unbound_read_and_ready_one_of_the_task() {
     let msg = ready_note(&rig.ingress);
     assert!(matches!(apply(&rig.ingress, &msg).await, Handled::Stuck(_)));
     rig.hook("opened").await;
+    record::anchors::once(&rig.ingress).await;
     // Another pull request at the same commit has a read of its own.
     rig.forge(|f| {
         let mut other = pull(41, "another");

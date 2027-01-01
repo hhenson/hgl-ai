@@ -470,7 +470,7 @@ impl Provision<'_> {
         let logs = &self.opts.log_dir;
         let local = self.local;
         let staged = if profiled {
-            local.profiled_sources(&local.fetch_layout()?, sources, logs, self.cancel)?
+            local.profiled_sources(self.ws, &local.fetch_layout()?, sources, logs, self.cancel)?
         } else {
             local.plain_sources(self.ws, sources, logs, self.cancel)?
         };

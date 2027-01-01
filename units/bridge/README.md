@@ -26,6 +26,22 @@ contracts in the program"), so an old and a new bridge on one host each read the
 own. It reads no contracts directory. The key `contracts`, which install still
 writes for an older bridge, is accepted and not read.
 
+At its start the bridge raises its own soft limit on open files to what the host allows (`src/nofile.rs`, hgl-ai#7576), since it holds a lock file for each worker in hand.
+Its first line on standard error names the limit in force, and says so where the raise failed; the service goes on.
+On macOS that is the kernel's own ceiling where the soft limit is higher.
+Every program that the bridge starts keeps the limit that the bridge was given.
+
+Where the host has no open file or process left (`EMFILE`, `ENFILE`, `EAGAIN`), a turn whose command cannot start waits and makes the whole start again every 10 s, in every kind of seat.
+Meanwhile it keeps its notes and its tree and no open file of the failed start, and nothing counts as a failure of the task.
+`bridge end turn` ends such a turn too.
+A stop gives it back at once, and it does not count as a failure (`src/give_back.rs`): the seat waits again for the replies that its notes ended, and the next bridge runs the notes, a release pass as the Ready that it was.
+Such a turn leaves no start and no end on the hub, and a `deliver` that let its note start stands again.
+For that a control seat's own turn states its start once its command runs.
+The first write is the decision, as `given_back` in the document's turn: a later try, the next bridge or a bind that finds it there carries it through.
+The seat waits again from that write on, and a note is open only once every seat waits again for what it answers, since a move of an open note ends such a wait.
+The health check `starts` warns while a turn waits so.
+Any other cause ends the turn as `failed`, with the reason in `error`.
+
 One bridge serves from a data directory: it holds `bridge.lock` there. One that
 starts while another has the lock is a standby (`src/standby.rs`, hgl-ai#4952): it
 sends its `up`, tells the service manager that it is ready and answers `health`, whose
@@ -53,9 +69,17 @@ the hub cannot be reached (exit 10).
 `hgl-ai-bridge health` checks what a start needs without the hub: `settings`,
 `credential`, `contracts` and `programs`. A running bridge answers
 `req.bridge.health` with `seats`, `settings`, `programs`, `load`, `host`, `repositories`
-(below), `notes` (the notes that are kept back), `seat-documents` (the seats that their documents hold),
+(below), `notes` (the notes that are kept back), `note-readers` (this host's seat and reader counts), `seat-documents` (the seats that their documents hold),
 one check for each login and, after a start that wrote the drain record again, `drains`. A missing `roles`
 fails; a missing adaptor is a warning, since only its runtime is out.
+
+The bridge asks JetStream to retire a seat's NOTE reader after the seat drains, and retires empty readers when the seat moves or the bridge shuts down.
+At startup and daily, a background sweep checks its own seat readers under the seat locks.
+The sweep preserves readers with waiting notes until the worker has drained.
+Set `per_minute` in `[bridge_note_readers]` to change how many readers the sweep checks each minute.
+The default is 50, and the bridge reads the setting again between batches.
+A seat that returns before retirement takes effect restores the normal inactivity limit and keeps its reader.
+A recreated reader starts with retained notes, and durable note records determine which still need delivery.
 
 `repositories` (`src/repositories.rs`, hgl-ai#6418) warns, here and so in `doctor`, where the
 host file has a `clone_url` in neither `[roles]` nor `[tree]`. It also names each repository
@@ -113,7 +137,7 @@ seat's.
 4. keeps the lease and the lock of each seat with a turn. It answers the host's mailbox for
    these seats alone, follows their documents and serves the commands of their turns. It
    lets each go once the turn's end is published, and the next bridge takes it at its beat;
-5. ends after the last turn and the last chore.
+5. waits for the last turn, the last chore and any follow command or cleanup still running.
 
 - No time limit of its own ends a turn that hangs: cap ends the model's run, and
   `bridge end turn` the rest. The request goes to the new bridge, which passes it on.
@@ -121,8 +145,11 @@ seat's.
 - A last turn keeps the lock of its tree until its command ends. No free is tried again;
   one already under way may be interrupted when the bridge exits, and the next bridge
   retries each remaining claim from its recovery and first listing of the trees.
-- An outage of the hub is waited out up to the lease while a turn runs, and not at all
+- An outage of the hub is waited out through one late renewal while a turn runs, and not at all
   without one or after the second signal: the exit is 0 all the same.
+- A second signal interrupts even an unanswered request. The bridge gives back notes where
+  it can do so immediately and leaves the rest for recovery. A reader update already sent
+  keeps its seat lock until the hub answers, so a new binding cannot inherit the short limit.
 - The next bridge reads the logins. The old one tells it of each last turn, and whether it
   spent the allowance, in `doc.bridge.last-turns.HOST`, before the turn's end is out. An
   admission reads that once its turn is written, and takes the turn back where it does not
@@ -361,6 +388,8 @@ No host file can set `played`, which answers a test's readings of a login in pla
 of that program, `played_tree`, which answers for `hgl-ai tree`, or `tree`, a test's contracts directory in place of the built-in ones.
 `[bridge.tuning]` sets these figures, none of them 0:
 `close_again_s` (30), `debt_retry_s` (3600), `quiet_beats` (10), `state_beats` (20),
+`seat_alive_s` (600),
+`note_reader_idle_s` (1209600, at least 14 days),
 `late_note_s` (30), `return_after_s` (1, at most 300, the hub's acknowledgement wait), `hub_retry_s` (2, at most 30),
 `seat_lease_s` (120, at least that: how long another host's control seat is left alone after
 its last write), `usage_every_s` (900),
@@ -379,8 +408,16 @@ and why the file's are not taken.
 A worker that is served here states what it does now at once when that changes, and
 again after `state_beats` beats without a change (hgl-ai#4679). No reader takes the
 repeat for a lease: a binding is in force by `doc.bridge.seat.<seat>`. A control seat
-states its own at each beat, with the turn that it runs in a topic. A topic does not
-state what it does now, neither at a change nor again.
+announces its state at startup and on changes, including any turn it runs in a topic.
+It repeats unchanged state for `bridge status` on the first loop pass at or after
+`seat_alive_s` seconds since the last announcement. Work can prompt a pass, and an idle
+bridge makes one each beat. The end of a turn changes `activity.last_turn_ended_at`.
+The legacy `[bridge]` key supplies the interval when `[bridge.tuning]` omits it.
+Before rolling back to a release that reads `seat_alive_s` from `[bridge]`, move
+the key there to preserve a custom interval. Remove it from `[bridge.tuning]`
+before starting any release whose kit predates the nested key. If the rollback
+release also predates the `[bridge]` key, remove it from both tables.
+Topics do not publish their own state.
 Legacy tier rows use `models.<family>.<tier>` pins.
 
 The host loop watches `doc.rules.rules` in order. A control seat consumes
@@ -394,10 +431,17 @@ id limit.
 
 ## A hub that goes away
 
-`outage.rs`: a call that the hub does not answer for a control seat is made
-again every `hub_retry_s`, up to the lease deadline, 90 s after the last beat
-that refreshed the seats. The step waits as a whole, so a finished turn, a
-delivery and an admission are kept. A write whose answer was lost counts as
+Each served control seat has its own renewal task (`lease.rs`). Only writes
+of that seat share the renewal lock. The sweep yields between readers while
+renewals wait. A slow pass schedules its next beat from completion.
+At half a lease the log names a pending renewal or slow loop step.
+An idle bridge stops if a renewal is still pending at 90 s. A turn running
+then allows another two minutes. A late success needs another comparison
+at the confirmed revision. Admission checks the desk again before starting
+a command if its confirmation has aged half a lease.
+
+A control call retries every `hub_retry_s` while the loop serves. A finished
+turn, delivery or admission stays with its step. A write whose answer was lost counts as
 done where the document has its value. A lost lease still ends the loop at
 once. A worker's seat, a turn's relay, a chore and a replay do not wait: each
 fails alone and is tried again as before.
@@ -576,6 +620,12 @@ retires the exact armed revision. A prepared record can also be retired
 by revision, as can a first call that failed to spawn. A matching settled
 journal lets the new host finish delivery even if the old host stopped
 before removing its attempt.
+Both follow commands have `tree_limit_s`. On expiry the bridge kills the
+processes in the command's private session, verifies that it is empty
+and reaps the child before releasing the tree. If verification is
+inconclusive, cleanup keeps the tree lock and retries even after the PR
+closes. A graceful stop waits through these retries. A second signal
+can force exit before verification finishes.
 An armed attempt always goes to `roles follow-check` first, even if the
 offer still stands. A failed or inconclusive check keeps the attempt and
 shows the PR in live health. A closed or landed PR retires its attempt.
@@ -740,7 +790,9 @@ reports a send failure after eight unsuccessful attempts.
   tree, and health (`claims`) names the tree and why. Where tree names another user the
   turn owes no free, and nothing is held for it.
 - `chores.rs`: forgetting a copy and clearing. A failure is tried again at the
-  next beat. The adaptor is not run for a binding that no turn ran under.
+  next beat. Each forget has `usage_limit_s`. On expiry the bridge kills the
+  command group, reaps the child and keeps the copy pending. The adaptor
+  is not run for a binding that no turn ran under.
 - `topics.rs`: a control seat's note that names a task runs in the topic's
   document and session. The topic follows the seat's row at its next note.
   An end-wait for it goes to the host that serves its desk, whatever host the
@@ -1080,6 +1132,9 @@ Not here yet: `full` and `replay`.
   authorized control sender.
 - The restart rule and durable, boot-specific drain answer are new in v3.
   `doc.bridge.drains.<host>` keeps the decisions and publication marks.
+  Once a published hold of an earlier boot is inactive, the bridge keeps
+  its ID in `doc.bridge.drain-receipt.<host>.<id>` before removing the
+  answer by revision. A bridge with older rules sees the receipt too.
   One that cannot be read is written again at the start (hgl-ai#4387): the old value goes to
   `doc.bridge.drains-kept.<host>.<revision>`, the answers come from this host's own
   `evt.bridge.drain`, and what was not published is decided again from the rules. Where the
@@ -1251,7 +1306,8 @@ To find the attempts, a task beside the seat loop follows the build and run reco
 keeps in memory what each was asked for, whatever its id says of its age. A look reads
 again only the records of its ask, and lists none. It asks that task whether they are all
 there: the task lists what the hub has, waits until the index holds each, and wakes the
-loop. Until then the reply waits. A look needs the records to be all up to the last write in
+loop. Until then each pass reuses the pending request for that note. A failed
+watch is reopened on demand. A look needs the records to be all up to the last write in
 the bucket, which a new record shows by itself. After a write of another key it needs a list
 begun after it asked, and later writes of other keys do not hold it up. A bucket that was
 made again is read anew.
