@@ -138,17 +138,17 @@ that is tied to a closed host cannot move: it ends as not run, with the reason.
 
 The choice is made from the ask, the offers, the section `hosts` and the time, and reads
 nothing else. For each offer it ranks this ask and the listed ones by the whole of
-[the order](#order), all at its own time and under the rules that it has read. The running
-gates of each repository are those that the offer states. The order in which the offer
-lists the asks counts for nothing.
+[the order](#order), all at the time of the choice and under the rules that the chooser has
+read. The sequence in which the offer lists the asks counts for nothing.
 
 An ask that a cut list leaves out counts as ahead, whatever this ask is, also where the
 list is empty. Its class and age are not known, and since the offer was written age or a
 change of the rules can have put it first. So a cut list can make a line look longer for
 this ask than it is, and never shorter.
 
-The count is of the moment of the offer. It chooses a host, and the line of that host
-decides when the work starts.
+The asks, the places and the running gates are as the offer states them. An ask's age is
+taken at the time of the choice, not at that of the offer. The count chooses a host, and the
+line of that host decides when the work starts.
 
 ## Until it is built
 
@@ -161,7 +161,7 @@ Each slice that builds a part removes its row here.
 | Order of builds | The order above. By default `artifact` goes before `iterate` and the age is 60 minutes. The settings below can change both for a host |
 | Order of test runs | Gates first, then the repository with fewer gates running, then arrival. A test run of a fixed `main` comes last. No age, class or priority |
 | Replaced artifact build | It ends when it reaches the front. One that runs goes on |
-| Which host | Builds: [placement](../../units/builder/docs/placement.md). A Ready and an [author's own build](../../units/builder/docs/placement.md#an-authors-own-build): **coordinator**, asked by the builder, where `ready_placement` is on. An author's own build can stay on a warm host without that question. A test run that is tied to no host: a live tester, then a free place, then the lowest load, then the fewest places in use. The run of a placed Ready stays on the host of its build |
+| Which host | Builds: [placement](../../units/builder/docs/placement.md). A Ready, and an implementor's `iterate` build, where `ready_placement` is on: **coordinator**, asked by the builder. Not so one that names a host or a tree, one for Windows alone, or an `iterate` build that goes to [a warm host](../../units/builder/docs/placement.md#an-authors-own-build) without that question. A test run that is tied to no host: a live tester, then a free place, then the lowest load, then the fewest places in use. The run of a placed Ready stays on the host of its build |
 
 Until the section `hosts` is read, the section `builder` of the rules sets the order of
 builds and its age, by host:

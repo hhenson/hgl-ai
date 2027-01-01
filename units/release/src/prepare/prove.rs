@@ -191,7 +191,7 @@ impl Preparer {
             }
             let mut proofs = wanted.unwrap_or_default();
             for row in &mut proofs {
-                let same = |p: &&Proof| p.platform == row.platform && p.status == row.status;
+                let same = |p: &&Proof| p.same_source(row);
                 if let Some(known) = held.run.proofs.iter().find(same) {
                     *row = known.clone();
                 }

@@ -48,6 +48,17 @@ impl Page {
         (asset.state == "uploaded").then_some(digest)
     }
 
+    /// The checksum of each archive of a formula, by its target.
+    pub fn sums(&self, formula: &str, version: &str) -> BTreeMap<String, String> {
+        let before = format!("{formula}-{version}-");
+        let names = self.files.iter().map(|file| file.asset.name.as_str());
+        let of = names.filter_map(|name| {
+            let target = name.strip_prefix(&before)?.strip_suffix(".tar.gz")?;
+            Some((target.to_owned(), self.digest(name)?.to_owned()))
+        });
+        of.collect()
+    }
+
     /// The address that each file is below. `None`: they have no one address.
     pub fn base(&self) -> Option<&str> {
         let first = self.files.first()?.base()?;
@@ -376,15 +387,8 @@ pub fn compare(archives: &[Archive], page: &Page, read: &BTreeMap<String, Sum>) 
             continue;
         }
         let text = sum_of(&side)?.text.as_deref().unwrap_or_default();
-        let mut words = text.split_whitespace();
-        let said = words.next().unwrap_or_default();
-        // A `*` before the name marks a file that was read as binary.
-        let of = words.next().map(|of| of.trim_start_matches('*'));
-        ensure!(
-            of.is_none_or(|of| of == archive.name) && words.next().is_none(),
-            "{side} is not of {} alone",
-            archive.name
-        );
+        let said = said(text).filter(|(_, of)| of.is_none_or(|of| of == archive.name));
+        let (said, _) = said.with_context(|| format!("{side} is not of {} alone", archive.name))?;
         let own = &sum_of(&archive.name)?.sha256;
         ensure!(
             said == own,
@@ -395,6 +399,15 @@ pub fn compare(archives: &[Archive], page: &Page, read: &BTreeMap<String, Sum>) 
         );
     }
     Ok(())
+}
+
+/// What a checksum file says, and of which file where it names one. `None`: it says more than that.
+pub(crate) fn said(text: &str) -> Option<(&str, Option<&str>)> {
+    let mut words = text.split_whitespace();
+    let sum = words.next().unwrap_or_default();
+    // A `*` before the name marks a file that was read as binary.
+    let of = words.next().map(|of| of.strip_prefix('*').unwrap_or(of));
+    words.next().is_none().then_some((sum, of))
 }
 
 /// The patterns of the list that no file of the package matches.
