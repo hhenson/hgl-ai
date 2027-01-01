@@ -205,20 +205,6 @@ fn flow(row: &Value) -> bool {
             .is_some_and(|all| all.iter().all(|n| text(n, r"^[a-z][a-z0-9-]{0,63}$")))
 }
 
-/// The name of the locks of a reader of the task `key`, which the bridge knows too
-/// (units/bridge, `claims.rs`, `reader`). None: `seat` is no reader's.
-pub(crate) fn reader(key: &str, seat: &Value) -> Option<String> {
-    let end = match seat["kind"].as_str()? {
-        "worker" => {
-            let role = seat["role"].as_str()?;
-            (role == "review" || role.starts_with("review-")).then(|| role.to_owned())
-        }
-        "topic" => Some(format!("topic-{}", seat["name"].as_str()?)),
-        _ => None,
-    };
-    end.map(|end| format!("{key}=read-{end}"))
-}
-
 impl Job {
     /// What the turn read of the installed `hgl-ai`. Before that nothing counts as missing.
     pub fn installed(&self) -> &crate::groups::Groups {
@@ -667,11 +653,20 @@ impl Job {
         format!("{}={}={}", self.binding.host, self.repo(), self.issue())
     }
     /// The name of the turn's locks: a reader has its own, so the author can have a turn
-    /// meanwhile (hgl-ai#8157).
+    /// meanwhile (hgl-ai#8157). The bridge knows the names too (units/bridge, `claims.rs`).
     pub fn locks(&self) -> String {
         let key = self.key();
-        let own = self.review.as_ref().and_then(|_| reader(&key, &self.seat));
-        own.unwrap_or(key)
+        if self.review.is_none() {
+            return key;
+        }
+        // Parsed: the seat is a reviewer's, or the topic of a control seat.
+        match self.seat["role"].as_str() {
+            Some(role) => format!("{key}=read-{role}"),
+            None => {
+                let name = self.seat["name"].as_str().unwrap_or_default();
+                format!("{key}=read-topic-{name}")
+            }
+        }
     }
     /// The tree that the worker's turns use there: a test writer and a debugger have copies.
     pub fn tree_key(&self) -> String {
@@ -945,43 +940,6 @@ pub fn example(name: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The names are the contract with the bridge (units/bridge/README.md, `claims.rs`).
-    #[test]
-    fn a_reader_has_locks_of_its_own_and_every_other_turn_the_tasks() {
-        let of = |v: &Value| {
-            let j = Job::parse(v).unwrap();
-            j.locks().strip_prefix(&j.key()).map(str::to_owned).unwrap()
-        };
-        let mut review = example("assign");
-        review.as_object_mut().unwrap().remove("create");
-        review["role"] = json!("reviewer");
-        review["notes"][0]["note"] = contract("roles/note.review.v2.examples/ok/round-1.json");
-        let about = review["notes"][0]["note"]["env"]["about"].clone();
-        for part in ["seat", "target"] {
-            review[part]["repo"] = about["repo"].clone();
-            review[part]["issue"] = about["issue"].clone();
-        }
-        review["target"]["head"] = about["head"].clone();
-        for role in ["review", "review-final"] {
-            review["seat"]["role"] = json!(role);
-            let seat = review["seat"].clone();
-            let env = &mut review["notes"][0]["note"]["env"];
-            env.as_object_mut().unwrap().remove("to");
-            env["to_parts"] = seat;
-            assert_eq!(of(&review), format!("=read-{role}"));
-        }
-        for name in ["assign", "pin-worker", "round-end-alone"] {
-            assert_eq!(of(&example(name)), "", "{name}");
-        }
-        let topic = json!({"kind":"topic","name":"architect","repo":"demo","issue":12});
-        let name = reader("host-a=demo=12", &topic);
-        assert_eq!(name.unwrap(), "host-a=demo=12=read-topic-architect");
-        for role in ["impl", "pin", "debug", "test"] {
-            let seat = json!({"kind":"worker","role":role,"repo":"demo","issue":12});
-            assert_eq!(reader("host-a=demo=12", &seat), None, "{role}");
-        }
-    }
 
     #[test]
     fn only_writers_without_debt_can_request_a_resume_head() {

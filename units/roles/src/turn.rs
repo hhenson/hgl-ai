@@ -1471,7 +1471,7 @@ async fn execute(
     // Never trust a returned key to select a different tree for release.
     let free = json!({"key":key,"user":make["user"]});
     // The next user of the tree looks at other locks than a reader's. So a reader keeps the
-    // tree while its run may go on.
+    // tree while its run may go on, also where the turn failed for that already.
     let over = if reads {
         runs.settle().await.map(drop)
     } else {
@@ -1494,7 +1494,7 @@ async fn execute(
                 );
                 Ok(())
             }),
-        Err(e) => Err(anyhow::anyhow!("this turn's run may go on: {e:#}")),
+        Err(e) => Err(anyhow::anyhow!("the run of this turn may go on: {e:#}")),
     };
     let ended = control.ended();
     if let (Err(prep), Some((why, ending))) = (&result, &ended) {
@@ -1551,7 +1551,7 @@ async fn run_held(
     let mut ck = Checkout::lock_primary(made, j)?;
     ck.trees.git.under(control.stop.clone());
     if let Some(review) = &j.review {
-        return review_turn(env, j, review, &ck, idle, out, control).await;
+        return review_turn(env, j, review, &ck, (runs, idle), out, control).await;
     }
     if let Some(head) = j.resume_head() {
         let actual = ck
@@ -2325,7 +2325,7 @@ async fn review_turn(
     j: &Job,
     review: &crate::review::Review,
     ck: &Checkout,
-    idle: Idle,
+    (runs, idle): (&RunLock, Idle),
     out: &mut dyn Write,
     control: &mut Control<'_>,
 ) -> Result<Value> {
@@ -2389,6 +2389,8 @@ async fn review_turn(
     {
         run.failed(e);
     }
+    // What is left of the run can still write, so the checkout is looked at after its end.
+    let over = runs.settle().await;
     ck.keep_given(j, &run, control, &limits);
     let mut result = json!({"outcome":"clean","messages":[]});
     base.state(env, j, &mut result, &run);
@@ -2400,6 +2402,9 @@ async fn review_turn(
     } else if run.quota {
         result["outcome"] = json!("quota");
         result["why"] = json!("allowance spent");
+    } else if let Err(e) = &over {
+        let why = format!("the run of this turn may go on: {e:#}");
+        fail(j, &mut result, &why, None);
     } else if let Err(e) = scope.check(&ck.trees, review) {
         fail(j, &mut result, &e.to_string(), None);
     } else if messages.iter().all(ask::is_words) {

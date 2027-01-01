@@ -25,7 +25,7 @@ pub struct Closing {
     host: String,
     handoff: Option<Value>,
     unpaid: bool,
-    /// The locks that the turns of a reviewer had ([`crate::job::reader`]).
+    /// The locks that the turns of a reviewer had ([`crate::job::Job::locks`]).
     reader: Option<String>,
 }
 
@@ -178,7 +178,7 @@ impl Closing {
             host: host.into(),
             handoff,
             unpaid,
-            reader: crate::job::reader(&format!("{host}={repo}={issue}"), seat),
+            reader: (role == "reviewer").then(|| format!("{host}={repo}={issue}=read-{worker}")),
         })
     }
 

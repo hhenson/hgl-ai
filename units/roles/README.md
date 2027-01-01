@@ -38,7 +38,7 @@ A turn that only reads has locks of its own in place of the task's (#8157), also
 `HOST=REPO=ISSUE=read-ROLE` for a reviewer, `HOST=REPO=ISSUE=read-topic-NAME` for a control seat's topic.
 So it and the author's turn run at once on one host, and two turns of one seat do not.
 Before `tree make` it puts its turn's ID alone into its claim lock, for the bridge (units/bridge/README.md, `claims.rs`).
-It ends what is left of its own run before `tree free`, and keeps the tree if it cannot.
+It ends what is left of its own run before it checks that the checkout is as it was, and keeps the tree if it cannot.
 A writer that needs the tree which a reader has waits by tree's claim.
 A reviewer's close takes the task's locks and its own.
 Beside the claim lock is a second lock that
