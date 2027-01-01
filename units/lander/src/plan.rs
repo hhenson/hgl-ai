@@ -76,6 +76,35 @@ pub fn tests_file_at(repo: &str, unit: &str, main: &str, merge: &str) -> String 
     }
 }
 
+/// The directory of a target's build recipe on `main`, which is the root for
+/// [REPOSITORY]. `own`: `main` has the unit. Another has a reviewed plan, as an area has.
+pub(crate) fn recipe_dir(repo: &str, unit: &str, own: bool) -> String {
+    match unit {
+        REPOSITORY => String::new(),
+        unit if own => format!("units/{unit}/"),
+        unit => format!("units/builder/plans/{repo}/{unit}/"),
+    }
+}
+
+/// The system and the processor of a platform, as the steps of a recipe name them.
+pub(crate) fn host(platform: &str) -> Result<(&str, &str)> {
+    let (os, arch) = platform.split_once('-').context("invalid gate platform")?;
+    Ok((os, if arch == "arm64" { "aarch64" } else { arch }))
+}
+
+/// The command of a recipe's step on this host. `None`: it does not run there.
+pub(crate) fn command<'a>(step: &'a Value, os: &str, cpu: &str) -> Option<&'a str> {
+    let listed = |key: &str, here: &str| {
+        let names = step[key].as_array();
+        names.is_none_or(|names| names.iter().any(|name| name == here))
+    };
+    let run = &step["run"];
+    let command = [run, &run[os], &run["default"]]
+        .into_iter()
+        .find_map(Value::as_str);
+    command.filter(|_| listed("platforms", os) && listed("arch", cpu))
+}
+
 /// The paths that a change of this target can have (`tier::check_scope`).
 pub fn scope(unit: &str, rows: &Value) -> Vec<String> {
     match unit {

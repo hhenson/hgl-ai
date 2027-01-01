@@ -478,23 +478,37 @@ impl GitWorkspace {
         remote_ref: &str,
         local_ref: &str,
     ) -> Result<Option<String>> {
+        self.fetch_ref(endpoint, remote_ref, local_ref, &[]).await
+    }
+
+    /// [Self::fetch_ref_history] without the history: only the files of its commit can be
+    /// read. For a workspace of its own, as a shallow one proves no ancestry.
+    pub(crate) async fn fetch_ref_files(
+        &self,
+        endpoint: &GitEndpoint,
+        remote_ref: &str,
+        local_ref: &str,
+    ) -> Result<Option<String>> {
+        let shallow = ["--depth=1"];
+        self.fetch_ref(endpoint, remote_ref, local_ref, &shallow)
+            .await
+    }
+
+    async fn fetch_ref(
+        &self,
+        endpoint: &GitEndpoint,
+        remote_ref: &str,
+        local_ref: &str,
+        options: &[&str],
+    ) -> Result<Option<String>> {
         if self.remote_ref(endpoint, remote_ref).await?.is_none() {
             return Ok(None);
         }
         let refspec = format!("+{remote_ref}:{local_ref}");
-        self.run_checked(
-            &[
-                "fetch",
-                "--quiet",
-                "--no-tags",
-                "--",
-                &endpoint.url,
-                &refspec,
-            ],
-            Some(endpoint),
-            None,
-        )
-        .await?;
+        let mut args = vec!["fetch", "--quiet", "--no-tags"];
+        args.extend(options);
+        args.extend(["--", &endpoint.url, &refspec]);
+        self.run_checked(&args, Some(endpoint), None).await?;
         self.resolve_commit(local_ref).await.map(Some)
     }
 

@@ -312,6 +312,7 @@ One subject, one page. A change edits the page of its subject.
 - [Sources in v2](docs/sources.md)
 - [Shared trains](docs/trains.md)
 - [Compiling ahead](docs/trains-compile.md)
+- [Checking landing rules](docs/check-rules.md)
 - [A red train](docs/trains-red.md)
 - <a id="an-attempt-that-holds-up-the-others"></a>[Overrides, attempts and merge events that hold up others](docs/ways-out.md),
   with [an attempt that holds up the others](docs/ways-out.md#an-attempt-that-holds-up-the-others)

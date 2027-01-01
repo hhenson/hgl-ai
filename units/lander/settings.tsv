@@ -1,4 +1,5 @@
 lander	figures.not_ready_seconds	900	service	file	move: service policy #7621	lander/settings:Figures
+lander	group_proof	empty	service	file	move: landing modes #7597	lander/settings:Settings
 lander	coordinator.review_search_limit	100000	rules	yes	rules: shared review judge budget	doc.rules.v2#coordinator.review_search_limit
 lander	lander.figures	type default	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.figures
 lander	lander.figures.ask_seconds	30	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.figures.ask_seconds

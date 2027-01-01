@@ -580,9 +580,20 @@ impl Default for CompileAhead {
     }
 }
 
+/// What a group of a repository needs before it lands, where no rule says it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum GroupProof {
+    Full,
+    Compile,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
+    /// Read only by the check of landing rules. Each group has its full gate (#7597).
+    #[serde(default)]
+    pub(crate) group_proof: BTreeMap<String, GroupProof>,
     #[serde(default)]
     pub(crate) compile_ahead: BTreeMap<String, CompileAhead>,
     #[serde(default)]
@@ -644,6 +655,13 @@ impl Settings {
                 .keys()
                 .all(|r| hgl_ai_kit::hub::is_repo(r)),
             "invalid name in recipe_wait"
+        );
+        ensure!(
+            settings
+                .group_proof
+                .keys()
+                .all(|r| hgl_ai_kit::hub::is_repo(r)),
+            "invalid name in group_proof"
         );
         ensure!(
             settings
@@ -755,6 +773,12 @@ impl Live {
         self.snapshot(None)
     }
 
+    /// The service's own settings in force, without the rules: its defaults.
+    pub(crate) fn host(&self) -> Settings {
+        let _ = self.snapshot(None);
+        self.state.lock().expect("settings").host.clone()
+    }
+
     pub(crate) fn for_repo(&self, repo: &str) -> Settings {
         self.snapshot(Some(repo))
     }
@@ -816,6 +840,11 @@ impl Live {
             settings.recipe_wait,
             settings.compile_ahead
         );
+        let line = if settings.group_proof.is_empty() {
+            line
+        } else {
+            format!("{line}, group_proof {:?}", settings.group_proof)
+        };
         let line = if settings.write_v5 {
             format!("{line}, write_v5 true")
         } else {
