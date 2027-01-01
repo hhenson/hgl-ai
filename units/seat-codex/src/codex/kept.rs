@@ -135,6 +135,12 @@ fn check_dir_meta(meta: &fs::Metadata) -> bool {
     meta.is_dir() && meta.uid() == uid && meta.mode() & 0o022 == 0
 }
 
+fn safe_lock(meta: &fs::Metadata) -> bool {
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    meta.is_file() && meta.uid() == uid && meta.mode() & 0o022 == 0
+}
+
 pub(super) fn open_lock(file: &Path) -> io::Result<fs::File> {
     let f = fs::OpenOptions::new()
         .write(true)
@@ -143,10 +149,7 @@ pub(super) fn open_lock(file: &Path) -> io::Result<fs::File> {
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(file)?;
-    let meta = f.metadata()?;
-    // SAFETY: geteuid has no preconditions.
-    let uid = unsafe { libc::geteuid() };
-    if !meta.is_file() || meta.uid() != uid || meta.mode() & 0o022 != 0 {
+    if !safe_lock(&f.metadata()?) {
         return Err(io::Error::other("unsafe kept settings lock file"));
     }
     Ok(f)
@@ -196,6 +199,39 @@ pub fn lock(logins: &Logins) -> Option<(PathBuf, Lock)> {
             }
             None
         }
+    }
+}
+
+/// Why [`lock`], or a write of `file` under it, would fail in `logins`; it makes and locks
+/// nothing. A root that is not there yet is no obstacle: a command makes it.
+pub(super) fn obstacle(logins: &Logins, file: &str) -> Option<String> {
+    use rustix::fs::{Access, access};
+    let Some(dir) = safe_root(logins) else {
+        return Some("the logins' directory is not safe".into());
+    };
+    match dir.symlink_metadata() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+        Err(e) => return Some(format!("the logins' directory: {e}")),
+        Ok(_) => {}
+    }
+    if let Err(e) = access(&dir, Access::WRITE_OK | Access::EXEC_OK) {
+        return Some(format!("the logins' directory: {e}"));
+    }
+    let lock = dir.join(LOCK);
+    match lock.symlink_metadata() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Some(format!("{LOCK}: {e}")),
+        Ok(meta) if !safe_lock(&meta) => return Some(format!("{LOCK} is not a safe file")),
+        Ok(_) => {
+            if let Err(e) = access(&lock, Access::WRITE_OK) {
+                return Some(format!("{LOCK}: {e}"));
+            }
+        }
+    }
+    // Any other kind of file gives way to the new one.
+    match dir.join(file).symlink_metadata() {
+        Ok(meta) if meta.is_dir() => Some(format!("{file} is a directory")),
+        _ => None,
     }
 }
 

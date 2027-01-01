@@ -8,7 +8,7 @@
 use std::ffi::CString;
 use std::fs;
 use std::io;
-use std::io::{Read as _, Seek as _, Write as _};
+use std::io::{BufRead as _, Read as _, Seek as _, Write as _};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -1011,11 +1011,66 @@ fn keep(
         }
         let ended = own_dir(sessions, ".ended")?;
         let name = format!("{}.{}", b.key(), now.format(ENDED));
-        Ok(renameat(ending, &whole, &ended, name)?)
+        renameat(ending, &whole, &ended, name.as_str())?;
+        // The new copy is whole: an older one that stays costs room alone, until it expires.
+        if let Err(e) = drop_repeated(&ended, &name, &to, b) {
+            tracing::warn!("removing an earlier copy of a transcript: {e}");
+        }
+        Ok(())
     });
     // Nothing is there any more where it was kept.
     let cleared = remove(ending, whole.as_str());
     kept.and(cleared)
+}
+
+/// Remove from the other ended directories of `b` each rollout that the new one, `to` with
+/// the name `new`, holds whole: a `forget` that failed after its copy had kept it before.
+fn drop_repeated(ended: &OwnedFd, new: &str, to: &OwnedFd, b: &Binding) -> io::Result<()> {
+    let key = b.key();
+    for entry in names(ended)? {
+        let Ok(name) = entry.to_str() else { continue };
+        if name == new || name.rsplit_once('.').is_none_or(|(of, _)| of != key) {
+            continue;
+        }
+        let Some(dir) = turns_dir(ended, name)? else {
+            continue;
+        };
+        for file in names(to)? {
+            let Ok(file) = file.to_str() else { continue };
+            if let Some(old) = turns_file(&dir, file)?
+                && let Some(copy) = turns_file(to, file)?
+                && begins_with(copy, old)?
+            {
+                remove(&dir, file)?;
+            }
+        }
+        if names(&dir)?.is_empty() {
+            remove(ended, name)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether `file` is `start`, or that and more: a turn can have written on in between.
+fn begins_with(file: fs::File, start: fs::File) -> io::Result<bool> {
+    let len = start.metadata()?.len();
+    if file.metadata()?.len() < len {
+        return Ok(false);
+    }
+    let mut file = io::BufReader::new(file);
+    let mut start = io::BufReader::new(start.take(len));
+    loop {
+        let (a, b) = (file.fill_buf()?, start.fill_buf()?);
+        let n = a.len().min(b.len());
+        if n == 0 {
+            return Ok(b.is_empty());
+        }
+        if a[..n] != b[..n] {
+            return Ok(false);
+        }
+        file.consume(n);
+        start.consume(n);
+    }
 }
 
 /// Copy the rollouts in the directory `day` of `date` to `to`. The date in a rollout's name
@@ -1524,6 +1579,46 @@ mod tests {
         fails("locking the login");
         fs::remove_dir(&lock).unwrap();
         assert!(forget(login, &b, true, at(1)).unwrap());
+    }
+
+    /// hgl-ai#8182: a `forget` repeated after its copy was made keeps each transcript once,
+    /// the newest, and touches no other one of the binding.
+    #[test]
+    fn a_repeated_forget_keeps_a_transcript_once() {
+        let root = tempfile::tempdir().unwrap();
+        let login = root.path();
+        let b = binding();
+        let text = bundle("one");
+        import(login, &b, text.as_bytes(), Level::Full, "m", "1", "m").unwrap();
+        let file = find(&binding_dir(login, &b), "one").unwrap();
+        let name = file.file_name().unwrap();
+        let ended = |s: &str| ended_dir(login).join(format!("worker.impl.demo.12.{s}"));
+        // Another text under that name, and another binding's.
+        let others = [
+            ended("1.20261222T000000000Z"),
+            ended("10.20261222T000000000Z"),
+        ];
+        for (other, text) in others.iter().zip(["other", text.as_str()]) {
+            private_dir(other).unwrap();
+            fs::write(other.join(name), text).unwrap();
+        }
+        let lock = login.join(".auth.lock");
+        fs::remove_file(&lock).unwrap();
+        fs::create_dir(&lock).unwrap();
+        for s in [0, 1] {
+            let why = forget(login, &b, true, at(s)).unwrap_err().to_string();
+            assert!(why.starts_with("locking the login: "), "{why}");
+            assert_eq!(ended_dir(login).read_dir().unwrap().count(), 3);
+        }
+        // What a turn left running wrote on.
+        let more = format!("{text}{{}}\n");
+        fs::write(&file, &more).unwrap();
+        fs::remove_dir(&lock).unwrap();
+        assert!(forget(login, &b, true, at(2)).unwrap());
+        assert_eq!(ended_dir(login).read_dir().unwrap().count(), 3);
+        let kept = ended("1.20261223T000002000Z").join(name);
+        assert_eq!(fs::read_to_string(kept).unwrap(), more);
+        assert!(others.iter().all(|other| other.join(name).exists()));
     }
 
     /// hgl-ai#7496: a new session has the name of the one forgotten before it, and is found

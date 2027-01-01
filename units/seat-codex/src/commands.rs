@@ -550,16 +550,24 @@ fn where_(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
 }
 
 fn forget(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
+    forget_at(cfg, req, chrono::Utc::now())
+}
+
+fn forget_at(
+    cfg: &Config,
+    req: &Value,
+    now: chrono::DateTime<chrono::Utc>,
+) -> anyhow::Result<Value> {
     let b = binding_of(req)?;
     let login = login_of(cfg, str_of(req, "account"), Some("no-login"))?;
     let keep = &cfg.keep_transcripts;
     let kept = keep.unsure.is_some() || keep.time != Some(std::time::Duration::ZERO);
-    let forgotten = session::forget(&login, &b, kept, chrono::Utc::now())
+    let forgotten = session::forget(&login, &b, kept, now)
         .map_err(|e| refuse(None, format!("forgetting: {e}")))?;
     if let Err(e) = auth::retry_pending(&login) {
         tracing::warn!("retrying pending binding credentials: {e}");
     }
-    expire(cfg, &login, chrono::Utc::now());
+    expire(cfg, &login, now);
     Ok(json!({ "forgotten": forgotten }))
 }
 
@@ -619,9 +627,14 @@ fn checks(config: anyhow::Result<Config>) -> Vec<Check> {
         Some(t) => format!("for {t}s"),
     };
     let time = format!("the transcript of an ended task is kept {time}");
-    out.push(match &kept.bad {
-        None => Check::ok("transcripts", time),
-        Some(bad) => Check::warn(
+    out.push(match (&kept.bad, &kept.unsure) {
+        (None, None) => Check::ok("transcripts", time),
+        (None, Some(why)) => Check::warn(
+            "transcripts",
+            format!("no transcript is deleted, though the setting reads: {time}: {why}"),
+            "correct what is named in the logins' directory",
+        ),
+        (Some(bad), _) => Check::warn(
             "transcripts",
             format!("{time}: {bad}"),
             format!("correct keep_transcripts in [{UNIT}] of the host file"),
@@ -1154,20 +1167,59 @@ mod tests {
         let rollout = include_bytes!("../fixtures/codex-rollout.jsonl");
         session::import(&login, &b, rollout, Level::Full, "m", "1", "m").unwrap();
         let req = json!({"account": "codex-a", "binding": worker()});
-        assert_eq!(forget(&unkept, &req).unwrap(), json!({"forgotten": true}));
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-02T00:00:00Z").unwrap();
+        let done = forget_at(&unkept, &req, now.into()).unwrap();
+        assert_eq!(done, json!({"forgotten": true}));
         let ended = login.join("sessions/.ended");
         let kept = ended.read_dir().unwrap().next().unwrap().unwrap().path();
+        assert!(kept.ends_with("worker.impl.demo.12.2.20261202T000000000Z"));
         let file = kept.read_dir().unwrap().next().unwrap().unwrap().path();
         assert_eq!(std::fs::read(file).unwrap(), rollout);
 
         let old = ended.join("worker.impl.demo.12.1.20261201T000000000Z");
         std::fs::create_dir(&old).unwrap();
-        let now = chrono::DateTime::parse_from_rfc3339("2026-12-02T00:00:00Z").unwrap();
         expire(&unkept, &login, now.into());
         assert!(old.exists());
         std::fs::remove_dir(&last).unwrap();
         expire(&load(), &login, now.into());
         assert!(!old.exists());
+    }
+
+    /// hgl-ai#8182: `health` says so when a good time cannot be kept, as the commands then
+    /// delete nothing, and it changes nothing.
+    #[test]
+    fn health_warns_of_a_time_for_transcripts_that_cannot_be_kept() {
+        use hgl_ai_kit::way::Level as CheckLevel;
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("logins");
+        let host = d.path().join("host.toml");
+        let text = format!(
+            "[seat-codex]\nlogins = \"{}\"\nkeep_transcripts = \"0d\"\n",
+            root.display()
+        );
+        std::fs::write(&host, text).unwrap();
+        let transcripts = || {
+            let got = checks(Config::look(&host, &Ctx::default()));
+            find_check(&got, "transcripts").clone()
+        };
+        // The first command makes the directory.
+        assert_eq!(transcripts().level, CheckLevel::Ok);
+        assert!(!root.exists());
+        hgl_ai_kit::adaptor::login::private_dir(&root).unwrap();
+        for name in [".keep_transcripts", ".hgl-settings.lock"] {
+            let taken = root.join(name);
+            std::fs::create_dir(&taken).unwrap();
+            let got = transcripts();
+            assert_eq!(got.level, CheckLevel::Warn, "{name}");
+            assert!(got.detail.contains("no transcript is deleted"), "{got:?}");
+            assert!(got.detail.contains(name), "{got:?}");
+            let loaded = Config::load(&host, &Ctx::default()).unwrap();
+            assert!(loaded.keep_transcripts.unsure.is_some(), "{name}");
+            std::fs::remove_dir(&taken).unwrap();
+            let _ = std::fs::remove_file(root.join(".hgl-settings.lock"));
+        }
+        assert_eq!(transcripts().level, CheckLevel::Ok);
+        assert_eq!(root.read_dir().unwrap().count(), 0);
     }
 
     #[test]
