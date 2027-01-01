@@ -1099,6 +1099,17 @@ pub(super) enum Weighed {
     Refused(Refusal),
 }
 
+/// Whether `id` is of a build or a run, as the contracts have it: a date, a time and six
+/// hex digits.
+fn is_work(id: &Value) -> bool {
+    let digit = |b: u8| b.is_ascii_digit();
+    let hex = |b: u8| digit(b) || (b'a'..=b'f').contains(&b);
+    let parts: Vec<_> = id.as_str().unwrap_or_default().split('-').collect();
+    matches!(parts[..], [date, time, rest] if (date.len(), time.len(), rest.len()) == (8, 6, 6)
+        && date.bytes().chain(time.bytes()).all(digit)
+        && rest.bytes().all(hex))
+}
+
 /// What `msg` is to the wait `ask`. An error: it is not known, being [`Pending`] or of a
 /// record that could not be read.
 pub(super) async fn weigh(bus: &Bus, value: &Value, ask: &Value, msg: &Message) -> Result<Weighed> {
@@ -1106,11 +1117,17 @@ pub(super) async fn weigh(bus: &Bus, value: &Value, ask: &Value, msg: &Message) 
         if !cites(ask, msg) {
             return Ok(Weighed::Unrelated);
         }
+        // The report's body is not checked against its contract yet.
+        let [build, run] = ["build", "run"].map(|key| match &msg.body[key] {
+            Value::Null => Value::Null,
+            id if is_work(id) => id.clone(),
+            _ => json!(""),
+        });
         let ids = [
             ("ask", &ask["id"]),
             ("asked work", &ask["ref"]),
-            ("reported build", &msg.body["build"]),
-            ("reported run", &msg.body["run"]),
+            ("reported build", &build),
+            ("reported run", &run),
         ];
         let why = Refusal::new("the report does not fit the ask that it cites", &ids);
         return Ok(Weighed::Refused(why));
@@ -6092,6 +6109,25 @@ pub(super) mod tests {
                 },
                 "the report does not fit the ask that it cites (ask ask-a, asked work WORK, \
                  reported run OTHER)",
+            ),
+            // These pass as IDs of a message, and are none of a build or a run.
+            (
+                At {
+                    ask: json!({"id":"ask-a","kind":"debug","ref":WORK,"ref_kind":"run"}),
+                    said: |m| m["body"]["run"] = json!("private_text"),
+                    ..at()
+                },
+                "the report does not fit the ask that it cites (ask ask-a, asked work WORK, \
+                 reported run that is no id)",
+            ),
+            (
+                At {
+                    ask: json!({"id":"ask-a","kind":"debug","ref":WORK,"ref_kind":"run"}),
+                    said: |m| m["body"]["build"] = json!("20261218-170500-secret"),
+                    ..at()
+                },
+                "the report does not fit the ask that it cites (ask ask-a, asked work WORK, \
+                 reported build that is no id, reported run WORK)",
             ),
             (
                 At {
