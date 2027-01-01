@@ -390,22 +390,28 @@ impl Service {
             unit: self.unit.clone(),
             hub: self.hub.clone(),
         };
-        let requests = match self.addressed_only {
-            true => self.hub.addressed_requests(&self.unit).await?,
-            false => self.hub.requests(&self.unit).await?,
-        };
+        let timing = self.hub.kit_timing();
         let former = Former::default();
-        let messages = match self.filters.is_empty() {
-            true => futures::stream::pending().boxed(),
-            false => {
-                let opened = self.hub.consume_with_start(
-                    &self.unit,
-                    &self.filters,
-                    self.start_back.as_ref(),
-                );
-                former.of(opened).await?
-            }
-        };
+        let (requests, messages) = settings::SERVICE_TIMING
+            .scope(timing.clone(), async {
+                let requests = match self.addressed_only {
+                    true => self.hub.addressed_requests(&self.unit).await?,
+                    false => self.hub.requests(&self.unit).await?,
+                };
+                let messages = match self.filters.is_empty() {
+                    true => futures::stream::pending().boxed(),
+                    false => {
+                        let opened = self.hub.consume_with_start(
+                            &self.unit,
+                            &self.filters,
+                            self.start_back.as_ref(),
+                        );
+                        former.of(opened).await?
+                    }
+                };
+                Ok::<_, HubError>((requests, messages))
+            })
+            .await?;
         let boot_id = self.boot_id.clone();
         let boot_id = boot_id.or_else(|| self.boot.is_none().then(way::boot_id)?);
         let boot = self
@@ -439,7 +445,6 @@ impl Service {
         let clock = hub.clock();
         let now = clock.now();
         let file = self.host_file.clone();
-        let timing = hub.kit_timing();
         let stop_for = stopping::StopFor::new(file.clone(), timing.clone());
         let ready = self
             .notify
@@ -481,7 +486,7 @@ impl Service {
             stop_for: stop_for.clone(),
             timing: timing.clone(),
         };
-        let task = tokio::spawn(async move {
+        let task = tokio::spawn(settings::SERVICE_TIMING.scope(timing.clone(), async move {
             #[cfg(windows)]
             let _windows_timing = timing.for_windows_jobs();
             let mut rules = tokio::task::JoinSet::new();
@@ -536,7 +541,7 @@ impl Service {
                 beats.end().await;
             }
             ended
-        });
+        }));
         Ok(Running {
             filters,
             status: rx,
@@ -562,6 +567,11 @@ pub struct Running {
 }
 
 impl Running {
+    #[cfg(test)]
+    pub(crate) fn stop_seconds(&self) -> u64 {
+        self.stop_for.now().0
+    }
+
     /// The subjects the service consumes.
     pub fn filters(&self) -> &[String] {
         &self.filters

@@ -906,8 +906,14 @@ impl NatsHub {
         let consumer = self.conn.open(stream, config.clone()).await?;
         let durable = config.durable_name.is_some();
         Ok(Reader {
-            pull_for: durable
-                .then(|| PullFor::new(settings::process_path().ok(), self.timing.clone())),
+            pull_for: durable.then(|| {
+                PullFor::new(
+                    settings::process_path().ok(),
+                    settings::SERVICE_TIMING
+                        .try_with(Clone::clone)
+                        .unwrap_or_else(|_| self.timing.clone()),
+                )
+            }),
             conn: self.conn.clone(),
             stream: stream.to_owned(),
             config,

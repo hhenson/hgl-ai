@@ -400,7 +400,8 @@ produce one signal. Call `scm::progress` on actual startup or drain milestones.
 At startup the host reads `[kit]` settings `scm_start_hint` (default `90s`) and
 `scm_stop_hint` (default `60s`). Set each to cover the longest expected gap
 between progress reports for that phase. Both accept 1 to 4294967 seconds.
-These estimates do not change the worker’s deadlines.
+These local bootstrap estimates are read before the hub connection. They do not change
+the worker’s deadlines.
 
 Finish cleanup before returning. Only success after a stop reports a clean exit.
 On worker error the dispatcher sends the redacted error chain to the Windows
