@@ -114,31 +114,8 @@ size limit can reduce the available budget.
 
 ## Queue order
 
-Among builds able to start on a host, the default order is gate, ready,
-artifact (including release), iterate, then other purposes. Within a kind
-the issue's priority wins. The builder reads `priority` from
-`doc.state.task.<repo>.<issue>` on joining the line. Landed artifacts use
-the issue saved in `landing`. A missing, failed or
-outstanding read counts as ordinary and never holds a start. Gate ties
-still favour a repository with fewer gates running, then arrival order.
-After 60 minutes from the saved `started_at`, eligible builds go first,
-oldest first, including after a restart.
-
-The running builder follows the `builder` section of the rules document.
-Use `rules set builder` with the full section, keeping its other settings.
-For example, these fields put Ready first and shorten the wait on one host.
-
-```json
-{
-  "queue_order": {"build-a": ["ready", "gate", "artifact", "iterate"]},
-  "queue_wait_minutes": {"build-a": 30}
-}
-```
-
-Give each kind once, or use `[]` for the previous gates-first order
-without label or age. Minutes are a nonnegative integer. An invalid setting
-leaves the last good settings in force. No change interrupts a running
-build or bypasses checkout, slot or memory limits.
+[Hosts, places and order](../../design/v3/hosts.md#order) has the order in which waiting
+builds start, and [the settings of today](../../design/v3/hosts.md#until-it-is-built).
 
 `build list` shows the position and reason in QUEUE. `build status` shows
 them in the queue and reason lines. A blocked build names what it needs.

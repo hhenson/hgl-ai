@@ -14,6 +14,8 @@ second table of [who may ask what](#who-may-ask-what). They are what [page 9](9-
 changes. Where such a row differs from its card, the row says what holds once the chat is built.
 Rolling by unit, with work under way (hgl-ai#4065, ruled by the architect, 2026-12-23), is
 each row "In a roll" on a card, in the same way. [Workflow 6](4-workflows.md#6-deploy) draws it.
+Which host takes work, and in which order (the owner, 2027-01-01, hgl-ai#8363), is each row
+"Hosts and order" on a card, in the same way. [Its page](hosts.md) has the rules.
 The **integration** unit, agreed by the owner on 2026-12-25 (hgl-ai#3932, q-d223602b), has
 its card after **tester**, with the changes on **forge adaptor**, **install**, **release**
 and [who may ask what](#who-may-ask-what).
@@ -636,6 +638,7 @@ One unit for each vendor, one card.
 | **Way out** | See below. |
 | **Never** | Runs a test. Decides a landing. Is run by a model. |
 | **In a roll** | As the [bridge](#bridge): the new builder starts as a standby and takes new builds once the old one has been told to stop. The old one takes no new build, finishes those that it runs and ends. While both run, their builds count together against the host's memory and places. |
+| **Hosts and order** | What holds once [hosts, places and order](hosts.md) is built. The builder also owns `doc.builder.offer.<host>`: what the host is and has, its places and its line. It reads the section `hosts` of `doc.rules`, and the offers of builders and testers. The builder that takes an ask chooses the host, and for a Ready the pair of builder and tester. Waiting builds start in [the one order](hosts.md#order). An artifact build that a later landing replaces ends as not run at once. |
 
 | State | Way past |
 | --- | --- |
@@ -661,6 +664,7 @@ One unit for each vendor, one card.
 | **Way out** | See below. |
 | **Never** | Compiles or changes code. Decides a landing. Is run by a model. |
 | **In a roll** | The new tester starts as a standby and takes work when the old one has ended. Told to stop, the old one takes no new test and finishes those that it runs. Between the two, that host starts no test. |
+| **Hosts and order** | What holds once [hosts, places and order](hosts.md) is built. The tester also owns `doc.tester.offer.<host>`: what the host is and has, its places and its line. It reads the section `hosts` of `doc.rules`, and the offers of testers. The tester that takes an ask chooses the host. Waiting runs start in [the one order](hosts.md#order). |
 
 | State | Way past |
 | --- | --- |

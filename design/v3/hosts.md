@@ -1,0 +1,136 @@
+# Hosts, places and order
+
+Status: decided by the owner, 2027-01-01 (hgl-ai#8363). It is built in slices.
+[Until it is built](#until-it-is-built) says what holds before that.
+
+**The rule:** a host says what it is and has. The owner says how many places it gives and
+what goes first. One pure library turns the two into "which host" and "who next". Nothing
+about a host is typed on another host.
+
+| Thing | Home | Written by |
+| --- | --- | --- |
+| The offer of a host: its facts and its line | `offer.v1`, as `doc.builder.offer.<host>`, `doc.tester.offer.<host>` and `doc.bridge.offer.<host>` | The unit on that host, and no other |
+| The units on a host | `doc.deploy.host.<host>` | **deploy**'s agent |
+| Places, closures and order | The section `hosts` of `doc.rules` | The owner, with `rules set` |
+| Who is next | `kit/src/fleet/rank.rs` | Used by the lines of **builder** and **tester** |
+| Which host | `kit/src/fleet/place.rs` | Used by the unit that [chooses](#which-host) |
+
+## The offer
+
+- Platform, processor, cores and memory are read from the system, never from a file.
+- Tools, SDKs and repositories are what is installed. Repositories that are not known yet
+  are stated as not known, which is not the same as none.
+- It says whether the host takes work and, if not, why: a drain, a handover or a stop. A
+  host whose offer is too old is silent and takes none.
+- It states the places, those in use and the asks that wait.
+
+A new host is staged and given its key, which stays root's step. It publishes its offers
+and is used. No other host's file changes and no service restarts.
+
+## Places
+
+A place is room for one build, one test run or one turn. Each host has one count for each
+of these kinds, and no count within a count.
+
+```json
+"hosts": {
+  "places": {"default": {"build": 2, "test": 2, "turn": 6}, "by_host": {"HOST": {"build": 4}}},
+  "closed": {"HOST": ["REPO"]},
+  "order": ["gate", "ready", "iterate", "artifact"],
+  "aged_minutes": 20,
+  "author": {"REPO": "turn"},
+  "claim_wait_ms": 1000
+}
+```
+
+| Key | Says |
+| --- | --- |
+| `places` | The count by kind: the host's own, else the default. 0 closes the host for that kind. |
+| `closed` | The repositories that a host does not serve. |
+| `order` | The classes of work, the first one first. |
+| `aged_minutes` | The wait after which age alone decides. |
+| `author` | Where the author of a repository compiles: `turn`, `builder` or `none`. |
+| `claim_wait_ms` | How long a host leaves an automatic test run to each host that is preferred to it. |
+
+Every key is live. A section that cannot be read is refused with the key at fault, and the
+last good one stays in force. A lower count ends nothing that runs.
+
+## Order
+
+Every line has one order, and the least rank starts first:
+
+1. **Age.** What has waited `aged_minutes` or longer, the oldest first, whatever its class.
+2. **Class**, by `order`: `gate`, `ready`, `iterate`, `artifact`. A release build counts as
+   `artifact`. Any other purpose comes last.
+3. **Priority.** A task with the label `priority` goes before one without.
+4. **Gates of the repository.** Among gates, the repository with fewer of them running on
+   the host.
+5. **Time asked**, the earliest first.
+
+- Only work that can start is ranked. What waits for a checkout or for memory holds up
+  nothing behind it.
+- The wait counts from the time asked, also over a restart or a move.
+- The order stops nothing that runs and passes no limit.
+- A line says for each ask its position, how many of each class are ahead, the rule that
+  put it there, and when its age will put it first.
+
+**A replaced artifact build.** When a later landing queues a build of the same unit and
+platform, an older one that waits ends at once as not run and names the newer. One that
+runs ends too, unless a roll, a test run or a release asked for it.
+
+## Which host
+
+| Work | Chosen by |
+| --- | --- |
+| A build | The builder that takes the ask |
+| A Ready: a builder and a tester on one host | The builder that takes the ask |
+| A test run | The tester that takes the ask |
+| A turn | **coordinator** |
+
+A host is a candidate if it fits and takes work. It fits if it has the platform, the
+processor, the tools and the SDKs, serves the repository, and is the named host where the
+ask names one. Among the candidates the first difference decides:
+
+1. a free place;
+2. the fewest asks ahead of this one, by [the order](#order), for each place;
+3. the author's host, where the checkout is warm;
+4. the host's name.
+
+Load, the number of processors and the platform carry no weight. The choice states its
+reason. Where there is no candidate, the answer gives the reason for each host, or names
+the one that is away.
+
+A choice is not final while the work waits. A host that may no longer start it gives it
+back, and it is placed again. So an old offer costs a move and strands nothing. A build
+that is tied to a closed host cannot move: it ends as not run, with the reason.
+
+## Until it is built
+
+Each slice that builds a part removes its row here.
+
+| Part | Today |
+| --- | --- |
+| Offers | Signs of life, and peers named in each host file ([builder](../../units/builder/docs/placement.md), [tester](../../units/tester/README.md#a-tester-on-each-host)) |
+| Places | `builder.slots.HOST` and `tester.slots.HOST`, with the counts within them `builder.test_slots.HOST.REPO` and `tester.short_slots.HOST`. No count of turns for a host |
+| Order of builds | The order above, with `artifact` before `iterate` and an age of 60 minutes. Both stay so while the rules have no section `hosts` |
+| Order of test runs | Gates first, then the repository with fewer gates running, then arrival. A test run of a fixed `main` comes last. No age, class or priority |
+| Replaced artifact build | It ends when it reaches the front. One that runs goes on |
+| Which host | Builds: [placement](../../units/builder/docs/placement.md). A Ready: **coordinator**, asked by the builder, where `ready_placement` is on. Test runs: a free place, then the lowest load |
+
+Until the section `hosts` is read, the section `builder` of the rules sets the order of
+builds and its age, by host:
+
+```json
+{
+  "queue_order": {"HOST": ["ready", "gate", "artifact", "iterate"]},
+  "queue_wait_minutes": {"HOST": 30}
+}
+```
+
+- Use `rules set builder` with the full section, keeping its other settings.
+- Name each class once. `[]` gives gates first and then arrival, with no priority or age.
+- Minutes are a nonnegative integer.
+- An invalid setting leaves the last good ones in force.
+- The builder reads `priority` from `doc.state.task.<repo>.<issue>` when a build joins the
+  line. A landed artifact uses the issue that its landing names. A read that is missing,
+  failed or still open counts as no priority, and holds no start.
