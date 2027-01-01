@@ -199,8 +199,7 @@ async fn a_member_whose_labels_are_not_known_now_is_no_part_of_the_group() -> Re
 
 /// Under landing rules. The heads of #36 and #37 do not have that of #35, but each changes a
 /// path that it changes too. The next look finds the same group.
-#[tokio::test]
-async fn what_depends_on_a_member_with_unread_labels_leaves_with_it() -> Result<()> {
+async fn dependants_leave(change: Change, needs: &[&str]) -> Result<()> {
     let files = ["src/a", "src/b", "src/c", "src/d"];
     let rig = super::super::super::repository::change("", None, &[files[0]]).await?;
     let set = set_up(rig, Work::Queued, 6).await?;
@@ -211,33 +210,54 @@ async fn what_depends_on_a_member_with_unread_labels_leaves_with_it() -> Result<
     let (run, _) = split_asks(set, &files, "", 4, Some("src/shared")).await?;
     caught_up(&run).await?;
     enable(&run, 16, 4)?;
-    flow_needs(&run, &["tested", "no-hold"]).await?;
+    flow_needs(&run, needs).await?;
     {
         let mut round = pin!(run.lander.exercise_round("demo"));
         let last = "get:doc.forge.risk.demo.37";
         let looking = held_at(&run.hub, round.as_mut(), last, |_| true).await;
-        changes(&run, Change::HoldToldOnly, 35).await?;
+        changes(&run, change, 35).await?;
         looking.open();
         round.await?;
     }
     caught_up(&run).await?;
-    for _ in 0..2 {
+    for look in 1..=2 {
         let saved = run.fleet.hub("lander").doc_get(KEY).await?.unwrap().value;
-        let members = saved["train_gate"]["members"].as_array().unwrap();
-        let prs: Vec<_> = members.iter().map(|m| &m["staged"]["pr"]).collect();
-        assert_eq!(prs, [34]);
+        if needs.contains(&"tested") {
+            let members = saved["train_gate"]["members"].as_array().unwrap();
+            let prs: Vec<_> = members.iter().map(|m| &m["staged"]["pr"]).collect();
+            assert_eq!(prs, [34]);
+            assert_eq!(requests(&run).len(), 1);
+        } else {
+            // It needs no gate, so it lands in the pass that formed it.
+            assert_eq!(landings(&run.hub), [34]);
+            assert!(requests(&run).is_empty());
+        }
         for pr in [36, 37] {
             let waits = &saved["review_wait"]["excluded"][format!("land-{pr}")];
             assert!(waits.as_array().unwrap().contains(&json!("land-35")));
+            // A pass that lands tells the others nothing. The next one does.
+            if look == 1 && !needs.contains(&"tested") {
+                continue;
+            }
             let status = told(&run.hub, pr).pop().unwrap();
             let why = "waiting for landing proofs on this change or a predecessor";
             assert_eq!(row(&status, 9).1, why);
         }
-        assert_eq!(requests(&run).len(), 1);
         run.lander.exercise_round("demo").await?;
     }
     run.running.stop().await?;
     Ok(())
+}
+
+#[tokio::test]
+async fn what_depends_on_a_member_with_unread_labels_leaves_with_it() -> Result<()> {
+    dependants_leave(Change::HoldToldOnly, &["tested", "no-hold"]).await
+}
+
+/// No gate of #35 would protect the others.
+#[tokio::test]
+async fn what_depends_on_a_held_member_without_tests_leaves_with_it() -> Result<()> {
+    dependants_leave(Change::Hold, &["no-hold"]).await
 }
 
 /// The change comes after the look has read the labels of the only member.

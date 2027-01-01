@@ -385,6 +385,13 @@ impl Standing {
         self.flow.as_ref().is_none_or(|f| f.land(item))
     }
 
+    /// Whether it keeps out what depends on it, as no gate of its own protects that.
+    /// `rules`: the landing rules apply. Without their mark nothing tells what it has to prove.
+    pub(crate) fn blocks_dependants(&self, rules: bool) -> bool {
+        (rules && self.flow.as_ref().is_none_or(|f| f.mark.is_none()))
+            || (!self.needs(5) && !self.holds())
+    }
+
     /// Whether the item counts for joining a train or for landing.
     pub(crate) fn heeds(&self, item: usize) -> bool {
         self.needs(item) || self.flow.as_ref().is_some_and(|f| f.join(item))

@@ -66,7 +66,8 @@ a later look can ask about the open pull request.
   the events since the look from EVT itself, as its own index can be behind, and the risk
   document of each. One that changed is left out, and line 9 says why. So is one whose labels
   are not known just now, as while Forge reads them again. Under landing rules such a member
-  takes along all that depend on it, as in the look.
+  takes along all that depend on it, as in the look. So does one that is held and needs no
+  tests, as no gate of its own protects the others.
 - Those behind it are judged again on the shorter prefix, without a new question to the
   receiver, and the rest forms the group in the same pass. That takes time too, so the group
   is read again until nothing changed. If nobody is left, each is told why, and the next look

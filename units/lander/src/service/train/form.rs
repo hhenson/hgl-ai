@@ -207,9 +207,7 @@ impl Lander {
             // needs(5) is a default, not evidence that a gate will protect
             // this head. Keep its dependants out in either queue order.
             let root = on_main.as_ref().unwrap_or(&judged.standing);
-            let waiting = (lane.flow_destination
-                && root.flow.as_ref().is_none_or(|f| f.mark.is_none()))
-                || (!root.needs(5) && !root.holds());
+            let waiting = root.blocks_dependants(lane.flow_destination);
             let flow = judged.standing.flow.as_ref().filter(|f| f.mark.is_some());
             // A test waiver may have ended while this request was held.
             // Its own gate can now run even if a join-only proof is absent.

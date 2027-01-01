@@ -36,7 +36,7 @@ struct Reread {
     /// The view with its news, where there is any.
     view: Option<View>,
     left: bool,
-    /// The risk document gives no labels now.
+    /// Its head or its labels are not known now.
     unknown: bool,
 }
 
@@ -77,10 +77,11 @@ impl Lander {
     ) -> Result<Option<u64>> {
         let mut changed = None;
         let mut tail = Tail::default();
+        let mut roots = BTreeSet::new();
         loop {
             self.keep_lease(&lane.repo, r, s).await?;
             let mut found = self.reread(lane, r, s, &mut group, &mut tail).await?;
-            if !found.iter().any(|member| member.left) {
+            if !found.iter().any(|member| member.left) && roots.is_empty() {
                 return Ok(changed);
             }
             let news = found.iter().filter(|member| member.left);
@@ -88,15 +89,20 @@ impl Lander {
             let news = news.map(|m| m.place.seq).max();
             changed = changed.max(Some(news.unwrap_or(0)));
             let mut failures = self
-                .exclude_unknown(lane, r, s, &mut group, &mut found)
+                .exclude_dependants(lane, r, s, &mut group, &mut found, &mut roots)
                 .await?;
+            let Some(first) = found.iter().position(|member| member.left) else {
+                let reviews = &*group.reviews;
+                group
+                    .ready
+                    .retain(|m| !reviews.excluded.contains_key(&m.request));
+                return Ok(changed);
+            };
             let read = lane.mains.read(self.hub.as_ref(), &lane.repo, &self.mended);
             Box::pin(read).await?;
             lane.unread |= !lane.mains.whole();
             ensure!(!lane.unread, "train waits for the remaining merge events");
 
-            let first = found.iter().position(|member| member.left);
-            let first = first.expect("a member left");
             let mut behind = group.ready.split_off(group.candidates.len());
             behind.retain(|m| !group.reviews.excluded.contains_key(&m.request));
             let members = group.candidates.split_off(first);
@@ -116,6 +122,15 @@ impl Lander {
                     && self.readmit(lane, s, &mut group, member, failure).await?;
                 if !stays {
                     out.push(ask);
+                    // A conflict with the prefix says nothing about it on published main.
+                    let judged = group.judged(ask)?;
+                    if !found.left
+                        && !judged.prefix_conflict
+                        && judged.standing.end().is_none()
+                        && judged.standing.blocks_dependants(lane.flow_destination)
+                    {
+                        roots.insert(ask.request.clone());
+                    }
                 }
             }
             group.ready.extend(behind);
@@ -175,6 +190,7 @@ impl Lander {
             };
             let head = heads.get(&pull_ref(ask.pr)).map(String::as_str);
             let mut why = at_head(ask, head).err().map(|e| (1, e));
+            found.unknown = why.is_some() && head.is_none();
             if why.is_none()
                 && let Some(view) = &found.view
             {
@@ -218,24 +234,36 @@ impl Lander {
         require_unheld(labels, &holds).err().map(|why| (7, why))
     }
 
-    /// Under landing rules a change without readable risk evidence keeps out all that depend
-    /// on it: by the head, by a path or by an earlier gate. The same rule as in the look, so
-    /// that the next one finds the same group.
-    async fn exclude_unknown(
+    /// Under landing rules a change that lacks a proof and has no gate of its own keeps out all
+    /// that depend on it: by the head, by a path or by an earlier gate. So does one of which
+    /// not all is known. The same rule as in the look, so that the next one finds the same
+    /// group. `roots`: those found so while the last shorter group was judged.
+    async fn exclude_dependants(
         &self,
         lane: &mut Lane,
         r: &Repo,
         s: &Settings,
         group: &mut Group<'_, '_>,
         found: &mut [Reread],
+        roots: &mut BTreeSet<String>,
     ) -> Result<BTreeMap<String, (String, anyhow::Error)>> {
-        if !lane.flow_destination || !found.iter().any(|member| member.unknown) {
+        if !lane.flow_destination {
+            roots.clear();
             return Ok(BTreeMap::new());
         }
-        for (c, member) in group.candidates.iter().zip(&*found) {
-            if member.unknown {
-                group.reviews.hold_before_gate(&c.ask.request);
+        for (i, member) in found.iter().enumerate().filter(|(_, m)| m.left) {
+            let ask = group.candidates[i].ask;
+            let standing = &group.judged(ask)?.standing;
+            // One that ends leaves the queue, and only its head can hold up another.
+            if member.unknown || (standing.end().is_none() && standing.blocks_dependants(true)) {
+                roots.insert(ask.request.clone());
             }
+        }
+        if roots.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        for root in std::mem::take(roots) {
+            group.reviews.hold_before_gate(&root);
         }
         let wait = &mut *group.reviews;
         let failures = self
