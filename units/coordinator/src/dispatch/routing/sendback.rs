@@ -525,6 +525,12 @@ pub(super) fn starts(
 /// The rule of a send-back for a failed gate and nothing else.
 const GATE_FAILED: &str = "gate-failed";
 
+// Only a conflict that can supply the main merge instruction takes
+// precedence over the forge's own observation.
+fn main_conflict((r, fault): &(Refusal, Fault)) -> bool {
+    *fault == Fault::Conflict && r.blocking_member.is_none()
+}
+
 /// What to do about this visit's findings, the designer's edits and failed
 /// gates, if it has any.
 pub(super) async fn correct(
@@ -607,10 +613,7 @@ pub(super) async fn correct(
         let findings = objections.iter().filter(|o| o.role != ARCHITECT);
         intent.told_findings = Some(findings.map(|o| o.named.clone()).collect());
         intent.untold = intent.objection.is_some() && !note.architect_shown;
-        let mut newest = faults.iter().rev();
-        if let Some((r, _)) =
-            newest.find(|(r, fault)| *fault == Fault::Conflict && r.blocking_member.is_none())
-        {
+        if let Some((r, _)) = faults.iter().rfind(|pair| main_conflict(pair)) {
             intent.conflict = r.main.clone();
             let main = entry.0.filter(|_| r.request.is_empty());
             intent.clash = main.map(|(main_at, _)| {
@@ -619,7 +622,7 @@ pub(super) async fn correct(
                     stated_in: r.origin,
                     main_at: main_at.seq,
                     main_in: main_at.origin,
-                    alone: why.len() == 1,
+                    alone: raised.alone() && faults.len() == 1,
                 })
             });
         }
@@ -708,7 +711,7 @@ impl Row {
             }
         }
         if self.forge_conflicts
-            && !found.iter().any(|(_, f)| *f == Fault::Conflict)
+            && !found.iter().any(main_conflict)
             && let Some(clash) = self.clash(main)
         {
             found.push((clash, Fault::Conflict));

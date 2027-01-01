@@ -91,8 +91,10 @@ forge adaptor may never confirm it (#4428). With `forge_conflicts` 1, `mergeable
 false in a `pull-request-opened` at the current head is such a conflict too, with
 or without the comparison. There has to be a Ready at that head, and the pull
 request is no draft. The base is the newest `main` that a lander event named. With
-none known, nothing goes back. A gate that failed later ran on a clean merge, so
-then the statement counts no more. If the forge says later that the head merges,
+none known, nothing goes back for the forge's word. A later failed gate or
+member-only conflict proves the head merged cleanly with main. A newer forge
+conflict still supplies the merge base alongside a member turn.
+If the forge says later that the head merges,
 a send-back for its word alone is withdrawn and the change goes on as it is, also
 with a further Ready.
 
