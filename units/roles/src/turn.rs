@@ -522,11 +522,13 @@ impl Checkout {
             Err(e) if e.is::<crate::review::Unchecked>() => Some(single_line(&e.to_string(), 4096)),
             _ => None,
         };
+        // One that no later turn can send is refused, and the journal stays as it is.
+        if let (Some(why), Some(_)) = (&why, said) {
+            sole_order(j).map_err(|e| not_kept(why, &e))?;
+        }
         self.journal(|rec| {
             if let Some(said) = said.filter(|_| why.is_some()) {
                 keep_words(rec, j, &pass.head, said.clone());
-                // One that is stated as refused is sent by no later turn.
-                rec.ready_order = sole_order(j).ok();
             }
             rec.pass = Some(Pass {
                 unsent: why.clone(),
@@ -854,6 +856,10 @@ impl Checkout {
         }
         json!({"role":role})
     }
+}
+
+fn not_kept(why: &str, e: &anyhow::Error) -> anyhow::Error {
+    anyhow::anyhow!("{why}. The Ready is not kept: {e}")
 }
 
 /// The order that sends a Ready of this turn later, when it comes again. It has to be the
@@ -1960,7 +1966,7 @@ async fn run_held(
                         Ok(Some(why)) => {
                             let kept = match ready {
                                 // The journal has it with the pass.
-                                ReadyAtHead::Passed(..) => sole_order(j).map(drop),
+                                ReadyAtHead::Passed(..) => Ok(()),
                                 _ => ck.keep_unsent(j, choice, said),
                             };
                             match kept {
@@ -1968,9 +1974,7 @@ async fn run_held(
                                     unsent = Some(why);
                                     None
                                 }
-                                Err(e) => {
-                                    Some(Err(anyhow::anyhow!("{why}. The Ready is not kept: {e}")))
-                                }
+                                Err(e) => Some(Err(not_kept(&why, &e))),
                             }
                         }
                         Err(e) => Some(Err(e)),

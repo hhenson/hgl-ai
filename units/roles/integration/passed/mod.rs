@@ -89,6 +89,14 @@ impl Passed {
         let waits = |_| panic!("the agent waited for the test");
         self.f.while_held_with(req, &prepared::ARGS, bridge, waits)
     }
+    /// The turn of a model, whose rules cannot be read at its start or its end.
+    fn away(&self, req: &Value) -> Value {
+        self.played(req, |bridge| {
+            no_rules(relay::Taken::next(bridge));
+            assert!(prepared::serve(bridge, prepared::accept).is_some());
+            no_rules(relay::Taken::next(bridge));
+        })
+    }
     fn journal(&self) -> Value {
         read(self.f.src.parent().unwrap().join("work.json"))
     }
@@ -215,25 +223,35 @@ fn other_words_at_a_passed_head_go_out_at_once_with_the_pass() {
 
     // The limits are checked for it too. No later turn has this request, so it is refused.
     p.f.model(&reword("").replace("Clearer.", "Newest."));
-    let away = |req: &Value| {
-        p.played(req, |bridge| {
-            no_rules(relay::Taken::next(bridge));
-            assert!(prepared::serve(bridge, prepared::accept).is_some());
-            // After the run.
-            no_rules(relay::Taken::next(bridge));
-        })
-    };
-    let r = away(&req);
+    let before = p.journal();
+    let r = p.away(&req);
     refused_ready(&p.f, &r, UNREAD);
     refused_ready(&p.f, &r, "the request of this turn cannot send it later");
-    let runs = p.runs();
-    // So the order is work for the model. Its own new words wait with the pass.
-    p.kept(&away(&again(&assign(), 5)));
+    // Its words are not in the journal, and no Ready waits. So an override has those before.
+    let after = p.journal();
+    for kept in ["ready", "headline", "pass"] {
+        assert_eq!(after[kept], before[kept], "{kept}");
+    }
+    assert!(after["pass"]["run"] == RUN && after["pass"].get("unsent").is_none());
+    p.f.pull(&p.f.head());
+    let r = p.f.turn(&p.f.overrides());
+    let body = &find(&r, "evt.roles.ready").unwrap_or_else(|| panic!("{r}"))["body"];
+    assert_eq!(body["headline"], "Clearer.");
+    let text = body["text"].as_str().unwrap();
+    assert!(text.contains("Other words."), "{text}");
+}
+
+#[test]
+fn the_new_words_of_an_order_wait_with_the_pass() {
+    let p = passed();
+    p.sent(&p.f.turn(&p.pass));
+    p.f.model(&reword(""));
+    p.kept(&p.away(&again(&assign(), 3)));
     assert!(p.journal().get("unsent").is_none());
-    assert_eq!(p.runs(), runs + 1);
-    let r = p.f.turn(&again(&assign(), 6));
-    assert_eq!(p.sent(&r)["headline"], "Newest.");
-    assert_eq!(p.runs(), runs + 1);
+    assert_eq!(p.runs(), 2);
+    let r = p.f.turn(&again(&assign(), 4));
+    assert_eq!(p.sent(&r)["headline"], "Clearer.");
+    assert_eq!(p.runs(), 2);
 }
 
 #[test]

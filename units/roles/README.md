@@ -546,9 +546,10 @@ task's state or `main` could not be read, the turn ends `clean` with the reason 
 (#7949). The journal keeps the reason and the author's words with the pass. The Ready goes
 out, with no model, when the same pass comes again, or the order that asked for it and no
 writer began since. Labels that the rules need for this task and its state lacks count as not read.
-Any other note goes to the model, which is told the reason: its Ready at that head needs no build. If
-that one cannot be checked either and the note is no order, it is refused and the pass stays. Such a
-turn begins without the newest `main`, unless it has a send-back. Once the limits are
+Any other note goes to the model, which is told the reason: its Ready at that head needs no build.
+Such a turn begins without the newest `main`, unless it has a send-back. If the limits cannot
+be checked for a Ready of the model either, and the turn's request is not one order alone, it
+is refused, and the journal keeps the pass and the words as they were. Once the limits are
 checked, a Ready that they refuse is `failed` as above, and no later turn sends it. The Ready
 of an override takes the place of one that waits.
 
