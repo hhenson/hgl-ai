@@ -48,7 +48,7 @@ impl Seen {
         if call.positional && !only_data {
             return Err(Unreadable);
         }
-        self.command(&call.words, depth)?;
+        self.command(after_prefix(&call.words), depth)?;
         let data = |words: &[String]| matches!(words, [name, rest @ ..] if is_data(name, rest));
         // The program can run what it reads.
         self.script |= call.inputs.iter().any(|file| is_script(file)) && !data(&call.words);
@@ -66,18 +66,12 @@ impl Seen {
         Ok(())
     }
 
-    fn command(&mut self, mut words: &[String], depth: usize) -> Result<(), Unreadable> {
+    /// A program and its arguments, as the system starts it. Only a shell and a few wrappers
+    /// take assignments before it, so the caller leaves those out.
+    fn command(&mut self, words: &[String], depth: usize) -> Result<(), Unreadable> {
         self.words += words.len();
         if self.words > WORDS {
             return Err(Unreadable);
-        }
-        loop {
-            words = match words {
-                [word, rest @ ..] if is_assignment(word) || in_set("keywords", word) => rest,
-                // PowerShell.
-                [name, is, rest @ ..] if name.starts_with('$') && is == "=" => rest,
-                _ => break,
-            };
         }
         let [program, arguments @ ..] = words else {
             return Ok(());
@@ -270,12 +264,23 @@ impl Seen {
                 _ => Err(Unreadable),
             };
         }
-        while let [word, rest @ ..] = command
-            && word
-                .split_once('=')
-                .is_some_and(|(name, _)| !name.contains(FOUND))
-        {
-            command = rest;
+        if in_set("assigns", wrapper.name) {
+            while let [word, rest @ ..] = command
+                && word.contains('=')
+            {
+                command = rest;
+            }
+        }
+        if wrapper.name == "time" {
+            // A shell takes `a=b/c` after its keyword `time` as an assignment, and the
+            // program `time` runs it. So it is read both ways.
+            if command
+                .first()
+                .is_some_and(|word| word.contains(['/', '\0']))
+            {
+                self.command(command, depth)?;
+            }
+            command = after_prefix(command);
         }
         // `xargs` adds arguments that the text does not show. They can name a subcommand, a
         // target or a whole command, unless the program only takes data.
@@ -492,6 +497,18 @@ fn options_of(sort: &str, program: &str) -> Vec<&'static str> {
         .filter(|(name, _)| is_program(program, name))
         .flat_map(|(_, options)| options.split(' '))
         .collect()
+}
+
+/// The words of a simple command of a shell from its program on.
+fn after_prefix(mut words: &[String]) -> &[String] {
+    loop {
+        words = match words {
+            [word, rest @ ..] if is_assignment(word) || in_set("keywords", word) => rest,
+            // PowerShell.
+            [name, is, rest @ ..] if name.starts_with('$') && is == "=" => rest,
+            _ => return words,
+        };
+    }
 }
 
 fn is_assignment(word: &str) -> bool {

@@ -26,6 +26,7 @@ use shell::{Call, Unreadable};
 /// | `keywords WORDS` | Shell words before a command. |
 /// | `shell SORT PROGRAM` | Runs a file, or a text in its arguments. An `alias` is refused. |
 /// | `wrapper PROGRAM OPERANDS WORDS` | Runs the command after its options and this many operands, or after `--`. |
+/// | `assigns PROGRAMS` | Wrappers that take `NAME=VALUE` before the command. Others run such a word. |
 /// | `values PROGRAM OPTIONS` | Options that take the next word. Shells go by their sort. `xargs -I` is left out, since it rewrites the command. |
 /// | `pairs PROGRAM OPTIONS` | Options that take the next two words. |
 /// | `flags PROGRAM OPTIONS` | Options that take none. |
@@ -36,7 +37,7 @@ use shell::{Call, Unreadable};
 /// A `pin` is the SHA-256 of the file's exact bytes. Add the new one before the script
 /// changes, and remove the old one once no published base has it.
 pub const LIST: &str = "\
-rules 8
+rules 9
 command check cargo fmt --check
 command check cargo fmt --all -- --check
 command check cargo fmt --check && rustfmt --edition 2024 --check src/lib.rs
@@ -110,6 +111,7 @@ wrapper rustup 1 run
 wrapper flock 1
 wrapper cmake 0 -E env
 wrapper hgl-ai -- cap
+assigns env sudo cmake
 values sh -o +o -O +O --rcfile --init-file
 flags sh - --login --norc --noprofile --posix --noediting --verbose --restricted
 values pwsh -executionpolicy -ep -ex -workingdirectory -wd -outputformat -inputformat -windowstyle -version
