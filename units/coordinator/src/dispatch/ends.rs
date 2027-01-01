@@ -71,7 +71,7 @@ impl Look {
     pub(super) fn covers(&self, row: &Row) -> bool {
         self.all
             || self.repos.contains(&row.task.repo)
-            || (self.waiting && row.routing.waits_for_place())
+            || (self.waiting && row.routing.waits_for_place(row.work.class))
             || (self.holds && row.routing.waits_beside_a_hold())
     }
 

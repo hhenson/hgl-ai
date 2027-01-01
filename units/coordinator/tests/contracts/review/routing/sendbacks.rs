@@ -779,10 +779,13 @@ async fn room_during_a_pin_writer_waits_for_its_head_before_the_first_note() {
     }
 }
 
-/// Dispatch was paused when the push was refused, and one task may start now.
-async fn resumed_pin() -> (Player, UnitToml, Ctx) {
+/// A pin whose push was refused while no task may start. Its decision gives this reason.
+async fn paused_pin(labelled: bool, reason: &str) -> (Player, UnitToml, Ctx) {
     let (p, unit, ctx) = setup_unopened(19, true, None, None).await;
     bind_pin(&p, 0).await;
+    if !labelled {
+        class_label(&p, &ctx, 2, false).await;
+    }
     upgrade(&p, 20);
     let mut end = pinned(0);
     end.body["outcome"] = json!("blocked");
@@ -797,8 +800,31 @@ async fn resumed_pin() -> (Player, UnitToml, Ctx) {
         .filter(|m| m.body["rule"] == "pin-ready-blocked")
         .collect();
     assert_eq!(parked.len(), 1);
-    assert!(parked[0].body["reason"].to_string().contains("paused"));
+    assert!(parked[0].body["reason"].to_string().contains(reason));
     assert!(inputs(&ctx).await.is_empty());
+    (p, unit, ctx)
+}
+
+/// The task has its labels, with that of its class or without.
+async fn class_label(p: &Player, ctx: &Ctx, seq: u64, has: bool) {
+    let mut m = event("forge/evt.forge.issue.v1.examples/ok/labelled", seq);
+    m.env.id = format!("class-{has}");
+    m.env.about.as_mut().unwrap().repo = Some("demo".into());
+    m.body["number"] = json!(12);
+    if !has {
+        m.body["names"].as_array_mut().unwrap().remove(0);
+        m.body["labels"].as_array_mut().unwrap().remove(0);
+    }
+    if seq == 0 {
+        inject(p, &mut m);
+    }
+    fold(p, &m).await;
+    play(ctx, &m).await;
+}
+
+/// Dispatch was paused when the push was refused, and one task may start now.
+async fn resumed_pin() -> (Player, UnitToml, Ctx) {
+    let (p, unit, ctx) = paused_pin(true, "paused").await;
     revise(&p, "rules", "doc.rules.rules", |r| {
         r["tasks_in_hand"] = json!(1);
     })
@@ -829,6 +855,34 @@ async fn a_pin_parked_by_a_pause_starts_when_the_limit_rises() {
     raised.body["keys"] = json!(["tasks_in_hand"]);
     inject(&p, &mut raised);
     starts_pin_once(&mut p, &unit, &ctx, &raised).await;
+}
+
+/// No place gives a pin its labels. The event of the labels takes it up.
+#[tokio::test]
+async fn a_pin_parked_for_its_labels_is_not_routed_for_a_place() {
+    let (mut p, unit, ctx) = paused_pin(false, "waits for task labels").await;
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["tasks_in_hand"] = json!(1);
+    })
+    .await;
+    let d = service();
+    let rules = [("tasks_in_hand", 0), ("dispatch_hold.1", 0), ("review", 1)];
+    for (n, (key, routed)) in rules.into_iter().enumerate() {
+        let mut m = changed(0);
+        m.env.id = format!("rule-{n}");
+        m.body["keys"] = json!([key]);
+        inject(&p, &mut m);
+        d.kept.take_judged();
+        assert_eq!(d.handle(&ctx, &m).await, Handled::Done);
+        assert_eq!(d.kept.take_judged().routed, routed, "{key}");
+    }
+    let answering = p.answer_requests(&unit).await;
+    assert!(all(&p, "req.bridge.bind").is_empty());
+    class_label(&p, &ctx, 0, true).await;
+    assert_eq!(all(&p, "req.bridge.bind").len(), 1);
+    assert_eq!(all(&p, "note.sendback").len(), 1);
+    assert!(answering.findings().is_empty());
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
 }
 
 /// Nothing else is in the queue or under review, so the pin alone asks for the round.

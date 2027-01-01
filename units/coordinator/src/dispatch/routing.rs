@@ -376,14 +376,18 @@ impl Routing {
 
     /// Whether a place that comes free, or a hold that ends, can let something of it
     /// go out. A refusal that names no such wait counts too, also once its park is out,
-    /// as where dispatch is paused: nothing else ends it.
-    pub(super) fn waits_for_place(&self) -> bool {
+    /// as where dispatch is paused: nothing else ends it. A pin of a task with no class
+    /// had no pick, and waits for the labels alone.
+    pub(super) fn waits_for_place(&self, class: Option<Complexity>) -> bool {
+        let refused = |i: &Intent| {
+            i.action == "park" && (class.is_some() || i.rule.as_deref() != Some(pin::RULE))
+        };
         let orders = [&self.review, &self.sendback].into_iter().flatten();
         self.waits_for_room()
             || self.unbound.is_some()
             || orders
                 .filter(|o| o.intent.waits.is_none())
-                .any(|o| !o.sent || o.intent.missing.is_some() || o.intent.action == "park")
+                .any(|o| !o.sent || o.intent.missing.is_some() || refused(&o.intent))
     }
 
     fn slot(&mut self, slot: Slot) -> Option<&mut Order> {
