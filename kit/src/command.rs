@@ -216,8 +216,17 @@ pub(crate) fn arguments(
     binding: bool,
 ) -> impl Iterator<Item = Result<Arg<'_>, Usage>> {
     let mut it = args.iter();
+    let mut words = 0;
+    let mut after_override = false;
+    let mut message_way = false;
+    let mut takes_value = false;
     std::iter::from_fn(move || {
         let a = it.next()?;
+        // Removing a global flag here could move the next word into the message slot.
+        // A thread can also be named --json. Keep these words for the override parser.
+        if std::mem::take(&mut takes_value) {
+            return Some(Ok(Arg::Word(a)));
+        }
         let (flag, inline) = a
             .split_once('=')
             .map_or((a.as_str(), None), |(f, v)| (f, Some(v)));
@@ -231,7 +240,14 @@ pub(crate) fn arguments(
                     inline: inline.is_some(),
                 })
                 .ok_or_else(|| Usage(format!("{flag} needs a file"))),
-            _ => Ok(Arg::Word(a)),
+            _ => {
+                let message = after_override && matches!(a.as_str(), way::SKIP | way::UNSKIP);
+                after_override = words < 2 && a == "override";
+                words += 1;
+                message_way |= message;
+                takes_value = message || (message_way && a == "--thread");
+                Ok(Arg::Word(a))
+            }
         })
     })
 }
