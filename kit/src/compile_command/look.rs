@@ -122,7 +122,7 @@ impl Seen {
         } else if is_program(program, "cargo") {
             self.cargo = true;
         } else {
-            self.unknown(arguments, depth)?;
+            self.unknown(&without_versions(program, arguments), depth)?;
         }
         Ok(())
     }
@@ -173,18 +173,26 @@ impl Seen {
         Ok(())
     }
 
-    /// An argument with a space or a quote can be a text that the program runs, as in
-    /// `watch 'cargo test'` or `awk 'BEGIN { system("cargo test") }'`. Its language is not
-    /// known, so a Cargo or test command and a listed script count anywhere in it.
+    /// An argument with a space, a quote or another sign of a shell can be a text that the
+    /// program runs, as in `watch 'cargo test'` or `awk 'BEGIN { system("cargo test") }'`. Its
+    /// language is not known, so a Cargo or test command and a listed script count anywhere
+    /// in it.
     fn quoted(&mut self, arguments: &[String]) -> Result<(), Unreadable> {
-        let is_text = |c: char| c.is_whitespace() || "\"'`(,;|&".contains(c);
+        let is_text = |c: char| c.is_whitespace() || "\"'`(,;|&<>".contains(c);
         for text in arguments.iter().filter(|word| word.contains(is_text)) {
+            let before = self.words;
             // Each sign can part two words, as in `["cargo","test"]`.
             self.scan(text, "._-+$")?;
             // A shell takes quotes and escapes out of a word, as in `te\st`, and expands it.
             let joined = text.replace("\\\n", "");
             let joined = joined.replace(['\\', '\'', '"', '^', '`'], "");
+            if joined == *text && !text.contains(['*', '?', '[', ']', '{', '}']) {
+                continue;
+            }
+            // These are the same words, read in another way, so the longer reading counts.
+            let parted = std::mem::replace(&mut self.words, before);
             self.scan(&joined, "._-+$*?[]{}")?;
+            self.words = self.words.max(parted);
         }
         Ok(())
     }
@@ -208,8 +216,7 @@ impl Seen {
                     continue;
                 }
                 if runs_tests(word, rest, false) {
-                    // `pytest>=7,<8` is the version of a package.
-                    self.tests |= !is_lone(word) || text.contains(char::is_whitespace);
+                    self.tests = true;
                     continue;
                 }
                 // `--no-run` can be in a comment of the text, or of another command.
@@ -740,6 +747,29 @@ fn is_data(program: &str, arguments: &[String]) -> bool {
         let action: Vec<_> = row.collect();
         named && after_action(program, &arguments, &action, Sight::Certain).is_some()
     })
+}
+
+/// The arguments but for the versions of packages, where a `packages` row has the command.
+/// Another program can give `pytest>7` to a shell.
+fn without_versions(program: &str, arguments: &[String]) -> Vec<String> {
+    let plain: Vec<_> = arguments.iter().map(|word| unescaped(word)).collect();
+    let packages = rows("packages").any(|row| {
+        let mut row = row.split(' ');
+        let named = row.next().is_some_and(|name| is_program(program, name));
+        let action: Vec<_> = row.collect();
+        named && after_action(program, &plain, &action, Sight::Certain).is_some()
+    });
+    let is_version = |word: &str| {
+        word.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && word.contains(['<', '>', '='])
+            && word
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "._-+*[],<>=!~".contains(c))
+    };
+    let kept = arguments
+        .iter()
+        .filter(|word| !(packages && is_version(word)));
+    kept.cloned().collect()
 }
 
 /// Whether a `launch` row has the command, or can have it.

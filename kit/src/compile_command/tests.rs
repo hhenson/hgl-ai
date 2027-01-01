@@ -65,9 +65,8 @@ fn each_row_can_be_read() {
             "holds" => {
                 words.len() >= 3 && rows("data").any(|row| row.split(' ').next() == Some(words[1]))
             }
-            "keywords" | "data" | "launch" | "assigns" | "assigns-among" | "unclear" => {
-                words.len() >= 2
-            }
+            "keywords" | "data" | "packages" | "launch" | "assigns" | "assigns-among"
+            | "unclear" => words.len() >= 2,
             _ => false,
         };
         assert!(good, "{row}");
@@ -267,6 +266,17 @@ const TEST_RUNS: &[&str] = &[
     "yarn run vitest",
     "pnpm mocha",
     "cargo nextest r\\un",
+    "watch 'py\\\ntest'",
+    "watch 'pytest&&true'",
+    "watch 'true;pytest'",
+    "watch 'pytest|cat'",
+    "watch '(pytest)'",
+    "watch 'pytest>log'",
+    "watch 'pytest>=7,<8'",
+    "watch 'py\"\"test'",
+    "other-wrapper '[\"pytest\"]'",
+    "pip install 'pytest&&true'",
+    "pip download 'pytest>=7'",
     "flock lock cargo test",
     "find . -name '-exec' -o -exec pytest \\;",
     "flock -n -w 5 lock sh -c 'cargo test'",
@@ -417,6 +427,11 @@ fn a_mark_classifies_what_the_list_does_not() {
         "go -C test build",
         ". ./env.sh\ncargo build",
         "pip install 'pytest>=7,<8'",
+        "python3 -m pip install 'pytest[a,b]>=7,<8' 'jest~=1.0'",
+        "pip install 'pytest==7.*'",
+        "sudo pip3 install 'pytest!=7'",
+        "uv pip install 'pytest>7'",
+        "uv add 'pytest<8'",
         "npm install jest@29",
         "yarn add jest",
         "pnpm add -D jest",
@@ -736,6 +751,13 @@ fn a_command_has_limits() {
     let words = |count: usize| "a ".repeat(count);
     let long = |bytes: usize| "a".repeat(bytes);
     for (most, over) in [(words(4096), words(4097)), (long(65536), long(65537))] {
+        assert_eq!(kind(marked(&most, Kind::Build)), Ok(Some(Kind::Build)));
+        assert_eq!(kind(marked(&over, Kind::Build)), refused);
+    }
+    // A quoted text counts once, also where it is read in two ways.
+    for sign in ["", "\\", "{}"] {
+        let quoted = |count: usize| format!("python3 gen.py '{sign}{}'", words(count));
+        let (most, over) = (quoted(4093), quoted(4097));
         assert_eq!(kind(marked(&most, Kind::Build)), Ok(Some(Kind::Build)));
         assert_eq!(kind(marked(&over, Kind::Build)), refused);
     }
