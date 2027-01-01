@@ -563,7 +563,14 @@ fn decode_chunked(raw: &[u8]) -> Result<Option<Vec<u8>>, String> {
         let size = usize::from_str_radix(hex, 16).map_err(|_| "malformed Kimi usage response")?;
         rest = &rest[pos + 2..];
         if size == 0 {
-            return Ok(Some(out));
+            // Then come trailers, if any, and an empty line, which ends the message.
+            loop {
+                match rest.windows(2).position(|w| w == b"\r\n") {
+                    Some(0) => return Ok(Some(out)),
+                    Some(pos) => rest = &rest[pos + 2..],
+                    None => return Ok(None),
+                }
+            }
         }
         if out.len().saturating_add(size) > MAX_BODY_BYTES {
             return Err("Kimi usage response exceeded 256 KiB".into());
@@ -868,6 +875,16 @@ key = "oauth/kimi-code-env-test"
         let (got, ()) = tokio::join!(http_get_json(&mut client, "h", "/me", "tok"), answer);
         assert_eq!(got.unwrap(), json!({}));
         drop(server);
+    }
+
+    #[test]
+    fn a_chunked_body_ends_with_the_empty_line_after_its_trailers() {
+        let whole = "2\r\n{}\r\n0\r\nA: b\r\nC: d\r\n\r\n";
+        for cut in 0..whole.len() {
+            assert_eq!(decode_chunked(&whole.as_bytes()[..cut]), Ok(None), "{cut}");
+        }
+        assert_eq!(decode_chunked(whole.as_bytes()), Ok(Some(b"{}".to_vec())));
+        assert_eq!(decode_chunked(b"2\r\n{}\r\n0\r\n"), Ok(None));
     }
 
     #[tokio::test]

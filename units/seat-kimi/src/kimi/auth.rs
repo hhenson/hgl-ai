@@ -20,7 +20,7 @@ pub const CREDENTIALS_DIR: &str = "credentials";
 /// The managed provider profile name Kimi's CLI writes by default.
 pub const DEFAULT_MANAGED: &str = "managed:kimi-code";
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct OAuth {
     pub storage: String,
     pub key: String,
@@ -28,7 +28,7 @@ pub struct OAuth {
     pub oauth_host: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Provider {
     pub base_url: Option<String>,
     pub oauth: OAuth,

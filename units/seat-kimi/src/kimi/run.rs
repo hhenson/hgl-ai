@@ -164,6 +164,11 @@ pub fn check(cfg: &Config, a: &Args) -> Result<Ready, String> {
         true => dir.join(auth::NATIVE),
         false => cfg.home.join(auth::NATIVE),
     };
+    if confined && session::is_void(&dir) {
+        return Err(format!(
+            "the login of {account} changed since `where` made the binding ready"
+        ));
+    }
     if !auth::signed_in(&home, cfg.managed()) {
         return Err(format!("the login of {account} is not signed in"));
     }

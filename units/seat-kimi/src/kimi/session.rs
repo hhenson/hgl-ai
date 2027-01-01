@@ -40,6 +40,9 @@ const SAVED: &str = ".hgl-saved";
 /// The forgotten record as `where` found it, for a confined turn, which cannot
 /// read the record itself.
 const CARRIED: &str = ".hgl-forgotten";
+/// In a binding that a run held while its login was signed out or changed: its copy of the
+/// login is void, and no confined run begins there before a command has put that right.
+const VOID: &str = ".hgl-void";
 /// The most of a session tag read or written (#2735).
 pub(super) const MAX_TAG: u64 = 4096;
 /// Maximum size of a session bundle.
@@ -440,20 +443,88 @@ fn credentials(dir: &Path) -> io::Result<Option<OwnedFd>> {
     open_dir_chain(dir, &Path::new(auth::NATIVE).join(auth::CREDENTIALS_DIR))
 }
 
-/// The binding's copy of the credential `file`. A turn can have put anything there.
+/// The binding's copy of the credential `file`, where it can be read.
 pub(super) fn read_credential(dir: &Path, file: &str) -> Option<Vec<u8>> {
-    use rustix::fs::{Mode, OFlags, openat};
+    find_credential(dir, file).ok().flatten()
+}
+
+/// The same, with a failure told apart from a credential that is not there. What a turn put
+/// in its place, as a link, is none.
+pub(super) fn find_credential(dir: &Path, file: &str) -> io::Result<Option<Vec<u8>>> {
+    find_native(dir, Path::new(auth::CREDENTIALS_DIR), file)
+}
+
+/// The binding's `config.toml`.
+pub(super) fn read_config(dir: &Path) -> Option<Vec<u8>> {
+    find_native(dir, Path::new(""), auth::CONFIG_FILE).ok()?
+}
+
+fn find_native(dir: &Path, relative: &Path, file: &str) -> io::Result<Option<Vec<u8>>> {
+    use rustix::{
+        fs::{AtFlags, Mode, OFlags, chmodat, openat},
+        io::Errno,
+    };
     const MOST: u64 = 256 * 1024;
-    let at = credentials(dir).ok()??;
+    let relative = Path::new(auth::NATIVE).join(relative);
+    let at = match open_dir_chain(dir, &relative) {
+        // A turn can have taken its directories' permissions.
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            ensure_dirs(dir)?;
+            open_dir_chain(dir, &relative)
+        }
+        at => at,
+    };
+    let at = match at {
+        Ok(Some(at)) => at,
+        Ok(None) => return Ok(None),
+        // Redirected: nothing there is the CLI's.
+        Err(e) if e.raw_os_error().is_none() => return Ok(None),
+        Err(e) => return Err(e),
+    };
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    let opened = fs::File::from(openat(&at, file, flags, Mode::empty()).ok()?);
-    let meta = opened.metadata().ok()?;
+    let open = || openat(&at, file, flags, Mode::empty());
+    let opened = match open() {
+        Err(Errno::ACCESS) => {
+            chmodat(&at, file, Mode::RUSR | Mode::WUSR, AtFlags::empty())?;
+            open()
+        }
+        opened => opened,
+    };
+    let opened = match opened {
+        Ok(opened) => fs::File::from(opened),
+        Err(Errno::NOENT | Errno::LOOP | Errno::NXIO) => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let meta = opened.metadata()?;
     if !meta.is_file() || meta.nlink() != 1 || meta.len() > MOST {
-        return None;
+        return Ok(None);
     }
     let mut bytes = Vec::new();
-    opened.take(MOST).read_to_end(&mut bytes).ok()?;
-    Some(bytes)
+    opened.take(MOST).read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
+}
+
+/// Hold the binding's directory `dir` while its copy of the login is replaced. An error
+/// while a run uses it, `None` where it is gone.
+pub(super) fn hold_path(dir: &Path) -> io::Result<Option<Held>> {
+    hold_dir(dir, &mut None, || {})
+}
+
+pub(super) fn is_void(dir: &Path) -> bool {
+    dir.join(VOID).symlink_metadata().is_ok()
+}
+
+/// Mark the binding, which a run is using, as one whose copy of the login is void.
+pub(super) fn make_void(dir: &Path) -> io::Result<()> {
+    match open_dir_chain(dir, Path::new(""))? {
+        Some(at) => put_at(&at, VOID, b""),
+        None => Ok(()),
+    }
+}
+
+/// Its copy of the login has been put right.
+pub(super) fn end_void(dir: &Held) -> io::Result<()> {
+    transaction::remove(&dir.join(VOID))
 }
 
 /// Write `name` in the directory `at` in one step, over whatever a turn put there.
@@ -474,7 +545,8 @@ pub(super) fn exchanged(file: &str) -> String {
 }
 
 /// Give a binding, which a CLI may be using, a new copy of its credential `file`. What that
-/// was at this very moment is then under the name [`exchanged`].
+/// was at this very moment is then under the name [`exchanged`]. `Unsupported`: the file
+/// system cannot do that, and nothing is changed.
 pub(super) fn exchange_credential(dir: &Path, file: &str, bytes: &[u8]) -> io::Result<()> {
     use rustix::{
         fs::{RenameFlags, renameat_with},
@@ -489,10 +561,9 @@ pub(super) fn exchange_credential(dir: &Path, file: &str, bytes: &[u8]) -> io::R
     put_at(&at, &part, bytes)?;
     match renameat_with(&at, &part, &at, file, RenameFlags::EXCHANGE) {
         Ok(()) => Ok(()),
-        // A file system that cannot: only while no run can write there.
         Err(Errno::INVAL | Errno::NOSYS | Errno::NOTSUP) => {
-            let _held = hold_dir(dir, &mut None, || {})?.ok_or_else(missing)?;
-            put_at(&at, file, bytes)
+            drop_exchanged(dir, file)?;
+            Err(io::ErrorKind::Unsupported.into())
         }
         Err(e) => Err(e.into()),
     }
@@ -1518,6 +1589,23 @@ mod tests {
             assert!(kept.join(name).symlink_metadata().is_err(), "{name}");
         }
         assert_eq!(fs::read_to_string(&secret).unwrap(), "not for a reader");
+    }
+
+    /// A credential that is there and cannot be read is not one that is missing.
+    #[test]
+    fn a_failed_read_is_no_missing_credential() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = prepare(root.path(), &worker(1)).unwrap();
+        assert_eq!(find_credential(&dir, "kimi-code.json").unwrap(), None);
+        assert!(find_credential(&dir, &"x".repeat(300)).is_err());
+        // A turn can take the permissions of its own files: they are given back.
+        let file = dir.join(".kimi-code/credentials/kimi-code.json");
+        fs::write(&file, "copy").unwrap();
+        for path in [&file, file.parent().unwrap()] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        let found = find_credential(&dir, "kimi-code.json").unwrap();
+        assert_eq!(found.as_deref(), Some(&b"copy"[..]));
     }
 
     #[test]

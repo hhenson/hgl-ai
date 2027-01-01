@@ -84,7 +84,8 @@ impl Host {
         fs::write(
             &host_file,
             format!(
-                "[seat-kimi]\naccount = \"kimi-a\"\nlogins = \"{}\"\nprogram = \"{}\"\nhost = \"test-host\"\n",
+                "[seat-kimi]\nhome = \"{}\"\naccount = \"kimi-a\"\nlogins = \"{}\"\nprogram = \"{}\"\nhost = \"test-host\"\n",
+                root.display(),
                 root.join("logins").display(),
                 stand_in.display()
             ),
@@ -529,13 +530,7 @@ fn a_run_with_a_scratch_home_finds_the_prepared_binding() {
     let native = h.signed_in_native();
     let text = fs::read_to_string(&h.host_file).unwrap();
     let logins = h.root.join("logins");
-    let text = text
-        .replace(&format!("logins = \"{}\"\n", logins.display()), "")
-        .replacen(
-            "[seat-kimi]\n",
-            &format!("[seat-kimi]\nhome = \"{}\"\n", h.root.display()),
-            1,
-        );
+    let text = text.replace(&format!("logins = \"{}\"\n", logins.display()), "");
     assert!(!text.contains("logins"));
     fs::write(&h.host_file, text).unwrap();
     let dir = h.where_("kimi-a", 1);

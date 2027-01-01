@@ -150,6 +150,8 @@ pub struct Config {
     pub usage: Option<usage::KimiUsage>,
     /// The time now. The unit tests have one that stands still.
     pub clock: fn() -> chrono::DateTime<chrono::Utc>,
+    /// Why a confined run would not find what a command here prepares, if so.
+    pub apart: Option<String>,
 }
 
 const USAGE: &str = "usage_timeout";
@@ -303,7 +305,17 @@ impl Config {
             kept: Self::resolve_kept(s),
             usage: s.usage.clone(),
             clock: chrono::Utc::now,
+            apart: None,
         })
+    }
+
+    /// [`Self::resolve`], with what this host's sandbox asks of the home.
+    fn resolve_here(s: &Settings, ctx: &Ctx) -> anyhow::Result<Self> {
+        let mut cfg = Self::resolve(s, ctx)?;
+        if cfg!(target_os = "macos") && s.home.is_none() {
+            cfg.apart = homes_apart(&cfg.home, account_home().as_deref());
+        }
+        Ok(cfg)
     }
 
     fn resolve_kept(s: &Settings) -> kept::Kept {
@@ -325,7 +337,7 @@ impl Config {
     /// `load` for `health`: it makes, locks and writes nothing.
     pub fn look(path: &Path, ctx: &Ctx) -> anyhow::Result<Self> {
         let defaults = Self::resolve_kept(&Settings::default());
-        let mut seen = Self::resolve(&Self::read(path)?, ctx)?;
+        let mut seen = Self::resolve_here(&Self::read(path)?, ctx)?;
         let root = seen.logins.root.clone();
         if seen.kept.recall(&root, defaults.good()) {
             seen.kept.foresee(&root);
@@ -347,7 +359,7 @@ impl Config {
     ) -> anyhow::Result<Self> {
         let defaults = Self::resolve_kept(&Settings::default());
         loop {
-            let mut seen = Self::resolve(&read()?, ctx)?;
+            let mut seen = Self::resolve_here(&read()?, ctx)?;
             let root = seen.logins.root.clone();
             if !seen.kept.recall(&root, defaults.good()) {
                 return Ok(seen);
@@ -356,7 +368,7 @@ impl Config {
                 seen.kept.unsure = Some("the kept settings cannot be locked".into());
                 return Ok(seen);
             };
-            let mut now = Self::resolve(&read()?, ctx)?;
+            let mut now = Self::resolve_here(&read()?, ctx)?;
             if now.logins.root != root {
                 continue;
             }
@@ -392,6 +404,20 @@ fn service_home(
         return account();
     }
     Some(home)
+}
+
+/// Why a run with a scratch home would look for the login elsewhere than in `home`: it can
+/// ask only the system's list for the user's own ([`service_home`]), which a service with
+/// another `HOME` is not in. So `where` prepares nothing there until `home` is set.
+fn homes_apart(home: &Path, account: Option<&Path>) -> Option<String> {
+    let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    if account.is_some_and(|account| real(account) == real(home)) {
+        return None;
+    }
+    Some(format!(
+        "HOME is not this user's home by the system's list, where a run in the sandbox looks: \
+         set home in [{UNIT}] of the host file"
+    ))
 }
 
 /// Whether this process is in a Seatbelt sandbox, as seat-agy and cap ask it.
@@ -656,5 +682,23 @@ mod tests {
         assert_eq!(found("/other", tmp, true), Some("/other".into()));
         assert_eq!(found("/s/t/home", "/s/t", true), Some("/s/t/home".into()));
         assert!(account_home().is_some_and(|home| home.is_absolute()));
+    }
+
+    /// A service with a `HOME` of its own: its runs would look in the user's.
+    #[test]
+    fn a_home_that_a_confined_run_cannot_find_is_named() {
+        let d = tempfile::tempdir().unwrap();
+        let (one, two) = (d.path().join("one"), d.path().join("two"));
+        for home in [&one, &two] {
+            std::fs::create_dir(home).unwrap();
+        }
+        let link = d.path().join("link");
+        std::os::unix::fs::symlink(&one, &link).unwrap();
+        assert_eq!(homes_apart(&one, Some(&one)), None);
+        assert_eq!(homes_apart(&one, Some(&link)), None);
+        for account in [Some(two.as_path()), None] {
+            let why = homes_apart(&one, account).unwrap();
+            assert!(why.contains("set home in [seat-kimi]"), "{why}");
+        }
     }
 }

@@ -37,7 +37,8 @@ Optional settings in `[seat-kimi]`:
 
 - `account`: the single rules account on this OS user.
 - `home`: absolute canonical user home (default `$HOME`; in the scratch home that `cap`
-  gives a run on macOS, the user's home by the system's list); refuses `/`, `.`, `..`,
+  gives a run on macOS, the user's home by the system's list). A service on macOS whose
+  `HOME` is another has to set it: `where` refuses and `health` fails until then; refuses `/`, `.`, `..`,
   repeated or trailing `/`, and symlinked path components (#2846).
 - `logins`: binding root (default `<home>/.config/hgl-ai/seat-kimi/logins`).
 - `program`: bare command name or plain absolute path (#2816); default
@@ -98,8 +99,13 @@ binding that would replace a link, and the login's own refresh token can be used
   whose a renewed one is.
 - A running CLI writes its new sign-in with no lock. A copy is therefore exchanged, not
   written over, and what it took the place of is looked at.
+- Where the file system cannot exchange, or a binding lacks a part of its copy, it is put
+  right as a whole, and only while no run holds it.
 - Signed out in the native place, each binding loses its copy at the next `where`, `usage`
-  or `forget`. A new sign-in goes to each at once, with its configuration.
+  or `forget`. A new sign-in goes to each, with its configuration. A binding that a run
+  holds then is marked void (`.hgl-void`), unless its CLI can go on with the new sign-in:
+  what is written there counts for nothing, no confined run begins on it, and the next of
+  these commands after the run puts it right.
 - `where`, `usage` and `forget`, and `run` where it has no sandbox, renew a login once half of
   its life is over, at the latest 20 minutes before its end, and give it to every binding. A
   running CLI reads its file again before each request.

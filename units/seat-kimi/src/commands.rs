@@ -627,6 +627,10 @@ fn where_(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
     let account = str_of(req, "account");
     expire(cfg, account);
     let login = login_of(cfg, account, Some("no-login"))?;
+    // The run would not find it: better refused here than after the launch.
+    if let Some(why) = &cfg.apart {
+        return Err(refuse(None, why.as_str()));
+    }
     let unusable = |e| refuse(None, format!("the binding's directory: {e}"));
     let held = match settle(cfg, &login)? {
         Some(held) => held,
@@ -740,6 +744,13 @@ fn checks(config: anyhow::Result<Config>) -> Vec<Check> {
             "set account in [seat-kimi]",
         )
     });
+    if let Some(why) = &cfg.apart {
+        out.push(Check::fail(
+            "home",
+            why.as_str(),
+            format!("set home in [{UNIT}] of the host file"),
+        ));
+    }
     out.push(if cfg.usage.is_some() {
         Check::ok("usage", "[seat-kimi.usage] regions configured")
     } else {
@@ -1027,6 +1038,24 @@ mod tests {
             .to_owned();
         assert!(Path::new(&dir).is_dir());
         assert!(dir.ends_with("sessions/worker.impl.demo.12.2"), "{dir}");
+    }
+
+    /// A home that a confined run would not find stops `where`, before anything is made.
+    #[test]
+    fn where_refuses_a_home_that_no_run_would_find() {
+        let d = tempfile::tempdir().unwrap();
+        let mut cfg = cfg(d.path());
+        sign_in_native(&cfg.home);
+        cfg.apart = Some("set home".into());
+        let request = json!({"account": "kimi-a", "binding": worker()});
+        let e = where_(&cfg, &request).unwrap_err();
+        assert_eq!(e.to_string(), "set home");
+        assert!(!cfg.logins.dir("kimi-a").join("sessions").exists());
+        assert!(
+            checks(Ok(cfg))
+                .iter()
+                .any(|check| format!("{check:?}").contains("set home"))
+        );
     }
 
     /// Item 12 of #2416: replay a session to another model on the same account.
