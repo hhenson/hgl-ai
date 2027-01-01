@@ -44,18 +44,21 @@ enum Did {
 impl Did {
     fn of(step: &Value, row: &Value) -> Self {
         let calls = |kind: &str| step["cxx_cache"][kind].as_u64().unwrap_or(0);
-        let compiled = matches!(step["cache"].as_str(), Some("miss" | "partial"))
-            || calls("misses") + calls("uncacheable") > 0;
-        let counts = step["test_counts"].as_array().into_iter().flatten();
+        let compiled =
+            matches!(step["cache"].as_str(), Some("miss" | "partial")) || calls("misses") > 0;
+        // A hit may have run the preprocessor, or nothing. An uncacheable call may have
+        // compiled, linked, or found no compiler.
+        let perhaps = calls("hits") + calls("uncacheable") > 0;
+        // Only a step that passed has its counts: a failed one may have tested.
+        let counts = step["test_counts"].as_array();
+        let counted = counts.map(|c| c.iter().filter_map(Value::as_u64).sum::<u64>());
         // A test run has the programs from its build.
-        let tested = row["build"].is_string() || counts.filter_map(Value::as_u64).sum::<u64>() > 0;
-        // A hit of the C++ cache may have run the preprocessor, or nothing.
-        let retrieved = calls("hits") > 0;
+        let tested = row["build"].is_string() || counted > Some(0);
         match (compiled, tested) {
-            (true, false) => Self::Compiled,
-            // One wall time for both.
-            (true, true) => Self::Unknown,
-            (false, _) if retrieved => Self::Unknown,
+            (true, false) if counted == Some(0) => Self::Compiled,
+            // One wall time for both, or perhaps for both.
+            (true, _) => Self::Unknown,
+            (false, _) if perhaps => Self::Unknown,
             (false, true) => Self::Ran,
             (false, false) if step["cache"] == "hit" => Self::Ran,
             (false, false) => Self::Unknown,
@@ -356,9 +359,10 @@ mod tests {
     fn steps_side_by_side_count_once_and_the_rest_was_waited() {
         let steps = json!([
             {"name":"fmt","wall_ms":4000,"start_offset_ms":0},
-            {"name":"clippy","wall_ms":10_000,"start_offset_ms":2000,"cache":"miss"},
+            {"name":"clippy","wall_ms":10_000,"start_offset_ms":2000,"cache":"miss",
+                "test_counts":[0,0,0]},
             {"name":"cxx","wall_ms":6000,"start_offset_ms":8000,
-                "cxx_cache":{"hits":3,"misses":1,"uncacheable":0}},
+                "cxx_cache":{"hits":3,"misses":1,"uncacheable":0},"test_counts":[0,0,0]},
             {"name":"fresh","wall_ms":1000,"start_offset_ms":20_000,"cache":"hit"},
             {"name":"left","status":"skipped"}
         ]);
@@ -370,12 +374,27 @@ mod tests {
     fn a_step_is_what_its_record_shows() {
         let build = json!({});
         let run = json!({"build":"20261218-160000-7a6b5c"});
-        let hits = json!({"hits":3,"misses":0,"uncacheable":0});
-        let bypass = json!({"hits":3,"misses":0,"uncacheable":1});
+        let none = [0, 0, 0];
+        let cxx = |hits: u64, misses: u64, uncacheable: u64| {
+            let calls = json!({"hits":hits,"misses":misses,"uncacheable":uncacheable});
+            json!({"cxx_cache":calls,"test_counts":none})
+        };
         for (of, step, want) in [
-            (&build, json!({"cache":"partial"}), Did::Compiled),
-            (&build, json!({"cxx_cache":bypass}), Did::Compiled),
-            (&build, json!({"cxx_cache":hits}), Did::Unknown),
+            (
+                &build,
+                json!({"cache":"partial","test_counts":none}),
+                Did::Compiled,
+            ),
+            (&build, cxx(3, 1, 1), Did::Compiled),
+            (&build, cxx(3, 0, 0), Did::Unknown),
+            // Such as a link, or a compiler that was not found.
+            (&build, cxx(0, 0, 1), Did::Unknown),
+            // It failed: whether it came to its tests is not in its row.
+            (
+                &build,
+                json!({"cache":"miss","status":"fail"}),
+                Did::Unknown,
+            ),
             (&build, json!({"cache":"hit"}), Did::Ran),
             (&build, json!({"test_counts":[2, 0, 0]}), Did::Ran),
             (&build, json!({"test_counts":[0, 0, 0]}), Did::Unknown),

@@ -159,7 +159,7 @@ async fn serve(path: PathBuf) -> Result<()> {
         never = hgl_ai_coordinator::watch_accounts(hub.clone(), Live::at(path.clone()), kept.clone()) => match never {},
         never = place::watch_places(hub.clone(), Live::at(path.clone()), kept.clone()) => match never {},
         never = refiller.watch(hub.clone(), Live::at(path.clone()), kept.clone()) => match never {},
-        never = hgl_ai_coordinator::watch_retries(hub.clone()) => match never {},
+        never = hgl_ai_coordinator::watch_retries(hub.clone(), Live::at(path.clone())) => match never {},
         never = hgl_ai_coordinator::watch(hub, Live::at(path), kept) => match never {},
     }
     Ok(())

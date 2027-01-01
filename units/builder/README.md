@@ -92,9 +92,12 @@ each step the wall and processor time and the wait at the step pool (#8243). N i
 number: `doc.state.pr` ties the two.
 `speed` and `change` read the records alone. Each moment from the ask to the end counts
 once, under the first that holds:
-- *compiled*: a step runs that built a Cargo artifact or called the C++ compiler.
-- *unknown*: a step runs, and its record does not tell. It compiled and tested in one, had
-  only hits of the C++ cache, or reports neither artifacts nor tests, as a format check.
+- *compiled*: a step runs that passed, built a Cargo artifact or missed in the C++ cache,
+  and reported no test.
+- *unknown*: a step runs, and its record does not tell. It built and tested in one, or
+  built and failed, which leaves no count of tests. Or its C++ calls were only hits or
+  uncacheable, as a link is too. Or it reports neither artifacts nor tests, as a format
+  check.
 - *ran*: a step runs that tested, or found all its Cargo artifacts fresh.
 - *waited*: no step runs. That is the queue, and also the checkout, the fetch of artifacts
   and the clean-up, which the record does not tell apart.

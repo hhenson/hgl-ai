@@ -715,7 +715,8 @@ async fn a_change_tells_what_its_builds_and_runs_waited_compiled_and_ran() {
     ready["steps"] = json!([
         {"name": "fmt", "status": "pass", "wall_ms": 1000, "start_offset_ms": 0},
         {"name": "compile", "status": "pass", "wall_ms": 20_000, "cpu_ms": 90_000,
-            "start_offset_ms": 1000, "admission_wait_ms": 300, "cache": "miss"}
+            "start_offset_ms": 1000, "admission_wait_ms": 300, "cache": "miss",
+            "test_counts": [0, 0, 0]}
     ]);
     // It names its pull request alone.
     let mut gate = row(1, "gate", json!({"repo": "demo", "pr": 9}));
