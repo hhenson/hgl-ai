@@ -1618,24 +1618,24 @@ owner	store.ENVELOPE_ROOM	4096	constant	no	rights: input or resource ceiling	own
 owner	store.NEAR	32	constant	no	move: operating limit #7623	owner/store:NEAR
 owner	store.READS	4	constant	no	move: operating limit #7623	owner/store:READS
 owner	tuning	type default	service	file	move: service tuning #7623	owner/settings:get
-owner	tuning.act_wait_seconds	60	service	file	rules: owner.act_wait_seconds	owner/settings:Tuning
-owner	tuning.acts_cards	20	service	file	rules: owner.acts_cards	owner/settings:Tuning
-owner	tuning.answer_wait_seconds	300	service	file	rules: owner.answer_wait_seconds	owner/settings:Tuning
-owner	tuning.changes_kept	50	service	file	rules: owner.changes_kept	owner/settings:Tuning
-owner	tuning.days_again_seconds	30	service	file	rules: owner.days_again_seconds	owner/settings:Tuning
-owner	tuning.decisions_kept	50	service	file	rules: owner.decisions_kept	owner/settings:Tuning
-owner	tuning.find_hits	10	service	file	rules: owner.find_hits	owner/settings:Tuning
-owner	tuning.find_messages	20	service	file	rules: owner.find_messages	owner/settings:Tuning
-owner	tuning.find_rows	50	service	file	rules: owner.find_rows	owner/settings:Tuning
-owner	tuning.find_side_chars	200	service	file	rules: owner.find_side_chars	owner/settings:Tuning
-owner	tuning.find_slow_ms	500	service	file	rules: owner.find_slow_ms	owner/settings:Tuning
-owner	tuning.messages_kept	50	service	file	rules: owner.messages_kept	owner/settings:Tuning
-owner	tuning.proposals_kept	50	service	file	rules: owner.proposals_kept	owner/settings:Tuning
-owner	tuning.quote_kib	256	service	file	rules: owner.quote_kib	owner/settings:Tuning
-owner	tuning.record_kib	256	service	file	rules: owner.record_kib	owner/settings:Tuning
-owner	tuning.since_lines	20	service	file	rules: owner.since_lines	owner/settings:Tuning
-owner	tuning.text_kib	16	service	file	rules: owner.text_kib	owner/settings:Tuning
-owner	tuning.touch_seconds	60	service	file	rules: owner.touch_seconds	owner/settings:Tuning
+owner	tuning.act_wait_seconds	60	service	file	move: service policy #7623	owner/settings:Tuning
+owner	tuning.acts_cards	20	service	file	move: service policy #7623	owner/settings:Tuning
+owner	tuning.answer_wait_seconds	300	service	file	move: service policy #7623	owner/settings:Tuning
+owner	tuning.changes_kept	50	service	file	move: service policy #7623	owner/settings:Tuning
+owner	tuning.days_again_seconds	30	service	file	move: service policy #7623	owner/settings:Tuning
+owner	tuning.decisions_kept	50	service	file	move: service policy #7623	owner/settings:Tuning
+owner	tuning.find_hits	10	service	file	move: service policy #7623	owner/settings:Tuning
+owner	tuning.find_messages	20	service	file	move: service policy #7623	owner/settings:Tuning
+owner	tuning.find_rows	50	service	file	move: service policy #7623	owner/settings:Tuning
+owner	tuning.find_side_chars	200	service	file	move: service policy #7623	owner/settings:Tuning
+owner	tuning.find_slow_ms	500	service	file	move: service policy #7623	owner/settings:Tuning
+owner	tuning.messages_kept	50	service	file	move: service policy #7623	owner/settings:Tuning
+owner	tuning.proposals_kept	50	service	file	move: service policy #7623	owner/settings:Tuning
+owner	tuning.quote_kib	256	service	file	move: service policy #7623	owner/settings:Tuning
+owner	tuning.record_kib	256	service	file	move: service policy #7623	owner/settings:Tuning
+owner	tuning.since_lines	20	service	file	move: service policy #7623	owner/settings:Tuning
+owner	tuning.text_kib	16	service	file	move: service policy #7623	owner/settings:Tuning
+owner	tuning.touch_seconds	60	service	file	move: service policy #7623	owner/settings:Tuning
 owner	tuning.waiting_kib	4096	service	file	move: service policy #7623	owner/settings:Tuning
 release	copies	release-copies beside host file	service	no	rights: local account or filesystem access	release/main:Copied
 release	forge	none	service	no	rights: trusted code or destination	release/main:Settings
