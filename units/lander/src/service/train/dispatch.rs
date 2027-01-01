@@ -35,7 +35,7 @@ impl Lander {
     }
 
     pub(super) fn check_train_enabled(&self, repo: &str, batch: Batch) -> Result<()> {
-        let current = self.settings.current();
+        let current = self.settings.for_repo(repo);
         ensure!(
             (current.train_repositories.contains(repo) || (batch.single() && current.write_v5))
                 && batch.host_allows(current.figures.batch),

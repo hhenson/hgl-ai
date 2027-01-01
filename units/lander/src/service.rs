@@ -774,6 +774,7 @@ impl Lander {
 
     pub async fn open(hub: Arc<dyn Hub>, site: Box<dyn Site>, settings: Live) -> Result<Arc<Self>> {
         ensure!(hub.identity() == "lander", "requires lander identity");
+        let _ = settings.refresh_rules(hub.as_ref()).await;
         let figures = settings.current().figures;
         let mut history = History::open(hub.clone(), &figures).await?;
         let mended = Arc::new(Mended::default());
@@ -1054,11 +1055,11 @@ impl Lander {
             })
         };
         let full = s.full(&ask.repo);
-        let holds = || self.settings.current().hold_labels;
+        let holds = || self.settings.for_repo(&ask.repo).hold_labels;
         let news = || {
             if self
                 .settings
-                .current()
+                .for_repo(&ask.repo)
                 .train_repositories
                 .contains(&ask.repo)
             {
@@ -1133,6 +1134,12 @@ impl Lander {
         let reads = Cell::new(0);
         let tail = async || {
             reads.set(reads.get() + 1);
+            let _ = self.settings.refresh_rules(self.hub.as_ref()).await;
+            let current = self.settings.for_repo(&ask.repo);
+            ensure!(
+                s.write_v5 == current.write_v5 && !current.train_repositories.contains(&ask.repo),
+                "landing mode changed"
+            );
             let place = self.newest().await?;
             ensure!(place >= last.get(), "event history moved back");
             for seq in last.get() + 1..=place {
@@ -1190,6 +1197,7 @@ fn not_taken(held: Option<String>) -> Result<Next> {
 impl Unit for Front {
     async fn checks(&self, _: &Ctx) -> Vec<Check> {
         let lander = &self.0;
+        let _ = lander.settings.refresh_rules(lander.hub.as_ref()).await;
         let (mut line, bad) = lander.settings.shown();
         for (repo, held) in lander.leases.lock().expect("leases").iter() {
             line += &format!(", {repo} holds a lease of {held} s");
@@ -1198,6 +1206,15 @@ impl Unit for Front {
             None => Check::ok("settings", line),
             Some(why) => Check::warn("settings", format!("last good in force: {line}"), why),
         }];
+        let (line, bad) = lander.settings.rules_shown();
+        checks.push(match bad {
+            None => Check::ok("operating_rules", line),
+            Some(why) => Check::warn(
+                "operating_rules",
+                format!("last good in force: {line}"),
+                why,
+            ),
+        });
         let history = lander.evidence_health.borrow().clone();
         if history.pending {
             checks.push(Check::warn(
@@ -1283,6 +1300,10 @@ impl Unit for Front {
                 // that was taken before the start is below it.
                 if msg.env.sender == "lander" && msg.env.time >= lander.started {
                     lander.tail.fetch_max(msg.place.seq, Ordering::Relaxed);
+                }
+                if msg.env.sender == "rules" && msg.env.kind == "evt.rules.changed" {
+                    let _ = lander.settings.refresh_rules(lander.hub.as_ref()).await;
+                    lander.poke(None);
                 }
                 if is_news(msg) {
                     let about = msg.env.about.as_ref();

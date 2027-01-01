@@ -1064,7 +1064,9 @@ fn a_ready_pass_states_what_it_reads_and_the_debt_that_it_paid() {
     f.open();
     let owed = json!({"turn":"evt-first","committed":h1});
     let handoff = json!({"role":{"turn":FIRST,"head":h1}});
-    let mut j = f.ready_pass(&handoff, &json!("20261219-085000-4c2a19"));
+    let build = json!({"id":"20261219-085000-4c2a19"});
+    f.built_as(&build, json!({}));
+    let mut j = f.ready_pass(&handoff, &build["id"]);
     j["owed"] = owed;
     let (r, _) = f.bound(&j, |_| None);
     f.held_back(&r, 1);
