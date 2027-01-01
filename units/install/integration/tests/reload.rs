@@ -1,7 +1,7 @@
 //! A hub that runs takes what is added while every v3 service stays connected, and what is
 //! taken away only once they are stopped (hgl-ai#4080).
 use super::*;
-use crate::managed::CUT;
+use crate::managed::{BLOCKS, CUT};
 use futures::{FutureExt, channel::oneshot};
 use std::sync::{Arc, atomic::Ordering};
 use tokio::task::JoinHandle;
@@ -421,8 +421,14 @@ async fn the_store_of_a_stopped_hub_counts_toward_what_its_disk_can_hold() -> Re
     state.doc_create("doc.state.kept", body).await?;
     live.manager.busy.replace(vec![]);
     live.manager.hub.take().unwrap().stop_graceful();
-    let used = live.paths.managed.check_store(&live.paths.root)?;
-    assert!(used >= 32 << 10 && used < 1 << 20, "{used}");
+    let used = || live.paths.managed.check_store(&live.paths.root);
+    BLOCKS.set(Some(u64::MAX));
+    let length = used()?;
+    assert!(length >= 32 << 10, "{length}");
+    // As on a compressed filesystem, no file takes more than 4 KiB of the disk.
+    BLOCKS.set(Some(8));
+    let used = used()?;
+    assert!(used > 0 && used < length, "{used} of {length}");
     for p in [&mut live.p, &mut live.manager.profile] {
         p.file_mib = 131_072;
     }

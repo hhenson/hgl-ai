@@ -435,6 +435,8 @@ fn given(managed: &Managed, root: &Path, admin: &str, conf: &str) -> Result<(Nam
 
 struct Plan {
     initializing: bool,
+    /// What the store's messages occupy on the disk, in bytes.
+    occupied: u64,
     given: Names,
     recorded: bool,
     adding: Names,
@@ -756,11 +758,12 @@ impl Plan {
                 ensure!(old.is_none(), "missing credential directory or store");
             }
         }
+        let mut occupied = 0;
         if present(&store)? {
             if old.is_none() {
                 ensure!(fs::read_dir(&store)?.next().is_none(), "unmanaged store");
             }
-            managed.check_store(root)?;
+            occupied = managed.check_store(root)?;
             if !initializing {
                 crate::forge::check_established(&store, layout, &new)?;
             }
@@ -1019,6 +1022,7 @@ impl Plan {
         }
         Ok(Self {
             initializing,
+            occupied,
             given: held,
             recorded,
             adding: new,
@@ -1309,7 +1313,7 @@ async fn carry_out(
     let pid = host.inspect(paths, false)?;
     let name = hub::checked_name(&plan.conf)?;
     // What the store uses counts toward its ceiling: by the hub's own authenticated
-    // figure, or while it is stopped by the files of its streams.
+    // figure, or while it is stopped by what its messages occupy on the disk.
     let (before, memory, storage) = if pid.is_some() {
         let (running, js) = plan.keys.admin(&host.url()).await?;
         plan.accepts(&running)?;
@@ -1336,7 +1340,7 @@ async fn carry_out(
             plan.retiring.is_empty() || !plan.config_changed,
             "start the existing hub to check deliveries before removing a host"
         );
-        (None, 0, paths.managed.check_store(&paths.root)?)
+        (None, 0, plan.occupied)
     };
     let reload = plan.reloads(before.as_deref(), &name);
     let current = before.as_ref() == Some(&name) && !reload;

@@ -761,8 +761,9 @@ async fn only_authenticated_jetstream_storage_reduces_required_space() -> Result
     run(&p, &manager, Mode::Apply).await?;
     assert_eq!(manager.credit.get(), expected);
     manager.hub.take().unwrap().stop_graceful();
+    crate::managed::BLOCKS.set(Some(u64::MAX));
     run(&p, &manager, Mode::Prepare).await?;
-    // A stopped hub states no figure, so the files of its streams count.
+    // A stopped hub states no figure, so what its messages occupy counts.
     let held = manager.credit.get();
     assert!(held >= expected && held < 2 << 20, "{held}");
     assert_eq!(other.metadata()?.len(), 2 << 20);
