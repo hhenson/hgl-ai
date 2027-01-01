@@ -268,6 +268,8 @@ async fn a_failure_is_told_and_tried_again_and_a_lost_answer_writes_no_second_on
     assert_eq!(rig.comments().len(), 1);
 }
 
+settles_comments!(Rig::new(), &example("evt-1", 5), []);
+
 #[tokio::test(start_paused = true)]
 async fn a_marker_that_a_review_quotes_hides_no_comment() {
     let rig = Rig::new().await;

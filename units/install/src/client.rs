@@ -555,11 +555,6 @@ pub fn digest(bytes: &[u8]) -> String {
 /// has none, for stage took it.
 fn image(path: &Path, limit: Option<u32>) -> Result<Vec<u8>> {
     let installed = limit.is_none();
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .with_context(|| format!("cannot open the program {}", path.display()))?;
     if !installed {
         ensure!(
             path.is_absolute(),
@@ -567,6 +562,11 @@ fn image(path: &Path, limit: Option<u32>) -> Result<Vec<u8>> {
             path.display()
         );
     }
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .with_context(|| format!("cannot open the program {}", path.display()))?;
     let m = file.metadata()?;
     let found = Found::new(&m).file().filled().closed();
     found.accept("unsafe program", path)?;
@@ -1938,8 +1938,8 @@ mod tests {
         chmod(&path, 0o700);
         installed_program(&path).unwrap();
         assert_eq!(
-            why(image(Path::new("src/main.rs"), Some(1))),
-            "absolute path required: src/main.rs"
+            why(image(Path::new("bin/program"), Some(1))),
+            "absolute path required: bin/program"
         );
     }
 
