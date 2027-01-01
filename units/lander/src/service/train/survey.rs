@@ -36,16 +36,28 @@ impl Survey {
         Ok(scan)
     }
 
-    /// Ask about `pulls`, each with its task, at the same time. The evidence is
-    /// selected once for the whole `line` that is still to be judged: later groups
-    /// then read only what the issues that they close add.
+    /// Read the evidence that these changes need. Ask for the whole look at once: a page
+    /// can have facts of many changes, and is read again for each later call.
+    pub(in crate::service) async fn select(
+        &mut self,
+        lander: &Lander,
+        s: &Settings,
+        repo: &str,
+        changes: impl Iterator<Item = (u64, u64, risk::Issues)>,
+    ) -> Result<()> {
+        let known = std::mem::take(&mut self.selected);
+        let mut history = lander.history.lock().await;
+        history.configure(&s.figures);
+        self.selected = history.select_changes(known, repo, changes).await;
+        Ok(())
+    }
+
     pub(in crate::service) async fn read(
         &mut self,
         lander: &Lander,
         lane: &Lane,
         s: &Settings,
         pulls: impl Iterator<Item = (u64, u64)>,
-        line: impl Iterator<Item = (u64, u64)>,
     ) -> Result<()> {
         let remote = lane.remotes.as_ref().context("no Git remotes")?;
         let full = s.full(&lane.repo);
@@ -60,8 +72,8 @@ impl Survey {
                 .map_err(|e| format!("{e:#}"));
             Ok::<_, anyhow::Error>((pr, doc, answer))
         };
-        let group: Vec<_> = pulls.collect();
-        let pulls: BTreeSet<_> = group
+        let changes: Vec<_> = pulls.collect();
+        let pulls: BTreeSet<_> = changes
             .iter()
             .map(|&(pr, _)| pr)
             .filter(|pr| !self.answers.contains_key(pr))
@@ -72,19 +84,11 @@ impl Survey {
             self.risks.insert(pr, doc);
             self.answers.insert(pr, answer);
         }
-        let risks = &self.risks;
-        let subjects = |(pr, issue)| {
-            let issues = risks
-                .get(&pr)
-                .map(|doc| risk::subjects(doc.as_ref(), &full, pr).0);
-            (pr, issue, issues.unwrap_or_default())
-        };
-        let mut history = lander.history.lock().await;
-        history.configure(&s.figures);
-        let (group, line) = (group.into_iter().map(subjects), line.map(subjects));
-        history
-            .select_changes(&mut self.selected, &lane.repo, group, line)
-            .await;
-        Ok(())
+        let subjects = changes.into_iter().map(|(pr, issue)| {
+            let (issues, _) = risk::subjects(self.risks[&pr].as_ref(), &full, pr);
+            (pr, issue, issues)
+        });
+        let subjects: Vec<_> = subjects.collect();
+        Box::pin(self.select(lander, s, &lane.repo, subjects.into_iter())).await
     }
 }

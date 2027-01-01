@@ -164,6 +164,15 @@ impl Lander {
             .filter(|row| selected(row))
             .map(|(a, _)| a.pr);
         let mut survey = crate::journal::Survey::start(self, lane, pulls).await?;
+        let evidence = ordered
+            .iter()
+            .copied()
+            .filter(|row| selected(row))
+            .filter(|(a, _)| {
+                !lane.main_wait.contains_key(&a.request) && !refused_visits.contains(&a.pr)
+            })
+            .map(|(a, _)| (a.pr, a.task(), risk::Issues::new()));
+        Box::pin(survey.select(self, s, &lane.repo, evidence)).await?;
         let width = s.figures.train_reads as usize;
         for (index, &entry) in ordered.iter().enumerate() {
             let (ask, place) = entry;
@@ -177,21 +186,16 @@ impl Lander {
                 && !lane.main_wait.contains_key(&ask.request)
                 && !refused_visits.contains(&ask.pr)
             {
-                // Lazy, as only the first group and a new index need the whole line.
-                let judged = |most| {
-                    ordered[index..]
-                        .iter()
-                        .copied()
-                        .take(most)
-                        .filter(|row| selected(row))
-                        .filter(|(a, _)| {
-                            !lane.main_wait.contains_key(&a.request)
-                                && !refused_visits.contains(&a.pr)
-                        })
-                        .map(|(a, _)| (a.pr, a.task()))
-                };
-                let (group, line) = (judged(width), judged(usize::MAX));
-                survey.read(self, lane, s, group, line).await?;
+                let group = ordered[index..]
+                    .iter()
+                    .copied()
+                    .take(width)
+                    .filter(|row| selected(row))
+                    .filter(|(a, _)| {
+                        !lane.main_wait.contains_key(&a.request) && !refused_visits.contains(&a.pr)
+                    })
+                    .map(|(a, _)| (a.pr, a.task()));
+                survey.read(self, lane, s, group).await?;
                 self.same_evt().await?;
             }
             if let Some((main, why)) = lane.main_wait.get(&ask.request) {

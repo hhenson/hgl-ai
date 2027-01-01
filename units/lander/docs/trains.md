@@ -63,8 +63,9 @@ Within one workspace the lander keeps Git results by object ID, including
 conflicts, paths and the parents used to check writers. Each formation reads
 the queued refs together and shares the merge history, rules and owner
 threads. It selects the evidence of every waiting change once, and again only
-when a new index replaces the one it read. It reads each pull's risk document once. Up to `figures.train_reads`
-pulls can be read at once. Decisions still follow admission order.
+when a new index replaces the one it read. A page that cannot be read holds up only
+the changes that need it. It reads each pull's risk document once. Up to
+`figures.train_reads` pulls can be read at once. Decisions still follow admission order.
 
 The lander asks the receiver again before reading evidence for admission.
 A branch can leave and return to the same head, or the task or closing

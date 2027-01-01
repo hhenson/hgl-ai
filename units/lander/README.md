@@ -195,7 +195,7 @@ moves them into the index, a tree of `doc.lander.evidence.index.<id>` with at mo
 each subject, and what Forge told of each pull request. Each page has the time when its EVT
 was made. A start reads the head's pages and the whole index, and a judgement the parts of
 the index and the pages with a fact of its change. Facts that name no pull request and no
-issue concern every change, so they stay in memory and only new ones are read. A storage
+issue concern every change, so the newest stay in memory ([how many](docs/settings.md)). A storage
 time that an old page lacks is asked of EVT once in each run, also where EVT no longer has
 the event. A place that
 was never delivered stays missing until `unskip` delivers it ([below](docs/ways-out.md#a-loss)). An `unskip` of a message from an EVT that is gone is refused, and it stays aside. Nor can

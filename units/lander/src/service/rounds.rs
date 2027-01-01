@@ -155,7 +155,7 @@ impl Lander {
         let mut warned = BTreeSet::<String>::new();
         loop {
             news.borrow_and_update();
-            let result = self.round(&mut lane).await;
+            let result = Box::pin(self.round(&mut lane)).await;
             let figures = self.settings.current().figures;
             // Give each PR its own health entry and room for its reason.
             let alarms = lane.stale_evidence(self.now(), figures.not_ready_seconds);
@@ -665,7 +665,7 @@ impl Lander {
         };
         for (ask, place) in &asks {
             self.keep_lease(&lane.repo, &r, &s).await?;
-            match self.consider(lane, &r, &s, ask, *place, &mut ahead).await {
+            match Box::pin(self.consider(lane, &r, &s, ask, *place, &mut ahead)).await {
                 Ok(Next::Waits) => {}
                 Ok(Next::Again) => return Ok((true, None)),
                 Err(e) => {

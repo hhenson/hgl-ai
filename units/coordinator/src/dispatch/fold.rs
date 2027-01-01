@@ -507,10 +507,14 @@ impl Handling<'_> {
             Err(why) => return Ok(Handled::Refused(why.into())),
         };
         let rules = matches!(fact, Fact::Rules);
+        if !names_main {
+            boxed(|| self.release_group(hub, m, &fact)).await?;
+        }
         if rules || names_main {
             let status = status::Status::of(&fact);
             if let Some(write) = &mut main {
                 write.save(hub).await?;
+                boxed(|| self.release_group(hub, m, &fact)).await?;
             }
             let mut began = false;
             let mut current = None;
