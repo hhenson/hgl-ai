@@ -24,6 +24,13 @@ Two units that misunderstand each other while both look healthy show it in live 
 The pages before this one leave two things open: where v3's hub runs while v2 serves the fleet, and how the fleet moves from
 v2 to v3. This page settles them. "v2" is the system that runs today.
 
+The switch below is a plan. Before a hold, check the proposed carry steps and forge writes
+against [the unit cards](3-contracts.md). The current coordinator serves `step assign`,
+`review`, `land` and `closed`, with neither `--carried` nor `unblock`. The forge adaptor
+serves issue, comment, label and dependency writes, with no operator review-thread command.
+For a marked task the chain must account for every writing family before release. Keep the
+hold and the record of the mark until that is possible.
+
 ## v3's hub
 
 v3 never uses v2's streams, buckets or identities (hgl-ai#2379, section 3). Two places
@@ -170,13 +177,13 @@ Three facts shape it.
   seats, each with its account and its model. v2 has neither of v3's two counts, so the
   command makes them from what v2 has. An account's limit is the number of seats that v2
   has on that account on that host, a control seat among them, since a control seat
-  counts in the limit of its account.
-  N is the sum of v2's caps of work for its repositories, each of
+  counts in the limit of its account. Each model’s limit on that account counts the seats
+  of that model there. N is the sum of v2’s caps of work for its repositories, each of
   which stays a row of its own beside it. So on its first day v3 has no more in hand than
     v2 had, and either is one row to change. A hold of v2 that names a work seat has no seat
   to cover in v3. It is not carried: the command prints it, and the operator sets what
   stands for it. One command of the rules unit reads all of this from v2 and writes one
-  revision, which the owner can read as one commit on the forge.
+  revision, which the owner can read in the rules log.
 
   A row that names an account is written only when the bridge of the account's host has
   reported its login (`evt.bridge.account`, hgl-ai#2433), and v3's bridge runs on no host
@@ -450,11 +457,11 @@ In its place v3 serves real work, small (the owner, 2026-12-18):
   Linux, and the host that the owner named is a Mac. So the pilot's builder and tester
   run on a Linux host, as services that serve no seat. A role's build goes to the builder
   of its own host unless the role names another platform
-  ([page 5](5-build-and-change.md)). No agreed page says who names it where the worker's
-  host cannot build the unit. Here the role does: it reads the platforms of the unit's
-  recipe, and where its host is none of them it names the first that the recipe lists,
-  for every build that it asks for. So the same tree gives the same build. The builder
-  there builds the pushed head in a tree of its own. The pilot is the first time that v3's bridge, roles and seat adaptors run
+  ([page 5](5-build-and-change.md)). The role reads the OS and processor pairs in
+  `unit.toml` and chooses the host’s pair if listed, otherwise the first one.
+  It checks the recipe for the requested work.
+  The builder there builds the pushed head in a tree of its own.
+  The pilot is the first time that v3’s bridge, roles and seat adaptors run
   together on a Mac, and deploy's roll on the pilot's host is its first on one.
 - **v3 serves the work end to end,** with real models: its own bridge, roles, builder, tester,
   lander and deploy.
@@ -466,10 +473,10 @@ In its place v3 serves real work, small (the owner, 2026-12-18):
   is. So the fix lands in hgl-ai through v2's lander, which publishes nothing on v3's
   hub. For the pilot's days v3 follows hgl-ai and does not serve it. That is one line of
   the root-owned landing settings, which says that the repository is followed. The lander
-  and the coordinator both read it, and only the owner changes it. v3's forge adaptor
-  takes that repository's webhooks as well. The coordinator starts no task there. The
+  and the coordinator read it. The forge adaptor reads just `followed` from that file.
+  It takes the repository’s webhooks as well. The coordinator starts no task there. The
   lander has no right on that `main`, and records each merge to it as
-  `evt.lander.landed`, marked as another lander's on a followed repository, as it records
+  `evt.lander.landed` with `followed` set, as it records
   a merge by the owner's own hand ([page 4](4-workflows.md), workflow 5). No contract of
   v3 names v2. In a followed repository the forge adaptor writes no event's record: no
   landing, no build result and no verdict. What it would write there is text that the other
@@ -610,6 +617,8 @@ In its place v3 serves real work, small (the owner, 2026-12-18):
 At a time that the owner names, for every repository at once (the owner, 2026-12-18). The
 pilot is live on v3 by then, so each step covers both stacks.
 
+Before step 1 the script runs `hgl-ai install login` again for each login that will serve.
+
 1. **Intake stops.** v2 holds its implementor and triage seats, by name. v3 has no
    implementor seat to name: it holds its implementors by their role, which one hold
    covers, and its triage seat. By rule its coordinator binds no worker that a hold
@@ -704,10 +713,10 @@ pilot is live on v3 by then, so each step covers both stacks.
    read of step 7 on, v3's coordinator has the task as `blocked`, whatever its labels, on
    an issue that no landing closes. The switch's issue is hgl-ai's and the tasks are in
    every repository, so the form of the wait carries an issue of another repository.
-   `blocked` is cleared by the landing of what the task waits on, or by `unblock`, and by
-   nothing else: an issue that is closed with no landing clears nothing. The
-   coordinator's card gains that line, and until it has it the switch's issue stays open
-   while a task waits on it (hgl-ai#2420, comment 85855). A marked task whose branch has
+   The plan needs a way to hold such a task until an explicit step. The landed coordinator
+   reads a worker’s declared waits as [blocked tasks](../../contracts/README.md#what-a-blocked-task-waits-for).
+   A closed issue alone cannot satisfy a wait for landing. The switch must keep the hold
+   while the task waits on it. A marked task whose branch has
    no commit beyond `main` is kept the same way, since no pull request can be opened for
    its thread (step 7).
 
@@ -715,13 +724,13 @@ pilot is live on v3 by then, so each step covers both stacks.
    the tree up by name on the task's issue, as [When v2 goes](#when-v2-goes) has it. Then
    the operator gives the task's step, with the head that the forge has, and for a marked
    task only after its pull request and its thread (step 7). The step goes first, though
-   the order stands against it, and the operator clears the `blocked` state after it
-   (`unblock TASK`; [page 3](3-contracts.md), coordinator, "Way out"). Cleared first, the
-   state would leave the rule free to give the task out before the step. The coordinator
-   admits this step as it does every carried one (step 7). Where it refuses, the state
-   stays, and the operator gives the step again when there is room. Where a tree is
+   the order stands against it. Release the hold only after the step is recorded.
+   Clearing the hold first would let the rule give the task out before the step.
+   The coordinator admits this step as it does every carried one (step 7).
+   Where it refuses, the hold stays and the operator gives the step again when there is room.
+   Where a tree is
    given up and the forge has no branch of the task, there is nothing to carry: the
-   operator clears the state, and the rule gives the task out.
+   operator clears the hold, and the rule gives the task out.
 4. **The owner's words are read now,** after the last turn has ended and not before the
    hold: a turn that still ran could ask a question. A question is on v2's list only when
    v2's console has folded its event into the thread's record: `hgl-ai ask` returns when
@@ -739,7 +748,7 @@ pilot is live on v3 by then, so each step covers both stacks.
    in it passed its release tests. Step 2 left deploy with nothing to do, and nothing lands under the hold,
    so the set does not move. The install unit brings every stopped host to it. So every
    host starts one set.
-6. **Stop.** v2's services stop on every host. v2's hub and its trees stay as they are.
+6. **Stop.** v2's services stop on every host, subject to the exception in [When v2 goes](#when-v2-goes).
 7. **Start.** In this order:
    - The rules document takes what changed in v2 since it was filled: the command of
      "What must be true first", run again. It writes the rows that v2 changed. A row that
@@ -832,7 +841,7 @@ pilot is live on v3 by then, so each step covers both stacks.
      tree of its own is a control seat's own work in v3 too, and such a task has no
      implementor ([page 4](4-workflows.md), workflow 3). So its step binds no worker. In
      place of an account and a model it names the control seat of the role that step 3
-     listed (`--seat SEAT`), whose account and model are its row's. The coordinator admits
+     listed (`--seat SEAT`), at its current place. The coordinator admits
      it as above, less the limit: the seat is in its account's limit already. The task
      becomes a topic of that seat, and the role makes the topic's tree from the pushed
      branch. The head and the families are in the published decision. No binding carries
@@ -1041,11 +1050,9 @@ writes an answer on its issue. Either can be behind, and either can have set a m
 aside ([page 3](3-contracts.md)). So the questions are read only when two things hold,
 checked in this order.
 
-1. **Both have read to the end of what they consume.** A unit's place is in its health
-   reply: for each stream that it consumes, the place that it has read to. The kit's card
-   gains that line (hgl-ai#2420, comment 85716). The script asks each of the two for its
-   health and reads the place there. Until the kit has the line, it reads the place from
-   v3's hub.
+1. **Both have read to the end of what they consume.** Compare each reader’s place with
+   the hub tail for each stream. The script must prove the position from the hub where
+   health has no such field.
 2. **No question and no answer is set aside.** `hgl-ai status` does not show that here.
    It lists what state has folded from the `skip` and `unskip` records, and state is a
    third unit, which can be behind as well: a last question that was set aside would be
@@ -1414,8 +1421,12 @@ again after a stop, which it does at every upgrade. A stop of days has not been 
 ### When v2 goes
 
 v2 stays installed and stopped. After seven days in which the fleet did not return to it
-(the owner, 2026-12-18), its services, its hub and its trees are removed by one task, and
 `crates/` and `recipes/` are deleted by the deletion pass that hgl-ai#2356 planned.
+
+Until hgl-ai#2596 is done, keep the v2 hub, the builder that drives Windows builds and
+the Windows timer, with their installed command and recipe. That builder takes only
+Windows builds of hgraph’s `main` after the switch. The seven-day removal applies to
+the rest.
 
 **A tree is removed only when its work is on the forge.** v3 takes a task up from its
 pushed branch, so a commit that is only in a v2 tree has one copy. The task runs the
@@ -1464,7 +1475,7 @@ Each is filed against hgl-ai#2379.
 | The owner's open questions and undelivered answers carried from v2 | The owner unit | The owner unit |
 | The carried step: an admission, which sets aside the count, the mix, the order and the repository's cap, and keeps the limit and the check of the reviews; its form for a control seat's task (`--seat`), with the head and the families in the decision, from which the bridge stamps the topic's first turn; and `--wrote` with one family at least | `contracts/`, the coordinator, the bridge | The coordinator's and the bridge's contracts |
 | A repository that v3 follows and does not serve | The forge adaptor, the coordinator and the lander, one task for each | Those units |
-| The role names a platform where its host cannot build the unit | roles | roles |
+| The role chooses an OS and processor from `unit.toml` | roles | The unit’s declared platforms |
 | `hgl-ai forge write`: `req.forge.write` from the operator's command line, with a pull request, a blocking thread, its resolving and a wait, each write under a key of its own; the document of a thread, and `hgl-ai forge threads`, which lists them; and the second way of both commands, with v2's account | The forge adaptor | The forge adaptor |
 | The pilot's start, the switch and the way back, as one reviewed script: the holds, the proof of `hgl-ai note wait` on two seats of v2 made for it, the whole read of what waits at a seat, v2's landings let go, the recipes compared, the check of every tree's tip, the console's place on the owner stream, the records of what a unit set aside, the carried tasks with their writers, their holds and the passes that admit them, the questions with the list of their holds, the review threads listed both ways, the forge's webhooks and protection, and what v2 kept. A write on the forge's record is the forge adaptor's command, and the script calls no API for one. Of v2 it links no crate, and its task lists what it knows of v2 | The install unit | The install unit |
 | The pilot | No code of its own | Every unit, and that script |
