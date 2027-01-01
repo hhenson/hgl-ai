@@ -497,7 +497,8 @@ Before step 1 the script runs `hgl-ai install login` again for each login that w
    **A tree without a verified head stays held.** List the exception on the switch
    issue and name the tree on the task issue. Set and verify a task hold before the
    fleet hold can end. A label or issue dependency gives no such protection.
-   The [declared wait contract](../../contracts/README.md#what-a-blocked-task-waits-for) landed in #7239. Persistence in `doc.coordinator.waiting` and waking on landing await #7240.
+   Nor does [what a blocked worker waits for](../../contracts/README.md#what-a-blocked-task-waits-for):
+   that wait ends by itself when what it names is over.
 
    Keep the hold until the work is pushed and read back or the operator gives up the
    tree by name on the issue as in [When v2 goes](#when-v2-goes). For a head beyond

@@ -67,11 +67,10 @@ for Ready and landing.
    another. A custom build goes to the builder of the build it tests. A gate, release or
    artifact build is of a commit, on a builder of each platform asked.
 2. **The task's tree is the build tree.** A task has one tree on a host. The agent works
-   in it, a reviewer reads it in its turn and the builder builds in it, so the code is
-   checked out once. Every turn ends with a commit and a push by the role, so the tree
-   is clean at a pushed head between turns, and the builder builds a commit that the forge
-   holds (the owner, 2026-12-19, hgl-ai#2445). On a host where
-   the task is not worked, the builder's builds of it run in one tree as well. The trees of
+   in it and the builder builds in it, so the code is built where it is worked.
+   Every turn ends with a commit and a push by the role, so the tree is clean at a pushed
+   head between turns, and the builder builds a commit that the forge holds (the owner,
+   2026-12-19, hgl-ai#2445). On a host where the task is not worked, the builder's builds of it run in one tree as well. The trees of
    a repository on a host share their git objects. The owner agreed one tree for each
    task on a host on 2026-12-18, for the fleet as it runs today. A later deployment on
    Kubernetes may place trees differently, and that is not designed here.
@@ -81,13 +80,14 @@ for Ready and landing.
    logs: all of it is in one place, named by the task, and is cleared with the task (the
    owner, 2026-12-19, hgl-ai#2445). The [tree](3-contracts.md#tree) card has the place.
 4. **A tree apart for what must not disturb the tree.** A debug and a test that changes
-   code each have a tree of their own in the task's place, with build output of its
-   own: `<repo>#N-debug` and `<repo>#N-test` (the owner, 2026-12-19). They are cleared
-   with the task. A reviewer needs none: it reads the task's tree, clean at the exact
-   pushed head. A gate's merge has one, `<repo>#N-gate`, on the host where the task is
-   worked, and only when the work of the `ready` build cannot answer the gate. Such a
-   tree starts from the build output of the task's tree. Where the file system can
-   share files, it costs only what it changes.
+   code each have a tree of their own in the task's place, with build output of its own:
+   `<repo>#N-debug` and `<repo>#N-test` (the owner, 2026-12-19). They are cleared with
+   the task. A reader on a host where the task is worked has one too, without build
+   output: `<place>-read-<role>`, clean at the exact pushed head (hgl-ai#8146). A gate's
+   merge has one, `<repo>#N-gate`, on the host where the task is worked, and only when
+   the work of the `ready` build cannot answer the gate. A debug, test or gate tree starts from the
+   build output of the task's tree. Where the file system can share files, it costs only
+   what it changes.
 5. **The builder's job is over when the code builds.** It compiles the unit, its test
    programs and its packages, and packs them as the build's artifacts. Checks, format
    and lint can run source scripts, such as a check of generated files. They run no build output.
@@ -277,7 +277,7 @@ line, and a change to `proto` alone selects 47 of the 74 gate steps on Linux.
 | The gate | Finds the unit from the changed paths. Builds it by its build recipe and tests it by its release test recipe, on each platform of its gate. States each result for the head and `main` in hand; uses the work of an earlier build or test run only when all that it reads is the same. |
 | The builder | Builds in the task's tree, which keeps its build output. A compile cache for third-party packages, shared across units and keyed by a build fingerprint. Artifacts for each build. A landed unit's are kept by version and by build. |
 | The tester | Runs on a build's artifacts and does not need the source. It has resources of its own. Release testing by the unit's recipe. Custom testing on request. |
-| The task's tree | One for a task on a host, for work, for review and for the role's builds, taken in turn and clean at a pushed head between turns. A tree apart for a debug, for a test that changes code and for a gate's merge. |
+| The task's tree | One for a task on a host, for work and for the role's builds, taken in turn and clean at a pushed head between turns. A tree apart for a reader where the task is worked, for a debug, for a test that changes code and for a gate's merge. |
 | Tests | No test of one unit starts another unit. Fakes come from the contract examples, not from another unit's code. |
 | Review | A reviewer reads one unit's diff against its contracts. |
 | Deploy | Rolls one unit. Needs its release tests passed, and no test of the units together (V11). Keeps the version before, and puts it back when the new one fails its health check. Knows what each installed and kept version consumes. |

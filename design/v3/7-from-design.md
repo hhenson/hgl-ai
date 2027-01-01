@@ -358,10 +358,10 @@ for each account. A task is started inside one count of tasks for the fleet, and
 its place there until it lands (hgl-ai#2452), but for the time that it only waits for the
 owner's answer (hgl-ai#4401). One reviewer worker takes every round of a pull request and
 keeps its context, and a final round is a worker of its own.
-The control seats still stand, under their names. A task has one tree on a host, which
-its workers take in turn: the role commits and pushes at the end of every turn (roles 4,
-kept), so a reviewer reads that tree clean at the exact commit and has no worktree of
-its own. A debug and a test that changes code have a tree apart. A task's state is of
+The control seats still stand, under their names. A task has one tree on a host
+that it is worked in, and the role commits and pushes at the end of every turn (roles 4,
+kept). A reviewer there reads the exact commit in a tree of its own in the task's place
+(hgl-ai#8146). A debug and a test that changes code have a tree apart. A task's state is of
 two levels, the task's and the model's. When a worker is bound again, the task's moves
 whole, and the session is carried wherever the model stays the same and the runtime can
 carry it. What a seat knows before its task is text in layers: core, project and role.
