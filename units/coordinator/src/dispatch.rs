@@ -34,6 +34,7 @@ use std::{
 mod asks;
 mod documents;
 mod fold;
+mod group;
 mod journal;
 #[allow(unused_imports)]
 pub use documents::NotInMix;
@@ -386,6 +387,9 @@ struct Row {
     // back by itself. Set for each route, and never saved.
     #[serde(skip)]
     forge_conflicts: bool,
+    // Live policy for all member-only refusals, including staged asks.
+    #[serde(skip)]
+    member_turn: bool,
     // When the record that this row was read from was saved. It tells of a place
     // with no EVT whether it can be of today's.
     #[serde(skip)]
@@ -1086,6 +1090,15 @@ impl Unit for Dispatch {
             refill::check(hub, rules.as_ref().ok()).await,
             Check::ok("nightly", "switched off"),
         ];
+        match Handling::new(self).group_health(hub).await {
+            Ok(Some(check)) => checks.push(check),
+            Err(_) => checks.push(Check::warn(
+                "group-conflict",
+                "cannot check landing group waits",
+                "check the pool and lander queue",
+            )),
+            Ok(None) => (),
+        }
         if rules.as_ref().is_ok_and(|r| join::unreadable(&r.flow)) {
             checks.push(Check::warn(
                 "flow",
