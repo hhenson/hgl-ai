@@ -542,7 +542,7 @@ impl Lander {
                 candidates: &mut candidates,
                 statuses: &mut statuses,
             };
-            if Box::pin(self.recheck_group(lane, r, s, group)).await? {
+            if self.recheck_group(lane, r, s, group).await? {
                 // These were planned on a tip that is gone.
                 following.clear();
                 if candidates.is_empty() {

@@ -30,7 +30,20 @@ impl Group<'_, '_> {
 impl Lander {
     /// `true`: the group is another one now, and can be empty. It is read again after each
     /// change, as judging takes its time too. Each turn takes a member away, so this ends.
-    pub(super) async fn recheck_group(
+    /// The future is made here, as a debug build would keep room for it in the deep stack
+    /// of the forming.
+    #[inline(never)]
+    pub(super) fn recheck_group<'f, 'a: 'f>(
+        &'f self,
+        lane: &'f mut Lane,
+        r: &'f Repo,
+        s: &'f Settings,
+        group: Group<'f, 'a>,
+    ) -> futures::future::LocalBoxFuture<'f, Result<bool>> {
+        Box::pin(self.recheck_all(lane, r, s, group))
+    }
+
+    async fn recheck_all(
         &self,
         lane: &mut Lane,
         r: &Repo,
