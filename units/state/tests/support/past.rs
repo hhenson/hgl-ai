@@ -12,6 +12,7 @@ use std::ops::RangeInclusive;
 /// State on a hub of its own, whose clock goes on by a minute for each event: an entry
 /// whose time came from a later write would show.
 struct Side {
+    bus: MemoryHub,
     clock: ScriptedClock,
     c: Ctx,
     hub: Arc<rejection::RejectOnce>,
@@ -23,7 +24,7 @@ fn side() -> Side {
         unit: "state".into(),
         hub: hub.clone(),
     };
-    Side { clock, c, hub }
+    Side { bus, clock, c, hub }
 }
 impl Side {
     async fn give(&self, p: &Projector, m: &Message) -> Handled {
@@ -59,38 +60,62 @@ fn index_key(place: u64) -> String {
     format!("doc.state.event.{place:020}")
 }
 
-/// Each of `parts` is the places of a part. The keys in `keep` stay in the index too.
-async fn move_events(side: &Side, parts: &[RangeInclusive<u64>], keep: &[u64]) -> Vec<Row> {
+/// Move what the index has in each of `parts`, after what `named` has, in the order that a
+/// move is to have: the parts, the mark, and then the keys. Those in `keep` stay in the
+/// index too. Gives the rows that the mark names now.
+async fn move_events(
+    side: &Side,
+    named: &[Row],
+    parts: &[RangeInclusive<u64>],
+    keep: &[u64],
+) -> Vec<Row> {
     let index = side.index().await;
-    let mut rows = Vec::new();
+    let mut rows = named.to_vec();
     let mut gone = Vec::new();
     for places in parts {
         let mut entries = Vec::new();
         for place in index.iter().filter(|place| places.contains(place)) {
             let doc = side.doc(&index_key(*place)).await.unwrap();
-            entries.extend(Moved::of(&doc).unwrap());
-            gone.push((*place, doc));
+            // None: a pending one stays.
+            if let Some(entry) = Moved::of(&doc).unwrap() {
+                entries.push(entry);
+                gone.push((*place, doc));
+            }
         }
-        rows.push(store(side, &entries, rows.len()).await);
+        rows.push(store(side, &entries).await);
     }
-    name(side, &rows).await;
+    let old = side.doc(past::MARK).await;
+    let alone = old.map(|doc| doc.value["alone"].clone());
+    let mut alone: Vec<u64> = alone
+        .and_then(|places| serde_json::from_value(places).ok())
+        .unwrap_or_default();
+    let moved = |place: &u64| gone.iter().any(|(at, _)| at == place);
+    let through = rows.last().unwrap().last;
+    let first = gone[0].0;
+    alone.retain(|place| !moved(place));
+    alone.extend(
+        index
+            .iter()
+            .filter(|&place| (first..=through).contains(place) && !moved(place)),
+    );
+    alone.sort_unstable();
+    alone.dedup();
+    name(side, &rows, alone).await;
     for (_, doc) in gone.iter().filter(|(place, _)| !keep.contains(place)) {
-        side.c
-            .hub
-            .doc_delete(&doc.name, doc.revision)
-            .await
-            .unwrap();
+        let hub = &side.c.hub;
+        hub.doc_delete(&doc.name, doc.revision).await.unwrap();
     }
     side.hub.take_reads();
     rows
 }
-async fn store(side: &Side, entries: &[Moved], n: usize) -> Row {
-    let (doc, row) = past::part(&format!("{n}.1"), entries).unwrap();
+/// It is named after its first place.
+async fn store(side: &Side, entries: &[Moved]) -> Row {
+    let (doc, row) = past::part(&format!("{}.1", entries[0].place), entries).unwrap();
     side.c.hub.doc_create(&row.key(), doc).await.unwrap();
     row
 }
-async fn name(side: &Side, rows: &[Row]) {
-    let mark = past::mark(rows).unwrap();
+async fn name(side: &Side, rows: &[Row], alone: Vec<u64>) {
+    let mark = past::mark(rows.to_vec(), alone).unwrap();
     match side.doc(past::MARK).await {
         Some(old) => side.c.hub.doc_update(past::MARK, mark, old.revision).await,
         None => side.c.hub.doc_create(past::MARK, mark).await,
@@ -138,7 +163,7 @@ async fn a_history_gives_the_same_from_the_index_and_from_parts() {
         // Entry 40 is the picture's last, inside the second part.
         let parts = [at(0)..=at(24), at(25)..=at(44), at(45)..=at(54)];
         let keep = [at(3), at(30), at(42), at(50)];
-        move_events(&moved, &parts, if stays { &keep } else { &[] }).await;
+        move_events(&moved, &[], &parts, if stays { &keep } else { &[] }).await;
         let left = moved.index().await;
         assert_eq!(left.len(), if stays { 9 } else { 5 });
         let next = msg(issue(9_001), last + 1);
@@ -149,7 +174,7 @@ async fn a_history_gives_the_same_from_the_index_and_from_parts() {
         }
         let case = format!("{picture_at:?} {stays}");
         let opened = moved.opened();
-        let wanted = ["0.1", "1.1", "2.1"].map(|n| format!("doc.state.past.{n}"));
+        let wanted = [0, 25, 45].map(|n| format!("doc.state.past.{}.1", at(n)));
         let from = if picture_at.is_some() { 1 } else { 0 };
         assert_eq!(opened, wanted[from..], "{case}");
         assert_eq!(picture(&index.c).await, picture(&moved.c).await, "{case}");
@@ -229,7 +254,7 @@ async fn a_skip_an_unskip_a_late_link_and_a_delivery_again_of_moved_events() {
                 }
                 programs.push(p);
             }
-            move_events(&moved, &[1..=2, 3..=5], &[]).await;
+            move_events(&moved, &[], &[1..=2, 3..=5], &[]).await;
             for (n, (v, seq)) in after.iter().enumerate() {
                 for (side, p) in [&index, &moved].into_iter().zip(&mut programs) {
                     if restarts {
@@ -280,8 +305,11 @@ async fn an_event_that_was_given_again_moves_with_that() {
             assert_eq!(side.give(&p, &msg(v.clone(), *seq)).await, Handled::Done);
         }
     }
-    let rows = move_events(&moved, &[1..=1, 2..=3], &[]).await;
-    assert_eq!((&rows[0].retried, &rows[1].skips), (&vec![1], &vec![3]));
+    let rows = move_events(&moved, &[], &[1..=1, 2..=3], &[]).await;
+    assert_eq!(
+        (&rows[0].retried, &rows[1].skips),
+        (&vec![(1, 3)], &vec![3])
+    );
     for (v, seq) in [(issue(14), 5), (skip_of(1, "unskip"), 6), (issue(15), 7)] {
         for side in [&index, &moved] {
             let p = Projector::saving_every(1);
@@ -302,7 +330,7 @@ async fn a_place_taken_by_another_event_is_refused_after_a_move_too() {
     for seq in 1..=3 {
         side.give(&p, &msg(issue(10 + seq), seq)).await;
     }
-    move_events(&side, &[1..=1, 2..=2], &[]).await;
+    move_events(&side, &[], &[1..=1, 2..=2], &[]).await;
     let other = side.give(&p, &msg(issue(99), 1)).await;
     let Handled::Stuck(why) = other else {
         panic!("{other:?}")
@@ -319,7 +347,7 @@ async fn a_part_that_is_missing_or_changed_fails_only_the_reads_that_need_it() {
         for seq in 1..=6 {
             side.give(&p, &msg(issue(10 + seq), seq)).await;
         }
-        let rows = move_events(&side, &[1..=2, 3..=5], &[]).await;
+        let rows = move_events(&side, &[], &[1..=2, 3..=5], &[]).await;
         let key = rows[0].key();
         let doc = side.doc(&key).await.unwrap();
         let mut value = doc.value.clone();
@@ -387,7 +415,8 @@ async fn a_version_that_does_not_know_the_mark_cannot_take_it_for_a_place() {
     }
 }
 
-/// The requests of a start whose picture ends inside the last but one of `parts` parts.
+/// The reads and the writes of a start up to its `up`, whose picture ends inside the last but
+/// one of `parts` parts. The last entry of the index is pending, as after a stop.
 async fn requests_of_a_start(parts: u64) -> (Vec<String>, Vec<String>) {
     let side = side();
     let tick = |seq: u64| msg(example("evt.scheduler.tick.v1", "slot"), seq);
@@ -403,7 +432,7 @@ async fn requests_of_a_start(parts: u64) -> (Vec<String>, Vec<String>) {
             message: tick(seq).to_json(),
             retried_after: None,
         };
-        rows.push(store(&side, &[moved], seq as usize).await);
+        rows.push(store(&side, &[moved]).await);
         if rows.len() == 1_000 {
             let (doc, row) = past::list(&format!("{seq}.1"), &rows).unwrap();
             side.c.hub.doc_create(&row.key(), doc).await.unwrap();
@@ -412,7 +441,7 @@ async fn requests_of_a_start(parts: u64) -> (Vec<String>, Vec<String>) {
         }
     }
     named.append(&mut rows);
-    name(&side, &named).await;
+    name(&side, &named, Vec::new()).await;
     let saving = Projector::saving_every(1);
     let silent = Projector::saving_every(1_000_000);
     for seq in first..first + 7 {
@@ -420,46 +449,196 @@ async fn requests_of_a_start(parts: u64) -> (Vec<String>, Vec<String>) {
         assert_eq!(side.give(p, &tick(seq)).await, Handled::Done);
     }
     assert_eq!(get(&side.c, HEAD).await["through"], first + 1);
-    for at in [first, first + 3] {
-        let mut entries = Vec::new();
-        for place in at..at + 3 {
-            let doc = side.doc(&index_key(place)).await.unwrap();
-            entries.extend(Moved::of(&doc).unwrap());
-            side.c
-                .hub
-                .doc_delete(&doc.name, doc.revision)
-                .await
-                .unwrap();
-        }
-        named.push(store(&side, &entries, at as usize).await);
-    }
+    let last_two = [first..=first + 2, first + 3..=first + 5];
+    move_events(&side, &named, &last_two, &[]).await;
     // One of an early part came back, as an unskip leaves it.
     let back = json!({"message":tick(5).to_json(),"at":"2026-12-31T00:00:00Z"});
     side.c.hub.doc_create(&index_key(5), back).await.unwrap();
-    name(&side, &named).await;
+    let tail = json!({"message":tick(first + 7).to_json(),"pending":true});
+    let tail_key = index_key(first + 7);
+    side.c.hub.doc_create(&tail_key, tail).await.unwrap();
+
     side.hub.take_reads();
-    let p = Projector::saving_every(1_000_000);
-    let last = first + 7;
-    assert_eq!(side.give(&p, &tick(last)).await, Handled::Done);
-    let reads = side.hub.take_reads();
-    let opened = reads.iter().filter(|r| r.starts_with("doc.state.past"));
-    (opened.cloned().collect(), reads)
+    let before = side.bus.writes().len();
+    let service = hgl_ai_state::start(side.c.hub.clone()).await.unwrap();
+    let mut reads = side.hub.take_reads();
+    let up = reads.iter().position(|r| r == "publish:evt.state.up");
+    reads.truncate(up.unwrap());
+    let writes = side.bus.writes().split_off(before);
+    // That one is the kit's.
+    let writes = writes.into_iter().map(|w| w.name);
+    let writes = writes.filter(|name| !name.starts_with("doc.state.alive."));
+    let writes = writes.collect();
+    service.stop().await.unwrap();
+    // It saved what it read, and left the last entry.
+    assert_eq!(get(&side.c, HEAD).await["through"], first + 6);
+    (reads, writes)
 }
 
 #[tokio::test]
 async fn a_start_with_a_fitting_picture_opens_two_parts_of_1_000_and_of_10_000() {
     let (few, many) = tokio::join!(requests_of_a_start(1_000), requests_of_a_start(10_000));
-    for (parts, (opened, _)) in [(1_000, &few), (10_000, &many)] {
+    for (parts, (reads, _)) in [(1_000, &few), (10_000, &many)] {
+        let opened = reads.iter().filter(|r| r.starts_with("doc.state.past"));
         let wanted = [parts - 1, parts + 2].map(|n| format!("doc.state.past.{n}.1"));
-        assert_eq!(*opened, wanted);
+        assert_eq!(opened.cloned().collect::<Vec<_>>(), wanted);
     }
-    let count = |reads: &[String]| reads.len();
+    let count = |(reads, writes): &(Vec<String>, Vec<String>)| (reads.len(), writes.len());
     println!(
-        "requests of a start: {} and {}",
-        count(&few.1),
-        count(&many.1)
+        "reads and writes of a start: {:?}, {:?}",
+        count(&few),
+        count(&many)
     );
-    assert_eq!(count(&few.1), count(&many.1));
+    assert_eq!(count(&few), count(&many));
+}
+
+/// An index that has the same events as `side`, and never moved one.
+async fn unmoved(events: &[(Value, u64)]) -> Side {
+    let side = side();
+    for (v, seq) in events {
+        let p = Projector::saving_every(1);
+        assert_eq!(side.give(&p, &msg(v.clone(), *seq)).await, Handled::Done);
+    }
+    side
+}
+
+fn issues(places: RangeInclusive<u64>) -> Vec<(Value, u64)> {
+    places.map(|seq| (issue(10 + seq), seq)).collect()
+}
+
+#[tokio::test]
+async fn an_instance_that_lost_the_writer_makes_no_entry_of_a_moved_event() {
+    // The removal of the key that it made is cut off, or not.
+    for cut in [false, true] {
+        let events = issues(1..=7);
+        let index = unmoved(&events).await;
+        let side = side();
+        let stale = Projector::saving_every(1);
+        for (v, seq) in &events[..3] {
+            side.give(&stale, &msg(v.clone(), *seq)).await;
+        }
+        let writer = Projector::saving_every(1);
+        for (v, seq) in &events[3..] {
+            side.give(&writer, &msg(v.clone(), *seq)).await;
+        }
+        let good = picture(&side.c).await;
+        move_events(&side, &[], &[1..=2, 3..=6], &[]).await;
+        // It knows of no event after the third.
+        let again = msg(events[4].0.clone(), 5);
+        if cut {
+            side.bus.cut(&index_key(5), 1);
+            let handled = side.give(&stale, &again).await;
+            assert!(matches!(handled, Handled::Stuck(_)), "{handled:?}");
+            assert_eq!(side.index_value(5).await["pending"], true);
+            // No read takes the key that is left for the event.
+            let other = Projector::saving_as("another", 1);
+            let round = other.read_beside(side.c.hub.as_ref()).await.unwrap();
+            assert_eq!((round.added, round.waits), (7, None));
+            let start = hgl_ai_state::start(side.c.hub.clone()).await.unwrap();
+            start.stop().await.unwrap();
+            assert_eq!(task_rows(&side).await, task_rows(&index).await);
+        }
+        assert_eq!(side.give(&stale, &again).await, Handled::Done);
+        assert_eq!(side.index().await, [7], "{cut}");
+        if !cut {
+            assert_eq!(picture(&side.c).await, good);
+        }
+        assert_eq!(task_rows(&side).await, task_rows(&index).await);
+        let mark = side.doc(past::MARK).await.unwrap().value;
+        assert!(mark["alone"].is_null(), "{mark}");
+    }
+}
+/// What the issues give: the `up` of a start changes other documents.
+async fn task_rows(side: &Side) -> BTreeMap<String, Value> {
+    let mut all = picture(&side.c).await;
+    all.retain(|key, _| !key.starts_with("doc.state.unit.") && !key.starts_with("doc.state.host."));
+    all
+}
+
+#[tokio::test]
+async fn an_event_that_moves_just_before_its_key_is_made_again_is_known() {
+    let side = side();
+    let p = Projector::saving_every(1);
+    for (v, seq) in issues(1..=6) {
+        side.give(&p, &msg(v, seq)).await;
+    }
+    let good = picture(&side.c).await;
+    // A program that has no picture looks for the event, and then makes the key.
+    let making = side.bus.gate(&format!("create:{}", index_key(2)));
+    let fresh = Projector::saving_every(1);
+    let again = msg(issue(12), 2);
+    let (handled, ()) = tokio::join!(side.give(&fresh, &again), async {
+        making.reached().await;
+        move_events(&side, &[], &[1..=2, 3..=4], &[]).await;
+        making.open();
+    });
+    assert_eq!(handled, Handled::Done);
+    assert_eq!(side.index().await, [5, 6]);
+    assert_eq!(picture(&side.c).await, good);
+}
+
+#[tokio::test]
+async fn a_late_event_that_moved_is_missed_by_no_picture_from_before() {
+    let mut events = issues(1..=2);
+    events.extend(issues(4..=6));
+    let side = side();
+    let first = Projector::saving_every(1);
+    for (v, seq) in &events {
+        side.give(&first, &msg(v.clone(), *seq)).await;
+    }
+    move_events(&side, &[], std::slice::from_ref(&(1..=1)), &[]).await;
+    // Another fold writes: the third comes late, and moves with those around it. The
+    // second is there twice.
+    let other = Projector::saving_as("another", 1);
+    for (v, seq) in issues(3..=3).into_iter().chain(issues(7..=7)) {
+        assert_eq!(side.give(&other, &msg(v, seq)).await, Handled::Done);
+    }
+    let first_row = side.doc(past::MARK).await.unwrap().value["rows"].clone();
+    let named: Vec<Row> = serde_json::from_value(first_row).unwrap();
+    move_events(&side, &named, &[2..=3, 4..=5], &[2]).await;
+    assert_eq!(get(&side.c, HEAD).await["entries"], 5);
+    let next = Projector::saving_every(1);
+    assert_eq!(side.give(&next, &msg(issue(18), 8)).await, Handled::Done);
+    let head = get(&side.c, HEAD).await;
+    assert_eq!((&head["through"], &head["entries"]), (&json!(8), &json!(8)));
+    let index = unmoved(&issues(1..=8)).await;
+    let keys = |all: BTreeMap<String, Value>| all.into_keys().collect::<Vec<_>>();
+    assert_eq!(keys(picture(&side.c).await), keys(picture(&index.c).await));
+}
+
+#[tokio::test]
+async fn a_second_skip_of_a_moved_event_does_not_need_its_part_at_a_start() {
+    let side = side();
+    let record = |mut v: Value, id: &str| {
+        v["body"]["request"] = json!(id);
+        v
+    };
+    for (v, seq) in [
+        (issue(11), 1),
+        (issue(12), 2),
+        (skip_of(1, "skip"), 3),
+        (issue(11), 1),
+        (skip_of(1, "unskip"), 4),
+        (record(skip_of(1, "skip"), "second"), 5),
+        (issue(13), 6),
+    ] {
+        let p = Projector::saving_every(1);
+        assert_eq!(side.give(&p, &msg(v, seq)).await, Handled::Done, "{seq}");
+    }
+    let rows = move_events(&side, &[], &[1..=2, 3..=4], &[]).await;
+    assert_eq!(rows[0].retried, [(1, 3)]);
+    for row in &rows {
+        let doc = side.doc(&row.key()).await.unwrap();
+        side.c
+            .hub
+            .doc_delete(&doc.name, doc.revision)
+            .await
+            .unwrap();
+    }
+    side.hub.take_reads();
+    let p = Projector::saving_every(1);
+    assert_eq!(side.give(&p, &msg(issue(14), 7)).await, Handled::Done);
+    assert!(side.opened().is_empty());
 }
 
 #[tokio::test]
@@ -469,7 +648,7 @@ async fn a_part_read_beside_the_writer_takes_one_turn() {
     for seq in 1..=8 {
         side.give(&writer, &msg(issue(10 + seq), seq)).await;
     }
-    move_events(&side, &[1..=3, 4..=6], &[]).await;
+    move_events(&side, &[], &[1..=3, 4..=6], &[]).await;
     let reads = BesideReads::new(2).unwrap();
     let reader = Projector::configured(Shown::default(), reads);
     let mut reading = Box::pin(reader.read_beside(side.c.hub.as_ref()));
@@ -497,19 +676,13 @@ async fn events_that_move_while_they_are_listed_or_read_are_read_from_the_part()
         ("keys:doc.state.event.", 2),
         ("get:doc.state.event.00000000000000000001", 1),
     ] {
-        let (bus, clock) = MemoryHub::scripted();
-        let hub = rejection::RejectOnce::new(Arc::new(bus.connect("state")));
-        let c = Ctx {
-            unit: "state".into(),
-            hub: hub.clone(),
-        };
-        let side = Side { clock, c, hub };
+        let side = side();
         let p = Projector::saving_every(1);
         for seq in 1..=100 {
             side.give(&p, &msg(issue(10 + seq), seq)).await;
         }
         let good = picture(&side.c).await;
-        let gate = bus.gate(point);
+        let gate = side.bus.gate(point);
         let all = Projector::saving_as("another", 1);
         let ((), ()) = tokio::join!(
             async {
@@ -520,7 +693,7 @@ async fn events_that_move_while_they_are_listed_or_read_are_read_from_the_part()
             },
             async {
                 gate.reached().await;
-                move_events(&side, &[1..=40, 41..=95], &[]).await;
+                move_events(&side, &[], &[1..=40, 41..=95], &[]).await;
                 gate.open();
             }
         );

@@ -25,12 +25,12 @@ of `old-events.md`. Its measurements of the hub stay valid, and Git has them.
 | Full read | 200 to 360 events a second before hgl-ai#8087, over an hour (M); with it up to ten times that, about 10 minutes (E) |
 | Archive | 5 to 10 GB a year in 10,000 to 20,000 parts (E: compressed to a quarter or less, text form included) |
 | Event keys after the move | 50,000, and about 1,000 parts for the history of today (E) |
-| Requests of a start with a fitting picture, memory hub | 18 with 1,000 parts and 18 with 10,000. 2 of them open a part (M) |
+| A start from its first request to its `up`, with a picture that ends inside the last but one part and a pending last event, memory hub | 35 reads and 6 writes, with 1,000 parts as with 10,000. 2 of the reads open a part, none a directory (M) |
 
 ### Compression
 
 Each part names its encoding. It is **zstd at level 19**, in base64. Measured with
-`cargo run --release --example measure_parts FILE`, on a busy machine:
+`cargo run --release --example measure_parts`, on a busy machine:
 
 | Encoding | Stored, base64 included | Written, for a part | Read, without the JSON |
 | --- | --- | --- | --- |
@@ -42,7 +42,8 @@ Each part names its encoding. It is **zstd at level 19**, in base64. Measured wi
 IDs and heads, 1,500 a part. They repeat far more than real ones, so the shares are too good, and
 the estimate of a quarter above stands. What they show is the order of the two encodings, and that
 both are far above the 50 MB a second that is asked for. **Open:** the same program on real events,
-before the first move. FILE has one value of `doc.state.event.<place>` a line.
+before the first move: `measure_parts hub:HOST_FILE` on a host that has state's `[state.hub]`. It
+reads ten runs of events from the hub and writes nothing.
 
 ## Rule for every bucket
 
@@ -87,17 +88,20 @@ right and no purge by state.
 
 **Part.** `doc.state.past.<mark>.<writer>`: `v`, `encoding` and `data`. The data is an entry a line,
 in the order of their places, each with its `place`, its `revision` in the index, `at` (the hub's
-time), the whole `message` and `retried_after`. At most 500 KB as stored. Created once, never
-written again. `<mark>` and `<writer>` are the revisions of the mark read before and of the writer's
-claim, so two writers never share a name.
+time), the whole `message` and `retried_after`. At most 500 KB as stored, which `past::part` checks:
+an event that is larger alone stays in the index. Created once, never written again. `<mark>` and
+`<writer>` are the revisions of the mark read before and of the writer's claim, so two writers never
+share a name.
 
 **Mark.** `doc.state.event.moved`: `v`, `through` (the last place moved), and `rows`, one for each
 part: `name`, `first` and `last` place, number of `entries`, `digest` of the data, the places of the
-`skip` and `unskip` records in it (`skips`), and those of the entries that an `unskip` gave again
-(`retried`). With the last, a start whose picture leaves out a skipped event that has moved need not
-open its part. At 1,000 rows they go into a directory, `doc.state.past-list.<mark>.<writer>`, and the
-mark keeps one row for that, with the sums of its rows and their number as `parts`. Beside the events
-on purpose: a version that does not know the mark fails at its start and folds nothing wrong.
+`skip` and `unskip` records in it (`skips`), and the entries that an `unskip` gave again, each with
+its `retried_after` (`retried`). With the last, a start whose picture leaves out a skipped event that
+has moved need not open its part. At 1,000 rows they go into a directory,
+`doc.state.past-list.<mark>.<writer>`, and the mark keeps one row for that, with the sums of its rows
+and their number as `parts`. The mark also has `alone`: the places up to `through` that only the index
+has, such as a pending entry, or an event that came late. It is beside the events on purpose: a
+version that does not know the mark fails at its start and folds nothing wrong.
 
 **Move,** by the writer, between events, whenever the index has more than 50,000 and one part:
 create the part, read it back, write the mark at the revision read before, then delete each
@@ -105,6 +109,18 @@ entry at the revision that the part was made from. A delete that is refused leav
 the index is right over the part. A break at any step loses nothing: what the mark does not name
 does not count, and what it names is complete. A start goes on with open deletes.
 Pending entries and the newest 50,000 never move. An event of a moved place that comes again is known.
+For `alone` the move has two duties. The mark that names a part has each key among its places that
+does not move. And before the next part, a key there that neither the part nor `alone` has is added:
+it was written between the listing and the mark.
+
+**A late event,** at a place up to `through` that no part has: `alone` gets the place first, and then
+the index its key. So a listed key that is not in `alone` is a second copy.
+
+**A delivery again** looks for the event in the parts where it is not after the picture in memory, or
+there is none. Only the writer moves events. So an instance that finds, once it has made a key, that
+it is not the writer looks again, and removes the key if the event has moved. If it is cut short
+there, the key stays pending. A pending entry does not count over a part, as only finished ones
+move, and the next delivery removes it.
 
 **Read.** List the index, then read the mark, then take each place from the index or else from its
 part. The mark is read also where the listing does not show it: the first move can come between. A
@@ -114,10 +130,8 @@ another digest fails the read and is named.
 **A start with a fitting picture** counts the places that it covers:
 - a part before the picture's end counts by its row. Only the one that the end is in is opened, and
   those after it;
-- an index key outside every part's places counts as one;
-- an index key among the places of an earlier part is a second copy, or an entry that only the index
-  has, such as one that came late. The picture has the place of each event, so what it has there
-  beyond the row's number is in the index alone. Where that does not add up, the part is opened.
+- an index key outside every part's places counts as one, and so does one in `alone`;
+- any other is a second copy, and counts by its part's row.
 
 **`unskip` of a moved event** writes its entry into the index again, and the index counts from then on.
 

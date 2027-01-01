@@ -133,10 +133,7 @@ async fn add(
     reading: &Reading,
 ) -> Result<Result<Picture, String>> {
     let past = past::History::list(hub, reading).await?;
-    let fits = past
-        .fits(picture.through, picture.entries, Some(&picture))
-        .await?;
-    if fits != Some(true) {
+    if past.count(picture.through).await? != picture.entries {
         return Ok(Err(
             "the index has another event before the end of the picture".into(),
         ));

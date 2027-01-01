@@ -163,8 +163,13 @@ async fn result(hub: &dyn Hub, id: &str, last: u64) -> Result<Found> {
 /// False: the index has another entry at that place.
 pub(super) async fn index(hub: &dyn Hub, at: &str, msg: &Message) -> Result<bool> {
     let entry = json!({"message":msg.to_json(),"at":at});
-    match hub.doc_create(&entry_key(msg.place.seq), entry).await {
+    let (reading, place) = (Reading::default(), msg.place.seq);
+    let archive = past::Archive::new(hub, &reading);
+    archive.stays(place).await?;
+    match hub.doc_create(&entry_key(place), entry).await {
         Ok(_) => {
+            // Events can have moved past it in between.
+            archive.stays(place).await?;
             tracing::warn!(event = %late::named(msg), "takes a result that was refused before");
             Ok(true)
         }

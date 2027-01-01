@@ -198,10 +198,8 @@ pub(super) async fn resume(
     }
     let past = past::History::list(hub, reading).await?;
     // Another writer can have added an earlier entry since.
-    let another = "the index has another event before the end of the saved picture";
-    let fits = past.fits(head.through, head.entries, None).await?;
-    if fits == Some(false) {
-        return no(another);
+    if past.count(head.through).await? != head.entries {
+        return no("the index has another event before the end of the saved picture");
     }
     // After a late event some written parts can be obsolete, which only the
     // whole read finds.
@@ -211,14 +209,6 @@ pub(super) async fn resume(
     let Some(mut picture) = load(hub, &head, reading).await? else {
         return no("the saved picture cannot be read");
     };
-    if fits.is_none()
-        && past
-            .fits(head.through, head.entries, Some(&picture))
-            .await?
-            != Some(true)
-    {
-        return no(another);
-    }
     if given_again(hub, &picture, reading).await?.is_some() {
         return no("an unskip gave an event again that the saved picture leaves out");
     }

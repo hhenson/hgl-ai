@@ -3,7 +3,8 @@
 //! a move writes, so that the format has one place.
 //!
 //! The mark alone says which parts count. Where the index and a part both have a place, the
-//! index counts.
+//! index counts, unless its entry is pending: only a finished entry moves, so that one is of
+//! a delivery again that was cut short.
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures::{StreamExt, stream};
@@ -21,6 +22,8 @@ const VERSION: u64 = 1;
 const ENCODING: &str = "zstd";
 /// A part is written once, and the level hardly changes how fast it is read.
 const LEVEL: i32 = 19;
+/// The most that the document of a part has, as JSON.
+pub const PART_BYTES: usize = 500 * 1024;
 
 /// An entry of the index as a part keeps it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -70,10 +73,10 @@ pub struct Row {
     /// The places of the records of a `skip` and an `unskip`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skips: Vec<u64>,
-    /// The places of the entries that an `unskip` gave again. A start asks for them by the
-    /// places that its picture leaves out.
+    /// The entries that an `unskip` gave again: the place of each, and its `retried_after`.
+    /// A start asks for them by the places that its picture leaves out.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub retried: Vec<u64>,
+    pub retried: Vec<(u64, u64)>,
     /// Of a directory: how many parts it names.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parts: Option<u64>,
@@ -96,7 +99,6 @@ impl Row {
     }
     fn of_part(name: &str, digest: String, entries: &[Entry]) -> Option<Self> {
         let place = |e: &Entry| e.msg.place.seq;
-        let places = |of: fn(&Entry) -> bool| entries.iter().filter(move |e| of(e)).map(place);
         let rising = entries.is_sorted_by(|a, b| place(a) < place(b));
         rising.then_some(())?;
         Some(Self {
@@ -105,8 +107,15 @@ impl Row {
             last: entries.last().map(place)?,
             entries: entries.len() as u64,
             digest,
-            skips: places(|e| disposition(&e.msg).is_some()).collect(),
-            retried: places(|e| e.retried.is_some()).collect(),
+            skips: entries
+                .iter()
+                .filter(|e| disposition(&e.msg).is_some())
+                .map(place)
+                .collect(),
+            retried: entries
+                .iter()
+                .filter_map(|e| Some((place(e), e.retried?)))
+                .collect(),
             parts: None,
         })
     }
@@ -146,12 +155,19 @@ pub fn lines(entries: &[Moved]) -> Result<String> {
     }
     Ok(text)
 }
-/// The document of a part, and its row.
+/// The document of a part, and its row. An error where it is larger than [`PART_BYTES`].
 pub fn part(name: &str, entries: &[Moved]) -> Result<(Value, Row)> {
     let data = STANDARD.encode(zstd::bulk::compress(lines(entries)?.as_bytes(), LEVEL)?);
     let read: Result<Vec<_>> = entries.iter().cloned().map(Moved::entry).collect();
     let row = Row::of_part(name, digest(&data), &read?).context("no entries in order")?;
-    Ok((json!({"v":VERSION,"encoding":ENCODING,"data":data}), row))
+    let doc = json!({"v":VERSION,"encoding":ENCODING,"data":data});
+    let bytes = serde_json::to_vec(&doc)?.len();
+    ensure!(
+        bytes <= PART_BYTES,
+        "a part of {} events has {bytes} bytes, and at most {PART_BYTES} are allowed",
+        entries.len()
+    );
+    Ok((doc, row))
 }
 /// The document of a directory, and the row that stands for those of its parts.
 pub fn list(name: &str, rows: &[Row]) -> Result<(Value, Row)> {
@@ -159,11 +175,47 @@ pub fn list(name: &str, rows: &[Row]) -> Result<(Value, Row)> {
     let row = Row::of_list(name, digest(&text), rows).context("no parts in order")?;
     Ok((json!({"v":VERSION,"rows":text}), row))
 }
-/// The mark that names `rows`.
-pub fn mark(rows: &[Row]) -> Result<Value> {
-    ensure!(are_sound(rows), "no parts in order");
+/// The mark that names `rows`. `alone` has the places up to the last of them that only the
+/// index has.
+pub fn mark(rows: Vec<Row>, alone: Vec<u64>) -> Result<Value> {
     let through = rows.last().context("no parts")?.last;
-    Ok(json!({"v":VERSION,"through":through,"rows":rows}))
+    let mark = Mark {
+        v: VERSION,
+        through,
+        rows,
+        alone,
+    };
+    ensure!(mark.is_sound(), "no parts or places in order");
+    Ok(serde_json::to_value(mark)?)
+}
+
+#[derive(Serialize, Deserialize)]
+struct Mark {
+    v: u64,
+    /// The last place that moved.
+    through: u64,
+    rows: Vec<Row>,
+    /// Such a place is here before its key is written, so a key that is not is of an event
+    /// that a part has too. It takes no part, and no picture, to tell them apart.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    alone: Vec<u64>,
+}
+impl Mark {
+    fn is_sound(&self) -> bool {
+        are_sound(&self.rows)
+            && self.rows.last().is_some_and(|row| row.last == self.through)
+            && self.alone.is_sorted_by(|a, b| a < b)
+            && self.alone.last().is_none_or(|&place| place <= self.through)
+    }
+    fn read(doc: Doc) -> Result<Self> {
+        ensure!(
+            doc.value["v"] == VERSION,
+            "{MARK} is of a version that this build does not read"
+        );
+        let mark = serde_json::from_value::<Self>(doc.value).ok();
+        let sound = mark.filter(Self::is_sound);
+        sound.with_context(|| format!("{MARK} cannot be read"))
+    }
 }
 
 fn unpack(row: &Row, doc: &Value) -> Result<Vec<Entry>> {
@@ -230,27 +282,8 @@ impl<'a> Archive<'a> {
             held: Mutex::default(),
         }
     }
-    /// What the mark names now.
-    async fn rows(&self) -> Result<Vec<Row>> {
-        #[derive(Deserialize)]
-        struct Mark {
-            through: u64,
-            rows: Vec<Row>,
-        }
-        let Some(doc) = self.hub.doc_get(MARK).await? else {
-            return Ok(Vec::new());
-        };
-        ensure!(
-            doc.value["v"] == VERSION,
-            "{MARK} is of a version that this build does not read"
-        );
-        let mark = serde_json::from_value::<Mark>(doc.value).ok();
-        let sound = mark.filter(|mark| {
-            are_sound(&mark.rows) && mark.rows.last().is_some_and(|row| row.last == mark.through)
-        });
-        Ok(sound
-            .with_context(|| format!("{MARK} cannot be read"))?
-            .rows)
+    async fn mark(&self) -> Result<Option<Mark>> {
+        self.hub.doc_get(MARK).await?.map(Mark::read).transpose()
     }
     async fn document(&self, row: &Row) -> Result<Value> {
         let doc = self.hub.doc_get(&row.key()).await?;
@@ -283,8 +316,10 @@ impl<'a> Archive<'a> {
         {
             return Ok(Some(entry.clone()));
         }
-        let rows = self.rows().await?;
-        let Some(mut row) = row_at(&rows, place) else {
+        let Some(mark) = self.mark().await? else {
+            return Ok(None);
+        };
+        let Some(mut row) = row_at(&mark.rows, place) else {
             return Ok(None);
         };
         let list;
@@ -298,36 +333,75 @@ impl<'a> Archive<'a> {
         let part = self.part(&mut held, row).await?;
         Ok(entry_in(&part, place).cloned())
     }
-    /// As [`Self::find`], for an event that comes again: none also where the index has it.
-    pub async fn moved(&self, place: u64) -> Result<Option<Entry>> {
-        if row_at(&self.rows().await?, place).is_none()
-            || self.hub.doc_get(&entry_key(place)).await?.is_some()
+    /// What a part has of an event that is delivered again. None: the index has it, or is to
+    /// have it alone, which the mark then says before the key is written.
+    ///
+    /// Only the writer moves events, so this holds for as long as its caller is that. One
+    /// that is not, or does not know, asks again once its key is there. A pending key of an
+    /// event that has moved goes here.
+    pub async fn known(&self, place: u64) -> Result<Option<Entry>> {
+        if self.mark().await?.is_none_or(|mark| place > mark.through) {
+            return Ok(None);
+        }
+        let index = self.hub.doc_get(&entry_key(place)).await?;
+        if index
+            .as_ref()
+            .is_some_and(|doc| doc.value["pending"] != true)
         {
             return Ok(None);
         }
-        self.find(place).await
+        let Some(entry) = self.find(place).await? else {
+            self.stays(place).await?;
+            return Ok(None);
+        };
+        if let Some(doc) = index {
+            self.hub.doc_delete(&doc.name, doc.revision).await?;
+        }
+        Ok(Some(entry))
     }
-    /// After which skip an unskip gave the event at `place` again. A part is opened only
-    /// where its row says that it did.
+    /// Have the mark say that only the index has `place`, if it is among those that moved.
+    pub async fn stays(&self, place: u64) -> Result<()> {
+        loop {
+            let Some(doc) = self.hub.doc_get(MARK).await? else {
+                return Ok(());
+            };
+            let revision = doc.revision;
+            let mut mark = Mark::read(doc)?;
+            let Err(at) = mark.alone.binary_search(&place) else {
+                return Ok(());
+            };
+            if place > mark.through {
+                return Ok(());
+            }
+            mark.alone.insert(at, place);
+            let value = serde_json::to_value(mark)?;
+            match self.hub.doc_update(MARK, value, revision).await {
+                Err(HubError::Conflict { .. }) => {}
+                written => return Ok(written.map(drop)?),
+            }
+        }
+    }
+    /// After which skip an unskip gave the event at `place` again. The row tells it of one
+    /// that has moved.
     pub async fn retried(&self, place: u64) -> Result<Option<u64>> {
         self.reading.turn(self.hub.clock().as_ref()).await;
-        if let Some(entry) = Entry::indexed(self.hub, place).await? {
+        let index = Entry::indexed(self.hub, place).await?;
+        if let Some(entry) = index.as_ref().filter(|entry| !entry.pending) {
             return Ok(entry.retried);
         }
-        let rows = self.rows().await?;
-        let row = row_at(&rows, place).with_context(|| missing(place))?;
-        if !row.retried.contains(&place) {
-            return Ok(None);
-        }
-        let entry = self.find(place).await?;
-        Ok(entry.with_context(|| missing(place))?.retried)
+        let mark = self.mark().await?;
+        let row = mark.as_ref().and_then(|mark| row_at(&mark.rows, place));
+        ensure!(index.is_some() || row.is_some(), missing(place));
+        let retried = row.and_then(|row| row.retried.iter().find(|(at, _)| *at == place));
+        Ok(retried.map(|(_, skip)| *skip))
     }
     async fn entry(&self, place: u64) -> Result<Entry> {
-        if let Some(entry) = Entry::indexed(self.hub, place).await? {
-            return Ok(entry);
+        let index = Entry::indexed(self.hub, place).await?;
+        if let Some(entry) = index.as_ref().filter(|entry| !entry.pending) {
+            return Ok(entry.clone());
         }
-        let entry = self.find(place).await?;
-        entry.with_context(|| missing(place))
+        let moved = self.find(place).await?;
+        moved.or(index).with_context(|| missing(place))
     }
 }
 fn missing(place: u64) -> String {
@@ -346,6 +420,8 @@ pub(super) struct History<'a> {
     /// In order.
     index: Vec<u64>,
     rows: Vec<Row>,
+    /// `Mark::alone`.
+    alone: Vec<u64>,
 }
 
 enum Ask {
@@ -384,11 +460,13 @@ impl<'a> History<'a> {
         }
         index.sort_unstable();
         let archive = Archive::new(hub, reading);
-        let rows = archive.rows().await?;
+        let mark = archive.mark().await?;
+        let (rows, alone) = mark.map_or_else(Default::default, |mark| (mark.rows, mark.alone));
         Ok(Self {
             archive,
             index,
             rows,
+            alone,
         })
     }
     /// The events at `places`, in order, which the history is known to have.
@@ -397,6 +475,7 @@ impl<'a> History<'a> {
             archive: Archive::new(hub, reading),
             index: places,
             rows: Vec::new(),
+            alone: Vec::new(),
         }
     }
     pub fn last(&self) -> Option<u64> {
@@ -417,88 +496,30 @@ impl<'a> History<'a> {
         Ok(rows)
     }
 
-    /// Whether there are `entries` places up to `through`, each counted once. The rows tell
-    /// it, and only the part in which `through` lies is opened. None: the index still has
-    /// keys among the places of earlier parts, and it takes the picture to tell.
-    pub async fn fits(
-        &self,
-        through: u64,
-        entries: u64,
-        picture: Option<&Picture>,
-    ) -> Result<Option<bool>> {
-        let (mut keys, _) = cut(&self.index, through + 1);
-        let mut count = 0;
-        let mut both = Vec::new();
+    /// How many of `keys` no part has.
+    fn alone(&self, keys: &[u64]) -> usize {
+        let alone = |key: &&u64| {
+            row_at(&self.rows, **key).is_none() || self.alone.binary_search(key).is_ok()
+        };
+        keys.iter().filter(alone).count()
+    }
+    /// How many places there are up to `through`, each counted once. The mark tells it, and
+    /// only the part in which `through` lies is opened.
+    pub async fn count(&self, through: u64) -> Result<u64> {
+        let mut count = self.alone(cut(&self.index, through + 1).0) as u64;
         for row in self
             .rows(|row| row.has(through) && row.last > through)
             .await?
         {
-            if row.first > through {
-                break;
-            }
-            let (before, rest) = cut(keys, row.first);
-            let (inside, rest) = cut(rest, row.last + 1);
-            keys = rest;
-            count += before.len() as u64;
-            if row.last > through {
+            if row.last <= through {
+                count += row.entries;
+            } else if row.has(through) {
                 let mut held = self.archive.held.lock().await;
                 let part = self.archive.part(&mut held, &row).await?;
                 count += part.partition_point(|e| e.msg.place.seq <= through) as u64;
-                let alone = |&&key: &&u64| entry_in(&part, key).is_none();
-                count += inside.iter().filter(alone).count() as u64;
-            } else {
-                count += row.entries;
-                if !inside.is_empty() {
-                    both.push((row, inside));
-                }
             }
         }
-        count += keys.len() as u64;
-        if both.is_empty() {
-            return Ok(Some(count == entries));
-        }
-        let Some(picture) = picture else {
-            return Ok(None);
-        };
-        // The picture has the place of each event, so those that it has beyond a row's
-        // number are in the index alone.
-        let mut places: Vec<_> = picture.ids.values().copied().collect();
-        places.sort_unstable();
-        let alone = |(row, inside): &(Row, &[u64])| {
-            let (known, _) = cut(cut(&places, row.first).1, row.last + 1);
-            let more = (known.len() as u64).checked_sub(row.entries)?;
-            let all = inside.iter().all(|key| known.binary_search(key).is_ok());
-            (all && more <= inside.len() as u64).then_some(more)
-        };
-        if let Some(alone) = both.iter().map(alone).sum::<Option<u64>>()
-            && count + alone == entries
-        {
-            return Ok(Some(true));
-        }
-        // An ID that came twice has one place there, and a late event has none. Then only
-        // the parts tell.
-        for (row, inside) in &both {
-            count += self.alone(row, inside).await?;
-        }
-        Ok(Some(count == entries))
-    }
-    /// How many of `keys` no part of `row` has.
-    async fn alone(&self, row: &Row, keys: &[u64]) -> Result<u64> {
-        let rows = if row.parts.is_some() {
-            unlist(row, &self.archive.document(row).await?)?
-        } else {
-            vec![row.clone()]
-        };
-        let mut alone = keys.len();
-        for row in &rows {
-            let (inside, _) = cut(cut(keys, row.first).1, row.last + 1);
-            if !inside.is_empty() {
-                let part = unpack(row, &self.archive.document(row).await?)?;
-                let both = |&&key: &&u64| entry_in(&part, key).is_some();
-                alone -= inside.iter().filter(both).count();
-            }
-        }
-        Ok(alone as u64)
+        Ok(count)
     }
 
     async fn plan(&self, span: &Range<u64>) -> Result<(Vec<Ask>, usize)> {
@@ -521,6 +542,7 @@ impl<'a> History<'a> {
                 let in_span = |e: &&Entry| span.contains(&e.msg.place.seq);
                 part.iter().filter(in_span).count()
             });
+            total += self.alone(inside);
             asks.push(Ask::Part(Box::new((row, held)), inside.len()));
             asks.extend(inside.iter().copied().map(Ask::Both));
         }
@@ -528,7 +550,8 @@ impl<'a> History<'a> {
         asks.extend(keys.iter().copied().map(Ask::Key));
         Ok((asks, total))
     }
-    /// How many entries there are in `span`. A part that is not open counts as a whole.
+    /// How many entries there are in `span`. Where it ends inside a part that is not held,
+    /// all of that part counts, so this is the most that there can be.
     pub async fn len(&self, span: Range<u64>) -> Result<usize> {
         Ok(self.plan(&span).await?.1)
     }
@@ -610,7 +633,10 @@ impl Entries<'_> {
             for _ in 0..keys {
                 match self.reads.next().await.transpose()? {
                     Some(Got::Entry(entry)) => {
-                        merged.insert(entry.msg.place.seq, *entry);
+                        let place = entry.msg.place.seq;
+                        if !(entry.pending && merged.contains_key(&place)) {
+                            merged.insert(place, *entry);
+                        }
                     }
                     Some(Got::Gone(place)) => {
                         ensure!(merged.contains_key(&place), missing(place));
@@ -666,7 +692,8 @@ mod tests {
             named.push(row);
         }
         named.extend_from_slice(&rows[2_000..]);
-        hub.doc_create(MARK, mark(&named).unwrap()).await.unwrap();
+        let value = mark(named, vec![82]).unwrap();
+        hub.doc_create(MARK, value).await.unwrap();
         for place in (10_001..=10_010).chain([41, 82]) {
             let value = json!({"message":event(place).message});
             hub.doc_create(&entry_key(place), value).await.unwrap();
@@ -693,6 +720,9 @@ mod tests {
             let read: Vec<_> = read.iter().map(|e| e.msg.place.seq).collect();
             let wanted = all.iter().copied().filter(|place| span.contains(place));
             assert_eq!(read, wanted.collect::<Vec<_>>(), "{span:?}");
+            // A part of which it has only one place counts as a whole.
+            let more = past.len(span).await.unwrap() - read.len();
+            assert!(more <= 2, "{more}");
         }
         assert_eq!(past.last(), Some(10_010));
         // One by its place, in a directory, in the mark's own rows and in none.
@@ -708,44 +738,86 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_picture_fits_where_it_covers_each_place_once() {
+    async fn each_place_counts_once_whatever_a_picture_says() {
         let (bus, _) = MemoryHub::scripted();
         let hub = bus.connect("state");
         archived(&hub).await;
+        // No part before the end is needed.
+        for n in [10, 30] {
+            let doc = hub
+                .doc_get(&format!("{PARTS}{n}.1"))
+                .await
+                .unwrap()
+                .unwrap();
+            hub.doc_delete(&doc.name, doc.revision).await.unwrap();
+        }
         let reading = Reading::default();
         let past = History::list(&hub, &reading).await.unwrap();
         let all = places();
-        let ids = |places: &[u64]| places.iter().map(|&p| (format!("event-{p}"), p)).collect();
         // The ends: between parts, inside one of a directory and of the mark, the last of a
-        // directory, and in the index.
-        for through in [2_001, 2_003, 4_001, 3_999, 9_001, 9_999, 10_005] {
-            let covered = &all[..all.partition_point(|&place| place <= through)];
-            let n = covered.len() as u64;
-            let mut picture = Picture {
-                ids: ids(covered),
-                ..Default::default()
-            };
-            // The keys among the places of earlier parts take the picture to tell.
-            assert_eq!(past.fits(through, n, None).await.unwrap(), None);
-            for (entries, fits) in [(n, true), (n - 1, false), (n + 1, false)] {
-                let told = past.fits(through, entries, Some(&picture)).await.unwrap();
-                assert_eq!(told, Some(fits), "{through} {entries}");
-            }
-            // An ID that came twice: the picture has only the place of the later one.
-            picture.ids.remove("event-43");
-            let told = past.fits(through, n, Some(&picture)).await.unwrap();
-            assert_eq!(told, Some(true), "{through}");
-            // A late event, which the picture does not have.
-            picture.ids = ids(covered);
-            picture.ids.remove("event-82");
-            let told = past.fits(through, n - 1, Some(&picture)).await.unwrap();
-            assert_eq!(told, Some(false), "{through}");
+        // directory, and in the index. 41 is there twice, and 82 in the index alone.
+        for through in [82, 2_001, 2_003, 4_001, 3_999, 9_001, 9_999, 10_005] {
+            let covered = all.partition_point(|&place| place <= through) as u64;
+            assert_eq!(past.count(through).await.unwrap(), covered, "{through}");
         }
+        // So a picture without 43, which came late and then moved, does not fit.
+        assert_eq!(past.count(3_999).await.unwrap(), 2_001);
+        assert_eq!(past.len(0..u64::MAX).await.unwrap(), all.len());
+        // One that ends inside a missing part needs it, and names it.
+        let why = past.count(41).await.unwrap_err().to_string();
+        assert!(why.contains(&format!("{PARTS}10.1")), "{why}");
+    }
+
+    #[tokio::test]
+    async fn the_mark_names_a_place_that_stays_before_its_key_is_there() {
+        let (bus, _) = MemoryHub::scripted();
+        let hub = bus.connect("state");
+        let reading = Reading::default();
+        let archive = Archive::new(&hub, &reading);
+        // With no mark nothing is written.
+        archive.stays(2).await.unwrap();
+        assert!(archive.known(2).await.unwrap().is_none() && bus.writes().is_empty());
+        let (doc, row) = part("0.1", &[event(1), event(5)]).unwrap();
+        hub.doc_create(&row.key(), doc).await.unwrap();
+        let value = mark(vec![row], Vec::new()).unwrap();
+        hub.doc_create(MARK, value).await.unwrap();
+        for place in [3, 2, 3, 6] {
+            assert!(archive.known(place).await.unwrap().is_none());
+        }
+        let mark = hub.doc_get(MARK).await.unwrap().unwrap();
+        assert_eq!(mark.value["alone"], json!([2, 3]));
+        // Until the key is there the place does not count.
+        let past = History::list(&hub, &reading).await.unwrap();
+        assert_eq!(past.count(5).await.unwrap(), 2);
+        let value = json!({"message":event(3).message});
+        hub.doc_create(&entry_key(3), value).await.unwrap();
+        let past = History::list(&hub, &reading).await.unwrap();
+        assert_eq!(past.count(5).await.unwrap(), 3);
+    }
+
+    #[test]
+    fn a_part_is_at_most_as_large_as_it_may_be() {
+        // Hex of digests: it does not compress below its half.
+        let noise = |n: u64| -> String {
+            let digests = (0..2_500).map(|i| digest(&format!("{n} {i}")));
+            digests.collect()
+        };
+        let noisy = |place| {
+            let mut entry = event(place);
+            entry.message["body"]["noise"] = json!(noise(place));
+            entry
+        };
+        let entries: Vec<_> = (1..=6).map(noisy).collect();
+        let (doc, _) = part("1.1", &entries[..3]).unwrap();
+        assert!(serde_json::to_vec(&doc).unwrap().len() <= PART_BYTES);
+        let why = part("1.1", &entries).unwrap_err().to_string();
+        assert!(why.contains("a part of 6 events"), "{why}");
     }
 
     #[test]
     fn rows_out_of_order_and_pending_entries_are_refused() {
         let row = |n: u64| part("1.1", &[event(n)]).unwrap().1;
+        let mark = |rows: &[Row]| mark(rows.to_vec(), Vec::new());
         assert!(part("1.1", &[event(2), event(1)]).is_err());
         assert!(part("1.1", &[]).is_err());
         assert!(mark(&[row(2), row(2)]).is_err() && mark(&[]).is_err());

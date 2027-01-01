@@ -2267,10 +2267,10 @@ impl Projector {
             return Ok(Handled::Done);
         }
         // One that comes again can have moved to a part, and then has no key to conflict
-        // with. All that came after this picture is still in the index.
-        let moved = if slot.as_ref().is_none_or(|p| msg.place.seq <= p.through) {
-            let archive = past::Archive::new(hub, reading);
-            archive.moved(msg.place.seq).await?
+        // with. What came after this picture is still in the index while this is the writer.
+        let archive = past::Archive::new(hub, reading);
+        let mut moved = if slot.as_ref().is_none_or(|p| msg.place.seq <= p.through) {
+            archive.known(msg.place.seq).await?
         } else {
             None
         };
@@ -2280,35 +2280,48 @@ impl Projector {
         if let Some(taken) = msg.accepted_at() {
             entry["at"] = json!(utc_stamp(taken));
         }
-        let (created, known, at, pending, revision) = if let Some(moved) = moved {
-            (false, moved.msg.to_json(), moved.at, false, None)
-        } else {
-            let created = match hub.doc_create(&key, entry).await {
+        let (mut created, mut saved) = (false, None);
+        if moved.is_none() {
+            created = match hub.doc_create(&key, entry).await {
                 Ok(_) => true,
                 Err(HubError::Conflict { .. }) => false,
                 Err(err) => return Err(err.into()),
             };
-            let saved = hub.doc_get(&key).await?.context("missing event")?;
-            // An entry without it has the time of its index write, as on a replay.
-            let at = saved.value["at"].as_str().map(str::to_owned);
-            (
-                created,
-                wire(&saved.value).clone(),
-                at.unwrap_or_else(|| utc_stamp(saved.created)),
-                saved.value["pending"] == true,
-                Some(saved.revision),
-            )
+            saved = Some(hub.doc_get(&key).await?.context("missing event")?);
+        }
+        let writes = match slot.as_ref() {
+            Some(previous) => owns(hub, previous.writer).await?,
+            None => false,
+        };
+        if !writes {
+            *slot = None;
+            // Another writer can have moved it before the key was made.
+            if saved.as_ref().is_some_and(|d| d.value["pending"] == true) {
+                moved = archive.known(msg.place.seq).await?;
+            }
+        }
+        let (known, at, pending, revision) = match (moved, saved) {
+            (Some(moved), _) => {
+                created = false;
+                (moved.msg.to_json(), moved.at, false, None)
+            }
+            (None, saved) => {
+                let saved = saved.context("missing event")?;
+                // An entry without it has the time of its index write, as on a replay.
+                let at = saved.value["at"].as_str().map(str::to_owned);
+                (
+                    wire(&saved.value).clone(),
+                    at.unwrap_or_else(|| utc_stamp(saved.created)),
+                    saved.value["pending"] == true,
+                    Some(saved.revision),
+                )
+            }
         };
         ensure!(
             known == msg.to_json(),
             "EVT place reused by a different event"
         );
         let mut e = Event::new(msg, at);
-        if let Some(previous) = slot.as_ref()
-            && !owns(hub, previous.writer).await?
-        {
-            *slot = None;
-        }
         let appends = |p: &Picture| match &p.pending_tail {
             Some((seq, _)) => *seq == msg.place.seq && pending,
             None => created,
