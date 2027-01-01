@@ -886,30 +886,16 @@ const BETWEEN_LOOKS: u32 = 11;
 /// Doctor's word, and that of `install stopped`, for a job of [`only_tried`].
 const TRIED: &str = "stopped; launchd still tries";
 
-/// The bootstrap's start script after its settings, up to the start of the program
-/// (`launcher` in `packaging/v3-macos/bootstrap.sh`).
-const START: &str = r#"
-[ "$(id -u)" = "$uid" ] || exit 1
-cd -P "$home"
-[ "$(pwd -P)" = "$home" ] || exit 1
-queue=queue-$job
-for dir in "$queue" bin; do
-    [ -d "$dir" ] && [ ! -L "$dir" ] && [ "$(stat -f %u "$dir")" = "$uid" ] &&
-        [ "$(stat -f %Lp "$dir")" = 700 ] || exit 1
-done
-exe=bin/$job
-[ -f "$exe" ] && [ -s "$exe" ] && [ ! -L "$exe" ] && [ -x "$exe" ] &&
-    [ "$(stat -f %u "$exe")" = "$uid" ] && [ "$(stat -f %Lp "$exe")" = 700 ] &&
-    [ "$(stat -f %l "$exe")" = 1 ] || { echo "failed $job program" >&2; exit 1; }
-[ "$#" = 1 ] || exit 1
-marker=$queue/ready
-[ ! -L "$marker" ] || exit 1
-case "$1:$job" in
-    run:*)
-        [ -f "$marker" ] || exit 1
-        export PATH="$service_path" HOME="$home"
-        exec "$home/$exe" ;;
-"#;
+/// What installs the start scripts, and so has their text.
+const BOOTSTRAP: &str = include_str!("../../../../packaging/v3-macos/bootstrap.sh");
+
+/// The start script after its settings (`launcher` of the bootstrap), up to the start of the
+/// program.
+fn start_text() -> Option<&'static str> {
+    let (_, body) = BOOTSTRAP.split_once(r#""service_path=$path" '"#)?;
+    let start = r#"exec "$home/$exe" ;;"#;
+    body.get(..body.find(start)? + start.len())
+}
 
 /// Whether this is the bootstrap's start script of `app` in this home. It ends without the
 /// request `queue-<app>/ready`, before it starts the program. This alone makes [`only_tried`]
@@ -920,33 +906,48 @@ fn refuses(script: &str, home: &Path, app: &str) -> bool {
         "#!/bin/sh -p\nset -efu\numask 077\nexport PATH={SYSTEM_PATH} LC_ALL=C\nuid={uid}\nhome={}\njob={app}\nservice_path=",
         home.display()
     );
+    let Some(start) = start_text() else {
+        return false;
+    };
     let rest = script.strip_prefix(&settings);
     rest.and_then(|rest| rest.split_once('\n'))
         .is_some_and(|(path, body)| {
             let plain = |b: u8| b.is_ascii_alphanumeric() || b"_./@+:-".contains(&b);
-            path.bytes().all(plain) && body.starts_with(START)
+            path.bytes().all(plain) && body.starts_with(start)
         })
 }
 
-/// Whether root alone can change the start script: the bootstrap's `protected_file`, and the
-/// directory that holds it.
-fn protected(sys: &dyn System, parent: &Path, script: &Path) -> bool {
-    let (Some(parent), Some(script)) = (parent.to_str(), script.to_str()) else {
+/// Whether root alone can change the start script: `protected_file` and `protected_dir` of the
+/// bootstrap, which also refuse an access list, and each directory above it.
+fn protected(sys: &dyn System, script: &Path) -> bool {
+    let paths: Option<Vec<_>> = script
+        .ancestors()
+        .filter(|path| path.parent().is_some())
+        .map(Path::to_str)
+        .collect();
+    let Some(paths) = paths else {
         return false;
     };
-    let cmd = Cmd::new("/usr/bin/stat")
-        .args(["-f", "%u %Lp %l %HT", parent, script])
-        .bounded_output(1024);
-    sys.run(&cmd).is_ok_and(|out| {
-        let lines: Vec<_> = out.stdout.lines().collect();
-        let [dir, file] = lines[..] else {
-            return false;
-        };
-        let words: Vec<_> = dir.split_whitespace().collect();
-        let dir = matches!(words[..], ["0", mode, _, "Directory"]
-            if u32::from_str_radix(mode, 8).is_ok_and(|mode| mode & 0o022 == 0));
-        out.ok() && dir && file == "0 755 1 Regular File"
-    })
+    let ask = |program: &str, options: &[&str]| {
+        let cmd = Cmd::new(program)
+            .args(options.iter().chain(&paths).copied())
+            .bounded_output(1 << 16);
+        let out = sys.run(&cmd).ok().filter(|o| o.ok() && !o.stdout_invalid)?;
+        let lines: Vec<_> = out.stdout.lines().map(str::to_owned).collect();
+        // An access list has lines of its own.
+        (lines.len() == paths.len()).then_some(lines)
+    };
+    let Some(modes) = ask("/usr/bin/stat", &["-f", "%u %Lp %l %HT"]) else {
+        return false;
+    };
+    let dir = |line: &String| {
+        let words: Vec<_> = line.split_whitespace().collect();
+        matches!(words[..], ["0", mode, _, "Directory"]
+            if u32::from_str_radix(mode, 8).is_ok_and(|mode| mode & 0o022 == 0))
+    };
+    modes[0] == "0 755 1 Regular File"
+        && modes[1..].iter().all(dir)
+        && ask("/bin/ls", &["-lde"]).is_some()
 }
 
 /// Whether this login has no process of `app`: of its program, or of the launcher that a stage
@@ -995,9 +996,7 @@ fn queue_stamp(host: &Host, app: &str) -> Result<[i64; 5]> {
 fn only_tried(sys: &dyn System, host: &Host, user: &str, app: &str) -> Option<Job> {
     let parent = host.home.parent()?;
     let script = parent.join(format!("launch-{app}"));
-    if !refuses(&fs::read_to_string(&script).ok()?, &host.home, app)
-        || !protected(sys, parent, &script)
-    {
+    if !refuses(&fs::read_to_string(&script).ok()?, &host.home, app) || !protected(sys, &script) {
         return None;
     }
     let idle = || {
@@ -1573,8 +1572,11 @@ mod tests {
         waited: Cell<u32>,
         /// What `ps` prints once that many seconds have gone.
         ps: &'a dyn Fn(u32) -> Output,
-        /// What `stat` prints of the start script.
+        /// What `stat` prints of the start script and the directories above it. Those that it
+        /// leaves out are root's.
         script: &'a str,
+        /// The lines of an access list on one of them.
+        acl: &'a str,
     }
     impl System for Tries<'_> {
         fn run(&self, cmd: &Cmd) -> std::io::Result<Output> {
@@ -1591,22 +1593,34 @@ mod tests {
                 "/bin/ps" => Ok((self.ps)(self.waited.get())),
                 "/usr/bin/stat" => {
                     assert_eq!(cmd.args[..2], ["-f", "%u %Lp %l %HT"]);
-                    let parent = Path::new(&cmd.args[3]).parent().unwrap();
-                    assert_eq!(Path::new(&cmd.args[2]), parent);
-                    Ok(Output::success(self.script))
+                    let paths = above(&cmd.args[2..]);
+                    let left = paths.saturating_sub(self.script.lines().count());
+                    let rest = "0 755 9 Directory\n".repeat(left);
+                    Ok(Output::success(format!("{}{rest}", self.script)))
+                }
+                "/bin/ls" => {
+                    assert_eq!(cmd.args[0], "-lde");
+                    let lines = "drwxr-xr-x  9 root  wheel\n".repeat(above(&cmd.args[1..]));
+                    Ok(Output::success(format!("{lines}{}", self.acl)))
                 }
                 other => panic!("{other}"),
             }
         }
     }
 
+    /// How many paths these are: the start script and each directory above it but `/`.
+    fn above(paths: &[String]) -> usize {
+        let all = Path::new(&paths[0]).ancestors();
+        assert!(all.eq(paths.iter().map(Path::new).chain([Path::new("/")])));
+        paths.len()
+    }
+
     /// What `stat` prints of a start script that root alone can change.
-    const ROOTS: &str = "0 755 9 Directory\n0 755 1 Regular File\n";
+    const ROOTS: &str = "0 755 1 Regular File\n";
 
     /// The start script that the bootstrap of this tree installs for `app` of this home.
     fn start_script(home: &Path, app: &str) -> String {
-        let bootstrap = include_str!("../../../../packaging/v3-macos/bootstrap.sh");
-        let (_, rest) = bootstrap.split_once("\"service_path=$path\" '").unwrap();
+        let (_, rest) = BOOTSTRAP.split_once("\"service_path=$path\" '").unwrap();
         let (body, _) = rest.split_once("'\n}\n").unwrap();
         let uid = unsafe { libc::geteuid() };
         format!(
@@ -1623,7 +1637,12 @@ mod tests {
         // That of another job or home looks for another request.
         assert!(!refuses(&script, home, "deploy"));
         assert!(!refuses(&script, Path::new("/srv/other"), "bridge"));
+        // The bootstrap's own text is what is compared, so it has to have the refusal.
         let guard = r#"[ -f "$marker" ] || exit 1"#;
+        let start = start_text().unwrap();
+        assert!(start.contains(&format!("\n    run:*)\n        {guard}\n")));
+        assert!(start.contains("\nqueue=queue-$job\n"));
+        assert!(start.contains("\nmarker=$queue/ready\n"));
         for (from, to) in [
             (guard, ""),
             (guard, r#"if false; then [ -f "$marker" ] || exit 1; fi"#),
@@ -1662,6 +1681,7 @@ mod tests {
             let uid = unsafe { libc::geteuid() };
             let line = |uid: u32| format!("0 /sbin/launchd\n{uid} {} serve\n", program.display());
             let others = |_: u32| Output::success(line(uid + 1));
+            let acl = Cell::new("");
             let seen = |says: Vec<Output>, ps: &dyn Fn(u32) -> Output, script: &str| {
                 let (looks, waited) = (Cell::new(0), Cell::new(0));
                 let mac = Tries {
@@ -1670,6 +1690,7 @@ mod tests {
                     waited,
                     ps,
                     script,
+                    acl: acl.get(),
                 };
                 let (job, _, state) = local(&mac, &host, "me", app);
                 (job, state, mac.waited.get())
@@ -1758,17 +1779,23 @@ mod tests {
             // Without the script's refusal launchd's next start could run the program.
             for stat in [
                 "",
-                "0 755 9 Directory\n",
-                "0 755 9 Directory\n501 755 1 Regular File\n",
-                "0 755 9 Directory\n0 775 1 Regular File\n",
-                "0 755 9 Directory\n0 755 2 Regular File\n",
-                "0 755 9 Directory\n0 755 1 Symbolic Link\n",
-                "0 775 9 Directory\n0 755 1 Regular File\n",
-                "501 755 9 Directory\n0 755 1 Regular File\n",
+                "501 755 1 Regular File\n",
+                "0 775 1 Regular File\n",
+                "0 755 2 Regular File\n",
+                "0 755 1 Symbolic Link\n",
+                "0 755 1 Regular File\n0 775 9 Directory\n",
+                "0 755 1 Regular File\n501 755 9 Directory\n",
+                // Further up.
+                "0 755 1 Regular File\n0 755 9 Directory\n0 757 9 Directory\n",
+                "0 755 1 Regular File\n0 755 9 Directory\n0 755 1 Symbolic Link\n",
             ] {
                 let out = seen(vec![tries()], &others, stat);
                 assert_eq!(out, (Job::Active, Local::Unsure, 0), "{stat}");
             }
+            // An access list can let the service's user write what the mode does not.
+            acl.set(" 0: user:me allow write\n");
+            assert_eq!(look(vec![tries()], &others), (Local::Unsure, 0));
+            acl.set("");
             put(&script, "#!/bin/sh\nexec program\n", 0o755)?;
             assert_eq!(look(vec![tries()], &others), (Local::Unsure, 0));
         }
@@ -1796,6 +1823,7 @@ mod tests {
                 waited: Cell::new(0),
                 ps: &|_| Output::success("0 /sbin/launchd\n"),
                 script: ROOTS,
+                acl: "",
             };
             // The other job of the home has another program in this answer, so it is unsure.
             let s = Settings::bootstrap("one", "me", "nats://127.0.0.1:0");
