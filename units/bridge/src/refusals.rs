@@ -7,6 +7,9 @@ use std::collections::BTreeSet;
 /// The reason where a record could not be read.
 const UNREAD: &str = "a record that it rests on cannot be read";
 
+/// The reason where the records did not hold still.
+const UNSETTLED: &str = "the records of its work changed at each look";
+
 /// The document that an error is about, by its name alone.
 #[derive(Debug, Clone)]
 pub(super) struct Unreadable(pub String);
@@ -19,9 +22,24 @@ impl std::fmt::Display for Unreadable {
 
 impl std::error::Error for Unreadable {}
 
+/// The records of one piece of work changed at each of a few looks.
+#[derive(Debug)]
+pub(super) struct Unsettled;
+
+impl std::fmt::Display for Unsettled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(UNSETTLED)
+    }
+}
+
+impl std::error::Error for Unsettled {}
+
 /// The reason where `error` left a reply unproven. What the error says itself can have
 /// text of a note or a record, so only the document that it names goes in.
 pub(super) fn unread(error: &anyhow::Error) -> Refusal {
+    if error.is::<Unsettled>() {
+        return Refusal::new(UNSETTLED, &[]);
+    }
     let named = error.downcast_ref::<Unreadable>();
     Refusal {
         why: UNREAD,

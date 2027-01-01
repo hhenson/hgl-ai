@@ -1099,11 +1099,12 @@ impl View {
         };
         let (kind, id) = (ask["kind"].as_str(), ask["id"].as_str());
         let (kind, id) = (kind.unwrap_or_default(), id.unwrap_or_default());
-        let (why, end) = (
-            unproven(&note.id, why),
-            ways::end_wait(name, &ask["id"], &of),
+        let why = unproven(&note.id, why);
+        // `bridge end wait` is for builds and tests alone.
+        let text = format!(
+            "{name} waits for its {kind} {id}. {why}. A later report that is proven ends the \
+             wait, or else the word of its bridge that none came, after `helper_report_s`"
         );
-        let text = format!("{name} waits for its {kind} {id}. {why}. If that stays: {end}");
         let mut why = Why::new("wait", text);
         why.ask = of.is_object().then(|| (ask["id"].clone(), of));
         Some(why)
@@ -3007,6 +3008,9 @@ mod tests {
         async fn events_tail(&self) -> kit::hub::Result<kit::Place> {
             self.inner.events_tail().await
         }
+        async fn stream_state(&self, of: &str) -> kit::hub::Result<kit::hub::StreamState> {
+            self.inner.stream_state(of).await
+        }
         async fn event_next(
             &self,
             filters: &[String],
@@ -3309,11 +3313,16 @@ mod tests {
         let text = text_of(&done, "report-1");
         for part in [
             "waits for its debug a-1. Note report-1 answers it",
-            &format!("the report does not fit the ask that it cites (ask a-1, asked work {run})"),
-            "bridge end wait",
+            &format!(
+                "the report does not fit the ask that it cites (ask a-1, asked work {run}, \
+                 reported run {stray})"
+            ),
+            "after `helper_report_s`",
         ] {
             assert!(text.contains(part), "{text}");
         }
+        // The service refuses that way for a helper's ask.
+        assert!(!text.contains("bridge end wait"), "{text}");
         for id in ["report-2", "assign-41"] {
             assert_ne!(note(&done, id)["waits"], "wait", "{id}");
         }

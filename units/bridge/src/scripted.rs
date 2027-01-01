@@ -1,7 +1,7 @@
 //! What tests of several modules share: a hub that only reads, as its test scripts it, and
 //! a seat's build with its records.
 use super::*;
-use kit::hub::{EventStep, Result};
+use kit::hub::{EventStep, Result, StreamState};
 use kit::{Clock, Place};
 
 /// What a [`Scripted`] hub answers. A read that a test does not expect has no answer.
@@ -20,6 +20,9 @@ pub(crate) trait Reads: Send + Sync {
         unimplemented!()
     }
     async fn events_tail(&self) -> Result<Place> {
+        unimplemented!()
+    }
+    async fn stream_state(&self, _: &str) -> Result<StreamState> {
         unimplemented!()
     }
     async fn event_next(&self, _: &[String], _: &Place, _: &Place) -> Result<EventStep> {
@@ -52,6 +55,9 @@ impl<R: Reads> Hub for Scripted<R> {
     }
     async fn events_tail(&self) -> Result<Place> {
         self.0.events_tail().await
+    }
+    async fn stream_state(&self, of: &str) -> Result<StreamState> {
+        self.0.stream_state(of).await
     }
     async fn event_next(
         &self,

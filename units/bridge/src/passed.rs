@@ -449,8 +449,9 @@ impl Waiting {
             "notes",
             rows.join("; "),
             "end the cause, or take one note past it: `hgl-ai bridge override \
-             deliver|move|drop NOTE --at REVISION --reason REASON`. Where a reply is not \
-             proven, `hgl-ai bridge status` names the command that ends its wait",
+             deliver|move|drop NOTE --at REVISION --reason REASON`. Where a reply of a \
+             build or a test is not proven, `hgl-ai bridge status` names the command that ends \
+             its wait. The wait for a helper's report ends by itself after `helper_report_s`",
         )
     }
 }
