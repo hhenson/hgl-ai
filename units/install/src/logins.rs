@@ -7,33 +7,23 @@ use crate::{
     files::{self, DirectoryLock},
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use hgl_ai_kit::{adaptor::binding::account_ok, settings};
+use hgl_ai_kit::{
+    adaptor::binding::account_ok,
+    login_file::{self, Entry, MAX_BYTES},
+};
 use rustix::{
     fs::{AtFlags, Dir, Mode, OFlags, openat, unlinkat},
     io::Errno,
 };
-use serde::Serialize;
 use std::{
-    collections::BTreeMap, fs::File, io::ErrorKind, os::unix::fs::OpenOptionsExt, path::PathBuf,
+    collections::BTreeMap,
+    fs::File,
+    io::{ErrorKind, Read},
+    os::unix::fs::OpenOptionsExt,
+    path::PathBuf,
 };
 
-/// As the bridge has it.
-const LIMIT: u64 = 16 * 1024;
 const DIR: &str = "bridge/logins";
-const REMOVED: &str = "[login]\nremoved = true\n";
-
-#[derive(Serialize)]
-struct Record<'a> {
-    login: &'a Login,
-}
-
-/// What the file of an account says.
-enum Said {
-    /// There is no file.
-    Nothing,
-    Removed,
-    Login(Login),
-}
 
 fn dir(host: &Host) -> PathBuf {
     host.base.join(DIR)
@@ -101,32 +91,20 @@ impl Found {
     }
 }
 
-/// What the bridge would take from the file, and how it is loose.
-fn said(host: &Host, dir: &File, account: &str) -> Result<(Said, Option<String>)> {
+/// What the bridge would take from the file, if there is one, and how it is loose.
+fn said(host: &Host, dir: &File, account: &str) -> Result<(Option<Entry>, Option<String>)> {
     let name = format!("{account}.toml");
     let file = match files::open_at(dir, name.as_ref()) {
         Ok(file) => file,
-        Err(Errno::NOENT) => return Ok((Said::Nothing, None)),
+        Err(Errno::NOENT) => return Ok((None, None)),
         Err(e) => return Err(e.into()),
     };
     let meta = file.metadata()?;
     ensure!(meta.is_file(), "it is no plain file");
     let loose = host.managed.unlike(&meta, 0o600);
-    let bytes = files::read_bounded(file, LIMIT)?;
-    let bytes = bytes.with_context(|| format!("it has more than {LIMIT} bytes"))?;
-    let text = String::from_utf8(bytes).map_err(|_| anyhow!("it is not UTF-8"))?;
-    let mut table: toml::Table = settings::parse_at(&text, name.as_ref(), "login")?;
-    let said = match table.remove("removed") {
-        None | Some(toml::Value::Boolean(false)) => {
-            // By the kit, whose errors have no value of the file in them.
-            let own = toml::Table::from_iter([("login".to_owned(), table.into())]);
-            let own = toml::to_string(&own)?;
-            Said::Login(settings::parse_at(&own, name.as_ref(), "login")?)
-        }
-        Some(toml::Value::Boolean(true)) if table.is_empty() => Said::Removed,
-        Some(_) => bail!("removed goes with no other key, and is true"),
-    };
-    Ok((said, loose))
+    let mut bytes = vec![];
+    file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+    Ok((Some(Entry::decode(&bytes, name.as_ref())?), loose))
 }
 
 /// The logins in force: `base`, those of the host file, with the files over them.
@@ -158,15 +136,20 @@ pub fn read(host: &Host, base: &BTreeMap<String, Login>) -> Result<Found> {
         };
         let (said, loose) = read.unwrap_or_else(|e| {
             found.faults.insert(shown(account), format!("{e:#}"));
-            (Said::Removed, None)
+            (Some(Entry::Removed), None)
         });
         match said {
             // Removed since the directory was read.
-            Said::Nothing => {}
-            Said::Removed => {
+            None => {}
+            Some(Entry::Removed) => {
                 found.logins.remove(account);
             }
-            Said::Login(login) => {
+            Some(Entry::Login(login)) => {
+                let login = Login {
+                    user: login.user,
+                    runtime: login.runtime,
+                    login_dir: login.login_dir,
+                };
                 found.logins.insert(account.to_owned(), login);
             }
         }
@@ -276,24 +259,29 @@ impl Held<'_> {
     }
 
     // Whatever is there: only this lock lets anyone write it, and it may be unreadable.
-    fn put(&self, text: &str) -> Result<()> {
+    fn put(&self, entry: &Entry) -> Result<()> {
         let path = file(self.host, self.account);
-        self.host.managed.replace(&path, text)
+        self.host.managed.replace(&path, &entry.text()?)
     }
 
     /// Also with the same content: by the new file the bridge knows of a new sign-in.
     pub fn register(&self, login: &Login) -> Result<()> {
-        self.put(&toml::to_string(&Record { login })?)
+        self.put(&Entry::Login(login_file::Login {
+            user: login.user.clone(),
+            runtime: login.runtime.clone(),
+            login_dir: login.login_dir,
+        }))
     }
 
     /// Whether there was something to remove. `listed` says that the host file has it.
     fn remove(&self, listed: bool) -> Result<bool> {
         let dir = self.host.managed.dir(&dir(self.host))?;
         if listed {
-            if matches!(said(self.host, &dir, self.account), Ok((Said::Removed, _))) {
+            let said = said(self.host, &dir, self.account);
+            if matches!(said, Ok((Some(Entry::Removed), _))) {
                 return Ok(false);
             }
-            self.put(REMOVED)?;
+            self.put(&Entry::Removed)?;
             return Ok(true);
         }
         match unlinkat(&dir, format!("{}.toml", self.account), AtFlags::empty()) {
@@ -324,6 +312,8 @@ mod tests {
         fs,
         os::unix::fs::{MetadataExt, PermissionsExt, symlink},
     };
+
+    const REMOVED: &str = "[login]\nremoved = true\n";
 
     fn home() -> Result<(OwnedDir, Host)> {
         let tmp = OwnedDir::new("logins")?;
@@ -415,7 +405,7 @@ mod tests {
             0o600,
         )?;
         put("both.toml", "[login]\nremoved = true\nuser = 'a'\n", 0o600)?;
-        put("long.toml", &"#".repeat(LIMIT as usize + 1), 0o600)?;
+        put("long.toml", &"#".repeat(MAX_BYTES as usize + 1), 0o600)?;
         put(
             "open.toml",
             "[login]\nruntime = 'codex'\nuser = 'a'\nlogin_dir = true\n",
@@ -471,8 +461,9 @@ mod tests {
             ("[lo", 0o600),
             ("", 0o000),
         ] {
-            hold(&host, "old", None)?.put(text)?;
+            create(&host)?;
             let path = file(&host, "old");
+            host.managed.replace(&path, text)?;
             fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
             assert!(remove(&host, &base, "old")?, "{mode:o}");
             assert_eq!(fs::read_to_string(&path)?, REMOVED);

@@ -1491,6 +1491,8 @@ mod report;
 #[path = "routing/ask_again.rs"]
 mod ask_again;
 
+#[path = "routing/closed_group.rs"]
+mod closed_group;
 #[path = "routing/closing.rs"]
 mod closing;
 

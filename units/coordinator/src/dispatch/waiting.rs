@@ -405,7 +405,7 @@ impl Handling<'_> {
             }
         }
         let worker = j.row.task.worker(&wait.role);
-        let Some((_, binding)) = j.row.bound_now(hub, &worker).await? else {
+        let Some((doc, binding)) = j.row.bound_now(hub, &worker).await? else {
             return Ok(None);
         };
         self.tell_wait(hub, j, rev, (trigger, &worker, binding.number), closed)
@@ -424,7 +424,7 @@ impl Handling<'_> {
                 && let Some(thread) = Thread::read(hub, id).await?
             {
                 let limit = tuning.worker_stop_reminder_seconds;
-                if thread.starts(&worker.seat(), &wait.since, now, limit) {
+                if thread.starts(&doc, &wait.since, now, limit) {
                     return Ok(None);
                 }
             }
