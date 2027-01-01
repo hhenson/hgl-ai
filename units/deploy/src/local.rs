@@ -15,6 +15,33 @@ const LIMIT: u64 = 128 * 1024;
 /// The drain keeps that process and no other.
 pub(crate) const PROVED: &str = "proved";
 
+/// What a call of the helper needs of the host. A test gives the time and plays the helper.
+pub(crate) trait System: Send + Sync {
+    /// Each deadline of a call is counted from it.
+    fn now(&self) -> Instant;
+    /// Run a command until its own deadline. An install holds its reservation meanwhile.
+    fn run(&self, cmd: &sys::Cmd, reservation: Option<File>) -> std::io::Result<sys::Output>;
+}
+
+struct Native;
+
+impl System for Native {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+    fn run(&self, cmd: &sys::Cmd, reservation: Option<File>) -> std::io::Result<sys::Output> {
+        match reservation {
+            Some(file) => sys::run_reserved(cmd, file),
+            None => sys::run_command(cmd),
+        }
+    }
+}
+
+/// The host that this process runs on.
+pub(crate) fn host() -> Arc<dyn System> {
+    Arc::new(Native)
+}
+
 #[derive(Deserialize)]
 pub struct Config {
     pub platform: String,
@@ -37,6 +64,8 @@ pub struct Local {
     /// Those in force, which the agent reads again at each pass.
     #[serde(skip)]
     pub(crate) live: Live,
+    #[serde(skip, default = "host")]
+    pub(crate) system: Arc<dyn System>,
 }
 /// The program of a unit that the agent only observes.
 #[derive(Deserialize)]
@@ -236,7 +265,8 @@ pub trait Helper: Send + Sync {
     }
 }
 
-pub(crate) async fn invoke(
+async fn invoke(
+    system: &Arc<dyn System>,
     path: &Path,
     verb: &str,
     reservation: Option<File>,
@@ -261,15 +291,13 @@ pub(crate) async fn invoke(
         .bounded_output(LIMIT)
         .exit_poll(limits.exit_poll())
         .finish_by(until.into_std());
+    let system = system.clone();
     let out = tokio::task::spawn_blocking(move || {
         // After the wait for a thread: the last look before the program starts.
         if let Some(authority) = &authority {
             authority.permit()?;
         }
-        Ok::<_, anyhow::Error>(match reservation {
-            Some(file) => sys::run_reserved(&cmd, file),
-            None => sys::run_command(&cmd),
-        }?)
+        Ok::<_, anyhow::Error>(system.run(&cmd, reservation)?)
     })
     .await??;
     supervised(verb, out)
@@ -353,8 +381,8 @@ fn artifact_host(build: &Value) -> Result<&str> {
 impl Local {
     async fn helper(&self, verb: &str) -> Result<String> {
         let limits = self.live.get();
-        let until = Instant::now() + limits.helper_wait();
-        invoke(&self.helper, verb, None, until, None, &limits).await
+        let until = self.system.now() + limits.helper_wait();
+        invoke(&self.system, &self.helper, verb, None, until, None, &limits).await
     }
     pub async fn verify_helper(&self) -> Result<()> {
         ensure!(
@@ -487,13 +515,22 @@ impl Local {
 #[async_trait::async_trait]
 impl Helper for Local {
     async fn inspect(&self) -> Result<Inspection> {
-        self.inspect_before(Instant::now() + self.live.get().inspect_once())
+        self.inspect_before(self.system.now() + self.live.get().inspect_once())
             .await
     }
     async fn inspect_before(&self, deadline: Instant) -> Result<Inspection> {
         let limits = self.live.get();
-        let until = deadline.min(Instant::now() + limits.inspect_once());
-        let s = invoke(&self.helper, "status", None, until, None, &limits).await?;
+        let until = deadline.min(self.system.now() + limits.inspect_once());
+        let s = invoke(
+            &self.system,
+            &self.helper,
+            "status",
+            None,
+            until,
+            None,
+            &limits,
+        )
+        .await?;
         parse(&s)
     }
     async fn check(
@@ -528,8 +565,9 @@ impl Helper for Local {
         let reservation = File::open(&self.binary)?;
         reservation.try_lock()?;
         let limits = self.live.get();
-        let until = Instant::now() + limits.helper_wait();
+        let until = self.system.now() + limits.helper_wait();
         invoke(
+            &self.system,
             &self.helper,
             "install",
             Some(reservation),
@@ -567,7 +605,7 @@ impl Helper for Local {
                 // save began, and no service round can end the flight for a report that
                 // has just been saved before then (hgl-ai#4658, ruling).
                 let limits = self.live.get();
-                let until = Instant::now() + limits.helper_wait();
+                let until = self.system.now() + limits.helper_wait();
                 report.before_start().await?;
                 // Its end goes with the request, and the start itself asks it again.
                 let authority = report.authority()?;
@@ -575,7 +613,16 @@ impl Helper for Local {
                     Slot::A => "start-a",
                     Slot::B => "start-b",
                 };
-                invoke(&self.helper, verb, None, until, Some(authority), &limits).await?;
+                invoke(
+                    &self.system,
+                    &self.helper,
+                    verb,
+                    None,
+                    until,
+                    Some(authority),
+                    &limits,
+                )
+                .await?;
             }
             Selection::Starting(_) | Selection::Switching(_) => {}
             Selection::Legacy => bail!("unpaired service"),
@@ -653,15 +700,16 @@ async fn health_answer(pipe: impl tokio::io::AsyncRead + Unpin) -> Result<Vec<u8
     Ok(bytes)
 }
 
-pub async fn reboot(path: &Path, limits: &Limits) -> Result<()> {
-    let until = Instant::now() + limits.reboot_wait();
-    invoke(path, "reboot", None, until, None, limits).await?;
+pub(crate) async fn reboot(system: &Arc<dyn System>, path: &Path, limits: &Limits) -> Result<()> {
+    let until = system.now() + limits.reboot_wait();
+    invoke(system, path, "reboot", None, until, None, limits).await?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{collections::VecDeque, sync::Mutex};
 
     #[tokio::test(start_paused = true)]
     async fn an_oversized_answer_is_rejected_without_reading_the_rest() {
@@ -694,10 +742,142 @@ mod tests {
         let path = Path::new("/no/such/helper");
         let limits = Limits::default();
         let until = Instant::now() + limits.helper_wait();
-        let error = invoke(path, "start-a", None, until, Some(authority), &limits)
-            .await
-            .unwrap_err();
+        let error = invoke(
+            &host(),
+            path,
+            "start-a",
+            None,
+            until,
+            Some(authority),
+            &limits,
+        )
+        .await
+        .unwrap_err();
         assert!(error.is::<Deferred>(), "{error:#}");
+    }
+    /// The time moves only when a test moves it, and each call of the helper gets the next
+    /// answer.
+    struct Played {
+        now: Mutex<Instant>,
+        answers: Mutex<VecDeque<String>>,
+        calls: Mutex<Vec<Call>>,
+    }
+    /// The verb, the deadline that its command got and whether it held a reservation.
+    type Call = (String, Instant, bool);
+    fn call(verb: &str, until: Instant) -> Call {
+        (verb.into(), until, verb == "install")
+    }
+    impl Played {
+        fn new(answers: &[&str]) -> Arc<Self> {
+            Arc::new(Self {
+                now: Mutex::new(Instant::now()),
+                answers: Mutex::new(answers.iter().map(|s| s.to_string()).collect()),
+                calls: Mutex::default(),
+            })
+        }
+        fn advance(&self, by: Duration) {
+            *self.now.lock().unwrap() += by;
+        }
+        fn calls(&self) -> Vec<Call> {
+            self.calls.lock().unwrap().clone()
+        }
+        /// A service whose helper is played.
+        fn local(self: &Arc<Self>, binary: &Path) -> Local {
+            Local {
+                helper: "/helper".into(),
+                stage: "/stage".into(),
+                binary: binary.into(),
+                artifact: "program".into(),
+                service: true,
+                host_file: PathBuf::new(),
+                live: Live::default(),
+                system: self.clone(),
+            }
+        }
+    }
+    impl System for Played {
+        fn now(&self) -> Instant {
+            *self.now.lock().unwrap()
+        }
+        fn run(&self, cmd: &sys::Cmd, reservation: Option<File>) -> std::io::Result<sys::Output> {
+            let verb = cmd.args.last().unwrap().clone();
+            let until = Instant::from_std(cmd.deadline.unwrap());
+            let call = (verb, until, reservation.is_some());
+            self.calls.lock().unwrap().push(call);
+            let answer = self.answers.lock().unwrap().pop_front();
+            Ok(status(answer.expect("a call without an answer")))
+        }
+    }
+    fn clean() -> String {
+        format!("installed {A}\nprevious {B}\n")
+    }
+    #[tokio::test(start_paused = true)]
+    async fn each_call_has_its_whole_wait_from_the_given_time() {
+        let binary = tempfile::NamedTempFile::new().unwrap();
+        let system = Played::new(&[&clean(), "", "", "pending\n", ""]);
+        let (local, limits) = (system.local(binary.path()), Limits::default());
+        // A day after the start of the test: only the given time counts.
+        system.advance(Duration::from_secs(86_400));
+        local.inspect().await.unwrap();
+        local.install().await.unwrap();
+        local.rollback().await.unwrap();
+        assert_eq!(local.settle(true).await.unwrap(), Settled::Pending);
+        let given: Arc<dyn System> = system.clone();
+        reboot(&given, Path::new("/reboot"), &limits).await.unwrap();
+        let from = system.now();
+        let want = [
+            call("status", from + limits.inspect_once()),
+            call("install", from + limits.helper_wait()),
+            call("rollback", from + limits.helper_wait()),
+            call("drain", from + limits.helper_wait()),
+            call("reboot", from + limits.reboot_wait()),
+        ];
+        assert_eq!(system.calls(), want);
+    }
+    #[tokio::test(start_paused = true)]
+    async fn an_inspection_ends_at_its_own_wait_or_the_deadline_of_the_caller() {
+        let system = Played::new(&[&clean(), &clean(), &clean()]);
+        let local = system.local(Path::new("/binary"));
+        let second = Duration::from_secs(1);
+        let own = system.now() + Limits::default().inspect_once();
+        let deadline = own + second;
+        // The deadline of the caller is the later one, then the same, then the earlier one.
+        for _ in 0..3 {
+            local.inspect_before(deadline).await.unwrap();
+            system.advance(second);
+        }
+        let want = [own, deadline, deadline].map(|until| call("status", until));
+        assert_eq!(system.calls(), want);
+    }
+    /// Its save and its look at the set take this long.
+    struct Slow(Arc<Played>, Duration);
+    #[async_trait::async_trait]
+    impl Report for Slow {
+        async fn before_wait(&mut self) -> Result<()> {
+            self.0.advance(self.1);
+            Ok(())
+        }
+        async fn while_waiting(&mut self) -> Result<()> {
+            unreachable!()
+        }
+        fn authority(&self) -> Result<Authority> {
+            let clock = hgl_ai_kit::clock::ScriptedClock::at_epoch();
+            let until = hgl_ai_kit::clock::Clock::now(&clock);
+            Ok(Authority::new(until, Arc::new(clock)))
+        }
+    }
+    /// hgl-ai#4658
+    #[tokio::test(start_paused = true)]
+    async fn the_deadline_of_a_start_counts_from_before_the_save_of_the_report() {
+        let system = Played::new(&["a\n", ""]);
+        let local = system.local(Path::new("/binary"));
+        let (from, takes) = (system.now(), Duration::from_secs(20));
+        let mut report = Slow(system.clone(), takes);
+        local.hand_over(&mut report).await.unwrap();
+        assert_eq!(system.now(), from + takes);
+        let until = from + Limits::default().helper_wait();
+        let want = ["selection", "start-b"].map(|verb| call(verb, until));
+        assert_eq!(system.calls(), want);
     }
     #[derive(Default)]
     struct Parts(usize);
@@ -768,6 +948,7 @@ mod tests {
             service: false,
             host_file: PathBuf::new(),
             live: Live::default(),
+            system: host(),
         };
         let mut asks = builder.addressed_requests("builder").await.unwrap();
         let mut others = peer.requests("builder").await.unwrap();
@@ -982,6 +1163,7 @@ mod tests {
             service: true,
             host_file: PathBuf::new(),
             live: Live::default(),
+            system: host(),
         };
         for pid in [471, 99_998] {
             local.note_proved(pid).unwrap();
@@ -1000,6 +1182,7 @@ mod tests {
             service: false,
             host_file: PathBuf::new(),
             live: Live::default(),
+            system: host(),
         };
         assert!(local.runs_here());
         // The same bytes in another file: the version put back, or a new one.
