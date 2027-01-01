@@ -43,6 +43,8 @@ mod rights;
 mod start;
 mod store;
 pub mod sys;
+#[cfg(test)]
+mod test_dirs;
 mod tools;
 mod tty;
 mod weight;

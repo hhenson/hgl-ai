@@ -11,6 +11,8 @@ mod mac_host;
 #[cfg(target_os = "linux")]
 #[path = "live/pairs.rs"]
 mod pairs;
+#[path = "../src/test_dirs.rs"]
+mod test_dirs;
 use hgl_ai_kit::{hub::cred::Credential, testing::hub_process::OwnedDir};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -21,6 +23,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
 };
+use test_dirs::{linux_host_dirs, private_dir};
 
 fn binary() -> PathBuf {
     std::env::var_os("HGL_INSTALL_TEST_BINARY")
@@ -159,13 +162,16 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let dir = OwnedDir::new("install").unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let home = dir.path().canonicalize().unwrap();
-        fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
         let mac = cfg!(target_os = "macos");
         let base = if mac {
+            for name in ["bin", "logins", "bridge", "nats"] {
+                private_dir(&home.join(name)).unwrap();
+            }
             home.clone()
         } else {
-            home.join(".local/share/hgl-v3")
+            linux_host_dirs(&home).unwrap()
         };
         let file = if mac {
             home.join("host.toml")
@@ -173,25 +179,14 @@ impl Fixture {
             base.join("bridge/host.toml")
         };
         for name in [
-            "",
             "queue-bridge",
             "build",
             "test",
             "contracts",
-            "bin",
-            "logins",
             "credentials",
-            "nats",
             "nats/credentials",
-            "bridge",
         ] {
-            let path = base.join(name);
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&path)
-                .unwrap();
-            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+            private_dir(&base.join(name)).unwrap();
         }
         let creds = base.join(if mac {
             "credentials"
@@ -202,11 +197,9 @@ impl Fixture {
         write(&creds.join("bridge.one.cred"), &key.render());
         if !mac {
             let units = home.join(".config/systemd/user");
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&units)
-                .unwrap();
+            for name in [".config", ".config/systemd", ".config/systemd/user"] {
+                private_dir(&home.join(name)).unwrap();
+            }
             write(
                 &units.join("hgl-v3-bridge.service"),
                 include_str!("../tests/bridge.service"),
@@ -1130,15 +1123,7 @@ cat "$root/$VERSION/tree/unit.toml"
 
         // As `install pair deploy` leaves it.
         let wants = f.home.join(".config/systemd/user/default.target.wants");
-        fs::create_dir_all(&wants).unwrap();
-        for dir in [
-            ".config",
-            ".config/systemd",
-            ".config/systemd/user",
-            ".config/systemd/user/default.target.wants",
-        ] {
-            fs::set_permissions(f.home.join(dir), fs::Permissions::from_mode(0o700)).unwrap();
-        }
+        private_dir(&wants).unwrap();
         for app in ["deploy", "deploy-agent"] {
             symlink("x", wants.join(format!("hgl-v3-{app}-a.service"))).unwrap();
         }
