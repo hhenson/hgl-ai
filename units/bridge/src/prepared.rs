@@ -544,6 +544,7 @@ mod tests {
         let doc = Arc::new(tokio::sync::Mutex::new(Record {
             name: key,
             revision: None,
+            lease: None,
             writing: None,
             value: Value::Null,
         }));
