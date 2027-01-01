@@ -650,27 +650,38 @@ async fn why_finds_the_placements_of_a_task_in_a_long_history_of_others() {
         assert_eq!(listed.count(), lists, "{error}");
     }
 
-    // Where the builds after it cannot be listed, a line says that these are not all.
+    // Where they cannot be listed again, a line says that these are not all, and why.
     let mut hub = Altered::new(&ctx);
-    hub.fail_document = Some((names[bad].clone(), denied));
+    hub.fail_document = Some((names[bad].clone(), denied.clone()));
     hub.fail_relist = Some("doc.builder.build.");
     let (builds, beside) = shown(&hub).await;
     assert_eq!(builds, [id(first)]);
-    let cut = "Ready placements under doc.builder.build. are incomplete: second listing failed";
+    let cut = format!(
+        "Ready placements under doc.builder.build. are incomplete: {denied}; \
+         listing them again: second listing failed"
+    );
     assert_eq!(beside, [cut]);
 
-    // A build that goes between the listing and its read is passed over.
+    // The builds change while they are read, and the listing ends. Only what the second
+    // one finds is shown: not the first build, which is gone, and the one now before it.
     let builder = p.connect("builder.host-b");
-    let gone = names[bad].clone();
+    let (now, was, gone) = (50, names[first].clone(), names[bad].clone());
+    let (name, build) = (names[now].clone(), id(now));
     let hub = Altered::new(&ctx);
     *hub.during.lock().unwrap() = Some((
         |name, _| name == "doc.builder.build.20261228-051000-000096",
         Box::pin(async move {
-            let doc = builder.doc_get(&gone).await.unwrap().unwrap();
-            builder.doc_delete(&gone, doc.revision).await.unwrap();
+            let read = async |name: &str| builder.doc_get(name).await.unwrap().unwrap();
+            let mut doc = read(&was).await;
+            doc.value["id"] = build;
+            let at = read(&name).await.revision;
+            builder.doc_update(&name, doc.value, at).await.unwrap();
+            builder.doc_delete(&was, doc.revision).await.unwrap();
+            let at = read(&gone).await.revision;
+            builder.doc_delete(&gone, at).await.unwrap();
         }),
     ));
     let (builds, beside) = shown(&hub).await;
-    assert_eq!(builds, [id(first), id(last)]);
+    assert_eq!(builds, [id(now), id(last)]);
     assert_eq!(beside, [""; 0]);
 }

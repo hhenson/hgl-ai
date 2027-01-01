@@ -434,36 +434,38 @@ async fn ready_placements(
         }
     };
     let mut rows = Vec::new();
-    let mut last = String::new();
-    loop {
+    let mut unreads = Vec::new();
+    let ended = loop {
         match builds.next().await {
-            None => return rows,
-            Some(Ok(DocRow::Doc(doc))) => {
-                rows.extend(placement(&doc, task));
-                last = doc.name;
+            None => {
+                beside.append(&mut unreads);
+                return rows;
             }
+            Some(Ok(DocRow::Doc(doc))) => rows.extend(placement(&doc, task)),
             Some(Ok(DocRow::Unread(UnreadDoc { name, reason, .. }))) => {
-                beside.push(unread(&name, &reason));
-                last = name;
+                unreads.push(unread(&name, &reason));
             }
             // It ends the stream and does not say which build it is of.
-            Some(Err(_)) => break,
+            Some(Err(e)) => break e,
         }
-    }
+    };
     drop(builds);
 
-    // The builds after the last one given, each by itself, so that an error of one is
-    // named and hides none of the others.
+    // Each build by itself, so that an error of one is named and hides none of the
+    // others. From the beginning, in place of what was read: the bucket can have been
+    // made again, and what it held before says nothing of what it holds now.
     let keys = match hub.doc_keys(BUILDS).await {
         Ok(keys) => keys,
         Err(e) => {
+            beside.append(&mut unreads);
             beside.push(line(&format!(
-                "Ready placements under {BUILDS} are incomplete: {e}"
+                "Ready placements under {BUILDS} are incomplete: {ended}; listing them again: {e}"
             )));
             return rows;
         }
     };
-    let mut builds = futures::stream::iter(keys.into_iter().filter(|key| *key > last))
+    rows.clear();
+    let mut builds = futures::stream::iter(keys)
         .map(|key| async move { (hub.doc_get(&key).await, key) })
         .buffered(reads);
     while let Some((read, key)) = builds.next().await {
