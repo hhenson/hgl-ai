@@ -340,10 +340,10 @@ every 10 seconds. After 30 seconds without a refresh, the commands show
 the run's own queue reason again.
 
 The host row records when a queue first has a free place and resets that
-time on a step start. It also reports the threshold for the queue alert.
-Set `queue_stall_seconds` under `[tester]` and restart to change the default
-of 180 seconds. The watcher work in #6292 covers raising and clearing the
-alert and treating zero as disabled.
+time on a step start. Its `queue_stall_seconds` field carries the effective
+alert threshold. The tester uses `tester.queue_stall_seconds.HOST` from rules
+when set, then `[tester]` on the host, then the default of 180 seconds.
+Zero disables the alert.
 
 Each step starts by the tester's own program, inside cap. The tester keeps a copy of itself
 for that, in `program` of its `root`, from its start to its end. So a roll that replaces the
@@ -676,8 +676,8 @@ stay private. Tester copies new entries to staging and renames them under
 a lock. The first complete publication wins.
 
 The host keeps entries under `test-reuse` in the tester root, outside
-task and run cleanup. Set `reuse_seconds` in `[tester]` and restart to
-change the maximum age from seven days (604800 seconds). Zero disables
+task and run cleanup. The maximum age defaults to seven days (604800 seconds).
+Set `tester.reuse_seconds.HOST` in rules for new runs. Zero disables
 reuse and saving. Each opted-in step sweeps abandoned staging directories
 and expired entries across repositories. Expired entries miss for new
 readers. Each step lists the repository and keys it holds through retries.
@@ -696,7 +696,7 @@ and program names without the stack fields.
 
 Set `program_slots` in `[tester]` to limit concurrent requests on this host
 (default 2, range 1 to 16, applied at startup). Each uses an ordinary place
-behind waiting gates. Set `program_names` to limit names per request
+behind waiting gates. Use `tester.program_names.HOST` in rules to limit names per request
 (default 32, range 1 to 256).
 
 A request runs each selected program once with its prerequisites. Kept
@@ -880,11 +880,10 @@ status` shows them as `reserved` and `peak`, the latter with the limit.
 | `step_unmeasured_gib` | 32 | 1 to 32 | See above. |
 | `after_failure` | `finish-running` | `finish-running`, `go-on`, `stop` | What a run does after a step fails for good (hgl-ai#5711). Host file: `[tester]`. `finish-running`: running steps finish, and waiting steps start only if their usual passing time on this host is at most `after_failure_minutes`. `go-on`: every step runs. `stop`: running steps stop too. Left-out steps are `not-run` (`not run: STEP failed before it`) and the run fails. A night's run, a release's run, and `test override fresh` always go on. |
 | `after_failure_minutes` | 5 | 0 to 1440 | Longest usual step duration, in minutes, that may start under `after_failure = "finish-running"`. 0: no waiting step starts. Host file: `[tester]`. |
-| `step_poll_ms` | 1000 | 100 to 60000 | Host file only. How often a waiting run looks again for what another process released. |
+| `step_poll_ms` | 1000 | 100 to 60000 | How often a waiting run looks again for what another process released. |
 
 The ranges are those of the rules document. A host file may give `step_pool_gib` and
-`step_reserve_gib` up to 4294967295, as before there was a range. `doc.rules.v2` has no
-`tester` figure for those marked host file only, and one set there is shown as `unknown`.
+`step_reserve_gib` up to 4294967295.
 
 The `step_*` figures have the builder's names, defaults and meaning of 0 (hgl-ai#3191) and
 are set in `[tester.resources]` of the host file; `after_failure` and
@@ -896,6 +895,23 @@ with a command, and that goes over the host file's figure:
 
     hgl-ai rules set tester.slots.HOST 4 --reason TEXT
     hgl-ai rules set tester.step_jobs.HOST 8 --reason TEXT
+
+The same `tester.<figure>.<host>` form applies to these operating figures.
+Absent overrides use the host file or the defaults in
+[the setting inventory](settings.tsv). The tester publishes effective values
+in the host resource document's `in_force.figures`.
+
+| Use | Figures |
+| --- | --- |
+| Scratch and queue | `scratch_memory_gib`, `scratch_free_gib`, `queue_stall_seconds`, `reuse_seconds` |
+| Diagnostics and failure reports | `program_names`, `failed_tests`, `failed_lines`, `failed_line_bytes` |
+| Artifact reads and sizes | `artifact_wait_seconds`, `artifact_tries`, `build_artifacts_gib`, `step_artifacts_mib` |
+| Progress and service timing | `progress_per_minute`, `progress_wait_seconds`, `rules_retry_seconds`, `peer_grace_seconds` |
+| CPU sharing | `cpu_weight` |
+
+Rules may set these bounded numbers. Filesystem paths, step environment access,
+trusted peers, SDKs and hub grants are configured separately by the administrator.
+Diagnostic concurrency (`program_slots`) sizes the semaphore at startup.
 
 `null` in place of the value brings the host file's figure back. The tester follows
 `doc.rules.rules` and applies a change to waiting steps at once, with no restart. A running
@@ -942,18 +958,23 @@ that a restart needs stay below `root`.
 | `scratch_free_gib` | 2 | What must be free there when a run starts. 0: no limit. |
 | `scratch_memory_gib` | 0 | How much of the host's memory the directory can take. 0: it is on no disk in memory. |
 
-These three are read at the start, so a change needs a restart. Without `scratch` the other
-two count for nothing, and all is as before.
+The scratch path and host-file memory reservation are read at startup. Rules
+can change the reservation used for step admission and the free-space threshold
+used when a run starts. Without a configured scratch path, both figures have
+no effect.
 
 - **On a Mac**, with `scratch_memory_gib` above zero, the tester tries to mount an APFS
   disk of that size in memory at `/Volumes/<name>` with mode 0700. It does this after
   taking `tester.lock`, also when a standby takes over. It leaves an existing mount alone.
   Other unmounted paths or a failed setup give a warning and the usual checks still apply.
+  Rules only change admission accounting. On macOS the reservation stays at
+  least as large as the startup setting while that disk can still occupy memory.
 - **Together with `step_pool_gib`.** `scratch_memory_gib` is taken off the pool, after
   `step_pool_gib` and `step_reserve_gib` have set its size. Set it to the size of the disk,
   and `step_pool_gib` to what steps and scratch may take together: with 96 and 32 the steps
   get 64 GiB. `hgl-ai test resources` shows the pool's bytes that are left. It is taken off
-  also while the directory is missing. If nothing is left for steps, the start is refused.
+  also while the directory is missing. The tester refuses a configuration or
+  override that leaves no memory for steps.
 - **Checked** at the start, before each run and in `health` (`scratch`): the directory is
   there, can be written to and has room. If it is missing or cannot be written to, runs use
   the default. `health` has one line that says so and the log one warning, until the
@@ -1016,7 +1037,8 @@ once a second and recalculates when a pending update can be sent.
 files that one test step leaves may take together. `build_artifacts_gib` (1 to
 1024, default 16) is what a run takes of one build. `standby_return_seconds` (1
 to 300, default 2) is after how long a request that a standby gave back is given
-again. `rules_retry_seconds` (1 to 3600, default 30) is how long before the rules document
+again. Standby reads this delay from `[tester]` because it starts following
+rules only after taking the tester lock. `rules_retry_seconds` (1 to 3600, default 30) is how long before the rules document
 is watched again after its watch ended. `failed_tests` (1 to 20, default 10) is how many failed tests of a step show
 their output, `failed_lines` (1 to 1000, default 40) how many lines each, a quarter of them the last ones, and
 `failed_line_bytes` (40 to 4096, default 300) how much of a line. One test shows at most

@@ -40,23 +40,10 @@ pub(crate) mod reuse;
 pub(crate) mod scratch;
 use followed::{Followed, InForce};
 
-fn reuse_seconds() -> u64 {
-    7 * 24 * 3600
-}
-
-fn queue_stall_seconds() -> u32 {
-    180
-}
-
 #[derive(Deserialize)]
 pub struct Settings {
     pub host: String,
     pub root: PathBuf,
-    /// Alert when a queued test has free capacity but no step starts.
-    #[serde(default = "queue_stall_seconds")]
-    pub queue_stall_seconds: u32,
-    #[serde(default = "reuse_seconds")]
-    pub reuse_seconds: u64,
     /// The local builder's service root, set independently of any file offer.
     pub builder_root: Option<PathBuf>,
     #[serde(flatten)]
@@ -69,18 +56,9 @@ pub struct Settings {
     #[serde(default)]
     pub resources: crate::config::Builder,
     /// The directory in which a run's scratch lives. Without it that is inside `root`.
-    /// A restart applies a change of this and the next two.
+    /// Changing the directory requires restart.
     #[serde(default)]
     pub scratch: Option<PathBuf>,
-    /// What must be free there when a run starts. 0: no limit.
-    #[serde(default = "scratch_free_gib")]
-    pub scratch_free_gib: u32,
-    /// How much of the host's memory `scratch` can take. 0: it is not in memory.
-    #[serde(default)]
-    pub scratch_memory_gib: u32,
-}
-fn scratch_free_gib() -> u32 {
-    2
 }
 impl Settings {
     #[cfg(unix)]
@@ -109,13 +87,6 @@ impl Settings {
         match &self.scratch {
             Some(dir) if !dir.is_absolute() => Err("scratch is not an absolute path".into()),
             _ => Ok(()),
-        }
-    }
-    /// The memory that is for scratch and not for steps, in bytes.
-    fn scratch_memory(&self) -> u64 {
-        match self.scratch {
-            Some(_) => u64::from(self.scratch_memory_gib) << 30,
-            None => 0,
         }
     }
 }
@@ -945,13 +916,19 @@ impl Lane {
     }
     /// Where the scratch of the runs is, if that is set.
     pub(crate) fn scratch_check(&self) -> Option<hgl_ai_kit::Check> {
-        self.scratch.as_ref().map(scratch::Scratch::check)
+        self.scratch
+            .as_ref()
+            .map(|scratch| scratch.check(self.in_force_now().figures.scratch_free_gib))
     }
     /// The place of a run's scratch outside `root`, made anew. An error is why the run
     /// cannot start.
     pub(crate) fn place(&self, id: &str) -> Result<Option<scratch::Place>> {
         match &self.scratch {
-            Some(scratch) => scratch.place(id, &self.cfg.root.canonicalize()?),
+            Some(scratch) => scratch.place(
+                id,
+                &self.cfg.root.canonicalize()?,
+                self.figures().scratch_free_gib,
+            ),
             None => Ok(None),
         }
     }
@@ -1035,6 +1012,7 @@ impl Lane {
     pub(crate) fn step_figures(&self) -> (Value, Option<u64>) {
         let now = self.in_force_now();
         let mut report = now.rules.report();
+        driver::figures::report_figures(&now.figures, &mut report);
         report["after_failure"] = json!(now.figures.after_failure);
         report["after_failure_minutes"] = json!(now.figures.after_failure_minutes);
         let pool = self.admission.as_ref().map(|_| now.rules.total);
@@ -1056,7 +1034,11 @@ impl Lane {
     pub(crate) fn weight_check(&self) -> hgl_ai_kit::Check {
         self.launcher.share().check(self.figures().cpu_weight)
     }
-    /// Told when the host file changed a step figure or the CPU weight.
+    #[cfg(unix)]
+    pub(crate) fn cpu_weight_changes(&self) -> tokio::sync::watch::Receiver<u32> {
+        self.followed.cpu_weight()
+    }
+    /// Told when a host-file edit changes the effective figures.
     pub(crate) fn step_figure_changes(&self) -> tokio::sync::watch::Receiver<()> {
         self.followed.changes()
     }
@@ -1827,7 +1809,7 @@ impl Lane {
             let mut opts = opts;
             opts.reuse = Some(reuse::Store::new(
                 &self.cfg.root,
-                self.cfg.reuse_seconds,
+                figures.reuse_seconds,
                 &recipe.repo,
                 r,
                 b,
