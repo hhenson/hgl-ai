@@ -6,7 +6,7 @@ use hgl_ai_kit::hub::{Held, HeldDocs};
 use hgl_ai_kit::{Hub, HubError, Seat, Time, key_token};
 use serde_json::Value;
 
-use super::{HOST_PREFIX, PR_PREFIX, Picture, SEAT_PREFIX, TASK_PREFIX};
+use super::{HOST_CONTRACTS, HOST_PREFIX, PR_PREFIX, Picture, SEAT_PREFIX, TASK_PREFIX};
 use crate::{checks, ledger, schema};
 
 #[derive(Default)]
@@ -27,7 +27,7 @@ impl Prefix {
 
     // The values are in key order, excluding rejected rows. Move unchanged values
     // into the new order without cloning or validating their JSON again.
-    fn update(&mut self, docs: HeldDocs, contract: &str, values: &mut Vec<Value>) {
+    fn update(&mut self, docs: HeldDocs, contracts: &[&str], values: &mut Vec<Value>) {
         if Arc::ptr_eq(&docs, &self.previous) {
             return;
         }
@@ -46,7 +46,7 @@ impl Prefix {
                     continue 'rows;
                 }
             }
-            if schema::accepts(contract, &doc.value) {
+            if schema::first(contracts, &doc.value).is_some() {
                 values.push(doc.value.clone());
             } else {
                 rejected.insert(key.clone());
@@ -288,11 +288,11 @@ impl Cache {
         let p = &mut self.picture;
         let faults = &mut p.unknown.faults;
         faults.clear();
-        for (prefix, contract, values) in [
-            (HOST_PREFIX, "doc.state.host.v1", &mut p.hosts),
-            (SEAT_PREFIX, "doc.state.seat.v2", &mut p.seats),
-            (TASK_PREFIX, "doc.state.task.v1", &mut p.tasks),
-            (PR_PREFIX, "doc.state.pr.v1", &mut p.prs),
+        for (prefix, contracts, values) in [
+            (HOST_PREFIX, &HOST_CONTRACTS[..], &mut p.hosts),
+            (SEAT_PREFIX, &["doc.state.seat.v2"], &mut p.seats),
+            (TASK_PREFIX, &["doc.state.task.v1"], &mut p.tasks),
+            (PR_PREFIX, &["doc.state.pr.v1"], &mut p.prs),
         ] {
             let source = self.prefixes.entry(prefix).or_default();
             let result = if live {
@@ -303,9 +303,9 @@ impl Cache {
             };
             match result {
                 Ok(docs) => {
-                    source.update(docs, contract, values);
+                    source.update(docs, contracts, values);
                     for key in &source.rejected {
-                        faults.insert(key.clone(), format!("expected {contract}"));
+                        faults.insert(key.clone(), format!("expected {}", contracts.join(" or ")));
                     }
                 }
                 Err(e) => {
