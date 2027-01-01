@@ -97,6 +97,7 @@ pub struct Settings {
     // Optional read-only Git object stores on the executor, by repository.
     #[serde(default)]
     pub placement_sources: BTreeMap<String, String>,
+    /// setting: rights: repositories and platforms allowed for fixed main builds
     #[serde(default)]
     pub main_platforms: BTreeMap<String, MainPlatforms>,
     #[serde(default)]

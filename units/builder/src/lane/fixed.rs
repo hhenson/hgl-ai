@@ -4,8 +4,10 @@ use crate::{build::Trigger, unit};
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct MainPlatforms {
+    /// setting: rights: default platforms admitted for this repository
     #[serde(default)]
     platforms: Vec<String>,
+    /// setting: rights: platform allowlist replacing the repository default per unit
     #[serde(default)]
     units: BTreeMap<String, Vec<String>>,
 }
