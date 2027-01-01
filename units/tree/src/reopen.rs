@@ -468,7 +468,7 @@ impl Trees {
     /// Let a request in by the life that it names, under the place lock. A late one of
     /// an earlier life finds the place removed, whether or not a later life has it now.
     /// `check` can still refuse one that would be let in, by the record of the place as it
-    /// stands: it comes before anything is written.
+    /// stands: it comes before anything is written, a stopped release's record included.
     pub(crate) fn admit(
         &self,
         p: &Place,
@@ -500,8 +500,8 @@ impl Trees {
         let mut now = p.life()?;
         match life {
             Some(life) if life > now.life => {
-                p.check_user(Some(user))?;
                 check(&now)?;
+                p.check_user(Some(user))?;
                 now.life = life;
                 // One record has both: no stop leaves the later life under the old id.
                 now.opening = Some(new_id());

@@ -779,6 +779,11 @@ impl Recipe {
     /// in the builder's joint plan and stay intact in the packed file.
     #[cfg(unix)]
     pub(crate) fn test_plan(text: &str) -> Result<Self, RecipeError> {
+        Self::test_steps(text, false)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn test_steps(text: &str, allow_empty: bool) -> Result<Self, RecipeError> {
         let mut plan = Self::without_compile(text)?;
         for step in &mut plan.steps {
             let mut names = BTreeSet::new();
@@ -796,11 +801,15 @@ impl Recipe {
             }
             step.needs.retain(|n| !n.starts_with("resource:"));
         }
-        plan.validate()?;
+        plan.validate_steps(allow_empty)?;
         Ok(plan)
     }
 
     pub fn validate(&self) -> Result<(), RecipeError> {
+        self.validate_steps(false)
+    }
+
+    fn validate_steps(&self, allow_empty: bool) -> Result<(), RecipeError> {
         let bad = |m: String| Err(RecipeError::Invalid(m));
         if self.unit.as_deref().is_some_and(|s| !unit_ok(s)) {
             return bad("invalid unit".into());
@@ -871,7 +880,7 @@ impl Recipe {
         {
             return bad(format!("repo {:?}", self.repo));
         }
-        if self.steps.is_empty() {
+        if !allow_empty && self.steps.is_empty() {
             return bad("no steps".into());
         }
         if self

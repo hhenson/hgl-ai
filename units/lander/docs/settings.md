@@ -24,6 +24,7 @@
 | `figures.refusal_retry_seconds` | 3 | wait after a refused push, once fenced and settled |
 | `figures.retry_seconds` | 30 | wait after other errors |
 | `figures.ask_seconds` | 30 | wait for a gate request or cancellation reply |
+| `figures.repository_rounds` | 4 | maximum concurrent repository rounds, at least 1. Set in the host file only. Reducing it lets active rounds finish. Idle repositories and those waiting for a lease use no place. |
 | `figures.gates_ahead` | 6 | how many asks have a gate under way [at once](gates-ahead.md#gates-ahead), at least 1. With 1 only the first in line, and those that no builder took before. The builder's own limits say what runs |
 | `train_repositories` | [] | opt-in for repository trains with the sole `repository` target and for unit trains with named gate targets, including a single named unit. Unit trains require the coordinated Forge receiver switch described under [shared trains](trains.md#shared-trains-6010) |
 | `figures.train_reads` | 4 | maximum simultaneous pull reads per repository during train formation. Use 1 for serial reads |
@@ -54,7 +55,7 @@
 | `figures.decision_recovery_tries` | 3 | attempts per writer decision upgrade, including the first, at least 1 |
 | `figures.evidence_head_pages` | 16 | pages named inline in `doc.lander.evidence` before they move into the index, at least 1 |
 | `figures.evidence_batch` | 1 | maximum consecutive EVT places saved per delivery, at least 1. Larger values read ahead up to the next page boundary. Each delivery still gets its own acknowledgement after publication. |
-| `figures.evidence_page_cache` | 32 | read evidence pages kept in memory. Facts that name no number stay in memory beside them: for each repository the newest 8 MiB of their JSON text, about 70 MiB in memory. Older ones are read again for each selection |
+| `figures.evidence_page_cache` | 32 | completed evidence pages kept in memory. Concurrent readers share a pending read even at zero. For unnumbered facts, each repository also keeps the newest 8 MiB of JSON text (about 70 MiB in memory). Each selection reads older facts again. |
 | `figures.evidence_index_rows` | 256 | rows or child references per `doc.lander.evidence.index.<id>` document, 2 to 2048 |
 | `figures.evidence_index_cache` | 64 | read evidence index documents kept in memory |
 | `figures.evidence_missing_ranges` | 4096 | missing ranges kept when rebuilding `doc.lander.evidence` before merging the oldest, at least 1. With `evidence_head_pages` they fit in half a hub document |

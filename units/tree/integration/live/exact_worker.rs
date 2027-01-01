@@ -182,13 +182,14 @@ fn a_moved_task_needs_its_branch_named_whatever_the_forge_has_at_its_head() {
     at(&f, &f.ok(&["make"], unnamed(&f.head)), "topic", &f.head);
 }
 
-/// Every file below `dir` with its bytes.
+/// Every file below `dir` with its bytes, and every directory.
 fn files(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     let mut found = Vec::new();
     for entry in fs::read_dir(dir).into_iter().flatten() {
         let path = entry.unwrap().path();
         if path.is_dir() {
             found.extend(files(&path));
+            found.push((path, Vec::new()));
         } else {
             let bytes = fs::read(&path).unwrap();
             found.push((path, bytes));
@@ -248,6 +249,105 @@ fn an_unknown_branch_is_refused_before_a_later_life_or_a_gates_merge_changes_the
     // The build gets past the refusal, to the rule that a writer's tree is not moved.
     f.err(&["make"], merge, "not-at-head");
     at(&f, &f.ok(&["make"], of(71)), "topic", &f.head);
+}
+
+/// A free that stopped left its record pending. The refusal neither finishes nor drops it, and
+/// the next request that is let in does.
+#[test]
+fn an_unknown_branch_is_refused_before_a_stopped_release_is_settled() {
+    let f = Fixture::new();
+    f.topic();
+    second_host(&f);
+    let (places, salvage) = (f.root.join("second/.tasks"), f.root.join("second/salvage"));
+    let released = places.join("demo-12/released");
+    let pending = released.join("1.pending");
+    let refused = |ask: &Value, code: &str| {
+        let before = (files(&places), files(&salvage));
+        f.err(&["make"], ask.clone(), code);
+        assert_eq!((files(&places), files(&salvage)), before);
+    };
+    let unnamed = |user: &Value, life: Option<u64>| {
+        let mut ask = make();
+        ask["user"] = user.clone();
+        ask["create"]["refuse_unknown_branch"] = true.into();
+        if let Some(life) = life {
+            ask["life"] = life.into();
+        }
+        ask
+    };
+    let pend = |of: Value| {
+        let mut record = json!({"way":"release","key":SECOND_KEY,"reason":"x",
+            "released_at":"20261219T110000Z"});
+        for (name, value) in of.as_object().unwrap() {
+            record[name] = value.clone();
+        }
+        fs::create_dir_all(&released).unwrap();
+        fs::write(&pending, record.to_string()).unwrap();
+    };
+    let writer = turn("impl");
+    let at_base = |user: &Value| json!({"task": task(), "user": user, "at": f.base});
+    let reader = turn("review");
+    let of_reader = json!({"at": reader["turn"], "user": reader});
+
+    // The reader still has the tree, and then its claim is gone.
+    f.ok(&["make"], at_base(&reader));
+    pend(of_reader.clone());
+    for life in [None, Some(70)] {
+        refused(&unnamed(&writer, life), "in-use");
+    }
+    fs::remove_file(places.join("demo-12/demo-12/user.json")).unwrap();
+    for life in [None, Some(70)] {
+        refused(&unnamed(&writer, life), "branch-unknown");
+    }
+    // A record that cannot be trusted is still the first thing told.
+    fs::write(&pending, "{").unwrap();
+    refused(&unnamed(&writer, Some(70)), "user-unknown");
+    pend(of_reader);
+
+    // A build is let in, which finishes the record. It asks again while it has the tree.
+    f.ok(&["make"], at_base(&build()));
+    assert!(!pending.exists() && released.join("1.json").is_file());
+    fs::remove_file(released.join("1.json")).unwrap();
+    pend(json!({"at": build()["build"], "user": build()}));
+    for life in [None, Some(70)] {
+        refused(&unnamed(&build(), life), "branch-unknown");
+    }
+    f.ok(&["make"], at_base(&build()));
+    assert!(!pending.exists() && !released.join("1.json").exists());
+    f.free(SECOND_KEY, build());
+
+    // Nor does the empty directory go to which an unreadable claim was to be moved.
+    let kept = salvage.join("user-demo-12-x");
+    fs::create_dir_all(&kept).unwrap();
+    pend(json!({"at": "unreadable", "kept": kept.join("user.json")}));
+    refused(&unnamed(&writer, Some(70)), "branch-unknown");
+    f.ok(&["make"], at_base(&build()));
+    assert!(!pending.exists() && !kept.exists());
+}
+
+/// The journal alone says that the place had no branch, and the removal waits for a request
+/// that is let in.
+#[test]
+fn an_unknown_branch_is_refused_before_a_removal_that_stopped_is_finished() {
+    let f = Fixture::new();
+    f.topic();
+    second_host(&f);
+    let places = f.root.join("second/.tasks");
+    let retired = places.join(".retired-demo-12");
+    fs::create_dir_all(retired.join("demo-12/tmp")).unwrap();
+    let journal = json!({"result":{"key":SECOND_KEY,"salvage":null},"old":null,"life":7,
+        "unknown":false,"saved":[],"files":[],"disposal":"delete"});
+    fs::write(retired.join(".removal.json"), journal.to_string()).unwrap();
+    let mut ask = make();
+    ask["create"]["refuse_unknown_branch"] = true.into();
+    ask["life"] = 70.into();
+    let before = files(&places);
+    f.err(&["make"], ask.clone(), "branch-unknown");
+    assert_eq!(files(&places), before);
+
+    ask["create"]["branch"] = "topic".into();
+    at(&f, &f.ok(&["make"], ask), "topic", &f.head);
+    assert!(!retired.exists());
 }
 
 /// The caller that does not ask for the refusal gets a name from the title, as before.

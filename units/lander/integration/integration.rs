@@ -546,7 +546,7 @@ impl Attempts for Journal {
             .await?
             .wait(gate)
             .await?;
-        self.dispatch(remote, staged, mark, gate, &proof, current, || read)
+        self.dispatch(remote, staged, mark, gate, &proof, || current(), || read)
             .await
     }
 }
@@ -991,16 +991,20 @@ async fn changed_evidence_after_save_requires_reconciliation_without_a_push() ->
             .await?;
         let mut journal = Journal::acquire(h.clone(), "demo", "first", TTL).await?;
         journal.enqueue(&msg, Time::UNIX_EPOCH).await?;
-        let first = std::cell::Cell::new(true);
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let first = AtomicBool::new(true);
         let mut gate = peers.gate();
         // Simulate a changed exclusion on the second check, after saving
         // the attempt. The protected settings reader awaits #2645.
         let revoked = |sender: &str, seq| {
-            change == "revocation" && !first.get() && sender == "bridge.host-a" && seq <= 6
+            change == "revocation"
+                && !first.load(Ordering::Relaxed)
+                && sender == "bridge.host-a"
+                && seq <= 6
         };
         gate.revoked = &revoked;
         let position = async || {
-            if !first.replace(false) {
+            if !first.swap(false, Ordering::Relaxed) {
                 match change {
                     "tail" => return Ok(10),
                     "freeze" => {

@@ -14,7 +14,7 @@ impl Lander {
         ask: &'f LandAsk,
         path_failure: Option<(String, anyhow::Error)>,
         survey: &'f crate::journal::Survey,
-    ) -> futures::future::LocalBoxFuture<'f, Result<Looked>> {
+    ) -> futures::future::BoxFuture<'f, Result<Looked>> {
         let work = self.look(lane, s, ask, path_failure, Some(survey));
         Box::pin(crate::git::preview(work))
     }
@@ -29,7 +29,7 @@ impl Lander {
         asks: &'f [(LandAsk, (usize, usize))],
         refused_visits: &'f BTreeSet<u64>,
         formation: Formation<'f>,
-    ) -> futures::future::LocalBoxFuture<'f, Result<()>> {
+    ) -> futures::future::BoxFuture<'f, Result<()>> {
         Box::pin(self.formed(lane, r, s, asks, refused_visits, formation))
     }
 
@@ -171,7 +171,7 @@ impl Lander {
                 !lane.main_wait.contains_key(&a.request) && !refused_visits.contains(&a.pr)
             })
             .map(|(a, _)| (a.pr, a.task(), risk::Issues::new()));
-        Box::pin(survey.select(self, s, &lane.repo, evidence)).await?;
+        Box::pin(survey.select(self, &lane.repo, evidence)).await?;
         let width = s.figures.train_reads as usize;
         for (index, &entry) in ordered.iter().enumerate() {
             let (ask, place) = entry;
@@ -594,7 +594,7 @@ impl Lander {
                     // Where the intake is behind that news, it wakes the lane once it has it.
                     // A look before that would find the same group.
                     lane.train.as_mut().expect("preview").again =
-                        self.history.lock().await.through() >= news;
+                        self.evidence.read().through() >= news;
                     return Ok(());
                 }
             }
@@ -761,11 +761,7 @@ impl Lander {
             // reviewed plan of a unit absent from the comparison base.
             if cfg.is_none() || gate.search.is_some() {
                 let remote = lane.remotes.as_ref().context("no Git remotes")?;
-                (_, train.planned) = tip
-                    .unit_plan(gate, async |files| {
-                        crate::git::preview(remote.ws.texts(files)).await
-                    })
-                    .await?;
+                (_, train.planned) = crate::git::preview(tip.unit_plan(gate, &remote.ws)).await?;
             }
             train.targets = gate.whole()?;
         }
@@ -1010,7 +1006,7 @@ impl Lander {
             if remote.ws.remote_ref(&remote.forge, MAIN).await?.as_ref() != Some(main) {
                 return Ok(());
             }
-            let made = self.history.lock().await.made();
+            let made = self.evidence.read().made();
             let mut slot = r.slot.lock().await;
             let journal = self.journal(&mut slot, &lane.repo, &s.figures).await?;
             let record = failure.evidence(self.hub.as_ref()).await?;

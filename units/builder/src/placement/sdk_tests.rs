@@ -34,6 +34,11 @@ fn an_omission_cannot_enable_a_trigger_excluded_platform() {
         .left_out
         .push(serde_json::json!({"what":"package","package":"demo"}));
     assert!(!runnable(&recipe, &plan, &host));
+    plan.trigger = Trigger::Full;
+    assert!(!runnable(&recipe, &plan, &host));
+    plan.purpose = "main".into();
+    assert!(runnable(&recipe, &plan, &host));
+    plan.purpose = Default::default();
     plan.trigger = Trigger::ReleaseTag;
     assert!(runnable(&recipe, &plan, &host));
 }

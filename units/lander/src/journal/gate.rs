@@ -24,7 +24,7 @@ use crate::{
     standing::{Broken, Minimum, Standing, Status, ends, fails, on},
 };
 use anyhow::{Context, Result, ensure};
-use futures::future::LocalBoxFuture;
+use futures::future::BoxFuture;
 use hgl_ai_kit::{
     Hub, Message,
     hub::{Held, HeldDocs, Revision, StreamState},
@@ -121,7 +121,7 @@ pub struct Gate<'a> {
     pub risk_wait: chrono::Duration,
     /// The labels that keep a pull request from landing, as they are in force
     /// at each call.
-    pub hold_labels: &'a dyn Fn() -> Vec<String>,
+    pub hold_labels: &'a (dyn Fn() -> Vec<String> + Sync),
     /// The review judge's figures.
     pub limits: Limits,
     /// The target that changed. What else is to be proved is worked out again
@@ -132,11 +132,11 @@ pub struct Gate<'a> {
     /// The installed `hgl-ai-checks`.
     pub checks: Option<&'a Path>,
     pub work: &'a Works,
-    pub revoked: &'a dyn Fn(&str, u64) -> bool,
+    pub revoked: &'a (dyn Fn(&str, u64) -> bool + Sync),
     /// Whether an event about the change was delivered after these.
-    pub news: &'a dyn Fn() -> bool,
+    pub news: &'a (dyn Fn() -> bool + Sync),
     /// Called once both checks of an attempt hold, before the push.
-    pub held: &'a dyn Fn() -> LocalBoxFuture<'a, Result<()>>,
+    pub held: &'a (dyn Fn() -> BoxFuture<'a, Result<()>> + Sync),
 }
 
 #[derive(PartialEq, Eq)]
@@ -512,7 +512,7 @@ impl Gate<'_> {
         proof: &risk::Proof,
         train: Option<(&str, &super::TrainWork)>,
         owners: &Owners,
-        current_evt: impl AsyncFnOnce() -> Result<u64>,
+        current_evt: impl Future<Output = Result<u64>>,
     ) -> Result<(Decision, Checked<'a>)> {
         let (standing, decision) = self
             .weigh(
@@ -564,7 +564,7 @@ impl Gate<'_> {
             None,
             survey,
             survey.map_or(&Owners::default(), |s| &s.owners),
-            async || through.context("no EVT history"),
+            std::future::ready(through.context("no EVT history")),
         )
         .await
         .0
@@ -586,7 +586,7 @@ impl Gate<'_> {
         proof: Option<&risk::Proof>,
         survey: Option<&Survey>,
         owners: &Owners,
-        current_evt: impl AsyncFnOnce() -> Result<u64>,
+        current_evt: impl Future<Output = Result<u64>>,
     ) -> (Standing, Option<(Decision, Checked<'a>)>) {
         let mut st = Standing::default();
         if ask.pr != staged.pr || ask.head != staged.head {
@@ -884,7 +884,7 @@ impl Gate<'_> {
             None => None,
         };
         let current =
-            async { crate::tier::require_current(self.events, self.passed, current_evt().await?) };
+            async { crate::tier::require_current(self.events, self.passed, current_evt.await?) };
         st.take(1, current.await);
         if let Some((tier, tier_settings)) = &tier {
             if *tier_settings != settings {
@@ -1221,7 +1221,8 @@ impl Gate<'_> {
         let (mut passes, mut bases) = (Vec::new(), Vec::new());
         let each = targets
             .iter()
-            .flat_map(|t| t.platforms.iter().map(move |p| (&t.unit, p)));
+            .flat_map(|t| t.platforms.iter().map(move |p| (&t.unit, p)))
+            .collect::<Vec<_>>();
         for (unit, platform) in each {
             let work = self.work.get(&(unit.clone(), platform.clone()));
             let work = work.context("missing gate platform")?;

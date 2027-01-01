@@ -105,7 +105,10 @@ async fn an_ask_that_waits_for_good_lands_by_the_command_of_its_status() -> Resu
 }
 
 /// Run `act` with the overrides served, and no landing loop.
-pub(super) async fn serving<T>(lander: &Lander, act: impl Future<Output = Result<T>>) -> Result<T> {
+pub(super) async fn serving<T>(
+    lander: &Arc<Lander>,
+    act: impl Future<Output = Result<T>>,
+) -> Result<T> {
     tokio::select! {
         biased;
         done = act => done,

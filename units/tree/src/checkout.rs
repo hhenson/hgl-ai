@@ -717,7 +717,7 @@ impl Trees {
         if create["refuse_unknown_branch"] != true || create.get("branch").is_some() {
             return Ok(());
         }
-        p.check_user(Some(holder))?;
+        p.look_user(Some(holder))?;
         if life.branch.is_some() || real_dir(&p.dir)? && self.tree_branch(p, task)?.is_some() {
             return Ok(());
         }
