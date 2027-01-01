@@ -67,6 +67,74 @@ async fn kept_compile(
 }
 
 #[tokio::test(start_paused = true)]
+async fn integration_only_errors_fail_the_gate_without_running_tests() {
+    let site = Site::new(
+        r#"
+[[step]]
+name = "clippy"
+run = "cargo clippy --all-targets --locked -- -D warnings"
+parser = "cargo"
+"#,
+    )
+    .await;
+    // The marker is new in the checkout. The landed build recipe is still plain Clippy.
+    fs::write(
+        site.root
+            .path()
+            .join("task/src/units/demo/integration.toml"),
+        "",
+    )
+    .unwrap();
+    site.run(|_, step, _, _| {
+        assert_eq!(step.name, "clippy");
+        assert_eq!(step.cwd, "units/demo/.");
+        assert_eq!(
+            step.script,
+            "cargo clippy --all-targets --locked -- -D warnings && \
+             cargo clippy --bins --test 'integration*' --all-features --locked -- -D warnings"
+        );
+        StepRun {
+            exit: Some(101),
+            ..Script::pass()
+        }
+    });
+    submit(&site, FIRST, "demo").await;
+    let row = site.ended(FIRST).await;
+    site.worker.drained().await;
+    assert_eq!(row["status"], "fail", "{row}");
+    assert!(
+        row["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| { s["name"] == "clippy" && s["status"] == "fail" })
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn ready_lints_integration_even_without_a_lint_in_the_recipe() {
+    let site = Site::new("[[step]]\nname='compile'\nrun='true'\n").await;
+    fs::write(
+        site.root
+            .path()
+            .join("task/src/units/demo/integration.toml"),
+        "",
+    )
+    .unwrap();
+    site.submit(FIRST).await;
+    let row = site.ended(FIRST).await;
+    site.worker.drained().await;
+    assert_eq!(row["status"], "pass", "{row}");
+    assert!(
+        row["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| { s["name"] == "integration-clippy" && s["status"] == "pass" })
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn kept_compile_without_a_test_producer_records_an_invalid_request() {
     let site = compile_site(
         "demo",

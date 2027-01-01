@@ -73,7 +73,10 @@ impl Lane {
     // (hgl-ai#2688), from answering a gate. The base pins a reviewed plan.
     // `checks`: see `checks_choice`.
     pub(crate) fn ready_key(&self, b: &Value, base: &str, checks: &Value) -> Option<String> {
-        let policy = if b["repo"] != crate::unit::HOME && ready_can_answer_full_gate(b) {
+        // A pass from before #7961 can lack the integration lint of the checked-out unit.
+        let policy = if b["unit"] != crate::unit::REPOSITORY {
+            "ready.v7"
+        } else if b["repo"] != crate::unit::HOME && ready_can_answer_full_gate(b) {
             "ready.v6"
         } else {
             "ready.v5"
@@ -375,6 +378,16 @@ impl Lane {
             .filter(|s| omitted(&decisions, s, platform, Some(&self.arch)))
             .map(|s| s.name.clone())
             .collect();
+        if proof && b["steps"].is_null() && !recipe.steps.is_empty() {
+            let path = crate::unit::path(package, "integration.toml");
+            let entry = self.git(
+                &ws.src,
+                &["--literal-pathspecs", "ls-tree", "HEAD", "--", &path],
+            )?;
+            if !entry.is_empty() {
+                compile::add_integration_lint(&mut recipe, platform)?;
+            }
+        }
         let gate_plan = kept_full.then(|| {
             compile::evidence(
                 &recipe,

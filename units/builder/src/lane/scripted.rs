@@ -435,6 +435,15 @@ impl Executor for Script {
                 &file
             }
             ["--literal-pathspecs", "ls-tree", _, "--", path] if *path == dir => &unit_tree,
+            ["--literal-pathspecs", "ls-tree", "HEAD", "--", path]
+                if path.ends_with("integration.toml") =>
+            {
+                if Path::new(src).join(path).is_file() {
+                    &format!("100644 blob integration\t{path}")
+                } else {
+                    ""
+                }
+            }
             ["--no-replace-objects", "diff-tree", ..] => &change,
             ["ls-tree", "-r", "HEAD", "--", tests, ..] => {
                 let wait = self.pack.lock().unwrap().take();

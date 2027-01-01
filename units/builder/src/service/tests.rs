@@ -2306,6 +2306,7 @@ async fn a_ready_pass_from_before_the_base_policy_answers_no_gate() {
     let old_pins = key_of(json!(["ready.v3", input]));
     let before_batch_check = key_of(json!(["ready.v4", input]));
     let before_external_batch_check = key_of(json!(["ready.v5", input]));
+    let before_integration_lint = key_of(json!(["ready.v6", input]));
     let current = w.lane.ready_key(&ready, &main, &Value::Null).unwrap();
     assert!(old != current && old_pins != current);
     let mut gate = record(SECOND, "running");
@@ -2322,6 +2323,7 @@ async fn a_ready_pass_from_before_the_base_policy_answers_no_gate() {
         (old_pins, false),
         (before_batch_check, false),
         (before_external_batch_check, false),
+        (before_integration_lint, false),
         (current.clone(), true),
     ] {
         let mut proof = record(FIRST, "pass");

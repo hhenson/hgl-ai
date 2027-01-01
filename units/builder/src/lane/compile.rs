@@ -4,9 +4,51 @@ use super::*;
 use crate::recipe::{CompileKind, RecipeError};
 use std::collections::BTreeSet;
 
+const UNIT_LINT: &str = "cargo clippy --all-targets --locked -- -D warnings";
+const INTEGRATION_LINT: &str =
+    "cargo clippy --bins --test 'integration*' --all-features --locked -- -D warnings";
+
+fn integration_lint(cmd: &str) -> bool {
+    cmd == INTEGRATION_LINT
+        || cmd
+            .strip_prefix(UNIT_LINT)
+            .and_then(|s| s.strip_prefix(" && "))
+            == Some(INTEGRATION_LINT)
+}
+
+/// The lander checks the exact rows of a kept gate against the landed recipe.
+/// Extend the ordinary lint in place, sharing its Cargo output and failure status.
+pub(super) fn add_integration_lint(recipe: &mut Recipe, platform: Platform) -> Result<()> {
+    if let Some(step) = recipe.steps.iter_mut().find(|s| {
+        s.run_for(platform) == Some(UNIT_LINT)
+            && matches!(s.compile, None | Some(CompileKind::Check))
+            && s.cwd == "."
+            && s.on.is_none()
+            && s.target.is_none()
+            && s.package.is_none()
+    }) {
+        step.run = crate::recipe::Run::One(format!("{UNIT_LINT} && {INTEGRATION_LINT}"));
+    } else {
+        let name = "integration-clippy";
+        ensure!(
+            !recipe.steps.iter().any(|s| s.name == name),
+            invalid("reserved integration-clippy step name")
+        );
+        let step = json!({
+            "name": name, "run": INTEGRATION_LINT, "parser": "cargo",
+            "needs": ["tool:cargo"], "time": "30m"
+        });
+        recipe.steps.insert(0, serde_json::from_value(step)?);
+    }
+    Ok(())
+}
+
 // Only reviewed shell commands and literal Cargo arguments. In particular
 // never accept Cargo aliases or arguments after a test separator.
 fn classify(cmd: &str) -> Option<CompileKind> {
+    if integration_lint(cmd) {
+        return Some(CompileKind::Check);
+    }
     match cmd {
         "sh pack.sh"
         | "cargo test --locked --manifest-path units/checks/Cargo.toml --lib --no-run --message-format=json"
@@ -19,7 +61,7 @@ fn classify(cmd: &str) -> Option<CompileKind> {
         | "cargo fmt --check && rustfmt --edition 2024 --check src/main.rs"
         | "cargo clippy --all-targets --all-features --locked -- -D warnings"
         | "cargo clippy"
-        | "cargo clippy --all-targets --locked -- -D warnings" => return Some(CompileKind::Check),
+        | UNIT_LINT => return Some(CompileKind::Check),
         _ => (),
     }
     let mut words = cmd.split_ascii_whitespace();
@@ -233,6 +275,10 @@ fn select_steps(
         }
         let cargo = s.parser == crate::ParserKind::Cargo;
         match compile_kind(s, platform) {
+            // Integration lint is mandatory even without a quick-step request.
+            Some(CompileKind::Check) if s.run_for(platform).is_some_and(integration_lint) => {
+                names.insert(s.name.clone());
+            }
             Some(command @ (CompileKind::Suites | CompileKind::Build)) => {
                 suites |= command == CompileKind::Suites && (s.compile.is_some() || cargo);
                 names.insert(s.name.clone());
@@ -387,6 +433,21 @@ mod tests {
             assert_eq!(recipe.steps.len(), 1);
             assert_eq!(recipe.steps[0].name, "compile");
         }
+    }
+
+    #[test]
+    fn kept_unit_gate_lints_integration_without_changing_the_landers_rows() {
+        let mut recipe = Recipe::parse(include_str!("../../recipe.toml")).unwrap();
+        let b = json!({"purpose":"gate","full":true,"compile_only":{"keep":{}}});
+        let before = evidence(&recipe, None, true, &b, "tree", 1);
+        add_integration_lint(&mut recipe, Platform::Linux).unwrap();
+        assert_eq!(evidence(&recipe, None, true, &b, "tree", 1), before);
+        select(&mut recipe, &b, Platform::Linux).unwrap();
+        let lint = recipe.steps.iter().find(|s| s.name == "clippy").unwrap();
+        assert_eq!(
+            lint.run_for(Platform::Linux),
+            Some(format!("{UNIT_LINT} && {INTEGRATION_LINT}").as_str())
+        );
     }
 
     #[test]
