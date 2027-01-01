@@ -13,6 +13,9 @@ pub(crate) const IN_FORCE: &str = "doc.tester.resources.";
 
 pub(crate) use hgl_ai_kit::hub::one_minute_load as load;
 
+/// How often the step pool is looked at for the row and the alarm.
+const MEMORY_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
 struct Following {
     line: Arc<tokio::sync::watch::Sender<line::Line>>,
     lane: Arc<Lane>,
@@ -43,6 +46,8 @@ impl Worker {
     pub(crate) async fn follow_figures(&self, h: Bus) {
         let lane = self.lane.clone();
         let mut file = lane.step_figure_changes();
+        // The first row has it, so an idle pool writes no second one.
+        look_at_memory(&lane).await;
         let mut following = Following::new(self);
         let mut watch = following.open(h.as_ref()).await;
         while following.good.is_null() {
@@ -67,9 +72,17 @@ impl Worker {
         #[cfg(not(unix))]
         let weight = async {};
         let refresh = refresh_progress_rate(self.lane.clone());
+        let memory = follow_memory(self.lane.clone());
         let repair = repair_pool(self.lane.clone());
         let task = tokio::spawn(async move {
-            tokio::join!(wake, weight, refresh, repair, following.run(h, watch));
+            tokio::join!(
+                wake,
+                weight,
+                refresh,
+                memory,
+                repair,
+                following.run(h, watch)
+            );
         });
         if let Some(former) = self.figures.lock().unwrap().replace(task) {
             former.abort();
@@ -87,6 +100,22 @@ async fn refresh_progress_rate(lane: Arc<Lane>) {
         let lane = lane.clone();
         let _ = tokio::task::spawn_blocking(move || lane.figures()).await;
     }
+}
+
+/// Keep the row's `memory` and its alarm current, also while no step starts or ends.
+async fn follow_memory(lane: Arc<Lane>) {
+    if lane.pool().is_none() {
+        return;
+    }
+    loop {
+        tokio::time::sleep(MEMORY_EVERY).await;
+        look_at_memory(&lane).await;
+    }
+}
+
+async fn look_at_memory(lane: &Arc<Lane>) {
+    let lane = lane.clone();
+    let _ = tokio::task::spawn_blocking(move || lane.look_at_memory()).await;
 }
 
 /// Write the step pool's record again after a failed write, also once the work is handed
@@ -294,6 +323,7 @@ impl Following {
     async fn follow(&mut self, h: &dyn Hub, mut changes: Revisions) -> anyhow::Error {
         let mut file = self.lane.step_figure_changes();
         let mut line = self.line.subscribe();
+        let mut memory = self.lane.memory();
         // The file may have changed since the document was taken.
         self.reread(h).await;
         loop {
@@ -309,6 +339,7 @@ impl Following {
                     }
                 }
                 Ok(()) = line.changed() => self.show(h).await,
+                Ok(()) = memory.changed() => self.show(h).await,
                 Ok(()) = file.changed() => self.reread(h).await,
                 () = self.pause(h), if self.owes() || self.unsure => {
                     if self.unsure && let Err(error) = self.look(h).await {
@@ -474,6 +505,10 @@ impl Following {
             "draining":line.draining, "step_starts":line.starts,
             "queue_stall_seconds":self.good["figures"]["queue_stall_seconds"],
         });
+        let memory = self.lane.memory().borrow().clone();
+        if !memory.is_null() {
+            row["memory"] = memory;
+        }
         if line.waiting_can_use_free_place() && !line.held_back() {
             row["idle_since"] = self
                 .written
@@ -720,11 +755,15 @@ mod tests {
         }
 
         fn start(&self) -> Worker {
+            Worker::new(self.lane())
+        }
+
+        fn lane(&self) -> Lane {
             let path = self.dir.path().join("host.toml");
             let mut cfg: crate::lane::Settings =
                 hgl_ai_kit::settings::load_from(&path, "tester").unwrap();
             cfg.host_file = Some(path);
-            Worker::new(Lane::with_processors(cfg, crate::cap::Method::Rlimit, 16).unwrap())
+            Lane::with_processors(cfg, crate::cap::Method::Rlimit, 16).unwrap()
         }
 
         async fn set(&self, tester: Value) -> u64 {
@@ -1342,6 +1381,77 @@ mod tests {
         }
         drop(long);
         w.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_row_shows_the_memory_of_the_steps_once_it_was_looked_at() {
+        let site = Site::new();
+        let w = site.start();
+        let mut figures = Following::new(&w);
+        figures.take(site.h.as_ref(), None).await.unwrap();
+        assert!(site.row().await.get("memory").is_none());
+        assert!(w.lane.memory_check().is_none());
+        let looked = w.lane.memory();
+        w.lane.look_at_memory();
+        assert!(looked.has_changed().unwrap());
+        figures.show(site.h.as_ref()).await;
+        let row = site.row().await;
+        assert_eq!(row["memory"]["reserved_bytes"], 0);
+        assert!(row["memory"]["alarm"].is_null());
+        let check = w.lane.memory_check().unwrap();
+        assert!(check.detail.starts_with("reserved 0,"), "{}", check.detail);
+
+        // Where the ledger cannot be read no look succeeds.
+        let ledger = site.dir.path().join("ledger");
+        let away = site.dir.path().join("away");
+        std::fs::rename(&ledger, &away).unwrap();
+        std::fs::write(&ledger, "").unwrap();
+        w.lane.look_at_memory();
+        figures.show(site.h.as_ref()).await;
+        let row = site.row().await;
+        assert_eq!(row["memory"]["unavailable"], true);
+        assert_eq!(row["memory"]["reserved_bytes"], 0);
+        let check = w.lane.memory_check().unwrap();
+        assert!(check.detail.contains("failed"), "{}", check.detail);
+        std::fs::remove_file(&ledger).unwrap();
+        std::fs::rename(&away, &ledger).unwrap();
+        w.lane.look_at_memory();
+        assert!(w.lane.memory().borrow().get("unavailable").is_none());
+    }
+
+    /// hgl-ai#7288: a run goes on in the earlier tester, which writes the row no more.
+    #[tokio::test(start_paused = true)]
+    async fn after_a_handover_the_row_has_the_waits_of_the_earlier_tester() {
+        let site = Site::new();
+        let (mut before, mut after) = (site.lane(), site.lane());
+        let clocks = (before.script_pool(), after.script_pool());
+        let (earlier, next) = (Worker::new(before), Worker::new(after));
+        let held = earlier.lane.pool().unwrap().hold_and_wait("run-a");
+        earlier.quiesce();
+        earlier.hand_over().await;
+        let h = site.h.as_ref();
+        let mut figures = Following::new(&next);
+        clocks.0(360);
+        clocks.1(360);
+        next.lane.look_at_memory();
+        figures.take(h, None).await.unwrap();
+        let memory = site.row().await["memory"].take();
+        assert_eq!(memory["waiting_steps"], 1);
+        assert_eq!(memory["oldest_wait"]["seconds"], 360);
+        let alarm = memory["alarm"].as_str().unwrap();
+        assert!(
+            alarm.starts_with("step run-a has waited 6 minutes"),
+            "{alarm}"
+        );
+
+        drop(held);
+        next.lane.look_at_memory();
+        figures.show(h).await;
+        let memory = site.row().await["memory"].take();
+        assert_eq!(memory["waiting_steps"], 0);
+        assert!(memory["oldest_wait"].is_null() && memory["alarm"].is_null());
+        earlier.shutdown().await;
+        next.shutdown().await;
     }
 
     async fn check_idle_interval(site: &Site, figures: &mut Following) {
