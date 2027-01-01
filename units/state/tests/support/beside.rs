@@ -1065,6 +1065,8 @@ async fn the_tail_is_measured_after_the_read() {
     held.reached().await;
     apply(&old, &c, issue(403), 3).await;
     apply(&old, &c, issue(404), 4).await;
+    // The first place leaves the index and the second is in both sources.
+    crate::past::move_in(c.hub.as_ref(), &[], std::slice::from_ref(&(1..=2)), &[2]).await;
     held.open();
     assert!(futures::poll!(&mut standby).is_pending());
     assert!(get(&c, "handoff").await["ready"].is_null());

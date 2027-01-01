@@ -42,7 +42,14 @@ async fn routes(ctx: &Ctx, m: &Message) -> bool {
 async fn a_statement_that_a_bridge_repeats_costs_two_reads() {
     let (p, unit, ctx, m) = setup_route(14, false, false).await;
     let answering = p.answer_requests(&unit).await;
-    play(&ctx, &m).await;
+    // One service, which reads the rules at its first event alone.
+    let d = service();
+    let cost = async |ctx: &Ctx, m: &Message| {
+        let (ctx, calls) = counted(ctx);
+        assert_eq!(d.handle(&ctx, m).await, Handled::Done);
+        std::mem::take(&mut *calls.lock().unwrap())
+    };
+    cost(&ctx, &m).await;
     bound_astra(&p).await;
     let first = cost(&ctx, &now(40, "idle")).await;
     assert!(first.iter().any(|call| call == POOL), "{first:?}");
@@ -78,6 +85,53 @@ async fn seat_repeats_use_the_new_limit_after_the_rules_event() {
     assert!(!route(&now(41, "idle")).await);
     route(&changed(42)).await;
     assert!(route(&now(43, "idle")).await);
+    assert!(answering.findings().is_empty());
+}
+
+/// The start of a service without a readiness socket reads no rules.
+#[tokio::test]
+async fn the_first_repeat_after_a_restart_uses_the_live_limit() {
+    let (p, unit, ctx, m) = setup_route(14, false, false).await;
+    let answering = p.answer_requests(&unit).await;
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["coordinator"] = json!({"seat_repeat_s": 0});
+    })
+    .await;
+    play(&ctx, &m).await;
+    bound_astra(&p).await;
+    assert!(routes(&ctx, &now(40, "idle")).await);
+    // Each `play` is a new service.
+    assert!(routes(&ctx, &at(now(41, "idle"), 10)).await);
+    assert!(answering.findings().is_empty());
+}
+
+/// Invalid rules can hold a shorter limit, so they are no reason to skip a repeat.
+#[tokio::test]
+async fn invalid_rules_at_a_restart_let_no_repeat_be_skipped() {
+    let (p, unit, ctx, m) = setup_route(14, false, false).await;
+    let answering = p.answer_requests(&unit).await;
+    play(&ctx, &m).await;
+    bound_astra(&p).await;
+    assert!(routes(&ctx, &now(40, "idle")).await);
+    let set = async |coordinator: Value| {
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            r["coordinator"] = coordinator;
+        })
+        .await;
+    };
+    set(json!({"seat_repeat_s": 0, "history_reads": 0})).await;
+    let d = service();
+    let route = async |m: &Message| {
+        let (counting, calls) = counted(&ctx);
+        assert_eq!(d.handle(&counting, m).await, Handled::Done);
+        calls.lock().unwrap().iter().any(|call| call == POOL)
+    };
+    for seq in [41, 42] {
+        assert!(route(&at(now(seq, "idle"), 10)).await, "{seq}");
+    }
+    // Usable ones are in force from the next statement on.
+    set(json!({"seat_repeat_s": 60})).await;
+    assert!(!route(&at(now(43, "idle"), 20)).await);
     assert!(answering.findings().is_empty());
 }
 
