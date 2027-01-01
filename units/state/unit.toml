@@ -55,6 +55,7 @@ consumes = [
   "evt.tester.progress.v1",
   "evt.tester.run.v1",
   "evt.tester.verdict.v1",
+  "evt.tester.verdict.v2",
   "evt.usage.cost.v1",
   "evt.usage.spent.v1",
   "evt.watcher.stall.v2",
