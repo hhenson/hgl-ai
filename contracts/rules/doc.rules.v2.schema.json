@@ -4252,6 +4252,11 @@
           "type": "object",
           "description": "Seconds for a durable reader's pull. Default 2.",
           "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 30}
+        },
+        "return_after_s": {
+          "type": "object",
+          "description": "Added (hgl-ai#8489): seconds until the hub gives a request again that a service returned while it stands by. At most the hub's own wait for an acknowledgement. Default 2.",
+          "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 300}
         }
       }
     },
