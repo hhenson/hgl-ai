@@ -54,7 +54,7 @@ async fn a_result_one_byte_over_the_limit_is_not_committed_and_the_last_one_stay
     let (rig, reply) = sized(1).await;
     assert_eq!(reply.state, ReplyState::Refused);
     let doc = rig.doc().await.unwrap().value;
-    valid("doc.forge.risk.v1", &doc);
+    valid("doc.forge.risk.v2", &doc);
     assert_eq!(doc["state"], "refreshing");
     assert_eq!(doc["read"]["complete"], true);
     assert_eq!(doc["read"]["refresh"]["asks"], json!(["ask-0"]));
@@ -136,7 +136,7 @@ async fn a_seen_label_that_does_not_fit_is_left_out_and_the_memory_says_so() {
             .await;
         assert_eq!(reply.state, ReplyState::Refused);
         let mut doc = rig.doc().await.unwrap().value;
-        valid("doc.forge.risk.v1", &doc);
+        valid("doc.forge.risk.v2", &doc);
         assert_eq!(doc["read"], full["read"]);
         assert_eq!(doc["seen"]["whole"], false);
         // At most the word that the memory is not whole uses the room.

@@ -6,40 +6,27 @@ use hgl_ai_kit::{
     Seat, SendReceipt, Time, hub::Result,
 };
 use serde_json::Value;
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::{Arc, Mutex};
 
 pub struct RejectOnce {
     hub: Arc<dyn Hub>,
     point: Mutex<Option<String>>,
     reads: Arc<Mutex<Vec<String>>>,
-    removal: Mutex<Option<(String, Arc<Removal>)>>,
+    removal: Mutex<Option<(String, Arc<Held>)>>,
+    write: Mutex<Option<(String, Arc<Held>)>>,
+    read: Mutex<Option<(String, Arc<Held>)>>,
+    answer: Mutex<Option<(String, Arc<Held>)>>,
     always: Mutex<Option<String>>,
     part: Mutex<Option<(usize, bool)>>,
-    copies: AtomicBool,
     /// The next write of this document is made, and its answer lost.
     unanswered: Mutex<Option<String>>,
 }
 
-/// A removal that is held until it is let go.
+/// A removal, a write or a read that is held until it is let go.
 #[derive(Default)]
-pub struct Removal {
+pub struct Held {
     pub reached: tokio::sync::Notify,
     pub open: tokio::sync::Notify,
-}
-
-/// Write a document 100 times that no picture has.
-pub async fn write_other(hub: &dyn Hub) {
-    let name = "doc.state.alive.other";
-    for _ in 0..100 {
-        let value = Value::Null;
-        match hub.doc_get(name).await.unwrap() {
-            Some(doc) => hub.doc_update(name, value, doc.revision).await.unwrap(),
-            None => hub.doc_create(name, value).await.unwrap(),
-        };
-    }
 }
 
 impl RejectOnce {
@@ -49,18 +36,49 @@ impl RejectOnce {
             point: Mutex::default(),
             reads: Arc::default(),
             removal: Mutex::default(),
+            write: Mutex::default(),
+            read: Mutex::default(),
+            answer: Mutex::default(),
             always: Mutex::default(),
             part: Mutex::default(),
-            copies: AtomicBool::default(),
             unanswered: Mutex::default(),
         })
     }
 
     /// Hold the next removal of the document `name`.
-    pub fn hold_removal(&self, name: &str) -> Arc<Removal> {
-        let held = Arc::<Removal>::default();
+    pub fn hold_removal(&self, name: &str) -> Arc<Held> {
+        let held = Arc::<Held>::default();
         *self.removal.lock().unwrap() = Some((name.into(), held.clone()));
         held
+    }
+
+    /// Hold the next write of the document `name`.
+    pub fn hold_write(&self, name: &str) -> Arc<Held> {
+        let held = Arc::<Held>::default();
+        *self.write.lock().unwrap() = Some((name.into(), held.clone()));
+        held
+    }
+
+    /// Hold the next read of the document `name`.
+    pub fn hold_read(&self, name: &str) -> Arc<Held> {
+        let held = Arc::<Held>::default();
+        *self.read.lock().unwrap() = Some((name.into(), held.clone()));
+        held
+    }
+
+    /// Hold the answer to the making of the document `name`, which is there by then.
+    pub fn hold_answer(&self, name: &str) -> Arc<Held> {
+        let held = Arc::<Held>::default();
+        *self.answer.lock().unwrap() = Some((name.into(), held.clone()));
+        held
+    }
+
+    async fn wait(&self, of: &Mutex<Option<(String, Arc<Held>)>>, name: &str) {
+        let held = of.lock().unwrap().take_if(|(of, _)| of == name);
+        if let Some((_, held)) = held {
+            held.reached.notify_one();
+            held.open.notified().await;
+        }
     }
 
     pub fn lose_answer(&self, name: &str) {
@@ -76,26 +94,20 @@ impl RejectOnce {
         *self.always.lock().unwrap() = point.map(Into::into);
     }
 
-    /// Fail the making of one part of a saved picture, after `n` more of them. With
-    /// `written` only its answer is lost, and 100 other writes come just before it.
+    /// Fail the write of one part of a saved picture, after `n` more of them. With
+    /// `written` only its answer is lost.
     pub fn fail_part(&self, n: usize, written: bool) {
         *self.part.lock().unwrap() = Some((n, written));
-    }
-
-    /// Write a part of a saved picture that is there again as it is, as earlier
-    /// builds did.
-    pub fn copy_parts(&self) {
-        self.copies.store(true, Ordering::Relaxed);
     }
 
     pub fn part_failed(&self) -> bool {
         self.part.lock().unwrap().is_none()
     }
 
-    /// Some: the making of `name` fails, and whether it is written.
+    /// Some: the write of `name` fails, and whether it is written.
     fn fails(&self, name: &str) -> Option<bool> {
         let part = name.strip_prefix("doc.state.picture.")?;
-        if part.starts_with("head.") {
+        if part.starts_with("head.") || part == "folds" {
             return None;
         }
         let mut next = self.part.lock().unwrap();
@@ -186,6 +198,7 @@ impl Hub for RejectOnce {
     }
     async fn doc_get(&self, name: &str) -> Result<Option<Doc>> {
         self.reads.lock().unwrap().push(name.into());
+        self.wait(&self.read, name).await;
         self.hub.doc_get(name).await
     }
     async fn doc_get_at(&self, name: &str, revision: Revision) -> Result<Option<Doc>> {
@@ -193,13 +206,13 @@ impl Hub for RejectOnce {
         self.hub.doc_get_at(name, revision).await
     }
     async fn doc_create(&self, name: &str, value: Value) -> Result<Revision> {
+        self.wait(&self.write, name).await;
         let fails = self.fails(name);
-        if fails == Some(true) {
-            write_other(self.hub.as_ref()).await;
-        }
         if fails != Some(false) {
             let made = self.hub.doc_create(name, value).await;
-            if fails.is_none() {
+            self.wait(&self.answer, name).await;
+            let lost = self.unanswered.lock().unwrap().take_if(|of| of == name);
+            if fails.is_none() && lost.is_none() {
                 return made;
             }
         }
@@ -207,14 +220,15 @@ impl Hub for RejectOnce {
     }
     async fn doc_update(&self, name: &str, value: Value, revision: Revision) -> Result<Revision> {
         self.check(name)?;
-        let part = name.strip_prefix("doc.state.picture.");
-        let part = part.is_some_and(|part| !part.starts_with("head."));
-        if part && self.copies.load(Ordering::Relaxed) {
-            let old = self.hub.doc_get(name).await?;
-            let value = old.map_or(value, |doc| doc.value);
-            return self.hub.doc_update(name, value, revision).await;
+        self.wait(&self.write, name).await;
+        let fails = self.fails(name);
+        if fails == Some(false) {
+            return Err(HubError::Invalid(format!("no answer for {name}")));
         }
         let made = self.hub.doc_update(name, value, revision).await?;
+        if fails.is_some() {
+            return Err(HubError::Invalid(format!("no answer for {name}")));
+        }
         let lost = self.unanswered.lock().unwrap().take_if(|of| of == name);
         match lost {
             Some(_) => Err(HubError::Unreachable {
@@ -225,14 +239,8 @@ impl Hub for RejectOnce {
         }
     }
     async fn doc_delete(&self, name: &str, revision: Revision) -> Result<()> {
-        let held = {
-            let mut removal = self.removal.lock().unwrap();
-            removal.take_if(|(of, _)| of == name)
-        };
-        if let Some((_, held)) = held {
-            held.reached.notify_one();
-            held.open.notified().await;
-        }
+        self.check(&format!("delete:{name}"))?;
+        self.wait(&self.removal, name).await;
         self.hub.doc_delete(name, revision).await
     }
     async fn doc_watch(&self, name: &str) -> Result<Revisions> {
