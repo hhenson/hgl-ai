@@ -12,7 +12,10 @@ use hgl_ai_kit::settings::load_from;
 use serde_json::{Value, json};
 use std::{
     path::PathBuf,
-    sync::{Mutex, MutexGuard},
+    sync::{
+        Mutex, MutexGuard,
+        atomic::{AtomicU32, Ordering},
+    },
 };
 use tokio::sync::watch;
 
@@ -53,6 +56,8 @@ pub(super) struct Followed {
     pub(super) processors: usize,
     has_scratch: bool,
     startup_scratch_gib: u32,
+    /// The size of the disk in memory that is mounted there, whoever made it.
+    mounted_scratch_gib: AtomicU32,
     now: Mutex<InForce>,
     /// Told when effective figures change after a host-file edit.
     changed: watch::Sender<()>,
@@ -84,6 +89,7 @@ impl Followed {
             processors,
             has_scratch,
             startup_scratch_gib,
+            mounted_scratch_gib: AtomicU32::new(0),
             now: Mutex::new(now),
             changed: watch::channel(()).0,
             progress_rate: watch::channel(cfg.figures.progress_per_minute).0,
@@ -144,6 +150,19 @@ impl Followed {
         Ok(())
     }
 
+    /// The scratch is a disk in memory of `gib`, which no smaller figure makes smaller.
+    pub fn mounted(&self, gib: u32) -> Result<(), String> {
+        let mut now = self.read();
+        self.mounted_scratch_gib.store(gib, Ordering::Relaxed);
+        let (figures, rules) = self.effective(&now.host_figures, &now.resources, &now.set)?;
+        if figures != now.figures {
+            self.publish(&mut now, figures, rules);
+            self.changed.send_replace(());
+            tracing::info!(gib, in_force = %*now, "the scratch disk in memory is larger than set");
+        }
+        Ok(())
+    }
+
     fn effective(
         &self,
         file: &Figures,
@@ -155,6 +174,8 @@ impl Followed {
         if cfg!(target_os = "macos") && self.has_scratch {
             figures.scratch_memory_gib = figures.scratch_memory_gib.max(self.startup_scratch_gib);
         }
+        let mounted = self.mounted_scratch_gib.load(Ordering::Relaxed);
+        figures.scratch_memory_gib = figures.scratch_memory_gib.max(mounted);
         let scratch = scratch_bytes(self.has_scratch, figures.scratch_memory_gib);
         let rules = together(resources, set, self.ram, scratch, self.processors)?;
         Ok((figures, rules))
@@ -305,6 +326,25 @@ mod tests {
         assert_eq!(followed.read().rules.total, total - (4 << 30));
         followed.set(json!({})).unwrap();
         assert_eq!(followed.read().rules.total, total);
+    }
+
+    /// Neither the host file nor the rules can count less than the disk takes (hgl-ai#8186).
+    #[test]
+    fn a_mounted_disk_keeps_its_size_off_the_pool() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = serde_json::from_value(json!({
+            "host":"test-a", "root":dir.path(), "scratch":dir.path(), "scratch_memory_gib":1,
+        }))
+        .unwrap();
+        let followed = Followed::new(&cfg, RAM, 8).unwrap();
+        let total = followed.read().rules.total;
+        followed.mounted(8).unwrap();
+        assert_eq!(followed.read().rules.total, total - (7 << 30));
+        followed.set(json!({"scratch_memory_gib":2})).unwrap();
+        assert_eq!(followed.read().rules.total, total - (7 << 30));
+        followed.set(json!({"scratch_memory_gib":9})).unwrap();
+        assert_eq!(followed.read().rules.total, total - (8 << 30));
+        assert!(followed.mounted(128).is_err());
     }
 
     #[test]

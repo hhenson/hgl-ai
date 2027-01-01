@@ -1,0 +1,9 @@
+{
+  "stall_limits": {
+    "bucket_keys": {
+      "units": {
+        "forge": 300000
+      }
+    }
+  }
+}
