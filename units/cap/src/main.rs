@@ -8,7 +8,7 @@ use hgl_ai_cap::{
 #[cfg(target_os = "linux")]
 use hgl_ai_cap::{
     POOLED_ENV, SHARE_ENV, SLICE_ENV,
-    admission::{self, Host, Inside, Nested, Share},
+    host::{self, Host, Inside, Nested, Share},
 };
 use std::ffi::OsString;
 use std::io::Write as _;
@@ -147,13 +147,13 @@ fn admit(bytes: u64) -> std::io::Result<Admission> {
     if var(POOLED_ENV).is_some() {
         return Ok(Admission::Exempt);
     }
-    if admission::confined() {
-        admission::in_sandbox()?;
+    if host::confined() {
+        host::in_sandbox()?;
         return Ok(Admission::Inside { _share: None });
     }
     let (share, slice) = (var(SHARE_ENV), var(SLICE_ENV));
     let file = hgl_ai_kit::settings::default_path().ok();
-    let (default, read) = admission::host_settings(file);
+    let (default, read) = host::host_settings(file);
     let host = Host::native(default, read)?;
     let say = |line| eprintln!("{PREFIX}: {line}");
     match host.join(share.as_deref(), slice.as_deref(), say)? {

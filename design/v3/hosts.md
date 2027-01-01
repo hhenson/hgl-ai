@@ -161,7 +161,7 @@ Each slice that builds a part removes its row here.
 | Order of builds | The order above. By default `artifact` goes before `iterate` and the age is 60 minutes. The settings below can change both for a host |
 | Order of test runs | Gates first, then the repository with fewer gates running, then arrival. A test run of a fixed `main` comes last. No age, class or priority |
 | Replaced artifact build | It ends when it reaches the front. One that runs goes on |
-| Which host | Builds: [placement](../../units/builder/docs/placement.md). A Ready: **coordinator**, asked by the builder, where `ready_placement` is on. A test run that is tied to no host: a live tester, then a free place, then the lowest load, then the fewest places in use. The run of a placed Ready stays on the host of its build |
+| Which host | Builds: [placement](../../units/builder/docs/placement.md). A Ready and an [author's own build](../../units/builder/docs/placement.md#an-authors-own-build): **coordinator**, asked by the builder, where `ready_placement` is on. An author's own build can stay on a warm host without that question. A test run that is tied to no host: a live tester, then a free place, then the lowest load, then the fewest places in use. The run of a placed Ready stays on the host of its build |
 
 Until the section `hosts` is read, the section `builder` of the rules sets the order of
 builds and its age, by host:
