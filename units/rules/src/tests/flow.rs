@@ -348,3 +348,48 @@ async fn a_repository_outside_the_configured_flow_keeps_the_default_proofs() {
         );
     }
 }
+
+#[tokio::test]
+async fn landing_faults_and_other_warnings_fit_one_answer_together() {
+    let (bus, ctx) = fixture();
+    let accounts: Vec<_> = (0..10).map(|i| format!("a{i}")).collect();
+    let mut old = json!({"accounts":{},"models":{},"rules":{"max_warnings":1_000_000}});
+    for account in &accounts {
+        old["accounts"][account] = json!({"host":"host-a","runtime":"claude","user":account});
+    }
+    let models: Vec<_> = (0..600).map(|i| format!("m{i:0>90}")).collect();
+    for model in &models {
+        old["models"][model] = json!({"family":"gpt"});
+    }
+    let offers: Vec<_> = models
+        .iter()
+        .map(|model| json!({"model":model,"accounts":accounts}))
+        .collect();
+    let mut wider = old.clone();
+    wider["mix"] = json!([{"role":"impl","class":"complex","models":offers}]);
+    wider["flow"] = wide();
+    let h = ctx.hub.as_ref();
+    let first = h.doc_create(RULES, wider).await.unwrap();
+    h.doc_update(RULES, old, first).await.unwrap();
+
+    let mut row = result("hgl-a", "existing", "");
+    row["existing"] = json!(vec!["x".repeat(100); 5_000]);
+    let found = Reply::value(json!({"scope":["hgl-a"],"repositories":[row]}));
+    let m = revert("back", &json!(first));
+    let (reply, _) = checked(&bus, &ctx, &m, found).await;
+    assert_eq!(reply.state, State::Done, "{:?}", reply.reason);
+    let value = reply.value.clone().unwrap();
+    let (landing, other): (Vec<_>, Vec<_>) = value["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .partition(|line| line.as_str().unwrap().contains("landing"));
+    assert!(json!(other).to_string().len() > 800 * 1024);
+    assert!(landing.len() > 100, "{}", landing.len());
+    let receipt = h.doc_get(&store::receipt("back")).await.unwrap().unwrap();
+    for sent in [reply.body("back"), receipt.value] {
+        // Room for the envelope of the reply.
+        let size = sent.to_string().len() + 8 * 1024;
+        assert!(size <= hub::nats::MAX_MESSAGE_BYTES, "{size}");
+    }
+}

@@ -17,6 +17,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 const JOURNAL: &str = "doc.rules.journal";
+/// What the reply's envelope, or the receipt's fingerprint, adds to an answer.
+const ANSWER_SPARE: usize = 16 * 1024;
 const RECOVERY_REASON: &str = "recover missing rules";
 
 /// Every attempt lost a document or event position to another writer.
@@ -736,11 +738,21 @@ pub(crate) async fn apply_with_waiver_readers(
             continue;
         }
         let tail = h.events_tail().await?.seq;
-        // The lander's faults take only the room that the edit leaves, so they refuse none.
+        // The lander's faults take only the room that the edit leaves in the journal, and
+        // the other warnings in the reply and the receipt. So they refuse no edit, and no
+        // published one is left without its answer.
         let faults = std::mem::take(&mut plan.landing_warnings);
         if !faults.is_empty() {
             let used = serde_json::to_vec(&json!({"plan":plan,"tail":tail}))?.len();
-            let room = hub::nats::MAX_MESSAGE_BYTES.saturating_sub(used);
+            // The revision is not known yet: count its longest form.
+            let told = answer(
+                "changed",
+                Revision(u64::MAX),
+                &plan.document,
+                &plan.event["keys"],
+            );
+            let told = serde_json::to_vec(&told)?.len() + ANSWER_SPARE;
+            let room = hub::nats::MAX_MESSAGE_BYTES.saturating_sub(used.max(told));
             plan.landing_warnings = landing_check::fit(faults, room);
         }
         let entry = json!({"plan":plan,"tail":tail});

@@ -1,0 +1,24 @@
+{
+  "release": [
+    {
+      "name": "tool",
+      "version": {
+        "source": "script",
+        "scheme": "script",
+        "tag": "tool-{version}",
+        "command": "scripts/version.sh"
+      },
+      "trigger": {
+        "kind": "none"
+      },
+      "target": [
+        {
+          "name": "publish",
+          "kind": "script",
+          "command": "scripts/publish.sh",
+          "plugin": "editor-tools"
+        }
+      ]
+    }
+  ]
+}
