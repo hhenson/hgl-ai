@@ -20,6 +20,7 @@ use sha2::{Digest, Sha256};
 use crate::{
     Profile,
     change::{self, Change},
+    refusal::{Found, Root, look},
 };
 
 pub fn contracts() -> Result<Layout> {
@@ -101,46 +102,27 @@ pub fn kept(text: &str) -> Result<Kept> {
     toml::from_str(text).map_err(|e| anyhow!("not a kept key: {}", e.message()))
 }
 
-/// The fixture uses the same ownership checks with its own directory and user.
-fn fixture_root(home: &Path) -> (std::path::PathBuf, u32) {
-    (home.join("by-root"), unsafe { libc::geteuid() })
-}
-
-/// Root's directory for v3, and who root is.
-fn by_root(home: &Path) -> (std::path::PathBuf, u32) {
-    #[cfg(test)]
-    return fixture_root(home);
-    #[cfg(not(test))]
-    if crate::FIXTURE_KEPT_KEYS {
-        fixture_root(home)
-    } else {
-        ("/etc/hgl-v3".into(), 0)
-    }
-}
-
 /// The text of the file `name` that `install {principal}` keeps in root's directory, if it is
 /// there: from no file that another could have written.
-fn from_root(home: &Path, principal: &str, name: &str) -> Result<Option<String>> {
-    use std::os::unix::fs::MetadataExt;
-    let (dir, root) = by_root(home);
+fn from_root(root: &Root, principal: &str, name: &str) -> Result<Option<String>> {
+    let dir = &root.kept;
     let file = dir.join(name);
     let state = match file.symlink_metadata() {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e).with_context(|| format!("cannot look at {}", file.display())),
     };
-    let above = dir.symlink_metadata()?;
-    ensure!(
-        above.is_dir()
-            && state.is_file()
-            && state.nlink() == 1
-            && [&above, &state]
-                .iter()
-                .all(|m| m.uid() == root && m.mode() & 0o022 == 0),
-        "{} must be a plain file that only root can change. As root: install {principal} FILE \
-         again",
-        file.display()
-    );
+    let above = look(dir)?;
+    let above = Found::new(&above).folder().owner(root.uid).closed().wrong();
+    let above = above.map(|wrong| format!("its folder: {wrong}"));
+    let own = Found::new(&state).file().owner(root.uid).closed();
+    if let Some(wrong) = own.one_link().wrong().or(above) {
+        anyhow::bail!(
+            "{} must be a plain file that only root can change ({wrong}). As root: install \
+             {principal} FILE again",
+            file.display()
+        );
+    }
     let text = std::fs::read_to_string(&file);
     Ok(Some(text.with_context(|| {
         format!("cannot read {}", file.display())
@@ -154,8 +136,8 @@ pub fn login_file(principal: &str) -> String {
 }
 
 /// The login that root has set apart for `principal`.
-pub fn login_apart(home: &Path, principal: &str) -> Result<Option<String>> {
-    let text = from_root(home, principal, &login_file(principal))?;
+pub fn login_apart(root: &Root, principal: &str) -> Result<Option<String>> {
+    let text = from_root(root, principal, &login_file(principal))?;
     Ok(text.map(|text| text.trim_end().to_owned()))
 }
 
@@ -163,12 +145,12 @@ pub fn login_apart(home: &Path, principal: &str) -> Result<Option<String>> {
 /// of its own: as root keeps it, and from no file that the hub's login, and so an agent,
 /// could write. An earlier key that an interrupted handover left here is then nobody's: the
 /// hub is told this one.
-pub fn apart(home: &Path, principal: &str) -> Result<Option<String>> {
+pub fn apart(root: &Root, home: &Path, principal: &str) -> Result<Option<String>> {
     if !APART.contains(&principal) {
         return Ok(None);
     }
     let file = kept_file(principal);
-    let Some(text) = from_root(home, principal, &file)? else {
+    let Some(text) = from_root(root, principal, &file)? else {
         return Ok(None);
     };
     let kept = kept(&text).with_context(|| format!("cannot read {file}"))?;
@@ -179,10 +161,10 @@ pub fn apart(home: &Path, principal: &str) -> Result<Option<String>> {
 }
 
 /// The identities of `NEVER_HERE` that this home's hub is to know, each with its public key.
-pub fn never_here(layout: &Layout, home: &Path) -> Result<Vec<(String, String)>> {
+pub fn never_here(layout: &Layout, root: &Root, home: &Path) -> Result<Vec<(String, String)>> {
     let mut out = vec![];
     for name in NEVER_HERE {
-        if let Some(key) = apart(home, name)? {
+        if let Some(key) = apart(root, home, name)? {
             let unit = layout.units.iter().find(|u| u.unit == *name);
             let id = unit.and_then(|u| u.identity.clone());
             out.push((id.context("missing service contract")?, key));
@@ -456,6 +438,20 @@ jetstream {{
         }
         Ok(())
     }
+}
+
+/// The credential in `text`. `what` names it where it is refused, with the cause.
+pub fn credential(text: &str, what: &str) -> Result<Credential> {
+    Credential::parse(text).map_err(|e| {
+        // The cause quotes a bad `user` line. A seed can stand there by mistake, so it stays out.
+        let quotes = e.contains('"');
+        let e = if quotes {
+            "its `user` is no hub identity"
+        } else {
+            &e
+        };
+        anyhow!("{what}: {e}")
+    })
 }
 
 /// The hub must know this key no more. A hub that cannot be asked proves nothing.
@@ -898,6 +894,70 @@ pub fn local_url(listen: &str, port: u16) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_credential_says_why_and_never_shows_a_seed() {
+        use crate::refusal::tests::why;
+        let seed = Credential::generate("admin")
+            .unwrap()
+            .keypair()
+            .seed()
+            .unwrap();
+        for (text, cause) in [
+            (
+                format!("seed = {seed}\n"),
+                "a hub credential without a `user` line",
+            ),
+            (format!("{seed}\n"), "a line that is not `key = value`"),
+            (
+                format!("user = {seed}\nseed = {seed}\n"),
+                "its `user` is no hub identity",
+            ),
+            (
+                format!("user = admin\nseed = {seed}x\n"),
+                "the seed of admin is not an NKey seed",
+            ),
+        ] {
+            let said = why(credential(&text, "invalid admin key"));
+            assert!(!said.contains(&seed));
+            assert!(
+                said.starts_with("invalid admin key: ") && said.contains(cause),
+                "{cause}"
+            );
+        }
+    }
+
+    #[test]
+    fn what_root_keeps_is_read_only_from_the_root_that_is_given() {
+        use crate::refusal::tests::{chmod, file, place, why};
+        let (_dir, home, uid) = place();
+        let mut root = crate::root_of(&home);
+        std::fs::create_dir(&root.kept).unwrap();
+        chmod(&root.kept, 0o755);
+        assert_eq!(login_apart(&root, "console").unwrap(), None);
+        let path = root.kept.join(login_file("console"));
+        file(&path, "page\n", 0o644);
+        assert_eq!(login_apart(&root, "console").unwrap().unwrap(), "page");
+        let said = |root: &Root, wrong: &str| {
+            assert_eq!(
+                why(login_apart(root, "console")),
+                format!(
+                    "{} must be a plain file that only root can change ({wrong}). As root: \
+                     install console FILE again",
+                    path.display()
+                )
+            );
+        };
+        chmod(&path, 0o664);
+        said(&root, "its mode 0664 lets others write it");
+        chmod(&path, 0o644);
+        chmod(&root.kept, 0o777);
+        said(&root, "its folder: its mode 0777 lets others write it");
+        chmod(&root.kept, 0o755);
+        root.uid = uid + 1;
+        said(&root, &format!("UID {uid} owns it, not {}", uid + 1));
+    }
+
     #[test]
     fn urls() {
         assert_eq!(local_url("192.0.2.10", 4222), "nats://192.0.2.10:4222");

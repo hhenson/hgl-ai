@@ -117,8 +117,8 @@ fn ini_path(s: &ForgeServer) -> String {
 }
 
 fn pinned(dir: &File, name: &str, pin: &str) -> Result<String> {
-    let bytes = files::read_at(dir, name, 1 << 20)
-        .map_err(|_| anyhow::anyhow!("missing or unsafe {name}"))?;
+    let bytes =
+        files::read_at(dir, name, 1 << 20).with_context(|| format!("missing or unsafe {name}"))?;
     ensure!(digest(&bytes) == pin, "{name} digest mismatch");
     ensure!(!bytes.contains(&0), "invalid {name}");
     String::from_utf8(bytes).map_err(|_| anyhow::anyhow!("invalid {name}"))
@@ -375,6 +375,23 @@ fn problems(ini: &Ini, f: &ForgeInstall) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_file_of_the_forge_keeps_its_cause() {
+        use crate::refusal::tests::{file, place, why};
+        let (_dir, root, _) = place();
+        file(&root.join("app.ini"), "x", 0o644);
+        let dir = File::open(&root).unwrap();
+        let said = why(pinned(&dir, "app.ini", ""));
+        assert!(
+            said.starts_with("missing or unsafe app.ini: ")
+                && said.ends_with("app.ini: its mode is 0644, not 0600"),
+            "{said}"
+        );
+        let said = why(pinned(&dir, "none", ""));
+        assert!(said.contains("os error 2"), "{said}");
+    }
+
     fn forge() -> ForgeInstall {
         toml::from_str(
             r#"

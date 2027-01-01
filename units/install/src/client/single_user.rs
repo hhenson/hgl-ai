@@ -95,9 +95,12 @@ fn exactly(mode: u32, wanted: u32) -> bool {
 
 /// [`files::directory`] and [`files::child_dir`] let the bits above 0777 pass.
 fn private(dir: &File) -> Result<()> {
+    let mode = dir.metadata()?.mode();
     ensure!(
-        exactly(dir.metadata()?.mode(), 0o700),
-        "is not a private directory (0700, and no bit above it)"
+        exactly(mode, 0o700),
+        "{} is not a private directory (0700, and no bit above it): its mode is {:04o}",
+        files::place(dir).display(),
+        mode & 0o7777
     );
     Ok(())
 }
@@ -262,13 +265,13 @@ impl Login {
         let root = match whole(files::directory(&self.root, false)) {
             Ok(root) => root,
             Err(e) => {
-                let why = format!("{}: {e}", self.root.display());
+                let why = format!("{}: {e:#}", self.root.display());
                 return vec![Check::fail(name, why, fix)];
             }
         };
         let bad = DIRS.iter().filter_map(|dir| {
             let e = whole(files::child_dir(&root, dir, false)).err()?;
-            Some(Check::fail(name, format!("{dir}: {e}"), fix))
+            Some(Check::fail(name, format!("{dir}: {e:#}"), fix))
         });
         let mut out: Vec<_> = bad.collect();
         if out.is_empty() {
@@ -349,16 +352,23 @@ impl Login {
         let name = format!("{app}.log");
         let m = match openat(&logs, name.as_str(), flags, Mode::RUSR | Mode::WUSR) {
             Err(rustix::io::Errno::NOENT) if !create => return Ok(()),
-            Err(_) => None,
-            Ok(file) => Some(File::from(file).metadata()?),
+            Err(e) => Err(e),
+            Ok(file) => Ok(File::from(file).metadata()?),
         };
-        ensure!(
-            m.is_some_and(|m| m.is_file()
-                && m.uid() == self.uid
-                && m.nlink() == 1
-                && exactly(m.mode(), 0o600)),
-            "logs/{name} is not a private file (0600) with one name"
-        );
+        let wrong = match &m {
+            Ok(m) => {
+                let found = Found::new(m).file().owner(self.uid);
+                found.one_link().exactly(0o600).wrong()
+            }
+            Err(e) => Some(format!("cannot open it: {e}")),
+        };
+        if let Some(wrong) = wrong {
+            let at = files::place(&logs).join(&name);
+            anyhow::bail!(
+                "{} is not a private file (0600) with one name: {wrong}",
+                at.display()
+            );
+        }
         Ok(())
     }
 
@@ -1328,7 +1338,9 @@ pub(super) mod tests {
                 }
                 let rows = stack.login.layout();
                 assert!(rows.len() == 1 && rows[0].level == Level::Fail, "{rows:?}");
-                assert!(rows[0].detail.contains("is not a private directory"));
+                let said = &rows[0].detail;
+                assert!(said.contains("is not a private directory"), "{said}");
+                assert!(said.contains("its mode is 1700"), "{said}");
                 assert_eq!(stack.mac.asked(), "");
             }
             fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;

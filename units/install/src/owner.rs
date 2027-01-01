@@ -8,6 +8,7 @@ use crate::{
     files::DirectoryLock,
     limits::Limits,
     receiver,
+    refusal::Found,
     sys::{Cmd, System},
     worker::{Login, Worker, basic},
 };
@@ -436,11 +437,13 @@ fn owners_file<T: serde::de::DeserializeOwned>(path: &Path, uid: u32) -> Result<
         .open(path)
         .with_context(|| format!("cannot read {}, or it is a link", path.display()))?;
     let m = file.metadata()?;
-    ensure!(
-        m.is_file() && m.len() <= 1 << 20 && m.uid() == uid && m.mode() & 0o022 == 0,
-        "{} must be a plain file of root's that no other user can change",
-        path.display()
-    );
+    let found = Found::new(&m).file().at_most(1 << 20).owner(uid).closed();
+    if let Some(wrong) = found.wrong() {
+        bail!(
+            "{} must be a plain file of root's that no other user can change: {wrong}",
+            path.display()
+        );
+    }
     let mut text = String::new();
     std::io::Read::read_to_string(&mut file, &mut text)?;
     toml::from_str(&text).map_err(|e| anyhow::anyhow!("{}: {}", path.display(), e.message()))
@@ -752,11 +755,13 @@ impl Owner<'_> {
         for dir in path.ancestors().skip(1) {
             let dir = self.at(dir);
             if let Ok(m) = dir.symlink_metadata() {
-                ensure!(
-                    m.is_dir() && m.uid() == self.uid && m.mode() & 0o022 == 0,
-                    "{} is not a directory that only root can change",
-                    dir.display()
-                );
+                let found = Found::new(&m).folder().owner(self.uid).closed();
+                if let Some(wrong) = found.wrong() {
+                    bail!(
+                        "{} is not a directory that only root can change: {wrong}",
+                        dir.display()
+                    );
+                }
             }
             if dir == self.base {
                 break;
@@ -772,11 +777,13 @@ impl Owner<'_> {
         let Ok(m) = at.symlink_metadata() else {
             return Ok(None);
         };
-        ensure!(
-            m.is_file() && m.uid() == self.uid && m.mode() & 0o022 == 0 && m.nlink() == 1,
-            "{} is not a plain file that only root can change",
-            path.display()
-        );
+        let found = Found::new(&m).file().owner(self.uid).closed().one_link();
+        if let Some(wrong) = found.wrong() {
+            bail!(
+                "{} is not a plain file that only root can change: {wrong}",
+                path.display()
+            );
+        }
         Ok(Some(fs::read(&at)?))
     }
 
@@ -1120,11 +1127,10 @@ impl Owner<'_> {
             .open(&path)
             .with_context(|| format!("cannot read {}", forge.ini))?;
         let m = file.metadata()?;
-        ensure!(
-            m.is_file() && m.nlink() == 1 && m.len() <= 1 << 20,
-            "{} is not a plain file",
-            forge.ini
-        );
+        let found = Found::new(&m).file().one_link().at_most(1 << 20);
+        if let Some(wrong) = found.wrong() {
+            bail!("{} is not a plain file: {wrong}", forge.ini);
+        }
         let mut text = String::new();
         std::io::Read::read_to_string(&mut file, &mut text)?;
         Ok((text, m))
@@ -3277,11 +3283,19 @@ mod tests {
         Plan::read(&file, me).unwrap();
         let why = refused(&file, me + 1);
         assert!(why.contains("must be a plain file of root's"), "{why}");
+        assert!(
+            why.ends_with(&format!("UID {me} owns it, not {}", me + 1)),
+            "{why}"
+        );
         let link = host.file("link.toml");
         std::os::unix::fs::symlink(&file, &link).unwrap();
         assert!(refused(&link, me).contains("or it is a link"));
         fs::set_permissions(&file, fs::Permissions::from_mode(0o620)).unwrap();
-        assert!(refused(&file, me).contains("no other user can change"));
+        let why = refused(&file, me);
+        assert!(
+            why.contains("no other user can change: its mode 0620 lets"),
+            "{why}"
+        );
         assert!(host.replace().unwrap_err().contains("no other user"));
     }
 
@@ -3658,7 +3672,11 @@ mod tests {
         fs::remove_file(&policy).unwrap();
         let dir = policy.parent().unwrap();
         fs::set_permissions(dir, fs::Permissions::from_mode(0o777)).unwrap();
-        assert!(host.run().unwrap_err().contains("only root can change"));
+        let why = host.run().unwrap_err();
+        assert!(
+            why.contains("only root can change: its mode 0777 lets"),
+            "{why}"
+        );
         assert!(!policy.exists());
     }
 }

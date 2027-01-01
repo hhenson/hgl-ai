@@ -38,6 +38,7 @@ mod plan;
 mod reader;
 mod reads;
 mod receiver;
+mod refusal;
 mod release;
 mod requests;
 mod rights;
@@ -46,6 +47,8 @@ mod store;
 pub mod sys;
 #[cfg(test)]
 mod test_dirs;
+#[cfg(test)]
+use refusal::tests::root_of;
 mod tools;
 mod tty;
 mod weight;
@@ -708,7 +711,7 @@ async fn install(args: &[&str]) -> Result<()> {
         ["install", "hub", verb @ ("free" | "stop" | "start")] => {
             let home = home()?;
             let control = |args: &[&str]| linux::control(&home, args);
-            let apart = || components::busy_beside(&sys::RealSystem, &home);
+            let apart = || components::busy_beside(&sys::RealSystem, &root_of(&home), &home);
             return start::hub(verb, control, apart);
         }
         ["install", "policy-pin"] => return whole(client::Host::open()?.repin(&request()?)),

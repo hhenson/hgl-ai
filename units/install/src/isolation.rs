@@ -3,6 +3,7 @@
 use crate::{
     client::{Host, Limits, Settings},
     files,
+    refusal::{Found, look},
     sys::{Cmd, RealSystem, System},
 };
 use anyhow::{Context, Result, ensure};
@@ -124,14 +125,10 @@ fn bindings(
         host.managed.dir(&login)?;
         let dir = files::directory(&login, false)?;
         let key = login.join(".credentials.json");
-        let m = key.symlink_metadata()?;
-        ensure!(
-            m.is_file()
-                && m.nlink() == 1
-                && m.uid() == dir.metadata()?.uid()
-                && m.mode() & 0o777 == 0o600,
-            "unsafe login credential"
-        );
+        let m = look(&key)?;
+        let found = Found::new(&m).file().owner(dir.metadata()?.uid());
+        let found = found.mode(0o600).one_link();
+        found.accept("unsafe login credential", &key)?;
         files::child_dir(&dir, "sessions", true)?;
         login.join("sessions")
     } else {
@@ -420,6 +417,24 @@ pub fn checks(host: &Host, s: &Settings) -> Vec<Check> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_login_is_named_with_what_is_wrong() {
+        use crate::client::mac::home::{Home, SEAT_DIRS, put};
+        let home = Home::new(&format!("{SEAT_DIRS} logins/one")).unwrap();
+        let key = home.path.join("logins/one/.credentials.json");
+        put(&key, "s3cret", 0o644).unwrap();
+        let host = home.open().unwrap();
+        let found = bindings(&host, &home.path, Some("one"), &mut Scratch::default());
+        assert_eq!(
+            crate::refusal::tests::why(found),
+            format!(
+                "unsafe login credential {}: its mode is 0644, not 0600",
+                key.display()
+            )
+        );
+    }
+
     #[test]
     fn no_allowance_without_a_current_matching_login() {
         let v: Value = serde_json::from_str(include_str!(

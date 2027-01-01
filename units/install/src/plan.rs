@@ -16,6 +16,7 @@ use crate::{
     change::Change,
     hub::{self, Keys, Missing},
     managed::Managed,
+    refusal::{Found, look},
     rights::{self, Left, Record},
 };
 
@@ -61,19 +62,16 @@ impl Paths {
 pub fn owned_dir(path: &Path, uid: u32) -> Result<()> {
     let m = path
         .symlink_metadata()
-        .context("required directory missing")?;
-    ensure!(
-        m.is_dir() && m.uid() == uid && m.mode() & 0o022 == 0,
-        "unsafe directory"
-    );
-    Ok(())
+        .with_context(|| format!("required directory missing: {}", path.display()))?;
+    let found = Found::new(&m).folder().owner(uid).closed();
+    found.accept("unsafe directory", path)
 }
 
 fn present(path: &Path) -> Result<bool> {
     match path.symlink_metadata() {
         Ok(_) => Ok(true),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e.into()),
+        Err(e) => Err(e).with_context(|| format!("cannot look at {}", path.display())),
     }
 }
 
@@ -81,11 +79,9 @@ fn regular(path: &Path, uid: u32) -> Result<bool> {
     if !present(path)? {
         return Ok(false);
     }
-    let m = path.symlink_metadata()?;
-    ensure!(
-        m.is_file() && m.uid() == uid && m.mode() & 0o777 == 0o600 && m.nlink() == 1,
-        "unsafe managed file"
-    );
+    let m = look(path)?;
+    let found = Found::new(&m).file().owner(uid).mode(0o600).one_link();
+    found.accept("unsafe managed file", path)?;
     Ok(true)
 }
 
@@ -186,8 +182,8 @@ pub fn stub(base: &Path, host: &str) -> String {
 }
 fn bootstrap_settings(text: &str, bridge: &str) -> Result<bool> {
     let expected: toml::Table = toml::from_str(bridge)?;
-    let actual: toml::Table =
-        toml::from_str(text).map_err(|_| anyhow::anyhow!("invalid bridge settings"))?;
+    let actual: toml::Table = toml::from_str(text)
+        .map_err(|e| anyhow::anyhow!("invalid bridge settings: {}", e.message()))?;
     Ok(expected["bridge"]
         .as_table()
         .unwrap()
@@ -229,8 +225,8 @@ fn check_worker_layout(paths: &Paths, layout: &Layout, host: &str) -> Result<()>
             unit.to_owned()
         };
         let credential = paths.root.join(format!("credentials/{principal}.cred"));
-        let config: toml::Table =
-            toml::from_str(&text).map_err(|_| anyhow::anyhow!("invalid worker settings"))?;
+        let config: toml::Table = toml::from_str(&text)
+            .map_err(|e| anyhow::anyhow!("invalid worker settings: {}", e.message()))?;
         ensure!(
             config
                 .get("hub")
@@ -257,7 +253,7 @@ impl Retirement {
         let Some(text) = paths.managed.read(&path)? else {
             return Ok(None);
         };
-        let key = Credential::parse(&text).map_err(|_| anyhow::anyhow!("invalid retiring key"))?;
+        let key = hub::credential(&text, "invalid retiring key")?;
         ensure!(
             key.identity == id
                 && text == format!("# issued by {} for {id}\n{}", self.issuer, key.render()),
@@ -343,8 +339,7 @@ impl Revocation {
         let Some(text) = paths.managed.read(&file)? else {
             return Ok(None);
         };
-        let key =
-            Credential::parse(&text).map_err(|_| anyhow::anyhow!("invalid deploy agent key"))?;
+        let key = hub::credential(&text, "invalid deploy agent key")?;
         let origin = format!("# issued by {issuer} for {}\n", hub::agent_on(host));
         ensure!(
             key.identity == hub::DEPLOY && text == format!("{origin}{}", key.render()),
@@ -358,8 +353,8 @@ impl Revocation {
     fn begin(paths: &Paths, issuer: &str, host: &str) -> Result<Option<(Self, bool)>> {
         let issued = Self::issued(paths, issuer, host)?.map(|key| key.public_key());
         if let Some(text) = paths.managed.read(&Self::record(&paths.root, host))? {
-            let found: Self =
-                toml::from_str(&text).map_err(|_| anyhow::anyhow!("invalid revocation record"))?;
+            let found: Self = toml::from_str(&text)
+                .map_err(|e| anyhow::anyhow!("invalid revocation record: {}", e.message()))?;
             ensure!(
                 found.host == host && found.issuer == issuer,
                 "foreign revocation record"
@@ -396,8 +391,10 @@ pub fn agents(managed: &Managed, root: &Path, conf: &str) -> Result<Vec<String>>
             continue;
         };
         let text = managed.read(&creds.join(&name))?;
-        let key = Credential::parse(&text.context("a deploy agent key disappeared")?)
-            .map_err(|_| anyhow::anyhow!("invalid deploy agent key"))?;
+        let key = hub::credential(
+            &text.context("a deploy agent key disappeared")?,
+            "invalid deploy agent key",
+        )?;
         if admitted.contains(&(key.identity.as_str(), key.public_key().as_str())) {
             out.push(host.to_owned());
         }
@@ -427,7 +424,7 @@ fn given(managed: &Managed, root: &Path, admin: &str, conf: &str) -> Result<(Nam
     }
     // A hub from before the record: its accounts name every bucket.
     let conf =
-        crate::conf::parse(conf).map_err(|_| anyhow::anyhow!("invalid NATS configuration"))?;
+        crate::conf::parse(conf).map_err(|e| anyhow::anyhow!("invalid NATS configuration: {e}"))?;
     let accounts = conf.get("accounts").context("missing accounts")?;
     let names = accounts.entries().iter().map(|(name, _)| name.to_string());
     Ok((names.collect(), false))
@@ -490,7 +487,7 @@ pub async fn running(p: &Profile) -> Result<(String, async_nats::jetstream::Cont
     let text = Managed::new(&p.home, p.uid)
         .read(&path)?
         .context("this user has no v3 hub")?;
-    let admin = Credential::parse(&text).map_err(|_| anyhow::anyhow!("invalid admin key"))?;
+    let admin = hub::credential(&text, "invalid admin key")?;
     let keys = Keys {
         admin,
         users: vec![],
@@ -508,9 +505,7 @@ pub fn buckets(home: &Path) -> Result<String> {
             .read(&root.join(name))?
             .context("this user has no v3 hub")
     };
-    let admin = Credential::parse(&read("admin.cred")?)
-        .map_err(|_| anyhow::anyhow!("invalid admin key"))?
-        .public_key();
+    let admin = hub::credential(&read("admin.cred")?, "invalid admin key")?.public_key();
     let (held, _) = given(&managed, &root, &admin, &read("nats.conf")?)?;
     let layout = hub::contracts()?;
     // The accounts of a hub from before the record name more than buckets.
@@ -564,8 +559,8 @@ fn profile_with(
         "another user's hub"
     );
     let text = read("nats.conf")?;
-    let conf =
-        crate::conf::parse(&text).map_err(|_| anyhow::anyhow!("invalid NATS configuration"))?;
+    let conf = crate::conf::parse(&text)
+        .map_err(|e| anyhow::anyhow!("invalid NATS configuration: {e}"))?;
     let mib = |key: &str| -> Result<u32> {
         let bytes: u64 = conf
             .get("jetstream")
@@ -661,7 +656,7 @@ impl Plan {
                 "profile does not own this instance{}",
                 others(text, &binding)
             );
-            let key = Credential::parse(text).map_err(|_| anyhow::anyhow!("invalid admin key"))?;
+            let key = hub::credential(text, "invalid admin key")?;
             ensure!(
                 key.identity == "admin" && *text == format!("{binding}{}", key.render()),
                 "invalid admin credential"
@@ -798,7 +793,7 @@ impl Plan {
             });
             let intent = if let Some(found) = managed.read(&path)? {
                 let intent: Retirement = toml::from_str(&found)
-                    .map_err(|_| anyhow::anyhow!("invalid removal record"))?;
+                    .map_err(|e| anyhow::anyhow!("invalid removal record: {}", e.message()))?;
                 ensure!(
                     intent.host == *h && intent.issuer == admin.public_key(),
                     "foreign removal intent"
@@ -859,7 +854,7 @@ impl Plan {
         }
         for (principal, id) in principals {
             if present(&creds)?
-                && let Some(key) = hub::apart(&p.home, &principal)?
+                && let Some(key) = hub::apart(&crate::root_of(&p.home), &p.home, &principal)?
             {
                 apart.push((id, key));
                 continue;
@@ -881,8 +876,7 @@ impl Plan {
                 None
             };
             let c = if let Some(text) = issued {
-                let key = Credential::parse(&text)
-                    .map_err(|_| anyhow::anyhow!("invalid identity file"))?;
+                let key = hub::credential(&text, "invalid identity file")?;
                 ensure!(
                     key.identity == id && text == format!("{origin}{}", key.render()),
                     "foreign identity file"
@@ -914,7 +908,7 @@ impl Plan {
             users.push(c);
         }
         if present(&creds)? {
-            apart.extend(hub::never_here(layout, &p.home)?);
+            apart.extend(hub::never_here(layout, &crate::root_of(&p.home), &p.home)?);
         }
         let keys = Keys {
             admin,
@@ -1614,8 +1608,7 @@ async fn carry_out(
         for unit in crate::requests::WORKERS {
             let path = paths.root.join(format!("credentials/{unit}.cred"));
             if let Some(text) = paths.managed.read(&path)? {
-                let key = Credential::parse(&text)
-                    .map_err(|_| anyhow::anyhow!("invalid identity file"))?;
+                let key = hub::credential(&text, "invalid identity file")?;
                 hub::refused(&host.url(), &key).await?;
                 report!("the hub refuses the key of the fleet's one {unit}");
             }
@@ -1628,6 +1621,60 @@ async fn carry_out(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_folder_or_file_is_named_with_what_is_wrong() {
+        use crate::refusal::tests::{chmod, file, place, why};
+        let (_dir, root, uid) = place();
+        owned_dir(&root, uid).unwrap();
+        chmod(&root, 0o770);
+        assert_eq!(
+            why(owned_dir(&root, uid + 1)),
+            format!(
+                "unsafe directory {}: UID {uid} owns it, not {}, and its mode 0770 lets others \
+                 write it",
+                root.display(),
+                uid + 1
+            )
+        );
+        let path = root.join("file");
+        let gone = why(owned_dir(&path, uid));
+        assert!(
+            gone.starts_with(&format!("required directory missing: {}: ", path.display()))
+                && gone.contains("os error 2"),
+            "{gone}"
+        );
+        assert!(!regular(&path, uid).unwrap());
+        file(&path, "", 0o644);
+        assert_eq!(
+            why(regular(&path, uid)),
+            format!(
+                "unsafe managed file {}: its mode is 0644, not 0600",
+                path.display()
+            )
+        );
+        let said = why(regular(&path.join("below"), uid));
+        assert!(
+            said.contains("below: ") && said.contains("os error 20"),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn settings_that_cannot_be_read_say_why_without_their_text() {
+        use crate::refusal::tests::{place, why};
+        let said = why(bootstrap_settings("[bridge]\nkey = s3cret\n", "[bridge]\n"));
+        assert!(said.len() > "invalid bridge settings: ".len(), "{said}");
+        assert!(said.starts_with("invalid bridge settings: "), "{said}");
+        assert!(!said.contains("s3cret"), "{said}");
+        let (_dir, root, uid) = place();
+        let managed = Managed::new(&root, uid);
+        let said = why(given(&managed, &root, "admin", "accounts {\n"));
+        assert!(
+            said.starts_with("invalid NATS configuration: line ") && said.contains("not closed"),
+            "{said}"
+        );
+    }
 
     #[test]
     fn only_a_journal_that_ends_with_the_name_once_says_that_the_file_was_read() {

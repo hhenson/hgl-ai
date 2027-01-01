@@ -6,6 +6,7 @@ use crate::{
     client::digest,
     files,
     managed::Managed,
+    refusal::{Found, look},
     sys::{Cmd, RealSystem, System},
 };
 use anyhow::{Context, Result, ensure};
@@ -36,12 +37,11 @@ fn source(path: &Path) -> Result<File> {
     let file = File::options()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
+        .open(path)
+        .with_context(|| format!("cannot open the snapshot file {}", path.display()))?;
     let m = file.metadata()?;
-    ensure!(
-        m.is_file() && m.nlink() == 1 && m.uid() == unsafe { libc::geteuid() },
-        "unsafe snapshot file"
-    );
+    let found = Found::new(&m).file().owner(unsafe { libc::geteuid() });
+    found.one_link().accept("unsafe snapshot file", path)?;
     Ok(file)
 }
 
@@ -89,20 +89,16 @@ impl LatestDump {
         ];
         let uid = unsafe { libc::geteuid() };
         let depth = dir.iter().count();
-        let m = root.join(dir).symlink_metadata()?;
-        ensure!(
-            depth < 64
-                && m.is_dir()
-                && m.uid() == uid
-                && m.dev() == device
-                && m.mode() & 0o777 == 0o700,
-            "unsafe repository entry {}",
-            dir.display()
-        );
+        let at = root.join(dir);
+        let m = look(&at)?;
+        let found = Found::new(&m).also(depth < 64, "it is too deep").folder();
+        let found = found.owner(uid).device(device).mode(0o700);
+        found.accept("unsafe repository entry", &at)?;
         self.directories.insert(dir.into());
         for entry in fs::read_dir(root.join(dir))? {
             let name = dir.join(entry?.file_name());
-            let m = root.join(&name).symlink_metadata()?;
+            let at = root.join(&name);
+            let m = look(&at)?;
             if m.is_dir() {
                 ensure!(
                     depth != 2 || name.extension().is_some_and(|e| e == "git"),
@@ -112,16 +108,12 @@ impl LatestDump {
                 self.add_repositories(root, &name, device)?;
                 continue;
             }
-            ensure!(
-                depth > 2
-                    && m.is_file()
-                    && m.nlink() == 1
-                    && m.uid() == uid
-                    && m.dev() == device
-                    && m.mode() & 0o7077 == 0,
-                "unsafe repository entry {}",
-                name.display()
-            );
+            let mode = m.mode() & 0o7777;
+            let open = format!("its mode {mode:04o} gives more than the rights of its owner");
+            let found = Found::new(&m).also(depth > 2, "it is in no repository");
+            let found = found.file().one_link().owner(uid).device(device);
+            let found = found.also(mode & 0o7077 == 0, open);
+            found.accept("unsafe repository entry", &at)?;
             let inner: PathBuf = name.iter().skip(3).collect();
             ensure!(
                 !BORROWS.map(Path::new).contains(&inner.as_path())
@@ -186,10 +178,8 @@ fn capture(root: &Path) -> Result<(LatestDump, Inventory)> {
     for name in names {
         let path = root.join(name);
         let m = source(&path)?.metadata()?;
-        ensure!(
-            m.len() > 0 && m.mode() & 0o7777 == 0o600,
-            "need private Forgejo inputs"
-        );
+        let found = Found::new(&m).filled().exactly(0o600);
+        found.accept("need private Forgejo inputs:", &path)?;
         files.insert(name.into(), sha256_file(&path)?);
     }
     for name in inventory.0.keys() {
@@ -696,6 +686,59 @@ pub fn prune(dir: &Path, keep: usize) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_file_of_a_snapshot_is_named_with_what_is_wrong() {
+        use crate::refusal::tests::{chmod, file, place, why};
+        let (_dir, root, _) = place();
+        let path = root.join("file");
+        file(&path, "", 0o600);
+        fs::hard_link(&path, root.join("second")).unwrap();
+        assert_eq!(
+            why(source(&path)),
+            format!(
+                "unsafe snapshot file {}: it has another hard link",
+                path.display()
+            )
+        );
+        let gone = why(source(&root.join("none")));
+        assert!(
+            gone.starts_with("cannot open the snapshot file ") && gone.contains("os error 2"),
+            "{gone}"
+        );
+
+        let repos = root.join("repos");
+        fs::create_dir(&repos).unwrap();
+        chmod(&repos, 0o750);
+        let device = repos.metadata().unwrap().dev();
+        let check = || {
+            let mut dump = LatestDump {
+                unix_secs: 0,
+                files: Sums::new(),
+                directories: BTreeSet::new(),
+                executables: BTreeSet::new(),
+            };
+            why(dump.add_repositories(&root, Path::new("repos"), device))
+        };
+        assert_eq!(
+            check(),
+            format!(
+                "unsafe repository entry {}: its mode is 0750, not 0700",
+                repos.display()
+            )
+        );
+        chmod(&repos, 0o700);
+        let stray = repos.join("stray");
+        file(&stray, "", 0o640);
+        assert_eq!(
+            check(),
+            format!(
+                "unsafe repository entry {}: it is in no repository, and its mode 0640 gives \
+                 more than the rights of its owner",
+                stray.display()
+            )
+        );
+    }
 
     #[test]
     fn the_database_check_has_no_time_limit() {

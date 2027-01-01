@@ -351,20 +351,24 @@ impl Owner<'_> {
             bail!("it is not there");
         };
         ensure!(straight, "it is reached by a link");
-        ensure!(
-            m.is_file() && m.nlink() == 1 && m.uid() == own.uid && m.mode() & 0o477 == 0o400,
-            "it must be a plain file of the login's own, with mode 0600"
-        );
+        let mode = m.mode() & 0o7777;
+        let found = Found::new(&m).file().one_link().owner(own.uid);
+        let found = found.also(mode & 0o477 == 0o400, format!("its mode is {mode:04o}"));
+        if let Some(wrong) = found.wrong() {
+            bail!("it must be a plain file of the login's own, with mode 0600: {wrong}");
+        }
         Ok(())
     }
 
     pub(super) fn closed_home(&self, own: &User) -> Result<()> {
         let m = self.at(&own.home).symlink_metadata()?;
-        ensure!(
-            m.is_dir() && m.uid() == own.uid && m.mode() & 0o7777 == 0o700,
-            "{} must be the login's own directory, with mode 0700",
-            own.home.display()
-        );
+        let found = Found::new(&m).folder().owner(own.uid).exactly(0o700);
+        if let Some(wrong) = found.wrong() {
+            bail!(
+                "{} must be the login's own directory, with mode 0700: {wrong}",
+                own.home.display()
+            );
+        }
         Ok(())
     }
 
@@ -1009,7 +1013,7 @@ mod tests {
             ("other", "not in /var/lib/page"),
             ("~/none", "not there"),
             ("~/link", "by a link"),
-            ("~/open", "mode 0600"),
+            ("~/open", "with mode 0600: its mode is 0640"),
         ] {
             let said = go(path).unwrap_err();
             assert!(

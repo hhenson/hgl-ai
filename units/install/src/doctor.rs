@@ -3,7 +3,9 @@
 use crate::{
     client::{Host, Limits, Policy, Role, Settings, build_home, digest, mac, single_user},
     components::{self, Local, Units},
-    hub, plan, requests,
+    hub, plan,
+    refusal::{Found, Root, above, look},
+    requests,
     sys::{Cmd, System},
 };
 use anyhow::{Context, Result, ensure};
@@ -13,45 +15,44 @@ use hgl_ai_kit::{
     testing::{layout::Layout, schema::Schemas},
 };
 use serde_json::Value;
-use std::{
-    collections::BTreeMap, fs, os::unix::fs::MetadataExt, path::Path, sync::Arc, time::Duration,
-};
+use std::{collections::BTreeMap, fs, path::Path, sync::Arc, time::Duration};
 
-#[cfg(test)]
-thread_local! {
-    pub static ANY_OWNER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-pub fn landing(p: &Policy, home: &Path) -> Result<()> {
+/// The landing policy is the reviewed one, and only `root` can change it or put another in
+/// its place.
+pub fn landing(p: &Policy, home: &Path, root: &Root) -> Result<()> {
+    let at = p.path.display();
     ensure!(
-        p.path.is_absolute()
-            && !p.path.starts_with("/etc/hgl-ai")
-            && !p.path.starts_with(home)
-            && p.path.canonicalize()? == p.path,
-        "unsafe landing path"
+        p.path.is_absolute(),
+        "unsafe landing path {at}: it is not absolute"
     );
-    for path in p.path.ancestors() {
-        // No test can make a file of root's.
-        #[cfg(test)]
-        if ANY_OWNER.get() {
-            break;
-        }
-        let m = path.symlink_metadata()?;
-        ensure!(
-            m.uid() == 0
-                && m.mode() & 0o022 == 0
-                && if path == p.path {
-                    m.is_file() && m.nlink() == 1 && m.len() <= 1 << 20
-                } else {
-                    m.is_dir()
-                },
-            "unprotected landing policy"
-        );
-    }
-    let text = fs::read_to_string(&p.path)?;
     ensure!(
-        digest(text.as_bytes()) == p.sha256,
-        "unreviewed landing policy"
+        !p.path.starts_with("/etc/hgl-ai"),
+        "unsafe landing path {at}: it is in v2's folder"
+    );
+    ensure!(
+        !p.path.starts_with(home),
+        "unsafe landing path {at}: it is in the home of this login"
+    );
+    let real = p.path.canonicalize();
+    let real = real.with_context(|| format!("unsafe landing path {at}"))?;
+    ensure!(
+        real == p.path,
+        "unsafe landing path {at}: its real path is {}",
+        real.display()
+    );
+    let m = look(&p.path)?;
+    let found = Found::new(&m).file().owner(root.uid).closed();
+    let found = found.one_link().at_most(1 << 20);
+    found.accept("unprotected landing policy", &p.path)?;
+    let what = "unprotected folder of the landing policy";
+    above(&p.path, &root.top, root.uid, what)?;
+    let text = fs::read_to_string(&p.path);
+    let text = text.with_context(|| format!("cannot read the landing policy {at}"))?;
+    let has = digest(text.as_bytes());
+    ensure!(
+        has == p.sha256,
+        "unreviewed landing policy {at}: its SHA-256 is {has}, not {}",
+        p.sha256
     );
     let root = if cfg!(target_os = "macos") {
         home.to_owned()
@@ -217,7 +218,7 @@ fn clean_path(path: &str) -> bool {
 
 fn shared_policy(host: &Host, s: &Settings) -> Result<()> {
     let policy = s.landing.as_ref().context("missing policy")?;
-    landing(policy, &host.home)?;
+    landing(policy, &host.home, &host.root)?;
     let staged = |role: &&str| s.program.contains_key(*role);
     // One does not judge without the other. The adaptor can be staged alone.
     let judges = ["lander", "coordinator"];
@@ -954,13 +955,13 @@ pub async fn run(host: &Host) -> Result<(Vec<Check>, bool)> {
         checks.extend(crate::isolation::checks(host, &s));
     }
     for unit in s.program.keys() {
-        let Ok(cmd) = host.command(&s, unit) else {
-            checks.push(Check::fail(
-                unit,
-                "missing or unsafe program",
-                "verify staging",
-            ));
-            continue;
+        let cmd = match host.command(&s, unit) {
+            Ok(cmd) => cmd,
+            Err(e) => {
+                let why = format!("missing or unsafe program: {e:#}");
+                checks.push(Check::fail(unit, why, "verify staging"));
+                continue;
+            }
         };
         if matches!(unit.as_str(), "hgl-ai" | "cap") {
             checks.push(tool_check(&system, host, &s, unit, &cmd));
@@ -1057,6 +1058,83 @@ pub(super) fn parse_nofile_limits(text: &str) -> Option<(u64, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_landing_policy_that_root_does_not_protect_is_refused_by_name() {
+        use crate::refusal::tests::{chmod, file, place, why};
+        let (_dir, top, uid) = place();
+        let (home, etc) = (top.join("home"), top.join("etc"));
+        for dir in [&home, &etc] {
+            fs::create_dir(dir).unwrap();
+            chmod(dir, 0o755);
+        }
+        let path = etc.join("landing.toml");
+        file(&path, "", 0o644);
+        let mut root = crate::root_of(&home);
+        assert_eq!(root.top, top);
+        let refused = |path: &Path, root: &Root| {
+            let sha256 = digest(b"x");
+            let path = path.to_owned();
+            why(landing(&Policy { path, sha256 }, &home, root))
+        };
+        let at = path.display();
+        // All is as it must be but for its text.
+        assert_eq!(
+            refused(&path, &root),
+            format!(
+                "unreviewed landing policy {at}: its SHA-256 is {}, not {}",
+                digest(b""),
+                digest(b"x")
+            )
+        );
+        let link = etc.join("link");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        for (path, wrong) in [
+            (Path::new("landing.toml"), "it is not absolute".to_owned()),
+            (Path::new("/etc/hgl-ai/x"), "it is in v2's folder".into()),
+            (&home.join("x"), "it is in the home of this login".into()),
+            (&link, format!("its real path is {at}")),
+        ] {
+            assert_eq!(
+                refused(path, &root),
+                format!("unsafe landing path {}: {wrong}", path.display())
+            );
+        }
+        let gone = refused(&etc.join("none"), &root);
+        assert!(
+            gone.contains("etc/none: ") && gone.contains("os error 2"),
+            "{gone}"
+        );
+
+        chmod(&path, 0o666);
+        assert_eq!(
+            refused(&path, &root),
+            format!("unprotected landing policy {at}: its mode 0666 lets others write it")
+        );
+        chmod(&path, 0o644);
+        for dir in [&etc, &top] {
+            chmod(dir, 0o775);
+            assert_eq!(
+                refused(&path, &root),
+                format!(
+                    "unprotected folder of the landing policy {}: its mode 0775 lets others \
+                     write it",
+                    dir.display()
+                )
+            );
+            chmod(dir, 0o755);
+        }
+        // Whoever is root is a value, and no test build leaves the check out.
+        root.uid = uid + 1;
+        assert_eq!(
+            refused(&path, &root),
+            format!(
+                "unprotected landing policy {at}: UID {uid} owns it, not {}",
+                uid + 1
+            )
+        );
+    }
+
     #[test]
     fn help_requires_exact_groups_and_owners_but_conflicts_can_be_absent() {
         let example: Value = serde_json::from_str(include_str!(

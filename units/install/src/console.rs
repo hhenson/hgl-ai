@@ -88,7 +88,7 @@ pub fn hand_over(
 ) -> Result<()> {
     let key = hub::public_key(&given.key)?;
     ensure!(
-        hub::apart(&host.home, name)? == Some(key),
+        hub::apart(&host.root, &host.home, name)? == Some(key),
         "root has not kept this key as the one of {name}"
     );
     // One that is pending began before this held the host, and is in no list yet.
@@ -220,10 +220,10 @@ pub fn user_of(unit: &str) -> Option<String> {
     user.map(str::to_owned)
 }
 
-/// The service names its login, and before there is one, root's file does. `home` is of the hub.
-pub fn no_agent(home: &Path, user: &str) -> Result<()> {
+/// The service names its login, and before there is one, the file of `root` does.
+pub fn no_agent(root: &crate::refusal::Root, user: &str) -> Result<()> {
     for name in hub::APART {
-        let own = [login(name)?, hub::login_apart(home, name)?];
+        let own = [login(name)?, hub::login_apart(root, name)?];
         ensure!(
             !own.iter().flatten().any(|own| own == user),
             "{user} is the own login of {name}: no agent may run under it (hgl-ai#3931)"

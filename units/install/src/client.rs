@@ -15,6 +15,7 @@ mod tuning;
 use crate::{
     files,
     managed::Managed,
+    refusal::{Found, Root, look},
     sys::{Cmd, RealSystem, System, Within, shell_quote},
 };
 use anyhow::{Context, Result, ensure};
@@ -62,8 +63,7 @@ pub fn keep_secret(home: &Path, path: &Path, secret: &str, replace: bool) -> Res
 pub fn secret(home: &Path, path: &Path) -> Result<String> {
     ensure!(path.starts_with(home), "a secret belongs under this home");
     let managed = Managed::new(home, unsafe { libc::geteuid() });
-    let text = managed.read(path);
-    let text = text.map_err(|e| anyhow::anyhow!("{}: {e:#}", path.display()))?;
+    let text = managed.read(path)?;
     text.with_context(|| format!("{} is gone", path.display()))
 }
 
@@ -524,6 +524,8 @@ pub struct Host {
     pub file: PathBuf,
     pub role: Role,
     pub managed: Managed,
+    /// Whose files count as root's.
+    pub root: Root,
     _lock: files::DirectoryLock,
     previous: Option<String>,
     pub tables: toml::Table,
@@ -556,15 +558,18 @@ fn image(path: &Path, limit: Option<u32>) -> Result<Vec<u8>> {
     let file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
+        .open(path)
+        .with_context(|| format!("cannot open the program {}", path.display()))?;
     if !installed {
-        ensure!(path.is_absolute(), "absolute path required");
+        ensure!(
+            path.is_absolute(),
+            "absolute path required: {}",
+            path.display()
+        );
     }
     let m = file.metadata()?;
-    ensure!(
-        m.is_file() && m.len() > 0 && m.mode() & 0o022 == 0,
-        "unsafe program"
-    );
+    let found = Found::new(&m).file().filled().closed();
+    found.accept("unsafe program", path)?;
     if let Some(mib) = limit {
         ensure!(
             m.len() <= u64::from(mib) << 20,
@@ -573,14 +578,17 @@ fn image(path: &Path, limit: Option<u32>) -> Result<Vec<u8>> {
         );
     }
     if installed {
-        ensure!(
-            m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o7777 == 0o700 && m.nlink() == 1,
-            "unsafe installed program"
-        );
+        let found = Found::new(&m).owner(unsafe { libc::geteuid() });
+        let found = found.exactly(0o700).one_link();
+        found.accept("unsafe installed program", path)?;
     }
     let mut bytes = vec![];
     file.take(m.len() + 1).read_to_end(&mut bytes)?;
-    ensure!(bytes.len() as u64 == m.len(), "program changed");
+    ensure!(
+        bytes.len() as u64 == m.len(),
+        "program changed while it was read: {}",
+        path.display()
+    );
     Ok(bytes)
 }
 
@@ -645,13 +653,13 @@ pub fn verify_host(managed: &Managed, base: &Path, home: &Path, text: Option<&st
     }
     let Some(text) = text else { return Ok(()) };
     let tables: toml::Table =
-        toml::from_str(text).map_err(|_| anyhow::anyhow!("invalid host file"))?;
+        toml::from_str(text).map_err(|e| anyhow::anyhow!("invalid host file: {}", e.message()))?;
     if let Some(meta) = tables.get("install") {
         ensure!(journal.is_some(), "missing host generation");
         let settings: Settings = meta
             .clone()
             .try_into()
-            .map_err(|_| anyhow::anyhow!("invalid install record"))?;
+            .map_err(|e| anyhow::anyhow!("invalid install record: {}", e.message()))?;
         launch::verify(managed, base, home, &settings)?;
         mac::verify_contracts(base, &settings)?;
     } else {
@@ -680,14 +688,14 @@ pub(crate) fn platform() -> &'static str {
 
 fn unit_manifest(text: &str) -> Result<UnitToml> {
     let value: toml::Table =
-        toml::from_str(text).map_err(|_| anyhow::anyhow!("invalid manifest"))?;
+        toml::from_str(text).map_err(|e| anyhow::anyhow!("invalid manifest: {}", e.message()))?;
     ensure!(
         crate::reader::accepts("file.unit.v1", &serde_json::to_value(&value)?),
         "invalid unit contract"
     );
     value
         .try_into()
-        .map_err(|_| anyhow::anyhow!("invalid manifest"))
+        .map_err(|e| anyhow::anyhow!("invalid manifest: {}", e.message()))
 }
 
 /// The manifest beside the program that `install console` or `install release` is given.
@@ -717,8 +725,8 @@ fn declared(name: &str, manifest: &str) -> Result<Vec<String>> {
     struct Declared {
         settings: Option<Vec<String>>,
     }
-    let given: Declared =
-        toml::from_str(manifest).map_err(|_| anyhow::anyhow!("invalid settings in manifest"))?;
+    let given: Declared = toml::from_str(manifest)
+        .map_err(|e| anyhow::anyhow!("invalid settings in manifest: {}", e.message()))?;
     Ok(given.settings.unwrap_or_else(|| {
         let before = (name == AGY).then(|| "account".to_owned());
         before.into_iter().collect()
@@ -828,7 +836,7 @@ impl Stage {
             let now: load::Load = now
                 .clone()
                 .try_into()
-                .map_err(|_| anyhow::anyhow!("invalid [load] in the host file"))?;
+                .map_err(|e| anyhow::anyhow!("invalid [load] in the host file: {}", e.message()))?;
             now.table(most()?).context(
                 "this stage would leave the host with too long a [load]: give a shorter one too",
             )?;
@@ -922,11 +930,12 @@ impl Host {
         let previous = managed.read(&file)?;
         verify_host(&managed, &base, &home, previous.as_deref())?;
         let tables: toml::Table = toml::from_str(previous.as_deref().unwrap_or_default())
-            .map_err(|_| anyhow::anyhow!("invalid host file"))?;
+            .map_err(|e| anyhow::anyhow!("invalid host file: {}", e.message()))?;
         if let Some(settings) = tables.get("install") {
             role.holds(&settings.clone().try_into()?)?;
         }
         Ok(Self {
+            root: crate::root_of(&home),
             base,
             home,
             file,
@@ -975,7 +984,7 @@ impl Host {
             .context("stage the host first")?
             .clone()
             .try_into()
-            .map_err(|_| anyhow::anyhow!("invalid install settings"))?;
+            .map_err(|e| anyhow::anyhow!("invalid install settings: {}", e.message()))?;
         ensure!(
             settings.user == (self.user)()? && is_host(&settings.host),
             "wrong service login"
@@ -1177,8 +1186,7 @@ impl Host {
             &format!("{role}.cred"),
             16384,
         )?;
-        let c = Credential::parse(std::str::from_utf8(&data)?)
-            .map_err(|_| anyhow::anyhow!("invalid credential"))?;
+        let c = crate::hub::credential(std::str::from_utf8(&data)?, "invalid credential")?;
         ensure!(c.identity == identity, "wrong credential");
         Ok(c)
     }
@@ -1244,7 +1252,7 @@ impl Host {
 
     /// The public key of a service that runs under a login of its own.
     pub fn apart(&self, role: &str) -> Result<Option<String>> {
-        crate::hub::apart(&self.home, role)
+        crate::hub::apart(&self.root, &self.home, role)
     }
 
     // v2 users/audit: the exact layout now comes from the contract renderer.
@@ -1276,8 +1284,7 @@ impl Host {
             read("generation")? == name && crate::hub::endpoint(&conf)? == s.endpoint,
             "pending or foreign hub generation"
         );
-        let admin = Credential::parse(&read("admin.cred")?)
-            .map_err(|_| anyhow::anyhow!("invalid administrator"))?;
+        let admin = crate::hub::credential(&read("admin.cred")?, "invalid administrator")?;
         ensure!(admin.identity == "admin", "wrong admin");
         let layout = &crate::rights::in_force(&self.managed, &root, &admin.public_key(), layout)?;
         let hosts: Vec<_> = conf
@@ -1298,7 +1305,7 @@ impl Host {
                 None => users.push(self.credential(&role, &id)?),
             }
         }
-        apart.extend(crate::hub::never_here(layout, &self.home)?);
+        apart.extend(crate::hub::never_here(layout, &self.root, &self.home)?);
         let keys = crate::hub::Keys {
             admin,
             users,
@@ -1368,7 +1375,7 @@ impl Host {
             path: r.path.clone(),
             sha256: r.now.clone(),
         };
-        crate::doctor::landing(&policy, &self.home)?;
+        crate::doctor::landing(&policy, &self.home, &self.root)?;
         // One that reads another file, or none, would go on by other rules than the rest.
         crate::doctor::readers_agree(self, &settings, &policy).map_err(|e| {
             anyhow::anyhow!(
@@ -1466,7 +1473,7 @@ impl Host {
                 "landing policy already pinned. Only the owner replaces it: install landing FILE --policy"
             );
             crate::doctor::policy_schema(self)?;
-            crate::doctor::landing(&policy, &self.home)?;
+            crate::doctor::landing(&policy, &self.home, &self.root)?;
             settings.landing = Some(policy);
         }
         let new = s.configure(self.role, &mut settings, &self.tables)?;
@@ -1600,6 +1607,7 @@ impl Host {
                         .as_ref()
                         .context("missing reviewed landing policy")?,
                     &self.home,
+                    &self.root,
                 )?;
             }
             crate::components::admit(&mut settings, name, &input.includes)?;
@@ -1903,6 +1911,67 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_program_is_named_with_what_is_wrong() {
+        use crate::refusal::tests::{chmod, file, place, why};
+        let (_dir, root, _) = place();
+        let path = root.join("program");
+        let at = path.display();
+        let gone = why(installed_program(&path));
+        assert!(
+            gone.starts_with(&format!("cannot open the program {at}: "))
+                && gone.contains("os error 2"),
+            "{gone}"
+        );
+        file(&path, "", 0o722);
+        assert_eq!(
+            why(image(&path, Some(1))),
+            format!("unsafe program {at}: it is empty, and its mode 0722 lets others write it")
+        );
+        file(&path, "x", 0o755);
+        image(&path, Some(1)).unwrap();
+        assert_eq!(
+            why(installed_program(&path)),
+            format!("unsafe installed program {at}: its mode is 0755, not 0700")
+        );
+        chmod(&path, 0o700);
+        installed_program(&path).unwrap();
+        assert_eq!(
+            why(image(Path::new("src/main.rs"), Some(1))),
+            "absolute path required: src/main.rs"
+        );
+    }
+
+    #[test]
+    fn a_manifest_that_cannot_be_read_says_why() {
+        use crate::refusal::tests::why;
+        for said in [
+            why(unit_manifest("name = 'x'\nname = 'y'\n")),
+            why(declared("x", "name = 'x'\nname = 'y'\n")),
+        ] {
+            assert!(
+                said.starts_with("invalid ") && said.contains("duplicate key"),
+                "{said}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_staged_path_stays_below_the_home() {
+        use crate::refusal::tests::{place, why};
+        let (_dir, home, uid) = place();
+        let mut settings = Settings::default();
+        settings.files.insert(
+            "../x".into(),
+            toml::from_str("sha=''\nexecutable=false").unwrap(),
+        );
+        let managed = Managed::new(&home, uid);
+        assert_eq!(
+            why(launch::verify(&managed, &home, &home, &settings)),
+            "unsafe staged path \"../x\": it must be plain names below the home"
+        );
+    }
 
     #[tokio::test(start_paused = true)]
     async fn connected_limits_follow_the_current_host_row() {
@@ -2218,7 +2287,7 @@ mod tests {
         let at = path.display();
         assert_eq!(
             why,
-            format!("{at}: unsafe managed file: its mode is 0644, not 0600")
+            format!("unsafe managed file {at}: its mode is 0644, not 0600")
         );
         mode(0o600);
         // A run that was stopped can have removed it.

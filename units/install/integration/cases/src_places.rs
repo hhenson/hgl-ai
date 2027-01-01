@@ -1,6 +1,7 @@
 #[cfg(all(test, feature = "integration"))]
 mod fixtures {
     use super::*;
+    use std::os::unix::fs::MetadataExt as _;
     #[test]
     fn registry_inherits_group_without_opening_private_homes() -> Result<()> {
         let temp = hgl_ai_kit::testing::hub_process::OwnedDir::new("registry")?;
@@ -36,7 +37,7 @@ mod fixtures {
             assert_eq!(dir.metadata()?.mode() & 0o7777, left);
             let refused = |create| -> bool {
                 let e = registry(root, gid, create).unwrap_err().to_string();
-                e == format!("unsafe task places: {}", dir.display())
+                e.starts_with(&format!("unsafe task places: {}: ", dir.display()))
             };
             // A check alone changes nothing.
             assert!(refused(false));

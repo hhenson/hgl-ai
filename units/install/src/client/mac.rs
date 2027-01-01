@@ -79,13 +79,16 @@ fn queue(root: &File, job: &str) -> Result<(File, bool)> {
     let name = format!("queue-{job}");
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
     let open = || -> Result<(File, bool)> {
-        let dir = File::from(openat(root, &name, flags, Mode::empty())?);
+        let at = files::place(root).join(&name);
+        let opened = openat(root, &name, flags, Mode::empty());
+        let opened = opened.with_context(|| format!("cannot open the folder {}", at.display()));
+        let dir = File::from(opened?);
         let m = dir.metadata()?;
         let mode = m.mode() & 0o777;
-        ensure!(
-            m.uid() == unsafe { libc::geteuid() } && matches!(mode, 0o700 | HELD),
-            "expected a directory of this login with mode 0700"
-        );
+        let wrong = format!("its mode is {mode:04o}, not 0700");
+        let found = Found::new(&m).owner(unsafe { libc::geteuid() });
+        let found = found.also(matches!(mode, 0o700 | HELD), wrong);
+        found.accept("unsafe queue", &at)?;
         Ok((dir, mode == HELD))
     };
     open().with_context(|| format!("{name} of this home"))
@@ -197,17 +200,12 @@ fn requested(root: &File, job: &str) -> Result<bool> {
             b"ready" => {}
             _ => anyhow::bail!("unexpected entry in {name}"),
         }
-        let m = File::from(openat(
-            &queue,
-            "ready",
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::empty(),
-        )?)
-        .metadata()?;
-        ensure!(
-            m.is_file() && m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o022 == 0,
-            "unsafe request in {name}"
-        );
+        let at = files::place(&queue).join("ready");
+        let request = files::open_at(&queue, "ready".as_ref());
+        let request = request.with_context(|| format!("cannot open {}", at.display()))?;
+        let m = request.metadata()?;
+        let request = Found::new(&m).file().owner(unsafe { libc::geteuid() });
+        request.closed().accept("unsafe request", &at)?;
         found = true;
     }
     Ok(found)
@@ -325,15 +323,12 @@ pub(super) fn toolchain(host: &Host, tools: &[&str]) -> Result<()> {
         files::directory(dir, false)?;
     }
     for tool in tools {
-        let m = bin.join(tool).symlink_metadata();
+        let at = bin.join(tool);
+        let m = at.symlink_metadata();
         let m = m.with_context(|| format!("no {tool} in toolchain/bin"))?;
-        ensure!(
-            m.is_file()
-                && m.uid() == unsafe { libc::geteuid() }
-                && m.mode() & 0o100 != 0
-                && m.mode() & 0o022 == 0,
-            "unsafe {tool} in toolchain/bin"
-        );
+        let found = Found::new(&m).file().owner(unsafe { libc::geteuid() });
+        let found = found.any(0o100, "its owner run it").closed();
+        found.accept("unsafe tool", &at)?;
     }
     Ok(())
 }
@@ -745,7 +740,9 @@ pub(super) fn tree(root: &Path, installed: bool) -> Result<BTreeMap<String, Vec<
     let mut files = BTreeMap::new();
     let mut dirs = vec![root.to_owned()];
     while let Some(dir) = dirs.pop() {
-        ensure!(dir.symlink_metadata()?.is_dir(), "unsafe contract tree");
+        let m = look(&dir)?;
+        let found = Found::new(&m).folder();
+        found.accept("unsafe contract tree", &dir)?;
         if installed {
             files::directory(&dir, false)?;
         }
@@ -758,14 +755,14 @@ pub(super) fn tree(root: &Path, installed: bool) -> Result<BTreeMap<String, Vec<
             let mut file = fs::OpenOptions::new()
                 .read(true)
                 .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .open(&path)?;
+                .open(&path)
+                .with_context(|| format!("cannot open the contract file {}", path.display()))?;
             let m = file.metadata()?;
-            ensure!(
-                m.is_file()
-                    && (!installed
-                        || m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o777 == 0o600),
-                "unsafe contract file"
-            );
+            let mut found = Found::new(&m).file();
+            if installed {
+                found = found.owner(unsafe { libc::geteuid() }).mode(0o600);
+            }
+            found.accept("unsafe contract file", &path)?;
             let name = path.strip_prefix(root)?.to_str();
             let name = name.filter(|n| !n.contains(char::is_control));
             let mut bytes = vec![];
@@ -1529,6 +1526,60 @@ pub(crate) mod home {
 mod tests {
     use super::home::*;
     use super::*;
+
+    #[test]
+    fn a_refused_part_of_a_home_is_named_with_what_is_wrong() -> Result<()> {
+        use crate::refusal::tests::{chmod, why};
+        let home = Home::new(BUILD_DIRS)?;
+        let host = home.open()?;
+        let root = File::open(&home.path)?;
+        let queue_at = home.path.join("queue-builder");
+        chmod(&queue_at, 0o750);
+        assert_eq!(
+            why(queue(&root, "builder")),
+            format!(
+                "queue-builder of this home: unsafe queue {}: its mode is 0750, not 0700",
+                queue_at.display()
+            )
+        );
+        chmod(&queue_at, 0o700);
+        let ready = queue_at.join("ready");
+        put(&ready, "", 0o620)?;
+        assert_eq!(
+            why(requested(&root, "builder")),
+            format!(
+                "unsafe request {}: its mode 0620 lets others write it",
+                ready.display()
+            )
+        );
+        let tool = home.path.join("toolchain/bin/cargo");
+        put(&tool, "", 0o600)?;
+        assert_eq!(
+            why(toolchain(&host, &["cargo"])),
+            format!(
+                "unsafe tool {}: its mode 0600 does not let its owner run it",
+                tool.display()
+            )
+        );
+        let contract = home.path.join("work/contract");
+        put(&contract, "", 0o644)?;
+        assert_eq!(
+            why(tree(contract.parent().unwrap(), true)),
+            format!(
+                "unsafe contract file {}: its mode is 0644, not 0600",
+                contract.display()
+            )
+        );
+        assert_eq!(
+            why(tree(&contract, false)),
+            format!(
+                "unsafe contract tree {}: it is not a folder",
+                contract.display()
+            )
+        );
+        Ok(())
+    }
+
     use crate::sys::Output;
     use hgl_ai_kit::Level;
 

@@ -1,6 +1,10 @@
 //! The owner installs a verified copy as hgl-v3-seat. The sudo caller
 //! chooses neither the target home, command path nor request file paths.
-use crate::{client::service_path, files};
+use crate::{
+    client::service_path,
+    files,
+    refusal::{Found, above, look},
+};
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{adaptor::binding::account_ok, hub::new_id};
 use std::{
@@ -40,15 +44,10 @@ fn passwd_home(uid: u32) -> Result<PathBuf> {
     };
     ensure!(
         home.is_absolute() && home.canonicalize()? == home && !home.to_string_lossy().contains(':'),
-        "invalid account home"
+        "invalid account home {}: it must be the real absolute path, without a colon",
+        home.display()
     );
-    for dir in home.ancestors().skip(1) {
-        let m = dir.symlink_metadata()?;
-        ensure!(
-            m.is_dir() && m.uid() == 0 && m.mode() & 0o022 == 0,
-            "unprotected home parent"
-        );
-    }
+    above(&home, Path::new("/"), 0, "unprotected home parent")?;
     Ok(home)
 }
 
@@ -66,14 +65,10 @@ pub(crate) fn target(home: &Path, runtime: &str, turn: bool) -> Result<Command> 
         format!("seat-{runtime}")
     };
     let path = home.join("bin").join(program);
-    let m = path.symlink_metadata()?;
-    ensure!(
-        m.is_file()
-            && m.uid() == root.metadata()?.uid()
-            && m.mode() & 0o7777 == 0o700
-            && m.nlink() == 1,
-        "unsafe executable"
-    );
+    let m = look(&path)?;
+    let found = Found::new(&m).file().owner(root.metadata()?.uid());
+    let found = found.exactly(0o700).one_link();
+    found.accept("unsafe executable", &path)?;
     let mut cmd = Command::new(path);
     cmd.env_clear()
         .current_dir(home)
@@ -201,15 +196,39 @@ fn request(
         let file = File::options()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(bundle)?;
+            .open(&bundle)
+            .with_context(|| format!("cannot open the export {}", bundle.display()))?;
         let m = file.metadata()?;
-        ensure!(
-            m.is_file() && m.nlink() == 1 && m.len() <= limit,
-            "invalid export"
-        );
+        let found = Found::new(&m).file().one_link().at_most(limit);
+        found.accept("invalid export", &bundle)?;
         io::copy(&mut file.take(limit), output)?;
     }
     Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::refusal::tests::{chmod, file, place, why};
+
+    #[test]
+    fn a_refused_program_of_a_seat_is_named_with_what_is_wrong() {
+        let (_dir, home, _) = place();
+        fs::create_dir(home.join("bin")).unwrap();
+        chmod(&home.join("bin"), 0o700);
+        file(&home.join("host.toml"), "x", 0o600);
+        let path = home.join("bin/seat-codex");
+        file(&path, "", 0o755);
+        assert_eq!(
+            why(target(&home, "codex", false)),
+            format!(
+                "unsafe executable {}: its mode is 0755, not 0700",
+                path.display()
+            )
+        );
+        chmod(&path, 0o700);
+        target(&home, "codex", false).unwrap();
+    }
 }
 
 crate::integration_items!("src_further.rs");
