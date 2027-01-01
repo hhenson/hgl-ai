@@ -486,12 +486,12 @@ impl Checkout {
         Ok(pass)
     }
     /// The pass of an earlier turn whose Ready is unsent, where this turn brings the order
-    /// before it again and the forge has all of the work.
+    /// that asked for it again, no writer began since, and the forge has all of the work.
     async fn unsent_pass(&self, j: &Job, head: &str) -> Option<Pass> {
         let kept = work::read_work(&self.dir).ok()?;
         let pass = kept.pass(head).filter(|pass| pass.unsent.is_some())?;
         let waits = !ask::waiting(j, &Outbox::default(), &kept).is_empty();
-        if waits || j.items().len() != 1 || j.order()? != kept.order? {
+        if waits || j.items().len() != 1 || j.order()? != kept.ready_order? {
             return None;
         }
         match self.trees.check_ready(&self.dir, &self.file, head).await {
@@ -514,7 +514,7 @@ impl Checkout {
         said: Option<&note_send::Said>,
         control: &mut Control<'_>,
     ) -> Result<Option<String>> {
-        let limits = self.limits_now(env, j, control).await;
+        let limits = self.limits_now(env, j, true, control).await;
         let checked =
             crate::review::check_review_size(&self.trees, &pass.head, limits, control).await;
         ensure!(control.ended().is_none(), "ended before Ready");
@@ -524,7 +524,7 @@ impl Checkout {
         };
         self.journal(|rec| {
             if let Some(said) = said.filter(|_| why.is_some()) {
-                keep_words(rec, &pass.head, said.clone());
+                keep_words(rec, j, &pass.head, said.clone());
             }
             rec.pass = Some(Pass {
                 unsent: why.clone(),
@@ -570,6 +570,7 @@ impl Checkout {
             rec.successor = None;
             rec.activate(next.clone());
             rec.unsent = None;
+            rec.ready_order = None;
             if let Some(order) = j.order() {
                 rec.order = Some(order);
             }
@@ -597,22 +598,25 @@ impl Checkout {
             }
         }
     }
-    /// The review's limits by the rules as the bridge gives them now.
+    /// The review's limits by the rules as the bridge gives them now. `known`: labels that the
+    /// rules need have to be known, as they choose the reviewers.
     async fn limits_now(
         &self,
         env: &Env,
         j: &Job,
+        known: bool,
         control: &mut Control<'_>,
     ) -> Result<crate::review::ReviewLimits> {
         let rules = crate::lines::rules(control).await;
         let rules = rules.map_err(|e| e.to_string());
-        self.review_limits(env, j, &rules, control).await
+        self.review_limits(env, j, &rules, known, control).await
     }
     async fn review_limits(
         &self,
         env: &Env,
         j: &Job,
         rules: &Result<Value, String>,
+        known: bool,
         control: &mut Control<'_>,
     ) -> Result<crate::review::ReviewLimits> {
         // A direct invocation has no farm rules or coordinator to send Ready to.
@@ -623,7 +627,8 @@ impl Checkout {
             .as_ref()
             .map_err(|why| anyhow::anyhow!("Cannot check review size for Ready: {why}"))?;
         ensure!(control.ended().is_none(), "ended before Ready");
-        let state = if crate::review::needs_review_labels(rules) {
+        let needed = crate::review::needs_review_labels(rules);
+        let state = if needed {
             let token = hgl_ai_kit::hub::key_token(j.repo()).map_err(anyhow::Error::msg)?;
             let key = format!("doc.state.task.{token}.{}", j.issue());
             control
@@ -634,6 +639,10 @@ impl Checkout {
             Value::Null
         };
         let labels = state["labels"].as_array().map(Vec::as_slice);
+        ensure!(
+            !(known && needed && labels.is_none()),
+            "Cannot check review size for Ready: the labels of the task are not known yet"
+        );
         let class = prompt::task_class(j, &self.meta);
         crate::review::ready_limits(
             env,
@@ -665,7 +674,7 @@ impl Checkout {
         }
         let limits = match limits {
             Some(limits) => limits,
-            None => self.limits_now(env, j, control).await,
+            None => self.limits_now(env, j, false, control).await,
         };
         crate::review::check_review_size(&self.trees, head, limits, control).await?;
         Ok(None)
@@ -732,10 +741,8 @@ impl Checkout {
         let (warnings, text, pr) = self.journal(|rec| {
             rec.unsent = None;
             // This Ready takes the place of one that waits to go out with a pass.
-            if let Some(pass) = &mut rec.pass {
-                pass.unsent = None;
-            }
-            let (warnings, text) = keep_words(rec, head, said.clone());
+            rec.settle_pass();
+            let (warnings, text) = keep_words(rec, j, head, said.clone());
             (warnings, text, rec.pr)
         })?;
         let stamped = |cause: &Cause<'_>, remarks: &[String]| {
@@ -842,7 +849,12 @@ impl Checkout {
 
 /// Keep the author's words for the Readys at `head`. Gives the formatter's diagnostics there
 /// and the text with them.
-fn keep_words(rec: &mut WorkRecord, head: &str, said: note_send::Said) -> (Option<String>, String) {
+fn keep_words(
+    rec: &mut WorkRecord,
+    j: &Job,
+    head: &str,
+    said: note_send::Said,
+) -> (Option<String>, String) {
     let mut text = said.text;
     let warnings = rec.format_errors(head).map(str::to_owned);
     if let Some(errors) = &warnings {
@@ -850,6 +862,7 @@ fn keep_words(rec: &mut WorkRecord, head: &str, said: note_send::Said) -> (Optio
         text.push_str(errors);
     }
     rec.ready = Some((head.to_owned(), text.clone()));
+    rec.ready_order = j.order();
     rec.headline = Some((head.to_owned(), said.headline));
     (warnings, text)
 }
@@ -1680,7 +1693,7 @@ async fn run_held(
             let waits = ck.pass_waits(env, j, pass, None, control).await;
             waits.map(|why| unsent = why)
         } else {
-            let limits = ck.limits_now(env, j, control).await;
+            let limits = ck.limits_now(env, j, false, control).await;
             crate::review::check_review_size(&ck.trees, &start, limits, control).await
         };
         match (control.ended(), fits, review_size, &ck.file.branch) {
@@ -1713,6 +1726,13 @@ async fn run_held(
                 match (control.ended(), checked) {
                     (Some((why, ending)), _) => fail(j, &mut result, &why, Some(ending)),
                     (None, Err(why)) => fail(j, &mut result, &why.to_string(), None),
+                    // An override's Ready takes the place of one that waits with a pass.
+                    (None, Ok(_))
+                        if pass.is_none()
+                            && let Err(e) = ck.journal(WorkRecord::settle_pass) =>
+                    {
+                        refuse_ready(j, &mut result, &start, &e.to_string());
+                    }
                     (None, Ok(remarks)) => {
                         let cause = pass.as_ref().map(Cause::Pass).or(over);
                         let cause = cause.expect("a pass or an override starts a Ready turn");
@@ -1732,7 +1752,7 @@ async fn run_held(
     }
     // Only a read, so it waits for no leave, and an end meanwhile leaves no debt.
     let rules = base::read_rules(env, j, control).await;
-    let limit = ck.review_limits(env, j, &rules, control).await;
+    let limit = ck.review_limits(env, j, &rules, false, control).await;
     let base = base::load(env, j, rules, &[], control).await;
     let elsewhere = ck.elsewhere(j, control).await;
     if control.ended().is_some() {

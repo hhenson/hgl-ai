@@ -80,7 +80,7 @@ fn owing(mut j: Value, of: &Value) -> Value {
     j
 }
 
-fn sendback() -> Value {
+pub fn sendback() -> Value {
     let mut j = assign();
     j["notes"][0]["note"]["env"]["kind"] = "note.sendback".into();
     j["notes"][0]["note"]["body"] = json!({"text":"Rename it."});

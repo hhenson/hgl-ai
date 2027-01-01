@@ -149,6 +149,10 @@ pub struct WorkRecord {
     /// program before this field and the one after read each other's journal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub headline: Option<(String, String)>,
+    /// The order whose turn asked for that Ready, until another writer begins. Only this order
+    /// again sends a Ready that waits with its pass, with no model (hgl-ai#8155).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready_order: Option<String>,
     /// The last passing Ready run by its head, as the author's later turns are shown it
     /// (hgl-ai#7200). The turn that the pass starts runs no model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -209,6 +213,14 @@ impl WorkRecord {
     pub(crate) fn passed(&self, head: &str) -> Option<&str> {
         let kept = self.passed.as_ref().filter(|(at, _)| at == head);
         kept.map(|(_, text)| text.as_str())
+    }
+
+    /// No Ready waits with a pass any more: one went out, or another takes its place. The
+    /// pass stays for a Ready that an author asks for.
+    pub(crate) fn settle_pass(&mut self) {
+        if let Some(pass) = &mut self.pass {
+            pass.unsent = None;
+        }
     }
 
     /// The release pass at `head`, for a Ready of a later turn. Its pull request is the one

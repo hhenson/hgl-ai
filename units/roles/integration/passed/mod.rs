@@ -1,6 +1,6 @@
 //! hgl-ai#8155: the journal keeps the release pass of a head, and each later Ready there goes
 //! out with it.
-use super::busy::again;
+use super::busy::{again, sendback};
 use super::main_moved::said;
 use super::*;
 
@@ -50,7 +50,36 @@ fn no_rules(read: relay::Taken) {
     read.answer(&json!({"error":UNREAD}).to_string());
 }
 
+/// Rules that choose the reviewers by the risk. `state` answers the read of the task's labels.
+fn labelled_rules(bridge: &std::net::TcpListener, state: &Value) {
+    let rules = relay::Taken::next(bridge);
+    assert_eq!(rules.1["read"], json!({"doc":"doc.rules"}));
+    let rule = |when: Value, role: &str| json!({"when":when,"path":[{"stage":[{"id":role}]}]});
+    let value = json!({
+        "accounts":{"small":{"host":"host-a","runtime":"codex"},
+            "large":{"host":"host-b","runtime":"codex"}},
+        "mix":[{"role":"review","class":"complex","models":[{"accounts":["small","large"]}]}],
+        "review":{"rule":[rule(json!({"risk":["sensitive"]}), "review"),
+            rule(json!({}), "review")]}
+    });
+    rules.answer(&json!({"ok":{"revision":7,"value":value}}).to_string());
+    let read = relay::Taken::next(bridge);
+    assert_eq!(read.1["read"], json!({"doc":"doc.state.task.demo.12"}));
+    read.answer(&state.to_string());
+}
+
 impl Passed {
+    /// The bound turn `req` with rules that the change fits. `pass`: it asks for the build's
+    /// record too.
+    fn recovered(&self, req: &Value, pass: bool) -> Value {
+        self.played(req, |bridge| {
+            assert!(prepared::serve(bridge, prepared::accept).is_some());
+            if pass {
+                relay::Taken::next(bridge).answer(r#"{"ok":{"missing":true}}"#);
+            }
+            review_rules(bridge, "host-a");
+        })
+    }
     /// The bound turn `req`, for which `bridge` answers each request of the role.
     fn played(&self, req: &Value, bridge: impl FnOnce(&std::net::TcpListener)) -> Value {
         for fifo in ["held", "go"] {
@@ -107,7 +136,7 @@ fn a_pass_whose_rules_cannot_be_read_ends_clean_and_sends_its_ready_later() {
     let order = again(&assign(), 3);
     let r = p.played(&order, |bridge| unread(bridge, false));
     p.kept(&r);
-    let r = p.f.turn(&again(&assign(), 4));
+    let r = p.recovered(&again(&assign(), 4), false);
     let body = p.sent(&r);
     assert_eq!(body["headline"], "Sooner.");
     assert!(body["text"].as_str().unwrap().contains(SAID));
@@ -122,7 +151,10 @@ fn a_pass_whose_rules_cannot_be_read_ends_clean_and_sends_its_ready_later() {
 fn the_same_pass_sends_the_ready_that_it_could_not() {
     let p = passed();
     p.put_off();
-    assert_eq!(p.sent(&p.f.turn(&p.pass))["headline"], "Sooner.");
+    let r = p.recovered(&p.pass, true);
+    let body = p.sent(&r);
+    assert_eq!(body["headline"], "Sooner.");
+    assert!(body["text"].as_str().unwrap().contains(SAID));
     assert_eq!(p.runs(), 1);
 }
 
@@ -268,4 +300,82 @@ fn a_ready_kept_for_its_build_goes_out_with_the_pass_of_its_head() {
         assert!(p.journal().get("unsent").is_none());
         assert_eq!(p.runs(), 1);
     }
+}
+
+/// The order of the Ready is not the newest one once another writer began.
+#[test]
+fn another_order_at_the_head_is_never_answered_by_the_ready_that_waits() {
+    for other in [sendback(), assign()] {
+        let p = passed();
+        p.put_off();
+        let mut other = again(&other, 3);
+        other["notes"][0]["note"]["body"]["text"] = json!("Settle the finding.");
+        // Its first turn fails before the model has read anything.
+        script(&p.f.root.join("bin/seat-claude"), "exit 1");
+        assert_eq!(p.f.turn(&other)["outcome"], "failed");
+        assert_eq!(p.runs(), 1);
+
+        p.f.model("true");
+        let r = p.f.turn(&again(&other, 4));
+        assert!(find(&r, "evt.roles.ready").is_none(), "{r}");
+        assert_eq!(p.runs(), 2);
+        let prompt = fs::read_to_string(p.f.root.join("prompt")).unwrap();
+        assert!(prompt.contains("Settle the finding."), "{prompt}");
+        // Nor by the first order, whose place the other one took.
+        p.f.turn(&again(&assign(), 5));
+        assert_eq!(p.runs(), 3);
+
+        // The author can still use the pass.
+        p.f.model(&reword(""));
+        let r = p.f.turn(&again(&other, 6));
+        assert_eq!(p.sent(&r)["headline"], "Clearer.");
+    }
+}
+
+#[test]
+fn a_pass_waits_where_the_labels_that_the_rules_need_are_not_known() {
+    for state in [
+        json!({"ok":{"missing":true}}),
+        json!({"ok":{"revision":3,"value":{"repo":"demo","issue":12,"folded":{}}}}),
+    ] {
+        let p = passed();
+        let r = p.played(&p.pass, |bridge| {
+            assert!(prepared::serve(bridge, prepared::accept).is_some());
+            relay::Taken::next(bridge).answer(r#"{"ok":{"missing":true}}"#);
+            labelled_rules(bridge, &state);
+        });
+        assert_eq!(r["outcome"], "clean", "{r}");
+        assert!(r["why"].as_str().unwrap().contains("labels"), "{r}");
+        assert!(find(&r, "evt.roles.ready").is_none(), "{r}");
+        let known = json!({"ok":{"revision":4,"value":{"repo":"demo","issue":12,"folded":{},
+            "labels":["risk:ordinary"]}}});
+        let r = p.played(&again(&assign(), 3), |bridge| {
+            assert!(prepared::serve(bridge, prepared::accept).is_some());
+            labelled_rules(bridge, &known);
+        });
+        assert_eq!(p.sent(&r)["headline"], "Sooner.");
+        assert_eq!(p.runs(), 1);
+    }
+}
+
+#[test]
+fn the_ready_of_an_override_takes_the_place_of_one_that_waits() {
+    let p = passed();
+    p.put_off();
+    p.f.pull(&p.f.head());
+    let r = p.f.turn(&p.f.overrides());
+    let body = &find(&r, "evt.roles.ready").unwrap_or_else(|| panic!("{r}"))["body"];
+    assert!(
+        body.get("override").is_some() && body.get("tested").is_none(),
+        "{body}"
+    );
+    let pass = &p.journal()["pass"];
+    assert!(pass["run"] == RUN && pass.get("unsent").is_none(), "{pass}");
+
+    p.f.model("true");
+    let r = p.f.turn(&again(&assign(), 3));
+    assert!(find(&r, "evt.roles.ready").is_none(), "{r}");
+    assert_eq!(p.runs(), 2);
+    let prompt = fs::read_to_string(p.f.root.join("prompt")).unwrap();
+    assert!(!prompt.contains("has not gone out"), "{prompt}");
 }
