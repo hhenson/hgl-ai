@@ -94,6 +94,24 @@ impl TimerStore {
     pub async fn try_acquire(hub: Arc<dyn Hub>, holder: &str) -> Result<Self> {
         let ttl = Duration::seconds(LEASE_TTL);
         let lease = lock_acquire(hub.clone(), LEASE_DOC, holder, ttl).await?;
+        match Self::load_state(hub.as_ref(), &lease).await {
+            Ok((timers_identity, vault)) => Ok(Self {
+                hub,
+                lease,
+                timers_identity,
+                vault,
+                stopped: false,
+            }),
+            Err(error) => {
+                if let Err(release_error) = lease.release().await {
+                    tracing::warn!(error = %release_error, "could not release scheduler lease after initialization failed");
+                }
+                Err(error)
+            }
+        }
+    }
+
+    async fn load_state(hub: &dyn Hub, lease: &Lease) -> Result<(Created, FencedVault)> {
         let stream = hub.stream_state(LEASE_DOC).await?;
         let timers_identity = time_to_nanos(stream.created);
         let has_vault_field = lease
@@ -108,18 +126,12 @@ impl TimerStore {
         };
         // If `doc.scheduler.lease` had no vault yet, adopt any existing per-schedule docs.
         if !has_vault_field && vault.states.is_empty() {
-            for st in schedule_list(hub.as_ref()).await? {
+            for st in schedule_list(hub).await? {
                 vault.next_gen = vault.next_gen.max(st.generation);
                 vault.states.insert(st.name.clone(), st);
             }
         }
-        Ok(Self {
-            hub,
-            lease,
-            timers_identity,
-            vault,
-            stopped: false,
-        })
+        Ok((timers_identity, vault))
     }
 
     /// Acquire `doc.scheduler.lease`, retrying up to `wait` while another holder owns it.
@@ -729,6 +741,25 @@ mod tests {
         );
         put_trigger(&hub, &name, &first).await.unwrap();
         assert_eq!(list_triggers(&hub).await.unwrap(), vec![(name, second)]);
+    }
+
+    #[tokio::test]
+    async fn initialization_failure_releases_lease_for_standby() {
+        let (memory, _) = MemoryHub::scripted();
+        let hub: Arc<dyn Hub> = Arc::new(memory.connect("scheduler"));
+        memory.cut("stream:KV_doc_scheduler", 0);
+
+        let error = TimerStore::try_acquire(hub.clone(), "first")
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            StoreError::Hub(HubError::Unreachable { reason, .. })
+                if reason == "cut at stream:KV_doc_scheduler"
+        ));
+
+        let standby = TimerStore::try_acquire(hub, "standby").await.unwrap();
+        assert!(standby.release().await.unwrap());
     }
 
     #[tokio::test]
