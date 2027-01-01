@@ -41,8 +41,13 @@ impl StopFor {
     }
 }
 
-/// Waits for SIGTERM. Once polling installs the handler, SIGTERM no longer ends the
-/// process by itself. If the handler cannot be installed, logs a warning and stays pending.
+/// Waits for SIGTERM. Polling installs a process-wide handler that remains installed
+/// after this future completes or is dropped. Once installed, SIGTERM no longer ends
+/// the process by itself. If installation returns an error, logs a warning and stays pending.
+///
+/// # Panics
+///
+/// Polling on Unix requires a Tokio runtime with I/O enabled and can panic without one.
 #[cfg(unix)]
 pub async fn asked() {
     use tokio::signal::unix::{SignalKind, signal};
