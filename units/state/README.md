@@ -166,6 +166,11 @@ The `detail` of a worker's block is the word `blocked`, or the coordinator's rea
 once it escalates. While the issue has the label `blocked`, it is the text of the last
 `evt.roles.blocked`, also after that wait has ended with nothing else to wait for.
 A Ready that is newer than the note ends that. A later park keeps its own reason.
+A wait for `owner` has `state.origin`, since the detail can read the same for both (hgl-ai#7586).
+It is `report` for a block that was reported, also once the coordinator has passed it to a control seat, and where only the label is left.
+An escalation is matched to its block by its `trigger`, so a newer block in between changes nothing about that.
+It is `decision` for the coordinator's own block, park or escalation, and for its escalation of a report that names no seat (`to` is null): that one is the owner's.
+A change of the origin alone keeps `since` and `place`, as a change of the detail does.
 
 A worker's `evt.roles.blocked` that names issues in `waits_for` makes the task wait for
 `change`, with each as `repo#number` in `state.detail`, also under the label `blocked`
