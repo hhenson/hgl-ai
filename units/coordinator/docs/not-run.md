@@ -82,8 +82,9 @@ operator escalation after a day by default, with no additional controller note.
 Changing `worker_stop_reminder_seconds` leaves saved deadlines in place. A new
 assignment counts as a response even while delivery is held. Scheduler
 ticks check for due follow-ups even when the task has no new events.
-A failed turn whose request goes out again after a release pass or a refused Ready
-uses `turn-failed-retrying`.
+A failed turn whose request goes out again after a release pass uses
+`turn-failed-retrying`. After a refused Ready it is `turn-failed` all the same (#6701),
+and the new request is the response to it, so no follow-up comes.
 
 ### One more turn at the controller's word
 
@@ -172,12 +173,12 @@ ends clean and the question is what the task waits for: that is no failure.
 
 A failed turn of an implementor with `ready_refused` (`evt.bridge.turn.v3`) has its
 work pushed and its Ready refused at the turn's end, so no build was asked for
-(#6701). It is told at once: a `turn-failed-retrying` escalation has the head and the
-reason, and the request goes out again. That request begins with the whole
+(#6701). It is told at once: a `turn-failed` escalation has the head and the reason,
+and says whether the request goes out again. That request begins with the whole
 `ready_refused.reason` in the place of `error`, `ending.why` and `ending.reason`,
 which can be cut, and says that no Ready build of that head was asked for. The tries
 are those of any failed turn. The last one, or the same reason at the same head
-again, gives `turn-failed` and no request. A turn that took in a release pass and
+again, gives the escalation and no request. A turn that took in a release pass and
 states a refusal goes by this rule too, and does not count to the two of the rule
 above. Roles keeps no Ready that it refused, so the reason is told also
 where it names `[roles] checkout_git`. A Ready build that was asked for and then refused

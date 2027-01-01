@@ -176,8 +176,8 @@ fn halt(m: &Message) -> Option<(Worker, Halt)> {
 }
 
 /// Add to `what` whether the request of a turn that gave no Ready goes out again,
-/// and what the task waits for if not. The rule that it is told by.
-fn say_next(what: &mut String, again: bool, next: Option<String>) -> &'static str {
+/// and what the task waits for if not.
+fn say_next(what: &mut String, again: bool, next: Option<String>) {
     *what += if again {
         ". The worker gets its last request again, with this reason"
     } else {
@@ -185,11 +185,6 @@ fn say_next(what: &mut String, again: bool, next: Option<String>) -> &'static st
     };
     if let Some(next) = next {
         *what += &format!(". Repair the cause first, then {next}");
-    }
-    if again {
-        "turn-failed-retrying"
-    } else {
-        "turn-failed"
     }
 }
 
@@ -416,7 +411,12 @@ impl Halted {
                     what += &format!(", {times} times since its last Ready");
                 }
                 head = Some(passed);
-                let rule = say_next(&mut what, again, next);
+                say_next(&mut what, again, next);
+                let rule = if again {
+                    "turn-failed-retrying"
+                } else {
+                    "turn-failed"
+                };
                 (rule, what, failure(b))
             }
             Halt::ReadyRefused {
@@ -433,8 +433,8 @@ impl Halted {
                     what += &format!(", for the same reason ({times} times)");
                 }
                 head = Some(pushed);
-                let rule = say_next(&mut what, again, next);
-                (rule, what, failed::told_by(m))
+                say_next(&mut what, again, next);
+                ("turn-failed", what, failed::told_by(m))
             }
             Halt::Unprepared { times, next } => {
                 let outcome = b["outcome"].as_str().unwrap_or_default();

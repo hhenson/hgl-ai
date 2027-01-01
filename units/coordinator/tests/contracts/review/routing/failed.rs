@@ -1763,10 +1763,10 @@ fn ready_refused(p: &Player, id: &str, head: &str, why: &str, v: u32) -> Message
     })
 }
 
-/// The controller is told of this refused Ready, by this rule.
-fn refusal_told(p: &Player, end: &Message, head: &str, rule: &str, parts: &[&str]) {
+/// The controller is told of this refused Ready.
+fn refusal_told(p: &Player, end: &Message, head: &str, parts: &[&str]) {
     let said = told(p).pop().unwrap();
-    assert_eq!(said.body["rule"], rule);
+    assert_eq!(said.body["rule"], "turn-failed");
     assert_eq!(said.body["to"], "controller");
     assert_eq!(said.body["trigger"], end.place.seq);
     let about = said.env.about.as_ref().unwrap();
@@ -1810,7 +1810,7 @@ async fn a_deferred_ready_that_is_refused_is_told_once_and_begins_the_next_reque
         assert_eq!((notes(&p).len(), told(&p).len()), (2, 1));
     }
     let again = ["gets its last request again"];
-    refusal_told(&p, &end, MENDED, "turn-failed-retrying", &again);
+    refusal_told(&p, &end, MENDED, &again);
     let next = notes(&p).pop().unwrap();
     let shown = next.body["text"].as_str().unwrap();
     assert!(shown.starts_with(FAILED), "{shown}");
@@ -1832,7 +1832,7 @@ async fn a_deferred_ready_that_is_refused_is_told_once_and_begins_the_next_reque
         "for the same reason (2 times)",
         "override step demo#12 assign",
     ];
-    refusal_told(&p, &end, MENDED, "turn-failed", &parts);
+    refusal_told(&p, &end, MENDED, &parts);
     assert_eq!(p.check_published(&unit), Vec::<String>::new());
 }
 
@@ -1847,13 +1847,13 @@ async fn refused_readies_have_the_usual_tries_and_each_is_told() {
     for (n, (head, why)) in ends.into_iter().enumerate() {
         let end = ready_refused(&p, &format!("loss-{n}"), head, why, 3);
         play(&ctx, &end).await;
-        let (sent, rule) = if n == 3 {
-            (3, "turn-failed")
+        let (sent, next) = if n == 3 {
+            (3, "it is not run again")
         } else {
-            (n + 1, "turn-failed-retrying")
+            (n + 1, "gets its last request again")
         };
         assert_eq!((notes(&p).len(), told(&p).len()), (sent, n + 1));
-        refusal_told(&p, &end, head, rule, &[]);
+        refusal_told(&p, &end, head, &[next]);
     }
 }
 
@@ -1870,6 +1870,10 @@ async fn a_refusal_that_names_the_wait_for_git_is_not_a_held_up_commit() {
         let note = notes(&p).remove(0);
         let shown = note.body["text"].as_str().unwrap();
         assert_eq!(shown.contains(&why), v == 3, "{shown}");
+        // The request that went out again answers the escalation.
+        p.clock.advance(chrono::Duration::days(2));
+        play(&ctx, &follow_up_tick(&p, "refused")).await;
+        assert!(reminders(&p).is_empty(), "{v}");
     }
 }
 
@@ -1892,7 +1896,7 @@ async fn a_refusal_after_a_release_pass_is_not_counted_as_an_unsent_ready() {
             let out = (all(&p, "note.sendback").len(), told(&p).len());
             assert_eq!(out, (n + 1, n));
         }
-        refusal_told(&p, &end, head, "turn-failed-retrying", &[]);
+        refusal_told(&p, &end, head, &["gets its last request again"]);
         let again = all(&p, "note.sendback").pop().unwrap();
         let shown = again.body["text"].as_str().unwrap();
         assert!(!shown.contains("release tests passed"), "{shown}");
