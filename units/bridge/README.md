@@ -449,9 +449,10 @@ the turn starts all the same.
   So does an event that the hub did not confirm, under its id and with no new
   listing until it is `host_every_s` old. One that the contract or the hub refuses
   waits for `host_every_s`.
-- A listing has no limit. Health's `host` warns once it takes longer than
-  `host_every_s`, of each of the two listings by itself and with its command, and otherwise shows the last failure, when the hub last took
-  an event, and when the listing that measured its sizes began.
+- A listing has no limit. Health's `host` warns once one takes longer than
+  `host_every_s`, or fails: each of the two by itself, with its own command. It also
+  shows when the hub last took an event, and when the listing that measured its sizes
+  began.
 - Not stated: `memcap_gb`, `min_free_gb` (`doc.rules` has it), `bridge`
   (`evt.bridge.up`), power and accounts.
 
