@@ -125,6 +125,7 @@ pub async fn run(f: &dyn Fixture) {
     Box::pin(reads_events_to_a_fixed_place(f)).await;
     // Next, while the stream has few: it makes the stream again and fills it past them.
     Box::pin(states_a_stream(f)).await;
+    Box::pin(a_marker_sent_again_is_no_fence(f)).await;
     stamps_the_envelope(f).await;
     publishes_once_for_an_id(f).await;
     Box::pin(publishes_at_the_expected_events_tail(f)).await;
@@ -414,6 +415,42 @@ async fn publishes_at_an_events_fence(f: &dyn Fixture) {
     let denied = f.connect("stranger").await.events_fence(marker()).await;
     assert!(matches!(denied, Err(HubError::Denied { .. })), "{denied:?}");
     assert_eq!(hub.events_tail().await.unwrap(), first.place);
+}
+
+/// A marker read from the stream and sent again into the one made again, which would end as
+/// the fence has it. It is refused, and so is the append of the fence.
+async fn a_marker_sent_again_is_no_fence(f: &dyn Fixture) {
+    let hub = f.connect("streams").await;
+    let subject = "evt.streams.fenced";
+    let fence = hub.events_fence(event("evt.streams.fence", 0)).await;
+    let fence = fence.unwrap();
+    let marker = hub.read_at(&Place::new("EVT", fence.seq)).await;
+    let marker = marker.unwrap().unwrap();
+    let again = || Draft::new(marker.env.kind.clone(), marker.body.clone()).id(&marker.env.id);
+    let replayed = hub.publish(again()).await;
+    assert!(
+        matches!(replayed, Err(HubError::Invalid(_))),
+        "{replayed:?}"
+    );
+
+    f.remake("EVT").await;
+    for n in 1..fence.seq {
+        hub.publish(event(subject, n)).await.unwrap();
+    }
+    let replayed = hub.publish(again()).await;
+    assert!(
+        matches!(replayed, Err(HubError::Invalid(_))),
+        "{replayed:?}"
+    );
+    let tail = hub.publish(event(subject, 0)).await.unwrap().place;
+    assert_eq!(tail.seq, fence.seq);
+    let late = event(subject, 0).expected_events_fence(&fence);
+    let refused = HubError::Conflict {
+        key: subject.into(),
+        expected: fence.seq,
+    };
+    assert_eq!(hub.publish(late).await.unwrap_err(), refused);
+    assert_eq!(hub.events_tail().await.unwrap(), tail);
 }
 
 pub async fn gives_each_message_its_place(f: &dyn Fixture) {

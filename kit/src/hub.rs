@@ -782,6 +782,11 @@ pub struct ExpectedTail {
     pub(crate) id: Option<String>,
 }
 
+/// How the id of each fence's marker starts. A reader of the stream sees the id, so
+/// [`Hub::publish`] takes none that starts so: a marker sent again into a stream made again
+/// would pass for the one of the fence.
+const FENCE_ID: &str = "_kit-fence-";
+
 /// A marker event at the tail of the event stream, in one lifetime of the stream
 /// ([`Hub::events_fence`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -804,6 +809,8 @@ pub struct Draft {
     pub id: Option<String>,
     /// What the tail of the event stream has to be when appending.
     pub expected_events_tail: Option<ExpectedTail>,
+    /// The marker of a fence, which alone may have an id under [`FENCE_ID`].
+    fence: bool,
     pub about: Option<About>,
     pub seat: Option<String>,
     pub seat_parts: Option<Seat>,
@@ -821,6 +828,7 @@ impl Draft {
             v: 1,
             id: None,
             expected_events_tail: None,
+            fence: false,
             about: None,
             seat: None,
             seat_parts: None,
@@ -835,6 +843,17 @@ impl Draft {
     pub fn id(mut self, id: impl Into<String>) -> Self {
         self.id = Some(id.into());
         self
+    }
+
+    /// What every hub refuses of an event before it stores it.
+    pub(crate) fn check_event(&self) -> Result<()> {
+        check_name("evt", &self.kind)?;
+        match &self.id {
+            Some(id) if !self.fence && id.starts_with(FENCE_ID) => Err(HubError::Invalid(format!(
+                "{id} is the id of a fence's marker, which is not sent again"
+            ))),
+            _ => Ok(()),
+        }
     }
 
     /// Append only at this sequence. It does not tell the stream from one made again that
@@ -1441,15 +1460,18 @@ pub trait Hub: Send + Sync {
     /// [`Draft::expected_events_fence`]. The hub can compare the last event of the stream
     /// in the step that stores an append, and not when the stream was made. So the fence
     /// is an event that only this lifetime of the stream holds: the kit gives it an id of
-    /// its own, and a `marker` that has one is [`HubError::Invalid`]. Its kind is one that
-    /// the caller may publish and has a contract for.
+    /// its own, which [`Self::publish`] refuses from anyone who sends the event again. A
+    /// `marker` that has an id is [`HubError::Invalid`]. Its kind is one that the caller
+    /// may publish and has a contract for.
     ///
     /// Each call stores one event. [`HubError::Conflict`]: the stream was made again
     /// meanwhile. Take another fence, as after a conflict of the append.
-    async fn events_fence(&self, marker: Draft) -> Result<EventsFence> {
+    async fn events_fence(&self, mut marker: Draft) -> Result<EventsFence> {
         if marker.id.is_some() {
             return Err(HubError::Invalid("the kit gives a fence its id".into()));
         }
+        marker.id = Some(format!("{FENCE_ID}{}", new_id()));
+        marker.fence = true;
         let kind = marker.kind.clone();
         let made = self.stream_state(&kind).await?.created;
         let SendReceipt { id, place, .. } = self.publish(marker).await?;

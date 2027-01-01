@@ -1977,7 +1977,7 @@ impl Hub for MemoryClient {
     }
 
     async fn publish(&self, mut event: Draft) -> Result<SendReceipt> {
-        check_name("evt", &event.kind)?;
+        event.check_event()?;
         let subject = event.kind.clone();
         if !self.hub.lock().may_write(&self.identity, &subject) {
             return Err(State::denied(&self.identity, &subject));

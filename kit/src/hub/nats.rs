@@ -2460,7 +2460,7 @@ impl Hub for NatsHub {
     }
 
     async fn publish(&self, mut event: Draft) -> Result<SendReceipt> {
-        check_name("evt", &event.kind)?;
+        event.check_event()?;
         let subject = event.kind.clone();
         let expected = event.expected_events_tail.take();
         let msg = self.message(event);
