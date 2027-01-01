@@ -2,7 +2,7 @@
 //! evidence. The test peers supply scope, recipes and the current EVT position.
 use super::{GateUnit, LandAsk, Proved, Remotes, Staged};
 use crate::{
-    attempt::{Bound, Evidence, digest},
+    attempt::{Bound, Evidence, Mode, digest},
     builds::{Change, DispatchPass, Want},
     contract_read,
     evidence::{
@@ -21,7 +21,7 @@ use crate::{
     review_judge::{Judgement, Limits, Outcome, judge_early, judge_with},
     review_policy::PolicyDoc,
     risk,
-    standing::{Broken, Standing, Status, ends, fails, on},
+    standing::{Broken, Minimum, Standing, Status, ends, fails, on},
 };
 use anyhow::{Context, Result, ensure};
 use futures::future::LocalBoxFuture;
@@ -104,6 +104,8 @@ pub struct Gate<'a> {
     pub write_v5: bool,
     /// Whether a landing without flow rules may use a scoped mark.
     pub write_scoped: bool,
+    /// Where a repository train of one may use `landing-attempt.v9` as well.
+    pub write_v9: &'a BTreeSet<String>,
     /// `Err`: why the forge cannot check a landing.
     pub asked: Result<&'a Asked, &'a str>,
     pub events: &'a [Message],
@@ -153,6 +155,8 @@ pub(super) struct Decision {
     settings: String,
     questions: Option<Arc<Questions>>,
     pub(super) flow: Flow,
+    /// [PolicyDoc::full_train] of the rules that it was judged by.
+    pub(super) full_train: bool,
     pub(super) snapshot: Option<u64>,
     pub(super) signoff: Option<u64>,
     risk: risk::At,
@@ -448,6 +452,14 @@ fn revocations(file: &Value) -> Result<impl Fn(&str, u64) -> bool> {
 }
 
 impl Gate<'_> {
+    /// Whether a train of so many members writes the scoped mark of this gate. A
+    /// repository train of one has a switch of its own, as v9 came after the others.
+    /// `full`: whether the bound rules leave it the full gate, which v9 states.
+    pub(super) fn takes_train(&self, repo: &str, mode: Mode, members: usize, full: bool) -> bool {
+        let one = mode == Mode::Repository && members == 1;
+        self.write_scoped && (!one || full && self.write_v9.contains(repo))
+    }
+
     /// Have the forge read the risk again for this one dispatch, no longer
     /// than the lease lasts. Every retry asks again. See [super::Proving].
     pub(super) async fn prove(
@@ -742,6 +754,17 @@ impl Gate<'_> {
             ),
             _ => None,
         };
+        let mut minimum = None;
+        let tier = tier.map(|read| {
+            let (assessed, text, questions) = read?;
+            if let Err(e) = &assessed
+                && text == settings
+            {
+                let gap = e.downcast_ref::<crate::tier::Shortfall>();
+                minimum = gap.map(|gap| gap.minimum);
+            }
+            anyhow::Ok((assessed?, text, questions))
+        });
         // Where the tier is unknown, the review is required.
         let waived = match &tier {
             Some(Ok((tier, read, _))) if !tier.review_receipt && *read == settings => {
@@ -917,10 +940,17 @@ impl Gate<'_> {
             );
             Ok(())
         };
-        st.take(6, merge.await);
+        let unmoved = st.take(6, merge.await).is_some();
         let same = std::fs::read_to_string(self.settings).is_ok_and(|s| s == settings);
         if !same {
             st.take::<()>(1, Err(anyhow::anyhow!("landing settings changed")));
+        }
+        if let (Some(tier), Some((at, _)), true) = (minimum, &risk, unmoved && same) {
+            st.minimum = Some(Minimum {
+                tier,
+                main: staged.main.clone(),
+                risk: at.clone(),
+            });
         }
         let asked = self.asked.map_err(|why| anyhow::anyhow!("{why}"));
         if let (Some(asked), Some((risk, _))) = (st.take(6, asked), &risk) {
@@ -942,6 +972,7 @@ impl Gate<'_> {
             snapshot,
             signoff: bar.then_some(facts.signed).flatten(),
             flow: flow.clone(),
+            full_train: rules.is_ok_and(|doc| doc.full_train(target.repo)),
             review,
             above_predecessor,
             targets,

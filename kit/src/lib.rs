@@ -56,15 +56,15 @@ pub use glob::glob;
 pub use hub::HeldKeys;
 pub use hub::{
     About, Answer, Deliveries, Delivery, Doc, DocRow, DocRows, Draft, Envelope, EnvelopeSeat,
-    EventStep, Held, HeldDocs, Hub, HubError, Malformed, Message, NoteInbox, Place, ReaderState,
-    Revision, Revisions, Seat, SeatKind, SendReceipt, StartBack, StreamState, UnreadDoc, key_token,
-    read_key_token,
+    EventStep, EventsFence, Held, HeldDocs, Hub, HubError, Malformed, Message, NoteInbox, Place,
+    ReaderState, Revision, Revisions, Seat, SeatKind, SendReceipt, StartBack, StreamState,
+    UnreadDoc, key_token, read_key_token,
 };
 pub use lease::{
     Lease, LeaseError, LockRecord, fenced_write, lock_acquire, lock_get, lock_take_over,
 };
 pub use service::{Ctx, Handled, Running, Service, Status, Unit};
 pub use way::{
-    Alive, Aside, Changed, Check, Claim, Item, Level, Override, Record, Reply, State, Taken, Up,
-    WayOutcome,
+    Alive, Aside, Changed, Check, Claim, Item, Level, Override, Record, Reply, Sign, State, Taken,
+    Up, WayOutcome,
 };

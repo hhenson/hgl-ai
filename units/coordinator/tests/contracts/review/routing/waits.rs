@@ -158,7 +158,7 @@ async fn a_landing_before_the_wait_starts_the_task_at_once_and_only_once() {
 #[tokio::test]
 async fn a_stop_at_any_write_loses_no_wait_and_starts_the_task_once() {
     let mut stopped = 0;
-    let points = (0..8).map(|n| ("doc.coordinator.pool", n)).chain([
+    let points = (0..8).map(|n| (POOL, n)).chain([
         ("evt.coordinator.decision", 0),
         ("evt.coordinator.decision", 1),
         ("note.worker.impl.demo.12", 0),

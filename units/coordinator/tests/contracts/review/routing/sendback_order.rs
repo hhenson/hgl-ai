@@ -377,8 +377,7 @@ async fn a_request_saved_before_this_slice_still_gets_its_findings_back() {
     play(&ctx, &ready(14, NEXT, Some(40))).await;
     let note = asks(&p)[0].clone();
     // #2946 kept the place after which the visit starts: the read at 6.
-    revise(&p, "coordinator", "doc.coordinator.pool", |r| {
-        let row = &mut r["row"];
+    row::edit(&p, |row| {
         row["routing"]["review"]["visit"] = json!(6);
         row["proofs"]["requests"][note.place.seq.to_string()]["visit"] = json!(6);
     })

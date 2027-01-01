@@ -92,6 +92,20 @@ NATS name: `doc.owner.thread.>` gives `KV_doc_owner` and `$KV.doc_owner.thread.>
 stream that was deleted and made again has another `created`, whatever its sequence. In a
 test `MemoryHub::remake_stream` does that, and `cut("stream:<stream>", n)` fails a read.
 
+To append an event only while nothing else came, take `Hub::events_fence(marker)`, read
+the events up to its `seq` and publish with `Draft::expected_events_fence(&fence)`. The
+marker is an event of a kind that the caller may publish and has a contract for. The kit
+gives it a new ID that starts with `_kit-fence-`. `Hub::publish` refuses such an ID, so
+a marker cannot be sent again, and an EVT that was made again does not end with it. The
+refusal is the kit's: a raw NATS client, a copy of the stored events or a unit built
+with an earlier kit is not held to it. A wrapper of a hub forwards `events_fence`. It
+never holds the marker as it is sent. The hub compares the last sequence and ID as it
+stores, and a mismatch is `HubError::Conflict`: take another fence. Each fence stores
+one event. `Draft::expected_events_tail(seq)` compares the sequence alone, so a delayed
+publish can land in an EVT that was made again and reached that sequence. An ID that the
+hub still knows gets its first receipt, also from a replacement: compare `created` after
+the publish.
+
 Use `Hub::doc_list(prefix, reads)` for current documents with revisions and creation
 times, in the same name order as `Hub::doc_keys(prefix)`. Both omit deletions.
 On NATS, `doc_keys` uses a filtered, headers-only consumer for the last
@@ -393,8 +407,15 @@ on one host each read their own. Only a program that uses `Contracts`, `Schemas`
 A service writes `doc.<unit>.alive.<host>` (`alive.v1`) as it starts and then every
 `alive_every`, from a task of its own, until it ends. It proves that the process runs and
 reaches the hub, not that its work goes on: that is `req.<unit>.health`. A reader takes it as
-silent once `at` is older than `silent_after` times `every_s`. `Alive` has 3 where a record
+silent once it is older than `silent_after` times `every_s`. `Alive` has 3 where a record
 does not state `silent_after`. `Alive::name(unit, host)` is its name.
+
+`Alive::sign(value, written, now)` is the one answer to whether a service is silent:
+`Sign::Alive`, `Sign::Silent { since }` or `Sign::Unreadable`, for a value that does not
+decode as `Alive`. It does not check the schema: an `at` that is no stamp, or a count of 0,
+still decodes. Take `written` and `now` from one clock: the document's `created` and a time
+of the hub. Whether there is a record, and whether it is of the unit and host asked for, the
+reader checks itself.
 
 ```toml
 [kit]

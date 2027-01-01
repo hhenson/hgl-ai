@@ -338,6 +338,8 @@ const WIDE_HELD: &str = "no build yet: kit/ and contracts/ landings are held (wi
 struct Judged {
     batch: Option<Batch>,
     standing: Standing,
+    /// What came after this judgement, for a minimum tier that it found.
+    onward: Option<View>,
     /// EVT boundary of this member's gate, including the current visit.
     after: u64,
     moved: Option<(Time, u64)>,
@@ -516,6 +518,12 @@ impl Judged {
             "invalid land status"
         );
         Ok(Report::new(body, &self.standing))
+    }
+
+    /// The minimum tier is of another main than the one that the status names.
+    fn minimum_elsewhere(&self) -> bool {
+        let minimum = self.standing.minimum.as_ref();
+        minimum.is_some_and(|m| self.main.as_ref() != Some(&m.main))
     }
 
     fn unproven(&mut self, ask: &LandAsk, place: (usize, usize), why: &str) -> Result<Report> {

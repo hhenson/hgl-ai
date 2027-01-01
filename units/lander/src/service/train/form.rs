@@ -7,7 +7,7 @@ impl Lander {
     /// A look with the reads that the members share. The future is made here, out of the
     /// deep stack of the forming.
     #[inline(never)]
-    fn previewed<'f>(
+    pub(in super::super) fn previewed<'f>(
         &'f self,
         lane: &'f mut Lane,
         s: &'f Settings,
@@ -260,7 +260,8 @@ impl Lander {
             }
             if let Some((end, why)) = judged.standing.end() {
                 ensure!(!lane.unread, "incomplete train history");
-                self.tell(ask, &judged.status(ask, *place)?).await?;
+                let body = Box::pin(self.status_now(ask, &mut judged, *place)).await?;
+                self.tell(ask, &body).await?;
                 if finish(lane, ask, &mut view, &judged, end, &why, &mut reviews).await? {
                     queued.retain(|a| a.request != ask.request);
                     continue;
@@ -583,9 +584,9 @@ impl Lander {
                 following.clear();
                 if candidates.is_empty() {
                     // The next look can say less: why each one left is told here.
-                    for (ask, place, judged) in &statuses {
+                    for (ask, place, judged) in &mut statuses {
                         if grouped.contains(&&ask.request) {
-                            let body = judged.status(ask, *place)?;
+                            let body = Box::pin(self.status_now(ask, judged, *place)).await?;
                             self.tell(ask, &body).await?;
                             lane.told.insert(ask.request.clone(), body);
                         }
@@ -1148,6 +1149,13 @@ impl Lander {
         }
         let train = lane.train.as_mut().expect("preview");
         train.see_passed_over(asks.iter().map(|(ask, _)| ask), &lane.passed_over);
+        // Here the group is settled and saved, so this look delays neither.
+        for (ask, _, judged) in &mut statuses {
+            if judged.minimum_elsewhere() {
+                self.keep_lease(&lane.repo, r, s).await?;
+                self.minimum_on_main(lane, s, ask, judged, &survey).await;
+            }
+        }
         let train = lane.train.as_ref().expect("preview");
         for (ask, place, mut judged) in statuses {
             train.describe(ask.pr, &mut judged);
@@ -1166,7 +1174,7 @@ impl Lander {
                     .standing
                     .replace(5, on(5, solo::reason(*waited, limits)));
             }
-            let body = judged.status(ask, place)?;
+            let body = Box::pin(self.status_now(ask, &mut judged, place)).await?;
             if lane.told.get(&ask.request) != Some(&body) {
                 if let Some(note) = train.notes.get(&ask.pr) {
                     tracing::info!(repo=%ask.repo,pr=ask.pr,position=?train.members.iter().position(|m|m.staged.pr==ask.pr).map(|i|i+1),work=%note,"stack progress");

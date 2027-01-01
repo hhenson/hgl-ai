@@ -202,6 +202,7 @@ impl Lander {
         Gate {
             write_v5: s.write_v5,
             write_scoped: s.write_scoped,
+            write_v9: &s.write_v9_repositories,
             asked,
             events: &view.events,
             passed: &view.passed,

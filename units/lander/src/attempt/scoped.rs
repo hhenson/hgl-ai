@@ -1,4 +1,4 @@
-//! `landing-attempt.v6` and `landing-attempt.v7` name the task of each pull
+//! `landing-attempt.v6`, `landing-attempt.v7` and `landing-attempt.v9` name the task of each pull
 //! request, so the receiver can tell a later turn of another task from one of
 //! a member ("Scoped landing marks" in contracts/README.md). The receiver
 //! refuses a mark that lacks one of these bounds. Check the same here, before
@@ -10,8 +10,10 @@ use std::collections::BTreeMap;
 
 pub(super) const SINGLE: u64 = 6;
 pub(super) const TRAIN: u64 = 7;
+/// A repository train of exactly one member.
+pub(super) const ONE: u64 = 9;
 
-/// Which gate a v7 mark rests on. A waiver has no writer, and the receiver
+/// Which gate a v7 or v9 mark rests on. A waiver has no writer, and the receiver
 /// refuses that mode, so no accepted mark has it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -45,7 +47,7 @@ pub(super) fn check_names(land: &Value) -> Result<()> {
     Ok(())
 }
 
-/// The evidence that v6 and v7 need, each on its own stream. What else a mark
+/// The evidence that v6, v7 and v9 need, each on its own stream. What else a mark
 /// may bind is for the receiver alone, which checks it before the push lands.
 pub(super) fn check(repo: &str, hub: &[Bound], prs: impl Iterator<Item = u64>) -> Result<()> {
     let token = queue::token(repo)?;
@@ -138,7 +140,22 @@ impl Attempt {
     }
 }
 
+impl Mode {
+    /// The version that names this gate for a train of so many members.
+    pub(crate) fn version(self, members: usize) -> u64 {
+        match self {
+            Self::Repository if members == 1 => ONE,
+            Self::Repository | Self::Units => TRAIN,
+        }
+    }
+}
+
 impl Train {
+    /// Whether it names the task of each member without a flow decision.
+    pub(crate) fn is_scoped(&self) -> bool {
+        matches!(self.v, TRAIN | ONE)
+    }
+
     pub(super) fn check_scope(&self) -> Result<()> {
         let land = &self.land;
         let repo = land.repo.as_deref().context("missing scoped repository")?;
@@ -146,12 +163,15 @@ impl Train {
             land.members.iter().all(|m| m.issue.is_some_and(|i| i > 0)),
             "missing scoped task"
         );
-        let (gate, fewest) = match land.mode.context("missing gate mode")? {
-            Mode::Repository => (false, 2),
-            Mode::Units => (true, 1),
+        let members = land.members.len();
+        let (gate, fits) = match (self.v, land.mode.context("missing gate mode")?) {
+            (TRAIN, Mode::Repository) => (false, members >= 2),
+            (TRAIN, Mode::Units) => (true, members >= 1),
+            (ONE, Mode::Repository) => (false, members == 1),
+            _ => anyhow::bail!("the gate mode does not fit the version"),
         };
         ensure!(
-            land.gate.is_some() == gate && land.members.len() >= fewest,
+            land.gate.is_some() == gate && fits,
             "the gate mode does not fit the train"
         );
         check(repo, &land.evidence.hub, land.members.iter().map(|m| m.pr))

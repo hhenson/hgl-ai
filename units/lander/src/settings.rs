@@ -595,6 +595,10 @@ pub struct Settings {
     /// Write `landing-attempt.v6` and v7. Only once every reader of them runs.
     #[serde(default)]
     pub write_scoped: bool,
+    /// Where `write_scoped` also writes `landing-attempt.v9`, for a repository train of
+    /// one. Only once every reader of it runs and the receiver lists the repository.
+    #[serde(default)]
+    pub write_v9_repositories: std::collections::BTreeSet<String>,
     #[serde(default)]
     pub recipe_wait: BTreeMap<String, RecipeWait>,
     /// Opt-in for shared repository trains (sole `repository` target) or unit trains.
@@ -830,6 +834,12 @@ impl Live {
             format!("{line}, write_scoped true")
         } else {
             line
+        };
+        let line = if settings.write_v9_repositories.is_empty() {
+            line
+        } else {
+            let on = &settings.write_v9_repositories;
+            format!("{line}, write_v9_repositories {on:?}")
         };
         (
             line,
@@ -1269,6 +1279,18 @@ mod tests {
         std::fs::write(file.path(), format!("{FILE}write_scoped=true\n"))?;
         assert!(live.current().write_scoped);
         assert!(live.shown().0.ends_with(", write_scoped true"));
+        // A host that has it on already writes no v9 before it says so.
+        assert!(live.current().write_v9_repositories.is_empty());
+        std::fs::write(
+            file.path(),
+            format!("{FILE}write_scoped=true\nwrite_v9_repositories=['demo']\n"),
+        )?;
+        assert!(live.for_repo("demo").write_v9_repositories.contains("demo"));
+        assert!(
+            live.shown()
+                .0
+                .ends_with(", write_v9_repositories {\"demo\"}")
+        );
         Ok(())
     }
 

@@ -277,9 +277,19 @@ impl Fleet {
 
     /// Have the lander write the marks that name each task.
     pub fn scoped(&self) -> Result<()> {
+        self.lander("write_scoped=true")
+    }
+
+    /// The same, and v9 for a repository train of one.
+    pub fn scoped_one(&self) -> Result<()> {
+        self.lander("write_scoped=true\nwrite_v9_repositories=['demo']")
+    }
+
+    /// Put these lines first in `[lander]`.
+    pub fn lander(&self, lines: &str) -> Result<()> {
         let file = self.dir.path().join("host.toml");
         let text = std::fs::read_to_string(&file)?;
-        let text = text.replacen("[lander]\n", "[lander]\nwrite_scoped=true\n", 1);
+        let text = text.replacen("[lander]\n", &format!("[lander]\n{lines}\n"), 1);
         Ok(std::fs::write(&file, text)?)
     }
 
