@@ -159,3 +159,31 @@ fn review_and_signoff_do_not_borrow_each_others_bounds() {
     m["judged"]["needs"][2]["proof"]["bounds"] = json!([]);
     assert!(!bound(Some(&m), "signed", &bounds, "evt.roles.blocked"));
 }
+
+#[test]
+fn a_group_of_one_needs_train_membership_and_the_full_proof() {
+    for (lander, valid) in [
+        (json!({}), true),
+        (json!({"write_scoped":true}), true),
+        (
+            json!({"group_proof":{"Demo":"full"},"train_repositories":{"demo":true}}),
+            true,
+        ),
+        (
+            json!({"group_proof":{"other":"compile"},"train_repositories":{"other":false}}),
+            true,
+        ),
+        (json!({"group_proof":{"Demo":"compile"}}), false),
+        (json!({"group_proof":{"demo":"unknown"}}), false),
+        (json!({"group_proof":{"demo":"full","Demo":"full"}}), false),
+        (json!({"group_proof":"full"}), false),
+        (json!({"train_repositories":{"demo":false}}), false),
+        (json!({"train_repositories":{"demo":null}}), false),
+        (json!({"train_repositories":["demo"]}), false),
+        (json!(null), false),
+    ] {
+        let rules = json!({"lander":lander});
+        assert_eq!(full_train(&rules, "demo").is_ok(), valid, "{rules}");
+    }
+    full_train(&json!({}), "demo").unwrap();
+}

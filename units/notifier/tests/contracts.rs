@@ -74,7 +74,7 @@ impl Deliver for Taken {
 }
 
 /// Every good example is taken and every bad one refused. Each kind is urgent here, and
-/// a release needs no row, so each good example leaves an item, checked against its contract.
+/// a release and a standing role need no row, so each good example leaves an item, checked against its contract.
 /// Only a message for its thread alone leaves none.
 #[tokio::test]
 async fn the_service() {
@@ -100,7 +100,7 @@ async fn the_service() {
     let wake = |k: &&str| json!({ "event": k, "stage": "beside", "per_day": 1000 });
     let rows: Vec<_> = kinds
         .iter()
-        .chain(&["evt.release.published"])
+        .chain(&["evt.release.published", "evt.coordinator.place"])
         .map(wake)
         .collect();
     rules["wakes"] = json!({ "rows": rows, "gather_minutes": 0 });

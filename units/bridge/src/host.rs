@@ -161,7 +161,7 @@ struct Reporter {
 }
 
 impl Reporter {
-    async fn run(self, mut tuning: watch::Receiver<tuning::InForce>) {
+    async fn run(self, mut tuning: watch::Receiver<tuning::Effective>) {
         let clock = self.bus.hub.clock();
         let mut unsent: Option<Report> = None;
         loop {

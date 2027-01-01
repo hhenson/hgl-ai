@@ -20,12 +20,12 @@ of `old-events.md`. Its measurements of the hub stay valid, and Git has them.
 | --- | --- |
 | `KV_doc_state`, 1 January 2027 | 2,021,160 keys (1.54 million events, 459,191 under `picture.`), 3,644,494 messages, 47,000 block files, 19.5 GB (M) |
 | New events | about 110,000 a day, 1.1 KB each in `EVT` (M: 1,558,520 messages in at most 14 days) |
-| Listing `picture.` / `event.` on the live hub | 24 s / 16 s (M) |
+| Listing `picture.` / `event.` on the live hub | 24 s / 16 s (M). Since hgl-ai#8060 a picture part is written over and not removed, and `picture.` is listed only after an older build was the writer |
 | Listing 105,000 events in 107 block files | 0.15 s (M, test hub) |
 | Full read | 200 to 360 events a second before hgl-ai#8087, over an hour (M); with it up to ten times that, about 10 minutes (E) |
 | Archive | about 5.5 GB a year in 27,000 parts of 1,500 events (E: 110,000 events a day, each as large and compressed as well as those measured below) |
 | Event keys after the move | 50,000, and about 1,000 parts for the history of today (E) |
-| A start until it publishes its `up`, with a picture that ends inside the last but one part and a pending last event, memory hub | 34 documents read or listed and 6 written, with 1,000 parts as with 10,000. 2 of them are parts, none a directory (M). Not counted: the kit's `alive`, and what is asked of EVT and its consumer |
+| A start until it publishes its `up`, with a picture that ends inside the last but one part and a pending last event, memory hub | 32 documents read or listed and 5 written, with 1,000 parts as with 10,000. 2 of them are parts, none a directory (M). Not counted: the kit's `alive`, and what is asked of EVT and its consumer |
 
 ### Compression
 

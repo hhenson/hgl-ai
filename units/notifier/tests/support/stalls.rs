@@ -2711,6 +2711,67 @@ async fn a_replay_that_is_read_after_a_long_stop_is_not_told() {
     }
 }
 
+/// The watcher can count a turn again when its first end is no longer on record. A crossing at
+/// the same turn is then a new one, and is told once although the first is still recorded.
+#[tokio::test]
+async fn a_crossing_at_a_turn_that_counts_again_is_told_once() {
+    let mut fleet = Fleet::new(&[]).await;
+    let mut up = fleet.start().await;
+    let (mut first, _) = with_long_tasks(60);
+    first["env"]["id"] = json!("first");
+    first["body"]["turn"] = json!("20261217T220000Z-host-a-impl-demo-15-1-1");
+    first["body"]["since"] = json!("20261218T000000Z");
+    first["body"]["turns"] = json!(60);
+    first["body"]["limit"]["turns"] = json!(60);
+    let mut second = first.clone();
+    second["env"]["id"] = json!("second");
+    second["body"]["since"] = json!("20270102T000000Z");
+    second["body"]["tasks"][59]["issue"] = json!(8);
+
+    let mut ids = Vec::new();
+    for (event, days) in [(&first, 15), (&second, 1)] {
+        let id = event["env"]["id"].as_str().unwrap();
+        fleet.inject_stall(event);
+        assert_eq!(handled(&mut up, id).await, Handled::Done);
+        assert!(fleet.item(id).await.is_some(), "{id} is not told");
+        let sent = fleet.attempts.recv().await.unwrap();
+        ids.push(sent.title.rsplit(' ').next().unwrap().to_owned());
+
+        // The same event once more, and the same crossing under another event ID.
+        let again = fleet.inject_stall(event);
+        up.running
+            .wait(|s| s.handled.iter().any(|(at, ..)| *at == again))
+            .await;
+        let replay = format!("{id}-replay");
+        let mut copy = event.clone();
+        copy["env"]["id"] = json!(replay);
+        fleet.inject_stall(&copy);
+        assert_eq!(handled(&mut up, &replay).await, Handled::Done);
+        assert_eq!(fleet.item(&replay).await, None);
+
+        up.stop().await;
+        fleet.after(days * 86_400);
+        up = fleet.start().await;
+    }
+
+    // Late replays of both, after a restart.
+    for (event, replay) in [(&first, "first-late"), (&second, "second-late")] {
+        let mut copy = event.clone();
+        copy["env"]["id"] = json!(replay);
+        fleet.inject_stall(&copy);
+        assert_eq!(handled(&mut up, replay).await, Handled::Done);
+        assert_eq!(fleet.item(replay).await, None);
+    }
+    assert!(fleet.attempts.try_recv().is_err());
+
+    // Each message names its own tasks.
+    assert_ne!(ids[0], ids[1]);
+    for (id, event) in ids.iter().zip([&first, &second]) {
+        let all = stall::show_tasks(&fleet.notifier(), id).await.unwrap();
+        assert_eq!(all.unwrap().value["tasks"], event["body"]["tasks"]);
+    }
+}
+
 #[tokio::test]
 async fn turns_at_the_limit_since_no_time_are_refused() {
     let fleet = Fleet::new(&[]).await;
