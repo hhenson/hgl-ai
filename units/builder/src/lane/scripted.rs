@@ -79,6 +79,8 @@ pub(crate) struct Script {
     pub list: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub make: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub release: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// The health of the installed checks program.
+    pub health: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub pack: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub free: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub remove: Mutex<Option<Box<dyn FnOnce() + Send>>>,

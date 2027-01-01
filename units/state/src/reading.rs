@@ -101,19 +101,27 @@ pub(super) struct Progress {
     done: u64,
 }
 
-/// The furthest that the writer was told for one request. A round of fewer events than each
-/// before is further, as the standby comes closer; then a later step is, then a higher count.
-/// So a round that begins again, or one after the other of the same size, is not, and the
-/// wait ends. The one change from later events to the whole history is no step back.
+/// The furthest that the writer was told for one request.
+///
+/// Of later events, a round of fewer than each before is further, as the standby comes
+/// closer; then a later step is, then a higher count. A read of the whole history is further
+/// by its step and count alone, since the history has grown where it begins again. There only
+/// as many count as the first such read had, so reads without end do not extend the wait
+/// without end.
 #[derive(Default)]
 pub(super) struct Furthest {
+    /// With the size of the first one.
     whole: Option<Progress>,
     later: Option<Progress>,
 }
 impl Furthest {
     /// Whether `told` is further.
-    pub fn take(&mut self, told: Progress) -> bool {
+    pub fn take(&mut self, mut told: Progress) -> bool {
         let best = if told.whole {
+            if let Some(best) = &self.whole {
+                told.size = best.size;
+                told.done = told.done.min(best.size);
+            }
             &mut self.whole
         } else {
             &mut self.later
@@ -738,6 +746,11 @@ mod tests {
         assert!(!take(true, 1_001, 1, 900));
         assert!(!take(true, 1_000, 2, 3));
         assert!(take(true, 1_000, 2, 4));
+        // The history has grown meanwhile. What came since counts for nothing.
+        assert!(take(true, 1_001, 2, 900));
+        assert!(take(true, 1_001, 2, 1_001));
+        assert!(!take(true, 1_002, 2, 1_002));
+        assert!(take(true, 1_002, 3, 0));
         // Rounds that come no closer, and one that does.
         assert!(take(false, 50, 1, 0));
         assert!(!take(false, 50, 1, 0));

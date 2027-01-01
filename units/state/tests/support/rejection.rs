@@ -30,8 +30,8 @@ pub struct RejectOnce {
     unanswered: Mutex<Option<String>>,
     /// Who answers here, the log that is told of it, and whose folds are counted there.
     answers: Mutex<Option<(&'static str, Log, Projector)>>,
-    /// Wakes those that wait for the next answer that is told.
-    pub answered: tokio::sync::Notify,
+    /// Whether requests are taken here.
+    takes: tokio::sync::watch::Sender<bool>,
 }
 
 /// A call that is held until it is let go.
@@ -59,7 +59,7 @@ impl RejectOnce {
             part: Mutex::default(),
             unanswered: Mutex::default(),
             answers: Mutex::default(),
-            answered: tokio::sync::Notify::new(),
+            takes: tokio::sync::watch::Sender::new(true),
         })
     }
 
@@ -80,6 +80,11 @@ impl RejectOnce {
         let (send, receive) = tokio::sync::oneshot::channel();
         *self.requests.lock().unwrap() = Some(receive);
         send
+    }
+
+    /// Take no request here until it is told so, and leave them to others.
+    pub fn take_requests(&self, takes: bool) {
+        self.takes.send_replace(takes);
     }
 
     /// The next watch of the document `name` fails on signal.
@@ -240,6 +245,18 @@ impl Hub for RejectOnce {
     }
     async fn requests(&self, unit: &str) -> Result<Deliveries> {
         let requests = self.hub.requests(unit).await?;
+        let state = (requests, self.takes.subscribe());
+        let requests = futures::stream::unfold(state, |(mut requests, mut takes)| async move {
+            loop {
+                takes.wait_for(|takes| *takes).await.ok()?;
+                tokio::select! {
+                    biased;
+                    _ = takes.changed() => {}
+                    request = requests.next() => return Some((request?, (requests, takes))),
+                }
+            }
+        })
+        .boxed();
         let Some(signal) = self.requests.lock().unwrap().take() else {
             return Ok(requests);
         };
@@ -261,7 +278,6 @@ impl Hub for RejectOnce {
             let mut log = log.lock().unwrap();
             log.push(format!("folds {}", of.folds()));
             log.extend(told);
-            self.answered.notify_waiters();
         }
         self.hub.answer(request, body).await
     }

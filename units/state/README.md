@@ -84,7 +84,10 @@ of `units/README.md` keeps a unit and the contracts out of one change.
 A task's wait on a question ends at its answer, or when the operator closes
 the question with `hgl-ai thread override close` (hgl-ai#3853). That holds also
 where another task asked the question. A later block on a question that is over
-starts no wait (hgl-ai#8338). Closing an unanswered native
+starts no wait (hgl-ai#8338). A question that its asker withdrew ends the wait at the
+coordinator's `wait-thread-over` decision, which rests on the owner unit's record
+(hgl-ai#8478). The withdrawal itself does not, since the owner unit can refuse it. That
+decision comes only for a question that a worker's `waits_for` names. Closing an unanswered native
 worker question sends the asking seat one `note.answer` with `closed=true`.
 The bridge starts a turn. There is no `evt.owner.answer`. Closing an answered
 question or a conversation sends no such note (hgl-ai#5240, hgl-ai#5359).
@@ -182,7 +185,7 @@ an owner's wait lists every entry too, a thread by its ID and an operator's acti
 ones as do, the shortest first, and then `and N more`. A list that fails a reader check,
 or from a seat that is no worker, does not count. An `escalate` of the event makes it a
 wait for the owner, with the escalation's reason or, under the label, the note's text.
-The answer or the close of a question takes that question off the list. The task then
+The answer, the close or an accepted withdrawal of a question takes that question off the list. The task then
 waits for what is left, so for `change` where that is issues. Where nothing is left it
 waits no longer for that event, also under the label `blocked`, and where the event or
 its `escalate` comes after the question ended. An event that starts no wait leaves an
@@ -341,8 +344,9 @@ Follow-up to hgl-ai#3775, which changes `units/state/` only: the bridge's
 README and the comment on `state_reads` in its `tests/contracts/workers.rs`
 still say that State sets this start aside. Correct both, then remove this note.
 
-An `evt.watcher.stall.v6` that breaks one of its contract's reader checks is
-refused. v2 and v4 have none and stay readable for replay.
+An `evt.watcher.stall.v6` or `.v8` that breaks one of its contract's reader checks
+is refused. v2 and v4 have none and stay readable for replay. v8 takes v7 by
+reference, so the schema of v7 is at hand too and the same checks hold for it.
 
 An `evt.coordinator.decision.v2` that is a `park` with `for` is refused where it
 names a seat in `to`, or has a `worker`, `binding`, `tier` or `override`.
@@ -595,8 +599,9 @@ it has. The writer gives it up after two hours in which that was no further than
 
 - Within a round, a later step is further, and so is a higher count in the same step.
 - A later round is further if it has fewer events to read than each one before.
-- A round that begins again is not, until it is past where the last one was. A change from
-  the later events to the whole history counts as a beginning once for each request.
+- The whole history read again, as after a `skip`, is further once its step and count are
+  past where the last such read was. Events that came since the first one add nothing. The
+  first change from the later events to the whole history counts as further.
 
 So rounds that never catch up end the wait too. It also ends two hours after the stop for a
 standby of a version that writes no progress. The writer folds and saves meanwhile, so a way

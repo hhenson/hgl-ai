@@ -28,6 +28,22 @@ if tree_clone 2>/dev/null; then set -- "$@" --readable "$common"; fi
 "#;
 
 impl ShellExecutor {
+    /// The program's own answer on its health.
+    fn health(&self, path: &str) -> Option<serde_json::Value> {
+        let path = self.dialect.quote(path);
+        let command = match self.dialect {
+            Dialect::PowerShell => format!("& {path} health --json\nexit $LASTEXITCODE"),
+            Dialect::Posix => format!("{path} health --json"),
+        };
+        let out = self.exec(&command, SHORT).ok().filter(|out| out.ok)?;
+        serde_json::from_str(&out.stdout).ok()
+    }
+
+    /// What the program says its version is.
+    pub(crate) fn version(&self, path: &str) -> Option<String> {
+        Some(self.health(path)?["version"].as_str()?.to_owned())
+    }
+
     pub(crate) fn check_commands(&self, tree: &str, checks: &str) -> anyhow::Result<()> {
         let mut failed = Vec::new();
         for (unit, path) in [
@@ -35,19 +51,11 @@ impl ShellExecutor {
             ("checks", checks),
             ("cap", self.cap.as_str()),
         ] {
-            let path = self.dialect.quote(path);
-            let command = match self.dialect {
-                Dialect::PowerShell => format!("& {path} health --json\nexit $LASTEXITCODE"),
-                Dialect::Posix => format!("{path} health --json"),
-            };
-            let healthy = self.exec(&command, SHORT).is_ok_and(|out| {
-                out.ok
-                    && serde_json::from_str::<serde_json::Value>(&out.stdout).is_ok_and(|v| {
-                        v["unit"] == unit
-                            && v["version"].is_string()
-                            && serde_json::from_value::<Vec<hgl_ai_kit::Check>>(v["checks"].clone())
-                                .is_ok_and(|checks| !hgl_ai_kit::way::any_fail(&checks))
-                    })
+            let healthy = self.health(path).is_some_and(|v| {
+                v["unit"] == unit
+                    && v["version"].is_string()
+                    && serde_json::from_value::<Vec<hgl_ai_kit::Check>>(v["checks"].clone())
+                        .is_ok_and(|checks| !hgl_ai_kit::way::any_fail(&checks))
             });
             if !healthy {
                 failed.push(unit);

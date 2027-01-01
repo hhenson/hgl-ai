@@ -1355,7 +1355,15 @@ async fn without_a_limit_only_a_standby_that_stands_still_is_given_up() {
         overwrite(&c, "handoff.progress", word).await;
     }
     lost.send(()).unwrap();
-    renewals(&c, &clock, 61).await;
+    renewals(&c, &clock, 51).await;
+    // A whole read that began again counts once it is past the last one, though the history
+    // has grown. The two hours begin anew with that.
+    let mut past = get(&c, "handoff.progress").await;
+    past["progress"]["size"] = json!(size + 1);
+    past["progress"]["done"] = json!(1);
+    overwrite(&c, "handoff.progress", past).await;
+    deliver(&bus, &c, 805).await;
+    renewals(&c, &clock, 119).await;
     first.unbounded_send(()).unwrap();
     deliver(&bus, &c, 802).await;
     assert_eq!(get(&c, "handoff").await, asked.value);
@@ -1395,7 +1403,6 @@ struct Long {
     first: mpsc::UnboundedSender<()>,
     old: tokio::task::JoinHandle<anyhow::Result<()>>,
     counted: Arc<rejection::RejectOnce>,
-    served: Arc<rejection::RejectOnce>,
     /// The standby's.
     fold: Projector,
     log: rejection::Log,
@@ -1424,7 +1431,7 @@ async fn long(history: u64) -> Long {
     served.tell_answers("old", log.clone(), next.clone());
     let (first, stop) = mpsc::unbounded();
     let fold = Projector::saving_as("old", 1_000);
-    let old = tokio::spawn(serve(served.clone(), fold, None, stop));
+    let old = tokio::spawn(serve(served, fold, None, stop));
     deliver(&bus, &c, 1).await;
     Long {
         bus,
@@ -1433,7 +1440,6 @@ async fn long(history: u64) -> Long {
         first,
         old,
         counted,
-        served,
         fold: next,
         log,
     }
@@ -1503,13 +1509,12 @@ async fn a_new_fold_of_a_long_history_leaves_at_most_one_round_to_the_takeover()
         first,
         old,
         counted,
-        served,
         fold,
         log,
     } = long(HISTORY).await;
     let began = clock.now();
     log.lock().unwrap().clear();
-    let standby = serve(counted, fold, None, futures::stream::pending());
+    let standby = serve(counted.clone(), fold, None, futures::stream::pending());
     let new = tokio::spawn(passing(clock.clone(), Duration::milliseconds(5), standby));
     // An event and a question come with each second, whatever the two do.
     let (feed, time, arrived) = (bus.clone(), clock.clone(), log.clone());
@@ -1543,7 +1548,14 @@ async fn a_new_fold_of_a_long_history_leaves_at_most_one_round_to_the_takeover()
     accept.reached().await;
     log.lock().unwrap().push("ready".into());
     deliver(&bus, &c, 3).await;
-    served.answered.notified().await;
+    // Only the old one takes this question.
+    counted.take_requests(false);
+    let told = saved::health(&bus.connect("operator")).await;
+    assert!(
+        told["detail"].as_str().unwrap().starts_with("history read"),
+        "{told}"
+    );
+    counted.take_requests(true);
     accept.open();
     old.await.unwrap().unwrap();
     // Once an event after the change is in, the new one has answered as the writer too.

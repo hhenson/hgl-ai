@@ -378,7 +378,7 @@ impl<'a> Event<'a> {
             "evt.bridge.seat" => {
                 b["binding"]["host"].is_null() || b["binding"]["host"] == b["host"]
             }
-            "evt.watcher.stall" if self.msg.env.v == 6 => valid_stall(b),
+            "evt.watcher.stall" if self.msg.env.v >= 6 => valid_stall(b),
             _ => true,
         }
     }
@@ -408,7 +408,8 @@ fn valid_tree(host: &str, tree: &Value) -> bool {
     }
     key == expected
 }
-// The reader checks of evt.watcher.stall.v6. The schema cannot make them.
+// The reader checks of evt.watcher.stall from v6 on. The schema cannot make them.
+// Each version takes the one before it whole, so a kind has the same checks in each.
 fn valid_stall(b: &Value) -> bool {
     match text(&b["kind"]) {
         "version_drift" => {
@@ -434,6 +435,24 @@ fn valid_stall(b: &Value) -> bool {
                 .map(|task| (text(&task["repo"]), task["issue"].as_u64()))
                 .collect();
             b["turns"].as_u64() >= b["limit"]["turns"].as_u64() && distinct.len() == tasks.len()
+        }
+        "train_held" => {
+            let number = |field: &str| u128::from(b[field].as_u64().unwrap_or(0));
+            let members = rows(&b["members"]);
+            let distinct: BTreeSet<_> = members.iter().map(Value::as_u64).collect();
+            let (next, figure) = (number("next"), number("figure"));
+            // Only a figure of 0 holds a train whose next step takes no build.
+            distinct.len() == members.len()
+                && (figure == 0 || next > 0 && number("spent") + next > figure)
+        }
+        "bucket_size" => {
+            let size = |v: &Value| u128::from(v.as_u64().unwrap_or(0));
+            let limit = &b["limit"];
+            let past = match text(&limit["name"]) {
+                "bucket_keys" => size(&b["keys"]) > size(&limit["keys"]),
+                _ => size(&b["bytes"]) > size(&limit["gb"]) * 1_000_000_000,
+            };
+            past && size(&b["messages"]) >= size(&b["keys"])
         }
         _ => true,
     }
@@ -1048,11 +1067,22 @@ impl Picture {
     }
     // False means earlier evidence invalidated an indexed NOTE event.
     async fn fold(&mut self, hub: &dyn Hub, e: &mut Event<'_>, reading: &Reading) -> Result<bool> {
-        reading.fold_one();
         if self.ids.contains_key(&e.msg.env.id) {
             self.through = e.msg.place.seq;
             return Ok(true);
         }
+        let folded = self.fold_new(hub, e, reading).await?;
+        if folded {
+            reading.fold_one();
+        }
+        Ok(folded)
+    }
+    async fn fold_new(
+        &mut self,
+        hub: &dyn Hub,
+        e: &mut Event<'_>,
+        reading: &Reading,
+    ) -> Result<bool> {
         self.find_comment_pr(e);
         self.keep_point(e, reading.policy.points);
         self.guesses.extend(self.guess(e));
@@ -1120,7 +1150,8 @@ impl Picture {
         if let Some(t) = e.task() {
             tasks.insert(t);
         }
-        // A close names the question alone, and an answer the task that asked it.
+        // A close names the question alone, an answer the task that asked it, and
+        // the coordinator's decision one task that waits.
         // Each task that waits on the question is changed by its end.
         if let Some(ask) = tasks::ended_ask(e) {
             tasks.extend(
@@ -2096,6 +2127,8 @@ struct Inner {
     /// When the last save ended, also one that failed.
     saved_at: std::sync::Mutex<Option<hgl_ai_kit::Time>>,
     policy: std::sync::Mutex<(Option<Policy>, bool)>,
+    /// Held over a read of the rules, so that an older one cannot replace a newer one.
+    refresh: Mutex<()>,
     // What came of the event that was handled before the service took it.
     ahead: std::sync::Mutex<Option<(Place, String, Handled)>>,
 }
@@ -2124,7 +2157,8 @@ impl Projector {
         self
     }
 
-    /// How many events this instance has folded. One that it folds again counts again.
+    /// How many events this instance has folded, without those that it refused or had already.
+    /// A fold of the whole history counts each again.
     pub fn folds(&self) -> u64 {
         self.0.reading.folds()
     }
@@ -2176,9 +2210,9 @@ impl Projector {
     }
 
     // One snapshot for the operation, including its replay, publication and save.
-    // Call with the picture lock held so an older read cannot replace a newer one.
     async fn limits(&self, hub: &dyn Hub, refresh: bool) -> Reading {
         let mut reading = self.0.reading.clone();
+        let _one = self.0.refresh.lock().await;
         let (cached, retry) = *self
             .0
             .policy

@@ -96,6 +96,11 @@ async fn each_row_of_setters_needs_the_tap() {
         ),
         ("roles", "roles.cargo_build_jobs.host-a", json!(2)),
         (
+            "turn_programs",
+            "turn_programs",
+            example!("turn-programs.json", "turn_programs"),
+        ),
+        (
             "fleet.bridge_hosts",
             "fleet",
             json!({"bridge_hosts":{"build-a":["control"]}}),
