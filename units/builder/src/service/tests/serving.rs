@@ -3877,9 +3877,19 @@ async fn the_lane_passes_the_checks_proof_base_only_to_proof_compile() {
 
 #[tokio::test(start_paused = true)]
 async fn fixed_main_builds_the_requested_commit_and_reserves_one_test_plan() {
+    use crate::unit::HOME;
     let site=Site::new("[[step]]\nname='compile'\nrun='true'\non=['main']\n[[step]]\nname='other'\nrun='false'\non=['nightly']").await;
+    let unit = "demo";
+    fs::write(
+        site.root
+            .path()
+            .join("task/src")
+            .join(crate::unit::path(unit, "tests.toml")),
+        format!("repo='{HOME}'\nunit='{unit}'\n[[step]]\nname='suite'\nrun='test'\non=['main']"),
+    )
+    .unwrap();
     site.run(|_, _, _, _| Script::pass());
-    let body = json!({"repo":"hgl-ai","unit":"demo","purpose":"main","id":FIRST,"batch":"batch","head":HEAD,"platform":site.worker.lane.exec.platform(),"arch":site.worker.lane.arch});
+    let body = json!({"repo":HOME,"unit":unit,"purpose":"main","id":FIRST,"batch":"batch","head":HEAD,"platform":site.worker.lane.exec.platform(),"arch":site.worker.lane.arch});
     let asked = json!({"request":{"body":body,"env":{"kind":"req.builder.run","v":4,"id":"fixed","sender":"operator","reply":"_INBOX.operator.fixed","time":"20261218T163500Z","until":"20261218T164000Z"}}});
     let mut row = site.worker.initial(site.h.as_ref(), FIRST, asked);
     row["batch"] = "batch".into();
