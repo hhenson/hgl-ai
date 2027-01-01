@@ -218,7 +218,8 @@ end.
 `src/accounts.rs` publishes `evt.bridge.account` for each login of the
 effective login map — `[bridge.logins]` in `host.toml` overlaid with
 `<data_dir>/logins/<account>.toml` (`src/logins.rs`, hgl-ai#5684) — from its
-adaptor's `describe` and `usage --account NAME`. Each per-login file holds a
+adaptor's `describe` and `usage --account NAME`. Each per-login file, which the kit's
+`login_file` decodes for the bridge and install alike, holds a
 `[login]` table (`runtime`, `user`, `login_dir`) or `removed = true` (which
 removes a login that `host.toml` still names), so logins can be added, renewed
 or removed without touching `host.toml` or any other login (`install login`
