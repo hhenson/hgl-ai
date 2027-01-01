@@ -1,0 +1,133 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Level: the task's. doc.tester.main-steps.<id> (hgl-ai#8327): the record of a run of named test steps on main, by its run id (contracts/README.md, \"Named steps on main\"). It keeps the builder's verified event. The terminal state is written before its event goes out. It is no doc.tester.run.",
+  "type": "object",
+  "properties": {
+    "asked": {
+      "type": "object",
+      "properties": {
+        "event": {
+          "type": "object",
+          "properties": {
+            "env": {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "const": "evt.builder.main-steps"
+                },
+                "v": {
+                  "const": 1
+                },
+                "sender": {
+                  "pattern": "^builder\\.[a-z0-9-]+$"
+                }
+              },
+              "$ref": "../builder/main-envelope.v1.schema.json"
+            },
+            "body": {
+              "type": "object",
+              "properties": {
+                "status": {
+                  "const": "pass"
+                },
+                "named": {
+                  "properties": {
+                    "part": {
+                      "const": "test"
+                    }
+                  }
+                }
+              },
+              "$ref": "../builder/evt.builder.main-steps.v1.schema.json"
+            }
+          },
+          "required": [
+            "env",
+            "body"
+          ]
+        }
+      },
+      "required": [
+        "event"
+      ]
+    }
+  },
+  "required": [
+    "asked"
+  ],
+  "oneOf": [
+    {
+      "type": "object",
+      "$ref": "../builder/main-steps-scope.v1.schema.json",
+      "properties": {
+        "id": {
+          "$ref": "../builder/summary.v1.schema.json#/properties/id"
+        },
+        "build": {
+          "$ref": "../builder/summary.v1.schema.json#/properties/id"
+        },
+        "builder": {
+          "$ref": "../builder/summary.v1.schema.json#/properties/host"
+        },
+        "host": {
+          "$ref": "../builder/summary.v1.schema.json#/properties/host"
+        },
+        "ask": {
+          "description": "The `env.id` of the coordinator's request, from the build.",
+          "$ref": "../common/envelope.v1.schema.json#/properties/id"
+        },
+        "tree": {
+          "$ref": "../builder/summary.v1.schema.json#/properties/tree"
+        },
+        "recipe_rev": {
+          "$ref": "../builder/summary.v1.schema.json#/properties/recipe_rev"
+        },
+        "named": {
+          "properties": {
+            "part": {
+              "const": "test"
+            }
+          }
+        },
+        "steps": {
+          "description": "A row for each step of the handed-over plan, in its order. An end of `not-run` or `stopped` has the rows that it reached.",
+          "$ref": "main-test.v1.schema.json#/properties/steps"
+        },
+        "tests": {
+          "description": "The case counts, and `failures` with the step, name and message of each failed test, as a Ready's verdict has them.",
+          "$ref": "main-test.v1.schema.json#/properties/tests"
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1
+        },
+        "not_run_cause": {
+          "$ref": "main-test.v1.schema.json#/properties/not_run_cause"
+        },
+        "set": {
+          "enum": []
+        },
+        "status": {
+          "enum": [
+            "queued",
+            "paused",
+            "running"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "build",
+        "builder",
+        "host",
+        "status",
+        "ask",
+        "tree",
+        "steps"
+      ]
+    },
+    {
+      "$ref": "evt.tester.main-steps.v1.schema.json"
+    }
+  ]
+}

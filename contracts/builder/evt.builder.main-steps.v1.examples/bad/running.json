@@ -1,0 +1,46 @@
+{
+  "env": {
+    "id": "main-steps-built-clippy",
+    "kind": "evt.builder.main-steps",
+    "v": 1,
+    "time": "20270101T150400Z",
+    "sender": "builder.build-a",
+    "about": {
+      "repo": "demo",
+      "head": "1111111111111111111111111111111111111111"
+    }
+  },
+  "body": {
+    "repo": "demo",
+    "head": "1111111111111111111111111111111111111111",
+    "unit": "cli",
+    "platform": "linux",
+    "arch": "x86_64",
+    "named": {
+      "part": "build",
+      "steps": [
+        "clippy"
+      ]
+    },
+    "id": "20270101-150000-aa0002",
+    "host": "build-a",
+    "ask": "ask-main-steps-build",
+    "main_head": "4444444444444444444444444444444444444444",
+    "status": "running",
+    "steps": [
+      {
+        "name": "fmt",
+        "status": "pass"
+      },
+      {
+        "name": "clippy",
+        "status": "fail",
+        "reason": "exit 101"
+      }
+    ],
+    "checkout_sha": "1111111111111111111111111111111111111111",
+    "tree": "2222222222222222222222222222222222222222",
+    "recipe_rev": 4,
+    "reason": "clippy failed"
+  }
+}

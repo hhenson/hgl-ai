@@ -1,0 +1,61 @@
+{
+  "env": {
+    "id": "demo-main-steps-tests-01",
+    "kind": "evt.tester.main-steps",
+    "v": 1,
+    "time": "20270101T151500Z",
+    "sender": "tester.test-a",
+    "about": {
+      "repo": "demo",
+      "head": "1111111111111111111111111111111111111111"
+    }
+  },
+  "body": {
+    "repo": "demo",
+    "head": "1111111111111111111111111111111111111111",
+    "unit": "cli",
+    "platform": "linux",
+    "arch": "x86_64",
+    "named": {
+      "part": "build",
+      "steps": [
+        "unit"
+      ]
+    },
+    "id": "20270101-151000-bb0001",
+    "build": "20270101-150000-aa0001",
+    "builder": "build-a",
+    "host": "test-a",
+    "ask": "ask-main-steps-tests",
+    "tree": "2222222222222222222222222222222222222222",
+    "status": "fail",
+    "recipe_rev": 3,
+    "reason": "unit failed",
+    "steps": [
+      {
+        "name": "unit",
+        "status": "fail",
+        "tests": {
+          "passed": 41,
+          "failed": 1,
+          "skipped": 0
+        }
+      }
+    ],
+    "tests": {
+      "passed": 41,
+      "failed": 1,
+      "skipped": 0,
+      "unreported_steps": 0,
+      "failures": [
+        {
+          "step": "unit",
+          "name": "corpus::each_module_assembles",
+          "message": "assertion failed: parts are missing",
+          "start": 120,
+          "end": 124
+        }
+      ]
+    }
+  }
+}

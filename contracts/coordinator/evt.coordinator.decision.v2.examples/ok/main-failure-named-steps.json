@@ -1,0 +1,22 @@
+{
+  "env": {
+    "id": "main-failure-131b6db9813ed2cca0683da06790ed4d7f5942d2d6a515849a2a37bc77a4fdf5",
+    "kind": "evt.coordinator.decision",
+    "v": 2,
+    "time": "20270101T151600Z",
+    "sender": "coordinator",
+    "about": {
+      "repo": "demo",
+      "head": "1111111111111111111111111111111111111111"
+    }
+  },
+  "body": {
+    "trigger": 130702,
+    "candidates": [],
+    "state": "applied",
+    "to": "controller",
+    "rule": "main-failure",
+    "action": "alert",
+    "reason": "[coord] Main failed: demo at 1111111111111111111111111111111111111111, unit cli, linux-x86_64, test run 20270101-151000-bb0001, named steps.\n- Step unit. Last known pass on 000000000000000000000000000000000000000a.\n  - Test corpus::each_module_assembles. Last known pass on 000000000000000000000000000000000000000a.\nHeld: demo#21 (test run 20270101-143000-cc0001), demo#24 (test run 20270101-144000-cc0002), demo#30 (test run 20270101-145000-cc0003).\nLanded since 000000000000000000000000000000000000000a: 000000000000000000000000000000000000000b, 1111111111111111111111111111111111111111.\n"
+  }
+}

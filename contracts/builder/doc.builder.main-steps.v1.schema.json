@@ -1,0 +1,124 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Level: the task's. doc.builder.main-steps.<id> (hgl-ai#8327): the record of a build of named steps on main, by its build id (contracts/README.md, \"Named steps on main\"). It keeps the authenticated request through placement and restart. The terminal state is written before its event goes out. It is no doc.builder.build, so a reader of results that prove something never finds it there.",
+  "type": "object",
+  "properties": {
+    "asked": {
+      "type": "object",
+      "properties": {
+        "request": {
+          "type": "object",
+          "properties": {
+            "env": {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "const": "req.builder.main-steps"
+                },
+                "v": {
+                  "const": 1
+                },
+                "sender": {
+                  "const": "coordinator"
+                }
+              },
+              "$ref": "main-envelope.v1.schema.json",
+              "required": [
+                "reply",
+                "until"
+              ]
+            },
+            "body": {
+              "$ref": "req.builder.main-steps.v1.schema.json"
+            }
+          },
+          "required": [
+            "env",
+            "body"
+          ]
+        }
+      },
+      "required": [
+        "request"
+      ]
+    }
+  },
+  "required": [
+    "asked"
+  ],
+  "oneOf": [
+    {
+      "type": "object",
+      "$ref": "main-steps-scope.v1.schema.json",
+      "properties": {
+        "id": {
+          "$ref": "summary.v1.schema.json#/properties/id"
+        },
+        "host": {
+          "$ref": "summary.v1.schema.json#/properties/host"
+        },
+        "ask": {
+          "description": "The `env.id` of the request.",
+          "$ref": "../common/envelope.v1.schema.json#/properties/id"
+        },
+        "main_head": {
+          "description": "The tip of main that the builder saw at admission.",
+          "$ref": "summary.v1.schema.json#/properties/head"
+        },
+        "checkout_sha": {
+          "$ref": "summary.v1.schema.json#/properties/checkout_sha"
+        },
+        "tree": {
+          "$ref": "summary.v1.schema.json#/properties/tree"
+        },
+        "recipe_rev": {
+          "$ref": "summary.v1.schema.json#/properties/recipe_rev"
+        },
+        "steps": {
+          "description": "A row for each named step and each step that these need, in recipe order. Any other step of the recipe has no row. An end of `not-run` or `stopped` has the rows that it reached.",
+          "$ref": "main-build.v1.schema.json#/properties/steps"
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1
+        },
+        "not_run_cause": {
+          "$ref": "main-build.v1.schema.json#/properties/not_run_cause"
+        },
+        "handoff": {
+          "enum": []
+        },
+        "resources": {
+          "$ref": "summary.v1.schema.json#/properties/resources"
+        },
+        "packed": {
+          "$ref": "evt.builder.built.v2.schema.json#/properties/packed"
+        },
+        "test": {
+          "enum": []
+        },
+        "tests": {
+          "enum": []
+        },
+        "status": {
+          "enum": [
+            "queued",
+            "paused",
+            "running"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "host",
+        "status",
+        "ask",
+        "main_head",
+        "steps"
+      ]
+    },
+    {
+      "$ref": "evt.builder.main-steps.v1.schema.json"
+    }
+  ]
+}

@@ -1,0 +1,207 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Level: the task's. evt.builder.main-steps (hgl-ai#8327): the end of a build of named steps on main, whatever it is (contracts/README.md, \"Named steps on main\"). It is no evt.builder.built: it is not a full run of main, and it is proof for no landing, gate, Ready or release. Where the named steps are tests, `pass` hands over to the tester, whose evt.tester.main-steps is the answer, and any other end leaves the tests unjudged.",
+  "type": "object",
+  "properties": {
+    "id": {
+      "$ref": "summary.v1.schema.json#/properties/id"
+    },
+    "host": {
+      "$ref": "summary.v1.schema.json#/properties/host"
+    },
+    "ask": {
+      "description": "The `env.id` of the request.",
+      "$ref": "../common/envelope.v1.schema.json#/properties/id"
+    },
+    "main_head": {
+      "description": "The tip of main that the builder saw at admission.",
+      "$ref": "summary.v1.schema.json#/properties/head"
+    },
+    "checkout_sha": {
+      "$ref": "summary.v1.schema.json#/properties/checkout_sha"
+    },
+    "tree": {
+      "$ref": "summary.v1.schema.json#/properties/tree"
+    },
+    "recipe_rev": {
+      "$ref": "summary.v1.schema.json#/properties/recipe_rev"
+    },
+    "steps": {
+      "description": "A row for each named step and each step that these need, in recipe order. Any other step of the recipe has no row. An end of `not-run` or `stopped` has the rows that it reached.",
+      "$ref": "main-build.v1.schema.json#/properties/steps"
+    },
+    "reason": {
+      "type": "string",
+      "minLength": 1
+    },
+    "not_run_cause": {
+      "$ref": "main-build.v1.schema.json#/properties/not_run_cause"
+    },
+    "handoff": {
+      "description": "The tester's one run. Its plan has the named test steps and the test steps that these need, in recipe order, each `planned`.",
+      "$ref": "main-build.v1.schema.json#/properties/handoff",
+      "properties": {
+        "test_plan": {
+          "items": {
+            "properties": {
+              "status": {
+                "const": "planned"
+              }
+            }
+          }
+        }
+      }
+    },
+    "resources": {
+      "$ref": "summary.v1.schema.json#/properties/resources"
+    },
+    "packed": {
+      "$ref": "evt.builder.built.v2.schema.json#/properties/packed"
+    },
+    "test": {
+      "enum": []
+    },
+    "tests": {
+      "enum": []
+    }
+  },
+  "required": [
+    "id",
+    "host",
+    "status",
+    "ask",
+    "main_head",
+    "steps"
+  ],
+  "$ref": "main-steps-scope.v1.schema.json",
+  "oneOf": [
+    {
+      "description": "The named build steps passed.",
+      "properties": {
+        "status": {
+          "const": "pass"
+        },
+        "named": {
+          "properties": {
+            "part": {
+              "const": "build"
+            }
+          }
+        },
+        "steps": {
+          "items": {
+            "properties": {
+              "status": {
+                "enum": [
+                  "pass"
+                ]
+              }
+            }
+          }
+        },
+        "handoff": {
+          "enum": []
+        }
+      },
+      "required": [
+        "checkout_sha",
+        "tree",
+        "recipe_rev"
+      ]
+    },
+    {
+      "description": "What the named test steps need is built.",
+      "properties": {
+        "status": {
+          "const": "pass"
+        },
+        "named": {
+          "properties": {
+            "part": {
+              "const": "test"
+            }
+          }
+        },
+        "steps": {
+          "items": {
+            "properties": {
+              "status": {
+                "enum": [
+                  "pass"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "required": [
+        "checkout_sha",
+        "tree",
+        "recipe_rev",
+        "handoff"
+      ]
+    },
+    {
+      "properties": {
+        "status": {
+          "const": "fail"
+        },
+        "steps": {
+          "items": {
+            "properties": {
+              "status": {
+                "enum": [
+                  "pass",
+                  "fail",
+                  "skipped",
+                  "not-run",
+                  "stopped"
+                ]
+              }
+            }
+          }
+        },
+        "handoff": {
+          "enum": []
+        }
+      },
+      "required": [
+        "checkout_sha",
+        "tree",
+        "recipe_rev",
+        "reason"
+      ]
+    },
+    {
+      "properties": {
+        "status": {
+          "enum": [
+            "not-run",
+            "stopped"
+          ]
+        },
+        "steps": {
+          "items": {
+            "properties": {
+              "status": {
+                "enum": [
+                  "pass",
+                  "fail",
+                  "skipped",
+                  "not-run",
+                  "stopped"
+                ]
+              }
+            }
+          }
+        },
+        "handoff": {
+          "enum": []
+        }
+      },
+      "required": [
+        "reason"
+      ]
+    }
+  ]
+}

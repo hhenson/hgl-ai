@@ -1,0 +1,100 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "override.coordinator.v5 (hgl-ai#8327): the body of req.coordinator.override v5, for the way `main-fault` alone: the operator rules that one failure is a fault of main, or that it is not (contracts/README.md, \"The operator's ruling on a fault of main\"). The item is the failure's key. The ruling holds or sends back tasks. It is proof for no landing, gate, Ready or release. Common override.v2 bounds apply, including the 16384-byte encoded item limit checked by the reader. The other ways stay with v2, v3 and v4.",
+  "$ref": "../common/override.v2.schema.json",
+  "required": [
+    "value"
+  ],
+  "properties": {
+    "way": {
+      "const": "main-fault"
+    },
+    "item": {
+      "required": [
+        "repo",
+        "unit",
+        "platform",
+        "arch",
+        "part",
+        "step"
+      ],
+      "properties": {
+        "unit": {
+          "$ref": "../builder/req.builder.run.v2.schema.json#/properties/unit"
+        },
+        "platform": {
+          "$ref": "../builder/req.builder.run.v2.schema.json#/properties/platform"
+        },
+        "arch": {
+          "$ref": "../builder/req.builder.run.v2.schema.json#/properties/arch"
+        },
+        "part": {
+          "description": "Whether `step` is of the build recipe or of the test recipe.",
+          "enum": [
+            "build",
+            "test"
+          ]
+        },
+        "step": {
+          "$ref": "../builder/summary.v1.schema.json#/properties/steps/items/properties/name"
+        },
+        "test": {
+          "description": "The failed test, as `tests.failures` spells its name. Absent: the step's own failure, in which no test is named. Such a ruling covers no named test of the step.",
+          "type": "string",
+          "minLength": 1
+        },
+        "id": {
+          "enum": []
+        },
+        "issue": {
+          "enum": []
+        },
+        "pr": {
+          "enum": []
+        },
+        "head": {
+          "enum": []
+        },
+        "at": {
+          "enum": []
+        }
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "part": {
+              "const": "build"
+            },
+            "test": {
+              "enum": []
+            }
+          }
+        },
+        {
+          "properties": {
+            "part": {
+              "const": "test"
+            }
+          }
+        }
+      ]
+    },
+    "value": {
+      "type": "object",
+      "required": [
+        "ruling"
+      ],
+      "properties": {
+        "ruling": {
+          "enum": [
+            "main",
+            "not-main"
+          ]
+        }
+      }
+    },
+    "reason": {
+      "pattern": "\\S"
+    }
+  }
+}
