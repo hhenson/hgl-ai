@@ -652,7 +652,7 @@ impl Worker {
             }
             ensure!(!self.fenced.is_cancelled(), "successor took over");
             if accepted::is_unplaced(&d.value) {
-                match self.end_accepted(h, id).await? {
+                match self.end_accepted(h, id, None).await? {
                     Some(ended) => return Ok((ended, false)),
                     None => continue,
                 }
@@ -718,8 +718,16 @@ impl Worker {
             }
             "req.builder.again" => {
                 let doc = get(h.as_ref(), field(&m.body, "id")?).await?;
+                // Its author has the answer, and asks anew if need be. Before any way to a
+                // new build, also one that has no host yet.
+                ensure!(
+                    m.env.sender != "coordinator" || doc.value["note_owed"] != true,
+                    "{}",
+                    doc.value["reason"].as_str().unwrap_or("ended for good")
+                );
                 // The kit gives a request again with a later time where no answer came back.
-                let first = match h.host().is_some() && doc.value["purpose"] == "ready" {
+                let by_room = doc.value["purpose"] == "ready" || superseded::by_author(&doc.value);
+                let first = match h.host().is_some() && by_room {
                     true => Some(as_first_asked(h.as_ref(), m, None).await?),
                     false => None,
                 };
@@ -876,7 +884,10 @@ impl Worker {
                 let unclaimed = way == "end" && h.doc_get(&key(id)).await?.is_none();
                 let ended = match unclaimed {
                     true => self.end_claim(&h, id).await?,
-                    false if way == "end" => self.end_accepted(h.as_ref(), id).await?,
+                    false if way == "end" => {
+                        let reason = field(&m.body, "reason")?;
+                        self.end_accepted(h.as_ref(), id, Some(reason)).await?
+                    }
                     false => None,
                 };
                 if let Some(ended) = ended

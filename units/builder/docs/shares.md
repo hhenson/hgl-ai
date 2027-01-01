@@ -93,7 +93,8 @@ operator's `fresh` stay, as do a gate, a Ready and the builds of other roles.
 Ready and gate builds go first, so an author's own build can wait for hours.
 With `waits.author_wait` set, one that is queued for that long ends as `not-run` with the reason `no place on HOST after Ns: hand in, or go on without it`.
 What it waits for does not matter: a place, a TEST slot, its checkout, an input of a release or the end of a drain.
-The time counts from `started_at`, also over a restart.
+The time counts from `started_at`, also over a restart and until a host is chosen ([Placement](placement.md#an-authors-own-build)).
+One that has no host by then names `any host` as HOST, and ends at the next look (`waits.look_retry`).
 One that is overdue ends so even if a place is free by then or comes free in that moment.
 
 Such an end is an answer.
@@ -108,7 +109,7 @@ Any builder ends those of a retired one, so each of these is asked for.
 Set it only once the bridge, roles and state read `note.build.v2` (`contracts/README.md`).
 Before that the author would get neither a build nor an answer, so the default is 0.
 
-`health` shows the age of the oldest in `author builds` and warns after `waits.author_late`.
+`health` shows the age of the oldest that waits on the host in `author builds` and warns after `waits.author_late`.
 `build resources --json` has the time since when it waits in `oldest_author_at`.
 
 The debugger's `roles run-build` keeps its usual host slot with or without

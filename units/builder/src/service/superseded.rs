@@ -3,12 +3,19 @@
 //! itself: as a build begins, as it ends, and when a peer has taken the later ask.
 use super::*;
 
+fn from_author(env: &Value) -> bool {
+    env["role"] == "implementor"
+        && (env["sender"].as_str()).is_some_and(|sender| sender.starts_with("bridge."))
+}
+
 /// Whether an implementor asked for the `iterate` build `r`.
 pub(crate) fn by_author(r: &Value) -> bool {
-    let env = &r["asked"]["request"]["env"];
-    r["purpose"] == "iterate"
-        && env["role"] == "implementor"
-        && (env["sender"].as_str()).is_some_and(|sender| sender.starts_with("bridge."))
+    r["purpose"] == "iterate" && from_author(&r["asked"]["request"]["env"])
+}
+
+/// Whether `request` is an implementor's for an `iterate` build.
+pub(super) fn author_asks(request: &Value) -> bool {
+    request["body"]["purpose"] == "iterate" && from_author(&request["env"])
 }
 
 /// The ID of the first build for the ask of `r`, which each retry keeps in `asked`.

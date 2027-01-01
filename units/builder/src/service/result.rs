@@ -297,6 +297,7 @@ async fn send_result(h: &dyn Hub, r: &Value, lane: &Arc<Lane>, id: &str) -> Resu
         "ready_key",
         "ready_main",
         "ready_placement",
+        "author_placement",
         "work_key",
         "checked_base",
         "gate_place",
