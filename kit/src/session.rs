@@ -128,8 +128,8 @@ impl Session {
         })
     }
 
-    /// TERM once per process, then repeatedly KILL after grace. An empty scan
-    /// and an empty check of what started since verify exit. The budgets exclude a final verification.
+    /// TERM once per process, then repeatedly KILL after grace. Complete
+    /// empty scans verify exit. The budgets exclude a final verification.
     pub fn cleanup(mut self, grace: Duration) -> io::Result<()> {
         self.finish(grace)
     }
@@ -229,21 +229,24 @@ impl Entry {
     }
 }
 
-/// What one pass of the census inspects.
+/// What one pass of the census inspects, in this order.
 struct Listing<'a> {
     // Taken before the first inspection, so an entry can fork and exit unseen.
     snapshot: Vec<Entry>,
-    // Every PID that the system may have assigned since before the first pass,
-    // in the order of assignment. Each one is produced only after the one
-    // before it was inspected, and the end proves that none is left.
-    walk: Option<Box<dyn Iterator<Item = io::Result<Entry>> + 'a>>,
+    // Produced one by one, each after the one before it was inspected.
+    rest: Box<dyn Iterator<Item = io::Result<Entry>> + 'a>,
+    // `rest` holds every PID assigned after this one, in the order of
+    // assignment. An exit or a setsid there hides nobody: a child forked
+    // before it has a later PID, so its own inspection is still to come.
+    walked_after: Option<u32>,
 }
 
 impl From<Vec<Entry>> for Listing<'_> {
     fn from(snapshot: Vec<Entry>) -> Self {
         Self {
             snapshot,
-            walk: None,
+            rest: Box::new(std::iter::empty()),
+            walked_after: None,
         }
     }
 }
@@ -350,13 +353,10 @@ fn census<'a, P, L: Into<Listing<'a>>>(
     for verifying in [false, true] {
         let Listing {
             snapshot: mut ids,
-            walk,
+            rest,
+            walked_after,
         } = list()?.into();
-        // In a walk, an exit or a setsid hides nobody. A child forked before
-        // it has a later PID, so its own inspection is still to come. A member
-        // alive at the end was thus seen alive, or has an ancestor that was.
-        let ordered = walk.is_some();
-        if !ordered && !ids.iter().any(|entry| entry.pid == sid) {
+        if !ids.iter().any(|entry| entry.pid == sid) {
             return Err(io::Error::other("session leader missing from process list"));
         }
         // Also check members omitted by the listing. Never trust a cached PID.
@@ -365,7 +365,8 @@ fn census<'a, P, L: Into<Listing<'a>>>(
         }
         let listed = ids.len();
         ids.extend(known.drain().map(Entry::unidentified));
-        let ids = ids.into_iter().map(Ok).chain(walk.into_iter().flatten());
+        let omitted = listed..ids.len();
+        let ids = ids.into_iter().map(Ok).chain(rest);
         for (index, entry) in ids.enumerate() {
             let entry = match entry {
                 Ok(entry) => entry,
@@ -378,6 +379,11 @@ fn census<'a, P, L: Into<Listing<'a>>>(
             if verifying && identity.is_some() && settled.get(&pid) == identity.as_ref() {
                 continue;
             }
+            // Listed again after it was pinned in this pass.
+            if known.contains(&pid) {
+                continue;
+            }
+            let walked = walked_after.is_some_and(|last| pid > last);
             match bind(entry, verifying) {
                 Ok(Seen::Live(p)) => {
                     known.insert(pid);
@@ -393,7 +399,7 @@ fn census<'a, P, L: Into<Listing<'a>>>(
                     }
                 }
                 Ok(Seen::Inherited) => {}
-                Ok(Seen::Outside | Seen::Missing | Seen::NewlyDead) if ordered => {}
+                Ok(Seen::Outside | Seen::Missing | Seen::NewlyDead) if walked => {}
                 Ok(Seen::Outside) => {
                     gap = Some(io::Error::other(if identity.is_none() {
                         "outside process identity unavailable during verification"
@@ -401,7 +407,7 @@ fn census<'a, P, L: Into<Listing<'a>>>(
                         "outside process appeared or changed during verification"
                     }));
                 }
-                Ok(Seen::Missing) if index >= listed => {}
+                Ok(Seen::Missing) if omitted.contains(&index) => {}
                 Ok(Seen::Missing | Seen::NewlyDead) => {
                     // A listed process may have forked after enumeration.
                     // The first pass has another list to resolve that race.
