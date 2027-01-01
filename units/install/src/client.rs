@@ -1817,11 +1817,13 @@ impl Host {
                 "queue-{app} holds a request, so staging {app} would start it. Empty the queue first"
             );
         }
+        // Before anything is written, the redirects of Git too.
+        hold.complete()?;
         self.preflight(&settings)?;
         if self.role != Role::Hub {
             crate::worker::stage_redirects(&self.system(), self)?;
         }
-        hold.keep()?;
+        hold.keep();
         self.announce(prior, &ready)?;
         if let Some(contracts) = contracts {
             contracts.publish(self)?;

@@ -121,6 +121,10 @@ impl Hold {
                     !requested(&root, job)?,
                     "queue-{job} held a request when this stage began. Empty the queue and stop {job} first"
                 );
+                #[cfg(test)]
+                if launch::INTERRUPT.get() == Some(job) {
+                    anyhow::bail!("queue-{job} cannot be held");
+                }
                 dir.set_permissions(fs::Permissions::from_mode(HELD))?;
                 Ok(dir)
             });
@@ -134,14 +138,15 @@ impl Hold {
         Ok(hold)
     }
 
-    /// From here on files change, so each queue that is wanted has to be held. If that is cut
-    /// off, they stay held until a stage is complete: nothing starts from half of an exchange.
-    pub(super) fn keep(&mut self) -> Result<()> {
-        if let Some(e) = self.refused.take() {
-            return Err(e);
-        }
+    /// Refuse the stage unless each queue that is wanted is held.
+    pub(super) fn complete(&mut self) -> Result<()> {
+        self.refused.take().map_or(Ok(()), Err)
+    }
+
+    /// From here on files of the services change. If that is cut off, the queues stay held
+    /// until a stage is complete: nothing starts from half of an exchange.
+    pub(super) fn keep(&mut self) {
         self.left.append(&mut self.own);
-        Ok(())
     }
 
     /// The exchange is complete: let each job be asked for again.
@@ -1364,12 +1369,12 @@ mod tests {
 
         // One that is cut off later stays held, also for the next that is refused.
         let mut hold = take("builder")?;
-        hold.keep()?;
+        hold.keep();
         drop(hold);
         drop(take("tester")?);
         assert_eq!((mode("builder")?, mode("tester")?), (HELD, 0o700));
         let mut hold = take("tester")?;
-        hold.keep()?;
+        hold.keep();
         hold.release()?;
         assert_eq!((mode("builder")?, mode("tester")?), (0o700, 0o700));
 
@@ -1379,14 +1384,14 @@ mod tests {
         put(&queue.join("ready"), "", 0o600)?;
         let mut hold = Hold::take(&host, |_| true)?;
         fs::remove_file(queue.join("ready"))?;
-        let e = hold.keep().unwrap_err().to_string();
+        let e = hold.complete().unwrap_err().to_string();
         assert!(e.contains("queue-builder held a request"), "{e}");
         drop(hold);
         assert_eq!((mode("builder")?, mode("tester")?), (0o700, 0o700));
         fs::set_permissions(&queue, fs::Permissions::from_mode(0o750))?;
         let mut hold = take("builder")?;
         fs::set_permissions(&queue, fs::Permissions::from_mode(0o700))?;
-        assert!(hold.keep().is_err());
+        assert!(hold.complete().is_err());
         Ok(())
     }
 
@@ -1403,7 +1408,7 @@ mod tests {
             assert!(crate::doctor::run(&host).await.is_err());
             for &job in jobs {
                 let mut hold = Hold::take(&host, |app| app == job)?;
-                hold.keep()?;
+                hold.keep();
                 drop(hold);
                 let (rows, _) = crate::doctor::run(&host).await?;
                 let names: Vec<_> = rows.iter().map(|r| r.name.as_str()).collect();

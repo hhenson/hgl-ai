@@ -245,6 +245,19 @@ echo confined
             "config --global --includes --path --get-all include.path".to_owned(),
         ];
         let add = format!("config --global --add include.path {}", path.display());
+        // A stage that is refused since it cannot hold a queue asks Git nothing, as the calls
+        // below show, and writes nothing.
+        let before = f.state()?;
+        INTERRUPT.set(Some("tester"));
+        let refused = f.stage(&layout, &all, false);
+        INTERRUPT.set(None);
+        let e = refused.unwrap_err().to_string();
+        assert!(e.contains("queue-tester cannot be held"), "{e}");
+        assert_eq!(f.state()?, before);
+        for app in WORKERS {
+            let queue = f.home.path.join(format!("queue-{app}"));
+            assert_eq!(queue.metadata()?.mode() & 0o777, 0o700, "{app}");
+        }
         f.stage(&layout, &all, false)?;
         if let Some(own) = &own {
             assert_eq!(own.calls("config ")?, [&reads[..], &[add]].concat());
