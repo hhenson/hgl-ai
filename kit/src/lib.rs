@@ -26,6 +26,7 @@ pub mod kept_gate;
 pub mod landing;
 pub mod lease;
 pub mod log;
+pub mod login_file;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod nofile;
 pub mod powershell;
