@@ -36,9 +36,9 @@ fn bad() -> [(&'static str, Value, &'static str); 5] {
             "turn_programs.demo[0] (bin): name is not the last part of file bin/democ",
         ),
         (
-            "a b",
+            "demo.bad=key",
             programs(1),
-            "turn_programs has an invalid repository: `a b`",
+            "turn_programs has an invalid repository: `demo.bad=key`",
         ),
     ]
 }
@@ -63,13 +63,7 @@ async fn a_set_refuses_each_fault_with_its_row() {
     let (_, ctx) = fixture();
     for (i, (repo, rows, why)) in bad().into_iter().enumerate() {
         let key = format!("turn_programs.{repo}");
-        // The request's own schema takes no key with a space.
-        let one = if repo == "a b" {
-            "invalid req.rules.set.v1"
-        } else {
-            why
-        };
-        refused(&ctx, &set(&format!("one{i}"), &key, rows.clone()), one).await;
+        refused(&ctx, &set(&format!("one{i}"), &key, rows.clone()), why).await;
         let whole = json!({"other":programs(1),(repo):rows});
         refused(
             &ctx,
@@ -78,13 +72,27 @@ async fn a_set_refuses_each_fault_with_its_row() {
         )
         .await;
     }
+}
+
+/// The key of a request takes each name that `is_repo` takes.
+#[tokio::test]
+async fn one_repository_is_set_by_its_name() {
+    let (_, ctx) = fixture();
+    let longest = format!("a-{}", "b".repeat(98));
+    let names = [
+        "demo", "demo-app", "other.js", "Demo", "9lives", "_x", "-x", &longest,
+    ];
     // Eight rows are taken, and another repository may have the same names.
-    ok(&ctx, &set("eight", "turn_programs.demo", programs(8))).await;
-    ok(&ctx, &set("dot", "turn_programs.other.js", programs(8))).await;
-    assert_eq!(
-        current(&ctx).await["turn_programs"],
-        json!({"demo":programs(8),"other.js":programs(8)})
-    );
+    let mut all = json!({});
+    for (i, name) in names.into_iter().enumerate() {
+        let key = format!("turn_programs.{name}");
+        let reply = Rules
+            .request(&ctx, &set(&format!("set{i}"), &key, programs(8)))
+            .await;
+        assert_eq!(reply.state, State::Done, "{name}: {reply:?}");
+        all[name] = programs(8);
+        assert_eq!(current(&ctx).await["turn_programs"], all);
+    }
 }
 
 /// A rules with the contract and without these checks could store such a row.
@@ -102,22 +110,59 @@ async fn a_stored_fault_blocks_nothing_else_and_no_revert_brings_it_back() {
     }
 }
 
-#[tokio::test]
-async fn only_the_owner_and_the_operator_change_them() {
+const CHANGES: [&str; 5] = ["one", "whole", "drop one", "drop whole", "revert"];
+
+/// A document with a row, and the operator's request for one of [`CHANGES`].
+async fn change(name: &str) -> (Ctx, Message) {
     let (_, ctx) = fixture();
     let first = ok(&ctx, &set("first", "tasks_in_hand", json!(1))).await;
     ok(&ctx, &set("demo", "turn_programs.demo", programs(1))).await;
-    for m in [
-        set("one", "turn_programs.demo", programs(2)),
-        set("drop", "turn_programs", Value::Null),
-        revert("back", &first["revision"]),
-    ] {
-        let why = "only the owner and the operator may set turn_programs";
-        refused(&ctx, &controller(m.clone()), why).await;
-        let mut untapped = from("owner", m);
-        untapped.env.id.push_str("-owner");
-        refused(&ctx, &untapped, " needs a tap by the owner").await;
+    let m = match name {
+        "one" => set("m", "turn_programs.demo", programs(2)),
+        "whole" => set("m", "turn_programs", json!({"demo":programs(2)})),
+        "drop one" => set("m", "turn_programs.demo", Value::Null),
+        "drop whole" => set("m", "turn_programs", Value::Null),
+        _ => revert("m", &first["revision"]),
+    };
+    (ctx, m)
+}
+
+/// Each change that was taken is named, not the first alone.
+#[tokio::test]
+async fn the_controller_and_an_untapped_owner_change_nothing() {
+    let mut taken = Vec::new();
+    for name in CHANGES {
+        for who in ["controller", "owner"] {
+            let (ctx, m) = change(name).await;
+            let (m, why) = match who {
+                "owner" => (from("owner", m), "needs a tap by the owner"),
+                _ => (
+                    controller(m),
+                    "only the owner and the operator may set turn_programs",
+                ),
+            };
+            let before = current(&ctx).await;
+            let reply = Rules.request(&ctx, &m).await;
+            let told = reply.reason.as_deref().is_some_and(|r| r.contains(why));
+            if reply.state != State::Refused || !told || current(&ctx).await != before {
+                taken.push(format!("{who}: {name}"));
+            }
+        }
     }
-    ok(&ctx, &tapped(revert("approved", &first["revision"]))).await;
-    assert!(current(&ctx).await.get("turn_programs").is_none());
+    assert!(taken.is_empty(), "{taken:?}");
+}
+
+#[tokio::test]
+async fn the_operator_and_the_owners_tap_make_each_change() {
+    for name in CHANGES {
+        for tap in [false, true] {
+            let (ctx, m) = change(name).await;
+            ok(&ctx, &if tap { tapped(m) } else { m }).await;
+            let rows = match name {
+                "one" | "whole" => programs(2),
+                _ => Value::Null,
+            };
+            assert_eq!(current(&ctx).await["turn_programs"]["demo"], rows, "{name}");
+        }
+    }
 }
