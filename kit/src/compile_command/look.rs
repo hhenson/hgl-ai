@@ -638,6 +638,7 @@ impl<'a> Options<'a> {
             options_of("flags", program),
             options_of("stop", program),
         );
+        let optional = options_of("optional", program);
         let (posix, powershell) = (program == "sh", program == "pwsh");
         let mut seen = Vec::new();
         let mut stop = None;
@@ -702,6 +703,10 @@ impl<'a> Options<'a> {
                     if attached.is_empty() {
                         words = words.get(1..).ok_or(Unreadable)?;
                     }
+                    break;
+                }
+                if optional.contains(&&option[..]) {
+                    seen.push(option);
                     break;
                 }
                 if stops.contains(&&option[..]) {
@@ -846,11 +851,15 @@ fn is_lone(word: &str) -> bool {
 
 /// Whether a `data` row has the command.
 fn is_data(program: &str, arguments: &[String]) -> bool {
+    // `py\test` is `pytest` for `sh`. In `C:\a\git.exe` the backslashes part directories.
+    if program.contains('\\') && is_runner(&unescaped(program)) {
+        return false;
+    }
     let arguments: Vec<_> = arguments.iter().map(|word| unescaped(word)).collect();
     rows("data").any(|row| {
         let mut row = row.split(' ');
-        // `Echo` can be another program than `echo`, and `py\test` is `pytest` for `sh`.
-        let named = row.next() == Some(program_name(program)) && !program.contains('\\');
+        // `Echo` can be another program than `echo`.
+        let named = row.next() == Some(program_name(program));
         let action: Vec<_> = row.collect();
         named && after_action(program, &arguments, &action, Sight::Certain).is_some()
     })

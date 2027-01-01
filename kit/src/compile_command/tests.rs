@@ -59,7 +59,7 @@ fn each_row_can_be_read() {
             "assigns-not" => words.len() >= 3 && in_set("assigns-among", words[1]),
             "shell" => words.len() == 3,
             "wrapper" => words.len() >= 3 && (words[2] == "--" || words[2].parse::<u8>().is_ok()),
-            "values" | "ends" | "flags" | "stop" | "exec" | "pairs" => {
+            "values" | "optional" | "ends" | "flags" | "stop" | "exec" | "pairs" => {
                 words.len() >= 3 && words[2..].iter().all(|flag| flag.starts_with(['-', '+']))
             }
             "holds" => {
@@ -381,7 +381,13 @@ const TEST_RUNS: &[&str] = &[
     "watch py\\test",
     "watch ctest --output-on-failure",
     "watch -tn5 --differences=permanent pytest",
+    "watch -dx echo '&&' cargo test",
+    "watch -tdx echo '&&' cargo test",
+    "watch -xd cargo test",
+    "watch -xdt sh -c 'echo && cargo test'",
     "py\\test",
+    "./py\\test",
+    "c\\test",
     "timeout 5 py\\test -q",
     "watch -n 1 -x sh -c 'cargo test'",
     "watch sh -c pytest",
@@ -470,6 +476,12 @@ fn a_mark_classifies_what_the_list_does_not() {
         "watch 'go test -run \"$x\" -c'",
         "watch echo cargo test",
         "watch -x echo 'a; cargo test'",
+        "watch -xd echo '&&' cargo test",
+        "watch -d -x echo '&&' cargo test",
+        "watch -dx cargo build",
+        "C:\\Tools\\git.exe status",
+        "'C:\\Program Files\\Git\\cmd\\git.exe' rev-parse HEAD",
+        "tools\\git.exe status",
         "cargo test --no-run --config \"$config\"",
         "npm run test.__main__",
         "sh -c 'echo \"$1\"' _ BASH_ENV=pack.sh",
@@ -779,6 +791,7 @@ fn a_text_that_cannot_be_read_is_refused() {
         "find . -type f -perm -u+x -exec sh -c '{}' \\;",
         "find . -type f -exec sh -c 'gzip {}' \\;",
         "git submodule foreach pytest",
+        "C:\\Tools\\git.exe submodule foreach pytest",
         "git unknown",
         "cmd /C start pytest",
         "cmd /C \"car^go test\"",
@@ -969,6 +982,8 @@ fn a_listed_script_in_another_form_is_refused() {
         "other-wrapper env BASH_ENV=pack.sh bash -c true",
         "ENV=./pack.sh sh -i -c true",
         "sh -c 'sh pack.sh'",
+        "watch -dx echo '&&' sh pack.sh",
+        "watch -xd sh pack.sh",
         "watch sh pack.sh",
         "watch -x sh pack.sh",
         "sh -c ./pack.sh",

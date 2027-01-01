@@ -35,6 +35,7 @@ use std::{collections::HashMap, sync::LazyLock};
 /// | `startup NAMES` | Variables with a file that a shell runs when it starts. |
 /// | `pairs PROGRAM OPTIONS` | Options that take the next two words. |
 /// | `flags PROGRAM OPTIONS` | Options that take none. |
+/// | `optional PROGRAM OPTIONS` | Short options whose value is the rest of the word, if any: `-dx` is `-d` with `x`. |
 /// | `stop PROGRAM OPTIONS` | Options after which the rest is a text or a file. |
 /// | `exec PROGRAM WORDS` | Runs the command from each of these words to `;`, or to `+` after `{}`. |
 /// | `launch PROGRAM WORDS` | Unreadable: it runs a program that the text does not show, such as that of a package. |
@@ -46,7 +47,7 @@ use std::{collections::HashMap, sync::LazyLock};
 /// A `pin` is the SHA-256 of the file's exact bytes. Add the new one before the script
 /// changes, and remove the old one once no published base has it.
 pub const LIST: &str = "\
-rules 21
+rules 22
 command check cargo fmt --check
 command check cargo fmt --all -- --check
 command check cargo fmt --check && rustfmt --edition 2024 --check src/lib.rs
@@ -173,8 +174,9 @@ assigns-not sudo / =
 values sh -o +o -O +O
 startup BASH_ENV ENV
 flags sh - --login --norc --noprofile --posix --noediting --verbose --restricted
+optional watch -d
 values watch -n --interval -q --equexit -s --shotsdir --differences
-flags watch -b --beep -c --color -C --no-color -d --differences -e --errexit -g --chgexit -p --precise -r --no-rerun -t --no-title -w --no-wrap -x --exec
+flags watch -b --beep -c --color -C --no-color --differences -e --errexit -g --chgexit -p --precise -r --no-rerun -t --no-title -w --no-wrap -x --exec
 values pwsh -executionpolicy -ep -ex -workingdirectory -wd -outputformat -inputformat -windowstyle -version
 flags pwsh -noprofile -nop -noninteractive -nologo -noexit -login -sta -mta
 stop pwsh -command -c -file -f
