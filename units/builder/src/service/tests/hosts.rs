@@ -298,33 +298,6 @@ async fn stale_or_misaddressed_work_is_refused_without_admission() {
     service.stop().await.unwrap();
 }
 
-/// hgl-ai#8247: the copy is a later record of the hub.
-#[tokio::test(start_paused = true)]
-async fn a_passed_copy_was_asked_when_the_hub_took_its_original() {
-    let (memory, clock) = fleet();
-    let linux = Site::new(&memory, LINUX).await;
-    let mac = Site::new(&memory, MAC).await;
-    linux.control("draining").await;
-    let bridge = memory.connect("bridge.host-b");
-    let asked = bridge.clock().now();
-    let until = asked + chrono::Duration::seconds(30);
-    let (answer, (passer, service)) = tokio::join!(bridge.request(ready(FIRST), until), async {
-        clock.advance(chrono::Duration::milliseconds(7500));
-        let mut passer = mac.serve().await;
-        passer.wait(|s| !s.passed.is_empty()).await;
-        (passer, linux.serve().await)
-    });
-    let answer = reply(answer);
-    assert_eq!(answer.body["state"], "accepted", "{}", answer.body);
-    let row = get(linux.h.as_ref(), FIRST).await.unwrap().value;
-    assert_eq!(row["host"], LINUX);
-    assert_eq!(rank::of_record(&row).asked, Some(asked), "{row}");
-    passer.stop().await.unwrap();
-    service.stop().await.unwrap();
-    linux.worker.quiesce();
-    linux.worker.drained().await;
-}
-
 #[tokio::test(start_paused = true)]
 async fn pinned_copy_reaches_only_its_own_host() {
     let (memory, _) = fleet();

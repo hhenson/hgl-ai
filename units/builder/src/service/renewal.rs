@@ -79,38 +79,10 @@ pub(super) async fn as_first_asked(
     }
 }
 
-fn accepted_doc(m: &Message) -> String {
-    format!("doc.builder.request-accepted.{}.{}", m.env.kind, m.env.id)
-}
-
-/// Keep when the hub took `m`, a request for a build that the kit is to pass to another
-/// builder: the copy is a later record of the hub.
-pub(super) async fn note_accepted(h: &dyn Hub, m: &Message) -> hgl_ai_kit::hub::Result<()> {
-    let builds = matches!(m.env.kind.as_str(), "req.builder.run" | "req.builder.again");
-    let Some(at) = m.accepted_at().filter(|_| builds) else {
-        return Ok(());
-    };
-    match h.doc_create(&accepted_doc(m), json!({"at":at})).await {
-        Ok(_) | Err(HubError::Conflict { .. }) => Ok(()),
-        Err(e) => Err(e),
-    }
-}
-
-/// Give `r` the time at which the hub took `m`, its request or landing, or the original of a
-/// passed copy.
-pub(super) async fn date(h: &dyn Hub, m: &Message, r: &mut Value) -> Result<()> {
-    let first = match m.env.host {
-        // Only such a request can be a copy.
-        Some(_) => h.doc_get(&accepted_doc(m)).await?,
-        None => None,
-    };
-    let at = match first {
-        Some(d) => Some(serde_json::from_value(d.value["at"].clone())?),
-        None => m.accepted_at(),
-    };
-    let now = h.clock().now();
-    rank::ask_at(r, at.unwrap_or(now), now);
-    Ok(())
+/// Give `r` the time at which the hub took `m`, its request or landing. A copy that the kit
+/// passed on has the time of the copy, until the kit keeps the original's (hgl-ai#8584).
+pub(super) fn date(h: &dyn Hub, m: &Message, r: &mut Value) {
+    rank::ask_at(r, m.accepted_at().unwrap_or_else(|| h.clock().now()));
 }
 
 /// The replacement of the work of `old` that the `fresh` `m` itself has made.
@@ -275,7 +247,7 @@ impl Worker {
             });
         }
         let mut r = self.initial(h.as_ref(), &id, old["asked"].clone());
-        date(h.as_ref(), m, &mut r).await?;
+        date(h.as_ref(), m, &mut r);
         if !old["asked_order"].is_null() {
             r["asked_order"] = old["asked_order"].clone();
         }

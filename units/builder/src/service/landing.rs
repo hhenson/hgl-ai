@@ -1147,7 +1147,7 @@ impl Worker {
         }
         // A claim from before `asked_at` has none.
         if let Ok(at) = serde_json::from_value(claim["asked_at"].clone()) {
-            rank::ask_at(&mut r, at, h.clock().now());
+            rank::ask_at(&mut r, at);
         }
         r
     }

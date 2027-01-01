@@ -57,10 +57,6 @@ An `again` that is delivered again keeps the time of its first delivery in
 `doc.builder.first-asked.<id>`, and so its build ID. A stop of the former build
 ends a retry of the coordinator, but none that a seat or an operator asks for.
 
-A builder that has the kit pass a `run` or an `again` on keeps when the hub took it in
-`doc.builder.request-accepted.<kind>.<id>`. The [queue order](../README.md#queue-order)
-of the build counts from then, not from the copy.
-
 An `again` keeps a host that the first asker named, but not one that the kit
 passed the ask to. After `absent_for`, a takeover chooses again. A takeover, a
 rebuild and an `again` of the coordinator go to active pairs only.

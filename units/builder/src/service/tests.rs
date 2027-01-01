@@ -2560,7 +2560,7 @@ async fn the_hub_dates_an_ask_and_not_its_sender() {
         (-90, Some(now - ms(1500)), now - ms(1500)),
         (90, Some(now - ms(1500)), now - ms(1500)),
         // The hub's clock is ahead of this host's.
-        (-90, Some(now + ms(1500)), now),
+        (-90, Some(now + ms(1500)), now + ms(1500)),
         (-90, None, now),
     ]
     .into_iter()
@@ -2573,7 +2573,7 @@ async fn the_hub_dates_an_ask_and_not_its_sender() {
             m.place = m.place.with_accepted_at(at);
         }
         let mut r = json!({"purpose":"ready"});
-        date(h.as_ref(), &m, &mut r).await.unwrap();
+        date(h.as_ref(), &m, &mut r);
         assert_eq!(rank::of_record(&r).asked, Some(want), "{id}");
         let again = worker.again_as(h.clone(), &m, &old, "again", id.clone());
         again.await.unwrap();

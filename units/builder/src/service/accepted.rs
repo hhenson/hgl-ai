@@ -59,7 +59,7 @@ impl Worker {
         };
         crate::build::check_build_id(&id)?;
         let mut r = self.initial(h, &id, asked);
-        date(h, m, &mut r).await?;
+        date(h, m, &mut r);
         if let Some(old) = old {
             repeats(&mut r, m, old);
             if !old["asked_order"].is_null() {
