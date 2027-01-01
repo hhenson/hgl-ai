@@ -729,9 +729,6 @@ struct Picture {
     // or found right.
     #[serde(skip)]
     stored: BTreeMap<String, String>,
-    // The saved pictures in the hub, once this writer has saved.
-    #[serde(skip)]
-    listed: Option<saved::Listed>,
     // Another fold can have written documents since the picture was saved.
     #[serde(skip)]
     compare: bool,

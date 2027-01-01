@@ -2,7 +2,7 @@
 use super::*;
 use hgl_ai_kit::clock::ScriptedClock;
 use hgl_ai_state::{BesideReads, Round, Shown};
-use saved::{MARK, entries, example_events, issue, lists, overwrite, saved_folds, usable};
+use saved::{FOLDS, entries, example_events, issue, lists, overwrite, saved_folds, usable};
 use std::collections::BTreeSet;
 
 /// The writer, and one that reads beside it on a connection of its own name.
@@ -348,7 +348,7 @@ async fn a_writer_of_the_same_fold_saves_its_own_picture() {
 }
 
 #[tokio::test]
-async fn the_writer_lists_the_parts_again_only_after_a_save_beside_it() {
+async fn a_save_beside_the_writer_makes_it_list_nothing() {
     let (_, old, new, _) = pair();
     let counted = rejection::RejectOnce::new(old.hub.clone());
     let held = Ctx {
@@ -357,186 +357,59 @@ async fn the_writer_lists_the_parts_again_only_after_a_save_beside_it() {
     };
     let (first, second) = (of("old"), of("new"));
     apply(&first, &held, issue(101), 1).await;
+    lists(&counted);
     for seq in [2, 4] {
-        // The second round leaves parts of the first that no head names.
         round(&second, &new).await;
-        lists(&counted);
-        apply(&first, &held, issue(100 + seq), seq).await;
-        assert_eq!(lists(&counted), ["list:doc.state.picture."]);
-        assert_eq!(saved_folds(&old).await, ["new", "old"]);
-        apply(&first, &held, issue(101 + seq), seq + 1).await;
-        assert_eq!(lists(&counted), [""; 0]);
-        assert_eq!(saved_folds(&old).await, ["new", "old"]);
-    }
-}
-
-/// Each part that the picture of `fold` names is there.
-async fn assert_whole(c: &Ctx, fold: &str) {
-    let head = get(c, &format!("picture.head.{fold}")).await;
-    for section in head["sections"].as_array().unwrap() {
-        for part in section["parts"].as_array().unwrap() {
-            get(c, &format!("picture.{}", part.as_str().unwrap())).await;
+        for seq in [seq, seq + 1] {
+            apply(&first, &held, issue(100 + seq), seq).await;
+            assert_eq!(saved_folds(&old).await, ["new", "old"]);
         }
     }
+    assert_eq!(lists(&counted), [""; 0]);
 }
 
+// Of the other folds' pictures only the furthest stays. The writer removes one as it is
+// saved, and its last part comes after that.
 #[tokio::test]
-async fn the_writer_removes_no_part_that_a_picture_saved_beside_it_names() {
-    for marked in [true, false] {
-        a_part_is_named_after_the_list(marked).await;
-    }
-}
-
-// The writer lists the parts, then the other names one of them. A build from before
-// the mark writes none.
-async fn a_part_is_named_after_the_list(marked: bool) {
-    let events = async |p: &Projector, c: &Ctx| {
-        apply(p, c, issue(101), 1).await;
-        apply(p, c, issue(102), 2).await;
-    };
-    // What the same reading saves elsewhere: here nothing names it yet.
-    let (_, there, probe, _) = pair();
-    events(&of("old"), &there).await;
-    apply(&of("old"), &there, issue(103), 3).await;
-    // One event further than the save below, so that the writer names other parts.
-    let later = json!({"message":msg(issue(104), 4).to_json(),"at":"20261231T000000Z"});
-    let entry = "doc.state.event.00000000000000000004";
-    there.hub.doc_create(entry, later.clone()).await.unwrap();
-    round(&of("new"), &probe).await;
-    let (bus, old, new, counted) = pair();
-    let first = of("old");
-    events(&first, &old).await;
-    let mut unnamed = 0;
-    for key in there.hub.doc_keys("doc.state.picture.").await.unwrap() {
-        if key != MARK && !key.contains(".head.") && old.hub.doc_get(&key).await.unwrap().is_none()
-        {
-            let part = there.hub.doc_get(&key).await.unwrap().unwrap();
-            old.hub.doc_create(&key, part.value).await.unwrap();
-            unnamed += 1;
-        }
-    }
-    assert!(unnamed > 0);
-    let stray = "doc.state.picture.0";
-    old.hub.doc_create(stray, json!({"text":""})).await.unwrap();
-
-    // The list is made before the first save after a start.
-    let first = of("old");
-    let removing = bus.gate(&format!("get:{stray}"));
-    let ((), ()) = tokio::join!(apply(&first, &old, issue(103), 3), async {
-        removing.reached().await;
-        old.hub.doc_create(entry, later).await.unwrap();
-        counted.refuse((!marked).then_some(MARK));
-        let found = round(&of("new"), &new).await;
-        assert_eq!((found.through, found.saved), (4, marked.then_some(4)));
-        removing.open();
-    });
-    assert_whole(&old, "new").await;
-    assert!(old.hub.doc_get(stray).await.unwrap().is_none());
-    // The next save removes the rest. Without the mark that is the next start's.
-    apply(&first, &old, issue(104), 4).await;
-    assert_whole(&old, "new").await;
-    if !marked {
-        apply(&of("old"), &old, issue(105), 5).await;
-    }
-    assert_eq!(saved_folds(&old).await, ["new", "old"]);
-}
-
-// The writer drops a part, writes it again over the other's use of it and drops it again.
-#[tokio::test]
-async fn a_part_that_an_unmarked_picture_names_outlives_the_writers_own_use_of_it() {
+async fn a_part_that_a_dropped_picture_got_later_is_removed() {
     let (_, old, new, counted) = pair();
-    let first = of("old");
+    let (first, second) = (of("old"), of("new"));
     apply(&first, &old, issue(101), 1).await;
-    counted.refuse(Some(MARK));
-    round(&of("new"), &new).await;
-    let mut edited = issue(101);
-    edited["body"]["body"] = json!("Another text.");
-    for (event, seq) in [(edited.clone(), 2), (issue(101), 3), (edited, 4)] {
-        apply(&first, &old, event, seq).await;
-        assert_whole(&old, "new").await;
-        assert_whole(&old, "old").await;
-    }
-}
+    round(&second, &new).await;
+    let mut far = get(&old, "picture.head.old").await;
+    far["through"] = json!(100);
+    far["sections"] = json!([]);
+    let key = "doc.state.picture.head.far";
+    old.hub.doc_create(key, far).await.unwrap();
+    let mut folds = get(&old, FOLDS).await;
+    folds["slots"]["far"] = json!(0);
+    // The next slot to be used.
+    let next = folds["slots"]["new"].as_u64().unwrap();
+    overwrite(&old, FOLDS, folds).await;
+    let next = format!("doc.state.picture.new.{next}");
 
-#[tokio::test]
-async fn a_part_that_the_writer_lost_the_answer_for_stays_for_an_unmarked_picture() {
-    for copies in [false, true] {
-        a_part_with_a_lost_answer_is_used(copies).await;
-    }
-}
-
-// The writer's own write of the part had no answer, so only the part says whose it is.
-// A build from before `copies` it with all that the writer wrote there.
-async fn a_part_with_a_lost_answer_is_used(copies: bool) {
-    let (_, old, new, counted) = pair();
-    let failing = rejection::RejectOnce::new(old.hub.clone());
-    let held = Ctx {
-        unit: "state".into(),
-        hub: failing.clone(),
-    };
-    let first = of("old");
-    apply(&first, &held, issue(101), 1).await;
-    let parts = async || {
-        let keys = old.hub.doc_keys("doc.state.picture.").await.unwrap();
-        BTreeSet::from_iter(keys)
-    };
-    let before = parts().await;
-    failing.fail_part(0, true);
-    apply(&first, &held, issue(102), 2).await;
-    assert!(failing.part_failed());
-    let after = parts().await;
-    let lost = after.difference(&before).next().unwrap();
-    let written = old.hub.doc_get(lost).await.unwrap().unwrap();
-
-    counted.refuse(Some(MARK));
-    if copies {
-        counted.copy_parts();
-    }
-    round(&of("new"), &new).await;
-    let head = get(&old, "picture.head.new").await;
-    let part = lost.strip_prefix("doc.state.picture.").unwrap();
-    assert!(head.to_string().contains(part));
-    let used = old.hub.doc_get(lost).await.unwrap().unwrap();
-    assert!(used.revision > written.revision);
-    assert_eq!(used.value == written.value, copies);
-    for seq in 3..=4 {
-        apply(&first, &held, issue(100 + seq), seq).await;
-        assert_whole(&old, "new").await;
-        assert_whole(&old, "old").await;
-    }
-}
-
-// Of the other folds' pictures only the furthest stays.
-#[tokio::test]
-async fn parts_that_a_dropped_picture_got_after_the_list_are_removed() {
-    for marked in [true, false] {
-        let (bus, old, new, counted) = pair();
-        let (first, second) = (of("old"), of("new"));
-        apply(&first, &old, issue(101), 1).await;
-        round(&second, &new).await;
-        let mut far = get(&old, "picture.head.old").await;
-        far["through"] = json!(100);
-        let key = "doc.state.picture.head.far";
-        old.hub.doc_create(key, far).await.unwrap();
-
-        let listing = bus.gate("keys:doc.state.picture.");
-        let ((), ()) = tokio::join!(apply(&first, &old, issue(102), 2), async {
-            listing.reached().await;
-            counted.refuse((!marked).then_some(MARK));
-            round(&second, &new).await;
-            assert!(usable(&old, "new").await);
-            listing.open();
-        });
-        assert!(
-            old.hub
-                .doc_get("doc.state.picture.head.new")
-                .await
-                .unwrap()
-                .is_none()
-        );
-        apply(&first, &old, issue(103), 3).await;
-        assert_eq!(saved_folds(&old).await, ["far", "old"], "{marked}");
-    }
+    // An entry of the index that the writer has not folded.
+    let entry = json!({"message":msg(issue(104), 4).to_json(),"at":"20261231T000000Z"});
+    let index = "doc.state.event.00000000000000000004";
+    old.hub.doc_create(index, entry).await.unwrap();
+    let write = counted.hold_write(&next);
+    tokio::join!(
+        async {
+            let found = round(&second, &new).await;
+            assert_eq!((found.through, found.saved), (4, None));
+        },
+        async {
+            write.reached.notified().await;
+            apply(&first, &old, issue(102), 2).await;
+            let head = old.hub.doc_get("doc.state.picture.head.new").await;
+            assert!(head.unwrap().is_none());
+            write.open.notify_one();
+        }
+    );
+    assert!(old.hub.doc_get(&next).await.unwrap().is_some());
+    apply(&first, &old, issue(103), 3).await;
+    assert!(old.hub.doc_get(&next).await.unwrap().is_none());
+    assert_eq!(saved_folds(&old).await, ["far", "old"]);
 }
 
 /// A writer with `events` in the index, and a reader of `reads` entries a second. All

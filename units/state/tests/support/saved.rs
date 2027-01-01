@@ -712,30 +712,69 @@ pub(super) fn issue(number: u64) -> Value {
     issue
 }
 
-/// It tells the writer to list the parts again, and is none itself.
-pub(super) const MARK: &str = "doc.state.picture.mark";
+const PARTS: &str = "doc.state.picture.";
+pub(super) const FOLDS: &str = "picture.folds";
 
-/// The folds that have a saved picture. No part is without one, and none lacks a part.
+/// The folds that have a saved picture. Each has all its parts, and no key is there that
+/// the next writer would not find without a list.
 pub(super) async fn saved_folds(c: &Ctx) -> Vec<String> {
-    let heads = "doc.state.picture.head.";
-    let (mut folds, mut parts, mut named) = (Vec::new(), BTreeSet::new(), BTreeSet::new());
-    for key in c.hub.doc_keys("doc.state.picture.").await.unwrap() {
-        if key == MARK {
-            continue;
-        }
-        let Some(fold) = key.strip_prefix(heads) else {
-            parts.insert(key);
-            continue;
-        };
-        folds.push(fold.to_owned());
-        let head = c.hub.doc_get(&key).await.unwrap().unwrap().value;
-        for section in head["sections"].as_array().unwrap() {
-            let of = section["parts"].as_array().unwrap().iter();
-            named.extend(of.map(|p| format!("doc.state.picture.{}", p.as_str().unwrap())));
+    let (mut folds, mut there) = (Vec::new(), BTreeSet::new());
+    for key in c.hub.doc_keys(PARTS).await.unwrap() {
+        let name = key.strip_prefix(PARTS).unwrap();
+        match name.strip_prefix("head.") {
+            Some(fold) => folds.push(fold.to_owned()),
+            None if name != "folds" => drop(there.insert(name.to_owned())),
+            None => {}
         }
     }
-    assert_eq!(parts, named);
+    let known = get(c, FOLDS).await;
+    let slots = known["slots"].as_object().unwrap();
+    assert!(slots.keys().eq(&folds), "{slots:?}: {folds:?}");
+    let old = known["old"].as_array().unwrap();
+    for name in there {
+        let slot = name.rsplit_once('.').is_some_and(|(fold, n)| {
+            let n: u64 = n.parse().unwrap();
+            slots
+                .get(fold)
+                .is_some_and(|slots| n < slots.as_u64().unwrap())
+        });
+        assert!(slot || old.contains(&json!(name)), "{name} is not known");
+    }
+    for fold in &folds {
+        assert_whole(c, fold).await;
+    }
     folds
+}
+
+/// Each part that the picture of `fold` names is there, with the text that it had.
+pub(super) async fn assert_whole(c: &Ctx, fold: &str) {
+    let head = get(c, &format!("picture.head.{fold}")).await;
+    for section in head["sections"].as_array().unwrap() {
+        for part in section["parts"].as_array().unwrap() {
+            let name = part.as_str().unwrap();
+            let text = get(c, &format!("picture.{name}")).await["text"].clone();
+            let digest = head["digests"][name].as_str().unwrap_or(name);
+            assert_eq!(sha256(text.as_str().unwrap()), digest, "{fold}: {name}");
+        }
+    }
+}
+
+fn sha256(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(text))
+}
+
+/// The keys of saved pictures that the hub ever had. One that was removed is still a key,
+/// until its marker goes.
+fn keys_ever(bus: &MemoryHub) -> usize {
+    let writes = bus.writes().into_iter().map(|write| write.name);
+    let names: BTreeSet<_> = writes.filter(|name| name.starts_with(PARTS)).collect();
+    names.len()
+}
+
+/// The number of slots of `fold`. After its first save that is the next one to be used.
+async fn slots(c: &Ctx, fold: &str) -> u64 {
+    get(c, FOLDS).await["slots"][fold].as_u64().unwrap()
 }
 
 /// The lists that the hub was asked for since the last call.
@@ -746,7 +785,7 @@ pub(super) fn lists(hub: &rejection::RejectOnce) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn the_parts_are_listed_before_the_first_save_and_not_again() {
+async fn the_parts_are_listed_before_the_first_save_and_never_again() {
     let (bus, c) = context();
     // Of a program from before.
     let stray = "doc.state.picture.0";
@@ -766,6 +805,13 @@ async fn the_parts_are_listed_before_the_first_save_and_not_again() {
     assert_eq!(lists(&counted), [""; 0]);
     service.stop().await.unwrap();
     assert_eq!(saved_folds(&c).await.len(), 1);
+
+    // Nor after another start.
+    let saving = Projector::saving_every(1);
+    let mut service = start_with(counted.clone(), saving).await.unwrap();
+    give(&bus, &mut service, issue(104), 3).await;
+    service.stop().await.unwrap();
+    assert!(!lists(&counted).iter().any(|l| l.contains("picture")));
 }
 
 #[tokio::test]
@@ -781,8 +827,6 @@ async fn a_save_that_fails_between_two_parts_leaves_the_right_ones_after_the_nex
         let a = Projector::saving_as("a", 1);
         apply(&a, &held, issue(101), 1).await;
         lists(&counted);
-        // Much is written between two saves.
-        rejection::write_other(c.hub.as_ref()).await;
         counted.fail_part(n, written);
         apply(&a, &held, issue(102), 2).await;
         assert!(counted.part_failed());
@@ -794,9 +838,7 @@ async fn a_save_that_fails_between_two_parts_leaves_the_right_ones_after_the_nex
         let calls = counted.take_reads();
         let of = |kind: &str| calls.iter().filter(|c| c.starts_with(kind)).count();
         assert_eq!(of("list:"), 0, "{written}");
-        // What came between the lost write and the one before, and not since the last save.
-        let looked = if written { 100..150 } else { 0..1 };
-        assert!(looked.contains(&of("at:")), "{written}: {}", of("at:"));
+        assert_eq!(of("at:"), 0, "{written}");
         assert_eq!(get(&c, "picture.head.a").await["through"], 3);
         assert_eq!(saved_folds(&c).await, ["a"], "{written}");
         // A start can use it.
@@ -1008,41 +1050,268 @@ async fn a_picture_saved_as_a_rebuild_begins_is_ended() {
     assert!(!usable(&c, "a").await);
 }
 
+/// An edit of one issue. Each one differs from the one before.
+fn edit(n: u64) -> Value {
+    let mut edit = issue(101);
+    edit["body"]["body"] = json!(format!("Text {n}."));
+    edit
+}
+
 #[tokio::test]
-async fn a_part_that_another_writer_uses_again_is_not_removed() {
+async fn a_thousand_saves_leave_no_more_keys_than_two() {
+    let (bus, c) = context();
+    let p = Projector::saving_as("a", 1);
+    let mut after_two = 0;
+    for seq in 1..=1_000 {
+        apply(&p, &c, edit(seq), seq).await;
+        if seq == 2 {
+            after_two = keys_ever(&bus);
+        }
+    }
+    assert_eq!(get(&c, "picture.head.a").await["through"], 1_000);
+    assert_eq!(saved_folds(&c).await, ["a"]);
+    let keys = keys_ever(&bus);
+    println!("one fold: {after_two} keys after 2 saves, {keys} after 1,000");
+    assert!(keys <= after_two, "{keys} and {after_two}");
+}
+
+#[tokio::test]
+async fn a_thousand_saves_of_two_folds_in_turn_leave_no_more_keys_than_two_of_each() {
+    let (bus, c) = context();
+    let both = ["a", "b"].map(|fold| Projector::saving_as(fold, 1));
+    let mut after_four = 0;
+    for seq in 1..=1_000 {
+        apply(&both[seq as usize % 2], &c, edit(seq), seq).await;
+        if seq == 4 {
+            after_four = keys_ever(&bus);
+        }
+    }
+    assert_eq!(saved_folds(&c).await, ["a", "b"]);
+    assert!(usable(&c, "a").await && usable(&c, "b").await);
+    let keys = keys_ever(&bus);
+    println!("two folds: {after_four} keys after 4 saves, {keys} after 1,000");
+    assert!(keys <= after_four, "{keys} and {after_four}");
+}
+
+// The one before still writes a part as the one after it, of the same fold, uses that slot.
+#[tokio::test]
+async fn a_writer_that_was_replaced_spoils_no_part_of_the_next() {
+    for first_writes in [true, false] {
+        let (_, c) = context();
+        let counted = rejection::RejectOnce::new(c.hub.clone());
+        let held = Ctx {
+            unit: "state".into(),
+            hub: counted.clone(),
+        };
+        let of = || Projector::saving_as("a", 1);
+        let before = of();
+        apply(&before, &held, edit(1), 1).await;
+        let next = format!("{PARTS}a.{}", slots(&c, "a").await);
+        let write = counted.hold_write(&next);
+        // Both have read that the slot is free. Only one write can come first.
+        let other = rejection::RejectOnce::new(c.hub.clone());
+        let after = Ctx {
+            unit: "state".into(),
+            hub: other.clone(),
+        };
+        let mut old_save = Box::pin(apply(&before, &held, edit(2), 2));
+        tokio::select! {
+            () = &mut old_save => panic!("it wrote no part"),
+            () = write.reached.notified() => {}
+        }
+        let later = other.hold_write(&next);
+        let second = of();
+        let mut new_save = Box::pin(apply(&second, &after, edit(3), 3));
+        tokio::select! {
+            () = &mut new_save => panic!("it wrote no part"),
+            () = later.reached.notified() => {}
+        }
+        write.open.notify_one();
+        later.open.notify_one();
+        if first_writes {
+            old_save.await;
+            new_save.await;
+        } else {
+            new_save.await;
+            old_save.await;
+        }
+        assert_eq!(get(&c, "picture.head.a").await["through"], 3);
+        assert_eq!(saved_folds(&c).await, ["a"], "{first_writes}");
+        entries(&counted);
+        apply(&of(), &held, edit(4), 4).await;
+        let read: BTreeSet<_> = entries(&counted).into_iter().collect();
+        assert_eq!(read, [4].into(), "{first_writes}");
+    }
+}
+
+// A writer drops the picture of a fold as that fold takes over and saves again.
+#[tokio::test]
+async fn a_fold_that_saves_again_loses_nothing_to_the_writer_that_dropped_it() {
+    for held_at in ["head.a", "a.0"] {
+        let (_, c) = context();
+        let counted = rejection::RejectOnce::new(c.hub.clone());
+        let held = Ctx {
+            unit: "state".into(),
+            hub: counted.clone(),
+        };
+        let of = |fold: &str| Projector::saving_as(fold, 1);
+        apply(&of("a"), &c, issue(101), 1).await;
+        apply(&of("b"), &c, issue(102), 2).await;
+        let removal = counted.hold_removal(&format!("{PARTS}{held_at}"));
+        let third = of("c");
+        tokio::join!(apply(&third, &held, issue(103), 3), async {
+            removal.reached.notified().await;
+            apply(&of("a"), &c, issue(104), 4).await;
+            removal.open.notify_one();
+        });
+        assert!(usable(&c, "a").await, "{held_at}");
+        assert_eq!(saved_folds(&c).await, ["a", "c"], "{held_at}");
+    }
+}
+
+/// Have the pictures as a build left them that named a part by its digest.
+async fn as_before(c: &Ctx) {
+    let remove = async |key: &str| {
+        let doc = c.hub.doc_get(key).await.unwrap().unwrap();
+        c.hub.doc_delete(key, doc.revision).await.unwrap();
+    };
+    for fold in saved_folds(c).await {
+        let name = format!("picture.head.{fold}");
+        let mut head = get(c, &name).await;
+        let digests = head.as_object_mut().unwrap().remove("digests").unwrap();
+        for section in head["sections"].as_array_mut().unwrap() {
+            for part in section["parts"].as_array_mut().unwrap() {
+                let text = get(c, &format!("picture.{}", part.as_str().unwrap())).await;
+                *part = digests[part.as_str().unwrap()].clone();
+                let key = format!("{PARTS}{}", part.as_str().unwrap());
+                if c.hub.doc_get(&key).await.unwrap().is_none() {
+                    c.hub.doc_create(&key, text).await.unwrap();
+                }
+            }
+        }
+        overwrite(c, &name, head).await;
+        for key in c.hub.doc_keys(&format!("{PARTS}{fold}.")).await.unwrap() {
+            remove(&key).await;
+        }
+    }
+    remove(&format!("doc.state.{FOLDS}")).await;
+    c.hub
+        .doc_create(&format!("{PARTS}mark"), json!({}))
+        .await
+        .unwrap();
+    written_before(c).await;
+}
+
+/// As if a build that knows no slots was the last writer.
+async fn written_before(c: &Ctx) {
+    let mut writer = get(c, "event.writer").await;
+    writer.as_object_mut().unwrap().remove("parts").unwrap();
+    overwrite(c, "event.writer", writer).await;
+}
+
+/// The stored keys of parts that are in no slot.
+async fn old_parts(c: &Ctx) -> Vec<String> {
+    let mut keys = c.hub.doc_keys(PARTS).await.unwrap();
+    keys.retain(|key| !key[PARTS.len()..].contains('.') && !key.ends_with(".folds"));
+    keys
+}
+
+fn of_pictures(hub: &rejection::RejectOnce) -> usize {
+    let lists = lists(hub).into_iter();
+    lists.filter(|list| list.contains("picture")).count()
+}
+
+#[tokio::test]
+async fn a_picture_with_parts_named_by_digest_is_read_once_more_and_its_parts_go() {
     let (_, c) = context();
     let counted = rejection::RejectOnce::new(c.hub.clone());
     let held = Ctx {
         unit: "state".into(),
         hub: counted.clone(),
     };
-    let threads = async |fold: &str| {
-        let head = get(&c, &format!("picture.head.{fold}")).await;
-        let sections = head["sections"].as_array().unwrap().clone();
-        let of = sections.iter().find(|s| s["name"] == "threads/demo/2");
-        let part = of.unwrap()["parts"][0].as_str().unwrap();
-        format!("doc.state.picture.{part}")
+    let of = || Projector::saving_as("a", 1);
+    apply(&of(), &c, issue(101), 1).await;
+    apply(&of(), &c, issue(102), 2).await;
+    as_before(&c).await;
+    let parts = old_parts(&c).await;
+    assert!(parts.len() > 3, "{parts:?}");
+
+    // The removal is cut short. The next one goes on without a list.
+    counted.arm(&format!("delete:{}", parts[2]));
+    apply(&of(), &held, issue(103), 3).await;
+    assert!(counted.fired());
+    let calls = counted.take_reads();
+    assert!(
+        !calls
+            .iter()
+            .any(|call| call.ends_with("event.00000000000000000001"))
+    );
+    let picture = calls
+        .iter()
+        .filter(|call| call.starts_with("list:doc.state.picture"));
+    assert_eq!(picture.count(), 1);
+    assert_eq!(saved_folds(&c).await, ["a"]);
+    assert!(!old_parts(&c).await.is_empty());
+    apply(&of(), &held, issue(104), 4).await;
+    assert_eq!(old_parts(&c).await, [""; 0]);
+    assert_eq!(saved_folds(&c).await, ["a"]);
+    assert_eq!(of_pictures(&counted), 0);
+
+    // A build from before writes again, after a way back.
+    written_before(&c).await;
+    let stray = format!("{PARTS}0");
+    c.hub.doc_create(&stray, json!({"text":""})).await.unwrap();
+    apply(&of(), &held, issue(105), 5).await;
+    assert_eq!(of_pictures(&counted), 1);
+    assert_eq!(old_parts(&c).await, [""; 0]);
+    apply(&of(), &held, issue(106), 6).await;
+    assert_eq!(of_pictures(&counted), 0);
+}
+
+#[tokio::test]
+async fn the_parts_of_an_earlier_build_stay_as_long_as_its_picture_is_kept() {
+    let (_, c) = context();
+    let counted = rejection::RejectOnce::new(c.hub.clone());
+    let held = Ctx {
+        unit: "state".into(),
+        hub: counted.clone(),
     };
-    // An edit, and back again: the last part is equal to the first.
-    let mut edited = issue(101);
-    edited["body"]["body"] = json!("Another text.");
-    let a = Projector::saving_as("a", 1);
-    apply(&a, &held, issue(101), 1).await;
-    let part = threads("a").await;
-    let removal = counted.hold_removal(&part);
-    let ((), ()) = tokio::join!(apply(&a, &held, edited, 2), async {
-        removal.reached.notified().await;
-        apply(&Projector::saving_as("b", 1), &c, issue(101), 3).await;
-        assert_eq!(threads("b").await, part);
-        removal.open.notify_one();
-    });
-    assert!(c.hub.doc_get(&part).await.unwrap().is_some());
-    // The next save removes what that one left.
-    let b = Projector::saving_as("b", 1);
-    entries(&counted);
-    apply(&b, &held, issue(104), 4).await;
-    assert_eq!(entries(&counted), [4, 4]);
-    assert_eq!(saved_folds(&c).await, ["a", "b"]);
+    let of = |fold: &str| Projector::saving_as(fold, 1);
+    apply(&of("old"), &c, issue(101), 1).await;
+    as_before(&c).await;
+    let new = of("new");
+    for seq in 2..=3 {
+        apply(&new, &held, issue(100 + seq), seq).await;
+        assert_eq!(saved_folds(&c).await, ["new", "old"]);
+        assert!(!old_parts(&c).await.contains(&format!("{PARTS}mark")));
+    }
+    assert!(!old_parts(&c).await.is_empty());
+    assert_eq!(of_pictures(&counted), 1);
+    apply(&of("newer"), &held, issue(104), 4).await;
+    assert_eq!(saved_folds(&c).await, ["new", "newer"]);
+    assert_eq!(old_parts(&c).await, [""; 0]);
+    assert_eq!(of_pictures(&counted), 0);
+}
+
+// A rebuild writes the writer's document too, and is no build from before.
+#[tokio::test]
+async fn a_rebuild_makes_no_list_of_the_parts() {
+    let (_, c) = context();
+    let counted = rejection::RejectOnce::new(c.hub.clone());
+    let held = Ctx {
+        unit: "state".into(),
+        hub: counted.clone(),
+    };
+    let p = Projector::saving_as("a", 1);
+    apply(&p, &held, issue(101), 1).await;
+    for key in ["task.demo.101", "thread.demo.101"] {
+        let done = rebuild_key(&p, &held, &format!("doc.state.{key}"), 9).await;
+        assert!(matches!(done, hgl_ai_kit::WayOutcome::Done(_)), "{done:?}");
+    }
+    of_pictures(&counted);
+    apply(&p, &held, issue(102), 2).await;
+    assert_eq!(get(&c, "picture.head.a").await["through"], 2);
+    assert_eq!(of_pictures(&counted), 0);
 }
 
 #[tokio::test]
