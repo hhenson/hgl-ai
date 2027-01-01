@@ -771,7 +771,7 @@ impl Local {
     fn capture_git(
         &self,
         cmd: &Command,
-        lines: Option<&str>,
+        lines: Option<super::Lines<'_>>,
     ) -> std::io::Result<std::process::Output> {
         let cwd = cmd.get_current_dir().unwrap_or(Path::new("."));
         let mut writable = self.git_roots().to_vec();
@@ -2121,7 +2121,12 @@ impl Executor for Local {
         self.capture_git(&cmd, None).map(Out::from).map_err(fail)
     }
 
-    fn git_input(&self, cwd: &str, args: &[&str], lines: &str) -> Result<Out, HostError> {
+    fn git_input(
+        &self,
+        cwd: &str,
+        args: &[&str],
+        lines: super::Lines<'_>,
+    ) -> Result<Out, HostError> {
         self.capture_git(&self.git_command(Path::new(cwd), args), Some(lines))
             .map(Out::from)
             .map_err(|e| HostError::Failed(e.to_string()))
@@ -2155,13 +2160,12 @@ impl Executor for Local {
         src: &str,
         repo: &str,
         merges: &[(&str, &str)],
-        attributes: &str,
     ) -> Result<Out, HostError> {
-        super::with_merges_args(merges, attributes, |args, lines| {
-            self.proof_tree(Path::new(src), repo, args, Some(lines))
-        })
-        .map(Out::from)
-        .map_err(|e| HostError::Failed(e.to_string()))
+        let lines = super::merge_lines(merges);
+        let lines = Some(super::Lines::Each(&lines));
+        self.proof_tree(Path::new(src), repo, super::MERGES, lines)
+            .map(Out::from)
+            .map_err(|e| HostError::Failed(e.to_string()))
     }
 
     fn conflict_paths(

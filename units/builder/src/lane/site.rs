@@ -350,8 +350,8 @@ impl Lane {
     }
 
     /// `checks change`, by the program `checks`, on the trees of each request: the exit and
-    /// the result of each. One process asks them all. A request is a file on the execution
-    /// site, since a large change has no room in a remote command line.
+    /// the result of each. One guarded process asks them all. It reads the requests, since
+    /// those of a large change have no room in a command line.
     pub(super) fn checks_changes(
         &self,
         ws: &Workspace,
@@ -362,68 +362,60 @@ impl Lane {
         if let Some(script) = &self.cfg.script {
             return Ok(script.checks_changes(requests));
         }
-        let staged = tempfile::tempdir_in(&self.cfg.root)?;
-        let mut names = Vec::new();
-        for (i, request) in requests.iter().enumerate() {
-            let name = format!("change-{i}.json");
-            fs::write(staged.path().join(&name), serde_json::to_vec(request)?)?;
-            names.push(name);
-        }
-        let stdout = if let Some(ssh) = &self.ssh {
-            let dir = format!("{}/change-{}", ws.tmp, crate::build::new_build_id());
-            let files: Vec<_> = names.iter().map(|name| format!("{dir}/{name}")).collect();
+        let lines: String = requests
+            .iter()
+            .map(|request| format!("{request}\n"))
+            .collect();
+        let (ok, stdout) = if let Some(ssh) = &self.ssh {
             let out = ssh
-                .upload_tree(staged.path(), &dir)
-                .and_then(|()| ssh.checks_each(checks, &files))
+                .checks_each(checks, &lines)
                 .map_err(|e| anyhow::anyhow!("checks change: {e:?}"))?;
-            ssh.remove(&dir)
-                .map_err(|e| anyhow::anyhow!("checks change: {e:?}"))?;
-            out.stdout.into_bytes()
+            (out.ok, out.stdout.into_bytes())
         } else {
+            let mut file = tempfile::NamedTempFile::new_in(&self.cfg.root)?;
+            file.write_all(lines.as_bytes())?;
             let mut command = Command::new("/bin/sh");
             command
-                .args(["-c", CHECKS_EACH, "sh", checks])
-                .args(names.iter().map(|name| staged.path().join(name)));
+                .args(["-c", &format!("exec <\"$2\" || exit\n{CHECKS_EACH}")])
+                .args(["sh", checks])
+                .arg(file.path());
             let root = Path::new(ws.job.as_ref().unwrap_or(&ws.src));
             let launcher = self
                 .exec
                 .unit_launcher()
                 .context("missing local launcher")?;
-            launcher
-                .unit_output("checks", &[root], &mut command)?
-                .stdout
+            let out = launcher.unit_output("checks", &[root], &mut command)?;
+            (out.status.success(), out.stdout)
         };
-        let answers = checks_answers(&stdout).context("unreadable checks reply")?;
-        ensure!(
-            answers.len() == requests.len(),
-            "checks change did not answer each request"
-        );
-        Ok(answers)
+        checks_answers(ok, &stdout, requests.len())
     }
 }
 
-/// Runs `checks change` on each request in turn: first the program, then the requests.
-/// After each result come a NUL, its exit and a NUL.
-pub(crate) const CHECKS_EACH: &str = r#"checks=$1; shift
-for request; do
-  "$checks" change --json --request "$request"
+/// Runs the program `$1` with `change` on each line of the input in turn. After each result
+/// come a NUL, its exit and a NUL.
+pub(crate) const CHECKS_EACH: &str = r#"while IFS= read -r request; do
+  printf '%s\n' "$request" | "$1" change --json --request -
   printf '\0%s\0' "$?"
 done"#;
 
-fn checks_answers(stdout: &[u8]) -> Option<Vec<(Option<i32>, Value)>> {
+/// The answers of [`CHECKS_EACH`] to `asked` requests. Its own exit says nothing of them, but
+/// they count only if it ended well: a remote command can fail after the last one.
+fn checks_answers(ok: bool, stdout: &[u8], asked: usize) -> Result<Vec<(Option<i32>, Value)>> {
+    ensure!(ok, "checks change did not end well");
     let fields: Vec<_> = stdout.split(|b| *b == 0).collect();
-    let (answers, [rest]) = fields.as_chunks::<2>() else {
-        return None;
-    };
+    let (answers, rest) = fields.as_chunks::<2>();
+    ensure!(
+        // What follows the last NUL.
+        matches!(rest, [rest] if rest.is_empty()) && answers.len() == asked,
+        "checks change did not answer each request"
+    );
     let answers = answers.iter().map(|[result, exit]| {
-        let exit = std::str::from_utf8(exit).ok()?.parse().ok()?;
+        let exit = std::str::from_utf8(exit)?.parse()?;
         // Without a result it can judge nothing, whatever its exit.
         let result = serde_json::from_slice(result).unwrap_or(Value::Null);
-        Some((Some(exit), result))
+        Ok((Some(exit), result))
     });
-    answers
-        .collect::<Option<_>>()
-        .filter(|_| rest.trim_ascii().is_empty())
+    answers.collect()
 }
 
 #[cfg(test)]
@@ -512,21 +504,21 @@ mod tests {
     #[test]
     fn each_request_has_its_exit_and_its_result() {
         let two = b"{\"areas\":[]}\n\x003\0lost\x00127\0";
-        let found = checks_answers(two).unwrap();
         assert_eq!(
-            found,
+            checks_answers(true, two, 2).unwrap(),
             [(Some(3), json!({"areas":[]})), (Some(127), Value::Null)]
         );
-        assert_eq!(checks_answers(b""), Some(Vec::new()));
-        for cut in [
-            &b"{}"[..],
-            b"{}\x003",
-            b"{}\0\0",
-            b"{}\0x\0",
-            b"{}\x003\0{}",
+        for (ok, stdout, asked) in [
+            // All answers are there, and the command around them failed.
+            (false, &two[..], 2),
+            (true, two, 1),
+            (true, two, 3),
+            (true, &two[..two.len() - 1], 2),
+            (true, b"{}\n\0\0", 1),
         ] {
-            assert_eq!(checks_answers(cut), None, "{cut:?}");
+            assert!(checks_answers(ok, stdout, asked).is_err(), "{ok} {asked}");
         }
+        assert_eq!(checks_answers(true, b"", 0).unwrap(), []);
     }
 
     async fn serial_lane(root: &Path) -> Lane {

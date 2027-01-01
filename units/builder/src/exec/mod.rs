@@ -766,22 +766,44 @@ fn merge_args<'a>(start: &'a str, head: &'a str) -> [&'a str; 6] {
     ]
 }
 
-fn with_merges_args<T>(
-    merges: &[(&str, &str)],
-    attributes: &str,
-    run: impl FnOnce(&[&str], &str) -> T,
-) -> T {
-    let attributes = format!("--attr-source={attributes}");
-    let lines: Vec<_> = merges.iter().map(|(a, b)| format!("{a} {b}")).collect();
-    let args = [
-        "--no-replace-objects",
-        &attributes,
-        "merge-tree",
-        "--write-tree",
-        "--no-messages",
-        "--stdin",
-    ];
-    run(&args, &lines.join("\n"))
+const MERGES: &[&str] = &["--no-replace-objects"];
+
+/// The rest of [`MERGES`] for each merge. Git takes the attributes of one commit for a whole
+/// command, so each merge has a command of its own.
+fn merge_lines(merges: &[(&str, &str)]) -> String {
+    let lines = merges.iter().map(|(start, head)| {
+        format!("--attr-source={start} merge-tree --write-tree --no-messages {start} {head}\n")
+    });
+    lines.collect()
+}
+
+/// What a Git command gets besides its arguments. A command line has no room for a whole
+/// group (hgl-ai#8061).
+#[derive(Clone, Copy, Debug)]
+pub enum Lines<'a> {
+    /// One command reads them all.
+    Read(&'a str),
+    /// One command for each, with its words as the last arguments, all in one guarded
+    /// process. The first failure ends it.
+    Each(&'a str),
+}
+
+impl<'a> Lines<'a> {
+    pub(crate) fn text(self) -> &'a str {
+        match self {
+            Self::Read(text) | Self::Each(text) => text,
+        }
+    }
+
+    /// The shell command that takes the lines on its standard input for `command`.
+    fn shell(self, command: &str) -> String {
+        match self {
+            Self::Read(_) => command.into(),
+            Self::Each(_) => {
+                format!("while read -r line; do {command} $line </dev/null || exit; done")
+            }
+        }
+    }
 }
 
 /// The directories to grant for running `program`: where it is and where its link leads.
@@ -873,8 +895,8 @@ pub trait Executor: Send + Sync {
     }
     /// Run Git on this executor's host.
     fn git(&self, cwd: &str, args: &[&str]) -> Result<Out, HostError>;
-    /// [`Executor::git`] for a command that reads `lines`, so that one answers many questions.
-    fn git_input(&self, _cwd: &str, _args: &[&str], _lines: &str) -> Result<Out, HostError> {
+    /// [`Executor::git`] with `lines`, so that one guarded process answers many questions.
+    fn git_input(&self, _cwd: &str, _args: &[&str], _lines: Lines<'_>) -> Result<Out, HostError> {
         Err(HostError::Failed("this executor gives Git no input".into()))
     }
     /// [`Executor::git`] for a fetch, which writes only `cwd`. It has the limit
@@ -896,19 +918,15 @@ pub trait Executor: Send + Sync {
     ) -> Result<Out, HostError> {
         self.git(src, &merge_args(start, head))
     }
-    /// Replay these merges in one command, all with the attributes of the commit
-    /// `attributes`. Each clean one prints `1`, its tree and an empty field, each ended by
-    /// a NUL.
+    /// Replay these merges in one guarded process, each with the attributes of its first
+    /// commit. Each clean one prints its tree on a line. One that is not fails them all.
     fn merge_trees(
         &self,
         src: &str,
         _repo: &str,
         merges: &[(&str, &str)],
-        attributes: &str,
     ) -> Result<Out, HostError> {
-        with_merges_args(merges, attributes, |args, lines| {
-            self.git_input(src, args, lines)
-        })
+        self.git_input(src, MERGES, Lines::Each(&merge_lines(merges)))
     }
     /// Diagnose a refused merge without parsing Git's human-readable messages.
     fn conflict_paths(

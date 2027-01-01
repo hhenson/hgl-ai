@@ -158,29 +158,12 @@ impl ShellExecutor {
         self.exec_recorded(unit, writes, &call, GIT_TIMEOUT)
     }
 
-    /// `checks change` on each of the remote files `requests`, in one remote command. After
-    /// each result come a NUL, its exit and a NUL.
-    pub(crate) fn checks_each(&self, checks: &str, requests: &[String]) -> Result<Out, HostError> {
-        self.posix()?;
-        let q = |s: &str| self.dialect.quote(s);
-        let requests: Vec<_> = requests.iter().map(|path| q(path)).collect();
-        let script = format!(
-            "set -- {} {}\n{}",
-            q(checks),
-            requests.join(" "),
-            crate::lane::CHECKS_EACH
-        );
-        self.exec_recorded("checks", &[], &script, GIT_TIMEOUT)
-    }
-
-    /// `check_commands` takes no other remote for a builder.
-    pub(super) fn posix(&self) -> Result<(), HostError> {
-        match self.dialect {
-            Dialect::Posix => Ok(()),
-            Dialect::PowerShell => Err(HostError::Failed(
-                "this remote command needs a POSIX shell".into(),
-            )),
-        }
+    /// `checks change` on each line of `requests`, in one remote command
+    /// ([`crate::lane::CHECKS_EACH`]).
+    pub(crate) fn checks_each(&self, checks: &str, requests: &str) -> Result<Out, HostError> {
+        let checks = self.dialect.quote(checks);
+        let script = format!("set -- {checks}\n{}", crate::lane::CHECKS_EACH);
+        self.exec_fed("checks", &[], (&script, requests), GIT_TIMEOUT)
     }
 
     pub(crate) fn prepare_tree(&self, build: &str, tmp: &str) -> Result<(), HostError> {

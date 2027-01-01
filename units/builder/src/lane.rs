@@ -568,16 +568,21 @@ impl Lane {
 
     /// This lane as the proxy of an executor that is not connected.
     #[cfg(test)]
-    pub(crate) fn cut_off(mut self) -> Self {
+    pub(crate) fn cut_off(self) -> Self {
         let root = &self.cfg.root;
         let conn = Conn::direct("cut-off", "cut-off", "ssh".into(), root, Dialect::Posix);
-        self.ssh = Some(Arc::new(Ssh::new(
+        self.proxy_of(Arc::new(Ssh::new(
             Platform::Linux,
             Dialect::Posix,
             "/unused",
             Default::default(),
             conn.unwrap(),
-        )));
+        )))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn proxy_of(mut self, ssh: Arc<Ssh>) -> Self {
+        self.ssh = Some(ssh);
         self
     }
 

@@ -296,8 +296,8 @@ pub struct Launch {
     profile: Profile,
     // Where Git's configuration is read from, if not the command's directory.
     config_dir: Option<PathBuf>,
-    /// What a captured command reads, line by line.
-    input: Option<String>,
+    /// The shell command that feeds the captured one, and its lines.
+    input: Option<(String, String)>,
     diagnostics: Option<PathBuf>,
     // Keep cap's scratch alive through the final sweep.
     temp: Option<PathBuf>,
@@ -835,17 +835,15 @@ fn placed_as(mut c: Command, cmd: &Command) -> Command {
     c
 }
 
-/// `cmd` with `lines` on its standard input, where a captured command has the gate's word.
-/// The shell ends with its exit.
-fn feed(cmd: &Command, lines: &str) -> Command {
+/// `cmd` with these lines ([`super::Lines`]), where a captured command has the gate's word
+/// on its standard input. The shell ends with its exit.
+fn feed(cmd: &Command, (script, lines): &(String, String)) -> Command {
     let mut c = Command::new("/bin/sh");
-    c.args(["-c", FEED, "sh", lines])
+    c.args(["-c", script, "sh", lines])
         .arg(cmd.get_program())
         .args(cmd.get_args());
     placed_as(c, cmd)
 }
-
-const FEED: &str = r#"lines=$1; shift; printf '%s\n' "$lines" | "$@""#;
 
 /// Read one byte past the limit to distinguish an exact fit from a truncated answer.
 fn small_output(reader: impl io::Read, limit: u64) -> io::Result<String> {
@@ -1413,15 +1411,18 @@ impl Launch {
         self
     }
 
-    /// The lines that the captured command reads.
-    pub(super) fn with_input(mut self, lines: &str) -> Self {
-        self.input = Some(lines.to_owned());
+    /// The lines that the captured command takes.
+    pub(super) fn with_input(mut self, lines: super::Lines<'_>) -> Self {
+        let takes = lines.shell("\"$@\"");
+        let script = format!("lines=$1; shift; printf '%s\\n' \"$lines\" | {takes}");
+        let text = lines.text().trim_end_matches('\n');
+        self.input = Some((script, text.to_owned()));
         self
     }
 
     pub fn capture(self, cmd: &Command) -> io::Result<Output> {
         if self.recorded.is_none() {
-            let fed = self.input.as_deref().map(|lines| feed(cmd, lines));
+            let fed = self.input.as_ref().map(|input| feed(cmd, input));
             let cmd = fed.as_ref().unwrap_or(cmd);
             return busy_retry(|| self.tag(cmd).stdin(Stdio::null()).output());
         }
@@ -1482,8 +1483,8 @@ impl Launch {
             self.readable.push(dir.to_owned());
         }
         let (tmp, mut cmd) = self.configure_git(cmd, fetch || names(&["submodule"]))?;
-        if let Some(lines) = self.input.take() {
-            cmd = feed(&cmd, &lines);
+        if let Some(input) = self.input.take() {
+            cmd = feed(&cmd, &input);
         }
         let err = tmp.path().join("stderr");
         self.diagnostics = Some(err.clone());

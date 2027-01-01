@@ -1097,7 +1097,8 @@ async fn a_fenced_lender_leaves_without_waiting_for_a_writer() {
     assert_eq!(site.script.tree.lock().unwrap().events.len(), 1);
 }
 
-/// hgl-ai#8061. It was 101 for each build with 12 members, and 297 with 40.
+/// hgl-ai#8061. It was 101 for each build with 12 members, and 297 with 40. Each member
+/// changes attributes, by which the next one is merged.
 #[tokio::test(start_paused = true)]
 async fn the_processes_of_a_preparation_do_not_grow_with_the_group() {
     for members in [1, 12, 40] {

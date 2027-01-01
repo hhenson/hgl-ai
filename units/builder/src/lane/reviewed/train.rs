@@ -2,11 +2,10 @@
 //! Prove the chain from immutable objects before admitting any work.
 use super::{Lane, WrongTarget};
 use crate::{
-    exec::Workspace,
+    exec::{Lines, Workspace},
     lane::{Told, checks::Judge},
 };
 use anyhow::{Context, Result, ensure};
-use serde_json::Value;
 use std::collections::{BTreeSet, HashMap};
 
 const BATCH: &str = "Batch: merge #";
@@ -58,7 +57,7 @@ impl Lane {
             .zip(&starts)
             .map(|(m, start)| [&m.head, start]);
         let changes = self.changes(src, &merges.chain(own).collect::<Vec<_>>())?;
-        self.prove_merges(src, &members, &changes[..members.len()])?;
+        self.prove_merges(src, &members)?;
         let units = self.targets(ws, judge, &changes)?;
         let (units, before) = units.split_at(members.len());
         ensure!(
@@ -96,14 +95,13 @@ impl Lane {
 
     /// The one commit from which each member left its first parent's line.
     fn member_starts(&self, src: &str, members: &[Member]) -> Result<Vec<String>> {
-        let pairs: Vec<_> = members
+        let pairs: String = members
             .iter()
-            .map(|m| format!("{}...{}", m.parent, m.head))
+            .map(|m| format!("{}...{}\n", m.parent, m.head))
             .collect();
-        let mut args = vec!["--no-replace-objects", "rev-parse"];
-        args.extend(pairs.iter().map(String::as_str));
         // For each pair its two commits, and then every best common ancestor after a `^`.
-        let found = self.git(src, &args)?;
+        let args = ["--no-replace-objects", "rev-parse"];
+        let found = self.git_lines(src, &args, Lines::Each(&pairs))?;
         let mut lines = found.lines().peekable();
         let mut starts = Vec::new();
         for member in members {
@@ -126,40 +124,22 @@ impl Lane {
         Ok(starts)
     }
 
-    /// Each member is the clean merge of its two parents, by the attributes of the first
-    /// one. `changes` are those of the members on their first parents.
-    fn prove_merges(&self, src: &str, members: &[Member], changes: &[Value]) -> Result<()> {
-        // One command has the attributes of one commit. They hold up to the first member
-        // that changes them.
-        let members: Vec<_> = members.iter().zip(changes).collect();
-        for alike in members.split_inclusive(|(_, change)| changes_attributes(change)) {
-            let merges: Vec<_> = alike
-                .iter()
-                .map(|(m, _)| (m.parent.as_str(), m.head.as_str()))
-                .collect();
-            let merged = self
-                .exec
-                .merge_trees(src, crate::unit::HOME, &merges, merges[0].0)
-                .map_err(|e| anyhow::anyhow!("{e:?}"))?;
-            let clean = alike.iter().flat_map(|(m, _)| ["1", &m.tree, ""]);
-            ensure!(
-                merged.ok && merged.stdout.split_terminator('\0').eq(clean),
-                WrongTarget("unproved train merge".into())
-            );
-        }
+    /// Each member is the clean merge of its two parents, by the attributes of the first one.
+    fn prove_merges(&self, src: &str, members: &[Member]) -> Result<()> {
+        let merges: Vec<_> = members
+            .iter()
+            .map(|m| (m.parent.as_str(), m.head.as_str()))
+            .collect();
+        let merged = self
+            .exec
+            .merge_trees(src, crate::unit::HOME, &merges)
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        ensure!(
+            merged.ok && merged.stdout.lines().eq(members.iter().map(|m| &m.tree)),
+            WrongTarget("unproved train merge".into())
+        );
         Ok(())
     }
-}
-
-fn changes_attributes(change: &Value) -> bool {
-    let sides = ["base", "tree"].into_iter();
-    let mut paths = sides
-        .filter_map(|side| change[side].as_object())
-        .flat_map(|files| files.keys());
-    paths.any(|path| {
-        path.split('/')
-            .any(|part| part.eq_ignore_ascii_case(".gitattributes"))
-    })
 }
 
 /// By its ID: the tree, the parents and the subject of a commit.
@@ -221,7 +201,6 @@ fn chain(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     fn member(pr: u64, parent: &str, head: &str) -> [String; 3] {
         [
@@ -282,21 +261,5 @@ mod tests {
         // The first parents pass the base by.
         let all = commits(&[(&tip, last)]);
         assert!(chain(&base, &tip, Some(12), &all).is_err());
-    }
-
-    #[test]
-    fn a_changed_attributes_file_is_seen_at_any_depth_and_on_both_sides() {
-        for (path, changes) in [
-            (".gitattributes", true),
-            ("units/demo/.gitattributes", true),
-            ("units/demo/gitattributes", false),
-            ("docs/a.gitattributes", false),
-        ] {
-            for side in ["base", "tree"] {
-                let mut change = json!({"base":{"a":"before"},"tree":{"a":"after"}});
-                change[side][path] = "x".into();
-                assert_eq!(changes_attributes(&change), changes, "{path} {side}");
-            }
-        }
     }
 }

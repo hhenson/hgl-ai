@@ -3,7 +3,7 @@ use super::*;
 use crate::exec::{
     ArtifactTarget, BuildRoots, CargoPaths, Checkout, Collected, Executor, HostError,
 };
-use crate::exec::{Out, Prep, Probe, StepRun, StepSpec, Workspace, launch::Launcher};
+use crate::exec::{Lines, Out, Prep, Probe, StepRun, StepSpec, Workspace, launch::Launcher};
 
 const FOURTH: &str = "20261218-163500-4c2a22";
 const FIFTH: &str = "20261218-163500-4c2a23";
@@ -75,7 +75,7 @@ impl Executor for FailGit {
     fn merge_tree(&self, src: &str, repo: &str, start: &str, head: &str) -> Result<Out, HostError> {
         self.inner.merge_tree(src, repo, start, head)
     }
-    fn git_input(&self, cwd: &str, args: &[&str], lines: &str) -> Result<Out, HostError> {
+    fn git_input(&self, cwd: &str, args: &[&str], lines: Lines<'_>) -> Result<Out, HostError> {
         self.inner.git_input(cwd, args, lines)
     }
     fn merge_trees(
@@ -83,9 +83,8 @@ impl Executor for FailGit {
         src: &str,
         repo: &str,
         merges: &[(&str, &str)],
-        attributes: &str,
     ) -> Result<Out, HostError> {
-        self.inner.merge_trees(src, repo, merges, attributes)
+        self.inner.merge_trees(src, repo, merges)
     }
     fn fetch_main(&self, src: &str, repo: &str, cancel: &Cancel) -> Result<(), HostError> {
         self.inner.fetch_main(src, repo, cancel)

@@ -27,9 +27,9 @@ The targets follow from the base, the tip, the final PR and the program of
 `checks` alone. The first gate of a tip on a host works them out, and the others
 take them (#8061). Those that come meanwhile wait for it, with their limit
 paused. They stay in memory, for the last 64 tips. A failure is not kept: the
-next gate tries for itself. One command answers each question for all members,
-so the number of commands does not grow with the group. Only the merges need one
-more for each member that changes a `.gitattributes` and is not the last.
+next gate tries for itself. One guarded process answers each question for all
+members, so their number does not grow with the group. It reads the members from
+its standard input, which has no limit on a remote host as a command line has.
 Each build still proves its own checkout.
 
 Everything else ends as not run with the cause `invalid-request`: another

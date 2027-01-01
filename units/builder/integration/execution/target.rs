@@ -1036,6 +1036,65 @@ async fn a_train_is_of_the_units_of_its_members() {
     }
 }
 
+impl Home {
+    /// Its lane works over SSH, with the commands of the stand-in counted.
+    async fn over_ssh(&mut self) {
+        use crate::exec::ssh::{Conn, Dialect, Ssh};
+        let root = self.site.root.path().canonicalize().unwrap();
+        let support = Path::new("tests/support").canonicalize().unwrap();
+        let ssh = support.join("fake-ssh");
+        let at = root.to_str().unwrap();
+        let conn = Conn::direct("host-a", at, ssh.clone(), &root, Dialect::Posix).unwrap();
+        assert!(conn.check());
+        let platform = crate::build::Platform::Linux;
+        let exec = Ssh::new(platform, Dialect::Posix, at, Default::default(), conn);
+        let mut lane = Lane::for_shell(self.site.worker.lane.cfg.clone())
+            .await
+            .unwrap();
+        let remote = json!({"alias":at,"root":at,"platform":"linux","arch":"x86_64",
+            "dialect":"sh","ssh":ssh,"tree":root.join("tree"),"checks":root.join("checks"),
+            "cap":support.join("cap")});
+        lane.cfg.remote = Some(serde_json::from_value(remote).unwrap());
+        lane.arch = self.site.worker.lane.arch.clone();
+        let exec = Arc::new(exec);
+        lane.exec = exec.clone();
+        self.site.worker = Worker::new(lane.proxy_of(exec));
+    }
+
+    /// The remote commands of a gate's preparation.
+    fn commands(&self, tip: &str) -> usize {
+        let log = self.site.root.path().join("commands");
+        fs::write(&log, "").unwrap();
+        self.prepare("gate", "demo", tip).unwrap();
+        fs::read_to_string(log).unwrap().lines().count()
+    }
+}
+
+/// hgl-ai#8061. Each member changes attributes, and its path is as long as a real one can be:
+/// together they have no room in a command line.
+#[tokio::test]
+async fn the_remote_commands_of_a_gate_do_not_grow_with_its_group() {
+    let mut home = Home::new().await;
+    home.over_ssh().await;
+    let lost = home.site.root.path().join("checks-exit-lost");
+    let counts = [12, 40].map(|members| {
+        let paths: Vec<_> = (0..members)
+            .map(|i| format!("units/demo/{i:0200}/.gitattributes"))
+            .collect();
+        let files: Vec<_> = paths.iter().map(|p| [(p.as_str(), "* text\n")]).collect();
+        let files: Vec<_> = files.iter().map(|files| &files[..]).collect();
+        let tip = home.train(&files).pop().unwrap();
+        // All answers arrive, and then the command fails. Nothing of it is kept.
+        fs::write(&lost, "").unwrap();
+        let why = home.refused("gate", "demo", &tip);
+        assert_eq!(why, "checks change did not end well");
+        fs::remove_file(&lost).unwrap();
+        [home.commands(&tip), home.commands(&tip)]
+    });
+    // The first gate also reads the unit's recipe.
+    assert_eq!(counts, [[32, 26], [31, 26]]);
+}
+
 /// A member may not change another unit, whatever the other members are of.
 #[tokio::test]
 async fn a_train_with_a_member_of_two_units_is_refused() {

@@ -144,7 +144,7 @@ impl Local {
         src: &Path,
         repo: &str,
         args: &[&str],
-        lines: Option<&str>,
+        lines: Option<crate::exec::Lines<'_>>,
     ) -> Result<std::process::Output> {
         let mut cmd = self.git_command(src, args);
         // Concurrent gate proofs need private indexes even for standalone trees.

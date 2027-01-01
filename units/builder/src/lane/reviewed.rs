@@ -5,7 +5,7 @@
 use super::{Lane, Told, checks::Judge};
 use crate::{
     Recipe,
-    exec::{Cancel, Workspace},
+    exec::{Cancel, Lines, Workspace},
     recipe::{Run, Step},
     unit::{self, CONTRACTS, KIT, REPOSITORY},
 };
@@ -266,12 +266,8 @@ impl Lane {
             .map(|[to, from]| format!("{to} {from}"))
             .collect();
         let args = [&DIFF[..], &["--stdin", "--always"]].concat();
-        let out = self
-            .exec
-            .git_input(src, &args, &lines.join("\n"))
-            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
-        ensure!(out.ok, "cannot verify checkout (diff-tree)");
-        let mut fields = out.stdout.split_terminator('\0').peekable();
+        let list = self.git_lines(src, &args, Lines::Read(&lines.join("\n")))?;
+        let mut fields = list.split_terminator('\0').peekable();
         let mut changes = Vec::new();
         for [to, _] in commits {
             ensure!(fields.next() == Some(to), "invalid Git diff");
@@ -279,6 +275,15 @@ impl Lane {
         }
         ensure!(fields.next().is_none(), "invalid Git diff");
         Ok(changes)
+    }
+
+    fn git_lines(&self, src: &str, args: &[&str], lines: Lines<'_>) -> Result<String> {
+        let out = self
+            .exec
+            .git_input(src, args, lines)
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        ensure!(out.ok, "cannot verify checkout ({})", args[1]);
+        Ok(out.stdout)
     }
 
     fn on_main(&self, src: &str, unit: &str, main: &str) -> Result<bool> {

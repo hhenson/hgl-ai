@@ -2,7 +2,7 @@
 //! Keep the lane's real preparation, admission, driver, collection and packing paths.
 use super::*;
 use crate::exec::{
-    ArtifactTarget, Checkout, Collected, HostError, Out, Prep, Probe, StepRun, StepSpec,
+    ArtifactTarget, Checkout, Collected, HostError, Lines, Out, Prep, Probe, StepRun, StepSpec,
 };
 use std::{
     collections::BTreeSet,
@@ -191,14 +191,20 @@ impl Script {
         all
     }
 
-    /// The unit that a member of [`Train::Members`] changes, by its head or its merge.
+    /// What a member of [`Train::Members`] changes, by its head or its merge: each one also
+    /// the attributes of its unit.
     fn member_change(&self, to: &str) -> Option<String> {
         let Train::Members(n) = *self.train.lock().unwrap() else {
             return None;
         };
         let i = (1..=n).find(|i| member(*i, n).iter().any(|id| id == to))?;
         let unit = if i % 2 == 1 { "demo" } else { "second" };
-        Some(format!("M\0units/{unit}/change\0"))
+        let paths = [".gitattributes", "change"];
+        Some(
+            paths
+                .map(|path| format!("M\0units/{unit}/{path}\0"))
+                .concat(),
+        )
     }
 
     fn merged(&self, parent: &str, head: &str) -> String {
@@ -419,18 +425,25 @@ impl Script {
                 let all = all.map(|(id, commit)| format!("{id}\0{}\0", commit.join("\0")));
                 &all.collect::<String>()
             }
-            ["--no-replace-objects", "rev-parse", pairs @ ..]
-                if pairs.iter().all(|pair| pair.contains("...")) =>
-            {
-                let pairs = pairs.iter().map(|pair| pair.split_once("...").unwrap());
-                let starts = pairs.map(|(parent, head)| {
-                    let start = match (parent, head) {
-                        (SECOND_MERGE, UNDO) => FIRST_MERGE,
-                        _ => self.ready_base.unwrap_or(MAIN),
-                    };
-                    format!("{head}\n{parent}\n^{start}\n")
-                });
-                &starts.collect::<String>()
+            ["--no-replace-objects", "rev-parse", pair] if pair.contains("...") => {
+                let (parent, head) = pair.split_once("...").unwrap();
+                let start = match (parent, head) {
+                    (SECOND_MERGE, UNDO) => FIRST_MERGE,
+                    _ => self.ready_base.unwrap_or(MAIN),
+                };
+                &format!("{head}\n{parent}\n^{start}\n")
+            }
+            [
+                "--no-replace-objects",
+                attributes,
+                "merge-tree",
+                "--write-tree",
+                "--no-messages",
+                parent,
+                head,
+            ] => {
+                assert_eq!(*attributes, format!("--attr-source={parent}"));
+                &format!("{}\n", self.merged(parent, head))
             }
             ["--no-replace-objects", "diff-tree", .., to] if self.member_change(to).is_some() => {
                 &self.member_change(to).unwrap()
@@ -561,7 +574,7 @@ impl Executor for Script {
         self.asked.lock().unwrap().push(args.join(" "));
         self.answer(src, args)
     }
-    fn git_input(&self, src: &str, args: &[&str], lines: &str) -> Result<Out, HostError> {
+    fn git_input(&self, src: &str, args: &[&str], lines: Lines<'_>) -> Result<Out, HostError> {
         self.asked.lock().unwrap().push(args.join(" "));
         if args.contains(&"diff-tree") {
             let wait = self.members.lock().unwrap().take();
@@ -570,19 +583,20 @@ impl Executor for Script {
             }
         }
         let mut stdout = String::new();
-        for line in lines.lines() {
-            let (first, second) = line.split_once(' ').unwrap();
-            stdout += &match args {
-                [_, "diff-tree", .., "--stdin", "--always"] => {
+        for line in lines.text().lines() {
+            stdout += &match (lines, args) {
+                (Lines::Each(_), _) => {
+                    let args: Vec<_> = args.iter().copied().chain(line.split(' ')).collect();
+                    self.answer(src, &args)?.stdout
+                }
+                (_, [_, "diff-tree", .., "--stdin", "--always"]) => {
+                    let (first, second) = line.split_once(' ').unwrap();
                     // The tree of a merge, and a member's head as it is.
                     let merges = self.first_parents(self.tip());
                     let merge = merges.iter().find(|(id, _)| id == first);
                     let to = merge.map_or(first, |(_, commit)| &commit[0]);
                     let diff = ["--no-replace-objects", "diff-tree", "-r", second, to];
                     format!("{first}\0{}", self.answer(src, &diff)?.stdout)
-                }
-                [_, _, "merge-tree", .., "--stdin"] => {
-                    format!("1\0{}\0\0", self.merged(first, second))
                 }
                 _ => panic!("unexpected input of git {args:?}"),
             };

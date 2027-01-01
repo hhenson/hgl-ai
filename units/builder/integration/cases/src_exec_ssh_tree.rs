@@ -1,6 +1,7 @@
 #[cfg(all(test, feature = "integration"))]
 #[test]
 fn remote_requires_healthy_commands_and_runs_checks_through_cap_in_the_given_tree() {
+    use crate::exec::Lines;
     use serde_json::{Value, json};
     use std::fs;
     let tmp = tempfile::tempdir().unwrap();
@@ -91,22 +92,27 @@ fn remote_requires_healthy_commands_and_runs_checks_through_cap_in_the_given_tre
     };
     ssh.prepare_tree(&ws.build, &ws.tmp).unwrap();
     // One remote command reads many lines, and one asks for many changes (hgl-ai#8061).
-    let objects = format!("{commit}\n{empty}");
-    let read = ssh
-        .git_input(
-            &ws.src,
-            &["cat-file", "--batch-check=%(objecttype)"],
-            &objects,
-        )
-        .unwrap();
-    assert_eq!((read.ok, read.stdout.as_str()), (true, "commit\ntree\n"));
-    let change = |name: &str, path: &str| {
-        let file = format!("{}/{name}", ws.tmp);
-        fs::write(&file, json!({"base":{},"tree":{path:"after"}}).to_string()).unwrap();
-        file
+    let read = |args: &[&str], lines: Lines<'_>| {
+        let out = ssh.git_input(&ws.src, args, lines).unwrap();
+        (out.ok, out.stdout)
     };
-    let changes = [change("one.json", "kit/a"), change("two.json", "units/b/a")];
+    let objects = format!("{commit}\n{empty}");
+    let types = read(
+        &["cat-file", "--batch-check=%(objecttype)"],
+        Lines::Read(&objects),
+    );
+    assert_eq!(types, (true, "commit\ntree\n".into()));
+    let each = format!("-t {commit}\n-t {empty}\n");
+    let types = read(&["cat-file"], Lines::Each(&each));
+    assert_eq!(types, (true, "commit\ntree\n".into()));
+    // One that fails is the end.
+    let each = format!("-t {commit}\n-t missing\n-t {empty}\n");
+    let types = read(&["cat-file"], Lines::Each(&each));
+    assert_eq!(types, (false, "commit\n".into()));
+    let change = |path: &str| json!({"base":{},"tree":{path:"after"}});
+    let changes = format!("{}\n{}\n", change("kit/a"), change("units/b/a"));
     let asked = ssh.checks_each(&checks, &changes).unwrap();
+    assert!(asked.ok);
     assert_eq!(
         asked.stdout,
         "{\"areas\":[\"kit\"],\"findings\":[]}\n\u{0}0\u{0}\
