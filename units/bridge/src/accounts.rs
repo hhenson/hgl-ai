@@ -253,9 +253,25 @@ struct Pace {
     beside: Vec<String>,
 }
 
+/// Whether the login's adaptor renews its sign-in within a window that it takes from the
+/// host file alone: no live interval reaches it.
+pub(super) fn renews_by_file(login: &Login) -> bool {
+    login.runtime == "claude"
+}
+
 impl Pace {
-    fn of(name: &str, logins: &BTreeMap<String, Login>, tuning: &Tuning, rules: &Value) -> Self {
+    /// `renewal`: the longest interval, in seconds, at which an adaptor that
+    /// [`renews_by_file`] still gets a reading within its window.
+    fn of(
+        name: &str,
+        logins: &BTreeMap<String, Login>,
+        tuning: &Tuning,
+        rules: &Value,
+        renewal: Option<u32>,
+    ) -> Self {
         let login = &logins[name];
+        let most = renewal.filter(|_| renews_by_file(login));
+        let most = most.map_or(i64::MAX, i64::from);
         let guards = rules["usage_dispatch"]["guards"].as_object();
         // Half of the least age that a turn's check or a guard takes: one
         // failed reading leaves time for the next.
@@ -266,8 +282,8 @@ impl Pace {
             .filter_map(|(_, g)| g["max_age_s"].as_i64())
             .chain([i64::from(tuning.usage_age_s)])
             .map(|age| age / 2);
-        let least = i64::from(tuning.usage_min_s);
-        let every = aged.fold(i64::from(tuning.usage_every_s), i64::min);
+        let least = i64::from(tuning.usage_min_s).min(most);
+        let every = aged.fold(i64::from(tuning.usage_every_s).min(most), i64::min);
         let beside = logins
             .iter()
             .filter(|(other, l)| {
@@ -786,6 +802,8 @@ pub(super) struct Accounts {
     /// Live adaptor list checked by `req.bridge.health`.
     programs: Option<program::Programs>,
     shown: Shown,
+    /// The interval of the host file, for [`Pace::of`].
+    renewal_pace: Option<u32>,
     /// What a bridge that leaves told last ([`tell`]).
     last: Value,
     /// The end of the last turn under each login that was taken from it.
@@ -854,6 +872,10 @@ impl Accounts {
 
     pub fn set_base_logins(&mut self, logins: BTreeMap<String, Login>) {
         self.base_logins = logins;
+    }
+
+    pub fn set_renewal_pace(&mut self, seconds: u32) {
+        self.renewal_pace = Some(seconds);
     }
 
     pub fn base_logins(&self) -> &BTreeMap<String, Login> {
@@ -926,7 +948,7 @@ impl Accounts {
         let mut seen = self.shown.0.lock().unwrap();
         seen.retain(|name, _| self.logins.contains_key(name));
         for (name, login) in logins {
-            let pace = Pace::of(name, logins, tuning, rules);
+            let pace = Pace::of(name, logins, tuning, rules, self.renewal_pace);
             let stamp = self.stamps.get(name).cloned();
             if let Some(following) = self.logins.get_mut(name) {
                 following.pace.send_if_modified(|was| {

@@ -127,8 +127,15 @@ async fn turn_of(bus: &Bus, turn: &Value) -> Result<Option<Doc>> {
 /// A bad row invalidates a held set. An unrelated bad row does not
 /// invalidate a live match, but prevents a definitive negative answer.
 async fn scan(bus: &Bus, id: &str) -> Result<Option<Doc>> {
-    let keys = bus.hub.doc_keys(seat::SEATS).await?;
-    scan_keys(bus, id, keys).await
+    match bus.hub.doc_list(seat::SEATS, DOC_READS).await {
+        Ok(docs) => Ok(docs
+            .into_iter()
+            .find(|doc| ids(&doc.value).any(|i| i == id))),
+        Err(_) => {
+            let keys = bus.hub.doc_keys(seat::SEATS).await?;
+            scan_keys(bus, id, keys).await
+        }
+    }
 }
 
 async fn scan_keys(bus: &Bus, id: &str, keys: Vec<String>) -> Result<Option<Doc>> {

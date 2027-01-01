@@ -21,7 +21,7 @@ crate::integration_items! {
     mod given_up;
 }
 #[path = "handover.rs"]
-mod handover;
+pub(super) mod handover;
 #[path = "idle.rs"]
 mod idle;
 crate::integration_items! {
@@ -69,7 +69,7 @@ impl Script {
     fn new(dir: PathBuf, head: PathBuf, answer: Value) -> Self {
         std::fs::create_dir_all(&dir).unwrap();
         #[cfg(feature = "integration")]
-        write_script(&dir, &head);
+        stand_ins::write_script(&dir, &head, H0);
         let script = Self(dir, Default::default());
         script.answers(answer);
         script

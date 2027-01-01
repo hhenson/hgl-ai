@@ -464,7 +464,9 @@ async fn a_guard_that_takes_only_young_figures_shortens_the_interval() {
     let rows = logins(&[("main", "hgl")]);
     let every = |guard: Value, tuning: Tuning| {
         let rules = json!({"usage_dispatch":{"guards":{"desk":guard}}});
-        Pace::of("main", &rows, &tuning, &rules).every.num_seconds()
+        Pace::of("main", &rows, &tuning, &rules, None)
+            .every
+            .num_seconds()
     };
     let guard = |profile: &str, runtime: &str, age: u64| json!({"profile":profile,"runtime":runtime,"max_age_s":age});
     let of = |guard| every(guard, Tuning::default());
@@ -490,6 +492,33 @@ async fn a_guard_that_takes_only_young_figures_shortens_the_interval() {
     t.quiet().await;
     t.advance(300);
     t.reading(0, figures(FIRST, OLD), 2).await;
+}
+
+/// The adaptor takes its window of 30 minutes from the host file. A live interval of 30
+/// minutes would leave no time in it for the probe and the CLI's own renewal.
+#[tokio::test(start_paused = true)]
+async fn a_live_interval_leaves_a_claude_login_the_time_to_renew() {
+    let (mut bridge, _p) = service::tests::maintenance().await;
+    let mut rows = logins(&[("main", "hgl"), ("other", "hgl")]);
+    rows.get_mut("other").unwrap().runtime = "codex".into();
+    bridge.accounts.set_base_logins(rows);
+    bridge.opts.played = Some(Arc::new(|_, _, _| (1, Value::Null)));
+    let host = bridge.opts.host.clone();
+    for (key, live, claude, codex, level) in [
+        ("usage_every_s", 1800, 900, 1800, "warn"),
+        ("usage_min_s", 2400, 900, 2400, "warn"),
+        ("usage_every_s", 600, 600, 600, "ok"),
+    ] {
+        bridge.state.rules = json!({"bridge": {key: {&host: live}}});
+        bridge.refresh_logins();
+        for (name, every) in [("main", claude), ("other", codex)] {
+            // What the login's reader goes by.
+            let pace = bridge.accounts.logins[name].pace.borrow();
+            assert_eq!(pace.every.num_seconds(), every, "{name} {key} {live}");
+        }
+        let line = bridge.shown.check().line();
+        assert!(line.starts_with(level), "{line}");
+    }
 }
 
 #[test]

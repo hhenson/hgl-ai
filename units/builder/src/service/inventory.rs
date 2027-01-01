@@ -420,7 +420,8 @@ impl Worker {
     }
 
     /// [`Self::placement_data`] for a build whose former attempt chose `resolved` from main.
-    /// `installed`: as for [`Self::main_recipe`].
+    /// `installed`: as for [`Self::main_recipe`], and for a build by the recipe of its commit
+    /// what to go by where that one is not known.
     pub(super) async fn placement_data_at(
         &self,
         h: &dyn Hub,
@@ -442,7 +443,10 @@ impl Worker {
                     .await?
             }
             "iterate" | "custom" | "artifact" | "release" => {
-                self.exact_recipe(h, repo, unit, head).await?
+                let exact = self.exact_recipe(h, repo, unit, head).await?;
+                // The commit's own is often not known here. That of the host in question says
+                // at least what the unit has for its platform.
+                exact.or_else(|| installed.cloned())
             }
             _ => {
                 let main = self.main_recipe(h, repo, unit, resolved, installed).await?;

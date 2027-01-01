@@ -29,6 +29,9 @@ mod place;
 mod replies;
 #[cfg_attr(not(feature = "integration"), allow(dead_code, unused_imports))]
 mod scope;
+#[cfg(feature = "integration")]
+#[path = "../integration/stand_ins.rs"]
+mod stand_ins;
 #[path = "contracts/standby.rs"]
 #[cfg_attr(not(feature = "integration"), allow(dead_code, unused_imports))]
 mod standby;
@@ -383,6 +386,15 @@ async fn service() {
     let found = report.findings.len();
     report.findings.retain(|finding| finding != own);
     assert_eq!(report.findings.len() + 1, found);
+    // The seat here is a designer's, and a wake is for the deputy alone: each is refused.
+    let wakes = contracts().join("roles/note.wake.v1.examples/ok");
+    let found = report.findings.len();
+    report.findings.retain(|finding| {
+        !(finding.contains("/note.wake.v1.examples/ok/")
+            && finding.ends_with("bridge refuses a note it takes by its envelope"))
+    });
+    let refused = found - report.findings.len();
+    assert_eq!(refused, std::fs::read_dir(wakes).unwrap().count());
     report.assert_clean();
     for file in ["end-wait.json", "seat-renew-long-key.json"] {
         assert!(report.played.iter().any(|f| f.ends_with(file)), "{file}");
@@ -523,7 +535,7 @@ impl H {
         #[cfg(not(feature = "integration"))]
         let program = roles.program().into();
         #[cfg(feature = "integration")]
-        let program = preparing(dir.path(), roles.program());
+        let program = stand_ins::preparing(dir.path(), roles.program());
         let mut opts = options(dir.path(), program);
         opts.tree = Some(single);
         let reasons = Reasons {
