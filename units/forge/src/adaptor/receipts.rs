@@ -265,7 +265,7 @@ fn fence(text: &str) -> String {
 
 /// What is not settled, by document. A start finds it in the documents again.
 pub(super) struct Receipts {
-    figures: Source<Figures>,
+    pub(in crate::adaptor) figures: Source<Figures>,
     due: Due,
     missed: [Missed; 3],
 }

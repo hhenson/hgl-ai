@@ -98,7 +98,7 @@ pub(super) struct Texts {
     repos: Vec<ForgejoForge>,
     /// By repository. Empty where there is no place for them.
     files: BTreeMap<String, Files>,
-    figures: Source<Figures>,
+    pub(in crate::adaptor) figures: Source<Figures>,
     held: Mutex<BTreeMap<String, Held>>,
     due: Mutex<BTreeMap<Target, fill::Due>>,
     /// When the copy last asked the forge.

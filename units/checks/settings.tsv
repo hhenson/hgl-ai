@@ -996,35 +996,35 @@ forge	adaptor/risk.MAX_ASKS	64	constant	no	move: operating limit #7619	forge/ada
 forge	adaptor/risk.ROOM	16 << 10	constant	no	move: operating limit #7619	forge/adaptor/risk:ROOM
 forge	adaptor/risk/memory.LIMIT	MAX_DOC_BYTES - ROOM	constant	no	move: operating limit #7619	forge/adaptor/risk/memory:LIMIT
 forge	api_base	required	service	no	rights: trusted code or destination	forge/adaptor:Settings
-forge	comparison	type default	service	file	move: service policy #7619	forge/adaptor:Settings
+forge	comparison	type default	service	yes	rules: forge.comparison	forge/adaptor:Settings
 forge	comparison.TREE_PAGE	1000	constant	no	move: operating limit #7619	forge/comparison:TREE_PAGE
-forge	comparison.max_boundary	64	service	file	move: service policy #7619	forge/comparison:Figures
-forge	comparison.max_bytes	67108864	service	file	move: service policy #7619	forge/comparison:Figures
-forge	comparison.max_page_bytes	8388608	service	file	move: service policy #7619	forge/comparison:Figures
-forge	comparison.max_pages	1000	service	file	move: service policy #7619	forge/comparison:Figures
-forge	decided	type default	service	file	move: service policy #7619	forge/adaptor:Settings
+forge	comparison.max_boundary	64	service	yes	rules: forge.comparison.max_boundary	forge/comparison:Figures
+forge	comparison.max_bytes	67108864	service	yes	rules: forge.comparison.max_bytes	forge/comparison:Figures
+forge	comparison.max_page_bytes	8388608	service	yes	rules: forge.comparison.max_page_bytes	forge/comparison:Figures
+forge	comparison.max_pages	1000	service	yes	rules: forge.comparison.max_pages	forge/comparison:Figures
+forge	decided	type default	service	yes	rules: forge.decided	forge/adaptor:Settings
 forge	decided.console_url	none	service	file	rights: link destination	forge/adaptor/decisions:Figures
-forge	decided.most_quoted	20000	service	file	move: service policy #7619	forge/adaptor/decisions:Figures
-forge	decided.quoted	4000	service	file	move: service policy #7619	forge/adaptor/decisions:Figures
-forge	decided.retry_s	30	service	file	move: service policy #7619	forge/adaptor/decisions:Figures
-forge	decided.short	400	service	file	move: service policy #7619	forge/adaptor/decisions:Figures
-forge	events	required	service	no	move: service policy #7619	forge/adaptor:Settings
-forge	find	type default	service	file	move: service policy #7619	forge/adaptor:Settings
-forge	find.answer_bytes	256 << 10	service	file	move: service policy #7619	forge/adaptor/find/figures:Figures
-forge	find.answer_wait_s	30	service	file	move: service policy #7619	forge/adaptor/find/figures:Figures
-forge	find.comment_tries	3	service	file	move: service policy #7619	forge/adaptor/find/figures:Figures
+forge	decided.most_quoted	20000	service	yes	rules: forge.decided.most_quoted	forge/adaptor/decisions:Figures
+forge	decided.quoted	4000	service	yes	rules: forge.decided.quoted	forge/adaptor/decisions:Figures
+forge	decided.retry_s	30	service	yes	rules: forge.decided.retry_s	forge/adaptor/decisions:Figures
+forge	decided.short	400	service	yes	rules: forge.decided.short	forge/adaptor/decisions:Figures
+forge	events	required	service	yes	rules: forge.events	forge/adaptor:Settings
+forge	find	type default	service	yes	rules: forge.find	forge/adaptor:Settings
+forge	find.answer_bytes	256 << 10	service	yes	rules: forge.find.answer_bytes	forge/adaptor/find/figures:Figures
+forge	find.answer_wait_s	30	service	yes	rules: forge.find.answer_wait_s	forge/adaptor/find/figures:Figures
+forge	find.comment_tries	3	service	yes	rules: forge.find.comment_tries	forge/adaptor/find/figures:Figures
 forge	find.dir	none	service	file	rights: local account or filesystem access	forge/adaptor/find/figures:Figures
-forge	find.every_s	21600	service	file	move: service policy #7619	forge/adaptor/find/figures:Figures
-forge	find.hit_chars	1000	service	file	move: service policy #7619	forge/adaptor/find/figures:Figures
-forge	find.hits	5	service	file	move: service policy #7619	forge/adaptor/find/figures:Figures
-forge	find.pace_ms	1000	service	file	move: service policy #7619	forge/adaptor/find/figures:Figures
-forge	find.retry_s	60	service	file	move: service policy #7619	forge/adaptor/find/figures:Figures
-forge	find.rows	20	service	file	move: service policy #7619	forge/adaptor/find/figures:Figures
-forge	find.side_chars	200	service	file	move: service policy #7619	forge/adaptor/find/figures:Figures
-forge	find.skew_s	3600	service	file	move: service policy #7619	forge/adaptor/find/figures:Figures
-forge	find.slow_ms	500	service	file	move: service policy #7619	forge/adaptor/find/figures:Figures
-forge	find.visibility_looks	3	service	file	move: service policy #7619	forge/adaptor/find/figures:Figures
-forge	find.visibility_s	60	service	file	move: service policy #7619	forge/adaptor/find/figures:Figures
+forge	find.every_s	21600	service	yes	rules: forge.find.every_s	forge/adaptor/find/figures:Figures
+forge	find.hit_chars	1000	service	yes	rules: forge.find.hit_chars	forge/adaptor/find/figures:Figures
+forge	find.hits	5	service	yes	rules: forge.find.hits	forge/adaptor/find/figures:Figures
+forge	find.pace_ms	1000	service	yes	rules: forge.find.pace_ms	forge/adaptor/find/figures:Figures
+forge	find.retry_s	60	service	yes	rules: forge.find.retry_s	forge/adaptor/find/figures:Figures
+forge	find.rows	20	service	yes	rules: forge.find.rows	forge/adaptor/find/figures:Figures
+forge	find.side_chars	200	service	yes	rules: forge.find.side_chars	forge/adaptor/find/figures:Figures
+forge	find.skew_s	3600	service	yes	rules: forge.find.skew_s	forge/adaptor/find/figures:Figures
+forge	find.slow_ms	500	service	yes	rules: forge.find.slow_ms	forge/adaptor/find/figures:Figures
+forge	find.visibility_looks	3	service	yes	rules: forge.find.visibility_looks	forge/adaptor/find/figures:Figures
+forge	find.visibility_s	60	service	yes	rules: forge.find.visibility_s	forge/adaptor/find/figures:Figures
 forge	github.gate	required	service	file	rights: repositories served by the adaptor	forge/adaptor/followed:Github
 forge	github.gate.*.bar	none	service	file	receiver: independent push verification	forge/receiver/train/scope:Gate
 forge	github.gate.*.followed	false	service	file	receiver: independent push verification	forge/receiver/train/scope:Gate
@@ -1043,29 +1043,29 @@ forge	http.MAX_PAGES	1000	constant	no	move: operating limit #7619	forge/http:MAX
 forge	http.timeout_s	30	service	file	move: service policy #7619	forge/adaptor:HttpFigures
 forge	http/transport.TIMEOUT	Duration::from_secs(TIMEOUT_S as u64)	constant	no	move: operating limit #7619	forge/http/transport:TIMEOUT
 forge	hub	required	service	no	hub: bootstrap address and credential	forge/adaptor:Settings
-forge	landed	type default	service	file	move: service policy #7619	forge/adaptor:Settings
-forge	landed.retry_s	30	service	file	move: service policy #7619	forge/adaptor/landings:Figures
-forge	landed.shown	5	service	file	move: service policy #7619	forge/adaptor/landings:Figures
+forge	landed	type default	service	yes	rules: forge.landed	forge/adaptor:Settings
+forge	landed.retry_s	30	service	yes	rules: forge.landed.retry_s	forge/adaptor/landings:Figures
+forge	landed.shown	5	service	yes	rules: forge.landed.shown	forge/adaptor/landings:Figures
 forge	landing_settings	none	service	no	rights: trusted code or destination	forge/adaptor:Settings
 forge	lib.MAX_JSON	8 << 20	constant	no	rights: input or resource ceiling	forge/lib:MAX_JSON
 forge	lib.MAX_LIST	64 << 20	constant	no	rights: input or resource ceiling	forge/lib:MAX_LIST
 forge	lib.PAGE_LIMIT	50	constant	no	move: operating limit #7619	forge/lib:PAGE_LIMIT
 forge	main_branch	required	service	no	rights: trusted code or destination	forge/adaptor:Settings
-forge	override	type default	service	file	move: service policy #7619	forge/adaptor:Settings
-forge	override	type default	service	file	move: service policy #7619	forge/way#Figures#for_command:Table
-forge	override.answer_wait_s	300	service	file	move: service policy #7619	forge/way:Figures
+forge	override	type default	service	yes	rules: forge.overrides	forge/adaptor:Settings
+forge	override	type default	service	yes	rules: forge.overrides	forge/way#Figures#for_command:Table
+forge	override.answer_wait_s	300	service	yes	rules: forge.overrides.answer_wait_s	forge/way:Figures
 forge	owner	required	service	no	rights: trusted code or destination	forge/adaptor:Settings
-forge	read	type default	service	file	move: service policy #7619	forge/adaptor:Settings
-forge	read.every_s	300	service	file	move: service policy #7619	forge/adaptor/pulls:Figures
-forge	read.retry_s	30	service	file	move: service policy #7619	forge/adaptor/pulls:Figures
+forge	read	type default	service	yes	rules: forge.read	forge/adaptor:Settings
+forge	read.every_s	300	service	yes	rules: forge.read.every_s	forge/adaptor/pulls:Figures
+forge	read.retry_s	30	service	yes	rules: forge.read.retry_s	forge/adaptor/pulls:Figures
 forge	ready	empty	service	file	rights: writer authorization scope	forge/adaptor:Settings
 forge	ready.*.repo	required	service	file	rights: writer authorization scope	forge/adaptor/ready/rows:Row
 forge	ready.*.scope	empty	service	file	rights: writer authorization scope	forge/adaptor/ready/rows:Row
 forge	ready.*.scope.*.label	none	service	file	rights: writer authorization scope	forge/adaptor/ready/rows:Scope
 forge	ready.*.scope.*.paths	required	service	file	rights: writer authorization scope	forge/adaptor/ready/rows:Scope
 forge	ready.*.writer_id	required	service	file	rights: writer authorization scope	forge/adaptor/ready/rows:Row
-forge	receipt	type default	service	file	move: service policy #7619	forge/adaptor:Settings
-forge	receipt.retry_s	30	service	file	move: service policy #7619	forge/adaptor/receipts:Figures
+forge	receipt	type default	service	yes	rules: forge.receipt	forge/adaptor:Settings
+forge	receipt.retry_s	30	service	yes	rules: forge.receipt.retry_s	forge/adaptor/receipts:Figures
 forge	receiver.answer_wait	2s	service	file	receiver: independent push verification	forge/receiver:Config
 forge	receiver.check_limit	10s	service	file	receiver: independent push verification	forge/receiver:Config
 forge	receiver.database	required	service	file	receiver: independent push verification	forge/receiver:Config
@@ -1086,33 +1086,33 @@ forge	receiver.repositories	required	service	file	receiver: independent push ver
 forge	receiver.schema	[305]	service	file	receiver: independent push verification	forge/receiver:Config
 forge	receiver.source_wait	2s	service	file	receiver: independent push verification	forge/receiver:Config
 forge	receiver.unit_train_repositories	empty	service	file	receiver: independent push verification	forge/receiver:Config
-forge	refused	type default	service	file	move: service policy #7619	forge/adaptor:Settings
-forge	refused.quoted	300	service	file	move: service policy #7619	forge/adaptor/ready/refusals:Figures
-forge	refused.shown	5	service	file	move: service policy #7619	forge/adaptor/ready/refusals:Figures
-forge	refused.unproved_s	300	service	file	move: service policy #7619	forge/adaptor/ready/refusals:Figures
+forge	refused	type default	service	yes	rules: forge.refused	forge/adaptor:Settings
+forge	refused.quoted	300	service	yes	rules: forge.refused.quoted	forge/adaptor/ready/refusals:Figures
+forge	refused.shown	5	service	yes	rules: forge.refused.shown	forge/adaptor/ready/refusals:Figures
+forge	refused.unproved_s	300	service	yes	rules: forge.refused.unproved_s	forge/adaptor/ready/refusals:Figures
 forge	repositories	required	service	no	rights: trusted code or destination	forge/adaptor:Settings
 forge	review_bot	required	service	no	rights: trusted code or destination	forge/adaptor:Settings
-forge	risk	type default	service	file	move: service policy #7619	forge/adaptor:Settings
-forge	risk.asks	64	service	file	move: service policy #7619	forge/adaptor/risk/figures:Figures
-forge	risk.hub_retry_s	1	service	file	move: service policy #7619	forge/adaptor/risk/figures:Figures
-forge	risk.kept_retry_s	30	service	file	move: service policy #7619	forge/adaptor/risk/figures:Figures
-forge	risk.references	64	service	file	move: service policy #7619	forge/adaptor/risk/figures:Figures
-forge	risk.result_bytes	1097728	service	file	move: service policy #7619	forge/adaptor/risk/figures:Figures
-forge	risk.retry_s	30	service	file	move: service policy #7619	forge/adaptor/risk/figures:Figures
+forge	risk	type default	service	yes	rules: forge.risk	forge/adaptor:Settings
+forge	risk.asks	64	service	yes	rules: forge.risk.asks	forge/adaptor/risk/figures:Figures
+forge	risk.hub_retry_s	1	service	yes	rules: forge.risk.hub_retry_s	forge/adaptor/risk/figures:Figures
+forge	risk.kept_retry_s	30	service	yes	rules: forge.risk.kept_retry_s	forge/adaptor/risk/figures:Figures
+forge	risk.references	64	service	yes	rules: forge.risk.references	forge/adaptor/risk/figures:Figures
+forge	risk.result_bytes	1097728	service	yes	rules: forge.risk.result_bytes	forge/adaptor/risk/figures:Figures
+forge	risk.retry_s	30	service	yes	rules: forge.risk.retry_s	forge/adaptor/risk/figures:Figures
 forge	secret_file	required	service	no	keys: login or signing material	forge/adaptor:Settings
-forge	standby	type default	service	file	move: service policy #7619	forge/adaptor:Settings
-forge	standby.drain_s	10	service	file	move: service policy #7619	forge/adaptor/standby:Figures
-forge	standby.look_again_ms	200	service	file	move: service policy #7619	forge/adaptor/standby:Figures
-forge	standby.return_after_s	1	service	file	move: service policy #7619	forge/adaptor/standby:Figures
-forge	tier	type default	service	file	move: service policy #7619	forge/adaptor:Settings
-forge	tier.retry_s	30	service	file	move: service policy #7619	forge/adaptor/tiers:Figures
+forge	standby	type default	service	yes	rules: forge.standby	forge/adaptor:Settings
+forge	standby.drain_s	10	service	yes	rules: forge.standby.drain_s	forge/adaptor/standby:Figures
+forge	standby.look_again_ms	200	service	yes	rules: forge.standby.look_again_ms	forge/adaptor/standby:Figures
+forge	standby.return_after_s	1	service	yes	rules: forge.standby.return_after_s	forge/adaptor/standby:Figures
+forge	tier	type default	service	yes	rules: forge.tier	forge/adaptor:Settings
+forge	tier.retry_s	30	service	yes	rules: forge.tier.retry_s	forge/adaptor/tiers:Figures
 forge	token_file	required	service	no	keys: login or signing material	forge/adaptor:Settings
 forge	url	required	service	no	rights: trusted code or destination	forge/adaptor:Settings
-forge	write	type default	service	file	move: service policy #7619	forge/adaptor:Settings
-forge	write.limit_s	300	service	file	move: service policy #7619	forge/adaptor/write:Figures
-forge	write.retry_s	5	service	file	move: service policy #7619	forge/adaptor/write:Figures
-forge	write.settle_s	120	service	file	move: service policy #7619	forge/adaptor/write:Figures
-forge	write.skew_s	600	service	file	move: service policy #7619	forge/adaptor/write:Figures
+forge	write	type default	service	yes	rules: forge.write	forge/adaptor:Settings
+forge	write.limit_s	300	service	yes	rules: forge.write.limit_s	forge/adaptor/write:Figures
+forge	write.retry_s	5	service	yes	rules: forge.write.retry_s	forge/adaptor/write:Figures
+forge	write.settle_s	120	service	yes	rules: forge.write.settle_s	forge/adaptor/write:Figures
+forge	write.skew_s	600	service	yes	rules: forge.write.skew_s	forge/adaptor/write:Figures
 install	client.COMMAND_SECONDS_LEAST	10	constant	no	rights: input or resource ceiling	install/client:COMMAND_SECONDS_LEAST
 install	client.build_home	type default	service	no	rights: administrator provisioning	install/client:Settings
 install	client.build_home.read_seconds	30	service	no	move: installation limits #7620	install/client/build_home:BuildHome
