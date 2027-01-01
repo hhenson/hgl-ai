@@ -269,8 +269,8 @@ and a hold on all seats leaves it out unless the hold names it, as with the cont
    account of a family that wrote none of it, with room in its limit. A review takes no
    place of N, so none waits for N.
 4. **A worker is bound.** Its choice is a binding, with a number. Every turn of the
-   worker continues the binding's session, in the task's tree. Nothing is set up again
-   from turn to turn. A debugger and a test writer are bound at the task's first ask for
+   worker continues the binding's session, in the tree that **tree** gives for the turn.
+   Nothing is set up again from turn to turn. A debugger and a test writer are bound at the task's first ask for
    one and stay bound until the task is over, so a second debug of a task has the
    context of the first. A later ask that names a build on another host binds the worker
    again, there.
@@ -315,8 +315,9 @@ and a hold on all seats leaves it out unless the hold names it, as with the cont
     which task.
 
 Where a task's workers are on different hosts, each host holds a place of the task under
-the same name. That is the rule of one tree for a task on a host, which stands
-([tree](3-contracts.md#tree)).
+the same name. The rule of one tree for a task on a host stands for the primary tree,
+where the task is worked and built. The trees beside it, a reader's among them, are no
+exception to it ([tree](3-contracts.md#tree)).
 
 ### An account is a login
 

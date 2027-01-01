@@ -333,9 +333,10 @@ the owner any that should be the owner's.
 12. **The designer is a control role of its own,** with its own seat and its own layer
     (decisions 5 and 12). It states no sign-off, which is the architect's. **The
     operator is not a seat:** it is the owner's local session, as page 2 has had it.
-13. **A reviewer writes nothing in the task's tree.** "Take turns" is read as one turn at
-    a time in the tree, and **cap** keeps a reviewer's run from writing there. Its own
-    test code goes in the task's test tree.
+13. **A reviewer writes nothing in the tree that it reads,** the task's or its own. **cap**
+    keeps its run from writing there. "Take turns" is read as one turn of a task at a time
+    on a host, whichever tree each turn has (hgl-ai#8157). A reviewer's own test code goes
+    in the task's test tree.
 14. **A gate's merge keeps a tree apart,** `<repo>#N-gate`, on the host where the task is
     worked. Decision 7 is on the reviewer's checkout. A gate's merge is a commit
     that the task's tree never stands at. The tree is the task's and is cleared with it.

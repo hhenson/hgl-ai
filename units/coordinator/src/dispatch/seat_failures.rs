@@ -51,6 +51,10 @@ impl Handling<'_> {
             return Ok(());
         }
         series.through = Some(at);
+        if failed && self.superseded(hub, b).await? {
+            crate::evidence::save(hub, &key, revision, json!(series)).await?;
+            return Ok(());
+        }
         if failed {
             let since = series
                 .since
@@ -94,6 +98,20 @@ impl Handling<'_> {
             flush(hub, &key, &mut series, Some(revision)).await?;
         }
         Ok(())
+    }
+
+    /// Whether this turn is a reviewer's for a head that is no longer under review.
+    async fn superseded(&self, hub: &dyn Hub, b: &Value) -> Result<bool> {
+        if !routing::failed::prep_failed(b) || b["seat"]["kind"] != "worker" {
+            return Ok(false);
+        }
+        let worker: Worker = serde_json::from_value(b["seat"].clone())?;
+        if !crate::worker::review(&worker.role) {
+            return Ok(false);
+        }
+        let reads = self.tuning.get().history_reads;
+        let (journal, _) = Journal::load(hub, &self.reading, &worker.task, None, reads).await?;
+        journal.row.superseded_checkout(hub, b, &worker).await
     }
 }
 

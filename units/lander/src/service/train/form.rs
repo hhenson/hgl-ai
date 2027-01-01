@@ -682,6 +682,7 @@ impl Lander {
             train.isolating = None;
             train.refused = None;
             train.alarm = None;
+            train.held = None;
             if let Some(batch) = train.live {
                 self.check_train_enabled(&lane.repo, batch)?;
             }

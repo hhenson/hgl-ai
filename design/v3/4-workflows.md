@@ -223,9 +223,10 @@ sequenceDiagram
   it, and names the conflicted files in the prompt. A failed run undoes a merge that
   nobody worked on, and a merge does not overwrite an ignored local file. Controlled by
   `[roles] merge_main` in the host file, default `true`, read at each use.
-- A worker's turn continues its session, in the task's tree. The turn request carries the
-  binding: the account, the model and the session. A new session starts with the context
-  layers in their order: the core, the project's, the role's, and then the task
+- A worker's turn continues its session, in the tree that **tree** gives for the turn: the
+  task's, or one apart, such as a reader's. The turn request carries the binding:
+  the account, the model and the session. A new session starts with the context layers in
+  their order: the core, the project's, the role's, and then the task
   ([page 2](2-architecture.md#context-in-layers)). The task's text comes with the turn
   request: the issue with its thread, the findings of its reviews and the handoff
   record. The bridge takes them from documents, which do not expire as notes do.
@@ -378,7 +379,8 @@ sequenceDiagram
   worked, **tree** gives the reviewer a tree of its own at that head, also when the
   implementor's tree is ahead of it (hgl-ai#8146). The implementor's tree is neither moved
   nor claimed. On a host where the task is not worked, the first reader takes the task's
-  tree, put at that head. So the reviewer sees no edit that is not committed. Its run
+  tree, put at that head, if nobody has it. Where a build or another reader does, it gets
+  a tree of its own there too. So the reviewer sees no edit that is not committed. Its run
   writes nothing in the tree that it reads. Its own tree has no build output, is kept for
   its next rounds and goes with the task's place ([tree](3-contracts.md#tree)).
 - The two turns still do not overlap: while a reviewer's turn runs, the bridge starts no
@@ -705,10 +707,11 @@ sequenceDiagram
   then takes its seats and reports their turns as failed (restart), and the coordinator
   decides.
 - The builder does the same with its builds. On Linux and macOS the tester's standby takes
-  work once all that the old tester still has are runs past their preparation, if the two
-  can work side by side. Otherwise, and always on Windows, it waits until the old tester
-  has ended, so for that time the host starts no test. The [tester](3-contracts.md#tester)
-  card has the exceptions.
+  over the work once all that the old tester still has are runs past their preparation, if
+  the two can work side by side. It starts tests beside those runs only with a memory pool
+  and a free place. Without a pool it starts none until they have ended. Otherwise,
+  and always on Windows, it waits until the old tester has ended, so for that time the
+  host starts no test. The [tester](3-contracts.md#tester) card has the exceptions.
 
 ## 7. Restart and recovery
 
