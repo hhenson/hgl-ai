@@ -692,6 +692,98 @@ async fn speed_filters_by_repo_unit_platform_and_limit_and_renders_table() {
     assert_eq!(speed("--repo=-demo").await.value, json!({}));
 }
 
+/// hgl-ai#8243: the builds of the task and of its pull request, with their test runs.
+#[tokio::test]
+async fn a_change_tells_what_its_builds_and_runs_waited_compiled_and_ran() {
+    let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+    hub.rights(&crate::rights(false));
+    let (builder, op) = (hub.connect("builder"), hub.connect("operator"));
+    let tester = hub.connect("tester");
+    let id = |n: usize| format!("20261218-16000{n}-7a6b5c");
+    let row = |n: usize, purpose: &str, about: Value| {
+        json!({
+            "v": 1, "id": id(n), "repo": "demo", "unit": "kit", "purpose": purpose,
+            "host": "host-a", "platform": "linux", "arch": "x86_64", "executor": "local",
+            "status": "pass", "started_at": "20261218T160010Z",
+            "ended_at": "20261218T160100Z", "wall_ms": 30_000, "log_dir": "", "steps": [],
+            "asked": {"request": {"env": {"about": about}}}
+        })
+    };
+    let mut ready = row(0, "ready", json!({"repo": "demo", "issue": 7}));
+    ready["issue"] = 7.into();
+    ready["slot"] = "cold".into();
+    ready["steps"] = json!([
+        {"name": "fmt", "status": "pass", "wall_ms": 1000, "start_offset_ms": 0},
+        {"name": "compile", "status": "pass", "wall_ms": 20_000, "cpu_ms": 90_000,
+            "start_offset_ms": 1000, "admission_wait_ms": 300, "cache": "miss"}
+    ]);
+    let mut gate = row(1, "gate", json!({"repo": "demo", "issue": 7, "pr": 9}));
+    gate["issue"] = 9.into();
+    gate["slot"] = "warm".into();
+    gate["reused"] = json!({"from": id(0), "host": "host-a", "how": "pass"});
+    gate["steps"] = ready["steps"].clone();
+    let mut other = row(2, "ready", json!({"repo": "demo", "issue": 8}));
+    other["issue"] = 8.into();
+    for build in [&ready, &gate, &other] {
+        let name = format!("{PREFIX}{}", build["id"].as_str().unwrap());
+        builder.doc_create(&name, build.clone()).await.unwrap();
+    }
+    for (n, build, purpose) in [(3, 0, "ready"), (4, 0, "nightly"), (5, 2, "ready")] {
+        let mut run = row(n, purpose, json!({}));
+        run["build"] = id(build).into();
+        run["steps"] = json!([{"name": "unit", "status": "pass", "wall_ms": 7000,
+            "cpu_ms": 6000, "start_offset_ms": 0}]);
+        let name = format!("doc.tester.run.{}", id(n));
+        tester.doc_create(&name, run).await.unwrap();
+    }
+    let change = async |of: &str| client(&op, "change", &[of.to_owned()], None).await.unwrap();
+
+    let done = change("demo#7").await;
+    let builds = &done.value["builds"];
+    assert_eq!(builds.as_array().unwrap().len(), 2);
+    let first = &builds[0];
+    assert_eq!(first["tree"], "cold");
+    assert_eq!(first["total_ms"], 60_000);
+    assert_eq!(first["waited_ms"], 39_000);
+    assert_eq!(first["compiled_ms"], 20_000);
+    assert_eq!(first["ran_ms"], 1000);
+    assert_eq!(
+        first["steps"][1],
+        json!({"name": "compile", "status": "pass", "did": "compiled", "wall_ms": 20_000,
+            "cpu_ms": 90_000, "waited_ms": 300})
+    );
+    assert_eq!(first["runs"].as_array().unwrap().len(), 1);
+    assert_eq!(first["runs"][0]["id"], id(3));
+    assert_eq!(first["runs"][0]["ran_ms"], 7000);
+    // It did no work of its own, and the tree was the other build's.
+    let second = &builds[1];
+    assert_eq!(second["reused"], id(0));
+    assert_eq!(second["steps"], json!([]));
+    assert_eq!(second["waited_ms"], second["total_ms"]);
+    assert!(second.get("tree").is_none());
+    assert_eq!(
+        done.value["sum"],
+        json!({"total_ms": 176_000, "waited_ms": 148_000, "compiled_ms": 20_000,
+            "ran_ms": 8000})
+    );
+    assert!(done.text.starts_with(
+        "demo#7: builds 2, test runs 1; in sum waited 2m28s, compiled 20s, ran 8.0s\n"
+    ));
+    assert!(done.text.contains("build ready kit"), "{}", done.text);
+    assert!(done.text.contains("test ready kit"), "{}", done.text);
+
+    // The pull request is the same change.
+    assert_eq!(change("demo#9").await.value["builds"], *builds);
+    assert_eq!(change("demo#70").await.text, "no builds of demo#70\n");
+
+    // `speed` splits its builds the same way, and a reused one is none of them.
+    let speed = client(&op, "speed", &["--limit=9".to_owned()], None).await;
+    let group = &speed.unwrap().value["demo/kit/linux-x86_64"];
+    assert_eq!(group["count"], 2);
+    let compiled = json!({"count": 2, "median_ms": 10_000.0, "p90_ms": 20_000});
+    assert_eq!(group["compiled"], compiled);
+}
+
 /// hgl-ai#5451
 #[tokio::test]
 async fn speed_refuses_a_bad_filter_as_usage() {

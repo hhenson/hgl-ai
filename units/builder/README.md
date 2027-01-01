@@ -49,7 +49,7 @@ first-parent commits per seed lookup page (1–65535, default 1024).
 ## Commands
 
 The build group accepts `run --request FILE`, `again ID`, `status ID`,
-`left [HOST]`, `list [UNIT]`, `log ID`, `speed`, `resources [HOST]`, `shell ID`, `recipe FILE`, `recipe activate UNIT [--repo REPO] [--host HOST]`
+`left [HOST]`, `list [UNIT]`, `log ID`, `speed`, `change REPO#N`, `resources [HOST]`, `shell ID`, `recipe FILE`, `recipe activate UNIT [--repo REPO] [--host HOST]`
 and `override WAY ITEM [STEP] --reason REASON`. The operator sends both
 override and recipe activation requests under the operator identity.
 `override fresh ID` builds again and replaces the result of `ID`. Other requests
@@ -80,11 +80,24 @@ for before an artifact counts as not taken.
 passed builds that were neither reused, replaced nor run with `without`, taking the N
 newest by the time in the ID when `--limit` is given; a bad value, a repeated flag or
 unit, or an unknown option is a usage error. Without `--json`, `speed` prints a table of
-group (`repo/unit/platform-arch`), count, p50, p90, max duration and hosts, and
+group (`repo/unit/platform-arch`), count, p50, p90, max duration, what the builds waited,
+compiled and ran (p50/p90 each) and hosts, and
 `resources [HOST]` shows each host's slots, slots in use, waiting builds (also the landed
 artifacts claimed for it that it has not taken yet), CPUs per
 step, one-minute load, memory pool, rules revision and status. `--json` includes
 the full figures and refusal details.
+`change REPO#N` reports each build of a task or its pull request, and each test run of
+those builds but the nightly ones: total, waited, compiled and ran, a `cold` or `warm` tree,
+and of each step the wall and processor time and the wait at the step pool (#8243).
+`speed` and `change` read the records alone and split the time from the ask to the end:
+- *compiled*: a step runs whose Cargo artifacts were not all fresh or that called the C++
+  compiler through the cache. A step that also tests counts here whole.
+- *ran*: only other steps run. Steps side by side count once.
+- *waited*: no step runs. That is the queue, and also the checkout, the fetch of artifacts
+  and the clean-up, which the record does not tell apart. Stamps have whole seconds.
+
+A figure that a record does not give is left out (`-`). A reused result only waited. A gate
+of several pull requests is found under the one that it names. A run has no tree state.
 `status BUILD` prints a human-readable summary of the build (identity, commits, step
 outcomes and any `way_out` command hint) without `--json`, and the full build record
 (including `way_out` and any artifact `files`) with `--json`.

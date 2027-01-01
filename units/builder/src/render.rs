@@ -426,12 +426,15 @@ fn render_at(s: &Summary, width: usize, shown: usize) -> String {
     o
 }
 
-const SPEED_COLUMNS: [(&str, bool); 6] = [
+const SPEED_COLUMNS: [(&str, bool); 9] = [
     ("GROUP", false),
     ("COUNT", true),
     ("P50", true),
     ("P90", true),
     ("MAX", true),
+    ("WAITED P50/P90", true),
+    ("COMPILED P50/P90", true),
+    ("RAN P50/P90", true),
     ("HOSTS", false),
 ];
 
@@ -457,6 +460,8 @@ pub struct SpeedRow {
     pub median_ms: Option<f64>,
     pub p90_ms: Option<u64>,
     pub max_ms: Option<u64>,
+    /// The median and the 90th percentile of what the builds waited, compiled and ran.
+    pub parts: [Option<(f64, u64)>; 3],
     pub hosts: BTreeSet<String>,
 }
 
@@ -465,7 +470,7 @@ pub fn speed(rows: &[SpeedRow]) -> String {
     if rows.is_empty() {
         return "no matching passed builds\n".into();
     }
-    let cells: Vec<[String; 6]> = rows
+    let cells: Vec<[String; 9]> = rows
         .iter()
         .map(|row| {
             let p50 = row
@@ -482,10 +487,104 @@ pub fn speed(rows: &[SpeedRow]) -> String {
             };
             let group = row.group.clone();
             let count = row.count.to_string();
-            [group, count, p50, p90, max, hosts]
+            let [waited, compiled, ran] = row.parts.map(|part| {
+                part.map_or_else(
+                    || "-".into(),
+                    |(p50, p90)| format!("{}/{}", ms(p50.round() as u64), ms(p90)),
+                )
+            });
+            [group, count, p50, p90, max, waited, compiled, ran, hosts]
         })
         .collect();
     format_table(&SPEED_COLUMNS, &cells)
+}
+
+const CHANGE_COLUMNS: [(&str, bool); 10] = [
+    ("ID", false),
+    ("WHAT", false),
+    ("PLATFORM", false),
+    ("HOST", false),
+    ("STATUS", false),
+    ("TREE", false),
+    ("TOTAL", true),
+    ("WAITED", true),
+    ("COMPILED", true),
+    ("RAN", true),
+];
+
+const CHANGE_STEP_COLUMNS: [(&str, bool); 7] = [
+    ("OF", false),
+    ("STEP", false),
+    ("STATUS", false),
+    ("WALL", true),
+    ("CPU", true),
+    ("WAITED", true),
+    ("DID", false),
+];
+
+/// The text of `hgl-ai build change`: a line for each build and, below it, each run of its
+/// tests, and then a line for each step that they executed.
+pub fn change(report: &Value) -> String {
+    let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
+    let word = |v: &Value| v.as_str().map_or_else(|| "-".into(), |s| clean(s, 80));
+    let time = |v: &Value| v.as_u64().map_or_else(|| "-".into(), ms);
+    let builds = list(&report["builds"]);
+    let change = format!("{}#{}", word(&report["repo"]), report["change"]);
+    if builds.is_empty() {
+        return format!("no builds of {change}\n");
+    }
+    let (mut rows, mut steps, mut runs) = (Vec::new(), Vec::new(), 0);
+    for build in &builds {
+        let of = list(&build["runs"]);
+        runs += of.len();
+        for (row, kind) in std::iter::once((build, "build")).chain(of.iter().map(|r| (r, "test"))) {
+            let platform = match row["arch"].as_str() {
+                Some(_) => format!("{}-{}", word(&row["platform"]), word(&row["arch"])),
+                None => word(&row["platform"]),
+            };
+            let status = match row["reused"].as_str() {
+                Some(_) => format!("{} of {}", word(&row["status"]), word(&row["reused"])),
+                None => word(&row["status"]),
+            };
+            rows.push([
+                word(&row["id"]),
+                format!("{kind} {} {}", word(&row["purpose"]), word(&row["unit"])),
+                platform,
+                word(&row["host"]),
+                status,
+                word(&row["tree"]),
+                time(&row["total_ms"]),
+                time(&row["waited_ms"]),
+                time(&row["compiled_ms"]),
+                time(&row["ran_ms"]),
+            ]);
+            steps.extend(list(&row["steps"]).iter().map(|step| {
+                [
+                    word(&row["id"]),
+                    word(&step["name"]),
+                    word(&step["status"]),
+                    time(&step["wall_ms"]),
+                    time(&step["cpu_ms"]),
+                    time(&step["waited_ms"]),
+                    word(&step["did"]),
+                ]
+            }));
+        }
+    }
+    let sum = &report["sum"];
+    let mut out = format!(
+        "{change}: builds {}, test runs {runs}; in sum waited {}, compiled {}, ran {}\n\n",
+        builds.len(),
+        time(&sum["waited_ms"]),
+        time(&sum["compiled_ms"]),
+        time(&sum["ran_ms"]),
+    );
+    out += &format_table(&CHANGE_COLUMNS, &rows);
+    if !steps.is_empty() {
+        out.push('\n');
+        out += &format_table(&CHANGE_STEP_COLUMNS, &steps);
+    }
+    out
 }
 
 /// Concise human-readable table for `hgl-ai builder resources [HOST]`.
@@ -1613,6 +1712,11 @@ mod tests {
                 median_ms: Some(5500.0),
                 p90_ms: Some(9000),
                 max_ms: Some(10_000),
+                parts: [
+                    Some((500.0, 1000)),
+                    Some((4000.0, 7000)),
+                    Some((0.0, 20_000)),
+                ],
                 hosts: BTreeSet::from(["host-a".into(), "host-b".into()]),
             },
             super::SpeedRow {
@@ -1621,13 +1725,14 @@ mod tests {
                 median_ms: Some(125_000.0),
                 p90_ms: Some(125_000),
                 max_ms: Some(125_000),
+                parts: [None; 3],
                 hosts: BTreeSet::new(),
             },
         ];
         let want = "\
-GROUP                      COUNT    P50    P90    MAX  HOSTS
-demo/builder/linux-x86_64     10   5.5s   9.0s    10s  host-a, host-b
-demo/tester/macos-aarch64      1  2m05s  2m05s  2m05s  -
+GROUP                      COUNT    P50    P90    MAX  WAITED P50/P90  COMPILED P50/P90  RAN P50/P90  HOSTS
+demo/builder/linux-x86_64     10   5.5s   9.0s    10s       0.5s/1.0s         4.0s/7.0s     0.0s/20s  host-a, host-b
+demo/tester/macos-aarch64      1  2m05s  2m05s  2m05s               -                 -            -  -
 ";
         assert_eq!(super::speed(&rows), want);
     }
