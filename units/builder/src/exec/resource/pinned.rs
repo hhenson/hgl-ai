@@ -119,7 +119,8 @@ impl Producer<'_> {
             .exec
             .unit_launcher()
             .context("missing resource launcher")?;
-        // Each invocation searches for configuration from a fresh neutral cwd.
+        // Each invocation searches for configuration from a fresh neutral cwd. Only the
+        // answer of `locate-project` is read.
         let invoke = |action: &str, args: &[&str]| -> Result<String> {
             let run = base.join(action);
             fs::create_dir_all(run.join("home"))?;
@@ -138,7 +139,12 @@ impl Producer<'_> {
                 .with_address_limit(false)
                 .with_time(crate::config::parse_duration(recipe::DEFAULT_TIME).unwrap());
             let launch = launcher.start("fetch", &[&run, &cargo], &reads)?;
-            let (result, answer) = launch.run_query(&cmd, spec, log, self.cancel);
+            let (result, answer) = if action == "locate-project" {
+                launch.run_query(&cmd, spec, log, self.cancel)
+            } else {
+                let result = launch.run_piped(&cmd, spec, log, self.cancel);
+                (result, String::new())
+            };
             ensure!(
                 result.exit == Some(0)
                     && result.error.is_none()

@@ -163,6 +163,17 @@ fn a_commands_data_is_its_stdout_alone() {
     assert_eq!((run.exit, run.error), (Some(0), None));
     assert_eq!(answer, "out\n");
     assert!(read(&log).ends_with("err\nout\n"));
+
+    // The log keeps a bounded part of the stderr, and the rest holds up nothing.
+    let mut long = Command::new("/bin/sh");
+    long.args([
+        "-c",
+        &format!("echo out; head -c {} /dev/zero >&2", PIPED_LOG_BYTES + 5),
+    ]);
+    let run = launch().run_split(&long, spec(), &data, &log, &cancel);
+    assert_eq!((run.exit, run.error), (Some(0), None));
+    assert_eq!(read(&data), "out\n");
+    assert_eq!(std::fs::metadata(&log).unwrap().len(), PIPED_LOG_BYTES);
 }
 
 /// hgl-ai#3134

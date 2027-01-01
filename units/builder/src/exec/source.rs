@@ -694,6 +694,11 @@ pub(crate) fn download_log(name: &str) -> String {
     format!("fetch-download-{name}.log")
 }
 
+/// The log of the listing of source `name`, without the listing.
+pub(crate) fn list_log(name: &str) -> String {
+    format!("fetch-list-{name}.log")
+}
+
 /// The extraction log of source `name` in a build's log directory.
 pub(crate) fn extract_log(name: &str) -> String {
     format!("fetch-extract-{name}.log")
@@ -868,10 +873,13 @@ fn unpack(
     for d in ["home", "tree"] {
         std::fs::create_dir(ex.join(d)).map_err(|e| format!("the run directory: {e}"))?;
     }
-    let errors = ex.join("listing.stderr");
-    let r = runner(&tools.list(ex), &errors, ex, Phase::List);
-    if let Some(why) = super::fetch::failure(&r, &errors) {
-        return Err(format!("listing the archive: {why}"));
+    let log = log_dir.join(list_log(&s.name));
+    let r = runner(&tools.list(ex), &log, ex, Phase::List);
+    if let Some(why) = super::fetch::failure(&r, &log) {
+        return Err(format!(
+            "listing the archive: {why} (log {})",
+            list_log(&s.name)
+        ));
     }
     let mut text = String::new();
     open_regular(
@@ -2144,8 +2152,10 @@ mod tests {
         .unwrap_err();
         assert_eq!(
             e,
-            "source date: listing the archive: exit 2: tar: not an archive"
+            "source date: listing the archive: exit 2: tar: not an archive (log fetch-list-date.log)"
         );
+        let kept = fs::read_to_string(f.logs.join(list_log("date"))).unwrap();
+        assert_eq!(kept, "tar: not an archive\n");
     }
 
     /// Two builds stage one archive at once in the shared store: the first tree moved
@@ -2268,7 +2278,7 @@ mod tests {
     #[test]
     fn source_logs_are_fetch_logs_and_distinct() {
         for name in ["date", "catch2", "a_b-c", "date-extract"] {
-            for n in [download_log(name), extract_log(name)] {
+            for n in [download_log(name), list_log(name), extract_log(name)] {
                 assert!(super::super::fetch::is_fetch_log(&n), "{n}");
             }
         }
