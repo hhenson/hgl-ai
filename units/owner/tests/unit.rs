@@ -37,6 +37,8 @@ mod rules;
 mod search;
 #[path = "support/since.rs"]
 mod since;
+#[path = "support/start.rs"]
+mod start;
 #[path = "support/twin.rs"]
 mod twin;
 #[path = "support/ways.rs"]
@@ -1354,11 +1356,20 @@ async fn a_thread_has_its_projects() {
 
     let up = fleet.start().await;
     let revision = async |name: &str| owner.doc_get(name).await.unwrap().unwrap().revision;
+    // The unit is up before it has read them.
+    let given = |h: &MemoryHub| {
+        let mut all = h.writes().into_iter();
+        all.rfind(|w| w.name == name)
+            .is_some_and(|w| !w.value["projects"].is_null())
+    };
+    fleet.bus.until(given).await;
     let given = revision(&name).await;
     old["projects"] = json!(["another", "demo", "example-repo"]);
     assert_eq!(fleet.thread(Q).await, old);
     up.stop().await.unwrap();
     let _up = fleet.start().await;
+    // A search comes after every thread is read.
+    fleet.finds(json!({})).await;
     assert_eq!(
         (revision(&name).await, revision(other).await),
         (given, first)

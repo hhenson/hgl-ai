@@ -43,6 +43,7 @@ mod stopping;
 
 pub(crate) use ready::omit_socket;
 pub use ready::{take_socket, tell_ready};
+pub use stopping::asked;
 
 /// Deploy builds supply the full commit. Cargo tracks this input without consulting Git.
 pub const BUILD_COMMIT: Option<&str> = {
@@ -658,7 +659,7 @@ impl Running {
     /// [`stop_in_time_unless`](Self::stop_in_time_unless). It may call this once the service
     /// has ended ([`wait`](Self::wait)): the signal then stays as the program has it.
     pub async fn join(self) -> Result<()> {
-        self.join_or(stopping::asked()).await
+        self.join_or(asked()).await
     }
 
     async fn join_or(mut self, asked: impl Future<Output = ()>) -> Result<()> {

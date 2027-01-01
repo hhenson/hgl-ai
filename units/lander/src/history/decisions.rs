@@ -103,6 +103,9 @@ impl History {
         if saved.mended.is_none() {
             saved.mended = self.mended.take();
         }
+        // Both are of this same EVT.
+        saved.shared = self.shared.clone();
+        saved.stored = self.stored.clone();
         saved.health = self.health.take();
         saved.readers = std::mem::take(&mut self.readers);
         saved.replace(Vec::new());
