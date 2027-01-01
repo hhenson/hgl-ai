@@ -349,9 +349,10 @@ impl Choice {
     }
 
     /// The unit and the platform for what is `named`. Where that is nothing, it names each
-    /// build step of the platform, and the builder runs those that their `on` allows. It runs the
-    /// same ones for an implementor's `iterate` request where `steps` and `test` are absent. It
-    /// refuses an empty list, so none is sent. `file` reads a path of the repository.
+    /// build step of the platform, and the builder runs those that their `on` allows. For
+    /// the same platform and processor, and without `worktree_trigger`, it runs the same ones for
+    /// an implementor's `iterate` request where `steps` and `test` are absent. It refuses an empty
+    /// list, so none is sent. `file` reads a path of the repository.
     fn trial_of(
         &self,
         units: bool,

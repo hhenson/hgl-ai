@@ -109,8 +109,8 @@ if hgl-ai note send --kind ready --headline Sooner. --body done >no-ready 2>&1; 
     assert!(prompt.contains(&format!("run-build` is {id}")), "{prompt}");
     // Without tests it is another ask, of the build steps alone. The role names each
     // step of the platform, and the builder skips `slow` and `night` for their `on`. It would
-    // take the request without `steps` too, and run the same. An empty list it refuses, so
-    // `test` is absent.
+    // take the request without `steps` too, and run the same on the same platform and processor.
+    // An empty list it refuses, so `test` is absent.
     f.author_text("hgl-ai roles run-build >ack");
     let mut req = req;
     req["turn_id"] = json!("20261219T120000Z-host-a-impl-demo-12-1-3");
