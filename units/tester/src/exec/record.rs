@@ -97,6 +97,8 @@ pub(crate) enum ProfileCheck {
 /// when dropped.
 pub struct Held {
     lock: FileLock,
+    /// The directory, opened before the command starts: its loss needs no new file.
+    order: std::fs::File,
     dir: PathBuf,
     record: Record,
 }
@@ -161,7 +163,8 @@ impl Records {
             ));
         }
         std::fs::create_dir_all(&self.dir)?;
-        // Only a tester that starts beside this one can have the new file, for a moment. It
+        let order = std::fs::File::open(&self.dir)?;
+        // Only a tester beside this one can have the new file, for a moment. It
         // takes it for one whose command never started and removes it (`Records::dead`).
         let path = file(&self.dir, &record.nonce, "lock");
         let lock = loop {
@@ -176,6 +179,7 @@ impl Records {
         }
         Ok(Held {
             lock,
+            order,
             dir: self.dir.clone(),
             record,
         })
@@ -395,6 +399,11 @@ impl Held {
         profile_tree(&self.dir, &self.record.nonce)
     }
 
+    /// All the records among which this one is.
+    pub(crate) fn records(&self) -> Records {
+        Records::new(self.dir.clone())
+    }
+
     pub fn record(&self) -> &Record {
         &self.record
     }
@@ -406,6 +415,15 @@ impl Held {
         publish(&self.dir, &next)?;
         self.record = next;
         Ok(())
+    }
+
+    /// Nothing proves that the command has ended: leave the record to the next look. That
+    /// is before or after the permit of another tester, never while it looks. Until `take`
+    /// has locked the directory this tester keeps the record.
+    pub(crate) fn lose(self, take: &dyn Fn(&std::fs::File) -> io::Result<bool>, pause: &dyn Fn()) {
+        let gate = FileLock::insist(self.order, take, pause);
+        drop(self.lock);
+        drop(gate);
     }
 
     /// The command has ended and its container is empty.

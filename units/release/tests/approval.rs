@@ -534,30 +534,22 @@ async fn row_4_override_publish_asks_with_missing_whatever_the_setting() {
             case.bench.board.lock().unwrap().no_label = vec!["bug".into()];
         }
         case.prepare().await;
-        // Simulate R10 (`override publish`) setting `proof` and `blockers` aside with `missing`,
-        // while `reviews`, `sync`, and `rehearsal` are genuinely done.
         let override_id = new_id();
-        case.bench
-            .change("hgraph", |run| {
-                run["steps"] = json!([
-                    { "name": "version", "state": "done", "at": "20261224T060000Z" },
-                    { "name": "needs", "state": "done", "at": "20261224T060000Z" },
-                    {
-                        "name": "proof", "state": "set_aside",
-                        "at": "20261224T060000Z", "override": override_id,
-                    },
-                    { "name": "reviews", "state": "done", "at": "20261224T060000Z" },
-                    {
-                        "name": "blockers", "state": "set_aside",
-                        "at": "20261224T060000Z", "override": override_id,
-                    },
-                    { "name": "sync", "state": "done", "at": "20261224T060000Z" },
-                    { "name": "rehearsal", "state": "done", "at": "20261224T060000Z" },
-                ]);
-                run["missing"] = json!(["The proof on windows-x86_64 failed."]);
-                run["override"] = json!(override_id);
-            })
-            .await;
+        let preparer = case.bench.preparer();
+        let request = |cut| hgl_ai_release::prepare::Waiver::Publish(cut);
+        let wrong = "a".repeat(40);
+        let stale = preparer
+            .waive("stale", "hgraph", request(&wrong))
+            .await
+            .unwrap();
+        assert!(stale.is_err());
+        let changed = preparer
+            .waive(&override_id, "hgraph", request(&case.first))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(changed.set_aside.iter().any(|s| s == "proof"));
+        assert!(changed.set_aside.iter().any(|s| s == "blockers"));
 
         let run = case.look().await;
         assert_eq!(run["state"], "asked", "{mode} {bugs_readable}");
@@ -1748,6 +1740,7 @@ async fn partial_override_does_not_skip_unwaived_steps_and_repairs_reopened_step
                     "at": "20261224T060000Z", "override": override_id,
                 },
             ]);
+            run["missing"] = json!(["Checks were set aside by override."]);
             run["override"] = json!(override_id);
         })
         .await;
@@ -2211,6 +2204,7 @@ async fn waived_proof_and_reviews_name_every_missing_platform_and_landing() {
                 { "name": "sync", "state": "done", "at": "20261224T060000Z" },
                 { "name": "rehearsal", "state": "done", "at": "20261224T060000Z" },
             ]);
+            run["missing"] = json!(["Checks were set aside by override."]);
             run["override"] = json!(override_id);
         })
         .await;
@@ -2269,6 +2263,7 @@ async fn reviews_set_aside_is_preserved_when_receipt_is_revoked() {
                 "name": "reviews", "state": "set_aside",
                 "at": "20261224T060000Z", "override": override_id,
             }));
+            run["missing"] = json!(["Checks were set aside by override."]);
             run["override"] = json!(override_id);
         })
         .await;
@@ -2602,6 +2597,7 @@ async fn an_unreadable_review_under_a_reviews_waiver_stops_at_recheck_and_keeps_
                 "name": "reviews", "state": "set_aside",
                 "at": "20261224T060000Z", "override": override_id,
             }));
+            run["missing"] = json!(["Checks were set aside by override."]);
             run["override"] = json!(override_id);
         })
         .await;
@@ -2866,6 +2862,7 @@ async fn waived_blockers_with_refused_list_reasks_on_new_blocker_event() {
                 { "name": "sync", "state": "done", "at": "20261224T060000Z" },
                 { "name": "rehearsal", "state": "done", "at": "20261224T060000Z" },
             ]);
+            run["missing"] = json!(["Checks were set aside by override."]);
             run["override"] = json!(override_id);
         })
         .await;
@@ -2916,6 +2913,7 @@ async fn waived_blockers_look_clears_unverified_open_nonblocker() {
                 { "name": "sync", "state": "done", "at": "20261224T060000Z" },
                 { "name": "rehearsal", "state": "done", "at": "20261224T060000Z" },
             ]);
+            run["missing"] = json!(["Checks were set aside by override."]);
             run["override"] = json!(override_id);
         })
         .await;
@@ -3039,6 +3037,7 @@ async fn waived_blockers_retains_unverified_open_other_while_blocker_list_refuse
                 { "name": "sync", "state": "done", "at": "20261224T060000Z" },
                 { "name": "rehearsal", "state": "done", "at": "20261224T060000Z" },
             ]);
+            run["missing"] = json!(["Checks were set aside by override."]);
             run["override"] = json!(override_id);
         })
         .await;
@@ -3073,4 +3072,119 @@ async fn waived_blockers_retains_unverified_open_other_while_blocker_list_refuse
     let run = case.look().await;
     assert_eq!(run["state"], "preparing");
     assert_eq!(run["commit"], newer);
+}
+
+#[tokio::test]
+async fn publish_through_the_service_asks_once_even_after_redelivery() {
+    use hgl_ai_release::way;
+    let case = Case::new(Some("none")).await;
+    case.windows(&case.first, "failure", "windows-check");
+    case.prepare().await;
+    let order = way::parse(&[
+        "publish",
+        "hgraph",
+        &case.first,
+        "--reason",
+        "missing",
+        "--id",
+        "publish-1",
+    ])
+    .unwrap();
+    let operator = case.bench.bus.connect("operator");
+    let service = case.bench.start().await;
+    way::send(&operator, &order).await.unwrap();
+    way::send(&operator, &order).await.unwrap();
+    service.stop().await.unwrap();
+    let asked = case.look().await;
+    assert_eq!(asked["state"], "asked", "{asked}");
+    assert_eq!(case.questions().len(), 1);
+    assert_eq!(asked["override"], "publish-1");
+    let record = case
+        .bench
+        .unit()
+        .doc_get("doc.release.override.publish-1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.value["set_aside"], json!(["proof"]));
+}
+
+#[tokio::test]
+async fn interrupted_publish_recognizes_its_write_after_restart() {
+    use hgl_ai_release::prepare::Waiver;
+    for (key, after) in [(RUN, 0), ("doc.release.waiver.publish-1", 1)] {
+        let case = Case::new(Some("none")).await;
+        case.prepare().await;
+        case.bench.bus.cut(key, after);
+        let request = Waiver::Publish(&case.first);
+        let send = async || {
+            case.bench
+                .preparer()
+                .waive("publish-1", "hgraph", request)
+                .await
+        };
+        assert!(send().await.is_err());
+        send().await.unwrap().unwrap();
+        let asked = case.look().await;
+        assert_eq!(asked["state"], "asked", "{asked}");
+        send().await.unwrap().unwrap();
+        assert_eq!(case.look().await, asked);
+        assert_eq!(case.questions().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn reopening_the_only_waived_step_preserves_the_interrupted_request() {
+    use hgl_ai_release::prepare::Waiver;
+    let case = Case::new(Some("none")).await;
+    case.prepare().await;
+    case.open_issue(792, "Holds the release", &["release-blocker"]);
+    let run = case.all_pass().await;
+    assert_eq!(step(&run, "blockers")["state"], "open");
+    let send = async || {
+        case.bench
+            .preparer()
+            .waive("allow", "hgraph", Waiver::Publish(&case.first))
+            .await
+    };
+    case.bench.bus.cut("doc.release.waiver.allow", 1);
+    assert!(send().await.is_err());
+    let asked = case.look().await;
+    assert_eq!(asked["state"], "asked", "{asked}");
+    let newer = case.fix(4, None).await;
+    case.remove_issue(792);
+    case.issue_event("issue-closed", 792, None, &[]).await;
+    let next = case.look().await;
+    assert_eq!(next["commit"], newer, "{next}");
+    assert!(next.get("override").is_none());
+    assert_eq!(send().await.unwrap().unwrap().set_aside, ["blockers"]);
+    assert_eq!(case.bench.run("hgraph").await, next);
+}
+
+#[tokio::test]
+async fn waived_blocker_notes_do_not_stall_or_alert_while_waiting_for_sync() {
+    use hgl_ai_release::prepare::Waiver;
+    let case = Case::new(Some("none")).await;
+    case.bench.world.lags("hgraph", true);
+    case.prepare().await;
+    case.bench.board.lock().unwrap().no_label = vec!["release-blocker".into()];
+    case.all_pass().await;
+    assert!(case.status().await.1.contains("stop at blockers"));
+    case.bench
+        .preparer()
+        .waive("allow", "hgraph", Waiver::Publish(&case.first))
+        .await
+        .unwrap()
+        .unwrap();
+    case.bench.pass(1);
+    let run = case.look().await;
+    assert_eq!(step(&run, "sync")["state"], "open");
+    let text = case.status().await.1;
+    assert!(!text.contains("stop at blockers"), "{text}");
+    assert!(
+        !case
+            .bench
+            .causes()
+            .contains(&"setting release-blocker".to_owned())
+    );
 }

@@ -1683,8 +1683,17 @@ fn the_words_of_the_ways() {
             .to_string();
         assert!(refused.contains(why), "{refused}");
     }
-    let later = parse("override publish hgraph 0123 --reason late");
-    assert!(later.unwrap_err().to_string().contains("hgl-ai#4357"));
+    assert!(parse("override publish hgraph 0123 --reason late").is_err());
+    for step in [
+        "tag",
+        "question",
+        "recheck",
+        "workflow",
+        "forge-tag",
+        "check-",
+    ] {
+        assert!(parse(&format!("override settle hgraph {step} --reason late")).is_err());
+    }
     for bad in [
         "again",
         "again a b",
@@ -1704,4 +1713,25 @@ fn the_words_of_the_ways() {
     ] {
         assert!(parse(bad).is_err(), "{bad}");
     }
+}
+
+#[tokio::test]
+async fn a_reader_refusal_can_still_be_ended_with_its_history() {
+    let bench = stopped().await;
+    let mut bad = bench.run("hgraph").await;
+    bad["missing"] = json!(["a proof"]);
+    bad["override"] = json!("publish-1");
+    bad["proofs"] = json!([{"platform":"linux-x86_64","state":"passed"}]);
+    spoil(&bench, RUN, bad).await;
+    assert!(
+        refuses(&bench, &asked("retry", Act::Again))
+            .await
+            .contains("cannot be read")
+    );
+    does(&bench, "end", Act::Withdraw).await;
+    let ended = bench.run("hgraph").await;
+    assert_eq!(ended["state"], "withdrawn");
+    assert_eq!(ended["override"], "publish-1");
+    assert_eq!(ended["missing"], json!(["a proof"]));
+    assert!(ended.get("proofs").is_none());
 }
