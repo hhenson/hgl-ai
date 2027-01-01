@@ -376,7 +376,7 @@ pub(super) async fn save(hub: &dyn Hub, picture: &Picture, reading: &Reading) ->
     if !owns(hub, picture.writer).await? {
         return discard(hub, &reading.fold).await;
     }
-    match reclaim(hub, picture, &reading.fold).await {
+    match reclaim(hub, picture, reading).await {
         // Another writer took over and uses it. The next save removes the rest.
         Err(e) if is_conflict(&e) => Ok(()),
         done => done,
@@ -423,27 +423,10 @@ async fn write(hub: &dyn Hub, picture: &Picture, beside: bool, reading: &Reading
         .as_ref()
         .and_then(|doc| serde_json::from_value::<Head>(doc.value.clone()).ok());
     let held = last.as_ref().map(Held::of).unwrap_or_default();
-    let mut packed = Packed::of(split(picture)?, &held, reading).await?;
-    let all = packed.points();
-    let (placed, head) = loop {
-        let placed = place(fold, &packed, &held);
-        let head = serde_json::to_value(Head {
-            epoch: picture.epoch.clone(),
-            through: picture.through,
-            entries: picture.entries,
-            // The documents in the hub are then the writer's.
-            compare: beside,
-            digests: placed.digests.clone(),
-            sizes: placed.sizes.clone(),
-            sections: placed.sections.clone(),
-        })?;
-        let fits =
-            placed.bytes() <= reading.policy.picture_bytes && head.to_string().len() <= HEAD_BYTES;
-        if fits || packed.points() == 0 {
-            break (placed, head);
-        }
-        packed.leave_out_oldest();
-    };
+    // Nothing is written of a picture that does not fit.
+    let (packed, left_out) = fit(picture, fold, &held, beside, reading).await?;
+    let placed = place(fold, &packed, &held);
+    let head = placed.head(picture, beside)?;
     let Placed { changed, slots, .. } = &placed;
     // Before the head, so that what is cut short here is found.
     let slots = register(hub, fold, *slots).await?;
@@ -457,6 +440,13 @@ async fn write(hub: &dyn Hub, picture: &Picture, beside: bool, reading: &Reading
             hub.doc_create(&own, head).await?
         }
     };
+    // What saves that were cut short left, or a discarded head named. Before the new parts,
+    // so that there is never more than the last picture and this one.
+    let reads = reading.policy.index_reads;
+    let named = last.map(|head| head.digests).unwrap_or_default();
+    let stray = (0..slots).map(|n| fold.slot(n));
+    let stray = stray.filter(|slot| !named.contains_key(slot)).collect();
+    empty(hub, stray, &own, Some(revision), reads).await?;
     put_parts(hub, changed, &own, revision, reading).await?;
     if beside && !is_beside(hub, picture, reading).await? {
         return Ok(false);
@@ -464,25 +454,20 @@ async fn write(hub: &dyn Hub, picture: &Picture, beside: bool, reading: &Reading
     let revision = hub.doc_update(&own, head, revision).await?;
     let (bytes, points) = (placed.bytes(), packed.points());
     let wrote: usize = changed.iter().map(|(_, data)| data.len()).sum();
-    if points < all || bytes > reading.policy.picture_bytes {
-        let (limit, left_out) = (reading.policy.picture_bytes, all - points);
+    if left_out > 0 {
         tracing::warn!(
             bytes,
-            limit,
+            limit = reading.policy.picture_bytes,
             left_out,
             points,
             "the saved picture is too large, and its oldest points are left out"
         );
     }
     tracing::info!(bytes, wrote, points, "saved the picture");
-    let mut freed: Vec<_> = match &last {
-        Some(head) => head.digests.keys().cloned().collect(),
-        // It was discarded, and does not say where its parts are.
-        None => (0..slots).map(|n| fold.slot(n)).collect(),
-    };
-    freed.retain(|slot| !placed.digests.contains_key(slot));
-    match empty(hub, freed, &own, revision).await {
-        // The picture is saved. A slot that is not emptied is so before it is used again.
+    let freed = named.into_keys();
+    let freed = freed.filter(|slot| !placed.digests.contains_key(slot));
+    match empty(hub, freed.collect(), &own, Some(revision), reads).await {
+        // The picture is saved. The next save empties what stays.
         Err(e) if !is_conflict(&e) => {
             tracing::warn!(error = %e, "old parts of the saved picture stay for now");
         }
@@ -491,22 +476,69 @@ async fn write(hub: &dyn Hub, picture: &Picture, beside: bool, reading: &Reading
     Ok(true)
 }
 
-/// Remove the texts in `freed`, which the head `own`, now at `revision`, does not name.
+/// Remove what is in `slots`, while the head `own` is at `expected`. True: nothing was there.
 /// Each is removed at a revision read before the look at the head. So where another
-/// program of this fold came after it and uses the slot, the removal fails.
-async fn empty(hub: &dyn Hub, freed: Vec<String>, own: &str, revision: Revision) -> Result<()> {
-    let mut there = Vec::new();
-    for slot in freed {
+/// program came after it, which writes the head first, and uses a slot, the removal fails.
+async fn empty(
+    hub: &dyn Hub,
+    slots: Vec<String>,
+    own: &str,
+    expected: Option<Revision>,
+    reads: usize,
+) -> Result<bool> {
+    use futures::{StreamExt, TryStreamExt, stream};
+
+    let found: Vec<_> = stream::iter(slots.into_iter().map(|slot| async move {
         let key = format!("{PARTS}{slot}");
-        if let Some(at) = revision_of(hub, &key).await? {
-            there.push((key, at));
+        let at = revision_of(hub, &key).await?;
+        Ok::<_, anyhow::Error>((key, at))
+    }))
+    .buffered(reads)
+    .try_collect()
+    .await?;
+    check_head(hub, own, expected).await?;
+    let mut none = true;
+    for (key, at) in found {
+        if let Some(at) = at {
+            none = false;
+            hub.doc_delete(&key, at).await?;
         }
     }
-    check_head(hub, own, Some(revision)).await?;
-    for (key, at) in there {
-        hub.doc_delete(&key, at).await?;
+    Ok(none)
+}
+
+/// The parts of `picture`, and how many of its oldest points are left out so that it fits
+/// `picture_bytes` and its head a document. An error: it does not fit without any.
+async fn fit(
+    picture: &Picture,
+    fold: &Fold,
+    held: &Held,
+    beside: bool,
+    reading: &Reading,
+) -> Result<(Packed, usize)> {
+    let limit = reading.policy.picture_bytes;
+    let mut packed = Packed::default();
+    packed.add(split(picture)?, held, reading).await?;
+    for left_out in 0.. {
+        packed
+            .add(split_docs(picture, left_out)?, held, reading)
+            .await?;
+        let placed = place(fold, &packed, held);
+        let (bytes, head) = (
+            placed.bytes(),
+            placed.head(picture, beside)?.to_string().len(),
+        );
+        if bytes <= limit && head <= HEAD_BYTES {
+            return Ok((packed, left_out));
+        }
+        ensure!(
+            left_out < picture.points.len(),
+            "the picture is too large to be saved, also without its points: {bytes} bytes of \
+             at most {limit} (state.picture_bytes), and a head of {head} of at most {HEAD_BYTES}"
+        );
+        packed.leave_out(left_out);
     }
-    Ok(())
+    unreachable!("there are not so many points")
 }
 
 /// Whether another fold writes, in the epoch of `picture`. A writer of this fold saves
@@ -534,6 +566,7 @@ impl Held {
 }
 
 /// A picture in parts, each known by the digest of its text. Equal texts are one part.
+#[derive(Default)]
 struct Packed {
     /// The parts of each section, in order.
     sections: Vec<(String, Vec<String>)>,
@@ -541,11 +574,10 @@ struct Packed {
     new: BTreeMap<String, String>,
 }
 impl Packed {
-    async fn of(texts: SectionTexts, held: &Held, reading: &Reading) -> Result<Self> {
+    async fn add(&mut self, texts: SectionTexts, held: &Held, reading: &Reading) -> Result<()> {
         let count = |text: &str| text.len().div_ceil(PART_BYTES).max(1);
         let total = texts.iter().map(|(_, text)| count(text)).sum();
         let mut done = 0;
-        let (mut sections, mut new) = (Vec::new(), BTreeMap::new());
         for (name, text) in texts {
             let mut parts = Vec::new();
             for piece in pieces(&text) {
@@ -553,14 +585,14 @@ impl Packed {
                 reading.step(what, done, total).await;
                 done += 1;
                 let digest = digest(piece);
-                if !held.0.contains_key(&digest) && !new.contains_key(&digest) {
-                    new.insert(digest.clone(), compress(piece)?);
+                if !held.0.contains_key(&digest) && !self.new.contains_key(&digest) {
+                    self.new.insert(digest.clone(), compress(piece)?);
                 }
                 parts.push(digest);
             }
-            sections.push((name, parts));
+            self.sections.push((name, parts));
         }
-        Ok(Self { sections, new })
+        Ok(())
     }
     /// The numbers of the points, the oldest first.
     fn numbers(&self) -> BTreeSet<usize> {
@@ -570,14 +602,11 @@ impl Packed {
     fn points(&self) -> usize {
         self.numbers().len()
     }
-    /// Each point rests on the later ones alone.
-    fn leave_out_oldest(&mut self) {
-        let numbers = self.numbers();
-        let oldest = numbers.first().copied();
-        let last = numbers.len() <= 1;
-        // The picture has documents for its points alone.
+    /// Take out the point `n`, the oldest: each rests on the later ones alone. All documents
+    /// go too, as they are those of its points: [`split_docs`].
+    fn leave_out(&mut self, n: usize) {
         self.sections.retain(|(name, _)| {
-            (oldest.is_none() || point_of(name) != oldest) && !(last && name == "docs")
+            point_of(name) != Some(n) && name != "docs" && !name.ends_with("/docs")
         });
     }
 }
@@ -597,6 +626,18 @@ struct Placed<'a> {
     slots: u64,
 }
 impl Placed<'_> {
+    fn head(&self, picture: &Picture, beside: bool) -> Result<Value> {
+        Ok(serde_json::to_value(Head {
+            epoch: picture.epoch.clone(),
+            through: picture.through,
+            entries: picture.entries,
+            // The documents in the hub are then the writer's.
+            compare: beside,
+            digests: self.digests.clone(),
+            sizes: self.sizes.clone(),
+            sections: self.sections.clone(),
+        })?)
+    }
     fn bytes(&self) -> u64 {
         self.sizes.values().sum()
     }
@@ -634,15 +675,15 @@ fn place<'a>(fold: &Fold, packed: &'a Packed, held: &Held) -> Placed<'a> {
     placed
 }
 
-/// Write each of `changed` into its slot, while the head `own` is at `revision`. What a
-/// save that was cut short left there is removed first.
+/// Write each of `changed` into its slot, while the head `own` is at `revision`. The slots
+/// were emptied.
 ///
-/// A program that was replaced can still be in here. Its slots are free by the head that
-/// it knew, and the revision of each was read before the check of the head. The program
-/// after it writes the head first and reads the revisions then. So one of the two writes
-/// of a slot fails: the old program then stops here, and the new one writes again. The
-/// same holds against a removal (`retire`), but for a slot that was not there. So the head
-/// is looked at again each [`CHECK`], and a removal looks again after [`LATE`].
+/// A program that was replaced can still be in here. It writes only where nothing is, or
+/// what it found there before a look at the head. The program after it writes the head
+/// first, so the old one cannot take anything from it. What the old one still puts into an
+/// empty slot, the new one removes: as it writes there, or with its next save. A removal of
+/// the fold (`retire`) finds such a text only later. So the head is looked at again each
+/// [`CHECK`], and a removal looks again after [`LATE`].
 async fn put_parts(
     hub: &dyn Hub,
     changed: &[(String, &str)],
@@ -650,14 +691,9 @@ async fn put_parts(
     revision: Revision,
     reading: &Reading,
 ) -> Result<()> {
-    let mut there = Vec::new();
-    for (slot, _) in changed {
-        there.push(revision_of(hub, &format!("{PARTS}{slot}")).await?);
-    }
-    check_head(hub, own, Some(revision)).await?;
     let now = || hub.clock().now().timestamp();
     let mut checked = now();
-    for (n, ((slot, data), mut at)) in changed.iter().zip(there).enumerate() {
+    for (n, (slot, data)) in changed.iter().enumerate() {
         reading
             .step("parts of the picture saved", n, changed.len())
             .await;
@@ -667,6 +703,7 @@ async fn put_parts(
             checked = now();
             check_head(hub, own, Some(revision)).await?;
         }
+        let mut at = None;
         while !put_anew(hub, &key, json!({"zstd":data}), at).await? {
             at = revision_of(hub, &key).await?;
             check_head(hub, own, Some(revision)).await?;
@@ -721,7 +758,8 @@ async fn write_at(
 /// left that this one does not name. The revisions are read before the check of the
 /// writer. So one that takes over later and uses a head or a part has changed its
 /// revision, and the removal fails.
-async fn reclaim(hub: &dyn Hub, picture: &Picture, own: &Fold) -> Result<()> {
+async fn reclaim(hub: &dyn Hub, picture: &Picture, reading: &Reading) -> Result<()> {
+    let own = &reading.fold;
     let (folds, at) = Folds::read(hub).await?;
     let now = hub.clock().now().timestamp();
     let mut others = Vec::new();
@@ -755,7 +793,7 @@ async fn reclaim(hub: &dyn Hub, picture: &Picture, own: &Fold) -> Result<()> {
     }
     // A head goes before its parts, so that none is left without them.
     for (_, at, fold, _) in &others {
-        retire(hub, fold, *at, now).await?;
+        retire(hub, fold, *at, now, reading.policy.index_reads).await?;
     }
     if let Some(left) = folds.left {
         let named = kept.into_iter().flat_map(|head| head.sections);
@@ -768,7 +806,13 @@ async fn reclaim(hub: &dyn Hub, picture: &Picture, own: &Fold) -> Result<()> {
 /// Remove the head of `fold`, which is at `at`, and then its slots. Where it was gone for
 /// long enough and nothing is there, this was the last look, and nothing knows the fold
 /// any more.
-async fn retire(hub: &dyn Hub, fold: &Fold, at: Option<Revision>, now: i64) -> Result<()> {
+async fn retire(
+    hub: &dyn Hub,
+    fold: &Fold,
+    at: Option<Revision>,
+    now: i64,
+    reads: usize,
+) -> Result<()> {
     let head = fold.head();
     if let Some(at) = at {
         hub.doc_delete(&head, at).await?;
@@ -777,19 +821,9 @@ async fn retire(hub: &dyn Hub, fold: &Fold, at: Option<Revision>, now: i64) -> R
         // After the head: a save that ended before that can have added slots.
         let (mut folds, known) = Folds::read(hub).await?;
         let slots = folds.slots.get(&fold.0).copied().unwrap_or(0);
-        let mut there = Vec::new();
-        for n in 0..slots {
-            let key = format!("{PARTS}{}", fold.slot(n));
-            if let Some(at) = revision_of(hub, &key).await? {
-                there.push((key, at));
-            }
-        }
+        let slots = (0..slots).map(|n| fold.slot(n)).collect();
         // One that saves this fold again makes the head first.
-        check_head(hub, &head, None).await?;
-        let none = there.is_empty();
-        for (key, at) in there {
-            hub.doc_delete(&key, at).await?;
-        }
+        let none = empty(hub, slots, &head, None, reads).await?;
         // One that was replaced can still make the head, or a slot that was not there.
         let gone = folds.gone.get(&fold.0);
         if at.is_none() && none && gone.is_some_and(|gone| now >= gone + LATE) {
@@ -1031,6 +1065,7 @@ impl<K: Ord + Clone, V> Changed<K, V> {
 
 type SectionTexts = Vec<(String, String)>;
 
+/// All but the documents: [`split_docs`].
 fn split(picture: &Picture) -> Result<SectionTexts> {
     let text = serde_json::to_string::<Picture>;
     let mut ids: Vec<_> = picture.ids.iter().map(|(id, seq)| (seq, id)).collect();
@@ -1046,34 +1081,11 @@ fn split(picture: &Picture) -> Result<SectionTexts> {
     ];
     groups("work", &picture.work, &mut out)?;
     groups("threads", &picture.threads, &mut out)?;
-    if picture.points.is_empty() {
-        return Ok(out);
-    }
-    // Unchanged documents stay in the hub. For a rewind, retain the values
-    // on both sides of each point for keys that changed across any point.
-    let mut keys = BTreeSet::new();
-    for point in &picture.points {
-        let old = &point.picture.docs;
-        keys.extend(
-            old.keys()
-                .chain(picture.docs.keys())
-                .filter(|&key| old.get(key) != picture.docs.get(key)),
-        );
-    }
-    let docs_of = |p: &Picture| -> BTreeMap<String, Arc<Value>> {
-        let docs = keys.iter().filter_map(|&key| p.docs.get_key_value(key));
-        docs.map(|(key, doc)| (key.clone(), Arc::clone(doc)))
-            .collect()
-    };
-    let mut docs = docs_of(picture);
-    let rows: Vec<_> = docs.iter().map(|(key, doc)| (key, doc.as_ref())).collect();
-    out.push(("docs".into(), serde_json::to_string(&rows)?));
     let mut newer = picture;
     // Each against the one after it, so that the older ones can be left out.
     for (n, point) in picture.points.iter().enumerate().rev() {
         let old = &point.picture;
         let (old_rest, old_days) = (text(old)?, serde_json::to_string(&old.days)?);
-        let old_docs = docs_of(old);
         for (name, text) in [
             ("link", serde_json::to_string(&(&point.link, point.place))?),
             ("rest", patch(&old_rest, &rest)?),
@@ -1086,11 +1098,45 @@ fn split(picture: &Picture) -> Result<SectionTexts> {
                 "threads",
                 serde_json::to_string(&changed(&old.threads, &newer.threads))?,
             ),
-            ("docs", serde_json::to_string(&changed(&old_docs, &docs))?),
         ] {
             out.push((format!("point/{n}/{name}"), text));
         }
-        (newer, rest, days, docs) = (old, old_rest, old_days, old_docs);
+        (newer, rest, days) = (old, old_rest, old_days);
+    }
+    Ok(out)
+}
+
+/// The documents of `picture` and of its points from `first` on. Unchanged ones stay in the
+/// hub. For a rewind, retain the values on both sides of each of these points for keys that
+/// changed across any of them.
+fn split_docs(picture: &Picture, first: usize) -> Result<SectionTexts> {
+    let points = picture.points.get(first..).unwrap_or_default();
+    let mut out = SectionTexts::new();
+    if points.is_empty() {
+        return Ok(out);
+    }
+    let mut keys = BTreeSet::new();
+    for point in points {
+        let old = &point.picture.docs;
+        keys.extend(
+            old.keys()
+                .chain(picture.docs.keys())
+                .filter(|&key| old.get(key) != picture.docs.get(key)),
+        );
+    }
+    let docs_of = |p: &Picture| -> BTreeMap<String, Arc<Value>> {
+        let docs = keys.iter().filter_map(|&key| p.docs.get_key_value(key));
+        docs.map(|(key, doc)| (key.clone(), Arc::clone(doc)))
+            .collect()
+    };
+    let mut newer = docs_of(picture);
+    let rows: Vec<_> = newer.iter().map(|(key, doc)| (key, doc.as_ref())).collect();
+    out.push(("docs".into(), serde_json::to_string(&rows)?));
+    for (n, point) in points.iter().enumerate().rev() {
+        let old = docs_of(&point.picture);
+        let text = serde_json::to_string(&changed(&old, &newer))?;
+        out.push((format!("point/{}/docs", first + n), text));
+        newer = old;
     }
     Ok(out)
 }
@@ -1314,10 +1360,10 @@ mod tests {
     }
 
     async fn packed(picture: &Picture) -> (Vec<Section>, BTreeMap<String, u64>, Picture) {
-        let texts = split(picture).unwrap();
-        let held = Held::default();
-        let packed = Packed::of(texts, &held, &Reading::default()).await.unwrap();
-        let placed = place(&Fold("a".into()), &packed, &held);
+        let (held, fold) = (Held::default(), Fold("a".into()));
+        let reading = Reading::default();
+        let (packed, _) = fit(picture, &fold, &held, false, &reading).await.unwrap();
+        let placed = place(&fold, &packed, &held);
         let stored = placed.changed.iter();
         let texts = stored.map(|(slot, data)| (slot.as_str(), expand(data).unwrap()));
         let joined = join(&placed.sections, &texts.collect()).unwrap();
@@ -1370,6 +1416,39 @@ mod tests {
             let count = new.work.iter().filter(|row| shared(*row)).count();
             assert!(count >= 540, "{count} tasks are shared");
         }
+    }
+
+    #[tokio::test]
+    async fn a_document_that_only_the_oldest_point_lacks_does_not_cost_the_newer_one() {
+        let large: String = (0..5_000).map(|n| digest(&n.to_string())).collect();
+        let large = BTreeMap::from([("doc.state.task.large".to_owned(), Arc::new(json!(large)))]);
+        let of = |docs: &BTreeMap<String, Arc<Value>>, place: u64| late::Point {
+            link: late::Link::Build(place.to_string()),
+            place,
+            picture: Picture {
+                docs: docs.clone(),
+                ..Picture::default()
+            },
+        };
+        let mut picture = Picture {
+            docs: large.clone(),
+            points: vec![of(&large, 2)],
+            ..Picture::default()
+        };
+        let (held, fold) = (Held::default(), Fold("a".into()));
+        let mut reading = Reading::default();
+        let (alone, _) = fit(&picture, &fold, &held, false, &reading).await.unwrap();
+        reading.policy.picture_bytes = place(&fold, &alone, &held).bytes();
+        picture.points.insert(0, of(&BTreeMap::new(), 1));
+        let (packed, left_out) = fit(&picture, &fold, &held, false, &reading).await.unwrap();
+        assert_eq!(left_out, 1);
+        assert_eq!(packed.numbers(), [1].into());
+        reading.policy.picture_bytes = 1;
+        let why = fit(&picture, &fold, &held, false, &reading)
+            .await
+            .err()
+            .unwrap();
+        assert!(why.to_string().contains("too large to be saved"), "{why}");
     }
 
     #[test]

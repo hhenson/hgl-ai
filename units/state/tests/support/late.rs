@@ -358,8 +358,24 @@ async fn a_picture_over_its_limit_is_saved_without_its_oldest_points() {
         assert_eq!(picture(&c).await, picture(&whole).await, "{pr}");
     }
 
-    // With no point left the picture is still saved.
-    let (c, _) = run(Projector::saving_every(1).within(1)).await;
-    assert_eq!(saved_points(&c).await.0, [0; 0]);
-    assert_eq!(get(&c, HEAD).await["through"], last);
+    // What does not fit without points is not saved at all, and the last picture stays.
+    let (c, _) = run(Projector::saving_every(1)).await;
+    let before = c.hub.doc_get(&format!("doc.state.{HEAD}")).await.unwrap();
+    let parts = get(&c, saved::FOLDS).await;
+    let p = Projector::saving_every(1).within(1);
+    apply(&p, &c, filler(300), last + 1).await;
+    let after = c.hub.doc_get(&format!("doc.state.{HEAD}")).await.unwrap();
+    assert_eq!(after, before);
+    assert_eq!(get(&c, saved::FOLDS).await, parts);
+    saved::assert_whole(&c, env!("HGL_STATE_FOLD")).await;
+    let checks = p.checks(&c).await;
+    let check = checks
+        .iter()
+        .find(|check| check.name == "saved picture")
+        .unwrap();
+    assert!(
+        check.detail.contains("state.picture_bytes"),
+        "{}",
+        check.detail
+    );
 }

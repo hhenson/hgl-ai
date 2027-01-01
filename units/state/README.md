@@ -364,11 +364,11 @@ parts: for a list the hub looks through its whole store.
 
 The bucket keeps five revisions of a key, but a removal takes all of them and leaves only
 a marker. So a save never writes over a part (hgl-ai#8410). After its head it empties the
-slots that this head does not name. What a save that was cut short left in a slot is
-removed before the slot is used. So a kept fold has one picture in the store between saves,
-at most two during a save or after one that was cut short, and no old revisions. This needs
-no right and no bucket that state did not have: it removes its own documents, each at a
-known revision.
+slots that this head does not name. What a save or such a cleanup that was cut short left
+is removed by the next save, before it writes a part. So a kept fold has one picture in the
+store between saves, at most two during a save or after one that was cut short, and no old
+revisions. This needs no right and no bucket that state did not have: it removes its own
+documents, each at a known revision.
 
 A part is compressed with zstd. Copies for late links (below) are saved as what
 differs from the next later copy, and the last one from the picture: the tasks, threads and
@@ -379,9 +379,10 @@ late link after a start needs no full read.
 
 A saved picture takes at most `picture_bytes` as stored, 1 GiB, its copies included. Above
 that, or where its head would be too large for a document, the oldest copies are left out
-of it, with a warning in the log. They stay in memory until the next start. The picture
-itself is saved whatever its size. Each save logs its size, the bytes that it wrote and
-the number of copies.
+of it, with a warning in the log. They stay in memory until the next start. A picture that
+does not fit without copies is not saved: the last one stays, and health says why. Starts
+then read more and more, until `picture_bytes` is raised. Each save logs its size, the
+bytes that it wrote and the number of copies.
 
 Builds before hgl-ai#8060 named a part by its digest. After one of them was the writer, one
 save lists what is there, a day after the claim that followed. Such a build looks at

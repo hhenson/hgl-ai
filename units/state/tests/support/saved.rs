@@ -1184,6 +1184,71 @@ async fn many_saves_leave_each_kept_fold_one_picture_and_no_old_revision() {
     assert_eq!(saved_folds(&c).await, ["a", "b"]);
 }
 
+// The next save writes fewer parts than the one that was cut short.
+#[tokio::test]
+async fn a_smaller_save_leaves_nothing_of_a_larger_one_that_was_cut_short() {
+    let (bus, c) = context();
+    let counted = rejection::RejectOnce::new(c.hub.clone());
+    let held = Ctx {
+        unit: "state".into(),
+        hub: counted.clone(),
+    };
+    apply(&Projector::saving_as("a", 1), &c, edit(1), 1).await;
+    let first = slots(&c, "a").await;
+    // Each issue has parts of its own.
+    let large = Projector::saving_as("a", 12);
+    for seq in 2..=12 {
+        apply(&large, &held, issue(seq * 50), seq).await;
+    }
+    let write = counted.hold_write(&format!("{PARTS}a.{}", first + 15));
+    let mut save = Box::pin(apply(&large, &held, issue(650), 13));
+    tokio::select! {
+        () = &mut save => panic!("it wrote too few parts"),
+        () = write.reached.notified() => {}
+    }
+    drop(save);
+    drop(large);
+    assert!(kept(&bus, &c).await.0 > named(&c, "a").await.0 + 10);
+    assert_whole(&c, "a").await;
+
+    // The tail is gone before a new part is written.
+    let next = Projector::saving_as("a", 1);
+    let write = counted.hold_write(&format!("{PARTS}a.{first}"));
+    let mut save = Box::pin(apply(&next, &held, edit(14), 14));
+    tokio::select! {
+        () = &mut save => panic!("it wrote no part"),
+        () = write.reached.notified() => {}
+    }
+    assert_eq!(kept(&bus, &c).await, named(&c, "a").await);
+    write.open.notify_one();
+    save.await;
+    assert_eq!(kept(&bus, &c).await, named(&c, "a").await);
+}
+
+#[tokio::test]
+async fn a_save_goes_on_with_a_cleanup_that_was_cut_short() {
+    let (bus, c) = context();
+    let counted = rejection::RejectOnce::new(c.hub.clone());
+    let held = Ctx {
+        unit: "state".into(),
+        hub: counted.clone(),
+    };
+    let p = Projector::saving_as("a", 1);
+    apply(&p, &held, edit(1), 1).await;
+    let removal = counted.hold_removal(&format!("{PARTS}a.0"));
+    let mut save = Box::pin(apply(&p, &held, edit(2), 2));
+    tokio::select! {
+        () = &mut save => panic!("it removed nothing"),
+        () = removal.reached.notified() => {}
+    }
+    drop(save);
+    drop(p);
+    assert_eq!(get(&c, "picture.head.a").await["through"], 2);
+    assert!(kept(&bus, &c).await.0 > named(&c, "a").await.0);
+    apply(&Projector::saving_as("a", 1), &c, edit(3), 3).await;
+    assert_eq!(kept(&bus, &c).await, named(&c, "a").await);
+}
+
 #[tokio::test]
 async fn the_parts_of_a_discarded_picture_go_with_the_next_save() {
     let (bus, c) = context();
