@@ -369,7 +369,7 @@ async fn pause_during_isolation(stale: bool) -> Result<()> {
 async fn a_pause_preserves_the_gate_when_its_platforms_change() -> Result<()> {
     let (run, _) = repository(&["src/a"], 1).await?;
     enable(&run, 2, 1)?;
-    idle_after(&run, |h| gates(h).len() == 2).await;
+    idle_with(&run, |h| gates(h).len() == 2).await;
     let original = saved_gate(&run).await?;
     let jobs = stated(&run.hub, GATE);
     assert_eq!(jobs.len(), 2);
@@ -383,12 +383,12 @@ async fn a_pause_preserves_the_gate_when_its_platforms_change() -> Result<()> {
         let last = told(h, 34).pop();
         last.is_some_and(|m| row(&m, 5).1.contains("lander.batch is 0"))
     };
-    idle_after(&run, paused).await;
+    idle_with(&run, paused).await;
     assert_eq!(saved_gate(&run).await?, original);
     assert_eq!(gates(&run.hub).len(), 2);
 
     batch_rules(&run, json!({"demo":1})).await?;
-    idle_after(&run, |h| gates(h).len() == 3).await;
+    idle_with(&run, |h| gates(h).len() == 3).await;
     assert_eq!(
         saved_gate(&run).await?["platforms"],
         json!(["linux-x86_64"])
@@ -467,7 +467,7 @@ async fn normal_loop_limits_the_batch_and_waits_for_a_place() -> Result<()> {
     let (run, _) = repository_play(TESTS, &["src/a", "src/b", "src/c"], 3, work).await?;
     batch_rules(&run, json!({"other": 1})).await?;
     enable(&run, 0, 4)?;
-    idle_after(&run, |h| says(h, 34, "figures.batch 0 (host)")).await;
+    idle_with(&run, |h| says(h, 34, "figures.batch 0 (host)")).await;
     assert!(gates(&run.hub).is_empty());
 
     enable(&run, 2, 0)?;
@@ -797,16 +797,12 @@ pub(super) async fn idle(run: &Run) {
     }
 }
 
-/// [idle], once this is so.
-async fn idle_after(run: &Run, done: impl Fn(&MemoryHub) -> bool) {
-    let act = async {
-        run.hub.until(done).await;
-        run.idle.notified().await;
-    };
-    tokio::select! {
-        () = act => {}
-        ended = run.lander.work() => panic!("{ended:?}"),
-    }
+/// [idle], by when this has to be so.
+async fn idle_with(run: &Run, done: impl Fn(&MemoryHub) -> bool) {
+    idle(run).await;
+    let last = stated(&run.hub, STATUS).pop().map(|m| m.body);
+    let gates = gates(&run.hub);
+    assert!(done(&run.hub), "at rest with {gates:?}, {last:?}");
 }
 
 /// The last status of this pull request says so.

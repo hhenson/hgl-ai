@@ -12,7 +12,7 @@ use hgl_ai_lander::{
     service::{Lander, RISK_RETRY, Site},
     settings::{Live, Settings, seconds},
 };
-use std::sync::Mutex;
+use std::{collections::BTreeSet, sync::Mutex};
 
 mod ahead;
 mod attempt;
@@ -251,9 +251,9 @@ impl Fleet {
     }
 
     /// Its clock tells when a loop waits to try again after an error.
-    pub async fn watched(work: Work) -> Result<(Self, MemoryHub, Arc<tokio::sync::Notify>)> {
+    pub async fn watched(work: Work) -> Result<(Self, MemoryHub, Arc<Idle>)> {
         let clock = ScriptedClock::at_epoch();
-        let idle = Arc::new(tokio::sync::Notify::new());
+        let idle = Arc::new(Idle::default());
         let hub = memory(Watched(clock.clone(), seconds(RETRY), idle.clone()));
         let of = hub.clone();
         let connect: Connect = Box::new(move |who| Arc::new(of.connect(who)));
@@ -481,7 +481,7 @@ async fn retried(
     fleet: &Fleet,
     lander: &Lander,
     hub: &MemoryHub,
-    idle: &tokio::sync::Notify,
+    idle: &Idle,
     done: impl Fn(&MemoryHub) -> bool,
 ) {
     let act = async {
@@ -1120,7 +1120,7 @@ async fn a_push_whose_answer_or_outcome_was_lost_is_settled_from_git() -> Result
 /// Tells when a loop waits for a time this far ahead, and takes that back once the wait ends:
 /// whoever hears of it finds the loop at rest. The timer of the risk rechecks does not count.
 #[derive(Clone)]
-struct Watched(ScriptedClock, chrono::Duration, Arc<tokio::sync::Notify>);
+struct Watched(ScriptedClock, chrono::Duration, Arc<Idle>);
 
 #[async_trait]
 impl Clock for Watched {
@@ -1133,32 +1133,82 @@ impl Clock for Watched {
         let beside = RISK_RETRY.try_with(|()| ()).is_ok();
         // Service fixtures that advance on errors also cover refused pushes.
         let paused = wait == self.1 || (self.1 == seconds(RETRY) && wait == seconds(3));
-        let _rest = (paused && !beside).then(|| Rest::begin(&self.2));
+        let _rest = (paused && !beside).then(|| self.2.begin());
         self.0.until(time).await;
     }
 }
 
-/// A wait that [Watched] has told of.
-struct Rest<'a>(&'a tokio::sync::Notify);
+/// The waits that [Watched] tells of, while they last and until somebody has heard of them.
+#[derive(Default)]
+pub(super) struct Idle(tokio::sync::watch::Sender<Rests>);
 
-impl<'a> Rest<'a> {
-    fn begin(idle: &'a tokio::sync::Notify) -> Self {
-        idle.notify_one();
-        Self(idle)
+#[derive(Default)]
+struct Rests {
+    begun: u64,
+    unheard: BTreeSet<u64>,
+}
+
+impl Idle {
+    /// Once a loop rests that nobody has heard of. It looks when it is polled: a rest that
+    /// woke it and is over by then does not count.
+    pub async fn notified(&self) {
+        let mut rests = self.0.subscribe();
+        let rest = rests.wait_for(|rests| !rests.unheard.is_empty()).await;
+        drop(rest.expect("its sender is here"));
+        self.0.send_modify(|rests| rests.unheard.clear());
+    }
+
+    fn begin(&self) -> Rest<'_> {
+        let mut id = 0;
+        self.0.send_modify(|rests| {
+            rests.begun += 1;
+            id = rests.begun;
+            rests.unheard.insert(id);
+        });
+        Rest(self, id)
     }
 }
 
+struct Rest<'a>(&'a Idle, u64);
+
 impl Drop for Rest<'_> {
     fn drop(&mut self) {
-        // What nobody has heard yet is no longer so.
-        let _ = futures::FutureExt::now_or_never(self.0.notified());
+        let Self(idle, id) = self;
+        idle.0.send_modify(|rests| {
+            rests.unheard.remove(id);
+        });
     }
+}
+
+#[tokio::test]
+async fn a_rest_that_ended_before_it_was_heard_is_none() {
+    use futures::poll;
+    use std::pin::pin;
+    let idle = Arc::new(Idle::default());
+    let clock = Watched(ScriptedClock::at_epoch(), seconds(RETRY), idle.clone());
+    let next = clock.now() + seconds(RETRY);
+    let mut heard = pin!(idle.notified());
+    assert!(poll!(&mut heard).is_pending());
+    {
+        // News ends the wait after that woke the one who listens.
+        let mut wait = pin!(clock.until(next));
+        assert!(poll!(&mut wait).is_pending());
+    }
+    assert!(poll!(&mut heard).is_pending());
+    let mut risk = pin!(RISK_RETRY.scope((), clock.until(next)));
+    assert!(poll!(&mut risk).is_pending());
+    assert!(poll!(&mut heard).is_pending());
+    let mut wait = pin!(clock.until(next));
+    assert!(poll!(&mut wait).is_pending());
+    assert!(poll!(&mut heard).is_ready());
+    // Each is heard once.
+    assert!(poll!(pin!(idle.notified())).is_pending());
 }
 
 #[tokio::test]
 async fn a_fact_that_cannot_be_saved_stops_the_landing_without_a_busy_loop() -> Result<()> {
     let clock = ScriptedClock::at_epoch();
-    let idle = Arc::new(tokio::sync::Notify::new());
+    let idle = Arc::new(Idle::default());
     let hub = memory(Watched(clock.clone(), seconds(40), idle.clone()));
     let of = hub.clone();
     let connect: Connect = Box::new(move |who| Arc::new(of.connect(who)));
@@ -2488,7 +2538,7 @@ async fn a_late_gate_completion_leaves_a_dropped_ask_retired() -> Result<()> {
     use futures::FutureExt;
 
     let clock = ScriptedClock::at_epoch();
-    let idle = Arc::new(tokio::sync::Notify::new());
+    let idle = Arc::new(Idle::default());
     // Watch the repository loop's lease refresh wait at the end of a clean round.
     let hub = memory(Watched(clock.clone(), seconds(41), idle.clone()));
     hub.unit("builder", "builder", true);

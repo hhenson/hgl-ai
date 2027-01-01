@@ -62,7 +62,8 @@ lost or does not let go, a fence that another holder moved, and a drop in the mi
 
 A scripted clock (`Watched` in `service.rs`) tells when a landing loop rests, and a test then
 moves the time. The timer of the risk rechecks runs beside the rounds and does not count as rest
-(`RISK_RETRY`). Where a test asserts a status or a gate, it waits for that first.
+(`RISK_RETRY`). A rest that has ended counts no more. A test asserts a status or a gate at a
+rest, so a wrong one fails at once.
 
 The integration tier runs isolated NATS servers and bare Git repositories.
 Played peers publish the request, gate events, work documents and rules.

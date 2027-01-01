@@ -706,13 +706,10 @@ async fn a_silent_forge_is_waited_for_by_the_setting_and_asked_afresh() -> Resul
             "the forge did not refresh the risk in time",
             "the forge refused to refresh the risk: too large",
         ] {
-            let said = |hub: &MemoryHub| {
-                let last = stated(hub, STATUS).pop();
-                last.is_some_and(|m| row(&m, 1) == ("missing", why))
-            };
-            hub.until(said).await;
-            // The retry that the clock then ends.
+            // The end of the look, whose status has to say why.
             idle.notified().await;
+            let last = stated(&hub, STATUS).pop().unwrap();
+            assert_eq!(row(&last, 1), ("missing", why));
             assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
             assert!(!saved(&hub));
             assert_eq!(readies(&hub), 0);
@@ -982,8 +979,10 @@ async fn a_label_first_shown_by_the_attempts_own_read_is_named() -> Result<()> {
     let (lander, running) = fleet.start(fleet.site()).await?;
     fleet.ask("coordinator", fleet.landing()).await?;
     let act = async {
-        hub.until(|hub| held_by(hub, "freeze") || landed(hub)).await;
-        idle.notified().await;
+        tokio::select! {
+            () = idle.notified() => {}
+            () = hub.until(landed) => panic!("landed"),
+        }
         assert!(held_by(&hub, "freeze"));
         assert!(!saved(&hub));
         assert_eq!((readies(&hub), fleet.adaptor.asked()), (0, 1));

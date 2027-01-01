@@ -212,7 +212,7 @@ async fn a_push_that_moved_main_without_an_answer_is_landed() -> Result<()> {
 }
 
 /// A fleet whose lander has not seen any head yet.
-async fn unseen() -> Result<(Fleet, MemoryHub, Arc<tokio::sync::Notify>)> {
+async fn unseen() -> Result<(Fleet, MemoryHub, Arc<Idle>)> {
     let (fleet, hub, idle) = Fleet::watched(Work::Pass).await?;
     let lander = fleet.hub("lander");
     let revision = lander.doc_get(VISITS).await?.unwrap().revision;
