@@ -43,8 +43,6 @@ const GB: u64 = 1_000_000_000;
 const BUCKET: &str = "bucket_size";
 /// One day: how often a `bucket_size` repeats where the rules have no `bucket_alert_every`.
 const BUCKET_EVERY_SECS: u64 = 86_400;
-/// A hundred years. The rules take a longer interval, whose end is no stamp of the ledger.
-const BUCKET_MOST_SECS: u64 = 3_155_760_000;
 /// The watcher counts from its own clock, so its repeat can come this much early.
 const BUCKET_EARLY_SECS: u64 = 60;
 
@@ -184,9 +182,14 @@ pub struct ActiveStall {
     #[serde(with = "compact")]
     pub last_seen: Time,
     pub seen_in_cycle: bool,
+    /// Of a `bucket_size`: the interval of the rules, in seconds, at its last report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub every_secs: Option<u64>,
     pub pushed: u32,
     #[serde(with = "compact")]
     pub last_pushed: Time,
+    /// No push before this. For a `bucket_size` it is only the end of a hold, and its interval
+    /// is taken from the rules at each report ([`ActiveStall::is_due`]).
     #[serde(with = "compact")]
     pub next_push: Time,
 }
@@ -291,16 +294,35 @@ fn add_wait(at: Time, wait: Duration) -> Time {
     at.checked_add_signed(wait).unwrap_or(at)
 }
 
+/// Whole seconds from `from` to `to`. Intervals are compared as such: the rules take some
+/// whose end is no stamp.
+fn seconds_between(from: Time, to: Time) -> u64 {
+    (to - from).num_seconds().max(0) as u64
+}
+
 impl ActiveStall {
+    /// Whether a fresh report at `at` is pushed again. The interval of a bucket does not double
+    /// and has no cut: the watcher reports it once in each, and after a report that is not
+    /// pushed none comes for as long again.
+    fn is_due(&self, at: Time, rules: &Value) -> bool {
+        let waited = self.kind != BUCKET || {
+            let every = bucket_every_secs(rules);
+            let early = BUCKET_EARLY_SECS.min(every / 10);
+            seconds_between(self.last_pushed, at) >= every - early
+        };
+        waited && at >= self.next_push
+    }
+
     /// Whether the silence of the watcher says at the tick `at` that a stall without a state
     /// document is over. Most are reported in each `watch` cycle. A bucket is reported once in
-    /// each interval, and no event says that it is over: it is, where a whole further interval
-    /// has passed since its repeat was due.
-    pub fn is_quiet(&self, at: Time) -> bool {
-        match self.kind == BUCKET {
-            true => at >= add_wait(self.next_push, self.next_push - self.last_pushed),
-            false => !self.seen_in_cycle,
+    /// each interval, and no event says that it is over: it is, two intervals after its last
+    /// report, pushed or not. Where the rules changed since, the longer interval counts.
+    pub fn is_quiet(&self, at: Time, rules: &Value) -> bool {
+        if self.kind != BUCKET {
+            return !self.seen_in_cycle;
         }
+        let every = bucket_every_secs(rules).max(self.every_secs.unwrap_or_default());
+        seconds_between(self.last_seen, at) >= every.saturating_mul(2)
     }
 }
 
@@ -615,6 +637,7 @@ pub(crate) async fn decide(
     msg: &Message,
     urgent: bool,
     at: Time,
+    rules: &Value,
 ) -> hub::Result<(Decision, Observation)> {
     let (ledger, _) = load(hub).await?;
     let observation = ledger.observation(msg, urgent);
@@ -638,7 +661,7 @@ pub(crate) async fn decide(
             repeat: false,
             state_backed: entry.state_backed,
         },
-        Some(entry) if at >= entry.next_push => Decision::Push {
+        Some(entry) if entry.is_due(at, rules) => Decision::Push {
             repeat: true,
             state_backed: entry.state_backed,
         },
@@ -770,13 +793,13 @@ pub async fn record(hub: &dyn Hub, input: RecordInput<'_>) -> hub::Result<()> {
         None
     };
     let kind = text(&msg.body, "kind").to_owned();
-    let wait = |pushed| repeat_wait(&kind, pushed, input.rules, input.tuning);
+    let rule_every = rule_every_secs(input.rules, &kind);
+    let every_secs = (kind == BUCKET).then(|| bucket_every_secs(input.rules));
     let ids = gate_ids(&msg.body);
-    let held = input.hold.map_or(input.at, |h| h.until.max(input.at));
-    // The watcher repeats a bucket by its own count, which knows of no hold.
+    let base = input.hold.map_or(input.at, |h| h.until.max(input.at));
     let next_push = |pushed| match kind == BUCKET {
-        true => add_wait(input.at, wait(pushed)).max(held),
-        false => add_wait(held, wait(pushed)),
+        true => base,
+        false => add_wait(base, input.tuning.stall_backoff(pushed, rule_every)),
     };
     change(hub, Some(k), |ledger| {
         if ledger.seen_events.contains(&msg.env.id) {
@@ -806,6 +829,7 @@ pub async fn record(hub: &dyn Hub, input: RecordInput<'_>) -> hub::Result<()> {
                 entry.state_backed |= state_backed;
                 entry.last_seen = input.at;
                 entry.seen_in_cycle = true;
+                entry.every_secs = every_secs;
                 if input.pushed {
                     entry.event_id = msg.env.id.clone();
                     entry.event_seq = Some(msg.place.seq);
@@ -855,6 +879,7 @@ pub async fn record(hub: &dyn Hub, input: RecordInput<'_>) -> hub::Result<()> {
                         first_seen: input.at,
                         last_seen: input.at,
                         seen_in_cycle: true,
+                        every_secs,
                         pushed: count,
                         last_pushed: input.at,
                         next_push: next_push(count),
@@ -1240,7 +1265,8 @@ pub async fn finish_tick(
                 entry.pushed = entry.pushed.saturating_add(1);
                 entry.last_pushed = at;
                 entry.last_item = item_id.clone();
-                let wait = repeat_wait(&entry.kind, entry.pushed, rules, tuning);
+                let rule_every = rule_every_secs(rules, &entry.kind);
+                let wait = tuning.stall_backoff(entry.pushed, rule_every);
                 entry.next_push = add_wait(at, wait);
             }
         }
@@ -1311,16 +1337,8 @@ pub fn rule_every_secs(rules: &Value, kind: &str) -> Option<u64> {
     parse_duration(limits.get(field)?.as_str()?)
 }
 
-/// The wait after push number `pushed` before a stall of `kind` is pushed again. That of a
-/// bucket does not double and has no cut at seven days: the watcher reports it once in each
-/// interval, and after a report that is not pushed none comes for as long again.
-fn repeat_wait(kind: &str, pushed: u32, rules: &Value, tuning: &Tuning) -> Duration {
-    let every = rule_every_secs(rules, kind);
-    if kind != BUCKET {
-        return tuning.stall_backoff(pushed, every);
-    }
-    let every = every.unwrap_or(BUCKET_EVERY_SECS).min(BUCKET_MOST_SECS);
-    Duration::seconds((every - BUCKET_EARLY_SECS.min(every / 10)) as i64)
+fn bucket_every_secs(rules: &Value) -> u64 {
+    rule_every_secs(rules, BUCKET).unwrap_or(BUCKET_EVERY_SECS)
 }
 
 fn raw_scalar(v: &Value) -> Option<String> {
@@ -1790,7 +1808,8 @@ pub fn title(on: &str, b: &Value, repeat: bool) -> String {
 pub(crate) fn message(on: &str, b: &Value, repeat: bool, max: usize, link: &str) -> String {
     let line = title(on, b, repeat);
     if text(b, "kind") == "train_held" {
-        let command = shown(text(b, "command"), usize::MAX);
+        // One line by its schema. Its spaces can be part of an argument.
+        let command = hgl_ai_kit::redact::redact(text(b, "command"));
         return format!("{}\nTo go on: {command}", shown(&line, max));
     }
     let tasks = b["tasks"].as_array().map(Vec::as_slice).unwrap_or_default();
@@ -2182,26 +2201,6 @@ mod tests {
         assert_eq!(rule_every_secs(&json!({}), "disk"), None);
     }
 
-    /// The interval of a bucket is the rules' own: one day where they have none, never
-    /// doubled, and cut only where its end would be no stamp.
-    #[test]
-    fn a_bucket_repeats_after_the_interval_of_the_rules() {
-        let tuning = Tuning::default();
-        for (every, seconds) in [
-            (None, 86_340),
-            (Some("10s"), 9),
-            (Some("12h"), 43_140),
-            (Some("30d"), 2_591_940),
-            (Some("9999999d"), 3_155_759_940),
-        ] {
-            let rules = json!({ "stall_limits": { "bucket_alert_every": every } });
-            for pushed in [1, 2, u32::MAX] {
-                let wait = repeat_wait(BUCKET, pushed, &rules, &tuning);
-                assert_eq!(wait.num_seconds(), seconds, "{every:?}");
-            }
-        }
-    }
-
     #[test]
     fn numbers_are_grouped_by_thousands() {
         for (n, want) in [
@@ -2422,6 +2421,7 @@ mod tests {
                     first_seen: at,
                     last_seen: at,
                     seen_in_cycle: true,
+                    every_secs: None,
                     pushed: 1,
                     last_pushed: at,
                     next_push: at + Duration::hours(1),

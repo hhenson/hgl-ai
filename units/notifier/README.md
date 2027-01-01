@@ -73,9 +73,9 @@ bounded so oversized unknown fields on an event cannot evict active deduplicatio
   is left out.
 - **Large buckets.** `bucket_size` (v8) is keyed by the unit and `limit.name`, so a bucket past
   both limits is two stalls. It is pushed again after `doc.rules.stall_limits.bucket_alert_every`
-  (absent: one day), which neither doubles nor is cut to 7 days. The watcher reports it once in
-  each interval and no event says that it is over, so it counts as over when a whole further
-  interval has passed without a report.
+  (absent: one day), which neither doubles nor is cut to 7 days. Each report is judged by the
+  rules of that time. The watcher reports it once in each interval and no event says that it is
+  over, so it counts as over two intervals after its last report, pushed or not.
 - **A held train.** `train_held` (in v8, from v7) is keyed by `repo`, `since`, `spent`, `next` and
   `figure`. Its command follows the title whole, on a line of its own. No tick reminds of it.
 - **Reader checks.** What the schemas of v6 and v8 cannot say is checked here, and an event that breaks it

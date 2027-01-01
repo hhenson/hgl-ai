@@ -2583,57 +2583,128 @@ async fn a_large_bucket_is_told_for_each_unit_and_limit() {
     }
 }
 
+const TRACKED: &str = "1 active stall tracked for re-notification";
+
+impl Fleet {
+    /// Report the keys of forge's bucket as the event `id`, and expect this start of a title, or
+    /// no message.
+    async fn bucket(&mut self, up: &mut Up, id: &str, told: Option<&str>) {
+        self.inject_stall(&v8_example("bucket-size-keys", id));
+        assert_eq!(handled(up, id).await, Handled::Done);
+        match told {
+            Some(start) => {
+                let sent = self.attempts.recv().await.unwrap();
+                assert_eq!(sent.title, format!("{start}: {FORGE_KEYS}"), "{id}");
+            }
+            None => assert_eq!(self.item(id).await, None, "{id}"),
+        }
+    }
+
+    /// A `watch` tick, and what the health check `stalls` says after it.
+    async fn watched(&self, up: &mut Up, seq: u64, want: &str) {
+        let tick = format!("tick-{seq}");
+        self.stall_tick(&tick, "watch", seq, 300).await;
+        assert_eq!(handled(up, &tick).await, Handled::Done);
+        let check = self.check("stalls").await;
+        assert_eq!(check, (Level::Ok, want.into()), "{tick}");
+    }
+
+    async fn bucket_rule(&self, every: &str) {
+        let limits = json!({ "bucket_alert_every": every });
+        self.rule("stall_limits", limits).await;
+    }
+}
+
 /// The watcher reports a bucket once in each interval, with `watch` ticks in between. Each
 /// report is told, as still open, also one that comes some seconds early. One inside the
-/// interval is not, and the stall is over when a whole further interval was silent.
+/// interval is not, but it keeps the stall: that is over two intervals after the last report.
 #[tokio::test]
 async fn a_large_bucket_is_told_again_after_each_interval() {
     const DAY: i64 = 86_400;
     for (rule, every) in [(None, DAY), (Some("12h"), DAY / 2), (Some("30d"), 30 * DAY)] {
         let mut fleet = Fleet::new(&[]).await;
         if let Some(rule) = rule {
-            let limits = json!({ "bucket_alert_every": rule });
-            fleet.rule("stall_limits", limits).await;
+            fleet.bucket_rule(rule).await;
         }
         let mut up = fleet.start().await;
-        let mut ticks = 0;
-        for round in 0..3 {
-            let id = format!("bucket-{round}");
-            fleet.inject_stall(&v8_example("bucket-size-keys", &id));
-            let prefix = if round == 0 {
-                "stall"
-            } else {
-                "stall still open"
-            };
-            let sent = fleet.attempts.recv().await.unwrap();
-            assert_eq!(sent.title, format!("{prefix}: {FORGE_KEYS}"), "{rule:?}");
-            assert_eq!(handled(&mut up, &id).await, Handled::Done);
+        fleet.bucket(&mut up, "first", Some("stall")).await;
+        for seq in [1, 2] {
+            fleet.after(every / 4);
+            fleet.watched(&mut up, seq, TRACKED).await;
+        }
+        fleet.after(every / 2 - 5);
+        let again = Some("stall still open");
+        fleet.bucket(&mut up, "second", again).await;
+        fleet.after(every / 2);
+        fleet.bucket(&mut up, "soon", None).await;
 
-            // Two quiet cycles, and then a report that comes too soon.
-            for _ in 0..2 {
-                fleet.after(every / 4);
-                ticks += 1;
-                let tick = format!("tick-{ticks}");
-                fleet.stall_tick(&tick, "watch", ticks, 300).await;
-                assert_eq!(handled(&mut up, &tick).await, Handled::Done);
-            }
-            let soon = format!("soon-{round}");
-            fleet.inject_stall(&v8_example("bucket-size-keys", &soon));
-            assert_eq!(handled(&mut up, &soon).await, Handled::Done);
-            assert_eq!(fleet.item(&soon).await, None);
-            fleet.after(every / 2 - 5);
-        }
-        let tracked = "1 active stall tracked for re-notification";
-        for (wait, want) in [(0, tracked), (every, "no active stall")] {
-            fleet.after(wait);
-            ticks += 1;
-            let tick = format!("tick-{ticks}");
-            fleet.stall_tick(&tick, "watch", ticks, 300).await;
-            assert_eq!(handled(&mut up, &tick).await, Handled::Done);
-            assert_eq!(fleet.check("stalls").await, (Level::Ok, want.into()));
-        }
+        // Two and a half intervals less a second since the last message, two since the last
+        // report.
+        fleet.after(2 * every - 1);
+        fleet.watched(&mut up, 3, TRACKED).await;
+        fleet.after(1);
+        fleet.watched(&mut up, 4, "no active stall").await;
+        fleet.bucket(&mut up, "anew", Some("stall")).await;
         assert!(fleet.attempts.try_recv().is_err());
     }
+}
+
+/// A report is judged by the interval that the rules have then. A shorter one does not end the
+/// stall before the watcher has reported by it.
+#[tokio::test]
+async fn a_changed_interval_holds_for_the_next_report_of_a_bucket() {
+    const DAY: i64 = 86_400;
+    let mut fleet = Fleet::new(&[]).await;
+    fleet.bucket_rule("30d").await;
+    let mut up = fleet.start().await;
+    fleet.bucket(&mut up, "first", Some("stall")).await;
+    fleet.after(3 * DAY);
+    fleet.bucket_rule("1d").await;
+    fleet.watched(&mut up, 1, TRACKED).await;
+    let again = Some("stall still open");
+    fleet.bucket(&mut up, "by-day", again).await;
+    fleet.after(DAY);
+    fleet.bucket_rule("30d").await;
+    fleet.bucket(&mut up, "longer", None).await;
+}
+
+/// The longest interval that the rules take ends at no stamp, and is not cut.
+#[tokio::test]
+async fn a_bucket_with_the_longest_interval_stays_tracked() {
+    let mut fleet = Fleet::new(&[]).await;
+    fleet.bucket_rule("9999999d").await;
+    let mut up = fleet.start().await;
+    fleet.bucket(&mut up, "first", Some("stall")).await;
+    fleet.after(300 * 365 * 86_400);
+    fleet.watched(&mut up, 1, TRACKED).await;
+    fleet.bucket(&mut up, "centuries-later", None).await;
+}
+
+/// The spaces of a command can be part of an argument, and a secret in it is masked.
+#[tokio::test]
+async fn a_held_train_keeps_the_spaces_of_its_command() {
+    let mut fleet = Fleet::new(&[]).await;
+    let _up = fleet.start().await;
+    let command = "hgl-ai rules set lander.figures.red_builds 63 --reason 'red  build'";
+    let mut event = v8_example("train-held", "spaces");
+    event["body"]["command"] = json!(command);
+    fleet.inject_stall(&event);
+    let title = fleet.attempts.recv().await.unwrap().title;
+    assert!(
+        title.ends_with(&format!("\nTo go on: {command}")),
+        "{title}"
+    );
+
+    let secret = ["ghp_", &"a1B2".repeat(9)].concat();
+    event["env"]["id"] = json!("secret");
+    event["body"]["command"] = json!(format!("hgl-ai rules set --token {secret}"));
+    event["body"]["since"] = json!("20270101T092300Z");
+    fleet.inject_stall(&event);
+    let title = fleet.attempts.recv().await.unwrap().title;
+    assert!(
+        title.contains("To go on: hgl-ai") && !title.contains(&secret),
+        "{title}"
+    );
 }
 
 /// Another figure is another stall, and the command is shown whole under the title.

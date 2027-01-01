@@ -574,7 +574,7 @@ impl Notify {
                             Ok(still) => still,
                             Err(e) => return Handled::Stuck(e.to_string()),
                         };
-                    if !still || entry.is_quiet(at) {
+                    if !still || entry.is_quiet(at, &rules) {
                         resolved.insert(k.clone());
                     }
                 }
@@ -913,7 +913,7 @@ impl Unit for Notify {
         let urgent = rows.iter().any(|r| r.matches(kind, &msg.body));
         let (item, repeat, state_backed, stall_record) = if kind == STALL {
             let at = msg.accepted_at().unwrap_or_else(|| hub.clock().now());
-            match stall::decide(hub, msg, urgent, at).await {
+            match stall::decide(hub, msg, urgent, at, &rules).await {
                 Ok((stall::Decision::Duplicate, _)) => return Handled::Done,
                 Ok((stall::Decision::Suppress, key)) => (false, false, false, Some((at, key))),
                 Ok((
