@@ -72,6 +72,35 @@ pub(super) fn legacy(rules: &Value, repo: &str) -> Result<()> {
     Ok(())
 }
 
+/// A group of one proves the full gate of a train. The receiver's own settings
+/// admit the repository. The rules can withdraw it or select another proof.
+pub(super) fn full_train(rules: &Value, repo: &str) -> Result<()> {
+    let Some(lander) = rules.get("lander") else {
+        return Ok(());
+    };
+    let lander = lander.as_object().context("invalid lander rules")?;
+    for (key, required) in [
+        ("train_repositories", Value::Bool(true)),
+        ("group_proof", Value::from("full")),
+    ] {
+        let Some(rows) = lander.get(key) else {
+            continue;
+        };
+        let mut named = rows
+            .as_object()
+            .with_context(|| format!("invalid lander.{key}"))?
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case(repo));
+        let value = named.next().map(|(_, value)| value);
+        ensure!(named.next().is_none(), "ambiguous lander.{key} for {repo}");
+        ensure!(
+            value.is_none_or(|v| *v == required),
+            "lander.{key} for {repo} does not allow a full train gate"
+        );
+    }
+    Ok(())
+}
+
 fn exact(field: &str, expected: Option<&Value>, received: Option<&Value>) -> Result<()> {
     if expected == received {
         return Ok(());
