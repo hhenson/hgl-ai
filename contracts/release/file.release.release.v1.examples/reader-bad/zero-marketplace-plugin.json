@@ -1,26 +1,6 @@
 {
   "release": [
     {
-      "repo": "demo",
-      "pypi": [
-        "demo"
-      ],
-      "pypi_files": [
-        "*-{version}.tar.gz",
-        "*-{version}-*.whl"
-      ],
-      "version": {
-        "scheme": "semver",
-        "tag": "{version}",
-        "next": "tag",
-        "sources": []
-      },
-      "trigger": {
-        "kind": "none",
-        "timeout": "10m"
-      }
-    },
-    {
       "repo": "demo-editor",
       "version": {
         "source": "gradle-properties",

@@ -34,12 +34,12 @@
           "since": {
             "type": ["string", "null"],
             "pattern": "^[0-9]{8}T[0-9]{6}Z$",
-            "description": "UTC time of the recorded end, else the task's closure, else creation. Null when all are unknown."
+            "description": "UTC time of the recorded end, else the task's closure, else created_at with its fallback. Null when all are unknown."
           },
-          "created_at": {"type": "string", "pattern": "^[0-9]{8}T[0-9]{6}Z$", "description": "Creation time of the earliest tree in the place."},
+          "created_at": {"type": "string", "pattern": "^[0-9]{8}T[0-9]{6}Z$", "description": "Earliest creation time that tree reports for the place's trees. For a partial tree without a usable record, tree reports the directory's modification time, so the place can be older."},
           "life": {"type": ["integer", "null"], "minimum": 0, "description": "Tree's life number, null when unknown."},
           "size_bytes": {"type": ["integer", "null"], "minimum": 0, "description": "File bytes across the place's trees, counting hard links once. Null when unmeasured."},
-          "measured_at": {"type": ["string", "null"], "pattern": "^[0-9]{8}T[0-9]{6}Z$", "description": "Start of the last measurement attempt, null before the first."},
+          "measured_at": {"type": ["string", "null"], "pattern": "^[0-9]{8}T[0-9]{6}Z$", "description": "Start of the inventory refresh that made the last measurement attempt, null before the first. The walk of this place can start much later."},
           "in_use": {"type": "boolean", "description": "At least one tree had a user at the last look."},
           "trees": {"type": "array", "items": {"type": "string"}, "description": "Tree keys followed by a space and their creation time."},
           "opening": {"type": ["string", "null"], "description": "Last recorded opening ID, null when none applies."},

@@ -248,12 +248,12 @@
             }
           },
           "pypi_files": {
-            "description": "Optional file patterns for each package in pypi. Each pattern must match a file and each file must match a pattern. Use one {version} per pattern. * matches any sequence and ? matches one character. The reader checks that the patterns are distinct and that a nonempty list has packages in pypi.",
+            "description": "Optional file patterns for each package in pypi. Each pattern must match a file and each file must match a pattern. Use one {version} per pattern. * matches any sequence and ? matches one character. Each is one line of plain text, at most 150 bytes in UTF-8; maxLength counts characters. The reader checks the bytes, that the text is plain (no control, format or combining character, no space but U+0020, nothing that redaction changes), that the patterns are distinct and that a nonempty list has packages in pypi.",
             "type": "array",
             "items": {
               "type": "string",
               "maxLength": 150,
-              "pattern": "\\{version\\}",
+              "pattern": "^[^\\x00-\\x1F\\x7F-\\x9F\\u2028\\u2029]*\\{version\\}[^\\x00-\\x1F\\x7F-\\x9F\\u2028\\u2029]*$",
               "oneOf": [{}, {"pattern": "\\{version\\}.*\\{version\\}"}]
             }
           },
@@ -291,9 +291,7 @@
               "properties": {
                 "kind": { "description": "`Target`; `jetbrains-marketplace` and `script` only in an `AdapterRelease` (`AdapterTargetKind`).", "type": "string", "enum": ["github-release", "homebrew-tap", "jetbrains-marketplace", "script"] },
                 "plugin": {
-                  "description": "Optional JetBrains Marketplace plugin number for a jetbrains-marketplace target. The publication check needs it.",
-                  "type": "integer",
-                  "minimum": 1
+                  "description": "Optional. In a jetbrains-marketplace target, the plugin's number there, an integer above 0. The publication check needs it and checks it (reader check); the schema holds no type, as the key is open in the other kinds. In a target of another kind, the adapter's own input, of any type."
                 },
                 "name": { "description": "Its check after publication is the step `check-<name>` of `doc.release.run`, which `settle` and `evt.release.published` name too, so the name fits all three (reader check, hgl-ai#4665): 1 to 94 letters, digits, `.`, `_` and `-`, the first a letter or a digit. No two targets of an entry have one name, and none is `pypi` where the entry has `pypi`, whose check is `check-pypi`.", "type": "string" }
               }
