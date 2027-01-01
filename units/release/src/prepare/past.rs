@@ -251,7 +251,7 @@ impl Preparer {
     /// Do what the operator asks of the open run. An error is the hub's, and nothing is known
     /// of what was written.
     pub async fn act(&self, asked: &Asked<'_>) -> Result<Started> {
-        let _busy = self.busy.lock().await;
+        let _turn = self.take(asked.repo).await;
         let (hub, repo) = (self.hub.as_ref(), asked.repo);
         let mut record = Record {
             // An id is a part of a key as it is, as in the kit's own claim.

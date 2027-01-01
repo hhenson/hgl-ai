@@ -235,12 +235,8 @@ impl Build {
         Self { tmp, recipe, opts }
     }
 
-    fn run<const WIDTH: usize>(
-        &self,
-        exec: &impl Executor,
-        cancel: &Cancel,
-        mut progress: impl FnMut(&Summary),
-    ) -> Driven {
+    /// The place of this build, and what the builder says of it.
+    fn job(&self) -> (Workspace, Meta) {
         let path = self.tmp.path().display().to_string();
         let builder_job = matches!(self.opts.sdk_authority, super::SdkAuthority::Current);
         let ws = Workspace {
@@ -252,19 +248,35 @@ impl Build {
             base_sha: None,
             slot: false,
         };
-        drive_at_width::<WIDTH>(
-            exec,
-            &ws,
-            &self.recipe,
-            &Meta {
-                builder_job,
-                head: self.opts.gate.then(|| "a".repeat(40)),
-                ..Default::default()
-            },
-            &self.opts,
-            cancel,
-            &mut progress,
-        )
+        let meta = Meta {
+            builder_job,
+            head: self.opts.gate.then(|| "a".repeat(40)),
+            ..Default::default()
+        };
+        (ws, meta)
+    }
+
+    fn run<const WIDTH: usize>(
+        &self,
+        exec: &impl Executor,
+        cancel: &Cancel,
+        mut progress: impl FnMut(&Summary),
+    ) -> Driven {
+        let (ws, meta) = self.job();
+        let (recipe, opts) = (&self.recipe, &self.opts);
+        drive_at_width::<WIDTH>(exec, &ws, recipe, &meta, opts, cancel, &mut progress)
+    }
+
+    /// Up to `pack`, with what waits for it.
+    fn run_for_pack(
+        &self,
+        exec: &impl Executor,
+        ws: &Workspace,
+        meta: &Meta,
+    ) -> (Driven, super::Candidates) {
+        let (recipe, opts) = (&self.recipe, &self.opts);
+        let cancel = Cancel::default();
+        super::drive_for_pack(exec, ws, recipe, meta, opts, None, &cancel, &mut |_| {})
     }
 }
 
@@ -825,22 +837,8 @@ async fn gate_cache_candidates_renew_seed_and_log_skip_reasons() {
             url: Some(deferred_lane.path().display().to_string()),
             active: true,
         });
-        let path = b.tmp.path().display().to_string();
         let cache = b.tmp.path().join("ccache");
-        let ws = Workspace {
-            src: path.clone(),
-            build: path.clone(),
-            job: Some(path.clone()),
-            tmp: path,
-            clone: None,
-            base_sha: None,
-            slot: false,
-        };
-        let meta = Meta {
-            builder_job: true,
-            head: Some("a".repeat(40)),
-            ..Default::default()
-        };
+        let (ws, meta) = b.job();
         let stats_body = clean_stats.clone();
         let ex = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
             if step.name != "post-check" {
@@ -852,16 +850,7 @@ async fn gate_cache_candidates_renew_seed_and_log_skip_reasons() {
             pass()
         });
         let cancel = Cancel::default();
-        let (driven, pending) = super::drive_for_pack(
-            &ex,
-            &ws,
-            &b.recipe,
-            &meta,
-            &b.opts,
-            None,
-            &cancel,
-            &mut |_| {},
-        );
+        let (driven, pending) = b.run_for_pack(&ex, &ws, &meta);
         assert_eq!(driven.summary.status, BuildStatus::Pass);
         let pending = pending.cxx.expect("deferred candidate");
         // Not indexed before packing finishes.
@@ -917,32 +906,9 @@ fn only_a_build_that_runs_a_step_has_a_rust_candidate() {
         if !runs {
             b.opts.left_out.insert("check".into());
         }
-        let path = b.tmp.path().display().to_string();
-        let ws = Workspace {
-            src: path.clone(),
-            build: path.clone(),
-            job: Some(path.clone()),
-            tmp: path,
-            clone: None,
-            base_sha: None,
-            slot: false,
-        };
-        let meta = Meta {
-            builder_job: true,
-            head: Some("a".repeat(40)),
-            ..Default::default()
-        };
+        let (ws, meta) = b.job();
         let ex = Script(|_: &StepSpec, _: &Path, _: &Cancel| pass());
-        let (driven, pending) = super::drive_for_pack(
-            &ex,
-            &ws,
-            &b.recipe,
-            &meta,
-            &b.opts,
-            None,
-            &Cancel::default(),
-            &mut |_| {},
-        );
+        let (driven, pending) = b.run_for_pack(&ex, &ws, &meta);
         assert_eq!(driven.summary.status, BuildStatus::Pass);
         assert!(driven.summary.tree.is_some());
         assert_eq!(pending.rust.is_some(), runs);

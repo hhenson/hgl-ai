@@ -417,6 +417,9 @@ impl Script {
                 "HEAD",
                 "--",
             ] => &format!("{tip} {TREE}"),
+            ["log", .., "--format=%H %ct", "-1", HEAD, "--", "kit"] => {
+                &format!("{MAIN} 1797413412")
+            }
             ["rev-parse", "HEAD"] | ["log", ..] => tip,
             ["--no-replace-objects", "show", "--no-patch", .., at, "--"] => {
                 &self.commit(at).join("\0")

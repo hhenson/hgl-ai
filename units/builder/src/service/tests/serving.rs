@@ -3995,3 +3995,40 @@ async fn the_lane_passes_the_checks_proof_base_only_to_proof_compile() {
         );
     }
 }
+
+/// hgl-ai#7851: a person reads it in the record. No other build has it, and no event.
+#[tokio::test(start_paused = true)]
+async fn only_the_record_of_an_artifact_names_the_kit_of_its_landed_commit() {
+    use crate::unit::HOME;
+
+    for purpose in ["ready", "artifact"] {
+        let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+        let mut ask = site.ask(FIRST);
+        if purpose == "artifact" {
+            site.script.tree.lock().unwrap().checkout["key"] =
+                format!("host-a={HOME}={}", crate::lane::FIRST_POOL_TREE).into();
+            let body = json!({"id":FIRST,"repo":HOME,"unit":"demo","head":HEAD,
+                "purpose":purpose,"platform":"linux","arch":site.worker.lane.arch});
+            let asked = json!({"event":{"body":body}});
+            ask = site.worker.initial(site.h.as_ref(), FIRST, asked);
+        }
+        site.worker.submit(site.h.clone(), ask).await.unwrap();
+        let row = site.ended(FIRST).await;
+        site.worker.drained().await;
+        assert_eq!(row["status"], "pass", "{row}");
+        let kit = json!({"commit":crate::lane::scripted::MAIN,"time":"20261216T093012Z"});
+        let expected = if purpose == "artifact" {
+            kit
+        } else {
+            Value::Null
+        };
+        assert_eq!(row["kit"], expected, "{row}");
+        let errors = Contracts::built()
+            .unwrap()
+            .check_value("doc.builder.build.v2", &row);
+        assert!(errors.iter().all(|e| !e.contains("kit")), "{errors:?}");
+        let sent = site.memory.stored();
+        let built = sent.iter().find(|s| s.subject == BUILT).unwrap();
+        assert!(built.decode().unwrap().body["kit"].is_null());
+    }
+}
