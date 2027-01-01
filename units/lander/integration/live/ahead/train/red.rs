@@ -560,26 +560,37 @@ async fn a_member_is_kept_out_by_the_decision_alone() -> Result<()> {
 #[tokio::test]
 async fn past_the_figure_the_train_waits_and_health_names_it() -> Result<()> {
     let red: Rule = |_, unit| unit == "demo";
-    // Two probes, and then the rest needs three units: that does not fit.
-    let mut play = stack_of(&SHARED, Work::BuildFails, 4, red).await?;
-    let waits = |hub: &MemoryHub| holds(hub, 39, "figures.red_builds is 4");
+    // Two probes. The rest needs three units and gets them all the same. It fails again, and
+    // one more probe does not fit.
+    let mut play = stack_of(&SHARED, Work::BuildFails, 2, red).await?;
+    let waits = |hub: &MemoryHub| holds(hub, 39, "figures.red_builds is 2");
     while !play.step(waits).await? {
         play = play.restarted().await?;
     }
     let asked = play.asked().await?;
     assert_eq!(
         asked[1..],
-        [row_of(&["demo"], &[34, 35, 36]), row_of(&["demo"], &[34])]
+        [
+            row_of(&["demo"], &[34, 35, 36]),
+            row_of(&["demo"], &[34]),
+            row_of(&["next", "demo", "builder"], &[35, 36, 37, 38, 39]),
+        ]
     );
     assert_eq!(play.back().len(), 1);
     let said = health(&play.run.fleet).await?;
     for part in [
         "the train waits for a person: 2 extra builds",
-        "the next step takes 3 more",
+        "the next step takes 1 more",
+        "hgl-ai rules set lander.figures.red_builds 3 --reason TEXT",
         "look at main and at the builder first",
     ] {
         assert!(said.contains(part), "{said}");
     }
+    let hub = play.run.fleet.hub("lander");
+    let rows = Journal::train_status(hub.as_ref(), Some("demo")).await?;
+    let held = rows[0].held.as_ref().unwrap();
+    assert_eq!((held.spent, held.next, held.figure), (2, 1, 2));
+    assert!(rows[0].to_string().ends_with(&held.command));
 
     let play = play.restarted().await?;
     idle(&play.run).await;
@@ -718,11 +729,11 @@ const FILES: [&str; 4] = ["src/a", "src/b", "src/c", "src/d"];
 /// `main` is red, so everybody looks at fault. The first went back when the figure ended it.
 #[tokio::test]
 async fn without_units_the_train_waits_past_the_figure_until_that_is_higher() -> Result<()> {
-    // Two probes and the two platforms of the next whole gate are four.
-    let mut play = whole_stack_of(&FILES, Work::BuildFails, 4, |_, _| true).await?;
+    // The two platforms of the next whole gate are free. The probe after it does not fit.
+    let mut play = whole_stack_of(&FILES, Work::BuildFails, 2, |_, _| true).await?;
     let waits = |hub: &MemoryHub| {
         let last = told(hub, 37).pop();
-        last.is_some_and(|m| row(&m, 5).1.contains("figures.red_builds is 4"))
+        last.is_some_and(|m| row(&m, 5).1.contains("figures.red_builds is 2"))
     };
     while !play.step(waits).await? {
         play = play.restarted().await?;
