@@ -1,10 +1,14 @@
 //! Where an ask stands: v2's nine prerequisites (`crates/gh/src/land/check.rs`
 //! `NAMES`, `Line`, `Report`), filled by the same judge that dispatches.
 use crate::{
-    evidence::WriterConflict, git::full_head, journal::GateUnit, overrides::is_plain,
-    queue::LandAsk, redact::redact,
+    evidence::WriterConflict,
+    git::full_head,
+    journal::GateUnit,
+    judgement::{self, Judgement, Line, Need, Needed, Told},
+    overrides::is_plain,
+    queue::LandAsk,
+    redact::redact,
 };
-use hgl_ai_kit::clock::utc_stamp;
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -28,6 +32,16 @@ pub enum Status {
     Holds,
     Missing,
     Fails,
+}
+
+impl From<Status> for judgement::Status {
+    fn from(status: Status) -> Self {
+        match status {
+            Status::Holds => Self::Holds,
+            Status::Missing => Self::Missing,
+            Status::Fails => Self::Fails,
+        }
+    }
 }
 
 /// The two words of `evt.lander.refused` that end an ask.
@@ -227,6 +241,12 @@ struct Row {
     lacked: Option<String>,
 }
 
+/// What the review stopped on, as data. The last one counts.
+enum Against {
+    Chain(String),
+    Writers(Vec<String>),
+}
+
 #[derive(Default)]
 pub struct Standing {
     pub(crate) risk_complete: bool,
@@ -235,7 +255,7 @@ pub struct Standing {
     rows: BTreeMap<usize, Row>,
     /// In the order judged, for a caller that needs every item to hold.
     pub(crate) first: Option<anyhow::Error>,
-    review: Option<Value>,
+    against: Option<Against>,
     /// Who brought the owner's word for the ask, and its thread.
     pub(crate) word: Option<String>,
     /// No override lands this head now, so none is named.
@@ -302,9 +322,9 @@ impl Standing {
         if let Some(Broken(at)) = e.downcast_ref()
             && full_head(at)
         {
-            self.review = Some(json!({"breaks_at":at}));
+            self.against = Some(Against::Chain(at.clone()));
         } else if let Some(conflict) = e.downcast_ref::<WriterConflict>() {
-            self.review = Some(json!(conflict));
+            self.against = Some(Against::Writers(conflict.wrote.clone()));
         }
         let item = unmet.and_then(|u| u.item).unwrap_or(item);
         let old = self.rows.get(&item);
@@ -480,6 +500,59 @@ impl Standing {
             .collect()
     }
 
+    /// What was judged of this head, as a value.
+    pub fn judgement(&self, head: &str, main: Option<&str>) -> Judgement {
+        let mut lines: Vec<_> = (1..=7).map(|n| self.judged(n)).collect();
+        // Only a reason not to join makes a line of its own.
+        let batch = self.rows.get(&9);
+        lines.push(Line {
+            item: 9,
+            status: batch.map_or(judgement::Status::Holds, |row| row.status.into()),
+            needed: Needed {
+                join: true,
+                land: false,
+            },
+            record: batch.map_or("land singly".into(), |row| row.record.clone()),
+            exception: None,
+            needs: Vec::new(),
+        });
+        let wrote = match &self.against {
+            Some(Against::Writers(wrote)) => Some(wrote.clone()),
+            _ => None,
+        };
+        Judgement::new(
+            head.into(),
+            main.map(str::to_owned),
+            wrote,
+            lines,
+            self.gone,
+        )
+    }
+
+    /// One of the seven prerequisites.
+    fn judged(&self, item: usize) -> Line {
+        let flow = self.flow.as_ref();
+        let row = self.rows.get(&item);
+        let needs = match &self.against {
+            Some(Against::Chain(at)) if item == 2 => vec![Need::Chain {
+                breaks_at: at.clone(),
+            }],
+            _ => Vec::new(),
+        };
+        Line {
+            item,
+            status: row.map_or(judgement::Status::Unjudged, |row| row.status.into()),
+            needed: Needed {
+                // Without a flow a member needs everything but its own gate.
+                join: flow.map_or(item != 5, |f| f.join(item)),
+                land: self.needs(item),
+            },
+            record: self.row(item).record,
+            exception: flow.and_then(|f| f.exception(item)),
+            needs,
+        }
+    }
+
     /// `evt.lander.status.v1`, its body.
     pub fn status(
         &self,
@@ -488,100 +561,12 @@ impl Standing {
         units: &[GateUnit],
         place: (usize, usize),
     ) -> Value {
-        let mut asked = format!("asked {} by {}", utc_stamp(ask.asked_at), ask.request);
-        if let Some(word) = &self.word {
-            asked += &line(&format!(", at the owner's word from {word}"));
-        }
-        // The way out (#4306), where it can land this head.
-        if !self.holds() && !self.gone {
-            let (repo, pr, head) = (&ask.repo, ask.pr, &ask.head);
-            let way = format!(
-                ". Past what is unmet: hgl-ai land override merge {repo}#{pr} {head} --reason TEXT"
-            );
-            // The command stays whole. The end of the owner's thread goes first.
-            let room = LINE.saturating_sub(way.len());
-            asked = line(&asked).chars().take(room).collect();
-            asked += &way;
-        }
-        let asked = line(&asked);
-        let rows: Vec<_> = (1..=9)
-            .map(|n| match n {
-                8 => Row {
-                    stale: false,
-                    status: Status::Holds,
-                    record: asked.clone(),
-                    end: None,
-                    lacked: None,
-                },
-                9 if !self.rows.contains_key(&9) => Row {
-                    stale: false,
-                    status: Status::Holds,
-                    record: "land singly".into(),
-                    end: None,
-                    lacked: None,
-                },
-                n => {
-                    let mut row = self.row(n);
-                    if n <= 7
-                        && let Some(why) = self.flow.as_ref().and_then(|f| f.exception(n))
-                    {
-                        row.record = line(&if row.status == Status::Holds {
-                            why
-                        } else {
-                            format!("{why}. {}", row.record)
-                        });
-                    }
-                    row
-                }
-            })
-            .collect();
-        let named = |status| {
-            rows.iter()
-                .zip(NAMES)
-                .filter(|(r, _)| r.status == status)
-                .map(|(_, name)| name)
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        let (fails, missing) = (named(Status::Fails), named(Status::Missing));
-        let (outcome, said) = match (fails.is_empty(), missing.is_empty()) {
-            (false, _) => ("fails", format!("fails: {fails}")),
-            (true, false) => ("not_ready", format!("missing: {missing}")),
-            (true, true) => ("ready", "all hold; land singly".into()),
-        };
-        // Include the result of the review check in the summary once the
-        // pull request is known and the review has actually been judged.
-        let said = match (&rows[0], self.rows.get(&2)) {
-            (first, _) if first.status != Status::Holds => format!("{said} ({})", first.record),
-            (_, Some(review)) if review.status != Status::Holds => {
-                format!("{said} ({})", review.record)
-            }
-            _ => said,
-        };
-        let lines: Vec<_> = rows
-            .iter()
-            .enumerate()
-            .map(|(i, r)| json!({"item":i + 1,"name":NAMES[i],"status":r.status,"record":r.record}))
-            .collect();
-        let mut body = json!({
-            "repo":ask.repo,
-            "pr":ask.pr,
-            "head":ask.head,
-            "main":main,
-            "outcome":outcome,
-            "summary":line(&format!("{}#{} at {}: {said}", ask.repo, ask.pr, &ask.head[..12])),
-            "ready_too":[],
-            "lines":lines,
-            "request":ask.request,
-            "queue":{"place":place.0,"of":place.1}
-        });
-        if !units.is_empty() {
-            body["units"] = json!(units);
-        }
-        if let Some(review) = &self.review {
-            body["review"] = review.clone();
-        }
-        body
+        self.judgement(&ask.head, main).status(&Told {
+            ask,
+            word: self.word.as_deref(),
+            units,
+            place,
+        })
     }
 }
 
