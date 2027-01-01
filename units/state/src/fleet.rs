@@ -617,13 +617,20 @@ impl Fleet {
     fn result(&mut self, e: &Event, out: &mut BTreeMap<String, Value>) {
         // Other seats can reuse the work even after this seat cleared.
         self.requests.discover(e);
+        let early = self.requests.seen(e);
         let Ok(Some(request)) = &e.request else {
             return;
         };
         let key = &request.seat;
-        if self.seats.get(key).is_some_and(|s| s["state"] == "cleared")
-            || !self.requests.result(request.clone(), e)
-        {
+        if self.seats.get(key).is_some_and(|s| s["state"] == "cleared") {
+            return;
+        }
+        let mut changed = self.requests.result(request.clone(), e);
+        for msg in &early {
+            let verdict = Event::new(msg, e.at.clone());
+            changed |= self.requests.result(request.clone(), &verdict);
+        }
+        if !changed {
             return;
         }
         if let Some(s) = self.seats.get_mut(key) {

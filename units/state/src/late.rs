@@ -1,6 +1,5 @@
 //! A review can precede the PR's task link (hgl-ai#4445), and a copied
-//! Ready result can precede the build that proves what it replaces. A verdict
-//! can precede the build that it has to match (hgl-ai#7392).
+//! Ready result can precede the build that proves what it replaces.
 //! Keep the picture before the first affected event so only events since
 //! then need folding again. The result is that of a full fold.
 use super::*;
@@ -56,13 +55,6 @@ impl Picture {
                 self.keep_link(e, Link::Build(id.into()));
             }
             self.fleet.requests.defer(id);
-            return;
-        }
-        if let Some(id) = self.fleet.requests.missing_build(e) {
-            if !self.far {
-                self.keep_link(e, Link::Build(id.into()));
-            }
-            self.fleet.requests.await_build(e, id);
             return;
         }
         if self.far || e.task().is_some() {
@@ -121,7 +113,7 @@ impl Picture {
             {
                 continue;
             } else if self.fleet.requests.late_source(&event).is_some() {
-                "is a build that an event before this picture needs"
+                "identifies the source of a build copy before this picture"
             } else if self.table.discover(&event, &mut heads) {
                 "links a pull request whose first events are too far back"
             } else {

@@ -182,6 +182,40 @@ async fn a_verdict_counts_only_once_its_build_is_seen() {
 }
 
 #[tokio::test]
+async fn an_early_verdict_counts_after_the_build_that_an_ask_waits_for() {
+    let [pass, verdict] = merged();
+    // The ask waits for a build again, or for the test of an older build.
+    let stopped = retry(&pass);
+    let mut older = pass.clone();
+    older["body"]["id"] = json!("20261220-010000-ab0008");
+    let mut fresh = pass.clone();
+    fresh["body"]["replaces"] = older["body"]["id"].clone();
+    for (before, build, on) in [(stopped, pass, "build"), (older, fresh, "test")] {
+        let mut early = vec![seat(&build), before];
+        early.extend(mismatches(&verdict));
+        for right in [false, true] {
+            let mut events = early.clone();
+            events.extend(right.then(|| verdict.clone()));
+            let built = events.len();
+            events.extend([build.clone(), verdict.clone()]);
+            let states = replay_steps(&events).await;
+            for state in &states[1..built] {
+                assert_eq!(state[IMPL]["waits"]["on"], on);
+            }
+            let waits = &states[built][IMPL]["waits"];
+            assert_eq!(waits.is_null(), right, "{on}: {waits}");
+            if !right {
+                assert_eq!(waits["on"], "test");
+                assert_eq!(waits["result"], "running");
+            }
+            let end = &states[built + 1];
+            assert!(end[IMPL]["waits"].is_null(), "{on}");
+            assert_eq!(end["doc.state.task.demo.7"]["state"]["name"], "QUEUED");
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_verdict_of_the_head_alone_ends_its_wait_and_not_that_of_a_merged_ready() {
     let alone = example("evt.builder.built.v4", "ready-head-alone");
     let mut with_tree = alone.clone();

@@ -89,6 +89,15 @@ struct Build {
     work: String,
 }
 
+/// A verdict that waits for its build.
+#[derive(Clone, Serialize, Deserialize)]
+struct Early {
+    request: Request,
+    build: String,
+    message: Value,
+    place: Place,
+}
+
 /// What a Ready build was made from.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct Source {
@@ -439,11 +448,11 @@ pub(super) struct Requests {
     // Judged Ready sources and the copies still missing their source.
     fresh: BTreeMap<String, String>,
     unresolved: BTreeSet<String>,
-    // The Ready builds seen for each ask, by ID, and those that a verdict named
-    // before they were seen.
+    // The Ready builds seen for each ask, by ID.
     #[serde(with = "saved::nested")]
     sources: BTreeMap<Request, BTreeMap<String, Source>>,
-    unseen: BTreeSet<(Request, String)>,
+    // The verdicts that came before the build that they have to match.
+    early: Vec<Early>,
     test_notes: BTreeMap<String, TestRun>,
     admissions: BTreeMap<String, TestAdmission>,
     // The workers that had a turn that an `assign` began.
@@ -494,25 +503,22 @@ impl Requests {
         self.sources.get(request)?.get(build)
     }
 
-    /// The build that the verdict `e` names and that was not seen yet. Until
-    /// it is, the verdict counts for nothing.
-    pub fn missing_build<'a>(&self, e: &Event<'a>) -> Option<&'a str> {
-        let id = judged_build(e)?;
-        let request = e.request.as_ref().ok()?.as_ref()?;
-        let open = self
-            .attempts
-            .get(request)
-            .is_none_or(|a| !a.over && a.build.as_ref().is_none_or(|build| build.id == id));
-        (open
-            && self.source(request, id).is_none()
-            && !self.unseen.contains(&(request.clone(), id.into())))
-        .then_some(id)
-    }
-
-    pub fn await_build(&mut self, e: &Event, id: &str) {
-        if let Ok(Some(request)) = &e.request {
-            self.unseen.insert((request.clone(), id.into()));
-        }
+    /// Keep what the Ready build `e` was made from, and give the verdicts that
+    /// came before it, in order. They take effect after it: only then does the
+    /// ask wait for their test.
+    pub fn seen(&mut self, e: &Event) -> Vec<Message> {
+        let Some((request, id)) = ready_build(e) else {
+            return Vec::new();
+        };
+        let (now, early) = std::mem::take(&mut self.early)
+            .into_iter()
+            .partition::<Vec<_>, _>(|v| v.request == request && v.build == id);
+        self.early = early;
+        let builds = self.sources.entry(request).or_default();
+        builds.entry(id.into()).or_insert_with(|| Source::read(e.b));
+        now.into_iter()
+            .filter_map(|v| Message::decode(&serde_json::to_vec(&v.message).ok()?, v.place).ok())
+            .collect()
     }
 
     // Only an ask already judged needs evidence that the copy replaces
@@ -535,24 +541,13 @@ impl Requests {
     }
 
     pub fn late_source<'a>(&self, e: &Event<'a>) -> Option<&'a str> {
-        if let Some((request, id)) = ready_build(e)
-            && self.source(&request, id).is_none()
-            && self.unseen.contains(&(request, id.into()))
-        {
-            return Some(id);
-        }
         let (id, _) = replacement(e)?;
         self.unresolved.contains(id).then_some(id)
     }
 
     // A source can be published after its copy. Discover the link before
     // folding so the copy and its tests take effect at their own places.
-    // So can a build after the verdict that names it.
     pub fn discover(&mut self, e: &Event) {
-        if let Some((request, id)) = ready_build(e) {
-            let builds = self.sources.entry(request).or_default();
-            builds.entry(id.into()).or_insert_with(|| Source::read(e.b));
-        }
         if let Some((id, old)) = replacement(e) {
             self.fresh.insert(id.into(), old.into());
         }
@@ -746,10 +741,20 @@ impl Requests {
         if self.attempts.get(&request).is_some_and(|a| a.over) {
             return false;
         }
-        if let Some(id) = judged_build(e)
-            && !self.source(&request, id).is_some_and(|s| s.tested_by(b))
-        {
-            return false;
+        if let Some(build) = judged_build(e) {
+            match self.source(&request, build) {
+                Some(source) if source.tested_by(b) => {}
+                Some(_) => return false,
+                None => {
+                    self.early.push(Early {
+                        request,
+                        build: build.into(),
+                        message: e.msg.to_json(),
+                        place: e.msg.place.clone(),
+                    });
+                    return false;
+                }
+            }
         }
         let waits = self.by_seat.entry(request.seat.clone()).or_default();
         let previous = waits.iter().position(|p| p.request == request);
