@@ -2329,16 +2329,22 @@ Deploy has recorded the roll as done by then (#8557), and refuses the next one. 
 systemctl --user show -p Id,ActiveState hgl-v3-state-a.service hgl-v3-state-b.service
 ```
 
-- One `deactivating`, the other `active`: a handoff is under way, or it failed and the log of state
-  says `handoff failed; continuing to serve`. After a failure ask again: `systemctl --user kill
-  --signal=SIGTERM --kill-whom=main SERVICE`, with the `deactivating` one. If it cannot succeed, end
-  that one with the SIGKILL above. The other takes over once the lease of two minutes has run out,
-  and reads first what it has not read.
-- One `deactivating`, the other idle: nothing is there to hand over to. End it with the SIGKILL, and
-  start the slot that is enabled.
-- One `active`, the other `inactive` or `failed`: state runs as it should. After a failed roll it can
-  still wait for the standby that is gone, so a stop of it may not end (#8552). As the other slot is
-  idle, the SIGKILL ends that stop and takes nothing from a standby.
+The proof of a failure is the line `handoff failed; continuing to serve` in `state.log`, later than
+the last stop signal. Without it the old state waits for its standby, for the hub, or for its own
+work and messages, however long that takes: let it. It serves on until a handoff is accepted.
+
+- One `deactivating`, the other `active`: a handoff is under way, unless the log has that line. After
+  it ask again: `systemctl --user kill --signal=SIGTERM --kill-whom=main SERVICE`, with the
+  `deactivating` one.
+- One `deactivating`, the other idle: it ends by itself, unless the log has that line. After it
+  nothing is left to hand over to, and asking again only repeats the wait.
+- One `active`, the other `inactive` or `failed`: state runs as it should. After a failed roll a stop
+  of it can still wait for the standby that is gone (#8552), and then the log gets that line too.
+
+**SIGKILL is the last resort**, your choice once the log has that line and no handoff can succeed.
+It is the command above for a service that hangs. The writer then does not release its lease, so the
+next state takes over only when the two minutes of the lease have run out, and recovers as after a
+crash. If no other slot runs, start the one that is enabled.
 
 **State on a host from before #8528.** Its service has systemd's 90 seconds, and its profile has no
 `hands_over`, so a roll kills the old state before its standby is ready. Both have to change:
@@ -2347,14 +2353,15 @@ systemctl --user show -p Id,ActiveState hgl-v3-state-a.service hgl-v3-state-b.se
 2. Look at both slots as above. Go on only with one `active` and the other `inactive` or `failed`.
    Else settle the handoff first: `--back` refuses while the other slot still works.
 3. `install pair state --back`. It waits for the end of the slot before the single service starts.
-   Where the slot has the new limit already and waits for a standby that is gone, that wait has no
-   end: if it takes longer than `[kit] stop_for` and a minute, give the slot the SIGKILL from another
-   shell. The command then goes on by itself.
+   After a failed roll, a slot that has the new limit already can wait for the standby that is gone.
+   It serves on meanwhile, and after `handoff_seconds` the log has the line above. Only then the
+   SIGKILL from another shell is a way on: the other slot is idle since step 2, so no handoff can
+   succeed. The command then goes on by itself. Without that line leave it to end.
 4. As root: remove `/opt/hgl-v3/units/state`, and run `install pairs FILE` with a `[unit.state]` of
    the program and release that run now, without `hands_over`.
 5. As the login: `install pair state`, then give it to the agent again.
 
-State is down for a moment in 3 and in 5, and for the two minutes of the lease after a SIGKILL.
+State is down for a moment in 3 and in 5, and after a SIGKILL until the lease has run out.
 `install pair state` alone is not enough: it writes the new limit, but the helper still waits for
 the old state within `manager_seconds`, so a longer handoff fails the roll. A Mac runs no state, so
 its `ExitTimeOut` stays.
