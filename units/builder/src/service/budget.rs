@@ -141,8 +141,8 @@ fn can_plan(step: &Step, row: &Value, cut: bool) -> bool {
 }
 
 /// Whether the packed recipe `bytes` of the pass `old` bears out the refusal in `run`: it is
-/// the one that the tester read, and of the steps that run the first one with the largest
-/// limit of its own is the step that the refusal names.
+/// the one that the tester read, and of the steps that run the first one in plan order with the
+/// largest limit of its own is the step that the refusal names.
 fn reported(run: &Value, old: &Value, bytes: &[u8]) -> Result<()> {
     ensure!(
         run["recipe_rev"] == crate::lane::digest(bytes),
@@ -163,10 +163,15 @@ fn reported(run: &Value, old: &Value, bytes: &[u8]) -> Result<()> {
             .filter_map(|s| Some((*s, unplanned(s)?)))
             .collect(),
         Some(plan) => {
-            let row = |s: &Step| plan.iter().find(|row| row["name"] == *s.name).cloned();
-            let rows: Vec<_> = here.iter().filter_map(|s| Some((*s, row(s)?))).collect();
+            // In the order of the plan: of equal limits the tester names the first one there.
+            let is_of = |s: &Step, row: &Value| row["name"] == *s.name;
+            let step = |row: &Value| here.iter().copied().find(|s| is_of(s, row));
+            let rows: Vec<_> = (plan.iter())
+                .filter_map(|row| Some((step(row)?, row.clone())))
+                .collect();
             ensure!(
-                plan.len() == here.len() && rows.len() == here.len(),
+                plan.len() == here.len()
+                    && here.iter().all(|s| plan.iter().any(|row| is_of(s, row))),
                 "tests.toml has other steps than the plan"
             );
             let cut = recipe.release.is_some();

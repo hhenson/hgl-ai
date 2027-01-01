@@ -4,6 +4,7 @@ use super::*;
 use crate::lane::scripted::{Place, Script};
 use faulty::{Fault, Faulty};
 use hgl_ai_kit::clock::ScriptedClock;
+use hgl_ai_kit::testing::player::{UnitToml, doc_contracts_of};
 
 const TASK: &str = "host-a=demo=12";
 const ROW: &str = "doc.builder.landing.demo.12";
@@ -1507,7 +1508,58 @@ fn standing(root: &std::path::Path, issue: u64) -> Value {
 async fn left_doc(site: &Ended) -> Value {
     site.worker.look_at_left(site.h.as_ref()).await.unwrap();
     let name = format!("{}host-a", left::LEFT);
-    site.h.doc_get(&name).await.unwrap().unwrap().value
+    let told = site.h.doc_get(&name).await.unwrap().unwrap().value;
+    // As the contract player asks of each document that another unit can read.
+    let unit: UnitToml = toml::from_str(include_str!("../../../unit.toml")).unwrap();
+    assert_eq!(doc_contracts_of(&unit, &name), ["doc.builder.left.v1"]);
+    let errors = Contracts::built()
+        .unwrap()
+        .check_value("doc.builder.left.v1", &told);
+    assert!(errors.is_empty(), "{errors:?}");
+    told
+}
+
+/// hgl-ai#8289: the writer is done, and a reader still works in a checkout of its own.
+#[tokio::test(start_paused = true)]
+async fn a_place_where_only_a_reader_works_is_in_use_and_counts_its_checkout() {
+    const MIB: u64 = 1 << 20;
+    let site = Ended::new().await;
+    let places = tempfile::tempdir().unwrap();
+    let free = undated(&site, places.path()).await;
+    let list = |row: &Value| site.script.tree.lock().unwrap().list = Some(json!([row]));
+    let read = places.path().join("demo-12-read-1");
+    std::fs::create_dir_all(&read).unwrap();
+    std::fs::write(read.join("out"), vec![1; 2 << 20]).unwrap();
+    let seat = json!({"kind":"worker","role":"review","repo":"demo","issue":12});
+    let mut works = free.clone();
+    works["reads"] = json!([{"path":read,"user":{"kind":"turn","seat":seat,"turn":"t"}}]);
+    let mut idle = free.clone();
+    idle["reads"] = json!([{"path":read}]);
+
+    // No time passes, so an idle size that is remembered would still count.
+    for (what, row, in_use, size) in [
+        ("a reader at the first look", &works, true, 3 * MIB),
+        ("the reader is done", &idle, false, 3 * MIB),
+        ("its checkout is gone", &free, false, MIB),
+        ("an idle one that is new", &idle, false, 3 * MIB),
+        ("gone again", &free, false, MIB),
+        ("a reader after an idle size", &works, true, 3 * MIB),
+    ] {
+        list(row);
+        let told = left_doc(&site).await;
+        let place = &told["places"][0];
+        assert_eq!(place["in_use"], in_use, "{what}");
+        assert_eq!(place["size_bytes"], size, "{what}");
+        assert_eq!(told["size_bytes"], size, "{what}");
+    }
+
+    // With the same checkouts an idle size is kept, and work in one of them ends that.
+    list(&idle);
+    left_doc(&site).await;
+    std::fs::write(read.join("more"), vec![1; 1 << 20]).unwrap();
+    assert_eq!(left_doc(&site).await["size_bytes"], 3 * MIB);
+    list(&works);
+    assert_eq!(left_doc(&site).await["size_bytes"], 4 * MIB);
 }
 
 /// hgl-ai#7349: a left place is told with its size and reason until the operator's override

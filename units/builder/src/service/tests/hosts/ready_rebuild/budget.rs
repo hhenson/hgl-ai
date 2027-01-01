@@ -351,6 +351,41 @@ async fn the_plan_of_a_repository_decides_which_limit_counts() {
     }
 }
 
+/// Two steps have the largest limit, and the plan can have them in another order than the recipe.
+#[tokio::test(start_paused = true)]
+async fn of_equal_limits_the_first_in_the_plan_counts() {
+    let text = "repo='demo'\nunit='repository'
+[[step]]\nname='a'\nrun='true'\nmemcap_gb=32
+[[step]]\nname='b'\nrun='true'\nmemcap_gb=32\n";
+    for (plan, step, counts) in [
+        (["b", "a"], "b", true),
+        (["b", "a"], "a", false),
+        (["a", "b"], "a", true),
+        (["a", "b"], "b", false),
+        // Not the steps of the recipe.
+        (["b", "b"], "b", false),
+    ] {
+        let f = Fenced::new(|old, run| {
+            refused_here(old, run);
+            planned(old, run);
+            for r in [old, &mut *run] {
+                r["test_plan"] = json!(plan.map(|name| json!({"name":name})));
+            }
+            run["full"] = true.into();
+            run["recipe_rev"] = crate::lane::digest(text.as_bytes()).into();
+            run["ready_budget"]["step"] = step.into();
+        })
+        .await;
+        pack(&f.site, id(&f.old), text);
+        if counts {
+            f.link().await;
+            continue;
+        }
+        assert!(f.rebuild(&f.run).await.unwrap(), "{plan:?} {step}");
+        assert_eq!(f.now(id(&f.old)).await, f.old, "{plan:?} {step}");
+    }
+}
+
 /// The record of the run is changed after the link, when the pack is gone. Neither a new start
 /// nor the start of the rebuild goes by one that contradicts its plan.
 #[tokio::test(start_paused = true)]
