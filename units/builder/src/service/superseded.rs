@@ -134,6 +134,10 @@ impl Worker {
         if !by_author(r) {
             return Ok(None);
         }
+        // What the record says needs no other build, so it holds while they cannot be read.
+        if let Some(by) = r["superseded_by"].as_str() {
+            return Ok(Some(by.to_owned()));
+        }
         superseded_in(h, &self.history(h).await?, r).await
     }
 

@@ -333,6 +333,20 @@ pub(crate) fn physical_memory() -> std::io::Result<u64> {
 }
 
 impl Rules {
+    fn check_explicit_cap(&self, step: &Step) -> Result<(), HostError> {
+        if let Some(gib) = step.memcap_gb
+            && step.memcap_bytes() > self.total
+        {
+            return Err(HostError::Failed(format!(
+                "step {} requests {} bytes, host step budget is {} bytes. In tests.toml, lower the `memcap_gb = {gib}` line for this step",
+                step.name,
+                step.memcap_bytes(),
+                self.total
+            )));
+        }
+        Ok(())
+    }
+
     /// A named host rule wins over the recipe. Clamp to the execution site.
     pub(crate) fn jobs_for(&self, step: &Step, processors: usize) -> Result<usize, String> {
         let explicit = self
@@ -401,6 +415,14 @@ impl Host {
         self.reread();
         self.rules()
             .check_recipe(recipe, platform, std::env::consts::ARCH, self.processors)
+    }
+
+    pub(super) fn check_explicit_cap(&self, step: &Step) -> Result<(), HostError> {
+        if step.memcap_gb.is_some() {
+            self.reread();
+            self.rules().check_explicit_cap(step)?;
+        }
+        Ok(())
     }
 
     pub(super) fn jobs(&self, step: &Step) -> Result<usize, String> {
@@ -975,6 +997,18 @@ impl Client {
         if let Some(reason) = self.host.fence.get() {
             return Err(HostError::Unreachable(reason.clone()));
         }
+        // Once queued, retries already include time spent taking the lock.
+        let key = (self.id, index);
+        if !state.queue.iter().any(|w| w.key == key) {
+            let wait = state.paused.entry(key).or_default();
+            wait.before_queue = wait
+                .before_queue
+                .saturating_add(self.host.now(monotonic).saturating_sub(attempted));
+        }
+        if let Err(error) = rules.check_explicit_cap(step) {
+            self.host.remove_waiters(&mut state, |k| k == key);
+            return Err(error);
+        }
         let need = self
             .host
             .measure(scope, step, &state.peaks, &rules)
@@ -995,14 +1029,6 @@ impl Client {
             pool_free_bytes: None,
             ahead_bytes: None,
         });
-        // Once queued, retries already include time spent taking the lock.
-        let key = (self.id, index);
-        if !state.queue.iter().any(|w| w.key == key) {
-            let wait = state.paused.entry(key).or_default();
-            wait.before_queue = wait
-                .before_queue
-                .saturating_add(self.host.now(monotonic).saturating_sub(attempted));
-        }
         if minimum > rules.total {
             // It cannot start, so it holds no other step back.
             self.host.remove_waiters(&mut state, |k| k == key);
@@ -1399,6 +1425,14 @@ pub struct Permit {
 }
 
 impl Permit {
+    pub(super) fn step_limit(&self, step: &Step) -> u64 {
+        if step.memcap_gb.is_none() {
+            step.memcap_bytes().min(self.pool)
+        } else {
+            self.session_limit(step.memcap_bytes())
+        }
+    }
+
     pub(super) fn session_limit(&self, cap: u64) -> u64 {
         if self.host.reserves_limit() {
             cap.min(self.pool)
@@ -1700,7 +1734,7 @@ mod tests {
 
     fn step(fields: &str) -> Step {
         crate::Recipe::parse(&format!(
-            "repo='demo'\n[[step]]\nname='compile'\nrun='true'\nmemcap_gb=40\n{fields}"
+            "repo='demo'\n[[step]]\nname='compile'\nrun='true'\n{fields}"
         ))
         .unwrap()
         .steps
@@ -2019,6 +2053,19 @@ mod tests {
         assert!(b.admit(0, "other", &small, 1).is_err());
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn an_implicit_cap_is_reserved_and_enforced_up_to_each_hosts_budget() {
+        let mut work = step("");
+        work.memcap_gb = None;
+        for (budget, limit) in [(24, 24), (48, 32)] {
+            let host = Host::new(budget << 30, 8, false);
+            let client = host.build().client(|| {});
+            let grant = client.admit(0, "demo", &work, 1).unwrap().unwrap();
+            assert_eq!(grant.reserved, limit << 30);
+            assert_eq!(grant.step_limit(&work), limit << 30);
+        }
+    }
+
     /// The figures are read again at each request, also at the one that ends a watch.
     #[test]
     fn a_watch_ends_with_what_the_step_asks_for_then() {
@@ -2062,9 +2109,8 @@ mod tests {
         })
     }
 
-    /// hgl-ai#3191, as the builder: the pool may grow again, so the step has no result yet.
     #[test]
-    fn a_step_larger_than_a_lowered_pool_waits_for_a_larger_one_and_holds_nothing_back() {
+    fn a_reservation_above_a_lowered_pool_can_wait_for_it_to_grow() {
         let (host, set) = adjustable(48);
         let woken = Arc::new(AtomicUsize::new(0));
         let count = woken.clone();
@@ -2072,17 +2118,17 @@ mod tests {
             count.fetch_add(1, Ordering::SeqCst);
         });
         let other = host.build().client(|| {});
-        // It asks for its cap, 40 GiB, and first waits in line.
-        let step = step("");
-        let busy = other.take(16 << 30, false).unwrap();
+        // Its job estimate needs 32 GiB, so it first waits in line.
+        let step = step("jobs=32\nmemory_per_job_mib=1024");
+        let busy = other.take(24 << 30, false).unwrap();
         assert!(large.admit(0, "demo", &step, 1).unwrap().is_none());
-        set(&|r| r.total = 36 << 30);
+        set(&|r| r.total = 28 << 30);
         assert_eq!(woken.load(Ordering::SeqCst), 1);
         assert!(large.admit(0, "demo", &step, 1).unwrap().is_none());
-        assert_eq!(busy.reserved, 16 << 30, "a running step keeps its grant");
+        assert_eq!(busy.reserved, 24 << 30, "a running step keeps its grant");
         drop(busy);
         assert!(host.state.lock().unwrap().queue.is_empty());
-        drop(other.take(36 << 30, false).expect("nothing is held back"));
+        drop(other.take(28 << 30, false).expect("nothing is held back"));
         assert!(large.admit(0, "demo", &step, 1).unwrap().is_none());
         // Nothing changed, so nobody is woken.
         let before = woken.load(Ordering::SeqCst);
@@ -2092,7 +2138,7 @@ mod tests {
         assert_eq!(woken.load(Ordering::SeqCst), before + 1);
         assert!(large.admit(0, "demo", &step, 1).unwrap().is_some());
         // A pool that was never large enough refuses it, as before.
-        let (small, _) = adjustable(36);
+        let (small, _) = adjustable(28);
         let refused = small.build().client(|| {}).admit(0, "demo", &step, 1);
         assert!(matches!(refused, Err(HostError::Failed(_))));
     }
@@ -2101,14 +2147,19 @@ mod tests {
     #[test]
     fn a_pool_that_never_took_steps_holds_none_back() {
         let (host, set) = adjustable(48);
-        set(&|r| r.total = 36 << 30);
+        set(&|r| r.total = 28 << 30);
         host.open();
         let client = host.build().client(|| {});
-        let refused = client.admit(0, "demo", &step(""), 1);
+        let refused = client.admit(0, "demo", &step("jobs=32\nmemory_per_job_mib=1024"), 1);
         assert!(matches!(refused, Err(HostError::Failed(_))));
         set(&|r| r.total = 48 << 30);
-        set(&|r| r.total = 36 << 30);
-        assert!(client.admit(0, "demo", &step(""), 1).unwrap().is_none());
+        set(&|r| r.total = 28 << 30);
+        assert!(
+            client
+                .admit(0, "demo", &step("jobs=32\nmemory_per_job_mib=1024"), 1)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -2715,31 +2766,27 @@ mod tests {
         assert_eq!((grant.jobs, grant.reserved), (8, 8 * G));
     }
 
-    #[test]
-    fn an_estimated_session_step_can_use_a_smaller_pool_exclusively() {
-        let mut step = step("jobs=7\nmemory_per_job_mib=2816\njob_budget_mib=21504");
-        step.memcap_gb = Some(28);
-        for profiles in [false, true] {
+    #[tokio::test(start_paused = true)]
+    async fn an_explicit_cap_is_refused_even_with_a_small_estimate_or_peak() {
+        let mut work = step("jobs=7\nmemory_per_job_mib=2816\njob_budget_mib=21504");
+        work.memcap_gb = Some(28);
+        for session in [false, true] {
             let mut host = Host::new(24 << 30, 32, false);
-            let pool = Arc::get_mut(&mut host).unwrap();
-            pool.session = true;
-            pool.profiles = profiles;
-            let a = host.build().client(|| {});
-            let b = host.build().client(|| {});
-            let busy = b.take(1, false).unwrap();
-            assert!(a.admit(0, "demo", &step, 1).unwrap().is_none());
-            drop(busy);
-            let held = a.admit(0, "demo", &step, 1).unwrap().unwrap();
-            assert_eq!(held.jobs, 7);
-            let cap = held.session_limit(step.memcap_bytes());
-            assert_eq!(cap, 24 << 30);
-            #[cfg(target_os = "macos")]
-            if profiles {
-                held.registration()
-                    .profile("0123456789abcdef0123456789abcdef", cap)
-                    .unwrap();
+            Arc::get_mut(&mut host).unwrap().session = session;
+            measured(&host, 1, 7);
+            let client = host.build().client(|| {});
+            match client.admit_ready(0, "demo", &work) {
+                Err(HostError::Failed(reason)) => assert_eq!(
+                    reason,
+                    format!(
+                        "step compile requests {} bytes, host step budget is {} bytes. In tests.toml, lower the `memcap_gb = 28` line for this step",
+                        28u64 << 30,
+                        24u64 << 30
+                    )
+                ),
+                _ => panic!("oversized explicit cap must be refused"),
             }
-            assert!(b.take(1, false).is_none());
+            assert!(client.wait().is_none());
         }
     }
 
@@ -2903,11 +2950,20 @@ mod tests {
         let a = host.build().client(|| {});
         let b = host.build().client(|| {});
         let held = a
-            .admit(0, "demo", &step("jobs=8\nmemory_per_job_mib=512"), 1)
+            .admit(
+                0,
+                "demo",
+                &step("jobs=8\nmemory_per_job_mib=512\nmemcap_gb=40"),
+                1,
+            )
             .unwrap()
             .unwrap();
         assert_eq!(held.jobs, 8);
-        assert!(b.admit(0, "demo", &step(""), 1).unwrap().is_none());
+        assert!(
+            b.admit(0, "demo", &step("memcap_gb=40"), 1)
+                .unwrap()
+                .is_none()
+        );
         drop(held);
         let limited = b
             .admit(
@@ -2929,7 +2985,10 @@ mod tests {
         drop(capped);
         let cold = Host::new(64 << 30, 32, true);
         let c = cold.build().client(|| {});
-        let _held = c.admit(0, "demo", &step(""), 1).unwrap().unwrap();
+        let _held = c
+            .admit(0, "demo", &step("memcap_gb=40"), 1)
+            .unwrap()
+            .unwrap();
         assert_eq!(cold.state.lock().unwrap().reserved, 40 << 30);
     }
 
