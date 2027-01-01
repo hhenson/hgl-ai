@@ -22,12 +22,12 @@ done
 ln -s "$root" "$set_/src"
 ln -s "$(rustc --print sysroot)" "$builder/toolchain"
 echo "$HGL_AI_BUILD_COMMIT" >"$set_/COMMIT"
-for unit in cap tree checks install bridge cli roles builder tester seat-agy seat-codex seat-claude; do
+for unit in cap tree checks install bridge cli roles builder tester forge seat-agy seat-codex seat-claude; do
     echo "$unit $HGL_AI_BUILD_COMMIT" >>"$set_/VERSIONS"
 done
 
 # Shared inputs of mac.sh. Save cap before building cli (both are called hgl-ai).
-# This set has the tester and not the builder, so one is taken and one is built.
+# Take the tester from this set and build the builder and forge clients.
 for unit in cap tree checks install tester; do
     cargo build --locked -j "${JOBS:-4}" --manifest-path "units/$unit/Cargo.toml" --bins \
         --config 'profile.dev.package.sha2.opt-level=3'
@@ -49,7 +49,7 @@ for dir in "$deps"/build/*/*/out; do set -- "$@" -L "dependency=$dir"; done
 rustc --edition=2024 "$@" --extern "hgl_ai_kit=$lib" "$b/key.rs" -o "$b/key"
 "$b/key" "$b/key.cred"
 
-# Only launchd, its process table and Git transport are played on the Mac.
+# Play launchd, its process table and Git transport.
 cat >"$b/launch-bridge" <<EOF
 #!/bin/sh
 service_path=$b/tools:/usr/bin:/bin:/usr/sbin:/sbin
@@ -61,6 +61,20 @@ case $1 in ls-remote) exit 0 ;; config) exec /usr/bin/git "$@" ;; *) exit 1 ;; e
 EOF
 cat >"$b/tools/launchctl" <<'EOF'
 #!/bin/sh
+case "$2" in
+    system/org.hgl-ai.v3.bridge-a|system/org.hgl-ai.v3.bridge-b)
+        slot=${2##*-}
+        [ -f "$HOME/slot-$slot" ] || exit 113
+        echo "$2 = {"
+        echo "    program = ${HOME%/*}/units/bridge/bin/bridge"
+        echo "    username = $(id -un)"
+        echo "    state = running"
+        echo "    pid = $(cat "$HOME/slot-$slot")"
+        echo "}"
+        exit 0 ;;
+    system/org.hgl-ai.v3.bridge) [ ! -d "${HOME%/*}/units/bridge" ] || exit 113 ;;
+    *) exit 1 ;;
+esac
 if [ -e "$HOME/queue-bridge/ready" ]; then echo 'state = running'; else echo 'state = not running'; fi
 EOF
 cat >"$b/tools/ps" <<'EOF'
@@ -94,6 +108,7 @@ build build "$set_" >"$b/built"
 cat "$b/built"
 grep -qx 'took tester of the set' "$b/built"
 grep -qx "built builder at $HGL_AI_BUILD_COMMIT" "$b/built"
+grep -qx "built forge at $HGL_AI_BUILD_COMMIT" "$b/built"
 cmp "$set_/bin/tester" "$set_/seat/bin/tester"
 build pack "$set_" >"$b/set.tar"
 mac put set first <"$b/set.tar"
@@ -103,7 +118,7 @@ echo changed >>"$first/manifests/seat-codex/unit.toml"
 refuses mac check "$first"
 cp "$b/manifest" "$first/manifests/seat-codex/unit.toml"
 cp "$first/SHA256SUMS" "$b/seat-sums"
-for unit in builder tester; do
+for unit in builder tester forge; do
     mv "$first/bin/$unit" "$b/client"
     awk -v p="bin/$unit" '$2!=p' "$b/seat-sums" >"$first/SHA256SUMS"
     refuses mac check "$first"
@@ -116,7 +131,7 @@ printf '[http "https://forge.invalid/"]\nextraHeader = X-Bench: fixture\n' | mac
 mac put agy <units/seat-agy/tests/stand-in/agy
 mac add "$first" agy >"$b/add-agy"
 grep -q 'install login agy-mac192 --runtime agy .* --pasted$' "$b/add-agy"
-# The log commands of both, with no service or credential of theirs.
+# The clients alone, with no service or credential of theirs.
 clients() {
     for group in build test; do
         front() { env -i HOME="$seat" PATH=/usr/bin:/bin "$seat/.local/bin/v3/bin/hgl-ai" "$group" "$@"; }
@@ -125,14 +140,61 @@ clients() {
         refuses front list
         grep -q 'Only status and log' "$b/refused"
     done
-    for unit in builder tester; do
+    group=issues
+    refuses front find fixture
+    grep -q "in a seat's turn only" "$b/refused"
+    refuses front show demo#12
+    grep -q "in a seat's turn only" "$b/refused"
+    for unit in builder tester forge; do
         [ ! -e "$seat/services/$unit.toml" ]
         [ ! -e "$seat/services/bin/$unit" ]
+        [ ! -e "$seat/bin/$unit" ]
+        grep -qxF "[program.\"$unit\"]" "$kit/table.toml"
+        if grep -qF "[program.$unit.settings]" "$kit/table.toml"; then exit 1; fi
     done
     [ "$(ls "$seat/credentials")" = bridge.bench.cred ]
 }
 clients
-echo "PASS help of build and test on the seat, a set without either refused"
+echo "PASS build, test and issues clients on the seat, each missing client refused by name"
+# A disposable turn relay. Run the installed front end and check the two
+# requests as well as the answers it prints. No forge or hub key is needed.
+cat >"$b/relay.rs" <<'RS'
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
+use std::process::Command;
+
+fn main() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let relay = std::thread::spawn(move || {
+        for value in [
+            r#"{"issues":[{"repo":"demo","issue":12,"state":"open","title":"fixture"}]}"#,
+            r#"{"issue":{"repo":"demo","issue":12,"state":"open","title":"fixture","texts":[{"text":"issue body"}]}}"#,
+        ] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            print!("{line}");
+            writeln!(stream, r#"{{"ok":{{"id":"bench","state":"done","value":{value}}}}}"#).unwrap();
+        }
+    });
+    for args in [["find", "fixture"], ["show", "demo#12"]] {
+        let status = Command::new(std::env::args_os().nth(1).unwrap())
+            .env("HGL_AI_RELAY", &address)
+            .env("HGL_AI_NOTE_TOKEN", "bench")
+            .arg("issues").args(args).stdout(std::io::stderr()).status().unwrap();
+        assert!(status.success());
+    }
+    relay.join().unwrap();
+}
+RS
+rustc --edition=2024 "$b/relay.rs" -o "$b/relay"
+env -i HOME="$seat" PATH=/usr/bin:/bin "$b/relay" "$seat/.local/bin/v3/bin/hgl-ai" >"$b/requests" 2>"$b/answers"
+jq -es 'length == 2 and all(.[]; .token=="bench" and .send.kind=="req.forge.find")
+    and .[0].send.body.words=="fixture" and .[1].send.body.issue=={repo:"demo",number:12}' "$b/requests" >/dev/null
+[ "$(grep -c 'demo#12  open  fixture' "$b/answers")" = 2 ]
+grep -qx '    issue body' "$b/answers"
+echo "PASS issues find and show through the turn relay"
 sign() {
     env -i HOME="$seat" TMPDIR="$b" PATH="$seat/.local/bin:/usr/bin:/bin" \
         "$first/bin/install" install login "$1" --runtime "$2" --user "$(id -un)" ${3:+"$3"} 2>"$b/login.log"
@@ -157,9 +219,51 @@ sed "/^prompt=/r $b/work" units/seat-codex/tests/stand-in/codex >"$b/codex"
 refuses mac put codex <units/seat-agy/tests/stand-in/agy
 account codex codex-h-hn-mac192 put <"$b/codex"
 mac check "$first"
+# Root's handover removes the bootstrap job and its request.
+pair=$b/units/bridge/bin
+mkdir -p "$pair"
+cp "$seat/services/bin/bridge" "$pair/bridge"
+rm "$seat/queue-bridge/ready"
+refuses mac stop
+grep -q '^STOP: no running bridge slot' "$b/refused"
+echo 201 >"$seat/slot-a"
+mac check >"$b/check"
+grep -q '^launch job bridge-a running, process 201,' "$b/check"
+refuses mac stop
+grep -q '^STOP: bridge-a running. Deploy rolls' "$b/refused"
+echo 202 >"$seat/slot-b"
+mac check >"$b/check"
+grep -q '^launch job bridge-a bridge-b running, process 201 202,' "$b/check"
+rm "$seat/slot-a"
+mac check >"$b/check"
+grep -q '^launch job bridge-b running, process 202,' "$b/check"
+refuses mac stop
+grep -q '^STOP: bridge-b running. Deploy rolls' "$b/refused"
+cp "$kit/table.toml" "$b/table"
+cp "$seat/host.toml" "$b/host"
+cp "$kit/set" "$b/staged"
+cp "$first/bin/bridge" "$b/bridge"
+cp "$first/bin/tester" "$first/bin/bridge"
+(cd "$first" && find COMMIT VERSIONS bin manifests -type f | LC_ALL=C sort | xargs shasum -a 256 >SHA256SUMS)
+refuses account codex codex-h-hn-mac192 add "$first"
+grep -q '^STOP: bridge-b running. Deploy rolls the bridge program' "$b/refused"
+cmp "$kit/table.toml" "$b/table"
+cmp "$seat/host.toml" "$b/host"
+cmp "$kit/set" "$b/staged"
+[ ! -e "$seat/.local/bin/codex" ]
+[ ! -e "$kit/placed-codex" ]
+[ ! -e "$seat/queue-bridge/ready" ]
+mv "$b/bridge" "$first/bin/bridge"
+cp "$b/seat-sums" "$first/SHA256SUMS"
 account codex codex-h-hn-mac192 add "$first" >"$b/add-codex"
 grep -q "install login codex-h-hn-mac192 --runtime codex --user $(id -un)$" "$b/add-codex"
-grep -q 'bridge unchanged' "$b/add-codex"
+grep -q 'bridge unchanged (bridge-b, 202)' "$b/add-codex"
+[ ! -e "$seat/queue-bridge/ready" ]
+cmp "$pair/bridge" "$first/bin/bridge"
+echo "PASS both bridge slots, handover, adaptor add and refusal before a bridge change"
+rm -r "$b/units"
+rm "$seat/slot-b"
+touch "$seat/queue-bridge/ready"
 sign codex-h-hn-mac192 codex
 account codex codex-another add "$first" >"$b/add-another"
 grep -q "install login codex-another --runtime codex --user $(id -un)$" "$b/add-another"
@@ -345,14 +449,16 @@ jq -e '
     ([.usage_dispatch.guards[]|select(.profile=="codex-h-hn-mac192" and .account=="ed531c3480fa"
       and .limits==[{scope:"all",window:"week",stop_at_pct:98}])|.model]|sort == ["b","c"])' "$hub/doc" >/dev/null
 refuses linux away codex
-# A later offer that sorts first must not inherit a prior guard's waiver.
+# Model aa sorts before b. The waiver stays with b even when b has two offers.
 cp "$hub/doc" "$b/previous"
 jq '.models.aa={family:"gpt"} |
     .mix[0].models += [{model:"aa",accounts:["codex-h-hn"]}] |
+    .mix[1].models += [{model:"b",accounts:["codex-h-hn"]}] |
     .usage_dispatch.guards["codex-h-hn-mac192"].waivers=[{owner_comment:1}]' "$b/previous" >"$hub/doc"
 remote codex codex-h-hn-mac192 rules >/dev/null
 remote codex codex-h-hn-mac192 set
 jq -e '.usage_dispatch.guards as $g |
+    ([$g[]|select(.model=="b")]|length)==1 and
     $g["codex-h-hn-mac192"].model=="b" and $g["codex-h-hn-mac192"].waivers[0].owner_comment==1 and
     any($g[]; .model=="aa" and .waivers==null)' "$hub/doc" >/dev/null
 mv "$b/previous" "$hub/doc"
