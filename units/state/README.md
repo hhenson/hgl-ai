@@ -82,8 +82,9 @@ reopen removes it. That is a follow-up in a contracts change of its own: rule 1
 of `units/README.md` keeps a unit and the contracts out of one change.
 
 A task's wait on a question ends at its answer, or when the operator closes
-the question with `hgl-ai thread override close` (hgl-ai#3853). A later block
-on a closed question starts no wait. Closing an unanswered native
+the question with `hgl-ai thread override close` (hgl-ai#3853). That holds also
+where another task asked the question. A later block on a question that is over
+starts no wait (hgl-ai#8338). Closing an unanswered native
 worker question sends the asking seat one `note.answer` with `closed=true`.
 The bridge starts a turn. There is no `evt.owner.answer`. Closing an answered
 question or a conversation sends no such note (hgl-ai#5240, hgl-ai#5359).
@@ -165,6 +166,11 @@ The `detail` of a worker's block is the word `blocked`, or the coordinator's rea
 once it escalates. While the issue has the label `blocked`, it is the text of the last
 `evt.roles.blocked`, also after that wait has ended with nothing else to wait for.
 A Ready that is newer than the note ends that. A later park keeps its own reason.
+A wait for `owner` has `state.origin`, since the detail can read the same for both (hgl-ai#7586).
+It is `report` for a block that was reported, also once the coordinator has passed it to a control seat, and where only the label is left.
+An escalation is matched to its block by its `trigger`, so a newer block in between changes nothing about that.
+It is `decision` for the coordinator's own block, park or escalation, and for its escalation of a report that names no seat (`to` is null): that one is the owner's.
+A change of the origin alone keeps `since` and `place`, as a change of the detail does.
 
 A worker's `evt.roles.blocked` that names issues in `waits_for` makes the task wait for
 `change`, with each as `repo#number` in `state.detail`, also under the label `blocked`
@@ -237,9 +243,11 @@ edit. The next whole body removes both.
 A comment made on a pull request has its number as `pr` in the thread
 (hgl-ai#7217), from `about.pr` of its event. One without `pr` is not proved to be
 on the issue: an older fold did not keep it. A full read fills it in. An edit
-without `about.pr` follows the comment's other events, in either order. A deletion
-without it does so once an earlier event placed the comment in a task by its pull
-request. A deletion that comes before its comment leaves no mark.
+without `about.pr` follows the comment's other events, in either order. So does a
+deletion without it. Until an event names the pull request, such an edit counts as one
+of an issue with that number. That event then folds again from before the edit, as a
+late link does ("Start", below), with the review that it names, and a task that only such edits had made is withdrawn
+(hgl-ai#8180). A deletion that comes before its comment leaves no mark in the thread.
 
 The task's `headline` is from its newest Ready that states one (hgl-ai#3881).
 
@@ -327,15 +335,19 @@ refused. v2 and v4 have none and stay readable for replay.
 An `evt.coordinator.decision.v2` that is a `park` with `for` is refused where it
 names a seat in `to`, or has a `worker`, `binding`, `tier` or `override`.
 
+One with the action `alert` and the rule `main-failure` names a repository and a
+head, and no task. State takes it and changes no document of a task or a pull request.
+
 ## Start
 
 State saves its picture after each 1,000 events, and after a full read
 (hgl-ai#4400). A start takes the saved picture and folds the index entries after
 it. It lists the names of all entries, without their values, to see that none
-before was added. `doc.state.picture.head.<fold>` names the parts and the digest of each.
+before was added. Old events that are in parts count by what the mark says of them.
+`doc.state.picture.head.<fold>` names the parts of the picture and the digest of each.
 They are in numbered slots, `doc.state.picture.<fold>.<n>`. They are private, and a
-copy: without them only time is lost. The saved picture is far smaller than the index, but it grows with
-the history too: it keeps the ID and place of every event, and what is known of
+copy: without them only time is lost. The saved picture is far smaller than the index, but
+it grows with the history too: it keeps the ID and place of every event, and what is known of
 each note. A start loads all of it, and the names of all entries.
 
 Each fold has its own saved picture (hgl-ai#7282). The fold is 16 digits of the digest of what
@@ -379,7 +391,8 @@ document. The comparison is due until a picture is saved after it.
 A new pull request can have events before the one that names its task: the forge
 states its reviews before its opening. That late link decides who owned those
 events (hgl-ai#4445). Before the first event of a pull request without a task,
-state keeps a copy of the picture in memory, for the last 8 of them. It shares
+and before an edit or deletion that is the first event of its comment and names no pull
+request, state keeps a copy of the picture in memory, for the last 8 of them. It shares
 the tasks and documents that do not change. The link then folds again from there:
 the events of that pull request, and whatever came between. The result is that of
 a full fold, and the saved picture stays. If the picture was saved in between, it
@@ -421,6 +434,8 @@ A full read of the index takes minutes. State does one when
 - a late link names the task of a pull request whose first events are before
   every copy: more than 8 others without a task came since, or state started or
   read everything since, and the saved picture has them already;
+- an event shows that a comment is on a pull request, and no copy is left from before
+  the comment's first edit;
 - a late link of one head moves an event from one task to another, and state
   has not read everything since its start: the old task can have documents
   that only a full read finds;
@@ -506,7 +521,7 @@ the pair of hgl-ai#7284.
 
 - It reads at most `beside_reads_per_second` entries of the index a second, from 1 to
   10,000, with a default of 250. The limit holds across rounds.
-  Pacing applies to the beside reader's index entries.
+  Pacing applies to the beside reader's index entries. A part of old events counts as one.
 - It saves after the first round, and then as often as the writer. A start of that fold
   then reads only the later events. It compares every document with the picture first,
   since another build wrote them. One that differs or is
@@ -627,8 +642,10 @@ loss of both records lets the same ID start afresh.
 | An index entry that cannot be read | no way yet: every full read and start fails (hgl-ai#4777) |
 
 Preserve the index, the rebuild journals and their copies with the durable consumer.
-The index grows with history: [where old events live](docs/old-events.md) proposes
-how to end that. Each entry
+The index grows with history. State can also read old events from compressed parts, which
+`doc.state.event.moved` names, and gives the same documents from them. Nothing moves events
+there yet: see [old history](docs/DESIGN.md). A part that is missing or changed fails each read
+that needs it, and the error names it. Each entry
 keeps the time at which the hub took the event. An entry that an earlier
 version wrote keeps the time of its index write.
 The closing row ends the timeline until the task reopens. The CLI hides

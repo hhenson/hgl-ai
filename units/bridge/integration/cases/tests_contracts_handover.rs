@@ -465,8 +465,8 @@ async fn a_bridge_told_to_stop_beside_a_finishing_one_keeps_its_lock() {
         free
     };
     assert!(!free("bridge.lock"));
-    assert!(!free("seats/worker.impl.demo.12.lock"));
-    assert!(free("seats/desk.lock"));
+    assert!(!seat_free(&w.h.opts.data_dir, "worker.impl.demo.12"));
+    assert!(seat_free(&w.h.opts.data_dir, "desk"));
     served.abort();
 }
 

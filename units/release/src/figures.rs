@@ -390,6 +390,14 @@ impl<T: Kept> Live<T> {
         }
     }
 
+    /// These figures, which no file changes.
+    pub fn fixed(figures: T) -> Self {
+        Self {
+            file: None,
+            held: Mutex::new((figures, false, None)),
+        }
+    }
+
     /// Whether a table was read well at least once. Until then, no release goes out.
     pub fn taken(&self) -> bool {
         self.held.lock().unwrap_or_else(PoisonError::into_inner).1
@@ -399,6 +407,7 @@ impl<T: Kept> Live<T> {
     pub fn now(&self, list: &List) -> T {
         let read = self.read(list);
         let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        let read = read.map(|read| read.unwrap_or_else(|| held.0.clone()));
         let refused = match read {
             Ok(figures) => {
                 held.0 = figures;
@@ -417,14 +426,15 @@ impl<T: Kept> Live<T> {
         held.0.clone()
     }
 
-    fn read(&self, list: &List) -> Result<T> {
+    /// `None`: there is no file, so what is held stays.
+    fn read(&self, list: &List) -> Result<Option<T>> {
         let Some(file) = &self.file else {
-            return Ok(T::default());
+            return Ok(None);
         };
         // The errors' own texts quote the file, which names more than these figures.
         let mut table: toml::Table = settings::load_from(file, "release")
             .map_err(|_| anyhow!("the host file cannot be read as TOML"))?;
-        T::of(&mut table, list)
+        T::of(&mut table, list).map(Some)
     }
 
     /// What is in force, for `health`.

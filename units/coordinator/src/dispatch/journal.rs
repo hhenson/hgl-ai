@@ -209,6 +209,14 @@ impl Row {
         own.or_else(|| self.stopped_for_usage())
     }
 
+    /// Whether its last refusal found just these short.
+    pub(super) fn short_of(&self, spent: &BTreeSet<allowance::Offered>) -> bool {
+        match &self.short {
+            Some(short) => short.spent == *spent,
+            None => spent.is_empty(),
+        }
+    }
+
     /// The same for a turn that ran out. It waits for no place.
     pub(super) fn stopped_for_usage(&self) -> Option<&Short> {
         let author = self.spent.as_ref().and_then(|s| s.short.as_ref());

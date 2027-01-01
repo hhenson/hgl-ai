@@ -71,6 +71,9 @@ and `contracts/`. The root `recipe.toml` checks test separation, scripts, the co
 `AGENTS.md` and deployment literals. The root `tests.toml` runs the regression
 tests of the separation check. The landing rehearsal belongs to the root
 `integration.toml`.
+The guards run the `checks` program that the builder holds, and `paths` leaves out the
+compile and its tests where nothing changed that they are made from.
+So a change of documents compiles nothing.
 The owner's landing settings, `units.repository.paths`, list what it covers, and v3
 refuses every other path (hgl-ai#3546, hgl-ai#3591). This tree needs this list, which the
 owner sets:
@@ -80,7 +83,7 @@ owner sets:
 | `integration/`, `design/`, `docs/`, `units/README.md`, `README.md`, `AGENTS.md` | yes |
 | `recipe.toml`, `tests.toml`, `integration.toml` | yes |
 | `scratch-prototypes/` | yes. Nothing that the farm runs uses it |
-| `ci/`, `golive/`, `tooling/`, `packaging/`, `examples/`, `skill/`, `.github/` | yes. No gate runs these scripts: their own tests (`*-test.sh`, `test-*.sh`, `packaging/v3-macos/test.sh`) are run by hand |
+| `ci/`, `golive/`, `tooling/`, `packaging/`, `examples/`, `skill/`, `.github/` | yes. No gate runs these scripts: their own tests (`*-test.sh`, `test-*.sh`) are run by hand |
 | `.gitignore`, `LICENSE` | yes |
 | `rust-toolchain.toml` | **never**: its gate is `sh ci/v3-gate.sh`, with and without `--hub`, run by hand, and it lands by the operator's `override merge` |
 

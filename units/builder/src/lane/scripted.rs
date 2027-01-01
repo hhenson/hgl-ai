@@ -259,7 +259,7 @@ impl Script {
         if self.unit() == crate::unit::REPOSITORY {
             return "README.md".into();
         }
-        format!("units/{}/change", self.unit())
+        crate::unit::path(self.unit(), "change")
     }
 
     pub(super) fn command(
@@ -372,6 +372,7 @@ impl Script {
     fn answer(&self, src: &str, args: &[&str]) -> Result<Out, HostError> {
         let unit = self.unit();
         let dir = crate::unit::dir(unit);
+        let plan = crate::unit::plan(crate::unit::HOME, unit);
         let recipe = crate::unit::path(unit, "recipe.toml");
         let recipe_suffix = format!(":{recipe}");
         let head_recipe = format!("HEAD:{recipe}");
@@ -529,6 +530,38 @@ impl Script {
                 &file
             }
             ["--literal-pathspecs", "ls-tree", _, "--", path] if *path == dir => &unit_tree,
+            // A path in a directory that is named too: Git lists what the directory holds, and
+            // not the directory.
+            ["ls-tree", "HEAD", "--", "kit", path] if path.starts_with("kit/") => {
+                "100644 blob manifest\tkit/Cargo.toml\n040000 tree sources\tkit/src"
+            }
+            ["ls-tree", "HEAD", "--", "kit", path] => {
+                if Path::new(src).join(path).is_file() {
+                    &format!("040000 tree kit\tkit\n100644 blob integration\t{path}")
+                } else {
+                    "040000 tree kit\tkit"
+                }
+            }
+            ["ls-tree", "HEAD", "--", "kit"] => "040000 tree kit\tkit",
+            // The reviewed plan of the kit or the contracts.
+            [
+                "--literal-pathspecs",
+                "ls-tree",
+                "-r",
+                "-z",
+                MAIN,
+                "--",
+                path,
+            ] if *path == plan => &format!(
+                "100644 blob plan-recipe\t{path}/recipe.toml\0100644 blob plan-tests\t{path}/tests.toml\0"
+            ),
+            ["rev-parse", path] if path.strip_prefix(MAIN) == Some(&format!(":{plan}")) => "plan",
+            ["cat-file", "blob", "plan-recipe"] => &self.recipe,
+            ["cat-file", "blob", "plan-tests"] => {
+                file = fs::read_to_string(Path::new(src).join(&dir).join("tests.toml"))
+                    .map_err(|error| HostError::Failed(error.to_string()))?;
+                &file
+            }
             ["--no-replace-objects", "diff-tree", ..] => &change,
             ["ls-tree", "-r", "HEAD", "--", tests, ..] => {
                 let wait = self.pack.lock().unwrap().take();
@@ -544,8 +577,7 @@ impl Script {
                 "status" | "submodule",
                 ..,
             ]
-            | ["--literal-pathspecs", "ls-tree", "-r" | "-z", ..]
-            | ["ls-tree", "HEAD", "--", "kit"] => "",
+            | ["--literal-pathspecs", "ls-tree", "-r" | "-z", ..] => "",
             _ => return Err(HostError::Failed(format!("unexpected git {args:?}"))),
         };
         Ok(Out {
