@@ -215,11 +215,13 @@ impl Web {
     }
 
     pub(crate) fn with_rules(mut self, hub: Arc<dyn Hub>, health: Arc<HealthState>) -> Self {
-        self.rules = Some(Arc::new(LiveRules {
-            hub,
-            health,
-            reader: Reader::default(),
-        }));
+        self.rules.get_or_insert_with(|| {
+            Arc::new(LiveRules {
+                hub,
+                health,
+                reader: Reader::default(),
+            })
+        });
         self
     }
 

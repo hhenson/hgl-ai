@@ -117,7 +117,7 @@ impl Runner {
             std::future::pending::<()>().await;
             return;
         };
-        let rules = crate::rules::Reader::default();
+        let web = web.with_rules(self.hub.clone(), self.health.clone());
         let mut slack_retry = Backoff::default();
         let mut adapter = loop {
             match Adapter::new(
@@ -130,10 +130,7 @@ impl Runner {
             {
                 Ok(adapter) => break adapter,
                 Err(e) => {
-                    let cap = rules
-                        .read(self.hub.as_ref(), Some(&self.health))
-                        .await
-                        .reconnect_cap;
+                    let cap = web.operating().await.reconnect_cap;
                     let delay =
                         startup_failure(self.hub.as_ref(), &self.health, &mut slack_retry, &e, cap)
                             .await;

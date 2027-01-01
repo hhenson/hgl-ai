@@ -1,4 +1,5 @@
 # unit	name	default	source	live	reason	reader
+# These rules override the Slack host fields and fallback constants in the shared inventory.
 slack	slack.answer_seconds	15	rules	yes	rules: doc.rules.v2	doc.rules.v2#slack.answer_seconds
 slack	slack.delivery_timeout	45	rules	yes	rules: doc.rules.v2	doc.rules.v2#slack.delivery_timeout
 slack	slack.healthy	60	rules	yes	rules: doc.rules.v2	doc.rules.v2#slack.healthy

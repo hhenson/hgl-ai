@@ -1,16 +1,19 @@
 //! Operating overrides from the rules document Slack already reads.
 
 use std::num::NonZeroU32;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use hgl_ai_kit::Hub;
 use serde::Deserialize;
 use serde_json::Value;
-use tokio::sync::Mutex;
+use tokio::time::timeout;
 
 use crate::service::HealthState;
 
 use crate::{RULES_DOC, schema, settings::OwnerTimeZone};
+
+const REFRESH_TIMEOUT: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Copy, Default, Deserialize)]
 pub(crate) struct Operating {
@@ -27,7 +30,7 @@ pub(crate) struct Operating {
 
 impl Operating {
     fn from_document(value: Value) -> Option<Self> {
-        if value.get("slack").is_none() {
+        if !value.as_object()?.contains_key("slack") {
             return Some(Self::default());
         }
         if !schema::accepts("doc.rules.v2", &value) {
@@ -45,19 +48,25 @@ impl Operating {
 
 /// Share the last usable section between Slack's delivery and socket loops.
 #[derive(Default)]
-pub(crate) struct Reader(Mutex<Operating>);
+pub(crate) struct Reader {
+    current: Mutex<Operating>,
+    refresh: tokio::sync::Mutex<()>,
+}
 
 impl Reader {
     pub async fn read(&self, hub: &dyn Hub, health: Option<&HealthState>) -> Operating {
-        let mut current = self.0.lock().await;
-        let candidate = match hub.doc_get(RULES_DOC).await {
-            Ok(Some(doc)) if !doc.is_deleted() => Operating::from_document(doc.value),
-            Ok(_) => Some(Operating::default()),
-            Err(_) => return *current,
+        let Ok(_refresh) = self.refresh.try_lock() else {
+            return *self.current.lock().unwrap();
+        };
+        let candidate = match timeout(REFRESH_TIMEOUT, hub.doc_get(RULES_DOC)).await {
+            Ok(Ok(Some(doc))) if !doc.is_deleted() => Operating::from_document(doc.value),
+            Ok(Ok(_)) => Some(Operating::default()),
+            _ => return *self.current.lock().unwrap(),
         };
         if let Some(health) = health {
             health.set_refused(RULES_DOC, candidate.is_none());
         }
+        let mut current = self.current.lock().unwrap();
         if let Some(candidate) = candidate {
             *current = candidate;
         }

@@ -956,15 +956,23 @@ impl Adapter {
     ) -> String {
         let mut retries = Backoff::default();
         loop {
-            let rules = self.web.operating().await;
+            if *epoch.borrow_and_update() != generation {
+                break;
+            }
+            let started = Instant::now();
+            let rules = tokio::select! {
+                biased;
+                _ = epoch.changed() => break,
+                rules = self.web.operating() => rules,
+            };
             let result = {
                 let _unit = self.quiesce.unit().await;
                 // Finish any attempt already in progress before switching buckets.
                 if *epoch.borrow_and_update() != generation {
                     break;
                 }
-                timeout(
-                    duration(rules.delivery_timeout, DELIVERY_TIMEOUT),
+                tokio::time::timeout_at(
+                    started + duration(rules.delivery_timeout, DELIVERY_TIMEOUT),
                     deliver(&doc),
                 )
                 .await
@@ -1474,6 +1482,7 @@ pub(crate) fn escaped_text(text: &str, limit: usize) -> String {
     const CLIPPED: &str = "\n… (full text in hgl-ai)";
     let suffix = if limit >= CLIPPED.len() { CLIPPED } else { "" };
     let mut escaped = String::new();
+    let mut prefix = 0;
     for ch in text.chars() {
         let extra = match ch {
             '&' => "&amp;",
@@ -1481,7 +1490,8 @@ pub(crate) fn escaped_text(text: &str, limit: usize) -> String {
             '>' => "&gt;",
             _ => "",
         };
-        if escaped.len() + ch.len_utf8().max(extra.len()) > limit - suffix.len() {
+        if escaped.len() + ch.len_utf8().max(extra.len()) > limit {
+            escaped.truncate(prefix);
             escaped.push_str(suffix);
             if escaped.is_empty() && limit > 0 {
                 escaped.push('.');
@@ -1492,6 +1502,9 @@ pub(crate) fn escaped_text(text: &str, limit: usize) -> String {
             escaped.push(ch);
         } else {
             escaped.push_str(extra);
+        }
+        if escaped.len() <= limit - suffix.len() {
+            prefix = escaped.len();
         }
     }
     escaped

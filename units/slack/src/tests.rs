@@ -323,6 +323,9 @@ async fn operating_rules_follow_document_changes() {
 
     let mut rev = rev;
     for value in [
+        Value::Null,
+        json!(7),
+        json!([]),
         json!({"slack": {"answer_seconds": 121}}),
         json!({"slack": {"answer_seconds": 5, "timezone": "Invalid/Zone"}}),
         json!({"slack": {"web_timeout": 0}}),
@@ -331,6 +334,27 @@ async fn operating_rules_follow_document_changes() {
         assert_eq!(read().await.answer_seconds.unwrap().get(), 12);
     }
 
+    let gate = memory.gate(&format!("get:{RULES_DOC}"));
+    let (refreshed, cached) = tokio::join!(read(), async {
+        gate.reached().await;
+        let cached = read().await;
+        gate.open();
+        cached
+    });
+    assert_eq!(refreshed.answer_seconds.unwrap().get(), 12);
+    assert_eq!(cached.answer_seconds.unwrap().get(), 12);
+
     writer.doc_delete(RULES_DOC, rev).await.unwrap();
     assert!(read().await.answer_seconds.is_none());
+}
+
+#[test]
+fn clipping_notice_only_replaces_text_that_exceeds_the_limit() {
+    let suffix = "\n… (full text in hgl-ai)";
+    assert_eq!(escaped_text("a", suffix.len()), "a");
+    assert_eq!(escaped_text("<&", "&lt;&amp;".len()), "&lt;&amp;");
+    assert_eq!(
+        escaped_text(&format!("é<{}", "x".repeat(suffix.len())), suffix.len() + 3),
+        format!("é{suffix}")
+    );
 }
