@@ -1050,7 +1050,7 @@ impl Waker {
         let read = async {
             let rules = rules.map_err(|e| e.to_string())?;
             let rules = rules.ok_or_else(|| format!("{RULES} is not there"))?;
-            let wakes = Wakes::of(&rules.value)?;
+            let wakes = Wakes::of(&rules)?;
             let (mut record, _) = load(hub).await.map_err(|e| e.to_string())?;
             record.shorten(most);
             Ok::<_, String>((wakes, record))

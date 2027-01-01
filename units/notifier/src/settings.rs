@@ -6,7 +6,7 @@
 use std::{
     ops::RangeInclusive,
     path::PathBuf,
-    sync::{Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
 
@@ -471,16 +471,78 @@ fn rule_integer(
     Ok(())
 }
 
-#[derive(Default)]
 struct Operating {
     issued: u64,
     applied: u64,
+    overlapping_through: u64,
+    generation_floor: u64,
     revision: Option<Revision>,
+    rules: hub::Result<Option<Arc<Json>>>,
     last: Option<(Tuning, Vec<String>)>,
     bad: Option<String>,
 }
 
+impl Default for Operating {
+    fn default() -> Self {
+        Self {
+            issued: 0,
+            applied: 0,
+            overlapping_through: 0,
+            generation_floor: 0,
+            revision: None,
+            rules: Ok(None),
+            last: None,
+            bad: None,
+        }
+    }
+}
+
 impl Operating {
+    fn accept(
+        &mut self,
+        request: u64,
+        local: Settings,
+        rules: hub::Result<Option<Doc>>,
+    ) -> Settings {
+        let revision = rules
+            .as_ref()
+            .ok()
+            .and_then(Option::as_ref)
+            .map(|doc| doc.revision);
+        // Revisions order overlapping reads. A read started after the last
+        // accepted result can see a replacement bucket with smaller revisions.
+        let stale = request <= self.generation_floor
+            || (request <= self.overlapping_through
+                && match (revision, self.revision) {
+                    (Some(new), Some(old)) if new != old => new < old,
+                    _ => request < self.applied,
+                });
+        if stale {
+            return self.last_usable(local);
+        }
+        self.applied = self.applied.max(request);
+        self.overlapping_through = self.issued;
+        if matches!(rules, Ok(None))
+            || revision
+                .zip(self.revision)
+                .is_some_and(|(new, old)| new < old)
+        {
+            // Reads already in flight may still carry revisions from the old bucket.
+            self.generation_floor = self.issued;
+        }
+        self.revision = revision;
+        let rules = rules.map(|doc| doc.map(|doc| Arc::new(doc.value)));
+        let settings = self.effective(
+            local,
+            rules
+                .as_ref()
+                .map(|doc| doc.as_deref().unwrap_or(&Json::Null))
+                .map_err(|_| "could not read the rules record".into()),
+        );
+        self.rules = rules;
+        settings
+    }
+
     fn effective(&mut self, local: Settings, rules: Result<&Json, String>) -> Settings {
         let mut proposed = local.clone();
         self.bad = rules.and_then(|rules| proposed.apply_rules(rules)).err();
@@ -590,7 +652,7 @@ impl Live {
     pub(crate) async fn read_rules(
         &self,
         hub: &dyn Hub,
-    ) -> (hub::Result<Option<Doc>>, Settings, Option<String>) {
+    ) -> (hub::Result<Option<Arc<Json>>>, Settings, Option<String>) {
         let request = {
             let mut operating = self
                 .operating
@@ -605,29 +667,8 @@ impl Live {
             .operating
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let revision = rules
-            .as_ref()
-            .ok()
-            .and_then(|doc| doc.as_ref())
-            .map(|doc| doc.revision);
-        // A delayed read must not roll back a newer policy. Keep the revision
-        // watermark even when a read fails or finds no document.
-        let stale = request < operating.applied
-            || revision.is_some_and(|new| operating.revision.is_some_and(|old| new < old));
-        let settings = if stale {
-            operating.last_usable(local)
-        } else {
-            operating.applied = request;
-            operating.revision = revision.or(operating.revision);
-            operating.effective(
-                local,
-                rules
-                    .as_ref()
-                    .map(|doc| doc.as_ref().map_or(&Json::Null, |doc| &doc.value))
-                    .map_err(|_| "could not read the rules record".into()),
-            )
-        };
-        (rules, settings, operating.bad.clone())
+        let settings = operating.accept(request, local, rules);
+        (operating.rules.clone(), settings, operating.bad.clone())
     }
 
     pub(crate) fn operating_check(settings: &Settings, bad: Option<&str>) -> Check {
@@ -688,7 +729,7 @@ mod tests {
         let revision = rules.doc_create(name, serde_json::json!({})).await.unwrap();
         let gate = bus.gate(&format!("get:{name}"));
 
-        let (slow, ()) = tokio::join!(live.effective(&hub), async {
+        let (slow, ()) = tokio::join!(live.read_rules(&hub), async {
             gate.reached().await;
             rules
                 .doc_update(
@@ -703,7 +744,49 @@ mod tests {
             assert_eq!(live.effective(&hub).await.tuning.title_chars, 81);
             gate.open();
         });
-        assert_eq!(slow.tuning.title_chars, 81);
+        let (doc, settings, _) = slow;
+        assert_eq!(settings.tuning.title_chars, 81);
+        assert_eq!(doc.unwrap().unwrap()["notifier"]["title_chars"], 81);
+    }
+
+    #[test]
+    fn rules_snapshot_survives_stale_reads_and_restarts_after_absence() {
+        let mut operating = Operating {
+            issued: 4,
+            ..Operating::default()
+        };
+        let doc = |revision, title_chars| {
+            Ok(Some(Doc {
+                name: crate::service::RULES.into(),
+                revision: Revision(revision),
+                created: hgl_ai_kit::Time::UNIX_EPOCH,
+                value: serde_json::json!({ "notifier": { "title_chars": title_chars } }),
+            }))
+        };
+        let snapshot = |operating: &mut Operating, request, read, expected| {
+            let settings = operating.accept(request, Settings::default(), read);
+            assert_eq!(settings.tuning.title_chars, expected);
+            if let Ok(Some(doc)) = &operating.rules {
+                assert_eq!(doc["notifier"]["title_chars"], expected);
+            }
+        };
+        snapshot(&mut operating, 2, doc(10, 100), 100);
+        snapshot(&mut operating, 1, doc(11, 110), 110);
+        snapshot(&mut operating, 3, doc(10, 100), 110);
+        snapshot(&mut operating, 4, Ok(None), Tuning::default().title_chars);
+        snapshot(
+            &mut operating,
+            3,
+            doc(12, 120),
+            Tuning::default().title_chars,
+        );
+        assert!(matches!(operating.rules, Ok(None)));
+        operating.issued = 5;
+        snapshot(&mut operating, 5, doc(1, 50), 50);
+        operating.issued = 6;
+        snapshot(&mut operating, 6, doc(30, 130), 130);
+        operating.issued = 7;
+        snapshot(&mut operating, 7, doc(1, 51), 51);
     }
 
     fn table(text: &str) -> Table {

@@ -301,11 +301,11 @@ async fn restore(
 }
 
 /// The rules, and their `urgent` rows.
-fn urgent_rows(doc: hub::Result<Option<hgl_ai_kit::Doc>>) -> Result<(Value, Vec<Row>), String> {
+fn urgent_rows(doc: hub::Result<Option<Arc<Value>>>) -> Result<(Arc<Value>, Vec<Row>), String> {
     let doc = doc.map_err(|e| e.to_string())?;
     let doc = doc.ok_or_else(|| format!("{RULES} is not there"))?;
-    let rows = crate::item::rows(&doc.value)?;
-    Ok((doc.value, rows))
+    let rows = crate::item::rows(&doc)?;
+    Ok((doc, rows))
 }
 
 impl Notify {
@@ -728,7 +728,7 @@ impl Notify {
     async fn on_digest_tick(&self, hub: &dyn Hub, msg: &Message) -> Handled {
         let (doc, s, _) = self.live.read_rules(hub).await;
         let rules = match doc {
-            Ok(doc) => doc.map(|d| d.value),
+            Ok(doc) => doc,
             Err(e) => return Handled::Stuck(e.to_string()),
         };
         let (q, w) = (&self.queue, self.waker.as_ref());
