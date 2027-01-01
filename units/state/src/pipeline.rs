@@ -48,6 +48,14 @@ pub struct Table {
     // Findings whose parent review has not yet identified its task.
     #[serde(with = "saved::pairs")]
     pending_findings: BTreeMap<((String, u64), u64), BTreeSet<u64>>,
+    // The place of the first event of each comment whose review is not known
+    // then: its task is a guess until the review settles it.
+    #[serde(with = "saved::pairs")]
+    guessed: BTreeMap<Comment, u64>,
+    // The tasks that reviews gave to comments guessed to be of another. A fold
+    // again has them from the first event of the comment.
+    #[serde(with = "saved::pairs")]
+    foreseen: BTreeMap<Comment, Task>,
     heads: Heads,
     #[serde(with = "saved::pairs")]
     lifecycle: BTreeMap<(String, u64), Lifecycle>,
@@ -424,6 +432,94 @@ impl Table {
             .and_then(|row| Task::read(&row.doc["task"]))
             .or_else(|| self.links.get(key).cloned())
     }
+    // The comment of its first event, if its review can still give it to
+    // another task. A creation says whether it is of a review. An edit does not.
+    fn first_guess(&self, e: &Event) -> Option<Comment> {
+        if e.kind != "evt.forge.comment" {
+            return None;
+        }
+        let (key, id) = (e.pr()?, e.b["comment"].as_u64()?);
+        let open = match e.field("review").as_u64().or(e.parent) {
+            Some(review) => !self.review_tasks.contains_key(&(key.clone(), review)),
+            None => e.b["kind"] != "comment-created",
+        };
+        let comment = (key, id);
+        let first = !self.guessed.contains_key(&comment)
+            && !matches!(self.comment_tasks.get(&comment), Some(Some(_)));
+        (open && first).then_some(comment)
+    }
+    // As `first_guess`, if a picture from before the event is worth a copy: the
+    // pull request has had several tasks, and no finding of the same review,
+    // which has the same task, came before.
+    pub fn needs_point(&self, e: &Event) -> Option<Comment> {
+        let (key, id) = self.first_guess(e)?;
+        let link = self.link(&key)?;
+        let several = self
+            .history
+            .range((key.clone(), String::new())..)
+            .take_while(|((pr, _), _)| *pr == key)
+            .any(|(_, task)| task != link);
+        let review = e.field("review").as_u64().or(e.parent);
+        let another = review.is_some_and(|r| self.pending_findings.contains_key(&(key.clone(), r)));
+        (several && !another).then_some((key, id))
+    }
+    // The comments that `e` gives to another task than their earlier events
+    // have, and that task. `e` is as the fold has it, and nothing is folded.
+    pub fn finds_owners(&self, e: &mut Event) -> BTreeMap<Comment, Task> {
+        let Some(key) = e.pr() else {
+            return BTreeMap::new();
+        };
+        let owner = |id: u64| {
+            let comment = (key.clone(), id);
+            let task = self.comment_tasks.get(&comment)?.as_ref()?;
+            (!self.foreseen.contains_key(&comment)).then_some(task)
+        };
+        let can_move = match e.kind {
+            "evt.forge.review" => e
+                .field("review")
+                .as_u64()
+                .and_then(|review| self.pending_findings.get(&(key.clone(), review)))
+                .is_some_and(|ids| ids.iter().any(|&id| owner(id).is_some())),
+            "evt.forge.comment" => {
+                let review = e.field("review").as_u64().or(e.parent);
+                review
+                    .and_then(|review| self.review_tasks.get(&(key.clone(), review)))
+                    .zip(e.b["comment"].as_u64().and_then(owner))
+                    .is_some_and(|(new, old)| new != old)
+            }
+            _ => false,
+        };
+        if !can_move {
+            return BTreeMap::new();
+        }
+        // Only the fold itself tells the task of a review.
+        self.clone().fold(e, &mut BTreeMap::new());
+        self.found_owners(e)
+    }
+    // The same of an event that was folded.
+    pub fn found_owners(&self, e: &Event) -> BTreeMap<Comment, Task> {
+        let mut found = BTreeMap::new();
+        if let Some(key) = e.pr() {
+            for (id, _, task) in &e.moved_comments {
+                let comment = (key.clone(), *id);
+                if !self.foreseen.contains_key(&comment) {
+                    found.entry(comment).or_insert_with(|| task.clone());
+                }
+            }
+        }
+        found
+    }
+    pub fn foreseen(&self) -> &BTreeMap<Comment, Task> {
+        &self.foreseen
+    }
+    pub fn foresee(&mut self, owners: BTreeMap<Comment, Task>) {
+        self.foreseen.extend(owners);
+    }
+    // Where the first of `comments` has its first event. None: one is unknown.
+    pub fn first_place<'a>(&self, comments: impl Iterator<Item = &'a Comment>) -> Option<u64> {
+        let places: Option<Vec<_>> = comments.map(|c| self.guessed.get(c).copied()).collect();
+        places?.into_iter().min()
+    }
     // A landing can relink even the same head. Keep the review's owner
     // and correct a comment's provisional task once its review is known.
     fn historical_task(&mut self, key: &(String, u64), e: &mut Event) -> Option<Task> {
@@ -475,6 +571,9 @@ impl Table {
             "evt.forge.comment" => {
                 let id = e.b["comment"].as_u64()?;
                 let comment = (key.clone(), id);
+                if let Some(comment) = self.first_guess(e) {
+                    self.guessed.insert(comment, e.msg.place.seq);
+                }
                 if e.parent.is_none() {
                     self.comment_reviews.remove(&comment);
                 }
@@ -489,7 +588,7 @@ impl Table {
                 if let Some(Some(task)) = self.comment_tasks.get(&comment) {
                     return Some(task.clone());
                 }
-                let task = owner();
+                let task = self.foreseen.get(&comment).cloned().or_else(owner);
                 self.comment_tasks.insert(comment, task.clone());
                 task
             }
@@ -503,6 +602,7 @@ impl Table {
         self.comment_reviews.get(&(key.clone(), id)).copied()
     }
     fn link_comment(&mut self, key: &(String, u64), id: u64, task: &Task, e: &mut Event) {
+        self.guessed.remove(&(key.clone(), id));
         if let Some(old) = self
             .comment_tasks
             .insert((key.clone(), id), Some(task.clone()))

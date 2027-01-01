@@ -240,8 +240,11 @@ on the issue: an older fold did not keep it. A full read fills it in. An edit
 without `about.pr` follows the comment's other events, in either order. So does a
 deletion without it. Until an event names the pull request, such an edit counts as one
 of an issue with that number. That event then folds again from before the edit, as a
-late link does ("Start", below), with the review that it names, and a task that only such edits had made is withdrawn
-(hgl-ai#8180). A deletion that comes before its comment leaves no mark in the thread.
+late link does ("Start", below), with the review that it names, and a task that only such
+edits had made is withdrawn (hgl-ai#8180). A comment and its edits are of the task that
+its review is of, also where the review comes last: state then folds again in the same
+way, so that all their rows are in one timeline (hgl-ai#8419). A deletion that comes
+before its comment leaves no mark in the thread.
 
 The task's `headline` is from its newest Ready that states one (hgl-ai#3881).
 
@@ -382,10 +385,11 @@ document. The comparison is due until a picture is saved after it.
 A new pull request can have events before the one that names its task: the forge
 states its reviews before its opening. That late link decides who owned those
 events (hgl-ai#4445). Before the first event of a pull request without a task,
-and before an edit or deletion that is the first event of its comment and names no pull
-request, state keeps a copy of the picture in memory, for the last 8 of them. It shares
-the tasks and documents that do not change. The link then folds again from there:
-the events of that pull request, and whatever came between. The result is that of
+before an edit or deletion that is the first event of its comment and names no pull
+request, and before the first event of a comment whose review is still to come, where
+the pull request has had several tasks (hgl-ai#8419), state keeps a copy of the picture
+in memory, for the last 8 of them. It shares the tasks and documents that do not change.
+The link then folds again from there: the events of that pull request, and whatever came between. The result is that of
 a full fold, and the saved picture stays. If the picture was saved in between, it
 is saved again. With no copy, such as after a restart, the saved picture serves in
 the same way if it is from before those events.
@@ -427,6 +431,8 @@ A full read of the index takes minutes. State does one when
   read everything since, and the saved picture has them already;
 - an event shows that a comment is on a pull request, and no copy is left from before
   the comment's first edit;
+- a review gives a comment that came before it to another task, and no copy is left from
+  before the comment's first event, or a start has both still to fold;
 - a late link of one head moves an event from one task to another, and state
   has not read everything since its start: the old task can have documents
   that only a full read finds;

@@ -254,14 +254,22 @@ pub(super) async fn follow(
     } else {
         None
     };
-    if let Some(at) = late::rewind(&picture, &entries, delivering) {
+    if let Some((at, owners)) = late::rewind(&picture, &entries, delivering) {
         let count = picture.entries + entries.len() as u64;
         let compare = picture.compare;
         let from = picture.points[at].place;
         let mut suffix = past.read(from..next, "later events read").await?;
         suffix.append(&mut entries);
-        if let Some(mut relinked) =
-            late::refold(hub, picture, at, &suffix, delivering, count, reading).await?
+        if let Some(mut relinked) = late::refold(
+            hub,
+            picture,
+            (at, owners),
+            &suffix,
+            delivering,
+            count,
+            reading,
+        )
+        .await?
             && (relinked.whole || !relinked.table.moved)
         {
             relinked.pending_tail = pending_tail;
