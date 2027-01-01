@@ -941,8 +941,16 @@ The schema cannot say these, so the reader checks them: the size that `limit` na
 above its value, and there are at least as many messages as keys. The `reader-bad`
 examples show each.
 
-**Rollout.** State and the notifier read v8 first. Only then does the watcher report
-`bucket_size` (hgl-ai#8073). Until then it keeps the versions that it has.
+**Rollout.** In order:
+
+1. The watcher card (`design/v3/3-contracts.md`) lists the hub's state of each unit's
+   bucket under Reads and this stall under Guarantees, and its Never allows the defaults
+   of this table (hgl-ai#8130).
+2. State (hgl-ai#8101) and the notifier (hgl-ai#8100) read v8.
+3. The rules have an `urgent` row for `bucket_size` (hgl-ai#8131). Without it the alarm goes
+   to the digest alone.
+4. The watcher reports `bucket_size` (hgl-ai#8073). Until then it keeps the versions that
+   it has.
 
 ## Full runs of a fixed main
 
