@@ -571,8 +571,8 @@ without its group is one of these.
 - `turns` leaves out what is no end of the document's own seat and task: `left_out` in the record.
 - `seat renew` (`src/ways/renew.rs`, `override.bridge.v2`; the other ways go as v1) rewrites a
   seat's document that this bridge cannot read. Health's `seat-documents` states the command.
-  The raw document is kept first in `doc.bridge.before.<request>`, the record's `before`; one
-  too large for the record is only there, and the record says so. Then each part that the
+  The raw document is kept first in `doc.bridge.before.<request>`, the record's `before`,
+  which is in parts (`override-part.v1`) where the event has no room for it. Then each part that the
   contract and `seat::check` take alone stays as it was, and the document's `renewed` names
   the others, as do the record's `set_aside` and the command. A field whose name the contract
   does not take is `other_<digest>` there. Where the result still cannot be
