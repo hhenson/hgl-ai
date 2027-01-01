@@ -340,16 +340,6 @@ impl Kin {
         Ok(state.created)
     }
 
-    /// The names of the records that are of `kin`, by a proof begun after this call. It
-    /// waits for the follower. An error: the watch ended, and the next call opens it again.
-    async fn caught_up(&self, bus: &Bus, of: &str, kin: &str) -> Result<Vec<String>> {
-        let created = self.catch_up(bus, of).await?;
-        self.change(of, |index| {
-            ensure!(index.created == Some(created), "the watch ended");
-            Ok(index.of(kin))
-        })
-    }
-
     /// The admission of `note` is decided: another one needs its own proof.
     fn spent(&self, note: &str) {
         for index in self.known.lock().unwrap().of.values_mut() {
@@ -1067,8 +1057,8 @@ async fn helped(bus: &Bus, value: &Value, ask: &Value, msg: &Message) -> Result<
     Ok(candidate(&bus.senders, value, &row, msg).then_some(row))
 }
 
-const BUILDS: &str = "doc.builder.build.";
-const RUNS: &str = "doc.tester.run.";
+pub(super) const BUILDS: &str = "doc.builder.build.";
+pub(super) const RUNS: &str = "doc.tester.run.";
 
 /// A build's or a run's record. None: there is none that its contract takes.
 async fn record(bus: &Bus, of: &str, id: &str) -> Result<Option<Value>> {
@@ -1311,6 +1301,12 @@ async fn kindred(bus: &Bus, of: &str, work: &Value) -> Result<Vec<Value>> {
     } else {
         index.listed(bus, of, &key).await?
     };
+    read_kin(bus, of, key, names).await
+}
+
+/// The records `names`, as far as they are of `key`. [`Reads`] keeps the group and each
+/// revision.
+async fn read_kin(bus: &Bus, of: &str, key: String, names: Vec<String>) -> Result<Vec<Value>> {
     let _ = READS.try_with(|reads| {
         reads
             .borrow_mut()
@@ -1337,50 +1333,72 @@ async fn kindred(bus: &Bus, of: &str, work: &Value) -> Result<Vec<Value>> {
 /// retry than `run`, and it comes before the builder publishes a link.
 async fn fenced(bus: &Bus, run: &Value) -> Result<bool> {
     let tries = kindred(bus, RUNS, run).await?;
-    Ok(tries.iter().any(|r| r["ready_rebuild"] == true))
+    Ok(has_fence(&tries))
 }
 
-/// How often a watch may end while [`fenced_now`] waits for its proof.
-const WATCHES: usize = 3;
-
-/// [`fenced`] for a caller that no later pass of the seat loop asks again. Each call has a
-/// proof of its own, as a fence can be of a retry that the watch has not given yet.
-async fn fenced_now(bus: &Bus, run: &Value) -> Result<bool> {
-    let index = &bus.bound.kin;
-    let followed = index.known.lock().unwrap().followed;
-    if !followed {
-        return fenced(bus, run).await;
-    }
-    let key = kin_of(run);
-    let mut ended = 0;
-    let names = loop {
-        match index.caught_up(bus, RUNS, &key).await {
-            Ok(names) => break names,
-            Err(error) => {
-                ended += 1;
-                if ended == WATCHES {
-                    return Err(error.context("the test runs are not followed"));
-                }
-            }
-        }
-    };
-    for name in names {
-        let doc = bus.hub.doc_get(&name).await?;
-        if doc.is_some_and(|d| kin_of(&d.value) == key && d.value["ready_rebuild"] == true) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+fn has_fence(tries: &[Value]) -> bool {
+    tries.iter().any(|r| r["ready_rebuild"] == true)
 }
+
+/// A record that a result rests on and that no longer counts.
+struct Gone {
+    of: &'static str,
+    id: String,
+    /// There is no valid record. Else it was replaced.
+    missing: bool,
+}
+
+/// The first work under a result of `build` that is not in force: the artifacts that `for`
+/// names, where `run` tested them, then the run and the build. A `fresh` can replace the
+/// work while a caller reads, so the records of the work itself are the last that are read.
+async fn gone(bus: &Bus, build: &Value, run: Option<&str>) -> Result<Option<Gone>> {
+    let build_id = build["id"].as_str().context("missing build id")?;
+    // A build's own failure stands whatever became of its artifacts, and no other reply
+    // follows it.
+    let artifact = run.and(build["for"].as_str()).map(|id| (BUILDS, id));
+    let works = [artifact, run.map(|id| (RUNS, id)), Some((BUILDS, build_id))];
+    for (of, id) in works.into_iter().flatten() {
+        let now = record(bus, of, id).await?;
+        let missing = now.is_none();
+        let stands = match now {
+            Some(now) => in_force(bus, of, &now).await?,
+            None => false,
+        };
+        if !stands {
+            let id = id.to_owned();
+            return Ok(Some(Gone { of, id, missing }));
+        }
+    }
+    Ok(None)
+}
+
+/// How often [`still_tested`] reads again what changed while it read.
+const READINGS: usize = 5;
 
 /// Refuse a Ready whose `tested` names a run or a build that no longer counts, by the
-/// rules of its admission ([`worked`]).
+/// rules of its admission ([`worked`]). All that it read, the retries of each run
+/// included, is checked together at the end ([`Reads::current`]).
 pub(super) async fn still_tested(bus: &Bus, tested: &Value) -> Result<()> {
+    for _ in 0..READINGS {
+        let (counts, reads) = tracked(tested_counts(bus, tested)).await;
+        counts?;
+        if reads.current(bus).await {
+            return Ok(());
+        }
+    }
+    anyhow::bail!("the records of the Ready's test run are not known to be current")
+}
+
+/// One reading for [`still_tested`]. It takes the retries that the index has so far, which
+/// proves nothing until the reads are found to be current.
+async fn tested_counts(bus: &Bus, tested: &Value) -> Result<()> {
     let id = |key: &str| tested[key].as_str().context("incomplete `tested`");
     let (run_id, build_id) = (id("run")?, id("build")?);
+    let none =
+        |of: &str, id: &str| format!("the Ready rests on {of}{id}, which has no valid record");
     let read = async |of: &str, id: &str| {
         let found = record(bus, of, id).await?;
-        found.with_context(|| format!("the Ready rests on {of}{id}, which has no valid record"))
+        found.with_context(|| none(of, id))
     };
     let run = read(RUNS, run_id).await?;
     ensure!(
@@ -1391,22 +1409,25 @@ pub(super) async fn still_tested(bus: &Bus, tested: &Value) -> Result<()> {
         Some(from) => Some(read(RUNS, from).await?),
         None => None,
     };
+    let index = &bus.bound.kin;
+    let followed = index.known.lock().unwrap().followed;
     for run in std::iter::once(&run).chain(&source) {
+        let key = kin_of(run);
+        let names = if followed {
+            index.change(RUNS, |index| index.of(&key))
+        } else {
+            index.listed(bus, RUNS, &key).await?
+        };
         ensure!(
-            !fenced_now(bus, run).await?,
+            !has_fence(&read_kin(bus, RUNS, key, names).await?),
             "test run {run_id} no longer counts: its build is made again"
         );
     }
     let build = read(BUILDS, build_id).await?;
-    // The fences can take a wait. So the records that a `fresh` replaces are read last.
-    let artifact = build["for"].as_str().map(|id| (BUILDS, "build", id));
-    let works = [(RUNS, "test run", run_id), (BUILDS, "build", build_id)];
-    for (of, what, id) in artifact.into_iter().chain(works) {
-        let now = read(of, id).await?;
-        ensure!(
-            now["ready_rebuild"] != true && in_force(bus, of, &now).await?,
-            "{what} {id} no longer counts: it was replaced"
-        );
+    if let Some(Gone { of, id, missing }) = gone(bus, &build, Some(run_id)).await? {
+        ensure!(!missing, none(of, &id));
+        let what = if of == RUNS { "test run" } else { "build" };
+        anyhow::bail!("{what} {id} no longer counts: it was replaced");
     }
     Ok(())
 }
@@ -2143,30 +2164,10 @@ async fn worked(bus: &Bus, value: &Value, ask: &Value, msg: &Message) -> Result<
     if build.get("for") != selector {
         return Ok(None);
     }
-    // A test ran the artifacts that `for` names. A build's own failure stands
-    // whatever became of them, and no other reply follows it.
-    if test && let Some(named) = build["for"].as_str() {
-        let Some(artifact) = record(bus, BUILDS, named).await? else {
-            return Ok(None);
-        };
-        if !in_force(bus, BUILDS, &artifact).await? {
-            return Ok(None);
-        }
-    }
-    // The reads above take time, and a `fresh` can replace the work in it. So the
-    // records of the work itself are the last that are read.
+    // The reads above take time.
     let run_id = run.as_ref().map(|_| named);
-    for (of, id) in run_id
-        .map(|id| (RUNS, id))
-        .into_iter()
-        .chain([(BUILDS, build_id)])
-    {
-        let Some(now) = record(bus, of, id).await? else {
-            return Ok(None);
-        };
-        if !in_force(bus, of, &now).await? {
-            return Ok(None);
-        }
+    if gone(bus, &build, run_id).await?.is_some() {
+        return Ok(None);
     }
     // An older row recovers its scope from the request, omitted selectors too.
     let mut row = ask.clone();
@@ -2789,6 +2790,17 @@ pub(super) mod tests {
     const OF: &str = "doc.bridge.seat.control.desk";
 
     /// A bridge with the hub of the builder's and the tester's records.
+    /// Write a record under `of` on the connection of the unit that has it.
+    pub async fn upsert(hub: &dyn Hub, of: &str, record: &Value) {
+        let name = format!("{of}{}", record["id"].as_str().unwrap());
+        let old = hub.doc_get(&name).await.unwrap().map(|doc| doc.revision);
+        let put = match old {
+            Some(old) => hub.doc_update(&name, record.clone(), old).await,
+            None => hub.doc_create(&name, record.clone()).await,
+        };
+        put.unwrap();
+    }
+
     struct Rig {
         bus: Bus,
         builder: Arc<dyn Hub>,
@@ -2824,13 +2836,7 @@ pub(super) mod tests {
             } else {
                 &self.builder
             };
-            let name = format!("{of}{}", record["id"].as_str().unwrap());
-            let old = hub.doc_get(&name).await.unwrap().map(|doc| doc.revision);
-            let put = match old {
-                Some(old) => hub.doc_update(&name, record.clone(), old).await,
-                None => hub.doc_create(&name, record.clone()).await,
-            };
-            put.unwrap();
+            upsert(&**hub, of, record).await;
         }
 
         /// The work that the reply is proven to be of.

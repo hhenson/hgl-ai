@@ -1209,7 +1209,8 @@ mod tests {
 #[cfg(test)]
 mod relay_tests {
     use super::*;
-    use crate::replies::tests::{FIRST, LATER, STRAY, changed, ready_build, release};
+    use crate::replies::tests::{FIRST, LATER, STRAY, changed, ready_build, release, upsert};
+    use crate::replies::{BUILDS, RUNS};
     use futures::FutureExt;
     use kit::hub::memory::MemoryHub;
     use kit::testing::player::{Player, UnitToml};
@@ -1959,19 +1960,10 @@ mod relay_tests {
         assert_eq!(p.hub.stored().len(), 1);
     }
 
-    const BUILDS: &str = "doc.builder.build.";
-    const RUNS: &str = "doc.tester.run.";
-
     /// Write a record as the unit that has it.
     async fn put_work(p: &Player, of: &str, record: &Value) {
         let unit = if of == RUNS { "tester" } else { "builder" };
-        let hub = p.connect(&p.identity(unit));
-        let name = format!("{of}{}", record["id"].as_str().unwrap());
-        match hub.doc_get(&name).await.unwrap() {
-            Some(old) => hub.doc_update(&name, record.clone(), old.revision).await,
-            None => hub.doc_create(&name, record.clone()).await,
-        }
-        .unwrap();
+        upsert(&*p.connect(&p.identity(unit)), of, record).await;
     }
 
     /// A [`ready_relay`] whose Ready names a pass that counts.
@@ -1983,14 +1975,20 @@ mod relay_tests {
         (p, handler, ready)
     }
 
+    /// `run` as an attempt that gave no result.
+    fn without_result(run: &Value) -> Value {
+        changed(run, |r| {
+            r["status"] = json!("not-run");
+            r["steps"] = json!([]);
+            r.as_object_mut().unwrap().remove("tests");
+        })
+    }
+
     /// What can take the pass of [`tested_relay`] back, and the work that the refusal names.
     fn taken_back() -> [(&'static str, Value, &'static str); 3] {
         let fresh = json!({"by":STRAY,"override":"override-1"});
-        let fence = changed(&release(STRAY), |r| {
-            r["status"] = json!("not-run");
+        let fence = changed(&without_result(&release(STRAY)), |r| {
             r["ready_rebuild"] = json!(true);
-            r["steps"] = json!([]);
-            r.as_object_mut().unwrap().remove("tests");
         });
         let run = changed(&release(LATER), |r| r["replaced"] = fresh.clone());
         let build = changed(&ready_build(), |b| b["replaced"] = fresh);
@@ -2043,6 +2041,47 @@ mod relay_tests {
                 assert!(error.contains("no longer counts"), "{error}");
                 assert_eq!(p.hub.stored().len(), 1);
             }
+        }
+    }
+
+    /// The pass is a reused one. A retry of it, or of its source, is fenced once the check
+    /// has looked at the retries of both.
+    #[tokio::test(start_paused = true)]
+    async fn a_fence_written_during_the_check_makes_no_ready() {
+        const RETRY: &str = "20261217-030000-dddddd";
+        for case in 0..8 {
+            let [followed, known, of_source] = [1, 2, 4].map(|bit| case & bit != 0);
+            let (p, handler, ready) = tested_relay().await;
+            let source = changed(&release(STRAY), |r| {
+                r["asked"]["event"]["ask"] = json!("other");
+            });
+            let pass = changed(&release(LATER), |r| {
+                r["reused"] = json!({"from":STRAY,"host":"tester-a","how":"pass"});
+            });
+            let of = if of_source { &source } else { &release(LATER) };
+            let mut retry = changed(&without_result(of), |r| r["id"] = json!(RETRY));
+            put_work(&p, RUNS, &source).await;
+            put_work(&p, RUNS, &pass).await;
+            if known {
+                put_work(&p, RUNS, &retry).await;
+            }
+            let _index = followed.then(|| replies::follow(&handler.bus));
+            // The build is read after the retries.
+            let read = p.hub.gate(&format!("get:{BUILDS}{FIRST}"));
+            let send = handler.publish(ready, None);
+            tokio::pin!(send);
+            tokio::select! {
+                result = &mut send => panic!("missed the build's read: {result:?}"),
+                () = read.reached() => {}
+            }
+            retry["ready_rebuild"] = json!(true);
+            put_work(&p, RUNS, &retry).await;
+            read.open();
+            let sent = send.await;
+            let case = format!("followed {followed}, known {known}, of the source {of_source}");
+            let error = sent.expect_err(&case).to_string();
+            assert!(error.contains("its build is made again"), "{case}: {error}");
+            assert!(p.hub.stored().is_empty(), "{case}");
         }
     }
 
