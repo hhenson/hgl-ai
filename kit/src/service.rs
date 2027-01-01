@@ -16,7 +16,7 @@ use std::ffi::OsStr;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use futures::StreamExt;
@@ -1239,7 +1239,7 @@ impl<U: Unit> Runner<U> {
         let (at, handled) = match self.begin(&m).await? {
             Begin::Hand(at) => {
                 let run = self.run_of(&m, None);
-                (at, self.unit.handle(&run.ctx, &m).await)
+                (at, run.handle(&*self.unit, &m).await)
             }
             Begin::Retry(revision, held) => match self.try_again(&m, revision, held).await {
                 Some(result) => result,
@@ -1418,19 +1418,22 @@ impl<U: Unit> Runner<U> {
         let window = self.retry_window();
         let mut until = trying.retry_until.expect("kit retry");
         let run = self.run_of(m, Some(until));
-        let work = self.unit.handle(&run.ctx, m);
+        let work = run.handle(&*self.unit, m);
         tokio::pin!(work);
         loop {
             // The initial take or a renewal can itself arrive too late.
             if clock.now() >= until {
                 return None;
             }
+            run.resume();
             tokio::select! {
                 biased;
                 () = clock.until(until) => return None,
                 done = &mut work => return (clock.now() < until).then_some((Had::Taken(revision), done)),
                 () = clock.until(until - window / 2) => {}
             }
+            // The handler does not run while the kit renews: that wait is none of its time.
+            run.pause();
             let next = clock.now() + window;
             trying.retry_until = Some(next);
             tokio::select! {
@@ -1805,7 +1808,8 @@ impl<U: Unit> Runner<U> {
             },
             "health" if late => Reply::refused(LATE),
             "health" => {
-                let checks = self.checks(waits.as_ref()).await;
+                let all = m.body["handled"] == true;
+                let checks = self.checks(waits.as_ref(), all).await;
                 Reply::value(self.up.health(&self.ctx.unit, &checks))
             }
             // Asked again it changes nothing, so nothing is kept of it.
@@ -1907,8 +1911,9 @@ impl<U: Unit> Runner<U> {
         }
     }
 
-    /// `waits`: this service, where it is a standby that is not open yet.
-    async fn checks(&self, waits: Option<&standby::Standby>) -> Vec<Check> {
+    /// `waits`: this service, where it is a standby that is not open yet. `all`: the row
+    /// `handled` names every message kept.
+    async fn checks(&self, waits: Option<&standby::Standby>, all: bool) -> Vec<Check> {
         let stuck = self.stuck.as_ref();
         let stuck = stuck.map(|s| (s.message.env.id.clone(), s.why.clone()));
         let messages = match (&stuck, self.former.until().await) {
@@ -1937,7 +1942,7 @@ impl<U: Unit> Runner<U> {
         let mut bucket = (self.bucket.lock()).unwrap_or_else(std::sync::PoisonError::into_inner);
         checks.push(bucket.check());
         drop(bucket);
-        checks.push(cost::check(&self.status.borrow().worked));
+        checks.push(cost::check(&self.status.borrow().worked, all));
         checks
     }
 
@@ -2674,7 +2679,7 @@ impl<U: Unit> Runner<U> {
                 tracing::warn!(unit = %this.ctx.unit, %id, "unskip: its lease is over");
                 return kept.map(|()| Way::Later);
             }
-            handled = this.unit.handle(&run.ctx, &message) => handled,
+            handled = run.handle(&*this.unit, &message) => handled,
         };
         drop(run);
         let unit = &self.ctx.unit;
@@ -2739,8 +2744,9 @@ struct Fence {
     until: std::sync::Mutex<Option<crate::Time>>,
     /// It has no lease and refuses nothing, also once the handler has returned.
     free: bool,
-    calls: AtomicU32,
-    writes: AtomicU32,
+    /// The calls passed on, and in the upper half the writes among them: one number, so that
+    /// work beside the handler never shows a write that is no call yet.
+    count: AtomicU64,
 }
 
 impl Fence {
@@ -2749,8 +2755,7 @@ impl Fence {
             hub,
             until: std::sync::Mutex::new(Some(until)),
             free: false,
-            calls: AtomicU32::new(0),
-            writes: AtomicU32::new(0),
+            count: AtomicU64::new(0),
         }
     }
 
@@ -2763,23 +2768,21 @@ impl Fence {
 
     /// The calls passed on so far, and the writes among them.
     fn counted(&self) -> (u32, u32) {
-        (
-            self.calls.load(Ordering::Relaxed),
-            self.writes.load(Ordering::Relaxed),
-        )
+        let count = self.count.load(Ordering::Relaxed);
+        (count as u32, (count >> 32) as u32)
     }
 
     /// The hub, for one call that writes nothing.
     fn call(&self) -> &dyn Hub {
-        self.calls.fetch_add(1, Ordering::Relaxed);
+        self.count.fetch_add(1, Ordering::Relaxed);
         &*self.hub
     }
 
     /// The hub, for one call that writes `what`, where the fence is open.
     fn write(&self, what: &str) -> Result<&dyn Hub> {
         self.open(what)?;
-        self.writes.fetch_add(1, Ordering::Relaxed);
-        Ok(self.call())
+        self.count.fetch_add((1 << 32) | 1, Ordering::Relaxed);
+        Ok(&*self.hub)
     }
 
     fn renew(&self, until: crate::Time) {

@@ -20,6 +20,8 @@ use crate::hub::{Hub, HubError};
 use crate::settings::{self, HubSettings};
 use crate::way::{self, Check};
 
+mod handled;
+
 pub const EXIT_OK: i32 = 0;
 pub const EXIT_FAIL: i32 = 1;
 pub const EXIT_USAGE: i32 = 2;
@@ -362,11 +364,14 @@ pub fn run_parsed(
     };
     let result = parsed.and_then(|ctx| match ctx.args.first().map(String::as_str) {
         Some("health") => health(cmd, &ctx),
-        _ => cmd.run_with_io(
-            &ctx,
-            &mut io::BufReader::new(stdin),
-            &mut CommandOutput(out),
-        ),
+        _ => match handled::asked(cmd.unit(), &ctx)? {
+            Some(host) => handled::run(cmd.unit(), host.as_deref(), &ctx),
+            None => cmd.run_with_io(
+                &ctx,
+                &mut io::BufReader::new(stdin),
+                &mut CommandOutput(out),
+            ),
+        },
     });
     let (code, value, text) = match result {
         Ok(done) => (EXIT_OK, done.value, done.text),

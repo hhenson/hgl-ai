@@ -478,11 +478,19 @@ and its `Cost`, the milliseconds, the hub calls and the writes among them. It ke
 `Service::history` runs (1024), of this process alone. The health of each service has the row
 `handled`, which names the five slowest of them, the slowest first. It never warns.
 
+`hgl-ai <unit> handled [--host HOST] [--json]` shows the operator every run kept, the newest
+first. The kit has this command for each unit, and takes the word before the unit sees it. It
+asks `req.<unit>.health` with the body `{"handled": true}`, for which the row has them all, and
+reads the hub from `[hub]` of the operator's host file. `--host` names the instance of a unit
+that runs on each host. The service answers between two messages; the command waits 60 s.
+
 - A message that is tried again has one run for each try, and a run that is cut off counts too.
 - The calls are those that the handler makes through `ctx.hub`. One that reads many documents
   is one call. Not counted: what a `Held` or a stream reads later, calls through another hub
   that the unit keeps, and the kit's own calls before and after the handler.
 - The time is that of the handler alone, on a clock that no change of the host's time moves.
+  It leaves out the kit's renewal of a retry, during which the handler stands still. A retry
+  that was taken too late to run the handler is no run.
 
 ## Windows services
 
