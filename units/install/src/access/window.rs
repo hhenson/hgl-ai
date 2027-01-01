@@ -174,8 +174,10 @@ impl Request {
                     "landing-attempt.v1",
                     "landing-attempt.v2",
                     "landing-attempt.v4",
+                    "landing-attempt.v5",
                     "landing-attempt.v6",
                     "landing-attempt.v7",
+                    "landing-attempt.v8",
                     "landing-attempt.v9",
                 ];
                 known.iter().any(|id| {
@@ -553,6 +555,15 @@ mod tests {
     fn scoped_marks_are_landings() {
         let (_dir, forge, r) = setup();
         for text in [
+            include_str!(
+                "../../../../contracts/lander/landing-attempt.v5.examples/ok/flow-with-waiver.json"
+            ),
+            include_str!(
+                "../../../../contracts/lander/landing-attempt.v5.examples/ok/train-tested-waiver.json"
+            ),
+            include_str!(
+                "../../../../contracts/lander/landing-attempt.v5.examples/ok/units-gate.json"
+            ),
             include_str!("../../../../contracts/lander/landing-attempt.v6.examples/ok/rules.json"),
             include_str!("../../../../contracts/lander/landing-attempt.v7.examples/ok/train.json"),
             include_str!("../../../../contracts/lander/landing-attempt.v7.examples/ok/units.json"),
@@ -561,6 +572,12 @@ mod tests {
             ),
             include_str!(
                 "../../../../contracts/lander/landing-attempt.v7.examples/ok/waive-gate.json"
+            ),
+            include_str!(
+                "../../../../contracts/lander/landing-attempt.v8.examples/ok/build-only.json"
+            ),
+            include_str!(
+                "../../../../contracts/lander/landing-attempt.v8.examples/ok/later-rules.json"
             ),
             include_str!(
                 "../../../../contracts/lander/landing-attempt.v9.examples/ok/one-member.json"
@@ -573,7 +590,7 @@ mod tests {
             assert_eq!(mark.receiver, attempt["receiver"].as_str().unwrap());
             assert!(mark.lands);
 
-            forge.mark.borrow_mut()["v"] = json!(8);
+            forge.mark.borrow_mut()["v"] = json!(10);
             assert!(step(&forge, &r).unwrap_err().contains("states no attempt"));
             forge.mark.replace(attempt);
             forge.mark.borrow_mut()["land"]

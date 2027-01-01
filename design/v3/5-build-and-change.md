@@ -19,6 +19,9 @@ units/release/release.toml                 what the release publishes
 `unit.toml` is the unit's own statement of its boundary. The unit writes it, in its own
 changes. `checks`, the deploy and the command line read it.
 
+A repository without `units/` is one unit, `repository`, with `recipe.toml` and
+`tests.toml` at its root.
+
 ```toml
 name      = "bridge"
 job       = "Delivers each note to its seat by starting a turn."
@@ -59,10 +62,10 @@ apart from the builder's output, until the tree is removed. The turn's cap cover
 this work. It takes no place from the builder or tester. Only their results count
 for Ready and landing.
 
-1. **A role asks a builder** on its own host unless the role names another
-   platform or host. A custom build goes to the builder of the build that it tests. A
-   build for a gate, a release or an artifact is of a commit, on a builder of each
-   platform asked.
+1. **A role asks a builder** for the platform of its host where the unit lists that OS and
+   processor in `unit.toml`, otherwise the first listed platform, unless the role names
+   another. A custom build goes to the builder of the build it tests. A gate, release or
+   artifact build is of a commit, on a builder of each platform asked.
 2. **The task's tree is the build tree.** A task has one tree on a host. The agent works
    in it, a reviewer reads it in its turn and the builder builds in it, so the code is
    checked out once. Every turn ends with a commit and a push by the role, so the tree
@@ -87,14 +90,14 @@ for Ready and landing.
    share files, it costs only what it changes.
 5. **The builder's job is over when the code builds.** It compiles the unit, its test
    programs and its packages, and packs them as the build's artifacts. Checks, format
-   and lint read the source and run nothing, so they are steps of the build recipe.
+   and lint can run source scripts, such as a check of generated files. They run no build output.
 6. **The tester tests the artifacts.** It does not need the source, and it has hosts and
    limits of its own. It compiles nothing: code that a test needs is compiled by the builder,
    against the unit's artifacts.
-7. **The tester runs two kinds of tests.** Release testing follows the unit's whole
-   `tests.toml` and gives the verdict. An implementor or reviewer may ask for scripts
-   or code compiled against the standard artifacts while developing a feature.
-   These custom tests give a summary and no verdict.
+7. **The tester runs release, custom and nightly tests.** Release testing follows the
+   applicable `tests.toml` and test plan and gives the verdict. A nightly tick selects
+   nightly suites of the newest complete artifact and gives no release verdict. An author
+   or reviewer may ask for custom tests of the artifacts and gets a summary.
 
 ## What a unit's gate runs
 

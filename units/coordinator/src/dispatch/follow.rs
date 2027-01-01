@@ -382,7 +382,7 @@ pub async fn watch_follow(
     // repository enabled, release the held histories and leave the hub idle.
     let mut checked_off = false;
     loop {
-        tuning.refresh();
+        tuning.refresh_from(hub.as_ref()).await;
         let settings = tuning.follow();
         let off = !settings.values().any(|s| s.enabled);
         if off && checked_off {
