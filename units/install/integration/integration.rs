@@ -1520,6 +1520,111 @@ fn a_native_login_is_unique_for_the_user_and_runtime() {
     assert_eq!(row["login_dir"].as_bool(), Some(false));
 }
 
+// As seat-kimi: one native login, and a sign-in by a device code (hgl-ai#8025).
+#[test]
+fn a_seat_with_settings_of_its_own_is_staged_and_signs_in() {
+    let f = Fixture::new();
+    let describe: Value = serde_json::from_str(include_str!(
+        "../../../contracts/seat/cmd.seat.describe.v1.examples/ok/not-available.json"
+    ))
+    .unwrap();
+    let mut describe = describe["result"].clone();
+    describe["runtime"] = "kimi".into();
+    let device: Value = serde_json::from_str(include_str!(
+        "../../../contracts/seat/cmd.seat.login.v1.examples/ok/device.json"
+    ))
+    .unwrap();
+    // It signs in the account of its own table alone, as the real one does.
+    let script = format!(
+        r#"#!/bin/sh
+set -eu
+case "$1" in
+describe) echo '{describe}' ;;
+login)
+    account=$(sed -n 's/.*"account":"\([a-z0-9-]*\)".*/\1/p' "$3")
+    grep -q '"by":"device"' "$3"
+    if ! grep -qx "account = \"$account\"" '{}'; then
+        echo '{{"error":"not the account of this user"}}'
+        exit 1
+    fi
+    echo '{}'
+    echo secret-on-stderr >&2
+    echo '{}' | sed "s/claude-b/$account/" ;;
+*) exit 1 ;;
+esac
+"#,
+        f.file.display(),
+        device["lines"][0],
+        device["result"]
+    );
+    let table = f.stage("seat-kimi", &script);
+    let manifest = f.home.join("manifest");
+    let bare = fs::read_to_string(&manifest).unwrap();
+    let settings = "[program.seat-kimi.settings]\naccount='kimi-1'\n\
+                    [program.seat-kimi.settings.usage]\nmanaged='managed:kimi-code'\n\
+                    default_region='mainland'\n\
+                    regions=[{name='mainland',base='https://one.example/v1'},\
+                    {name='global',base='https://two.example/v1',oauth_host='https://auth.example'}]\n";
+    let stage = |settings: &str| {
+        run(
+            &f.home,
+            &["install", "stage"],
+            &format!("{table}{settings}"),
+        )
+    };
+    let refused = |out: Output, why: &str| {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && stderr.contains(why), "{stderr}");
+    };
+    let before = fs::read(&f.file).unwrap();
+    // A manifest that declares nothing, then one that declares these two.
+    refused(stage(settings), "unexpected program settings");
+    write(&manifest, &format!("{bare}settings=['account','usage']\n"));
+    refused(
+        stage("[program.seat-kimi.settings]\nprogram='/bin/sh'\n"),
+        "declares no setting \"program\"",
+    );
+    assert_eq!(fs::read(&f.file).unwrap(), before);
+
+    ok(&stage(settings));
+    let own = || f.host_tables()["seat-kimi"].clone();
+    let staged = own();
+    assert_eq!(staged["account"].as_str(), Some("kimi-1"));
+    assert_eq!(staged["host"].as_str(), Some("one"));
+    assert_eq!(staged["logins"].as_str(), f.base.join("logins").to_str());
+    let usage = &staged["usage"];
+    assert_eq!(usage["managed"].as_str(), Some("managed:kimi-code"));
+    assert_eq!(
+        usage["regions"][1]["oauth_host"].as_str(),
+        Some("https://auth.example")
+    );
+    // A later stage keeps them without the table.
+    ok(&stage(""));
+    assert_eq!(own(), staged);
+
+    refused(
+        f.login("kimi", "kimi-2", ""),
+        "login refused: not the account of this user",
+    );
+    assert!(!f.registered("kimi-2").exists());
+    let out = f.login("kimi", "kimi-1", "");
+    ok(&out);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        said.contains("Open https://login.example/device\n"),
+        "{said}"
+    );
+    assert!(said.contains("Enter ABCD-EFGH\n"), "{said}");
+    let row: toml::Table =
+        hgl_ai_kit::settings::load_from(&f.registered("kimi-1"), "login").unwrap();
+    assert_eq!(row["runtime"].as_str(), Some("kimi"));
+    assert_eq!(row["login_dir"].as_bool(), Some(false));
+    // The code is in no file that install keeps.
+    for file in [&f.file, &f.registered("kimi-1")] {
+        assert!(!fs::read_to_string(file).unwrap().contains("ABCD-EFGH"));
+    }
+}
+
 #[test]
 fn no_sign_in_begins_under_a_login_that_root_has_set_apart() {
     let f = Fixture::new();
