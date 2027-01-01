@@ -25,7 +25,7 @@ use std::{collections::HashMap, sync::LazyLock};
 /// | `versions PROGRAMS` | Their names can go on with a version, as in `python3.14`. |
 /// | `target PROGRAM WORD` | Runs tests where any argument is WORD. |
 /// | `keywords WORDS` | Shell words before a command. |
-/// | `shell SORT PROGRAM` | Runs a file, or a text in its arguments. An `alias` is refused. |
+/// | `shell SORT PROGRAM` | Runs a file, or a text in its arguments. `watch` joins them to a text for `sh -c`, and with `-x` runs them as they are. An `alias` is refused. |
 /// | `wrapper PROGRAM OPERANDS WORDS` | Runs the command after its options and this many operands, or after `--`. |
 /// | `assigns PROGRAMS` | Wrappers that take `NAME=VALUE` after their options and `--`. Without this row or the next, such a word is the command. |
 /// | `assigns-among PROGRAMS` | Wrappers that take `NAME=VALUE` among their options, up to `--`. |
@@ -46,7 +46,7 @@ use std::{collections::HashMap, sync::LazyLock};
 /// A `pin` is the SHA-256 of the file's exact bytes. Add the new one before the script
 /// changes, and remove the old one once no published base has it.
 pub const LIST: &str = "\
-rules 20
+rules 21
 command check cargo fmt --check
 command check cargo fmt --all -- --check
 command check cargo fmt --check && rustfmt --edition 2024 --check src/lib.rs
@@ -148,6 +148,7 @@ shell source source
 shell source .
 shell trap trap
 shell alias alias
+shell watch watch
 wrapper env 0
 wrapper timeout 1
 wrapper time 0
@@ -172,6 +173,8 @@ assigns-not sudo / =
 values sh -o +o -O +O
 startup BASH_ENV ENV
 flags sh - --login --norc --noprofile --posix --noediting --verbose --restricted
+values watch -n --interval -q --equexit -s --shotsdir --differences
+flags watch -b --beep -c --color -C --no-color -d --differences -e --errexit -g --chgexit -p --precise -r --no-rerun -t --no-title -w --no-wrap -x --exec
 values pwsh -executionpolicy -ep -ex -workingdirectory -wd -outputformat -inputformat -windowstyle -version
 flags pwsh -noprofile -nop -noninteractive -nologo -noexit -login -sta -mta
 stop pwsh -command -c -file -f

@@ -168,7 +168,7 @@ impl Seen {
 
     /// The program can be a wrapper that the list does not have. A listed script in its
     /// arguments counts, a whole Cargo or test command, and a shell with options. The name
-    /// of a program that runs tests without arguments can be a command, as in `watch pytest`,
+    /// of a program that runs tests without arguments can be a command, as in `strace pytest`,
     /// or data, so it is unreadable unless the program itself installs
     /// `packages`. Nothing shows where its command starts or ends: a shell's name
     /// can be a value, as in `--entrypoint bash -e A=b`. So each word is looked at, also
@@ -183,7 +183,6 @@ impl Seen {
         // As in `export BASH_ENV=FILE`.
         self.startup(arguments)?;
         self.found |= arguments.iter().any(|word| word.contains(FOUND));
-        let marked = self.marked(arguments);
         let mut lone = false;
         for (at, word) in arguments.iter().enumerate() {
             let rest = &arguments[at + 1..];
@@ -213,9 +212,11 @@ impl Seen {
             if !is_runner(word) {
                 continue;
             }
-            if runs_tests(word, &marked[at + 1..], false) {
+            // The program can join its arguments to a text for a shell, as `ssh` does. That
+            // expands them again, so the quotes here show nothing.
+            if runs_tests(word, rest, false) {
                 self.tests |= !is_lone(word);
-            } else if runs_tests(word, &marked[at + 1..], true) {
+            } else if runs_tests(word, rest, true) {
                 return Err(Unreadable);
             } else if is_program(word, "cargo") {
                 let next = unescaped(&rest[0]);
@@ -231,7 +232,7 @@ impl Seen {
     }
 
     /// An argument with a space, a quote or another sign of a shell can be a text that the
-    /// program runs, as in `watch 'cargo test'` or `awk 'BEGIN { system("cargo test") }'`. Its
+    /// program runs, as in `entr 'cargo test'` or `awk 'BEGIN { system("cargo test") }'`. Its
     /// language is not known, so a Cargo or test command and a listed script count anywhere
     /// in it.
     fn quoted(&mut self, arguments: &[String]) -> Result<(), Unreadable> {
@@ -495,6 +496,18 @@ impl Seen {
         match sort {
             "eval" => self.text(&arguments.join(" "), depth),
             "cmd" => self.cmd(arguments, depth),
+            "watch" => {
+                let options = Options::read(sort, arguments)?;
+                if options.rest.is_empty() {
+                    return Err(Unreadable);
+                }
+                let direct = |one: &String| matches!(&one[..], "-x" | "--exec");
+                if options.seen.iter().any(direct) {
+                    self.command(options.rest, depth)
+                } else {
+                    self.text(&options.rest.join(" "), depth)
+                }
+            }
             // It runs the text later. `-` resets, and the options only print. After `--` a
             // text can start with a dash.
             "trap" => match arguments {
@@ -836,8 +849,8 @@ fn is_data(program: &str, arguments: &[String]) -> bool {
     let arguments: Vec<_> = arguments.iter().map(|word| unescaped(word)).collect();
     rows("data").any(|row| {
         let mut row = row.split(' ');
-        // `Echo` can be another program than `echo`.
-        let named = row.next() == Some(program_name(program));
+        // `Echo` can be another program than `echo`, and `py\test` is `pytest` for `sh`.
+        let named = row.next() == Some(program_name(program)) && !program.contains('\\');
         let action: Vec<_> = row.collect();
         named && after_action(program, &arguments, &action, Sight::Certain).is_some()
     })
