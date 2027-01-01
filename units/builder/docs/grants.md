@@ -157,7 +157,7 @@ environment mappings and the fallback for a missing library in the tests.
 On macOS, before the dependency fetch, the builder reads the channel of the checkout's
 `rust-toolchain.toml` (or `rust-toolchain`): the unit's own, else the one at the root.
 With rustup it installs that channel.
-Without rustup, as in a Mac build home (`packaging/v3-macos`), it compares the channel
+Without rustup, as in a Mac build home (`units/install/mac`), it compares the channel
 with the `rustc` on its `PATH`. `1.100` allows each release `1.100.N`; `stable`, `beta`
 and `nightly` allow their own kind. A dated channel needs rustup, as `rustc` does not
 name its date. If they differ, or `rustc` does not run, the build ends as not run and

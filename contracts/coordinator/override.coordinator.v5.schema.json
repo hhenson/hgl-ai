@@ -1,100 +1,77 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "override.coordinator.v5 (hgl-ai#8327): the body of req.coordinator.override v5, for the way `main-fault` alone: the operator rules that one failure is a fault of main, or that it is not (contracts/README.md, \"The operator's ruling on a fault of main\"). The item is the failure's key. The ruling holds or sends back tasks. It is proof for no landing, gate, Ready or release. Common override.v2 bounds apply, including the 16384-byte encoded item limit checked by the reader. The other ways stay with v2, v3 and v4.",
+  "description": "override.coordinator.v5 (hgl-ai#8001): the body of req.coordinator.override v5, for the operator's own word on what a task waits for: `wait` gives the wait and `unwait` ends it. The steps and the other ways stay in v2, v3 and v4. The item is the task alone. The bounds of common's override.v2 hold, also that of 16384 bytes on the item as JSON (reader check). Asked again under the same envelope id, the coordinator answers what was done.",
   "$ref": "../common/override.v2.schema.json",
-  "required": [
-    "value"
-  ],
   "properties": {
-    "way": {
-      "const": "main-fault"
-    },
     "item": {
-      "required": [
-        "repo",
-        "unit",
-        "platform",
-        "arch",
-        "part",
-        "step"
-      ],
+      "description": "The task, by the envelope's names (about.repo, about.issue).",
       "properties": {
-        "unit": {
-          "$ref": "../builder/req.builder.run.v2.schema.json#/properties/unit"
-        },
-        "platform": {
-          "$ref": "../builder/req.builder.run.v2.schema.json#/properties/platform"
-        },
-        "arch": {
-          "$ref": "../builder/req.builder.run.v2.schema.json#/properties/arch"
-        },
-        "part": {
-          "description": "Whether `step` is of the build recipe or of the test recipe.",
-          "enum": [
-            "build",
-            "test"
-          ]
-        },
-        "step": {
-          "$ref": "../builder/summary.v1.schema.json#/properties/steps/items/properties/name"
-        },
-        "test": {
-          "description": "The failed test, as `tests.failures` spells its name. Absent: the step's own failure, in which no test is named; an entry with the step's own name names none. Such a ruling covers no named test of the step.",
-          "type": "string",
-          "minLength": 1
-        },
-        "id": {
-          "enum": []
-        },
         "issue": {
-          "enum": []
-        },
-        "pr": {
-          "enum": []
-        },
-        "head": {
-          "enum": []
-        },
-        "at": {
-          "enum": []
+          "type": "integer",
+          "minimum": 1,
+          "description": "The task's issue."
         }
       },
-      "oneOf": [
-        {
-          "properties": {
-            "part": {
-              "const": "build"
-            },
-            "test": {
-              "enum": []
-            }
-          }
-        },
-        {
-          "properties": {
-            "part": {
-              "const": "test"
-            }
-          }
-        }
-      ]
-    },
-    "value": {
-      "type": "object",
       "required": [
-        "ruling"
-      ],
-      "properties": {
-        "ruling": {
-          "enum": [
-            "main",
-            "not-main"
-          ]
-        }
-      }
+        "repo",
+        "issue"
+      ]
     },
     "reason": {
       "pattern": "\\S"
     }
-  }
+  },
+  "oneOf": [
+    {
+      "properties": {
+        "way": {
+          "const": "wait",
+          "description": "wait TASK (rewrite a record): the task waits for what `value` names. The coordinator writes it in doc.coordinator.waiting with `said.sender` `operator`. It replaces a wait that is there, whoever gave it; where it names the same entries again, the first `since` stays. Refused where the task is over."
+        },
+        "value": {
+          "type": "object",
+          "description": "What the task waits for.",
+          "properties": {
+            "waits_for": {
+              "type": "array",
+              "items": {
+                "$ref": "../roles/evt.roles.blocked.v1.schema.json#/properties/waits_for/items"
+              },
+              "description": "In the form of `waits_for` of evt.roles.blocked.v1: 1 to 8 entries, each with exactly one key, its kind (reader checks). The list of kinds is open there. A request that fails a reader check is refused and leaves the wait that is there."
+            }
+          },
+          "required": [
+            "waits_for"
+          ]
+        }
+      },
+      "required": [
+        "value"
+      ]
+    },
+    {
+      "properties": {
+        "way": {
+          "const": "unwait",
+          "description": "unwait TASK --at REVISION (rewrite a record): the wait ends as if every entry were over, whoever gave it, and doc.coordinator.waiting of the task is deleted. Refused where the document has another revision, so that a late one cannot end a newer wait, and where there is none."
+        },
+        "item": {
+          "properties": {
+            "at": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "--at REVISION: the revision of doc.coordinator.waiting that `why` showed (`waiting.revision`)."
+            }
+          },
+          "required": [
+            "at"
+          ]
+        },
+        "value": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        }
+      }
+    }
+  ]
 }

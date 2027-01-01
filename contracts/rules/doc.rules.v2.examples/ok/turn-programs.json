@@ -1,0 +1,25 @@
+{
+  "turn_programs": {
+    "demo": [
+      {
+        "name": "demo-check",
+        "unit": "repository",
+        "step": "compile",
+        "file": "bin/demo-check",
+        "for": "Checks a source file: demo-check FILE"
+      },
+      {
+        "name": "democ",
+        "unit": "compiler",
+        "step": "build",
+        "file": "out/bin/democ",
+        "with": [
+          "out/lib"
+        ],
+        "for": "Compiles a test program.",
+        "max_age_hours": 24
+      }
+    ],
+    "other": []
+  }
+}

@@ -30,8 +30,9 @@ the command line.
    profile (`install profile` names none) do not change it. Apply sets it on
    the running hub without a restart, also while v3 services run; a bad value
    is refused before anything is written. `prepare` names a change, and
-   `doctor` shows the age in force. Keep the
-   running hub's 4096 and 65536 MiB ceilings. Run `install prepare` and
+   `doctor` shows the age in force. `memory_mib` is
+   64 to 4096, for the range of `file_mib` see "A change of a running hub".
+   Keep the running hub's own figures. Run `install prepare` and
    `install verify` with the profile on stdin. Review drift before
    `install apply`. Only apply installs or activates the hub. An unchanged
    apply retains the running process, store, keys and application settings.
@@ -1996,7 +1997,7 @@ added:
 | Change | While v3 services run |
 | --- | --- |
 | A new right, key, unit with its bucket, or host in `other_hosts` | By a reload |
-| `memory_mib` or `file_mib` larger | By a reload |
+| `memory_mib` or `file_mib` larger | By a reload. `file_mib` is 64 to 4194304 (4 TiB), and at most what the store uses now plus what is free on its disk |
 | `stream_consumers`, larger or smaller | By a reload. A consumer that is there stays |
 | `reply_age_seconds` | At once |
 | A right goes | Refused, and named. Only `install rights` knows which versions still use it |
@@ -2008,6 +2009,15 @@ added:
 
 A refusal has written nothing. With the services stopped and disabled, apply takes rights
 away and makes the store smaller by a restart of the hub.
+
+To raise the limit of the store, here to 128 GiB, as the hub's login:
+
+```sh
+umask 077
+hgl-ai install profile | sed 's/^file_mib = .*/file_mib = 131072/' > hub.toml
+hgl-ai install prepare < hub.toml   # must say that the hub takes this by a reload
+hgl-ai install apply < hub.toml && hgl-ai install verify < hub.toml
+```
 
 Apply writes the keys, the definitions of services and the hub's configuration,
 and lets the hub read that again (SIGHUP). The process, its connections and what

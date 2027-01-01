@@ -570,6 +570,7 @@ async fn attempt(ingress: &Ingress, key: &str) -> Result<(), Trouble> {
                 repo,
                 writer,
                 settle_s: ingress.writes.settle_s(),
+                accepted: &ingress.comments,
             },
             &comment,
         )

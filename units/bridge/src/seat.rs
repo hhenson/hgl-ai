@@ -277,6 +277,16 @@ pub(super) fn task_tree(task: &Value, host: &str) -> Option<String> {
     Some(format!("{host}={repo}={issue}"))
 }
 
+/// The worker that writes `task`.
+#[cfg(test)]
+pub(super) fn author(task: &Value) -> Seat {
+    Seat::Worker {
+        role: "impl".into(),
+        repo: task["repo"].as_str().unwrap().into(),
+        issue: task["issue"].as_u64().unwrap(),
+    }
+}
+
 pub(super) fn task(seat: &Seat) -> Value {
     match seat {
         Seat::Worker { repo, issue, .. } | Seat::Topic { repo, issue, .. } => {

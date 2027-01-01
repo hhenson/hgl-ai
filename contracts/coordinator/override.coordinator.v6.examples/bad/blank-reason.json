@@ -1,0 +1,27 @@
+{
+  "env": {
+    "id": "ov-20270101-8327-1",
+    "kind": "req.coordinator.override",
+    "v": 6,
+    "time": "20270101T152000Z",
+    "sender": "operator",
+    "until": "20270101T152500Z",
+    "reply": "_INBOX.operator.ov-20270101-8327-1"
+  },
+  "body": {
+    "way": "main-fault",
+    "item": {
+      "repo": "demo",
+      "unit": "cli",
+      "platform": "linux",
+      "arch": "x86_64",
+      "part": "test",
+      "step": "unit",
+      "test": "corpus::each_module_assembles"
+    },
+    "value": {
+      "ruling": "main"
+    },
+    "reason": " "
+  }
+}

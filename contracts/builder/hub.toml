@@ -53,3 +53,8 @@ senders = ["lander"]
 [[request]]
 name = "req.builder.compile"
 senders = ["lander"]
+
+[[request]]
+name = "req.builder.program"
+senders = ["bridge"]
+note = "a program of landed main for a turn; req.builder.artifact stays closed to the bridge, so it can fetch no change's build"

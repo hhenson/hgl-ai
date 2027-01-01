@@ -93,9 +93,9 @@ impl StepTree {
                         Some((id, token)) if id == pid => p.start_token().map(|now| now == token),
                         _ => Ok(false),
                     };
-                    let matched = recorded.and_then(|same| Ok(same || self.contains(pid)?));
+                    let matched = p.read_checked(|pid| Ok(recorded? || self.contains(pid)?));
                     match matched {
-                        Ok(matched) if p.handle.still(pid).is_ok() => {
+                        Ok(matched) => {
                             if matched {
                                 sample.members.push(p);
                             }
