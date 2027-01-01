@@ -112,7 +112,7 @@ sequenceDiagram
     B->>B: note.SEAT arrives, hold and usage checked (doc.rules, doc.usage.account)
     B->>Ro: runs roles turn (turn request)
     Ro->>T: runs tree make (the task's tree, kept from the turn before)
-    opt assign, send-back without conflict.base unless about.head is a superseded head, or failed ready build or test
+    opt assign, send-back without conflict.base (after #7324 unless about.head is superseded), or matched ready failure
         Ro->>F: clean merge of origin's main (if [roles] merge_main)
     end
     Ro->>Se: runs the seat adaptor (run request, under cap)
@@ -202,10 +202,10 @@ sequenceDiagram
   record says that work was left on that host.
 - **The role brings `main` into the task's branch** (the architect, 2026-12-23,
   hgl-ai#3082). At the start of a turn that takes an assignment, a send-back without
-  `conflict.base` unless its `about.head` names a head that the branch has left, or a matched
-  failure of a `ready` build or test, the role merges the tip of origin’s `main` when it has moved.
-  The older-head exception depends on hgl-ai#7324. Until then such a send-back can move
-  the head during a Ready build. A landing conflict carries its own `conflict.base`.
+  `conflict.base`, or a matched failure of a `ready` build or test, the role merges the tip
+  of origin's `main` when it has moved. Once hgl-ai#7324 lands, this excludes a send-back
+  whose `about.head` names a head the branch has left. A Ready build can be running at the
+  present head. A landing conflict carries its own `conflict.base`.
   The prompt names the commit and the files both sides changed. For a `ready` build the
   role merges origin’s `main` again at the round end before pushing, so the build, Ready
   and review share a head. Other turns leave `main` alone, including the pass turn and
@@ -435,8 +435,8 @@ sequenceDiagram
   for another asker. A gate goes first to a builder
   that holds the task's tree. So on the author's platform the gate's work is usually the
   work of the `ready` build, and the gate's result is still its own.
-- **tree** prepares the gate merge from the two commits the build names. On a host where
-  the author works elsewhere, the builder can use the task’s tree for that merge.
+- **tree** prepares the gate merge from the two commits the build names. Away from the
+  author's host the builder can use the task's tree for that merge.
   On the author’s host the work of the `ready` build can answer the gate where the merge
   changed nothing that the unit's build reads. Only where it did does the builder build
   in the task's gate tree, `<repo>#N-gate`, which starts from the tree's build output.
@@ -799,6 +799,7 @@ sequenceDiagram
         R->>R: keeps the revision and decision in the log
     end
 ```
+
 - Crosses: owner channel, rules, every reader of the rules document.
 - One command. No code change, no host file, no restart, no deploy.
 - The hub holds the current document. The rules service keeps the revisions, attribution
@@ -820,11 +821,12 @@ sequenceDiagram
   override restores inheritance. The service checks local limits and keeps the last good
   settings on a bad read. See [live rules](../../units/lander/docs/settings.md#live-rules).
 - The live rows cover figures, batch size, wide gates, recipe waits, gate behavior, hold
-  labels, train membership and mark selection. The contract also specifies `compile_ahead`,
-  `group_proof` and `write_scoped`. See [the lander settings](../../units/lander/docs/settings.md) for the
-  active reader and [flow landing marks](../../contracts/README.md#flow-landing-marks) for
-  rollout. The administrator controls credentials, hub rights, receiver authorization,
-  protected destinations and the landing file, including gate targets and override authority.
+  labels, train membership and version-five marks. The contract also specifies
+  `compile_ahead`, `group_proof` and `write_scoped`. The current reader takes compile
+  limits and scoped marks from the service file. See [the lander settings](../../units/lander/docs/settings.md)
+  and [flow landing marks](../../contracts/README.md#flow-landing-marks) for rollout.
+  The administrator controls credentials, hub rights, receiver authorization, protected
+  destinations and the landing file, including gate targets and override authority.
 
 ## 9. A custom test
 
