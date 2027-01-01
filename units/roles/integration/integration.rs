@@ -38,6 +38,8 @@ mod follow_check;
 mod layers;
 #[path = "lines/mod.rs"]
 mod lines;
+#[path = "main_failure/mod.rs"]
+mod main_failure;
 #[path = "main_moved/mod.rs"]
 mod main_moved;
 #[path = "overridden/mod.rs"]
@@ -520,6 +522,7 @@ impl Fixture {
         service::sent(&mut note);
         note["body"]["head"] = json!(self.head());
         note["body"]["build"] = build.clone();
+        note["body"]["unit"] = json!("repository");
         let env = note["env"].as_object_mut().unwrap();
         env.remove("to");
         env.insert("to_parts".into(), j["seat"].clone());

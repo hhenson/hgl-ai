@@ -960,6 +960,27 @@ impl PolicyDoc {
         }
     }
 
+    /// Whether these rules leave a repository group its full gate, as `full_train` of
+    /// the receiver has it (units/forge/src/receiver/flow.rs). It refuses a v9 mark
+    /// where they do not. Without an entry the service settings stand.
+    pub(crate) fn full_train(&self, repo: &str) -> bool {
+        let lander = &self.flow["lander"];
+        let allows = |key: &str, required: Value| match &lander[key] {
+            Value::Null => true,
+            Value::Object(rows) => {
+                let mut named = rows
+                    .iter()
+                    .filter(|(name, _)| name.eq_ignore_ascii_case(repo));
+                let first = named.next();
+                named.next().is_none() && first.is_none_or(|(_, value)| *value == required)
+            }
+            _ => false,
+        };
+        self.rows.is_ok()
+            && allows("train_repositories", true.into())
+            && allows("group_proof", "full".into())
+    }
+
     /// Who reads a contract change, by these rules.
     pub(crate) fn designer(&self) -> Option<&str> {
         self.designer.as_deref()
@@ -1041,6 +1062,25 @@ mod retained_tests {
             j.to_string()
                 .contains(&format!("policy r{}", doc.revision()))
         );
+    }
+
+    /// The receiver's own test has every form of the rows (units/forge).
+    #[test]
+    fn the_retained_rules_say_whether_a_group_keeps_its_full_gate() {
+        let mut d = document();
+        assert!(retained(&d, Some(&d)).full_train("demo"));
+        let live: Value = serde_json::from_str(include_str!(
+            "../../../contracts/rules/doc.rules.v2.examples/ok/lander-live.json"
+        ))
+        .unwrap();
+        d.value["lander"] = live["lander"].clone();
+        let rules = retained(&d, Some(&d));
+        assert!(rules.full_train("Demo"));
+        assert!(!rules.full_train("other"));
+        // Rules that were not retained allow nothing.
+        assert!(!retained(&d, None).full_train("demo"));
+        d.value["lander"]["train_repositories"] = json!({"demo":false});
+        assert!(!retained(&d, Some(&d)).full_train("demo"));
     }
 
     #[test]

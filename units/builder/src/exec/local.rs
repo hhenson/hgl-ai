@@ -2348,6 +2348,24 @@ cargo fetch --offline --locked --target "$host""#;
         self.open_store(ws, repo, url, cancel)
     }
 
+    fn rust_seed(
+        &self,
+        ws: &Workspace,
+        repo: &str,
+        url: Option<&str>,
+        gib: u32,
+        cancel: &Cancel,
+    ) -> Result<Option<super::RustSeed>, HostError> {
+        self.begin_rust_seed(ws, repo, url, gib, cancel)
+            .map_err(|e| HostError::Failed(format!("Rust seed: {e}")))
+    }
+
+    fn incremental_bytes(&self, ws: &Workspace) -> Option<u64> {
+        ccache::incremental_bytes(Path::new(&ws.build))
+            .inspect_err(|error| tracing::warn!(%error, "incremental state not measured"))
+            .ok()
+    }
+
     fn stage_ccache(
         &self,
         ws: &Workspace,

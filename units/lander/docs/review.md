@@ -119,6 +119,14 @@ The labels, the task and the closing issues come from `doc.forge.risk` alone
 (#2930). Events only add: a `risk-high` that one ever showed counts until the
 document shows its removal by the owner of the pull request's repository.
 
+- `risk:sensitive` sets tier 3 where the task, the pull request or a closing issue has
+  it or ever had it (#7707). No removal takes that back, not even the owner's. An unknown
+  history, or a memory that is not whole, sets tier 3 too.
+- Where the pull request's tier label is missing or too low, line 1 says so and the status
+  has `minimum_tier`, for the coordinator. It is always of the `main` that the status names:
+  a later train member, also one that joined, is judged again on that one for it. It is
+  left out where the staged merge, the settings or the risk document are no longer those
+  judged, where EVT has news of the change, and where one of these cannot be read.
 - A moved issue counts under every name that the document gives it: for a
   `risk-high` once seen, for owner questions and for its events.
 - Before each attempt the lander sends `req.forge.refresh-risk` under
@@ -137,9 +145,9 @@ document shows its removal by the owner of the pull request's repository.
   a review on the pull request is one: its text can name a closing issue.
 - A PR tier below the minimum, or none where the minimum is 3, leaves line 1 `missing`.
   The line first names the label that is enough. Then it names each fact that raised the
-  minimum and what ends it (#7264): a path of `tier3_paths`, `risk:sensitive` or `tier-3` on
-  the task, and `risk-high` or an unknown or uncleared label history on the task, the pull
-  request or a closing issue. Facts that do not fit the line are counted.
+  minimum and what ends it (#7264): a path of `tier3_paths`, `tier-3` on the
+  task, and `risk:sensitive` now or earlier, `risk-high` or an unknown or uncleared label
+  history on the task, the pull request or a closing issue. Facts that do not fit the line are counted.
   A path is masked first, then escaped into ASCII, and a long one keeps both ends.
 - An unknown history keeps the floor at tier 3. For a train member with
   incomplete history the lander asks again. Each request has its own

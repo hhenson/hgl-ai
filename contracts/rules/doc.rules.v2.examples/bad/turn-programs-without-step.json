@@ -1,0 +1,12 @@
+{
+  "turn_programs": {
+    "demo": [
+      {
+        "name": "demo-check",
+        "unit": "repository",
+        "file": "bin/demo-check",
+        "for": "Checks a source file: demo-check FILE"
+      }
+    ]
+  }
+}

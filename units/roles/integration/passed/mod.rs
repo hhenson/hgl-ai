@@ -2,6 +2,7 @@
 //! out with it.
 use super::busy::{again, sendback};
 use super::main_moved::said;
+use super::prepared::accept;
 use super::*;
 
 const RUN: &str = "20261218-164000-5d3e7a";
@@ -45,6 +46,16 @@ fn unread(bridge: &std::net::TcpListener, pass: bool) {
     no_rules(relay::Taken::next(bridge));
 }
 
+/// The tester and the builder have no record of the kept pass, which says nothing against it.
+fn stands(bridge: &std::net::TcpListener) {
+    for of in ["doc.tester.run.", "doc.builder.build."] {
+        let read = relay::Taken::next(bridge);
+        let name = read.1["read"]["doc"].as_str().unwrap();
+        assert!(name.starts_with(of), "{name}");
+        read.answer(r#"{"ok":{"missing":true}}"#);
+    }
+}
+
 fn no_rules(read: relay::Taken) {
     assert_eq!(read.1["read"], json!({"doc":"doc.rules"}));
     read.answer(&json!({"error":UNREAD}).to_string());
@@ -78,6 +89,9 @@ impl Passed {
                 relay::Taken::next(bridge).answer(r#"{"ok":{"missing":true}}"#);
             }
             review_rules(bridge, "host-a");
+            if !pass {
+                stands(bridge);
+            }
         })
     }
     /// The bound turn `req`, for which `bridge` answers each request of the role.
@@ -89,11 +103,13 @@ impl Passed {
         let waits = |_| panic!("the agent waited for the test");
         self.f.while_held_with(req, &prepared::ARGS, bridge, waits)
     }
-    /// The turn of a model, whose rules cannot be read at its start or its end.
+    /// The turn of a model with a kept pass, whose rules cannot be read at its start or its end.
     fn away(&self, req: &Value) -> Value {
         self.played(req, |bridge| {
+            stands(bridge);
             no_rules(relay::Taken::next(bridge));
             assert!(prepared::serve(bridge, prepared::accept).is_some());
+            stands(bridge);
             no_rules(relay::Taken::next(bridge));
         })
     }
@@ -290,6 +306,82 @@ fn a_ready_without_a_pass_for_it_asks_for_a_build() {
     }
 }
 
+const GONE: &str = r#"{"replaced":{"by":"20261219-100000-5d3e7b","override":"evt-fresh"}}"#;
+
+impl Passed {
+    /// The name of the record of the run or of the build, below the fixture's root.
+    fn record(&self, run: bool) -> String {
+        fs::create_dir_all(self.f.root.join("records")).unwrap();
+        match run {
+            true => format!("records/doc.tester.run.{RUN}"),
+            false => format!("records/doc.builder.build.{}", self.build.as_str().unwrap()),
+        }
+    }
+    /// The Ready asked for a build, and the pass is out of the journal.
+    fn rebuilt(&self, r: &Value) {
+        assert_eq!(r["outcome"], "clean", "{r}");
+        assert!(find(r, "evt.roles.ready").is_none(), "{r}");
+        let build = find(r, "req.builder.run").unwrap_or_else(|| panic!("{r}"));
+        assert_eq!(build["body"]["head"], self.f.head());
+        assert_ne!(build["body"]["id"], self.build);
+        assert!(self.journal().get("pass").is_none());
+    }
+}
+
+/// hgl-ai#8336: the tester's `fresh` takes back what a run said, and so the coordinator
+/// refuses it as proof.
+#[test]
+fn a_ready_never_goes_out_with_a_run_or_a_build_that_was_replaced() {
+    for run in [true, false] {
+        for while_it_works in [false, true] {
+            let p = passed();
+            p.sent(&p.f.turn(&p.pass));
+            let record = p.record(run);
+            if while_it_works {
+                p.f.model(&format!("echo '{GONE}' >../../../{record}; {}", reword("")));
+            } else {
+                fs::write(p.f.root.join(&record), GONE).unwrap();
+                p.f.model(&reword(""));
+            }
+            let mut req = said();
+            req["turn_id"] = json!("20261219T120000Z-host-a-impl-demo-12-1-3");
+            p.rebuilt(&p.f.bound(&req, accept).0);
+        }
+    }
+}
+
+#[test]
+fn a_ready_that_waits_with_a_replaced_run_goes_to_the_model() {
+    let p = passed();
+    p.put_off();
+    let _ = fs::remove_file(p.f.root.join("before"));
+    fs::write(p.f.root.join(p.record(true)), GONE).unwrap();
+    p.f.model(&reword(""));
+    p.rebuilt(&p.f.bound(&again(&assign(), 3), accept).0);
+    assert_eq!(p.runs(), 2);
+}
+
+#[test]
+fn a_ready_waits_while_the_record_of_its_run_cannot_be_read() {
+    let p = passed();
+    p.put_off();
+    let unread = |bridge: &std::net::TcpListener| {
+        let read = relay::Taken::next(bridge);
+        assert_eq!(read.1["read"]["doc"], format!("doc.tester.run.{RUN}"));
+        read.answer(&json!({"error":UNREAD}).to_string());
+    };
+    let r = p.played(&again(&assign(), 3), |bridge| {
+        unread(bridge);
+        assert!(prepared::serve(bridge, accept).is_some());
+        review_rules(bridge, "host-a");
+        unread(bridge);
+    });
+    p.kept(&r);
+    let r = p.recovered(&again(&assign(), 4), false);
+    assert_eq!(p.sent(&r)["headline"], "Sooner.");
+    assert_eq!(p.runs(), 1);
+}
+
 /// A Ready of a turn that could not commit, as `busy` has it, where only its words were new.
 #[test]
 fn a_ready_kept_for_its_build_goes_out_with_the_pass_of_its_head() {
@@ -378,6 +470,7 @@ fn a_pass_waits_where_the_labels_that_the_rules_need_are_not_known() {
         let r = p.played(&again(&assign(), 3), |bridge| {
             assert!(prepared::serve(bridge, prepared::accept).is_some());
             labelled_rules(bridge, &known);
+            stands(bridge);
         });
         assert_eq!(p.sent(&r)["headline"], "Sooner.");
         assert_eq!(p.runs(), 1);

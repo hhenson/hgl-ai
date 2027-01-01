@@ -16,7 +16,7 @@ delivery and any Ready provenance. Follow emits no turn or build request.
 `roles turn --request FILE --json` runs one implementor, reviewer or test writer turn, or an
 architect's turn for one sign-off, or a designer's for one read of a contract
 change, or for a worker's lines for a context layer, or the controller's for one
-escalation, or the triage seat's for one pass over a repository's issues, or the
+escalation or one failure of main, or the triage seat's for one pass over a repository's issues, or the
 turn of any of the first three control seats for the owner's words, or its last
 turn on a task, or the deputy's, which answers the owner in a thread or says what matters in
 an event, or a debugger's for one failed build or test run. The bridge supplies the binding,
@@ -231,7 +231,8 @@ the bridge's endpoint or token. Without the flag nothing is asked.
 | last turn of a control seat | false | null | `new` or `resume`, or `none` where no model runs |
 
 A `note.distil` names no task, so its turn has no number and no `--prepared-v1`.
-The same holds for the owner's words that name none, and for each turn of the deputy.
+The same holds for the owner's words that name none, for the controller's turn for a
+failure of main, and for each turn of the deputy.
 
 Only an `accepted` that repeats the request lets the turn go on. Then come
 the merge of `main`, the launch and the round end. A close sends its lines
@@ -468,7 +469,7 @@ that head shows the record, so a send-back for missing evidence can be answered.
 It is as it was at the pass: a run that was replaced since is still in it.
 
 Beside that text the journal keeps the pass itself (`pass`, #8155): the head, the run,
-the build, its platform and the result as the Ready shows it. A Ready that a pass made
+the build, its unit and platform, and the result as the Ready shows it. A Ready that a pass made
 names the run and the build in `tested` (#7206). An override, a pin updater's Ready and
 one that a rule sent without a pass have no `tested`. Nothing is read from the text, so
 a journal from before the field has no pass.
@@ -477,7 +478,17 @@ A later Ready at that head goes out at once with its new words and that pass, an
 for no build (#8135). All checks of a Ready are made again. The newest `main` is not
 merged before it, as that would make another head. A Ready asks for a build as before at
 a new head, where `--platform` names one that the run was not on, and where a later Ready
-build of that head failed.
+build of that head failed. So it does where `--unit` names another unit than the run's, or
+the run's is not known (#8336): the builder then refuses a wrong one.
+
+A run or a build that was replaced since, by `fresh` or by the tester's fence, is no proof
+at the coordinator. So the role reads `doc.tester.run.<id>` and `doc.builder.build.<id>` of
+the kept pass, and of the work that they reuse, as the turn begins, before the round end of
+a Ready, and last before the Ready goes out (#8336). Where one is replaced the pass leaves
+the journal: a Ready then asks for a build, and one that waited with that pass goes to the
+model. Where a record cannot be read, the Ready waits as it does for the rules below. One
+that is gone says nothing. A turn without a bridge reads none. A build whose source was
+replaced for another ask alone counts at the coordinator and not here: that costs a build.
 
 The tester gives no row for a step that is not for the OS of its run. So the result of
 a Ready's tests ends with a line such as `Not run here: check-lists-pins, linux.`
@@ -711,9 +722,10 @@ Anything else is refused here with its reason. Events go out with
 `hgl-ai note send`, and none from a controller's turn. The prompt names the
 commands of the row. The turns of a control seat so far are an architect's
 sign-off and its turn for a layer's lines, a designer's contract read, a
-controller's escalation, the turn of each of them for the owner's words, the
+controller's escalation and its turn for a failure of main, the turn of each of them for the owner's words, the
 last turn of each on a task, a triage pass, and the deputy's. The turn for a layer's
-lines, the triage pass and the deputy's turn have the relay without the flag. The owner's words that name no
+lines, the triage pass, the deputy's turn and the controller's for a failure of main have
+the relay without the flag. The owner's words that name no
 task come without the flag too, and have no relay.
 
 Where the bridge gives no line within `relay_answer`:
@@ -806,7 +818,16 @@ routes no ask to a debugger or a test writer yet, so such an ask would wait for
 nobody. A worker that
 lacks only a log names it with `note send --kind blocked --build BUILD` or `--run RUN`: the
 log comes back in the turn through its relay, as untrusted text of at most 64 KiB, and no
-note is sent (#6412). The builder and the tester refuse one of another task. The text is
+note is sent (#6412). The builder and the tester refuse one of another task.
+
+An implementor or a reviewer that waits for something else names it with `note send --kind
+blocked --waits-for WHAT`, at most 8 times (#8336). WHAT is `REPO#N`, the ID of a thread with
+the owner, or `operator:TEXT`. They go out as `waits_for` of `evt.roles.blocked.v1`, and
+`units/coordinator/docs/waits.md` says when the worker is started again. The task itself is
+refused, and so is the option from any other role. A reviewer may send a blocked note with
+this option alone, in place of its receipt.
+
+The text of these instructions is
 in `skills/`, compiled into the program: no home is read or written, and
 v2's skill is not needed. Where the branch has changed one unit since
 `main`, or changes only the kit or contracts, the prompt gives a command
@@ -1118,6 +1139,25 @@ session, and the note. The run acts through the relay. `note send` is refused:
 state would show the word "blocked" in place of the escalation's reason. Its
 last words are the finding, which goes out as `summary` of the turn's record.
 The turn itself returns the run's usage and what it asked the owner.
+
+## A failure of main
+
+A controller's turn without a topic takes one `note.main-failure.v1` from the
+coordinator (#8300, `src/main_failure.rs`; `contracts/README.md`, "The controller's note
+of a failure"). `to` names the seat. `about` has `repo`, `head` and, as `step`, the
+coordinator's decision, and no issue or pull request. The decision's ID is
+`main-failure-` and 64 lower-case hex digits, and the note's is `note-` and that. Anything else is refused, as is a text over the contract's 8192 characters.
+
+It runs as an escalation does: no tree, no round end, no handoff, an empty private
+directory and cap's `seat` profile. The session is always a new one, kept under the note's
+`seq`, as in the turn for a layer's lines. The turn's record, usage and failure name no task
+and no binding.
+
+The prompt has `skills/main-failure.md`, the commands of the relay, the controller's text
+rules and the note. The turn has the relay's row of the controller but for
+`req.coordinator.again`, which is refused: there is no escalation. `note send` is refused
+too. The run's last words are the finding, the `summary` of the turn's record. A run that
+ends well without one fails the turn.
 
 ## The owner's words to a control seat
 
