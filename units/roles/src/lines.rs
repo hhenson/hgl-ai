@@ -348,17 +348,30 @@ pub async fn rules(control: &mut Control<'_>) -> Result<Value> {
     let bridge = bridge.context("this turn has no bridge")?;
     let asked = json!({"doc":"doc.rules"});
     let read = relay::own(&bridge, "read", &asked);
-    document(control.step(read).await.map_err(anyhow::Error::msg)?)
+    let (rules, revision) = document_reply(control.step(read).await.map_err(anyhow::Error::msg)?)?;
+    if let Some(revision) = revision {
+        crate::limits::live::received(&control.stop.env, revision, &rules);
+    }
+    Ok(rules)
 }
 
 /// The rules in the bridge's answer to a read.
 pub fn document(line: Option<Vec<u8>>) -> Result<Value> {
+    Ok(document_reply(line)?.0)
+}
+
+fn document_reply(line: Option<Vec<u8>>) -> Result<(Value, Option<u64>)> {
     let line = line.context("the bridge gave no rules")?;
-    let reply: Value = serde_json::from_slice(&line).context("bad rules")?;
+    let mut reply: Value = serde_json::from_slice(&line).context("bad rules")?;
     if let Some(why) = reply["error"].as_str() {
         anyhow::bail!("the rules were not read: {why}");
     }
-    Ok(reply["ok"]["value"].clone())
+    let Some(ok) = reply.get_mut("ok") else {
+        return Ok((Value::Null, None));
+    };
+    let revision = ok["revision"].as_u64().filter(|revision| *revision > 0);
+    let value = ok.get_mut("value").map(Value::take).unwrap_or_default();
+    Ok((value, revision))
 }
 
 /// The place that a row of the rules' `context` names.
@@ -824,6 +837,21 @@ pub async fn send(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rules_reply_tolerates_missing_and_non_object_fields() {
+        for reply in ["null", "1", "[]", "{}", r#"{"ok":1}"#, r#"{"ok":[]}"#] {
+            assert_eq!(
+                document_reply(Some(reply.as_bytes().to_vec())).unwrap(),
+                (Value::Null, None)
+            );
+        }
+        let reply = br#"{"ok":{"value":{"roles":{}},"revision":12}}"#.to_vec();
+        assert_eq!(
+            document_reply(Some(reply)).unwrap(),
+            (json!({"roles": {}}), Some(12))
+        );
+    }
+
     use super::*;
     use crate::job::{contract, example};
 
