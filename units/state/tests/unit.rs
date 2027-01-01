@@ -24,7 +24,11 @@ fn example(id: &str, name: &str) -> Value {
     serde_json::from_str(&inputs::CONTRACTS[&file]).unwrap()
 }
 fn msg(mut v: Value, seq: u64) -> Message {
-    v["env"]["id"] = json!(format!("event-{seq}"));
+    // The ID of this decision names its thread.
+    let id = v["env"]["id"].as_str().unwrap_or_default();
+    if !id.starts_with("wait-thread-over-") {
+        v["env"]["id"] = json!(format!("event-{seq}"));
+    }
     Message::decode(&serde_json::to_vec(&v).unwrap(), Place::new("EVT", seq)).unwrap()
 }
 /// Names the saved picture of this build.
@@ -1366,6 +1370,20 @@ fn answer_about(issue: Option<u64>) -> Value {
     if let Some(issue) = issue {
         v["env"]["about"] = json!({"repo":"demo","issue":issue});
     }
+    v
+}
+
+/// The coordinator's word that the owner unit has this thread, which demo's `issue`
+/// waits for, as withdrawn.
+fn thread_over(thread: &str, issue: u64) -> Value {
+    let mut v = example("evt.coordinator.decision.v2", "not-acted");
+    v["env"]["id"] = json!(format!(
+        "wait-thread-over-{thread}-0123456789abcdef-{issue:016x}"
+    ));
+    v["env"]["about"] = json!({"repo":"demo","issue":issue});
+    v["body"] = json!({"trigger":0,"rule":"wait-thread-over","action":"again",
+        "state":"not-acted","to":null,"candidates":[],
+        "reason":format!("{thread}, which the task waits for, is withdrawn")});
     v
 }
 
@@ -10051,6 +10069,10 @@ async fn a_question_that_ends_leaves_what_else_the_block_waits_for() {
     // Another task asked it, or the event names none.
     let [elsewhere, nowhere] = [answer_about(Some(99)), answer_about(None)];
     let close = owner_override("close", ask, "done");
+    // The asker withdrew it. The coordinator says so of a task whose `waits_for` names
+    // the question: of another at any time, and of this one only after such a block.
+    let [withdrawn, withdrawn_elsewhere] = [thread_over(ask, 12), thread_over(ask, 99)];
+    let ends = [&answer, &elsewhere, &nowhere, &close, &withdrawn_elsewhere];
     let mut escalate = park();
     escalate["body"]["action"] = json!("escalate");
     escalate["body"]["rule"] = json!("worker-blocked");
@@ -10076,7 +10098,9 @@ async fn a_question_that_ends_leaves_what_else_the_block_waits_for() {
         (asked(json!([thread])), None),
         (blocked_on(json!([thread])), None),
     ] {
-        for end in [&answer, &elsewhere, &nowhere, &close] {
+        let listed = said["body"]["waits_for"].as_array().unwrap();
+        let own = listed.contains(&thread).then_some(&withdrawn);
+        for end in ends.into_iter().chain(own) {
             let mut orders = vec![
                 vec![said.clone(), end.clone()],
                 vec![said.clone(), escalate.clone(), end.clone()],
@@ -10112,7 +10136,7 @@ async fn a_question_that_ends_leaves_what_else_the_block_waits_for() {
     // The question was over before the report came.
     let mut escalate_late = escalate.clone();
     escalate_late["body"]["trigger"] = json!(3);
-    for end in [&answer, &elsewhere, &nowhere, &close] {
+    for end in ends {
         for said in [
             asked(json!([issue, later])),
             blocked_on(json!([thread, issue, later])),
@@ -10142,6 +10166,58 @@ async fn a_question_that_ends_leaves_what_else_the_block_waits_for() {
         assert_eq!(state["for"], "change", "{state}");
         assert_eq!(state["detail"], "demo#41", "{state}");
     }
+}
+
+/// The owner unit can refuse a withdrawal, so the asker's own ends no wait.
+#[tokio::test]
+async fn a_withdrawn_question_ends_a_wait_only_once_the_owner_unit_has_it_so() {
+    let ask = "q-0123abcd";
+    let issue = json!({"issue":{"repo":"demo","issue":41}});
+    let said = blocked_on(json!([{"thread":ask}, issue]));
+    let mut withdraw = example("evt.roles.question.v1", "withdraw");
+    withdraw["env"]["about"] = json!({"repo":"demo","issue":99,"ask":ask});
+    let mut other_rule = thread_over(ask, 12);
+    other_rule["body"]["rule"] = json!("wait-over");
+    for event in [
+        withdraw.clone(),
+        thread_over("q-1234abcd", 99),
+        thread_over("q-0123abcde", 12),
+        other_rule,
+    ] {
+        let state = last_state(&[said.clone(), event]).await;
+        assert_eq!(state["for"], "owner", "{state}");
+    }
+    // An ID that the coordinator does not make.
+    let (event, task) = ("0123456789abcdef", "000000000000000c");
+    for rest in [
+        String::new(),
+        "-".into(),
+        format!("-{event}"),
+        format!("-{event}-"),
+        format!("-{event}-{}", &task[1..]),
+        format!("-{}-{task}", &event[1..]),
+        format!("-{event}-{task}0"),
+        format!("-{event}-{task}-0"),
+        format!("-{}-{task}", event.to_uppercase()),
+    ] {
+        let mut over = thread_over(ask, 12);
+        over["env"]["id"] = json!(format!("wait-thread-over-{ask}{rest}"));
+        let state = last_state(&[said.clone(), over]).await;
+        assert_eq!(state["for"], "owner", "{rest}: {state}");
+    }
+    // A conversation that is over can be opened again.
+    let talk = "c-0123abcd";
+    let talks = blocked_on(json!([{"thread":talk}, issue]));
+    for events in [
+        [talks.clone(), thread_over(talk, 12)],
+        [thread_over(talk, 99), talks],
+    ] {
+        let state = last_state(&events).await;
+        assert_eq!(state["for"], "owner", "{state}");
+    }
+    let state = last_state(&[said, withdraw, thread_over(ask, 12)]).await;
+    assert_eq!(state["for"], "change", "{state}");
+    assert_eq!(state["detail"], "demo#41", "{state}");
 }
 
 #[tokio::test]
