@@ -1,7 +1,7 @@
 //! A member changes between the look at it and the forming of its group (#7897).
 use super::super::super::queue_renew::held_at;
 use super::flow::flow_needs;
-use super::live::enable;
+use super::live::{enable, second_below_its_tier, second_told_its_minimum};
 use super::trial::{forge_list, in_order, main_is_built, pass, pushes, requests, trial};
 use super::units::{FILES, asked_for};
 use super::*;
@@ -312,26 +312,80 @@ async fn a_closed_member_without_its_ref_keeps_out_no_other() -> Result<()> {
     Ok(())
 }
 
-/// The look has read the document of the only member, and its index stays behind the change.
+/// The change of #34 comes while the look is at the document of `reading`, and the index stays
+/// behind it. Gives the last status of #34.
+async fn first_leaves(run: &Run, change: Change, reading: u64) -> Result<Message> {
+    {
+        let mut round = Box::pin(run.lander.exercise_round("demo"));
+        let last = format!("get:doc.forge.risk.demo.{reading}");
+        let looking = held_at(&run.hub, round.as_mut(), &last, |_| true).await;
+        let intake = stop_intake(run).await?;
+        changes(run, change, 34).await?;
+        looking.open();
+        round.await?;
+        intake.open();
+    }
+    Ok(told(&run.hub, 34).pop().unwrap())
+}
+
 #[tokio::test]
 async fn the_only_member_is_told_the_hold_that_left_no_group() -> Result<()> {
     let (run, _) = trial(1).await?;
     forge_list(&run, true)?;
     one_by_one(&run)?;
-    {
-        let mut round = Box::pin(run.lander.exercise_round("demo"));
-        let last = "get:doc.forge.risk.demo.34";
-        let looking = held_at(&run.hub, round.as_mut(), last, |_| true).await;
-        let intake = stop_intake(&run).await?;
-        changes(&run, Change::HoldToldOnly, 34).await?;
-        looking.open();
-        round.await?;
-        intake.open();
-    }
+    let status = first_leaves(&run, Change::HoldToldOnly, 34).await?;
     assert!(requests(&run).is_empty());
-    let status = told(&run.hub, 34).pop().unwrap();
     assert_eq!(row(&status, 7), ("fails", HELD));
     assert!(row(&status, 9).1.contains(HELD));
     run.running.stop().await?;
+    Ok(())
+}
+
+/// The first is closed after the look, so the second is judged again, now on the published
+/// `main`. Its tier is needed only to land.
+#[tokio::test]
+async fn a_member_judged_again_below_its_tier_is_still_told_the_minimum() -> Result<()> {
+    let run = second_below_its_tier().await?;
+    one_by_one(&run)?;
+    flow_needs(&run, &["pull-request", "no-hold", "tested"]).await?;
+    {
+        let mut round = Box::pin(run.lander.exercise_round("demo"));
+        let last = "get:doc.forge.risk.demo.35";
+        let looking = held_at(&run.hub, round.as_mut(), last, |_| true).await;
+        changes(&run, Change::Closed, 34).await?;
+        looking.open();
+        round.await?;
+    }
+    let batch = second_told_its_minimum(&run).await?;
+    assert!(batch.starts_with("train member 1 of 1"), "{batch}");
+    run.running.stop().await?;
+    Ok(())
+}
+
+/// What came since can have changed the tier too, so none is told with the reason. No event
+/// tells of the moved head.
+#[tokio::test]
+async fn a_member_that_leaves_is_told_no_minimum_from_before_the_change() -> Result<()> {
+    for (change, last, item, why) in [
+        (Change::HoldToldOnly, 34, 7, HELD),
+        // The tier of the first is judged by then.
+        (Change::Head, 35, 1, "the pull request head moved to"),
+    ] {
+        let (run, _) = trial(last as usize - 33).await?;
+        one_by_one(&run)?;
+        flow_needs(&run, &["pull-request", "no-hold", "tested"]).await?;
+        run.fleet.adaptor.on_result(|doc| {
+            doc["read"]["subjects"][1]["labels"]["names"] = json!(["risk:sensitive"]);
+        });
+        let head = run.fleet.on("refs/pull/34/head").await?;
+        run.fleet.adaptor.refresh(34, &head, None).await?;
+        let status = first_leaves(&run, change, last).await?;
+        let left = "left out of the train that formed just now: ";
+        let said = row(&status, 9).1;
+        assert!(said.starts_with(left) && said.contains(why), "{status:?}");
+        assert!(row(&status, item).1.contains(why), "{status:?}");
+        assert!(status.body.get("minimum_tier").is_none(), "{status:?}");
+        run.running.stop().await?;
+    }
     Ok(())
 }

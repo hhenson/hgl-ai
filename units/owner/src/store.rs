@@ -29,7 +29,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, to_value};
 
 use crate::{
-    event::{Ask, Body, Event, Refused, Sender, Signed, closed_note_text, fold, note_text, refuse},
+    event::{
+        Ask, Body, Event, Opens, Refused, Sender, Signed, closed_note_text, fold, note_text,
+        refuse, title_line,
+    },
     gate,
     import::{answer_decision, mark_id},
     kept,
@@ -507,7 +510,7 @@ pub(crate) async fn is_v2s(hub: &dyn Hub, t: &Thread, how: Option<&Opened>) -> R
         return Ok(false);
     }
     Ok(match t.state {
-        // One that has its end in v2 came in with it, and no thread opens again.
+        // One that has its end in v2 came in with it, and no thread of v2 opens again here.
         ThreadState::Open => true,
         // Closed here, or in v2 before the opening said so.
         ThreadState::Closed => whole(hub, t.clone()).await?.is_v2s(),
@@ -1325,6 +1328,57 @@ pub(crate) async fn find_projects(hub: &dyn Hub, docs: &HeldDocs) -> Result<()> 
 
 // ---- The agents' words ----
 
+/// What lets the message `msg` open its conversation, and the task of a new one. `None` unless
+/// the deputy says it in the turn of a wake, with what the bridge writes on it: the wake's
+/// title and issue. The deputy may have found another thread on the subject than the one that
+/// the wake names. That one opens again where it is closed, but is not made
+/// ([`Opens::named`]).
+///
+/// An older bridge let the role write those two, and any role chooses its thread and task. So
+/// what is used is the wake's own, read from the notifier's note. Of the message only the
+/// note's id is trusted, which every bridge writes itself.
+async fn of_wake(hub: &dyn Hub, msg: &Message) -> Result<Option<(Opens, Option<About>)>> {
+    let field = |name: &str| msg.body[name].as_str();
+    let (Some(title), Some(note)) = (field("title"), field("note")) else {
+        return Ok(None);
+    };
+    let Some(rules) = hub.doc_get(RULES).await? else {
+        return Ok(None);
+    };
+    let Ok(deputy) = gate::from_deputy(&rules.value, msg) else {
+        return Ok(None);
+    };
+    let wake = match hub.fetch(note).await {
+        Ok(Some(wake)) => wake,
+        Ok(None) => return Ok(None),
+        // The message is then an ordinary one, and holds up none behind it.
+        Err(e @ HubError::Denied { .. }) => {
+            tracing::warn!(note, "a wake cannot be read: {e}");
+            return Ok(None);
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let ask = |m: &Message| m.env.about.as_ref().and_then(|a| a.ask.clone());
+    let (env, own) = (&wake.env, ask(&wake));
+    if env.kind != "note.wake"
+        || env.sender != "notifier"
+        || env.to.as_deref() != Some(deputy.as_str())
+    {
+        return Ok(None);
+    }
+    let about = task(env.about.as_ref());
+    let named = about
+        .as_ref()
+        .and_then(|a| Some((a.repo.as_ref()?, a.issue?)));
+    let opens = Opens {
+        named: own.is_some() && own == ask(msg),
+        title: title_line(wake.body["event"]["title"].as_str().unwrap_or_default()),
+        issue: named.map(|(repo, issue)| format!("{repo}#{issue}")),
+    };
+    let stamped = title_line(title) == opens.title && field("issue") == opens.issue.as_deref();
+    Ok(stamped.then_some((opens, about)))
+}
+
 /// Record an `evt.roles.question` or an `evt.release.question`, whose body its contract
 /// accepts.
 pub async fn question(hub: &dyn Hub, msg: &Message, limits: &Limits) -> Result<()> {
@@ -1342,8 +1396,13 @@ pub async fn question(hub: &dyn Hub, msg: &Message, limits: &Limits) -> Result<(
     };
     let mut body: Body =
         serde_json::from_value(msg.body.clone()).map_err(|e| refuse(e.to_string()))?;
-    if let Body::Message { model, .. } = &mut body {
+    let mut woken = None;
+    if let Body::Message { model, opens, .. } = &mut body {
         model.clone_from(&env.model);
+        if let Some((by, task)) = of_wake(hub, msg).await? {
+            woken = by.named.then_some(task);
+            *opens = Some(by);
+        }
     }
     let mut release = None;
     if env.kind == RELEASE_QUESTION {
@@ -1369,6 +1428,23 @@ pub async fn question(hub: &dyn Hub, msg: &Message, limits: &Limits) -> Result<(
         seq: Some(msg.place.seq),
         body,
     };
+    if let Some(task) = woken
+        && thread_doc(hub, &ev.thread).await?.is_none()
+    {
+        fold(None, &ev, "")?;
+        let how = Opened {
+            by: ev.id.clone(),
+            seat: seat.clone(),
+            deputy: true,
+            about: task,
+            ask: None,
+            import: None,
+            ended: false,
+            release: None,
+        };
+        // One that is there is this message's own, or of one that did not come to its record.
+        create(hub, &format!("{OPENED}{}", ev.thread), &how).await?;
+    }
     if let Body::Ask(ask) = &ev.body {
         fold(None, &ev, "")?;
         if release.is_none() {

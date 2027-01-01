@@ -1159,13 +1159,14 @@ mod tests {
         let data = tempfile::tempdir()?;
         let locks = lock::SeatLocks::default();
         let tree = "host-a=demo=39";
-        let turn = locks.tree(data.path(), tree)?.unwrap();
+        let admit = || locks.turn(data.path(), tree, "host-a=demo=39=write");
+        let turn = admit()?.unwrap();
         assert!(lock::alone(data.path(), tree)?.is_none());
         drop(turn);
         let follow = lock::alone(data.path(), tree)?.unwrap();
-        assert!(locks.tree(data.path(), tree)?.is_none());
+        assert!(admit()?.is_none());
         drop(follow);
-        assert!(locks.tree(data.path(), tree)?.is_some());
+        assert!(admit()?.is_some());
         Ok(())
     }
 
@@ -1253,7 +1254,7 @@ mod tests {
         bridge.opts.data_dir = data.path().into();
         let task = json!({"repo":input.repo,"issue":input.issue});
         let tree = seat::task_tree(&task, &bridge.opts.host).unwrap();
-        let admission = bridge.trees().await.admission(&task, &[]);
+        let admission = bridge.trees().await.admission(&seat::author(&task), &[]);
         let reservation = Arc::new(lock::alone(data.path(), &tree)?.unwrap());
         let (release, wait) = tokio::sync::oneshot::channel();
         let (first, expired) = tokio::sync::oneshot::channel();

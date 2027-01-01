@@ -204,13 +204,8 @@ async fn recovering_a_sent_retry_clears_only_the_superseded_order() {
             play(&ctx, &busy).await;
         }
         play(&ctx, &end).await;
-        let pool = ctx
-            .hub
-            .doc_get("doc.coordinator.pool")
-            .await
-            .unwrap()
-            .unwrap();
-        let routing = &pool.value["row"]["routing"];
+        let row = row::saved(&ctx).await;
+        let routing = &row["routing"];
         assert_eq!(routing["review"]["sent"], true);
         if busy_retry {
             assert_eq!(routing["quota"]["order"], routing["review"]["id"]);
@@ -709,8 +704,8 @@ async fn the_number_of_tries_is_a_setting() {
 #[tokio::test]
 async fn a_cut_at_any_write_gives_one_note_and_one_decision() {
     for (point, after) in [
-        ("doc.coordinator.pool", 0),
-        ("doc.coordinator.pool", 1),
+        (POOL, 0),
+        (POOL, 1),
         ("assign-inbox", 0),
         ("assign-inbox-ack", 0),
         ("evt.coordinator.decision", 0),
@@ -1815,5 +1810,176 @@ async fn a_ready_of_a_new_head_takes_the_place_of_a_waiting_repeat() {
         play(&ctx, &wake).await;
     }
     assert_eq!((all(&p, "note.sendback").len(), asks(&p).len()), (1, 2));
+    assert!(answering.findings().is_empty());
+}
+
+/// Longer than `error` can be. Its end is in `ready_refused` alone.
+fn whole_reason() -> String {
+    format!("{LOSS} {}The last word.", "More of it. ".repeat(60))
+}
+
+/// Roles refused the Ready of this pushed head at the end of this turn.
+fn ready_refused(p: &Player, id: &str, head: &str, why: &str, v: u32) -> Message {
+    let last = notes(p).pop();
+    failed(p, id, |m| {
+        m.env.v = v;
+        if let Some(note) = last {
+            m.body["notes"] = json!([{"id":note.env.id,"kind":"assign"}]);
+        }
+        let cut: String = why.chars().take(400).collect();
+        m.body["end_head"] = json!(head);
+        m.body["error"] = json!(cut);
+        m.body["ending"] = json!({"kind":"crashed","why":cut});
+        m.body["ready_refused"] = json!({"head":head,"reason":why});
+    })
+}
+
+/// The controller is told of this refused Ready.
+fn refusal_told(p: &Player, end: &Message, head: &str, parts: &[&str]) {
+    let said = told(p).pop().unwrap();
+    assert_eq!(said.body["rule"], "turn-failed");
+    assert_eq!(said.body["to"], "controller");
+    assert_eq!(said.body["trigger"], end.place.seq);
+    let about = said.env.about.as_ref().unwrap();
+    assert_eq!(about.head.as_deref(), Some(head));
+    let all = [head, "lost 97 lines", "no Ready build of that head"];
+    for part in all.iter().chain(parts) {
+        assert!(reason(&said).contains(part), "{part}: {}", reason(&said));
+    }
+    assert!(!reason(&said).contains("release tests"));
+}
+
+/// #6701: another git holds up the commit, so the Ready is deferred. The same
+/// order brings it again, and it is refused before a build is asked for.
+#[tokio::test]
+async fn a_deferred_ready_that_is_refused_is_told_once_and_begins_the_next_request() {
+    let (mut p, unit, ctx) = coding().await;
+    let held = "no commit: a git (pid 7) is running in the checkout, and the wait for it is \
+                over: [roles] checkout_git is 5s";
+    play(&ctx, &failed_at(&p, "held-1", MENDED, held)).await;
+    assert_eq!((notes(&p).len(), told(&p).len()), (1, 0));
+    let order = notes(&p).remove(0);
+    let asked = order.body["text"].as_str().unwrap();
+    assert!(!asked.contains(FAILED), "{asked}");
+
+    // The turn that brings it ran no model and could not write.
+    let why = whole_reason();
+    let end = failed(&p, "kept-1", |m| {
+        m.env.v = 3;
+        m.body["notes"] = json!([{"id":order.env.id,"kind":"assign"}]);
+        m.body["family"] = Value::Null;
+        m.body.as_object_mut().unwrap().remove("model");
+        m.body.as_object_mut().unwrap().remove("end_head");
+        m.body["can_write"] = json!(false);
+        m.body["start_head"] = json!(MENDED);
+        m.body["error"] = json!("Ready refused");
+        m.body["ending"] = json!({"kind":"crashed","why":"Ready refused"});
+        m.body["ready_refused"] = json!({"head":MENDED,"reason":why});
+    });
+    for _ in 0..2 {
+        play(&ctx, &end).await;
+        assert_eq!((notes(&p).len(), told(&p).len()), (2, 1));
+    }
+    let again = ["gets its last request again"];
+    refusal_told(&p, &end, MENDED, &again);
+    let next = notes(&p).pop().unwrap();
+    let shown = next.body["text"].as_str().unwrap();
+    assert!(shown.starts_with(FAILED), "{shown}");
+    assert_eq!(shown.matches(&why).count(), 1, "{shown}");
+    assert!(shown.ends_with(asked), "{shown}");
+    let none = format!("The Ready of {MENDED} was refused");
+    for part in [&none, "no Ready build of that head was asked for"] {
+        assert!(shown.contains(part), "{part}: {shown}");
+    }
+    assert!(!shown.contains("release tests passed"), "{shown}");
+
+    // The same refusal of that head again stops there.
+    let end = ready_refused(&p, "loss-2", MENDED, &why, 3);
+    for _ in 0..2 {
+        play(&ctx, &end).await;
+        assert_eq!((notes(&p).len(), told(&p).len()), (2, 2));
+    }
+    let parts = [
+        "for the same reason (2 times)",
+        "override step demo#12 assign",
+    ];
+    refusal_told(&p, &end, MENDED, &parts);
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+/// #6701: another reason or another head is run again, up to the usual tries.
+/// Reasons that differ only past the cut of `error` are not the same.
+#[tokio::test]
+async fn refused_readies_have_the_usual_tries_and_each_is_told() {
+    let (p, _, ctx) = coding().await;
+    let why = whole_reason();
+    let other = format!("{why} Another.");
+    let ends = [(HEAD, &why), (HEAD, &other), (MENDED, &why), (NEXT, &why)];
+    for (n, (head, why)) in ends.into_iter().enumerate() {
+        let end = ready_refused(&p, &format!("loss-{n}"), head, why, 3);
+        play(&ctx, &end).await;
+        let (sent, next) = if n == 3 {
+            (3, "it is not run again")
+        } else {
+            (n + 1, "gets its last request again")
+        };
+        assert_eq!((notes(&p).len(), told(&p).len()), (sent, n + 1));
+        refusal_told(&p, &end, head, &[next]);
+    }
+}
+
+/// #6701: Roles keeps no Ready that it refused, so the reason is told also where
+/// it has the words of a commit that was held up. A v2 turn states no refusal.
+#[tokio::test]
+async fn a_refusal_that_names_the_wait_for_git_is_not_a_held_up_commit() {
+    let why = format!("{LOSS} [roles] checkout_git is 5s");
+    for v in [3, 2] {
+        let (p, _, ctx) = coding().await;
+        play(&ctx, &ready_refused(&p, "loss-1", MENDED, &why, v)).await;
+        let refused = usize::from(v == 3);
+        assert_eq!((notes(&p).len(), told(&p).len()), (1, refused), "{v}");
+        let note = notes(&p).remove(0);
+        let shown = note.body["text"].as_str().unwrap();
+        assert_eq!(shown.contains(&why), v == 3, "{shown}");
+        // The request that went out again answers the escalation.
+        p.clock.advance(chrono::Duration::days(2));
+        play(&ctx, &follow_up_tick(&p, "refused")).await;
+        assert!(reminders(&p).is_empty(), "{v}");
+    }
+}
+
+/// #6701: Roles can refuse the Ready of a turn with a release pass too. Such turns
+/// have the usual tries, and leave those of a turn that sent no Ready alone.
+#[tokio::test]
+async fn a_refusal_after_a_release_pass_is_not_counted_as_an_unsent_ready() {
+    let (p, _, ctx, _, answering) = mended().await;
+    for (n, head) in [(1, MENDED), (2, NEXT)] {
+        let id = format!("refused-{n}");
+        let row = passed(&p, &id, head, true).await;
+        let end = failed(&p, &id, |m| {
+            m.env.v = 3;
+            with_pass(m, row, head);
+            m.body["error"] = json!(LOSS);
+            m.body["ready_refused"] = json!({"head":head,"reason":LOSS});
+        });
+        for _ in 0..2 {
+            play(&ctx, &end).await;
+            let out = (all(&p, "note.sendback").len(), told(&p).len());
+            assert_eq!(out, (n + 1, n));
+        }
+        refusal_told(&p, &end, head, &["gets its last request again"]);
+        let again = all(&p, "note.sendback").pop().unwrap();
+        let shown = again.body["text"].as_str().unwrap();
+        assert!(!shown.contains("release tests passed"), "{shown}");
+        if n == 1 {
+            moved(&p, &ctx, "next", &again, [MENDED, NEXT]).await;
+        }
+        crate::step::over(&p, &again).await;
+    }
+    // The first one that sent no Ready without a refusal still goes out again.
+    let end = unsent_ready(&p, "unsent-1", NEXT, true).await;
+    play(&ctx, &end).await;
+    assert_eq!((all(&p, "note.sendback").len(), told(&p).len()), (4, 3));
+    no_ready_told(&p, &end, NEXT, &["gets its last request again"]);
     assert!(answering.findings().is_empty());
 }

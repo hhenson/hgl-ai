@@ -91,6 +91,8 @@ pub struct Figures {
     pub not_ready_seconds: u32,
     /// How long a builder has to answer a gate request.
     pub ask_seconds: u32,
+    /// Maximum number of repository rounds running together.
+    pub repository_rounds: u32,
     /// How many asks have a gate under way at once. 1: only the first in line.
     pub gates_ahead: u32,
     /// Maximum changes in a shared train. Zero pauses admission and drains shared trains.
@@ -186,6 +188,7 @@ impl Default for Figures {
             train_reads: 4,
             not_ready_seconds: 900,
             ask_seconds: 30,
+            repository_rounds: 4,
             gates_ahead: 6,
             batch: 16,
             trains: 4,
@@ -282,6 +285,7 @@ impl Figures {
             ("train_reads", self.train_reads),
             ("not_ready_seconds", self.not_ready_seconds),
             ("ask_seconds", self.ask_seconds),
+            ("repository_rounds", self.repository_rounds),
             ("gates_ahead", self.gates_ahead),
             ("risk_seconds", self.risk_seconds),
             ("git_seconds", self.git_seconds),
@@ -385,7 +389,7 @@ impl Figures {
         format!(
             "lease_seconds {}, lease_refreshes {}, lease_retries {}, retry_seconds {}, \
              refusal_retry_seconds {}, \
-             recheck_seconds {}, train_reads {}, not_ready_seconds {}, ask_seconds {}, gates_ahead {}, batch {}, trains {}, red_builds {}, \
+             recheck_seconds {}, train_reads {}, not_ready_seconds {}, ask_seconds {}, repository_rounds {}, gates_ahead {}, batch {}, trains {}, red_builds {}, \
              recipe_min_others {}, recipe_max_trains {}, train_recheck_seconds {}, stack_ahead {}, \
              risk_seconds {}, \
              git_seconds {}, override_wait_seconds {}, override_judge_seconds {}, \
@@ -406,6 +410,7 @@ impl Figures {
             self.train_reads,
             self.not_ready_seconds,
             self.ask_seconds,
+            self.repository_rounds,
             self.gates_ahead,
             self.batch,
             self.trains,
@@ -595,6 +600,10 @@ pub struct Settings {
     /// Write `landing-attempt.v6` and v7. Only once every reader of them runs.
     #[serde(default)]
     pub write_scoped: bool,
+    /// Where `write_scoped` also writes `landing-attempt.v9`, for a repository train of
+    /// one. Only once every reader of it runs and the receiver lists the repository.
+    #[serde(default)]
+    pub write_v9_repositories: std::collections::BTreeSet<String>,
     #[serde(default)]
     pub recipe_wait: BTreeMap<String, RecipeWait>,
     /// Opt-in for shared repository trains (sole `repository` target) or unit trains.
@@ -697,6 +706,7 @@ impl Settings {
 }
 
 pub struct Live {
+    more_rounds: tokio::sync::Notify,
     path: PathBuf,
     state: Mutex<State>,
     refresh: tokio::sync::Mutex<()>,
@@ -716,6 +726,7 @@ impl Live {
         let host = Settings::read(path)?;
         Ok(Self {
             path: path.into(),
+            more_rounds: Default::default(),
             state: Mutex::new(State {
                 effective: host.clone(),
                 host,
@@ -725,6 +736,18 @@ impl Live {
             }),
             refresh: tokio::sync::Mutex::new(()),
         })
+    }
+
+    /// Only the first waiter for round admission needs waking.
+    pub(crate) async fn more_rounds(&self) {
+        self.more_rounds.notified().await;
+    }
+
+    fn set_effective(&self, state: &mut State, settings: Settings) {
+        if settings.figures.repository_rounds > state.effective.figures.repository_rounds {
+            self.more_rounds.notify_one();
+        }
+        state.effective = settings;
     }
 
     /// Refresh from the same record used for batch and flow. A failed read or
@@ -744,7 +767,7 @@ impl Live {
             let file = Settings::read(&self.path);
             let host = file.as_ref().unwrap_or(&state.host);
             let effective = rules.effective(host.clone())?;
-            state.effective = effective;
+            self.set_effective(&mut state, effective);
             if let Ok(host) = file {
                 state.host = host;
                 state.file_error = None;
@@ -768,7 +791,8 @@ impl Live {
         let mut state = self.state.lock().expect("settings");
         match Settings::read(&self.path).and_then(|host| {
             if host != state.host {
-                state.effective = state.rules.effective(host.clone())?;
+                let effective = state.rules.effective(host.clone())?;
+                self.set_effective(&mut state, effective);
                 state.host = host;
             }
             Ok(())
@@ -830,6 +854,12 @@ impl Live {
             format!("{line}, write_scoped true")
         } else {
             line
+        };
+        let line = if settings.write_v9_repositories.is_empty() {
+            line
+        } else {
+            let on = &settings.write_v9_repositories;
+            format!("{line}, write_v9_repositories {on:?}")
         };
         (
             line,
@@ -1042,6 +1072,7 @@ mod tests {
             "retry=5",
             "page_bytes=0",
             "risk_seconds=0",
+            "repository_rounds=0",
             "gates_ahead=0",
             "train_reads=0",
             "batch=-1",
@@ -1269,6 +1300,18 @@ mod tests {
         std::fs::write(file.path(), format!("{FILE}write_scoped=true\n"))?;
         assert!(live.current().write_scoped);
         assert!(live.shown().0.ends_with(", write_scoped true"));
+        // A host that has it on already writes no v9 before it says so.
+        assert!(live.current().write_v9_repositories.is_empty());
+        std::fs::write(
+            file.path(),
+            format!("{FILE}write_scoped=true\nwrite_v9_repositories=['demo']\n"),
+        )?;
+        assert!(live.for_repo("demo").write_v9_repositories.contains("demo"));
+        assert!(
+            live.shown()
+                .0
+                .ends_with(", write_v9_repositories {\"demo\"}")
+        );
         Ok(())
     }
 

@@ -3,9 +3,8 @@
 Every boundary of v3 as a schema with examples (`design/v3/3-contracts.md`,
 **contracts**). This file holds the conventions; `units/README.md` the rules while v3
 is built. A contract only grows inside a major version, and an example is never
-changed. A version that proves wrong gets the next number: its schema and examples move to
-`v<N+1>` and change there. The old version's files go in that change where no
-`unit.toml` names it; where one does, they stay until none does.
+changed. A version that proves wrong gets the next number, and the old one goes as
+[the version rule](#when-a-version-goes) says.
 
 ## A contract's id
 
@@ -15,7 +14,7 @@ Its name on the hub, with its major version:
 | --- | --- | --- |
 | Event | `evt.<unit>.<name>.v<N>` | `evt.builder.built.v1` |
 | Request | `req.<unit>.<name>.v<N>` | `req.rules.set.v1` |
-| Document | `doc.<unit>.<name>.v<N>`; a document's key is left out | `doc.tester.run.v1`, `doc.rules.v1` |
+| Document | `doc.<unit>.<name>.v<N>`; a document's key is left out | `doc.tester.run.v1`, `doc.rules.v2` |
 | Note | `note.<kind>.v<N>` | `note.assign.v1` |
 | A unit's ways out | `override.<unit>.v<N>` | `override.lander.v1` |
 | Command | `cmd.<unit>.<name>.v<N>` | `cmd.tree.list.v1` |
@@ -23,8 +22,41 @@ Its name on the hub, with its major version:
 
 A shape shared by every unit has a bare name in `common/`: `envelope.v1`, `reply.v1`,
 `override.v1`, `override.v2`, `override-record.v1`, `override-part.v1`, `aside.v1`, `health.v1`, `up.v1`, `alive.v1`, `file.unit.v1`,
-`file.hub.v1`, `binding.v1`, `key-token.v1`, `progress.v1`, `work-pass.v1`. A `unit.toml` names ids. The example names of page 5, such as
+`file.hub.v1`, `binding.v1`, `key-token.v1`, `progress.v1`, `work-pass.v1`, `wait.v1`. A `unit.toml` names ids. The example names of page 5, such as
 `bridge.seat.v1`, are read as ids: `evt.bridge.seat.v1`.
+
+## When a version goes
+
+1. A unit writes one version of each event and document, and accepts at most two of a
+   request, command or override. No version is chosen by content.
+2. A new version stands alone: no `$ref` to another version of its own id.
+3. A change-over is four landings, each alone:
+   1. Contracts add `v<N+1>`, with its own examples.
+   2. Every reader takes `v<N>` and `v<N+1>`.
+   3. The writer writes `v<N+1>`. `checks units` must refuse this while a reader lacks
+      `v<N+1>`. Deploy must refuse to roll the writer before those readers are installed;
+      it holds each installed `unit.toml`.
+   4. Each reader drops `v<N>` once the hub holds none. For an event that is at most the
+      stream's age; documents the writer rewrites at its roll. A unit's tests that load
+      `v<N>` by its id go then too.
+4. The next contracts change deletes `v<N>`. Across all `unit.toml` an id never has more
+   than two versions named.
+
+Contracts older than this rule may break 1, 2 and 4; their next change-over brings them
+in line.
+
+Enforced today:
+
+- `checks contracts` refuses, as `version-in-use`, to delete a version that a
+  `unit.toml` names or a schema refers to. It does not see a test that loads an id, so
+  search `units/`, `kit/` and `integration/` for the id before deleting it.
+- Deploy holds the roll of a writer whose `unit.toml` no longer provides `v<N>` while
+  another unit's installed or kept version consumes it, also one that takes `v<N+1>` too.
+
+Required and not built yet: the two refusals of landing 3. Deploy's hold is not its
+refusal: it does not ask for `v<N+1>`, and it stops the order above. Until both are
+built, the author shows in the pull request of landing 3 that every reader takes
+`v<N+1>` and is installed. Review covers the rest.
 
 ## Its files
 
@@ -34,6 +66,7 @@ contracts/<unit>/<id>.examples/ok/*.json     every reader accepts each
 contracts/<unit>/<id>.examples/bad/*.json    every reader of this version alone refuses each
 contracts/<unit>/<id>.examples/reader-bad/*.json   the schema accepts each, and a reader that uses the field refuses it
 contracts/<unit>/hub.toml                    the unit's rights on the hub
+contracts/seat/vendors.toml                  the seats and their vendors (`file.seat.vendors.v1`)
 ```
 
 Every contract has at least one `ok` and one `bad` example. A `bad` example breaks one
@@ -160,6 +193,7 @@ common shapes:
 | `key-token.v1` | the value: one part of a key, a string |
 | `progress.v1` | the value: the body of an `evt.<unit>.progress` |
 | `work-pass.v1` | the value of `doc.<unit>.pass.<schedule>.<repo>.<tick>` for a daily job |
+| `wait.v1` | the value of `doc.<unit>.wait.<item>` |
 
 ## The hub
 
@@ -579,6 +613,47 @@ If it stopped before the notes are sent, the author would get neither a new try 
 Until it stops, it asks nothing once the bridge no longer lists the ask.
 If it asks again before the note is admitted, the bridge refuses that note, since a later attempt is in force, and the new attempt sends its own.
 
+## Steps that an author names
+
+Which steps an `iterate` build runs (`req.builder.run.v2`, hgl-ai#7868):
+
+| Build | Steps |
+| --- | --- |
+| An author's with `manual` | the named `steps`, and what they and the named tests need |
+| An author's with named tests and no `manual` | those that `on` and `steps` select, and what the tests need, whatever its `on` |
+| The operator's with `manual` | exactly the named `steps` |
+
+An author's build is refused where a step that `manual` names, or one that has to be added,
+does not run on main.
+
+These settings of `builder` in `doc.rules.v2` are maps by host, then repository:
+
+| Setting | Value | Without an entry |
+| --- | --- | --- |
+| `author_steps` | the steps an implementor may name, among those that main runs | each step that main runs |
+| `author_step_slots` | builds with named steps at a time, within `test_slots` | `test_slots` alone |
+| `cargo_incremental` | a boolean | false |
+| `rust_seed_gib` | 0 to 4096 | 0, no seed |
+
+For example, where `test-programs` needs `generate` and `generate` needs `fmt`, the list
+`["test-programs"]` lets an author name the first alone, and all three run.
+
+`req.rules.set.v3` and `evt.rules.changed.v3` take a host of 32 characters with a repository
+of 100 for each. Their pattern also takes a short pair with a wrong host, such as one of 33
+characters, as an ordinary map key (`reader-bad`), and the schema cannot bound the keys of a
+map. So Rules has to check both names, also in a write of the whole section.
+
+Until Rules splits HOST.REPO for a setting, no edit of one pair works:
+
+- a value is refused;
+- a clear (`null`) removes nothing. Rules can answer `unchanged` while the setting stays in
+  force, so that answer is no proof of a clear.
+
+Rely on neither before Rules supports the pair. Until then write the whole `builder` section
+and read it back. A builder from before a setting ignores it and names it as unknown in
+`doc.builder.resources.v1`. Deploy the readers of `evt.rules.changed.v3` before Rules sends
+it, and the builder before a setting is made.
+
 ## Checking landing rules
 
 For edits requiring comparison under `doc.rules.v2` (`lander`, #7605),
@@ -911,13 +986,60 @@ object with one key, its kind. One of each:
 - `waits_for` counts only in the `blocked` of a worker (`env.seat_parts.kind` is `worker`).
   From a control seat or its topic, as with a designer's edits or an architect's objection,
   it is passed over and makes no wait (reader check).
-- The operator can give a wait too, by a `req.coordinator.override` (hgl-ai#7240). Then
-  `said` names no event and no worker.
+- The operator can give a wait too, by `wait` of
+  [`override.coordinator.v5`](coordinator/override.coordinator.v5.schema.json), with the
+  same `waits_for`. Then `said` names no event and no worker. `unwait` ends a wait,
+  whoever gave it, at the revision that `why` shows in `waiting`. The coordinator serves
+  both with hgl-ai#8002.
+- The coordinator may ask `req.forge.write` for one thing, `remove_label` of `blocked`.
+  The hub's right is of the subject alone, so the forge adaptor checks it (hgl-ai#8014).
+  Until then it refuses, and the coordinator does not ask.
 - `since` is the time at which the hub took the event or that request, as a wait is a
   duration.
 - An issue is over when its change has landed, a pull request when it is merged. Closed
   without that, it still holds the task, and the coordinator tells the controller once.
 - An event without `waits_for` means what it meant before the field came.
+
+## One record for each wait
+
+**The rule.** Each unit that holds an open item keeps exactly one record for it, with a
+debtor and an `until` in the future. Anything else, past a grace, is an alarm
+(hgl-ai#8270).
+
+The record is `wait.v1`, the value of `doc.<unit>.wait.<item>`. An item is open until it has
+ended. The unit that holds its next step writes the record. `<item>` is the kind and its
+parts, each a token in the form of `key-token.v1`:
+
+| `item` | Key |
+| --- | --- |
+| `{"task": {"repo": "demo", "issue": 12}}` | `doc.<unit>.wait.task.demo.12` |
+| `{"pull": {"repo": "demo", "pr": 40}}` | `doc.<unit>.wait.pull.demo.40` |
+| `{"message": {"id": "evt-0022-7c1e"}}` | `doc.<unit>.wait.message.evt-0022-7c1e` |
+| `{"pass": {"repo": "demo"}}` | `doc.<unit>.wait.pass.demo` |
+
+- `item` and `owed_by` are objects with one key, the kind, and both lists of kinds are open,
+  as in `waits_for` above. A reader refuses an object with no key or with two (reader check).
+  It keeps a record of a kind that it does not know, shows it as "other" and holds it to its
+  `until` as any other.
+- `since` is when the wait began. A retry keeps it, moves `until` and adds one to `tries`,
+  which begins at 0 and stays at 4294967295 once it is there. A wait for something else, or
+  owed by another, is a new one with its own `since`.
+- An `until` that has passed by more than the reader's grace is an alarm, whatever `then`
+  says. So is an open item that has had no record for longer than the grace, and a wait that
+  is too old by its `since`, however often `until` has moved.
+- An open item always has a next step, also while work on it runs: then the one who works
+  owes it. So the next wait takes the record's place, in one write. The unit deletes the
+  record only when the item has ended or another unit holds it. That a record is missing
+  never says that the item can go on.
+- `says` and `way` are for a person. A reader shows them as they are, takes neither apart and
+  never runs `way`.
+
+`waits` and `open_waits` of `doc.state.task.v1` and `.v3` may have `says`, `owed_by`, `until`
+and `way` in the same form. State folds each from an event that states it, never from a
+`wait.v1`. Each is optional: a row without them means what it meant before.
+
+**Rollout.** No unit writes or reads `wait.v1` yet. The kit's part comes with hgl-ai#8271.
+No event states the four fields of `doc.state.task` yet, and state writes none of them.
 
 ## Version drift, idle test queues, disk use and turns at the limit
 
@@ -1018,6 +1140,36 @@ may come at any time before step 4.
    document and publishes `train_held` as v7. Its other kinds keep their versions.
 
 To go back, stop the watcher's v7 first. The readers stay while the hub holds such an event.
+
+## The size of a bucket
+
+`evt.watcher.stall.v8` adds `bucket_size` (hgl-ai#8072) and takes v7 whole by reference,
+with its reader checks, so v7's schema stays as long as v8 does. The limits are rows of
+`stall_limits` in `doc.rules.v2`:
+
+| Row | Absent |
+| --- | --- |
+| `bucket_keys`: `all`, and `units` by name | 150,000 keys |
+| `bucket_gb`: `all`, and `units` by name | 10 GB, and 40 GB for `state` |
+| `bucket_alert_every` | one day |
+
+A unit's own entry goes first. `all` does not change the 40 GB of `state`: only its entry
+does. A bucket past both limits is two stalls, each with its own `limit` and end.
+
+The schema cannot say these, so the reader checks them too: the size that `limit` names is
+above its value, and there are at least as many messages as keys. The `reader-bad`
+examples show each.
+
+**Rollout.** In order:
+
+1. The watcher card (`design/v3/3-contracts.md`) lists the hub's state of each unit's
+   bucket under Reads and this stall under Guarantees, and its Never allows the defaults
+   of this table (hgl-ai#8130).
+2. State (hgl-ai#8101) and the notifier (hgl-ai#8100) read v8.
+3. The rules have an `urgent` row for `bucket_size` (hgl-ai#8131). Without it the alarm goes
+   to the digest alone.
+4. The watcher reports `bucket_size` (hgl-ai#8073). Until then it keeps the versions that
+   it has.
 
 ## Full runs of a fixed main
 
@@ -1135,6 +1287,98 @@ request for its existing kinds. Existing writers retain their versions for
 their existing purposes. Landing and release readers exclude main runs from
 proof. Scheduling, reporting and monitoring belong to hgl-ai#7595.
 
+### Automatic main runs after a landing
+
+A landing alone authorizes nothing, and the lander never sends `req.builder.run.v4`:
+that request stays the operator's. For an opted-in repository the builder itself starts
+one batch, as it does for a landed artifact, and sends no request.
+
+**Authority** is the operator's standing setting in the builder's own host settings,
+`builder.main_after_landing.<repo>`. Its `units` are the names of the units to run, with the
+reserved names. Its `opt_in` is a name for this opt-in, and the operator gives a new one
+each time the setting is turned on. Without units or without a name it is off, and that is
+the default. It is no section of `doc.rules`, so a sender of `req.rules.set` cannot grant
+it. The builder that claims a batch goes by its own setting. The claim then authorizes
+exactly its builds on any host.
+
+**From when** an opt-in counts is a place in EVT, in the hub's order. Each builder keeps
+it in `doc.builder.main-opt-in.v1`, one for its host, the repository and the name:
+
+- **A name without a document:** the builder creates it with the last place in EVT. The
+  opt-in is in force from that write, and until then the builder's health says that it is
+  not. Every landing up to that place starts nothing.
+- **A name whose document is `on`:** the place stands, also after a restart and when the
+  list of units changes. Each landing after it counts, whenever it is delivered and also
+  when it came while the builder was down. A builder that stops or fails a write before it
+  settles such a landing takes it again and decides it by the same place.
+- **The setting is off or has another name:** the builder writes `off` in the document
+  before it settles a landing of the repository, and tries again if that fails.
+- **A name whose document is `off`:** it starts nothing, and health asks for a new name.
+
+So turning the setting on again revives no landing, since a new name has a later place. It
+does not rest on the `off` write: if that failed, the new name still has its own place. An
+old name used again is an operator's error. The builder refuses it where `off` was written,
+and else takes it as the same opt-in. If EVT was made again, its places do not compare:
+the builder writes the document that is `on` anew with the last place in the new one.
+
+Each builder decides for itself: one that is off settles no landing for another. A landing
+that the hub stored again counts at the first place of its envelope ID, here and in the
+order below.
+
+**Evidence** is an `evt.lander.landed.v1` from the hub-authenticated `lander`, with any
+`mark`. `head` is its `merge.resulting_main`. `about.head` is the pull request's and
+never the one to build. Where `head` has its claim already, the builder resumes that and
+checks no more. Else, before it claims, it checks that:
+
+1. its setting opts `about.repo` in, the `doc.builder.main-opt-in.v1` of that name is `on`,
+   and the landing stands after its place, in the same EVT;
+2. no later landing of that repository is on the hub, by the hub's order;
+3. `head` is the tip or an ancestor of the configured primary's `refs/heads/main`. The
+   observed tip is `main_head`;
+4. the matrix of each listed unit at `head` resolves, by the rules above.
+
+It then creates `doc.builder.main-batch.v1` under the repository and `head`, only if it
+is absent, with the landing whole, its place, and for each build an ID that no other row
+has. That one write is the claim, before any build record, event or work. It is never
+changed. Before the write and on each read the builder refuses a claim that has the same
+unit, platform and arch twice, or an ID twice. Two units can share a platform pair.
+
+| Landing | Result |
+| --- | --- |
+| Repository not opted in | No claim, build record or event. |
+| At or before the place of the opt-in, also delivered again later | No claim. Opting in revives no landing: the next one is the first that counts. |
+| After that place, and the builder was down or stopped before it settled it | It counts: delivered again, it is decided by the same place. |
+| Another repository | Nothing for this one. Each repository has its own setting and claims. |
+| Touches none of the listed units | A batch: `units` of the landing selects nothing, as a change outside a unit can break it. |
+| A later landing is on the hub | No claim. The later one decides. |
+| Delivered again, or to another builder | The claim stands. Resume its unfinished builds under the same IDs. |
+| Another landing with the same `resulting_main`, as in a train | The same key, so the same batch. |
+| `head` not on main, or a matrix that does not resolve | No claim. The builder's health says why. |
+| Main or the setting cannot be read | Undecided: keep the delivery and try again. |
+
+A claimed batch runs to its end at its `head`, also when main moves or the setting goes.
+When to claim, and so how landings close together become one batch, is hgl-ai#7982's.
+An operator's batch of the same commit is separate: neither stands for the other.
+
+Each build is persisted as `doc.builder.build.v6`, which names the landing in
+`asked.event`. `doc.builder.build.v5` remains for the operator's request. Before acting on
+a v6 record, the builder matches its batch, repository, `head`, unit, platform pair and ID
+to the claim, and refuses one that is not there. The tester matches the event to the build
+record, as above, and reads no claim. `ask` is the landing's envelope ID in the record and
+in each outcome.
+
+For a run whose build record has `asked.event` the tester emits `evt.tester.run.v3` for
+lifecycle, with `by` `builder` at the start. `evt.tester.run.v2` remains for the operator's
+runs. Everything else above holds unchanged: the fixed checkout, the platform checks, the
+steps, the handoff, `evt.builder.built.v5`, `evt.builder.not_run.v2`, `doc.tester.run.v3`,
+`evt.tester.verdict.v3` and `evt.tester.not_run.v2`. The landing's issue, pull request and
+task go into no build, event or run. The batch is no proof for a landing, a gate, a
+release or a roll.
+
+Turn the setting on only once the tester and the other readers of main builds read
+`doc.builder.build.v6` beside v5, and the readers of main runs read `evt.tester.run.v3`
+beside v2. A reader tells the build records apart by `asked.event` and `asked.request`.
+
 ### The controller's note of a failure
 
 The coordinator tells the controller of a failure of main once (hgl-ai#8024). Such a run has
@@ -1232,7 +1476,8 @@ tree, no round end, and a new session. The note gives the controller no new righ
 - It may read, and use the commands that its role already has, such as `rules set`.
 - It sends no note. `coordinator again` is refused, since there is no escalation and no
   worker. `req.builder.again` and `req.tester.again` are for work that was not run, and a
-  failure is a result. Only the operator starts a run of main.
+  failure is a result. Only the operator, or the builder after a landing, starts a run of
+  main.
 - It ends with a finding: what it did, or what it could not do and who can. That is the
   summary of the turn. Nothing waits for it, and it ends no streak.
 
@@ -1245,6 +1490,53 @@ tree, no round end, and a new session. The note gives the controller no new righ
    `evt.coordinator.decision.v2` take a decision without an issue and make no task of it.
 3. The coordinator publishes the decision and sends the note (hgl-ai#7984). Until then it
    does neither, since a note sent earlier would only fail its turn.
+
+## Programs of landed main in a turn
+
+An implementor or a reviewer can run programs of its repository that were built from landed main (hgl-ai#7877).
+`turn_programs` in `doc.rules.v2` names them, and no code names a repository or a tool.
+
+It takes from a kept resource (`resource.v1`) the tar and its digest, and has a record of its own.
+A resource's key names its inputs and no commit, a change's build can fill the store where its inputs are main's, and its producer has no network.
+An author has to know the commit, and nothing that a change's build wrote may reach another's turn.
+
+**The builder** writes `doc.builder.program.v1`, one document for a repository, platform and name.
+
+- It looks at the tip of the configured primary's `refs/heads/main` at each `evt.lander.landed` of the repository, at its own start, when the setting changes, and at least once in each quarter of `max_age_hours`.
+  The event only says when to look. The commit comes from that branch, never from a message.
+- Where the tip is `kept.main_sha` and the row's `unit`, `step`, `file` and `with` are those of `kept`, no build is needed while `kept.host` has the bytes:
+  - Only the builder of `kept.host` writes `current_at` alone, and only while it has the bytes of `kept.digest`. Where it has lost them, it builds the tip again.
+  - Another builder of the platform builds the tip again once `current_at` is older than half of `max_age_hours`.
+- In those two cases, and wherever the tip or one of the four fields differs, it claims `trying` by revision and builds the tip: `step` and what that needs, by the recipe of that commit.
+  A tip that comes meanwhile is built next, and those between are left out. Gates and Ready builds go first.
+- The build has a checkout and a build directory of its own. It reads no cache, artifact or resource that a change's build can write.
+- It takes no output of another build, also not of a gate or a Ready with the same tree.
+- Before it writes `kept` it checks that the commit is still in that branch and not older there than the `kept` before. Else it only removes its `trying`.
+- The bytes of `kept` are outside the pruning of artifacts. A builder removes bytes of its own that the document no longer names.
+  Where `kept.main_sha` is no longer in main, or the row is gone, it removes `kept` and its bytes.
+- It publishes no built event and no proof. A failure is in `failed`, and `kept` stays. The same tip is tried again only at the periodic look or after a changed setting.
+
+**The bridge** reads the rules and the document when a turn starts, for its host's platform.
+
+- It takes `kept` only where the four fields are still the row's and `current_at` is not older than `max_age_hours`.
+- It fetches by `req.builder.program.v1`, checks size and digest, and unpacks into a directory named by the digest. It refuses a link, a special file and a path that climbs.
+  A later turn uses the same directory. It goes when no turn uses it and no document names it.
+- It has no right to `req.builder.artifact`, so it can fetch no change's build.
+- Whatever is missing, too old, refused or late, the turn starts, and its row in `request.programs` has `missing`.
+
+**Roles** gives the turn read access to `dir`.
+
+- Roles makes one directory for the turn, which the turn cannot write, with one entry for each row that is there, called `name`. It comes last on PATH, so that it hides no other command.
+  No directory of a tar is on PATH. So a file of `with`, or any other file beside a program, is never a command, also not where another row has its name and is missing.
+  Examples: `turn-programs-companion-has-the-name-of-a-row` in `doc.rules.v2`, and the two `programs-companion-…` in `cmd.roles.turn.v3`.
+- An entry starts `dir`/`file` by that path, with the arguments as given, so the program finds its `with` at the same relative places.
+- Where the name is on PATH already, roles makes no entry and says so.
+- The program runs inside the turn's own cap. Its HOME, caches and temporary files are in the turn's folder.
+- The prompt has one line for each row: the name, what it is for, the first 12 digits of the commit, the age, and that the author's own change is not in it. For one with `missing` it has the name and the reason.
+
+Order of the parts: these contracts, rules (hgl-ai#7884), the builder (hgl-ai#7881), the cards of `design/v3/3-contracts.md` (hgl-ai#7892), roles (hgl-ai#7882), the bridge (hgl-ai#7883), and then the setting.
+A rules from before its part refuses the key. Its part also keeps the key to the owner and the operator, and refuses two rows with one `name`, which would share one document.
+Before the bridge's part no request has `programs`. A roles from before its part ignores the field.
 
 ## Rights follow the names
 

@@ -25,7 +25,7 @@ url = "2"
 chrono = "0.4"
 tracing = "0.1"
 toml = "0.8"
-tokio = {version="1",features=["rt","macros","process","io-util","sync","time"]}
+tokio = {version="1",features=["rt-multi-thread","macros","process","io-util","sync","time"]}
 
 [dev-dependencies]
 tokio = { version="1", features=["test-util"] }

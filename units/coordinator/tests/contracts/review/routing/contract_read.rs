@@ -147,7 +147,7 @@ async fn fold_live_keeps_initial_limits_across_refresh() {
         let host = file.clone();
         let loading = during(
             &ctx,
-            |key, value| key == "doc.coordinator.pool" && value.is_null(),
+            |key, value| key == POOL && value.is_null(),
             Box::pin(async move {
                 host.set("round_evidence_bytes = 64\nescalation_bytes = 64");
                 live.tuning.refresh();
@@ -157,8 +157,7 @@ async fn fold_live_keeps_initial_limits_across_refresh() {
         assert_eq!(d.tuning.get().round_evidence_bytes, 64);
         assert_eq!(d.handle(&ctx, next).await, Handled::Done);
 
-        let pool = ctx.hub.doc_get("doc.coordinator.pool").await.unwrap();
-        let row = &pool.unwrap().value["row"];
+        let row = row::saved(&ctx).await;
         let evidence = &row["proofs"]["seen"][review.env.id.as_str()]["evidence"];
         let objection = &row["routing"]["read"]["objection"]["text"];
         let lengths = (
@@ -826,8 +825,8 @@ async fn an_objection_of_an_older_row_is_judged_by_its_event() {
             false => word(&note, 41, true),
         };
         give(&ctx, &word).await;
-        revise(&p, "coordinator", "doc.coordinator.pool", |pool| {
-            let kept = &mut pool["row"]["routing"]["read"]["objection"];
+        row::edit(&p, |row| {
+            let kept = &mut row["routing"]["read"]["objection"];
             assert_eq!(kept["id"], json!(word.env.id), "{name}");
             kept["text"] = json!(line);
             kept.as_object_mut().unwrap().remove("unread").unwrap();
@@ -955,6 +954,190 @@ async fn a_read_of_the_same_head_on_another_pull_request_does_not_count() {
     give(&ctx, &ended(&notes[1], 18)).await;
     assert_eq!(asks(&p).len(), 1);
     assert!(answering.findings().is_empty());
+}
+
+fn renew(id: &str) -> Message {
+    let mut request = super::ask_again::step(id, |b| b["value"]["step"] = json!("read"));
+    request.env.v = 4;
+    request
+}
+
+#[tokio::test]
+async fn a_renewal_is_judged_by_its_own_contract() {
+    use super::ask_again::take;
+    use crate::step::refusal;
+
+    let (p, unit, ctx, _) = contract(14).await;
+    let answering = p.answer_requests(&unit).await;
+    let mut seen = 0;
+    for side in ["ok", "bad"] {
+        let dir = format!("coordinator/override.coordinator.v4.examples/{side}");
+        for file in std::fs::read_dir(Path::new(CONTRACTS).join(&dir)).unwrap() {
+            let name = file.unwrap().file_name().into_string().unwrap();
+            let mut request = renew(&format!("ov-{side}-{seen}"));
+            request.body = example(&format!("{dir}/{name}"))["body"].clone();
+            let why = refusal(take(&reads(), &ctx, &request).await);
+            let expected = match side {
+                "ok" => "state has no such task",
+                _ => "not an override.coordinator.v4",
+            };
+            assert!(why.contains(expected), "{name}: {why}");
+            seen += 1;
+        }
+    }
+    assert!(seen > 1);
+    assert!(requests(&p).is_empty());
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn an_operator_renews_the_read_after_a_second_push_of_the_same_head() {
+    use super::ask_again::{step, take};
+    use crate::step::{refusal, set_aside};
+
+    let (mut p, unit, ctx, _) = contract(14).await;
+    let answering = p.answer_requests(&unit).await;
+    let mut first = pr(7, "synchronized-with-files", HEAD, Some(12));
+    first.body["push"] = json!(71);
+    first.body["files"] = json!(["contracts/demo/a.json"]);
+    first.body["whole"] = json!(true);
+    give(&ctx, &first).await;
+    give(&ctx, &pr(8, "read", HEAD, Some(12))).await;
+    give(&ctx, &ready(9, HEAD, Some(40))).await;
+    let old = requests(&p).remove(0);
+    give(&ctx, &word(&old, 10, false)).await;
+    give(&ctx, &ended(&old, 11)).await;
+    let early = asks(&p).remove(0);
+    upgrade(&p, 20);
+    let mut push = pr(0, "synchronized-with-files", HEAD, Some(12));
+    push.env.id = "same-head-push".into();
+    push.body["push"] = json!(73);
+    push.body["files"] = json!(["contracts/demo/a.json"]);
+    push.body["whole"] = json!(true);
+    inject(&p, &mut push);
+    give(&ctx, &push).await;
+    let mut read = pr(0, "read", HEAD, Some(12));
+    read.env.id = "same-head-read".into();
+    inject(&p, &mut read);
+    give(&ctx, &read).await;
+    let mut repeated = ready(0, HEAD, Some(40));
+    repeated.env.id = "same-head-ready".into();
+    inject(&p, &mut repeated);
+    give(&ctx, &repeated).await;
+    assert_eq!(requests(&p).len(), 1);
+
+    let gate = step("ov-gate", |b| b["value"]["step"] = json!("again"));
+    let why = refusal(take(&reads(), &ctx, &gate).await);
+    assert!(why.contains("not served"), "{why}");
+    let request = renew("ov-read");
+    for (field, value) in [("head", json!(NEXT)), ("pr", json!(41))] {
+        let mut stale = request.clone();
+        stale.env.id = format!("stale-{field}");
+        stale.body["item"][field] = value;
+        let why = refusal(take(&reads(), &ctx, &stale).await);
+        assert!(why.contains(HEAD), "{why}");
+    }
+    assert_eq!(requests(&p).len(), 1);
+    let tail = ctx.hub.events_tail().await.unwrap().seq;
+    let mut cut = reads();
+    cut.notes = Arc::new(LoseAck);
+    for d in [&cut, &reads()] {
+        assert!(set_aside(take(d, &ctx, &request).await).is_empty());
+    }
+    let notes = requests(&p);
+    let said = decisions(&p, "forward");
+    assert_eq!((notes.len(), said.len()), (2, 2));
+    let (fresh, decision) = (&notes[1], &said[1]);
+    assert_ne!(fresh.env.id, old.env.id);
+    assert_eq!(fresh.env.recipient(), Some(designer()));
+    assert_eq!(decision.body["trigger"], tail);
+    assert!(tail >= push.place.seq);
+    assert!(said[0].body["trigger"].as_u64().unwrap() < push.place.seq);
+    assert_eq!(decision.body["rule"], "contract-read");
+    assert_eq!(decision.body["override"]["request"], request.env.id);
+    assert_eq!(decision.body["supersedes"], said[0].env.id);
+    assert_eq!(decision.body["note"]["id"], fresh.env.id);
+    assert_eq!(about_asked(fresh)["step"], decision.env.id);
+
+    let at = decision.place.seq;
+    give(&ctx, &word(&old, at + 1, false)).await;
+    give(&ctx, &ended(&old, at + 2)).await;
+    give(&ctx, &receipt(&early, at + 3, NEON, "clean")).await;
+    assert!(asked(&p).is_empty());
+    give(&ctx, &word(fresh, at + 4, false)).await;
+    assert_eq!(asks(&p).len(), 1);
+    give(&ctx, &ended(fresh, at + 5)).await;
+    let reviews = asks(&p);
+    assert_eq!(reviews.len(), 2);
+    assert!(asked(&p).is_empty());
+    give(&ctx, &receipt(&reviews[1], at + 6, NEON, "clean")).await;
+    assert_eq!(asked(&p).len(), 1);
+    assert!(answering.findings().is_empty());
+    keeps_contracts(&mut p, &unit);
+}
+
+#[tokio::test]
+async fn a_cut_renewal_checks_the_push_and_rules_before_sending_a_new_note() {
+    use super::ask_again::take;
+    use crate::step::{CutNote, refusal, set_aside};
+
+    for change in ["push", "rules", "published"] {
+        let (mut p, unit, ctx, ready) = contract(14).await;
+        let answering = p.answer_requests(&unit).await;
+        give(&ctx, &ready).await;
+        let old = requests(&p).remove(0);
+        give(&ctx, &word(&old, 8, false)).await;
+        give(&ctx, &ended(&old, 9)).await;
+        upgrade(&p, 20);
+        let once = HostFile::new("cut-read");
+        once.set("step_tries = 1");
+        let published = change == "published";
+        let cut = Dispatch {
+            notes: Arc::new(CutNote(published)),
+            ..once.start(reads())
+        };
+        let request = renew("ov-read");
+        let why = refusal(take(&cut, &ctx, &request).await);
+        assert!(why.contains("no outcome after 1 tries"), "{why}");
+        if change == "push" {
+            let mut push = pr(0, "synchronized-with-files", HEAD, Some(12));
+            push.env.id = "another-push".into();
+            push.body["push"] = json!(73);
+            push.body["files"] = json!(["contracts/demo/a.json"]);
+            push.body["whole"] = json!(true);
+            inject(&p, &mut push);
+            give(&ctx, &push).await;
+        } else {
+            revise(&p, "rules", "doc.rules.rules", |r| {
+                let designer = r["seat"].as_array_mut().unwrap().last_mut().unwrap();
+                designer["model"] = json!("gemini-4-neon");
+            })
+            .await;
+            give(&ctx, &changed(30)).await;
+        }
+        let outcome = take(&reads(), &ctx, &request).await;
+        if published {
+            assert!(set_aside(outcome).is_empty());
+        } else {
+            let why = refusal(outcome);
+            let expected = if change == "push" {
+                "visit has changed"
+            } else {
+                "rules changed"
+            };
+            assert!(why.contains(expected), "{change}: {why}");
+        }
+        let notes = requests(&p);
+        let said = decisions(&p, "forward");
+        assert_eq!(notes.len(), if published { 2 } else { 1 }, "{change}");
+        assert_eq!(said.len(), notes.len(), "{change}");
+        assert_eq!(
+            said.last().unwrap().body["note"]["id"],
+            notes.last().unwrap().env.id
+        );
+        assert!(answering.findings().is_empty());
+        keeps_contracts(&mut p, &unit);
+    }
 }
 
 #[tokio::test]
@@ -1161,7 +1344,7 @@ async fn an_unserved_area_alert_is_withdrawn_if_join_becomes_blocked_before_deli
             &ctx,
             &reads(),
             &receipt(&asks(&p)[0], 41, NEON, "clean"),
-            |_, value| value["row"]["routing"]["review"]["intent"]["rule"] == "area-unserved",
+            |_, value| row::within(value)["routing"]["review"]["intent"]["rule"] == "area-unserved",
             |r| {
                 if waived {
                     r.as_object_mut().unwrap().remove("waivers");
@@ -1360,10 +1543,10 @@ impl Notes for LoseAck {
 #[tokio::test]
 async fn restart_after_each_write_keeps_one_request() {
     for (point, after) in [
-        ("doc.coordinator.pool", 0),
-        ("doc.coordinator.pool", 1),
-        ("doc.coordinator.pool", 2),
-        ("doc.coordinator.pool", 3),
+        (POOL, 0),
+        (POOL, 1),
+        (POOL, 2),
+        (POOL, 3),
         ("evt.coordinator.decision", 0),
         ("evt.coordinator.decision", 1),
         ("evt.coordinator.decision", 2),

@@ -373,6 +373,18 @@ impl Turn {
     }
 }
 
+impl Turn {
+    /// Wait again, where it stood before.
+    #[cfg(unix)]
+    pub(super) fn give_back(&self) {
+        self.line.send_modify(|line| {
+            if let Some(entry) = line.entries.iter_mut().find(|e| e.id == self.id) {
+                entry.at = At::Place;
+            }
+        });
+    }
+}
+
 impl Drop for Turn {
     fn drop(&mut self) {
         self.line.send_modify(|line| {
@@ -520,7 +532,8 @@ impl Worker {
                 self.learn_usual(h, r, b, checked)
             );
         };
-        beside(turn.acquire(cancel), aside).await
+        let clock = h.clock();
+        beside(self.take_place(clock.as_ref(), turn, cancel), aside).await
     }
 
     /// Tell the line how long the run `r` of the build `b` usually takes here. Those

@@ -34,15 +34,15 @@ bridge	hub_store.warn_percent	required	service	file	move: service policy #7613	b
 bridge	load.volumes	empty	service	file	move: service policy #7613	bridge/load/volumes:Table
 bridge	load.volumes.*.name	required	service	file	move: service policy #7613	bridge/load/volumes:Named
 bridge	load.volumes.*.path	required	service	file	rights: local account or filesystem access	bridge/load/volumes:Named
-bridge	login.login_dir	none	service	file	keys: login or signing material	bridge/logins:Entry
-bridge	login.removed	false	service	file	rights: local login registration	bridge/logins:Entry
-bridge	login.runtime	none	service	file	rights: local login registration	bridge/logins:Entry
-bridge	login.user	none	service	file	rights: local account or filesystem access	bridge/logins:Entry
+bridge	login.login_dir	none	service	file	keys: login or signing material	kit/login_file:Keys
+bridge	login.removed	false	service	file	rights: local login registration	kit/login_file:Keys
+bridge	login.runtime	none	service	file	rights: local login registration	kit/login_file:Keys
+bridge	login.user	none	service	file	rights: local account or filesystem access	kit/login_file:Keys
+bridge	login_file.MAX_BYTES	16 * 1024	constant	no	rights: input or resource ceiling	kit/login_file:MAX_BYTES
 bridge	logins	empty	service	file	keys: login or signing material	bridge/lib:Options
 bridge	logins.*.login_dir	required	service	file	rights: local account or filesystem access	bridge/lib:Login
 bridge	logins.*.runtime	required	service	file	rights: local account or filesystem access	bridge/lib:Login
 bridge	logins.*.user	required	service	file	rights: local account or filesystem access	bridge/lib:Login
-bridge	logins.MAX_FILE_BYTES	16 * 1024	constant	no	rights: input or resource ceiling	bridge/logins:MAX_FILE_BYTES
 bridge	mix	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#mix
 bridge	mix.*	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#mix.*
 bridge	mix.*.class	required in row	rules	yes	rules: doc.rules.v2	doc.rules.v2#mix.*.class

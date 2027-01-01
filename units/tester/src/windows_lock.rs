@@ -51,6 +51,11 @@ impl FileLock {
     pub fn lock(path: &Path) -> io::Result<Self> {
         Ok(Self::acquire(path, true, false)?.expect("blocking lock"))
     }
+    /// Alone, and waited for. On Windows no tester gives its work up while a run of it goes
+    /// on, so the steps of one run at most wait for each other, for as long as a start takes.
+    pub fn try_shared(path: &Path) -> io::Result<Option<Self>> {
+        Self::lock(path).map(Some)
+    }
     pub async fn wait(path: PathBuf) -> io::Result<Self> {
         // Dropping a standby must not hold up runtime shutdown.
         let (tx, rx) = tokio::sync::oneshot::channel();
