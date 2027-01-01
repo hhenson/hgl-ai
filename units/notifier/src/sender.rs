@@ -257,10 +257,10 @@ impl Sender {
 
     async fn deliver(&self) {
         let clock = self.hub.clock();
-        let mut settings = self.live.refresh();
+        let mut settings = self.live.effective(self.hub.as_ref()).await;
         let mut channels = (self.channels)(&settings);
         loop {
-            let now = self.live.refresh();
+            let now = self.live.effective(self.hub.as_ref()).await;
             // A client that could not be built is tried again too.
             if now != settings || channels.is_err() {
                 channels = (self.channels)(&now);

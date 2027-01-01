@@ -80,9 +80,11 @@ pub struct SeatLock {
 }
 
 /// The hold of the one that serves a control seat, retires it or forgets its sessions.
-pub struct Serving(Arc<SeatLock>);
+pub type Serving = Arc<ServingLock>;
 
-impl Drop for Serving {
+pub struct ServingLock(Arc<SeatLock>);
+
+impl Drop for ServingLock {
     fn drop(&mut self) {
         self.0.served.store(false, Ordering::Release);
     }
@@ -121,7 +123,7 @@ impl SeatLocks {
         let lock = self.share(data, name)?;
         Ok(lock
             .filter(|lock| !lock.served.swap(true, Ordering::AcqRel))
-            .map(Serving))
+            .map(|lock| Arc::new(ServingLock(lock))))
     }
 
     /// Whether another process has the lock `name`.

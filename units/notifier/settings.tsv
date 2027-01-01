@@ -1,1 +1,23 @@
+# unit	name	default	source	live	reason	reader
+notifier	notifier	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#notifier
+notifier	notifier.attempt_seconds	10	rules	yes	rules: doc.rules.v2	doc.rules.v2#notifier.attempt_seconds
+notifier	notifier.digest	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#notifier.digest
+notifier	notifier.digest.listed	10	rules	yes	rules: doc.rules.v2	doc.rules.v2#notifier.digest.listed
+notifier	notifier.digest.questions	8	rules	yes	rules: doc.rules.v2	doc.rules.v2#notifier.digest.questions
+notifier	notifier.first_start_minutes	60	rules	yes	rules: doc.rules.v2	doc.rules.v2#notifier.first_start_minutes
+notifier	notifier.gate_speed	empty	rules	yes	rules: doc.rules.v2	doc.rules.v2#notifier.gate_speed
+notifier	notifier.gate_speed_hours	24	rules	yes	rules: doc.rules.v2	doc.rules.v2#notifier.gate_speed_hours
+notifier	notifier.keep_days	30	rules	yes	rules: doc.rules.v2	doc.rules.v2#notifier.keep_days
+notifier	notifier.release	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#notifier.release
+notifier	notifier.release.listed	10	rules	yes	rules: doc.rules.v2	doc.rules.v2#notifier.release.listed
+notifier	notifier.release_headlines	5	rules	yes	rules: doc.rules.v2	doc.rules.v2#notifier.release_headlines
+notifier	notifier.retry_max_seconds	1800	rules	yes	rules: doc.rules.v2	doc.rules.v2#notifier.retry_max_seconds
+notifier	notifier.retry_min_seconds	30	rules	yes	rules: doc.rules.v2	doc.rules.v2#notifier.retry_min_seconds
+notifier	notifier.stall_repeat_max_seconds	28800	rules	yes	rules: doc.rules.v2	doc.rules.v2#notifier.stall_repeat_max_seconds
+notifier	notifier.stall_repeat_min_seconds	3600	rules	yes	rules: doc.rules.v2	doc.rules.v2#notifier.stall_repeat_min_seconds
+notifier	notifier.target_ms	900000	rules	yes	rules: doc.rules.v2	doc.rules.v2#notifier.target_ms
+notifier	notifier.title_chars	200	rules	yes	rules: doc.rules.v2	doc.rules.v2#notifier.title_chars
+notifier	notifier.wake_gather_minutes	5	rules	yes	rules: doc.rules.v2	doc.rules.v2#notifier.wake_gather_minutes
+notifier	notifier.wake_most_minutes	1440	rules	yes	rules: doc.rules.v2	doc.rules.v2#notifier.wake_most_minutes
+notifier	notifier.wake_row_bytes	1024	rules	yes	rules: doc.rules.v2	doc.rules.v2#notifier.wake_row_bytes
 notifier	tuning.event_batch	256	service	file	move: service policy #7622	notifier/settings:Tuning

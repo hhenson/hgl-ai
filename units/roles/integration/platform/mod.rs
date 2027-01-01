@@ -388,7 +388,7 @@ impl Fixture {
     }
 
     /// The builder's record of `build` with `more`, for a bridge to read.
-    fn built_as(&self, build: &Value, more: Value) {
+    pub(super) fn built_as(&self, build: &Value, more: Value) {
         let mut record = json!({"id":build["id"],"repo":"demo","head":self.head()});
         for (key, value) in more.as_object().unwrap() {
             record[key] = value.clone();

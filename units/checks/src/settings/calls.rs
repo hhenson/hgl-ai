@@ -1,6 +1,10 @@
 //! Settings accessed through calls and named descriptors.
 use super::records::{Records, Targets, join};
-use super::{Readers, literal, test_only};
+use super::{
+    Readers, literal,
+    metadata::{Discovered, Setting, scalar},
+    test_only,
+};
 use std::collections::BTreeSet;
 use syn::{Expr, visit::Visit};
 
@@ -10,6 +14,7 @@ pub(super) struct KeyUse {
     reader: String,
     path: syn::Path,
     receiver: String,
+    setting: Setting,
 }
 
 // Manual tables use key constants and literal lookups instead of serde.
@@ -21,7 +26,8 @@ pub(super) struct Calls<'a> {
     pub pending: Vec<KeyUse>,
     pub block: Option<usize>,
     pub records: &'a mut Records,
-    pub actual: &'a mut Readers,
+    pub actual: &'a mut Discovered,
+    pub out: &'a mut crate::finding::Report,
     pub roots: &'a mut Vec<(String, syn::Type, String, u64)>,
 }
 
@@ -39,7 +45,14 @@ impl Calls<'_> {
         self.scope.split('#').next().unwrap()
     }
 
-    fn constant(&mut self, id: &syn::Ident, ty: &syn::Type, expr: &Expr, associated: bool) {
+    fn constant(
+        &mut self,
+        id: &syn::Ident,
+        ty: &syn::Type,
+        expr: &Expr,
+        attrs: &[syn::Attribute],
+        associated: bool,
+    ) {
         if let Some(key) = literal(expr) {
             if associated {
                 self.records
@@ -54,7 +67,16 @@ impl Calls<'_> {
                 || (self.manual.contains_key(&format!("{}:@", self.module()))
                     && crate::rust_source::re!(r"^[a-z][a-z0-9_]*$").is_match(&name)))
         {
-            self.record(&format!("@{id}"), &name, "");
+            let setting = if let Expr::Struct(value) = expr {
+                let default = value.fields.iter().find_map(|f| match &f.member {
+                    syn::Member::Named(id) if id == "default" => scalar(&f.expr),
+                    _ => None,
+                });
+                Setting::new(attrs, default.as_deref().unwrap_or("unspecified"), "file")
+            } else {
+                Setting::new(attrs, "unspecified", "no")
+            };
+            self.record(&format!("@{id}"), &name, "", setting);
         }
     }
 
@@ -90,7 +112,7 @@ impl Calls<'_> {
         ));
     }
 
-    fn key(&mut self, reader: &str, expr: &Expr, receiver: &str) {
+    fn key(&mut self, reader: &str, expr: &Expr, receiver: &str, setting: Setting) {
         if let Expr::Path(p) = expr {
             self.pending.push(KeyUse {
                 active: self.targets.possible,
@@ -98,9 +120,10 @@ impl Calls<'_> {
                 reader: reader.into(),
                 path: p.path.clone(),
                 receiver: receiver.into(),
+                setting,
             });
         } else if let Some(key) = literal(expr) {
-            self.record(reader, &key, receiver);
+            self.record(reader, &key, receiver, setting);
         }
     }
 
@@ -109,12 +132,12 @@ impl Calls<'_> {
         for usage in std::mem::take(&mut self.pending) {
             self.scope = usage.scope;
             for key in self.records.keys(&self.scope, &usage.path, usage.active) {
-                self.record(&usage.reader, &key, &usage.receiver);
+                self.record(&usage.reader, &key, &usage.receiver, usage.setting.clone());
             }
         }
     }
 
-    fn record(&mut self, reader: &str, key: &str, receiver: &str) {
+    fn record(&mut self, reader: &str, key: &str, receiver: &str, setting: Setting) {
         let registration = format!("{}:@{receiver}", self.module());
         let prefixes = self.manual.get(&registration);
         if prefixes.is_some() {
@@ -124,13 +147,12 @@ impl Calls<'_> {
         if prefixes.is_none() && !receiver.is_empty() {
             return;
         }
-        let keys = self.actual.entry(reader).or_default();
         if let Some(prefixes) = prefixes {
             for prefix in prefixes {
-                keys.insert(join(prefix, key));
+                self.actual.add(&reader, join(prefix, key), setting.clone());
             }
         } else {
-            keys.insert(key.into());
+            self.actual.add(&reader, key.into(), setting);
         }
     }
 
@@ -212,7 +234,10 @@ impl<'ast> Visit<'ast> for Calls<'_> {
             Item::Use(u) => self.within(&u.attrs, |v| v.records.import(&v.scope, u, v.targets)),
             Item::Mod(m) => self.within(&m.attrs, |v| {
                 v.records.binding(&v.scope, &m.ident, v.targets);
-                v.enter('/', &m.ident, |v| syn::visit::visit_item_mod(v, m));
+                v.enter('/', &m.ident, |v| {
+                    v.actual.module(&v.scope, &m.attrs, v.out);
+                    syn::visit::visit_item_mod(v, m);
+                });
             }),
             Item::Fn(f) => self.within(&f.attrs, |v| {
                 v.enter('#', &f.sig.ident, |v| syn::visit::visit_item_fn(v, f))
@@ -241,7 +266,7 @@ impl<'ast> Visit<'ast> for Calls<'_> {
                 v.enter('#', &f.sig.ident, |v| syn::visit::visit_impl_item_fn(v, f))
             }),
             syn::ImplItem::Const(c) => self.within(&c.attrs, |v| {
-                v.constant(&c.ident, &c.ty, &c.expr, true);
+                v.constant(&c.ident, &c.ty, &c.expr, &c.attrs, true);
                 syn::visit::visit_impl_item_const(v, c)
             }),
             _ => (),
@@ -251,7 +276,7 @@ impl<'ast> Visit<'ast> for Calls<'_> {
     fn visit_trait_item_const(&mut self, c: &'ast syn::TraitItemConst) {
         self.within(&c.attrs, |this| {
             if let Some((_, expr)) = &c.default {
-                this.constant(&c.ident, &c.ty, expr, true);
+                this.constant(&c.ident, &c.ty, expr, &c.attrs, true);
                 syn::visit::visit_trait_item_const(this, c);
             }
         });
@@ -279,7 +304,20 @@ impl<'ast> Visit<'ast> for Calls<'_> {
                         if f.ident == "new" && (t.ident == "Every" || t.ident == "Count") =>
                     {
                         if let Some(arg) = call.args.get(1) {
-                            this.key(&t.ident.to_string(), arg, "");
+                            let mut default = call
+                                .args
+                                .get(2)
+                                .and_then(scalar)
+                                .unwrap_or_else(|| "unspecified".into());
+                            if t.ident == "Every" && default.parse::<u64>().is_ok() {
+                                default.push('s');
+                            }
+                            this.key(
+                                &t.ident.to_string(),
+                                arg,
+                                "",
+                                Setting::new(&call.attrs, &default, "file"),
+                            );
                         }
                     }
                     (Some(f), _)
@@ -287,7 +325,12 @@ impl<'ast> Visit<'ast> for Calls<'_> {
                             && this.manual.contains_key(&format!("{}:@", this.module())) =>
                     {
                         if let Some(arg) = call.args.first() {
-                            this.key("hint", arg, "");
+                            this.key(
+                                "hint",
+                                arg,
+                                "",
+                                Setting::new(&call.attrs, "unspecified", "no"),
+                            );
                         }
                     }
                     _ => (),
@@ -313,7 +356,12 @@ impl<'ast> Visit<'ast> for Calls<'_> {
                     .manual
                     .contains_key(&format!("{}:@{receiver}", this.module()))
                 {
-                    this.key(&call.method.to_string(), arg, &receiver);
+                    this.key(
+                        &call.method.to_string(),
+                        arg,
+                        &receiver,
+                        Setting::new(&call.attrs, "unspecified", "no"),
+                    );
                 }
             }
             syn::visit::visit_expr_method_call(this, call);
@@ -322,7 +370,7 @@ impl<'ast> Visit<'ast> for Calls<'_> {
 
     fn visit_item_const(&mut self, c: &'ast syn::ItemConst) {
         self.records.binding(&self.scope, &c.ident, self.targets);
-        self.constant(&c.ident, &c.ty, &c.expr, false);
+        self.constant(&c.ident, &c.ty, &c.expr, &c.attrs, false);
         syn::visit::visit_item_const(self, c);
     }
 }

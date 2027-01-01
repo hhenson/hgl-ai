@@ -80,9 +80,10 @@ export function noAccount({ rows }, name, clock) {
 /** Whether a message of the owner's is one that a seat is told of. A decision, the end of the
  *  thread and the answer to a question are written there too: the card tells of the last. */
 const told = (t, m) => m.sender === "owner"
+  && !m.record
   && !(t.answer && m.at === t.answer.at)
   && !(t.state === "closed" && m.body === "closed")
-  && !t.decisions?.some((d) => m.body.startsWith(`Decision ${d.id}`));
+  && !t.decisions?.some((d) => m.body?.startsWith(`Decision ${d.id}`));
 
 /**
  * Whether what a seat said after the message at `at` answers it: the turn that said it began, with
