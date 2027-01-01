@@ -50,11 +50,20 @@ async fn wait_to_reopen(hub: &dyn Hub, reopen_after: &mut u32) {
     let failed_at = clock.now();
     let mut updates = None;
     loop {
-        if updates.is_none() {
-            updates = hub.doc_watch(RULES_KEY).await.ok();
-        }
-        // Read after subscribing so changes during the read also wake the wait.
-        match hub.doc_get(RULES_KEY).await {
+        let until = failed_at + TimeDelta::seconds((*reopen_after).into());
+        let refresh = async {
+            if updates.is_none() {
+                updates = hub.doc_watch(RULES_KEY).await.ok();
+            }
+            // Read after subscribing so changes during the read also wake the wait.
+            hub.doc_get(RULES_KEY).await
+        };
+        let rules = tokio::select! {
+            biased;
+            () = clock.until(until) => return,
+            result = refresh => result,
+        };
+        match rules {
             Ok(Some(doc)) => {
                 if let Ok(rules) = Rules::from_value(&doc.value) {
                     *reopen_after = rules.watcher.reopen_after;
@@ -71,13 +80,13 @@ async fn wait_to_reopen(hub: &dyn Hub, reopen_after: &mut u32) {
         if let Some(watch) = updates.as_mut() {
             tokio::select! {
                 biased;
+                () = clock.until(until) => return,
                 revision = watch.next() => {
                     if written(revision).is_ok() {
                         continue;
                     }
                     updates = None;
                 }
-                () = clock.until(until) => return,
             }
         }
         // Throttle failed subscriptions without extending the heartbeat backoff.
@@ -211,6 +220,43 @@ mod tests {
             self.until.send_replace(Some(time));
             self.clock.until(time).await;
         }
+    }
+
+    #[tokio::test]
+    async fn heartbeat_reopens_when_a_rules_resubscription_is_still_refreshing() {
+        let clock = ScriptedClock::at_epoch();
+        let start = clock.now();
+        let (until, mut waited) = watch::channel(None);
+        let mem = MemoryHub::new(Arc::new(Waits {
+            clock: clock.clone(),
+            until,
+        }));
+        let rules = mem.connect("rules");
+        rules
+            .doc_create(RULES_KEY, json!({"watcher": {"reopen_after": 2}}))
+            .await
+            .unwrap();
+
+        let wait = tokio::spawn({
+            let hub = mem.connect("watcher");
+            async move {
+                let mut reopen_after = 2;
+                wait_to_reopen(&hub, &mut reopen_after).await;
+                reopen_after
+            }
+        });
+        let deadline = start + TimeDelta::seconds(2);
+        waited.wait_for(|t| *t == Some(deadline)).await.unwrap();
+        mem.remake_stream("KV_doc_rules");
+        let resubscribe = start + TimeDelta::seconds(1);
+        waited.wait_for(|t| *t == Some(resubscribe)).await.unwrap();
+
+        let refresh = mem.gate(&format!("get:{RULES_KEY}"));
+        clock.set(resubscribe);
+        refresh.reached().await;
+        clock.set(deadline);
+        assert_eq!(wait.await.unwrap(), 2);
+        refresh.open();
     }
 
     /// The hub deletes a bucket and makes it again: the watch ends with an error, so it is
