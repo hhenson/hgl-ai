@@ -32,7 +32,8 @@ starts or has run their failed jobs again, and the merge of the tap's pull reque
   `landing.revoked` of `file.lander.landing.v1`.
 - Commands: `hgl-ai release serve`, `status [REPO]`, `intake [REPO]`, `plan REPO`,
   `prepare REPO [VERSION]`, `sync REPO`, `again REPO`, `withdraw REPO`,
-  `abandon REPO VERSION`, `override`, `github-proof SCRATCH_REPO`.
+  `abandon REPO VERSION`, `override`, `github-proof SCRATCH_REPO`, and for the workflow on GitHub
+  `hosted plan|verify|publish|formula|package|tap` ([docs/hosted.md](docs/hosted.md)).
 
 **Requests.** `req.release.run.v1` is served whole. `override.release.v4` is served in part:
 `publish` and `settle` come with hgl-ai#4357. Neither is in `provides` yet: a unit's contract
@@ -344,7 +345,8 @@ asks nothing more. The recheck is made again right before the tag.
   It changes nothing on GitHub: it reads and records each step, and stops at one that is missing or
   failed there. The owner's own command (hgl-ai#4340) does that step, and `again` goes on from it.
 - **What the workflow itself decides,** which files it builds, verifies and publishes, is in
-  `src/assets.rs` with its tests. The workflow still uses the scripts in `ci/` (hgl-ai#7203).
+  `src/assets.rs` with its tests, and the steps that go by it are `hosted` ([docs/hosted.md](docs/hosted.md)).
+  The workflow still uses the scripts in `ci/` (hgl-ai#7203).
 
 ### What came out
 
