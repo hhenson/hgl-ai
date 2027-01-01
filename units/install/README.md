@@ -612,8 +612,12 @@ Run `install stage` and `doctor` as the build user, with its `HOME`.
   newer build comes with its own tree and `replace = true`. The older tree
   stays, and may be removed once no file in `services/` names it.
 - Stage makes the work roots `build` and `test`. It makes no other directory of
-  the bootstrap and changes no queue. A worker is not staged for the first time
+  the bootstrap and makes no request. A worker is not staged for the first time
   or replaced while its queue holds a request, since launchd would start it.
+- While stage puts a service of either home in its place, its queue has mode 0500, and
+  `launch-<job>` takes no request. Ask again after the stage. If the stage is cut off, the
+  queue stays so until a stage is complete: repeat it. Doctor has a `<job> queue` row then,
+  and the bootstrap refuses that queue.
 - The launchers take the Git directory from launchd's `PATH`. The toolchain
   (`toolchain/bin`) and `CARGO_HOME` (`cargo`) are always the home's own.
 - If the tester's settings name `scratch` and a non-zero `scratch_memory_gib`,
