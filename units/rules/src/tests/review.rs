@@ -667,3 +667,55 @@ async fn the_owner_sets_whether_the_writers_family_counts_and_it_is_kept_as_writ
     ok(&ctx, &set("off", "review", off.clone())).await;
     assert_eq!(current(&ctx).await["review"], off);
 }
+
+#[tokio::test]
+async fn a_claimed_legacy_conflict_recovers_and_stays_readable() {
+    let (_, ctx) = fixture();
+    let h = ctx.hub.as_ref();
+    let base = ok(&ctx, &set("budget", "rules.attempts", json!(1))).await;
+    let document = json!({
+        "review": dec14(),
+        "rules": {"attempts": 1, "future_field": 2},
+        "scheduler": {"lease_ttl": 30, "lease_refresh_every": 30}
+    });
+    let event = json!({
+        "by":"operator","reason":"legacy edit","keys":["review","scheduler"],
+        "stamp":"20261218T000000Z","verb":"set","request":"legacy-edit"
+    });
+    let journal = h.doc_get("doc.rules.journal").await.unwrap().unwrap();
+    h.doc_update(
+        "doc.rules.journal",
+        json!({"plan":{
+            "base":base["revision"],"document":document,"event":event,
+            "fingerprint":"","review_checked":true
+        }}),
+        journal.revision,
+    )
+    .await
+    .unwrap();
+    store::apply(h, store::Input::HeadChanged).await.unwrap();
+    let recovered = h.doc_get(RULES).await.unwrap().unwrap();
+    assert_eq!(recovered.value, document);
+
+    ok(&ctx, &set("unrelated", "tasks_in_hand", json!(2))).await;
+    let args = [
+        "rules".into(),
+        "diff".into(),
+        recovered.revision.0.to_string(),
+    ];
+    command::run(h, &args, None).await.unwrap();
+    refuse(
+        &ctx,
+        &set(
+            "another-conflict",
+            "scheduler.lease_refresh_every",
+            json!(31),
+        ),
+    )
+    .await;
+    ok(
+        &ctx,
+        &set("corrected", "scheduler.lease_refresh_every", json!(29)),
+    )
+    .await;
+}

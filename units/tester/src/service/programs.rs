@@ -418,7 +418,14 @@ impl Worker {
         let (send, _) = tokio::sync::watch::channel(Value::Null);
         let prepared = self
             .lane
-            .prepare_pack(h, &run, &build, dir.path().to_owned(), &cancel, send)
+            .prepare_pack(
+                h,
+                &run,
+                (&build, None),
+                dir.path().to_owned(),
+                &cancel,
+                send,
+            )
             .await;
         let lane = self.lane.clone();
         tokio::task::spawn_blocking(move || {

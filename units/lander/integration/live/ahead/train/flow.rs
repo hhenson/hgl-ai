@@ -350,17 +350,30 @@ async fn one_round_refuses_fifteen_train_conflicts_and_gates_ten_members() -> Re
     enable_length(&run, 10)?;
     run.lander.exercise_round("demo").await?;
 
+    let saved = run.fleet.hub("lander").doc_get(KEY).await?.unwrap();
+    let gate = saved.value["train_gate"]["members"].as_array().unwrap();
     let refusals = stated(&run.hub, REFUSED);
     assert_eq!(refusals.len(), 15);
     for (event, (pr, member)) in refusals.iter().zip(conflicts) {
         assert_eq!(event.body["kind"], "CONFLICT");
+        assert_eq!(event.body["request"], format!("land-{pr}"));
         assert_eq!(
             event.body["line"],
             format!("demo#{pr}: conflicts with #{member} in the train CONFLICT")
         );
+        let admission = gate
+            .iter()
+            .find(|m| m["staged"]["pr"] == member)
+            .expect("missing blocking admission");
+        assert_eq!(
+            event.body["blocking_member"],
+            json!({
+                "pr": admission["staged"]["pr"],
+                "head": admission["staged"]["head"],
+                "request": admission["request"],
+            })
+        );
     }
-    let saved = run.fleet.hub("lander").doc_get(KEY).await?.unwrap();
-    let gate = saved.value["train_gate"]["members"].as_array().unwrap();
     assert_eq!(gate.len(), 10);
     for (i, pr) in members.into_iter().enumerate() {
         assert_eq!(gate[i]["staged"]["pr"], pr);
