@@ -177,16 +177,21 @@ impl Lander {
                 && !lane.main_wait.contains_key(&ask.request)
                 && !refused_visits.contains(&ask.pr)
             {
-                let group = ordered[index..]
-                    .iter()
-                    .copied()
-                    .take(width)
-                    .filter(|row| selected(row))
-                    .filter(|(a, _)| {
-                        !lane.main_wait.contains_key(&a.request) && !refused_visits.contains(&a.pr)
-                    })
-                    .map(|(a, _)| (a.pr, a.task()));
-                survey.read(self, lane, s, group).await?;
+                let judged = |rows: &[&(LandAsk, (usize, usize))]| -> Vec<_> {
+                    rows.iter()
+                        .copied()
+                        .filter(|row| selected(row))
+                        .filter(|(a, _)| {
+                            !lane.main_wait.contains_key(&a.request)
+                                && !refused_visits.contains(&a.pr)
+                        })
+                        .map(|(a, _)| (a.pr, a.task()))
+                        .collect()
+                };
+                let line = &ordered[index..];
+                let group = judged(&line[..width.min(line.len())]).into_iter();
+                let line = judged(line).into_iter();
+                survey.read(self, lane, s, group, line).await?;
                 self.same_evt().await?;
             }
             if let Some((main, why)) = lane.main_wait.get(&ask.request) {

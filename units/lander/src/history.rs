@@ -630,12 +630,29 @@ impl RecentLookup {
 
 type Page = BTreeMap<u64, Arc<Message>>;
 
-/// Only the indexed facts requested by one group of concurrent train reads.
+/// The indexed facts that name no number, under one subject. Every change of a
+/// repository needs them all, so they stay in memory. A place has one fact for good.
+struct Unnumbered {
+    /// The index that `facts` was last compared with.
+    root: Option<Ref>,
+    facts: BTreeMap<u64, Arc<Message>>,
+}
+
+/// The storage time of each fact saved without one, by its place in the EVT of
+/// this copy. `None`: EVT no longer has that event, and never will again.
+type Times = Arc<std::sync::Mutex<BTreeMap<u64, Option<Time>>>>;
+
+/// Only the indexed facts requested by the changes that wait in one look.
 /// The tail stays live, and a new index root invalidates the whole selection.
 #[derive(Default)]
 pub(crate) struct Selection {
     root: Option<Ref>,
     subjects: BTreeMap<String, Vec<Arc<Message>>>,
+}
+
+/// Whether a subject is of the facts that name no number.
+fn is_unnumbered(subject: &str) -> bool {
+    subject.ends_with("#*")
 }
 
 fn wanted(repo: &str, issue: u64, pr: u64, issues: &Issues) -> BTreeSet<String> {
@@ -671,6 +688,8 @@ pub struct History {
     page: Vec<Value>,
     /// Earlier pages read lately.
     read: Lately<Arc<Page>>,
+    unnumbered: BTreeMap<String, Unnumbered>,
+    times: Times,
     /// Why and how the head was made anew for this one.
     mended: Option<String>,
 }
@@ -1008,6 +1027,8 @@ impl History {
             page_revision,
             page,
             read: Lately::new(figures.evidence_page_cache),
+            unnumbered: BTreeMap::new(),
+            times: Times::default(),
             mended: None,
         })
     }
@@ -1036,32 +1057,58 @@ impl History {
         Ok(facts)
     }
 
+    /// Add what these changes need to `selected`, and read only what it lacks.
+    /// Under a new index root it begins again.
     pub(crate) async fn select_changes(
         &mut self,
+        selected: &mut Selection,
         repo: &str,
         changes: impl Iterator<Item = (u64, u64, Issues)>,
-    ) -> Result<Selection> {
-        let keys = changes
+    ) -> Result<()> {
+        if selected.root != self.head.root {
+            *selected = Selection::default();
+        }
+        let keys: BTreeSet<_> = changes
             .flat_map(|(pr, issue, issues)| wanted(repo, issue, pr, &issues))
+            .filter(|key| !selected.subjects.contains_key(key))
             .collect();
-        self.select(keys).await
+        let new = self.select(keys).await?;
+        selected.root = new.root;
+        selected.subjects.extend(new.subjects);
+        Ok(())
     }
 
     /// Visit each page once, using resident pages before misses can evict
-    /// them. Only the requested messages survive eviction for this group.
+    /// them. Only the requested messages survive eviction for this selection,
+    /// and those without a number for every later one.
     async fn select(&mut self, keys: BTreeSet<String>) -> Result<Selection> {
         let mut pages = BTreeMap::<String, Vec<(usize, u64)>>::new();
         let mut subjects = Vec::new();
+        let mut compared = Vec::new();
         for key in keys {
+            let kept = self.unnumbered.get(&key);
+            if let Some(kept) = kept.filter(|kept| kept.root == self.head.root) {
+                subjects.push((key, kept.facts.values().cloned().collect()));
+                continue;
+            }
+            let mut facts = Vec::new();
             let start = format!("{FACT}{key}!");
             for (entry, page) in self.index.under(self.head.root.as_ref(), &start).await? {
+                let seq = number(&entry, '!')?;
+                if let Some(m) = kept.and_then(|kept| kept.facts.get(&seq)) {
+                    facts.push(m.clone());
+                    continue;
+                }
                 let page = page.as_str().context("invalid evidence index")?;
                 pages
                     .entry(page.into())
                     .or_default()
-                    .push((subjects.len(), number(&entry, '!')?));
+                    .push((subjects.len(), seq));
             }
-            subjects.push((key, Vec::new()));
+            if is_unnumbered(&key) {
+                compared.push(subjects.len());
+            }
+            subjects.push((key, facts));
         }
         let mut pages: Vec<_> = pages.into_iter().collect();
         pages.sort_by_cached_key(|(id, _)| !self.read.contains(id));
@@ -1073,6 +1120,14 @@ impl History {
                     .with_context(|| format!("lost evidence at EVT {seq}"))?;
                 subjects[index].1.push(m.clone());
             }
+        }
+        for index in compared {
+            let (key, facts) = &subjects[index];
+            let kept = Unnumbered {
+                root: self.head.root.clone(),
+                facts: facts.iter().map(|m| (m.place.seq, m.clone())).collect(),
+            };
+            self.unnumbered.insert(key.clone(), kept);
         }
         Ok(Selection {
             root: self.head.root.clone(),
@@ -1336,6 +1391,7 @@ impl History {
             self.page.clear();
         }
         if !away.is_empty() {
+            self.keep_unnumbered(&away);
             self.recent.retain(|_, (page, _)| !away.contains(page));
             self.lookup = RecentLookup::default();
             for (_, m) in self.recent.values() {
@@ -1349,6 +1405,19 @@ impl History {
         }
         self.index.forget(old).await;
         Ok(is_fact(m))
+    }
+
+    /// Facts that leave the head for the index need no read of their page again.
+    /// The next [Self::select] compares them with the new index.
+    fn keep_unnumbered(&mut self, away: &BTreeSet<String>) {
+        for (key, kept) in &mut self.unnumbered {
+            for seq in self.lookup.subjects.get(key).into_iter().flatten() {
+                let (page, m) = &self.recent[seq];
+                if away.contains(page) {
+                    kept.facts.insert(*seq, Arc::new(m.clone()));
+                }
+            }
+        }
     }
 
     /// Move the first pages that this next head names into its index. A head
@@ -1529,6 +1598,7 @@ impl History {
             events,
             passed,
             through: self.head.through,
+            times: self.times.clone(),
             unproved: self.lost().map(|lost| format!("{lost} is lost")),
         })
     }
@@ -1580,6 +1650,7 @@ pub struct View {
     pub events: Vec<Message>,
     pub passed: Vec<RangeInclusive<u64>>,
     pub through: u64,
+    times: Times,
     /// Why something that is lost can be about the change: nothing lands then.
     pub unproved: Option<String>,
 }
@@ -1587,20 +1658,43 @@ pub struct View {
 impl View {
     /// Old evidence pages omit storage times. Recover them from the original
     /// EVT record where it is still retained, and verify its stream and body.
+    /// Each place is asked for once, whatever the answer: the views of one copy share it.
     pub(crate) async fn restore_visit_times(&mut self, hub: &dyn Hub, made: Time) -> Result<()> {
         let missing = |m: &Message| m.accepted_at().is_none() && crate::evidence::visit_evidence(m);
-        if !self.events.iter().any(missing) {
+        let mut unknown = Vec::new();
+        {
+            let times = self.times.lock().expect("storage times");
+            for m in self.events.iter_mut().filter(|m| missing(m)) {
+                match times.get(&m.place.seq) {
+                    Some(Some(at)) => m.place = m.place.clone().with_accepted_at(*at),
+                    Some(None) => {}
+                    None => unknown.push(m),
+                }
+            }
+        }
+        if unknown.is_empty() {
             return Ok(());
         }
         same_evt(hub, made).await?;
-        for m in self.events.iter_mut().filter(|m| missing(m)) {
-            if let Some(live) = hub.read_at(&m.place).await?
-                && live == *m
-            {
+        let mut answers = Vec::new();
+        let mut read = Ok(());
+        for m in unknown {
+            let live = match hub.read_at(&m.place).await {
+                Ok(live) => live.filter(|live| *live == *m),
+                Err(e) => {
+                    read = Err(e.into());
+                    break;
+                }
+            };
+            answers.push((m.place.seq, live.as_ref().and_then(Message::accepted_at)));
+            if let Some(live) = live {
                 m.place = live.place;
             }
         }
-        same_evt(hub, made).await
+        // Answers count only for the EVT of the copy. Those before an error are kept too.
+        same_evt(hub, made).await?;
+        self.times.lock().expect("storage times").extend(answers);
+        read
     }
 }
 

@@ -12,6 +12,8 @@ use std::{
 type Calls = BTreeMap<String, usize>;
 tokio::task_local! {
     static PUSHED: u64;
+    /// How many facts without a number or a storage time there are, each on its own page.
+    static OLD: u64;
     static CALLS: RefCell<(Calls,Calls)>;
 }
 fn read(key: String) {
@@ -169,6 +171,10 @@ fn git(cmd: &tokio::process::Command, input: Option<&[u8]>, name: &str) -> anyho
                 let pr = pr.parse::<u64>()?;
                 let visit = if head(pr) == id(pr) { "b" } else { "d" };
                 reply["source"] = json!({"pr":pr,"visit":visit.repeat(64),"head":head(pr),"facts":"c".repeat(64)});
+                if OLD.with(|old| *old) > 0 {
+                    // A timed visit needs the storage time of every fact.
+                    reply["source"]["moved"] = json!("2020-01-01T00:00:00Z");
+                }
             }
             code = 1;
             err = format!("hgl-receiver {reply}");
@@ -213,6 +219,7 @@ async fn measure(n: u64, width: usize) -> anyhow::Result<()> {
         Live::open(file.path())?,
     )
     .await?;
+    let old = old_facts(&memory, &lander).await?;
     let repo = lander.repo("demo");
     let mut lane = Lane::new("demo".into());
     lane.mark = Some(id(101));
@@ -300,8 +307,27 @@ async fn measure(n: u64, width: usize) -> anyhow::Result<()> {
         assert_eq!(result, (false, None));
         assert_eq!(lane.told.len(), n as usize);
         let (reads, commands) = CALLS.with(|calls| calls.take());
+        // The first look reads each once for the whole line, and the others none.
+        let most = usize::from(i == 0);
+        for place in &old {
+            let asked = reads.get(&format!("read_at {place:?}"));
+            assert_eq!(asked.copied().unwrap_or_default(), most, "{place:?}");
+        }
+        let pages: Vec<_> = reads.iter().filter(|(k, _)| k.contains(PAGES)).collect();
+        assert!(pages.iter().all(|(_, times)| **times == 1), "{pages:?}");
+        // The head still names the page of the newest.
+        let least = if i == 0 {
+            old.len().saturating_sub(1)
+        } else {
+            0
+        };
+        assert!(
+            pages.len() >= least && (i == 0 || pages.is_empty()),
+            "{pages:?}"
+        );
         eprintln!(
-            "{n} requests, width {width}, pass {i}: hub {} unique {} git {} unique {}",
+            "{} old facts, {n} requests, width {width}, pass {i}: hub {} unique {} git {} unique {}",
+            old.len(),
             reads.values().sum::<usize>(),
             reads.len(),
             commands.values().sum::<usize>(),
@@ -363,7 +389,13 @@ async fn moved_after_survey(lander: &Lander, lane: &mut Lane, ask: &LandAsk) -> 
     PUSHED
         .scope(90, async {
             survey
-                .read(lander, lane, &settings, [(ask.pr, ask.task())].into_iter())
+                .read(
+                    lander,
+                    lane,
+                    &settings,
+                    [(ask.pr, ask.task())].into_iter(),
+                    [(ask.pr, ask.task())].into_iter(),
+                )
                 .await?;
             let failure = (main, crate::standing::fails(1, "path list too large"));
             let (answer, _, judged) = lander
@@ -381,17 +413,61 @@ async fn moved_after_survey(lander: &Lander, lane: &mut Lane, ask: &LandAsk) -> 
         .await
 }
 
+const PAGES: &str = "doc.lander.evidence.page.";
+
+/// Facts from before pages kept the storage time. EVT has lost every other one since.
+async fn old_facts(memory: &MemoryHub, lander: &Lander) -> anyhow::Result<Vec<Place>> {
+    let figures = Figures {
+        page_bytes: 1,
+        evidence_head_pages: 1,
+        ..Figures::default()
+    };
+    let builder = memory.connect("builder");
+    let mut places = Vec::new();
+    for n in 0..OLD.with(|old| *old) {
+        let about = hgl_ai_kit::About {
+            repo: Some("demo".into()),
+            ..Default::default()
+        };
+        let draft = Draft::new("evt.builder.built", json!({"id":format!("old-{n}")})).about(about);
+        let place = builder.publish(draft).await?.place;
+        let mut m = builder.read_at(&place).await?.context("no event")?;
+        m.place = Place::new(hub::EVENTS, place.seq);
+        assert!(lander.history.lock().await.take(&m, &figures).await?);
+        if n % 2 == 0 {
+            memory.remove(&place);
+        }
+        places.push(m.place);
+    }
+    Ok(places)
+}
+
+#[tokio::test(start_paused = true)]
+async fn old_facts_are_read_once_for_the_whole_line() -> anyhow::Result<()> {
+    let count = async {
+        for n in [10, 20, 40] {
+            measure(n, 4).await?;
+        }
+        Ok(())
+    };
+    let count = OLD.scope(60, crate::git::COUNTING.scope(git, count));
+    CALLS.scope(Default::default(), count).await
+}
+
 #[tokio::test(start_paused = true)]
 async fn waiting_train() -> anyhow::Result<()> {
     CALLS
         .scope(
             Default::default(),
-            crate::git::COUNTING.scope(git, async {
-                for n in [10, 20, 40] {
-                    measure(n, 4).await?;
-                }
-                measure(10, 1).await
-            }),
+            OLD.scope(
+                0,
+                crate::git::COUNTING.scope(git, async {
+                    for n in [10, 20, 40] {
+                        measure(n, 4).await?;
+                    }
+                    measure(10, 1).await
+                }),
+            ),
         )
         .await
 }

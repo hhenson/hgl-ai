@@ -2417,7 +2417,10 @@ async fn a_group_shares_archived_pages_but_sees_the_live_tail_and_new_index() ->
         expected.push(m);
     }
     let group = || (1..=40).map(|pr| (pr, 101, Issues::new()));
-    let selected = history.select_changes("demo", group()).await?;
+    let mut selected = Selection::default();
+    history
+        .select_changes(&mut selected, "demo", group())
+        .await?;
     assert_eq!(history.page_reads, 3);
     for pr in 1..=40 {
         let t = Target {
@@ -2430,7 +2433,15 @@ async fn a_group_shares_archived_pages_but_sees_the_live_tail_and_new_index() ->
         assert_eq!(view.events, expected);
     }
     assert_eq!(history.page_reads, 3);
-    let selected = history.select_changes("demo", group()).await?;
+    // Nothing is read again for what it has. A new one reads the pages that the cache lacks.
+    history
+        .select_changes(&mut selected, "demo", group())
+        .await?;
+    assert_eq!(history.page_reads, 3);
+    let mut selected = Selection::default();
+    history
+        .select_changes(&mut selected, "demo", group())
+        .await?;
     assert_eq!(history.page_reads, 5);
     for i in 5..=7 {
         let m = event(&hub, "evt.forge.pr", 1).await;
@@ -2473,5 +2484,92 @@ async fn archived_rows_require_an_object_with_a_valid_envelope_and_body() -> Res
         bad["message"] = value;
         assert!(decode_row(bad).is_err());
     }
+    Ok(())
+}
+
+/// An event of the builder that names no number, as of an older hub without its time.
+async fn unnumbered(hub: &MemoryHub) -> Message {
+    let builder = hub.connect("builder");
+    let about = About {
+        repo: Some("demo".into()),
+        ..Default::default()
+    };
+    let draft = Draft::new("evt.builder.built", json!({})).about(about);
+    let place = builder.publish(draft).await.unwrap().place;
+    let mut m = builder.read_at(&place).await.unwrap().unwrap();
+    m.place = Place::new(hub::EVENTS, place.seq);
+    m
+}
+
+#[tokio::test(start_paused = true)]
+async fn facts_without_a_number_stay_in_memory_and_only_new_ones_are_read() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let figures = Figures {
+        evidence_head_pages: 1,
+        evidence_page_cache: 0,
+        ..page(1)
+    };
+    let mut history = load(&hub).await;
+    let places = async |h: &mut History, pr| seen(h, pr).await.0;
+    for _ in 0..4 {
+        history.take(&unnumbered(&hub).await, &figures).await?;
+    }
+    for pr in 1..=3 {
+        assert_eq!(places(&mut history, pr).await, [1, 2, 3, 4]);
+        assert_eq!(history.page_reads, 3);
+    }
+    // What this lander puts into the index itself is known.
+    for _ in 0..2 {
+        history.take(&unnumbered(&hub).await, &figures).await?;
+    }
+    assert_eq!(places(&mut history, 1).await, [1, 2, 3, 4, 5, 6]);
+    assert_eq!(history.page_reads, 3);
+
+    // Another one puts two away. Only their pages are read after the reload.
+    let mut other = load(&hub).await;
+    for _ in 0..2 {
+        other.take(&unnumbered(&hub).await, &figures).await?;
+    }
+    history.refresh(&figures).await?;
+    assert_eq!(history.page_reads, 0);
+    for pr in 1..=3 {
+        assert_eq!(places(&mut history, pr).await, [1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(history.page_reads, 2);
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_storage_time_read_before_an_error_is_not_asked_for_again() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let mut history = load(&hub).await;
+    let mut first = event(&hub, "evt.forge.pr", 1).await;
+    let at = first.accepted_at();
+    first.place = Place::new(hub::EVENTS, first.place.seq);
+    history.take(&first, &page(BIG)).await?;
+    history.take(&unnumbered(&hub).await, &page(BIG)).await?;
+    let made = history.made();
+    // It sees that EVT is the same one, and the first event alone.
+    hub.rights(&json!({"unit": "reader", "identity": "reader", "access": [
+        {"access": "r", "target": {"kind": "stream-info", "stream": hub::EVENTS}},
+    ]}));
+    hub.reads("reader", &["evt.forge.pr".into()]);
+    let mut view = history.view(target(1), Issues::new()).await?;
+    let refused = view
+        .restore_visit_times(&hub.connect("reader"), made)
+        .await
+        .unwrap_err();
+    assert!(!refused.is::<Remade>());
+    assert!(hub.refused_reads().iter().any(|(who, _)| who == "reader"));
+
+    // EVT loses the first. Its time is known, and the reload keeps it.
+    hub.remove(&first.place);
+    history.refresh(&page(BIG)).await?;
+    let mut view = history.view(target(1), Issues::new()).await?;
+    assert!(view.events.iter().all(|m| m.accepted_at().is_none()));
+    view.restore_visit_times(&hub.connect("lander"), made)
+        .await?;
+    assert_eq!(view.events[0].accepted_at(), at);
+    assert!(view.events[1].accepted_at().is_some());
     Ok(())
 }

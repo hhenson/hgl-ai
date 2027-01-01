@@ -36,12 +36,16 @@ impl Survey {
         Ok(scan)
     }
 
+    /// Ask about `pulls`, each with its task, at the same time. The evidence is
+    /// selected for the whole `line` that is still to be judged, `pulls` among it:
+    /// later groups then read only what the issues that they close add.
     pub(in crate::service) async fn read(
         &mut self,
         lander: &Lander,
         lane: &Lane,
         s: &Settings,
         pulls: impl Iterator<Item = (u64, u64)>,
+        line: impl Iterator<Item = (u64, u64)>,
     ) -> Result<()> {
         let remote = lane.remotes.as_ref().context("no Git remotes")?;
         let full = s.full(&lane.repo);
@@ -56,10 +60,8 @@ impl Survey {
                 .map_err(|e| format!("{e:#}"));
             Ok::<_, anyhow::Error>((pr, doc, answer))
         };
-        let changes: Vec<_> = pulls.collect();
-        let pulls: BTreeSet<_> = changes
-            .iter()
-            .map(|&(pr, _)| pr)
+        let pulls: BTreeSet<_> = pulls
+            .map(|(pr, _)| pr)
             .filter(|pr| !self.answers.contains_key(pr))
             .collect();
         let replies = crate::git::preview(join_all(pulls.into_iter().map(read))).await;
@@ -68,13 +70,17 @@ impl Survey {
             self.risks.insert(pr, doc);
             self.answers.insert(pr, answer);
         }
-        let subjects = changes.into_iter().map(|(pr, issue)| {
-            let (issues, _) = risk::subjects(self.risks[&pr].as_ref(), &full, pr);
-            (pr, issue, issues)
+        let risks = &self.risks;
+        let subjects = line.map(|(pr, issue)| {
+            let issues = risks
+                .get(&pr)
+                .map(|doc| risk::subjects(doc.as_ref(), &full, pr).0);
+            (pr, issue, issues.unwrap_or_default())
         });
         let mut history = lander.history.lock().await;
         history.configure(&s.figures);
-        self.selected = history.select_changes(&lane.repo, subjects).await?;
-        Ok(())
+        history
+            .select_changes(&mut self.selected, &lane.repo, subjects)
+            .await
     }
 }
