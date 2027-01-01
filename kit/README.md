@@ -10,7 +10,7 @@ A package of its own: the root workspace does not see it, and it links no crate 
 | --- | --- |
 | `admission` | Tester and builder queue markers during pool handover. `snapshot_held` also asks whether a legacy PID holds its ledger itself. |
 | `adaptor::forgotten` | Unix forgotten marks. Hold the adaptor lock through recovery, import and tag publication or rollback. |
-| `files` | Unix. Private directories and files opened without following a link, a bounded read, and a directory lock that a fork does not keep. |
+| `files` | Unix. Private directories, and entries of an open directory by one name. No link is followed in the last component; the caller trusts the path before it. Also a bounded read, and a directory lock that a fork does not keep. |
 | `hub` | The trait, the envelope, a message with its place, a revision. |
 | `hub::memory` | The hub with no process and no real time, for the unit tier; rights from `hub.toml`. |
 | `hub::nats`, `hub::cred` | The hub on NATS, as one identity of its NKey seed file; each unit an account of its own. |

@@ -305,6 +305,23 @@ impl<S: System> System for Within<'_, S> {
 
 #[cfg(unix)]
 async fn run_child(cmd: &Cmd) -> io::Result<Output> {
+    run_until(cmd, expiry(cmd.time_limit)).await
+}
+
+/// Ends when a command that starts now is at its limit, and never where it has none.
+#[cfg(unix)]
+async fn expiry(limit: Limit) {
+    match limit {
+        Limit::Usual => tokio::time::sleep(TIME_LIMIT).await,
+        Limit::Own(Some(limit)) => tokio::time::sleep(limit).await,
+        Limit::Own(None) => std::future::pending().await,
+    }
+}
+
+// new-copy: exception: hgl-ai#8214 deletes install's copy.
+/// Run the command until it ends, or stop it once `expired` does.
+#[cfg(unix)]
+async fn run_until(cmd: &Cmd, expired: impl Future<Output = ()>) -> io::Result<Output> {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     let mut child = tokio::process::Command::from(cmd.command())
@@ -334,16 +351,14 @@ async fn run_child(cmd: &Cmd) -> io::Result<Output> {
         let (status, ()) = tokio::try_join!(collect, write)?;
         Ok::<_, io::Error>(status)
     };
-    let limit = match cmd.time_limit {
-        Limit::Usual => Some(TIME_LIMIT),
-        Limit::Own(limit) => limit,
-    };
-    let result = match limit {
-        Some(limit) => tokio::time::timeout(limit, run).await,
-        None => Ok(run.await),
+    // `None`: it did not end in time.
+    let result = tokio::select! {
+        biased;
+        result = run => Some(result),
+        () = expired => None,
     };
     match result {
-        Ok(Ok(status)) => Ok(Output {
+        Some(Ok(status)) => Ok(Output {
             code: status.code(),
             stdout_invalid: std::str::from_utf8(&bytes).is_err(),
             stdout: String::from_utf8_lossy(&bytes).into_owned(),
@@ -361,12 +376,13 @@ async fn run_child(cmd: &Cmd) -> io::Result<Output> {
                 child.wait().await?;
             }
             match other {
-                Ok(Err(e)) => Err(e),
+                Some(Err(e)) => Err(e),
                 _ => Ok(Output::expired()),
             }
         }
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -392,6 +408,30 @@ mod tests {
         assert_eq!(cmd.time_limit(None).time_limit, Limit::Own(None));
     }
 
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_command_is_at_its_limit_then_and_not_before() {
+        use futures::FutureExt as _;
+        const TICK: Duration = Duration::from_millis(1);
+
+        for (limit, after) in [
+            (Limit::Usual, TIME_LIMIT),
+            (Limit::Own(Some(7 * TICK)), 7 * TICK),
+        ] {
+            let mut end = Box::pin(expiry(limit));
+            assert_eq!((&mut end).now_or_never(), None);
+            tokio::time::advance(after - TICK).await;
+            assert_eq!((&mut end).now_or_never(), None, "{limit:?}");
+            tokio::time::advance(TICK).await;
+            assert_eq!((&mut end).now_or_never(), Some(()), "{limit:?}");
+        }
+        let mut end = Box::pin(expiry(Limit::Own(None)));
+        assert_eq!((&mut end).now_or_never(), None);
+        tokio::time::advance(1000 * TIME_LIMIT).await;
+        assert_eq!((&mut end).now_or_never(), None);
+    }
+
+    // new-copy: exception: hgl-ai#8214 deletes install's copy.
     #[test]
     fn a_set_limit_takes_the_place_of_the_usual_one_and_an_expiry_names_it() {
         struct Slow;
@@ -426,36 +466,33 @@ mod integration {
     use super::*;
     use crate::testing::hub_process::OwnedDir;
 
-    #[test]
-    fn a_command_at_its_limit_can_end_what_it_started() {
+    /// A command that is at work says so. That, and no clock, is its limit here.
+    #[tokio::test]
+    async fn a_command_at_its_limit_can_end_what_it_started() {
+        use tokio::{io::AsyncReadExt as _, net::unix::pipe};
+
         let dir = OwnedDir::new("limit").unwrap();
-        let told = dir.path().join("told");
+        let (told, ready) = (dir.path().join("told"), dir.path().join("ready"));
+        let name = std::ffi::CString::new(ready.to_str().unwrap()).unwrap();
+        // SAFETY: mkfifo reads one live NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let mut event = pipe::OpenOptions::new().open_receiver(&ready).unwrap();
+        // A writer of the test's own: without one the pipe could be at its end at once.
+        let _writer = pipe::OpenOptions::new().open_sender(&ready).unwrap();
         // As `runuser` does: it passes the signal on, and ends after its child.
-        // test-sleeps: exception: moved with its test from install. The child ends at the signal.
-        let script = r#"trap 'kill $!; wait $!; echo "$?" >"$1"; exit' TERM; sleep 600 & wait"#;
+        let script = r#"trap 'kill $!; wait $!; echo "$?" >"$1"; exit' TERM
+            tail -f /dev/null & echo >"$2"; wait"#;
         let cmd = Cmd::new("sh")
             .args(["-c", script, "sh"])
-            .arg(told.to_str().unwrap())
-            .time_limit(Some(Duration::from_secs(2)));
-        assert!(RealSystem.run(&cmd).unwrap().timed_out);
+            .args([&told, &ready].map(|path| path.to_str().unwrap()));
+        let at_work = async {
+            event.read_u8().await.unwrap();
+        };
+        assert_eq!(run_until(&cmd, at_work).await.unwrap(), Output::expired());
         assert_eq!(std::fs::read_to_string(told).unwrap(), "143\n");
     }
 
-    #[test]
-    fn exec_input_stops_a_command_at_its_own_time_limit() {
-        let dir = OwnedDir::new("limit").unwrap();
-        let input = dir.path().join("input");
-        let name = std::ffi::CString::new(input.to_str().unwrap()).unwrap();
-        // SAFETY: mkfifo reads one live NUL-terminated path.
-        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
-        // It waits for a writer that never comes, so only the limit ends it.
-        let wait = Cmd::new("cat").arg(input.display().to_string());
-        let o = RealSystem.run(&wait.time_limit(Some(Duration::ZERO)));
-        assert_eq!(o.unwrap(), Output::expired());
-        let o = RealSystem.run(&Cmd::new("cat").time_limit(None)).unwrap();
-        assert!(o.ok() && !o.timed_out);
-    }
-
+    // new-copy: exception: hgl-ai#8214 deletes install's copy.
     #[test]
     fn exec_input() {
         let child = Cmd::new("sh").args(["-c", "printf ab; exec 1>&-; exit 7"]);
@@ -463,6 +500,8 @@ mod integration {
         assert!(RealSystem.run(&child.bounded_output(1)).is_err());
         let cat = Cmd::new("cat");
         assert_eq!(RealSystem.run(&cat).unwrap().stdout, "");
+        let o = RealSystem.run(&cat.clone().time_limit(None)).unwrap();
+        assert!(o.ok() && !o.timed_out);
         let o = RealSystem.run(&cat.clone().secret("s3cret\n")).unwrap();
         assert_eq!((o.code, o.stdout.as_str()), (Some(0), "s3cret\n"));
         let c = cat.clone().secret("s3cret");

@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use crate::command::{self, Arg};
 use crate::testing::player::Contracts;
 
-/// A run of the stand-in is one [`Cmd`], kept as [`CommandPlayer::runs`] gives it.
+/// The command line with which the launcher starts the test program, and its quoting.
 pub use crate::sys::{Cmd, shell_quote};
 
 const DIR_ENV: &str = "HGL_AI_KIT_PLAY";

@@ -15,8 +15,9 @@ fn other(s: &str) -> Error {
     anyhow::anyhow!("{s}")
 }
 
-/// Open the directory `path`, which has to be this login's with mode 0700. `create` makes it
-/// where it is not there, but not its parents.
+/// Open the directory `path`, which has to be this login's with mode 0700 and no link.
+/// `create` makes it where it is not there, but not its parents. Links among its parents are
+/// followed, so the caller has to trust the path that leads to it.
 pub fn directory(path: &Path, create: bool) -> Result<File> {
     // new-copy: exception: hgl-ai#8214 deletes install's copy.
     if create {
@@ -43,8 +44,18 @@ pub fn directory(path: &Path, create: bool) -> Result<File> {
     Ok(dir)
 }
 
+/// The name of an entry: one component, neither `.` nor `..`, so that it leads nowhere else.
+fn entry(name: &OsStr) -> io::Result<CString> {
+    let bytes = name.as_bytes();
+    if matches!(bytes, b"" | b"." | b"..") || bytes.contains(&b'/') {
+        let why = "expected the name of one directory entry";
+        return Err(io::Error::new(ErrorKind::InvalidInput, why));
+    }
+    Ok(CString::new(bytes)?)
+}
+
 fn open_with(parent: &File, name: &OsStr, flags: libc::c_int) -> io::Result<File> {
-    let name = CString::new(name.as_bytes())?;
+    let name = entry(name)?;
     let flags = flags | libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
     // SAFETY: the name is terminated and parent remains open. Nothing is created, so no mode.
     let fd = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) };
@@ -56,7 +67,8 @@ fn open_with(parent: &File, name: &OsStr, flags: libc::c_int) -> io::Result<File
 }
 
 /// Open the entry `name` of `parent` to read it: never through a link, and without a wait
-/// where it is a pipe. The caller checks what it is and whose.
+/// where it is a pipe. A path in place of a name is refused. The caller checks what it is
+/// and whose.
 pub fn open_at(parent: &File, name: &OsStr) -> io::Result<File> {
     open_with(parent, name, libc::O_NONBLOCK)
 }
@@ -91,7 +103,7 @@ pub fn read_private(file: File, limit: u64) -> Result<Vec<u8>> {
 pub fn child_dir(parent: &File, name: &str, create: bool) -> Result<File> {
     if create {
         let failed = || other("cannot create stack CLI directory");
-        let name = CString::new(name).map_err(|_| failed())?;
+        let name = entry(name.as_ref()).map_err(|_| failed())?;
         // SAFETY: the name is terminated and parent remains open.
         let made = unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o700) };
         if made < 0 && io::Error::last_os_error().kind() != ErrorKind::AlreadyExists {
@@ -181,12 +193,39 @@ mod tests {
         }
         symlink(&path, root.path().join("link")).unwrap();
         fs::write(root.path().join("file"), "x").unwrap();
-        mode(&path, 0o750);
-        for name in ["new", "link", "file"] {
+        for name in ["link", "file"] {
             assert!(directory(&root.path().join(name), true).is_err(), "{name}");
             assert!(child_dir(&parent, name, true).is_err(), "{name}");
         }
-        assert!(child_dir(&parent, "a\0b", true).is_err());
+        // What the link leads to is good until here.
+        child_dir(&parent, "new", false).unwrap();
+        mode(&path, 0o750);
+        assert!(directory(&path, true).is_err());
+        assert!(child_dir(&parent, "new", true).is_err());
+    }
+
+    #[test]
+    fn an_entry_is_one_name_and_no_path() {
+        let (root, parent) = private();
+        let sub = child_dir(&parent, "sub", true).unwrap();
+        for path in [root.path().join("file"), root.path().join("sub/file")] {
+            fs::write(&path, "x").unwrap();
+            mode(&path, 0o600);
+        }
+        let whole = root.path().join("file");
+        for name in ["../file", "./file", "file/", whole.to_str().unwrap()] {
+            let e = open_at(&sub, name.as_ref()).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::InvalidInput, "{name}");
+            assert!(read_at(&sub, name, 9).is_err(), "{name}");
+        }
+        assert!(read_at(&parent, "sub/file", 9).is_err());
+        assert_eq!(read_at(&sub, "file", 9).unwrap(), b"x");
+        for name in ["", ".", "..", "../new", "a/../new", "new/", "a\0b"] {
+            assert!(open_at(&sub, name.as_ref()).is_err(), "{name:?}");
+            assert!(child_dir(&sub, name, false).is_err(), "{name:?}");
+            assert!(child_dir(&sub, name, true).is_err(), "{name:?}");
+        }
+        assert!(!root.path().join("new").exists() && !root.path().join("sub/new").exists());
     }
 
     #[test]
