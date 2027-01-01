@@ -179,6 +179,15 @@ impl Fixture for Nats {
         Place::new(&ack.stream, ack.sequence)
     }
 
+    async fn inject_reply(&self, subject: &str, binding: &str, reply: &Message) {
+        let publish = async_nats::jetstream::context::Publish::build()
+            .message_id(&reply.env.id)
+            .header("Hgl-Request", binding)
+            .payload(reply.encode().into());
+        let sent = self.hub.admin().send_publish(subject.to_owned(), publish);
+        sent.await.unwrap().await.unwrap();
+    }
+
     async fn remove(&self, place: &Place) {
         let stream = self.hub.admin().get_stream(&place.stream).await.unwrap();
         assert!(stream.delete_message(place.seq).await.unwrap());

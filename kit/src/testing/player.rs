@@ -711,7 +711,7 @@ impl Player {
 
     pub fn connect(&self, identity: &str) -> Arc<dyn Hub> {
         let client = self.hub.connect(identity);
-        if client.host().is_none_or(|host| host == PLAYED_HOST) {
+        if client.host() == Some(PLAYED_HOST) {
             Arc::new(client.playing())
         } else {
             Arc::new(client)

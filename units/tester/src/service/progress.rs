@@ -55,11 +55,23 @@ pub(super) async fn fetching(
 
 /// One statement of progress until it is sent. The rest of its event is the
 /// run's own and is added then, so a hub that is slow holds back no copies.
+#[derive(Clone, PartialEq)]
 pub(super) struct Change {
     pub passed: u64,
     pub failed: u64,
     pub left: u64,
     pub suite: Option<String>,
+}
+
+impl Change {
+    fn of(summary: &Summary, left: u64, suite: Option<String>) -> Self {
+        Self {
+            passed: summary.tests.passed,
+            failed: summary.tests.failed,
+            left,
+            suite,
+        }
+    }
 }
 
 /// Keep every boundary in order, with room for one trailing ordinary update.
@@ -80,6 +92,7 @@ struct Snapshots {
     send: watch::Sender<Changes>,
     running: BTreeSet<String>,
     previous_left: Option<u64>,
+    last: Option<Change>,
     times: u64,
 }
 
@@ -89,6 +102,7 @@ impl Snapshots {
             send,
             running: BTreeSet::new(),
             previous_left: None,
+            last: None,
             times: u64::from(times),
         }
     }
@@ -128,28 +142,30 @@ impl Snapshots {
             suites.push(running.first().cloned());
         }
         for suite in suites {
-            self.push(summary, left, suite, immediate);
+            self.push(Change::of(summary, left, suite), immediate);
         }
         self.previous_left = Some(left);
         self.running = running;
         started
     }
 
-    fn finish(&self, summary: &Summary) {
-        self.push(summary, 0, None, true);
+    /// State the final counts, unless the last statement already has them.
+    fn finish(&mut self, summary: &Summary) {
+        let change = Change::of(summary, 0, None);
+        if self.last.as_ref() != Some(&change) {
+            self.push(change, true);
+            return;
+        }
+        // One that still waits for the rate limit goes out now.
+        self.send.send_if_modified(|queue| {
+            let back = queue.get_mut().unwrap().back_mut();
+            back.is_some_and(|(_, immediate)| !std::mem::replace(immediate, true))
+        });
     }
 
-    fn push(&self, summary: &Summary, left: u64, suite: Option<String>, immediate: bool) {
-        enqueue(
-            &self.send,
-            Change {
-                passed: summary.tests.passed,
-                failed: summary.tests.failed,
-                left,
-                suite,
-            },
-            immediate,
-        );
+    fn push(&mut self, change: Change, immediate: bool) {
+        self.last = Some(change.clone());
+        enqueue(&self.send, change, immediate);
     }
 }
 
@@ -315,6 +331,41 @@ mod cadence {
         );
         assert_eq!(Instant::now(), now);
     }
+
+    #[test]
+    fn final_counts_are_stated_once() {
+        // With `pending`, an ordinary update with the final counts still waits.
+        for pending in [false, true] {
+            let (send, queued) = watch::channel(Changes::default());
+            let mut snapshots = Snapshots::new(send, 1);
+            let mut summary: Summary = serde_json::from_value(json!({
+                "v":1, "id":"20261218-000000-001102", "repo":"demo", "host":"lab1",
+                "platform":"linux", "executor":"local", "status":"running",
+                "started_at":"20261218T000000Z", "log_dir":"logs", "total_steps":1,
+                "steps":[{"name":"only", "status":"running"}]
+            }))
+            .unwrap();
+            snapshots.update(&summary);
+            summary.steps[0].status = StepStatus::Pass;
+            summary.tests.passed = 1;
+            snapshots.update(&summary);
+            if pending {
+                summary.tests.passed = 2;
+                snapshots.update(&summary);
+            }
+            let stated = || {
+                let state = queued.borrow();
+                let queue = state.lock().unwrap();
+                let row = |(c, immediate): &(Change, bool)| (c.passed, c.left, *immediate);
+                queue.iter().map(row).collect::<Vec<_>>()
+            };
+            let mut expected = stated();
+            assert_eq!(expected.last(), Some(&(summary.tests.passed, 0, !pending)));
+            snapshots.finish(&summary);
+            expected.last_mut().unwrap().2 = true;
+            assert_eq!(stated(), expected);
+        }
+    }
 }
 
 /// The rows of a run that goes on, as its record states them.
@@ -433,6 +484,15 @@ async fn keep_rows(
 
 /// The passes that this host has of the tests of `r`, by whichever recipe.
 pub(super) fn passes<'a>(r: &Value, runs: impl Iterator<Item = &'a Value>) -> Vec<&'a Value> {
+    comparable_passes(r, runs, true)
+}
+
+/// Candidates whose packed selection can establish that the same steps ran.
+pub(super) fn comparable_passes<'a>(
+    r: &Value,
+    runs: impl Iterator<Item = &'a Value>,
+    same_plan: bool,
+) -> Vec<&'a Value> {
     // What runs. A record that cannot tell is like no other.
     let scope = |v: &Value| {
         let named = plan::selectors(v).ok()?.map(BTreeSet::from_iter);
@@ -440,7 +500,7 @@ pub(super) fn passes<'a>(r: &Value, runs: impl Iterator<Item = &'a Value>) -> Ve
             Value::Null => json!("full"),
             trigger => trigger.clone(),
         };
-        let left_out = v["test_plan"].clone();
+        let left_out = same_plan.then(|| v["test_plan"].clone());
         Some((named, plan::times(&v["times"]).ok()?, trigger, left_out))
     };
     let Some(own) = scope(r) else {
@@ -451,6 +511,7 @@ pub(super) fn passes<'a>(r: &Value, runs: impl Iterator<Item = &'a Value>) -> Ve
         v["status"] == "pass"
             && v["reused"].is_null()
             && v["replaced"].is_null()
+            && v["retry_steps"] == r["retry_steps"]
             && same.iter().all(|k| v[k] == r[k])
             // A role's own tests can have one name and differ in each build.
             && (r["purpose"] != "custom" || v["build"] == r["build"])
@@ -654,6 +715,10 @@ fn the_usual_length_is_the_median_of_the_passes_of_the_same_tests() {
     };
     let of = |r: &Value, runs: &[Value]| usual_ms(r, Some(7), runs.iter());
     assert_eq!(of(&run, &[]), None);
+    let partial = pass(12, &|v| v["retry_steps"] = json!(["last"]));
+    assert_eq!(of(&run, std::slice::from_ref(&partial)), None);
+    assert_eq!(of(&partial, std::slice::from_ref(&run)), None);
+    assert_eq!(of(&partial, std::slice::from_ref(&partial)), Some(12));
     // The purpose and the build do not change what a whole recipe runs.
     let mut runs = vec![
         pass(900, &|_| {}),

@@ -36,6 +36,18 @@ use std::{
     sync::Arc,
 };
 
+/// Read-only inputs for admission. A push always goes through Gate::check
+/// with its own fresh proof and owner collection.
+#[derive(Default)]
+pub(crate) struct Survey {
+    pub selected: crate::history::Selection,
+    pub refs: BTreeMap<String, String>,
+    pub risks: BTreeMap<u64, Option<hgl_ai_kit::hub::Doc>>,
+    pub answers: BTreeMap<u64, Result<crate::attempt::Answer, String>>,
+    owners: Owners,
+    policy: tokio::sync::OnceCell<Result<PolicyDoc, String>>,
+}
+
 /// By target and platform.
 pub type Works = BTreeMap<(String, String), Work>;
 
@@ -503,6 +515,7 @@ impl Gate<'_> {
                 }),
                 train.map(|(_, work)| work),
                 Some(proof),
+                None,
                 owners,
                 current_evt,
             )
@@ -516,6 +529,7 @@ impl Gate<'_> {
 
     /// The land check: the judge of [Self::check], which dispatches nothing.
     /// Without a mark, the forge does not accept a landing yet.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn standing(
         &self,
         hub: &dyn Hub,
@@ -524,6 +538,7 @@ impl Gate<'_> {
         staged: &Staged,
         mark: Option<&str>,
         stage: Stage<'_>,
+        survey: Option<&Survey>,
     ) -> Standing {
         let through = crate::tier::covered(self.events, self.passed);
         self.weigh(
@@ -535,7 +550,8 @@ impl Gate<'_> {
             stage,
             None,
             None,
-            &Owners::default(),
+            survey,
+            survey.map_or(&Owners::default(), |s| &s.owners),
             async || through.context("no EVT history"),
         )
         .await
@@ -556,6 +572,7 @@ impl Gate<'_> {
         stage: Stage<'_>,
         train: Option<&super::TrainWork>,
         proof: Option<&risk::Proof>,
+        survey: Option<&Survey>,
         owners: &Owners,
         current_evt: impl AsyncFnOnce() -> Result<u64>,
     ) -> (Standing, Option<(Decision, Checked<'a>)>) {
@@ -601,13 +618,29 @@ impl Gate<'_> {
             issues: self.issues,
             seen: &seen,
         };
-        let risk = risk::labels(hub, target, self.full_repo, &read, proof).await;
+        let risk = match survey {
+            Some(s) => risk::from_doc(
+                s.risks[&ask.pr].as_ref(),
+                target,
+                self.full_repo,
+                &read,
+                None,
+            ),
+            None => risk::labels(hub, target, self.full_repo, &read, proof).await,
+        };
         let risk = st.take(1, risk);
         st.risk_complete = risk.as_ref().is_some_and(|(at, _)| at.complete());
         let holds = (self.hold_labels)();
 
         let names = risk.as_ref().map(|(_, labels)| &labels.issue.current[..]);
-        let policy = PolicyDoc::read(hub, &self.limits).await;
+        let policy = match survey {
+            Some(s) => s
+                .policy
+                .get_or_init(|| PolicyDoc::read(hub, &self.limits))
+                .await
+                .clone(),
+            None => PolicyDoc::read(hub, &self.limits).await,
+        };
         let above_predecessor = matches!(stage, Stage::Member { base, .. } if target.main != base);
         let policy = if above_predecessor {
             policy.map(PolicyDoc::above_predecessor)
@@ -648,7 +681,7 @@ impl Gate<'_> {
                 read.as_ref()
                     .ok()
                     .and_then(Option::as_ref)
-                    .map(|r| (r, present.after)),
+                    .map(|r| (r, present)),
             )
             .await;
         let facts = match facts {
@@ -874,6 +907,12 @@ impl Gate<'_> {
                 .as_ref()
                 .is_some_and(|(tier, _)| tier.bar == Some(crate::tier::Bar::Architect));
         let merge = async {
+            if let (Some(s), Stage::Member { merge, .. }) = (survey, stage) {
+                ensure!(merge == staged.merge, "staged merge changed");
+                return crate::tier::check_target_refs(target, mark, stage, |name| {
+                    Ok(s.refs.get(name).cloned())
+                });
+            }
             ensure!(
                 remote.verify_target(target, mark, stage).await? == staged.merge,
                 "staged merge changed"
@@ -950,7 +989,7 @@ impl Gate<'_> {
         file: &Value,
         policy: Result<&PolicyDoc, &str>,
         stage: Stage<'_>,
-        read: Option<(&contract_read::Read, u64)>,
+        read: Option<(&contract_read::Read, contract_read::Present)>,
     ) -> Result<Checked<'a>> {
         let broken = |at: String| anyhow::Error::new(Broken(at));
         ensure!(
@@ -1063,8 +1102,9 @@ impl Gate<'_> {
         // The exact reviews can only settle the rule if the last stage
         // was asked for after the designer's read.
         let mark_early = |facts: &mut Checked<'_>| {
-            if let Some((read, after)) = read {
-                facts.early = contract_read::early(target, originals, after, read, &facts.receipts);
+            if let Some((read, present)) = read {
+                facts.early =
+                    contract_read::early(target, originals, present, read, &facts.receipts);
             }
         };
         mark_early(&mut facts);

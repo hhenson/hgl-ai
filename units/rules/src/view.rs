@@ -11,7 +11,7 @@ use serde_json::Value;
 use std::collections::BTreeSet;
 
 /// Longest compact JSON preview of one value in human-readable diff lines.
-const MAX_PREVIEW_BYTES: usize = 200;
+pub(crate) const MAX_PREVIEW_BYTES: usize = 200;
 
 /// Most keys that one line of the log names. A revert can change every section.
 const MAX_LOG_KEYS: usize = 8;
@@ -24,20 +24,20 @@ fn esc_seat(seat: &Seat) -> String {
     redact::escape(seat.as_str())
 }
 
-fn scalar_text(v: &Value) -> String {
+fn scalar_text(v: &Value, preview: usize) -> String {
     match v.as_str() {
         Some(s) => redact::escape(s),
-        None => compact_preview(v, MAX_PREVIEW_BYTES),
+        None => compact_preview(v, preview),
     }
 }
 
 /// Format `schedules` as concise human-readable lines.
-pub fn schedules_lines(schedules: &Value) -> String {
+pub fn schedules_lines(schedules: &Value, preview: usize) -> String {
     let lines: Vec<_> = map(schedules)
         .map(|(name, row)| {
             let name = redact::escape(name);
             let spec = &row["spec"];
-            let cadence = schedule_cadence(&spec["schedule"]);
+            let cadence = schedule_cadence(&spec["schedule"], preview);
             let mut parts = vec![cadence];
             if let Some(na) = spec["not_after"].as_i64() {
                 parts.push(format!("not_after={na}s"));
@@ -63,7 +63,7 @@ fn str_field<'a>(m: &'a serde_json::Map<String, Value>, k: &str) -> &'a str {
     m.get(k).and_then(Value::as_str).unwrap_or_default()
 }
 
-fn schedule_cadence(schedule: &Value) -> String {
+fn schedule_cadence(schedule: &Value, preview: usize) -> String {
     if let Some(every) = schedule.get("every").and_then(Value::as_object) {
         let period = every.get("period").and_then(Value::as_i64).unwrap_or(0);
         let offset = every.get("offset").and_then(Value::as_i64).unwrap_or(0);
@@ -93,7 +93,7 @@ fn schedule_cadence(schedule: &Value) -> String {
             format!("window {tz} ({spans} {span_word})")
         };
     }
-    compact_preview(schedule, MAX_PREVIEW_BYTES)
+    compact_preview(schedule, preview)
 }
 
 /// Format `screen_rules` as concise human-readable lines.
@@ -172,9 +172,9 @@ pub fn repos_lines(repos: &Value) -> String {
 }
 
 /// Format `stall_limits` sorted by key.
-pub fn limits_lines(limits: &Value) -> String {
+pub fn limits_lines(limits: &Value, preview: usize) -> String {
     let lines: Vec<_> = map(limits)
-        .map(|(name, value)| format!("{}: {}", redact::escape(name), scalar_text(value)))
+        .map(|(name, value)| format!("{}: {}", redact::escape(name), scalar_text(value, preview)))
         .collect();
     if lines.is_empty() {
         return "no stall limits".into();
@@ -183,7 +183,7 @@ pub fn limits_lines(limits: &Value) -> String {
 }
 
 /// Format `deputy` as concise human-readable lines.
-pub fn deputy_lines(deputy: &Value) -> String {
+pub fn deputy_lines(deputy: &Value, preview: usize) -> String {
     if !deputy.is_object() {
         return "no deputy".into();
     }
@@ -206,14 +206,14 @@ pub fn deputy_lines(deputy: &Value) -> String {
         lines.push(line);
     }
     let limits: Vec<_> = map(&deputy["limits"])
-        .map(|(act, count)| format!("{}={}", redact::escape(act), scalar_text(count)))
+        .map(|(act, count)| format!("{}={}", redact::escape(act), scalar_text(count, preview)))
         .collect();
     if !limits.is_empty() {
         lines.push(format!("  limits: {}", limits.join(", ")));
     }
     if deputy["decisions_issue"].is_object() {
         let repo = esc_text(&deputy["decisions_issue"]["repo"]);
-        let issue = scalar_text(&deputy["decisions_issue"]["issue"]);
+        let issue = scalar_text(&deputy["decisions_issue"]["issue"], preview);
         lines.push(format!("  decisions_issue: {repo}#{issue}"));
     }
     lines.join("\n")
@@ -221,21 +221,25 @@ pub fn deputy_lines(deputy: &Value) -> String {
 
 /// Format `dispatch_hold` holds, distinguishing restart holds (which include the controller and
 /// deputy) from ordinary host/fleet holds (which exempt both).
-pub fn holds_lines(document: &Value) -> Result<String> {
+pub fn holds_lines(document: &Value, preview: usize) -> Result<String> {
     let hs = edit::holds(document)?;
     if hs.holds.is_empty() {
         return Ok("no dispatch hold".into());
     }
-    let lines: Vec<_> = hs.holds.iter().map(describe_hold).collect();
+    let lines: Vec<_> = hs
+        .holds
+        .iter()
+        .map(|hold| describe_hold(hold, preview))
+        .collect();
     Ok(lines.join("\n"))
 }
 
-fn describe_hold(hold: &Hold) -> String {
+fn describe_hold(hold: &Hold, preview: usize) -> String {
     let restart = hold.restart == Some(true);
     let mut s = format!("#{}", hold.id);
     if !restart && let Some(covers) = &hold.covers {
         s.push(' ');
-        s.push_str(&compact_preview(covers, MAX_PREVIEW_BYTES));
+        s.push_str(&compact_preview(covers, preview));
     } else {
         let host = hold.host.as_deref().map(redact::escape);
         let scope = match (host.as_deref(), hold.seats.is_empty(), restart) {
@@ -272,7 +276,7 @@ fn describe_hold(hold: &Hold) -> String {
 }
 
 /// Format change events in the given order, one line per revision.
-pub fn log_lines(events: &[Value], filtered: bool) -> String {
+pub fn log_lines(events: &[Value], filtered: bool, document: &Value) -> String {
     if events.is_empty() {
         return if filtered {
             "no matching rules changes".into()
@@ -280,24 +284,29 @@ pub fn log_lines(events: &[Value], filtered: bool) -> String {
             "no rules changes".into()
         };
     }
-    let lines: Vec<_> = events.iter().map(log_line).collect();
+    let max_keys = crate::operating::count(document, "max_log_keys", MAX_LOG_KEYS);
+    let preview = preview_bytes(document);
+    let lines: Vec<_> = events
+        .iter()
+        .map(|event| log_line(event, max_keys, preview))
+        .collect();
     lines.join("\n")
 }
 
-fn log_line(event: &Value) -> String {
-    let revision = scalar_text(&event["revision"]);
+fn log_line(event: &Value, max_keys: usize, preview: usize) -> String {
+    let revision = scalar_text(&event["revision"], MAX_PREVIEW_BYTES);
     let stamp = esc_text(&event["stamp"]);
     // The contract permits older events without by.
     let by = redact::single_line(event["by"].as_str().unwrap_or("-"), MAX_BY);
     let count = rows(&event["keys"]).count();
     let mut keys: Vec<_> = rows(&event["keys"])
-        .take(MAX_LOG_KEYS)
-        .map(|k| redact::single_line(text(k), MAX_PREVIEW_BYTES))
+        .take(max_keys)
+        .map(|k| redact::single_line(text(k), preview))
         .collect();
-    if count > MAX_LOG_KEYS {
-        keys.push(format!("+{} more", count - MAX_LOG_KEYS));
+    if count > max_keys {
+        keys.push(format!("+{} more", count - max_keys));
     }
-    let reason = redact::single_line(text(&event["reason"]), MAX_PREVIEW_BYTES);
+    let reason = redact::single_line(text(&event["reason"]), preview);
     let keys = keys.join(", ");
     format!("r{revision} {stamp} by {by} [{keys}]: {reason}")
 }
@@ -426,7 +435,7 @@ impl Diff {
     }
 
     /// Format the diff as concise human-readable lines.
-    pub fn render(&self) -> String {
+    pub fn render(&self, preview_bytes: usize) -> String {
         if self.added.is_empty() && self.removed.is_empty() && self.changed.is_empty() {
             return format!(
                 "no differences between revision {} and revision {}",
@@ -436,22 +445,26 @@ impl Diff {
         let mut lines = vec![format!("revision {} -> {}", self.from, self.to)];
         for entry in &self.added {
             let key = render_key(&entry.path);
-            let preview = compact_preview(&entry.value, MAX_PREVIEW_BYTES);
+            let preview = compact_preview(&entry.value, preview_bytes);
             lines.push(format!("+ {key}: {preview}"));
         }
         for entry in &self.removed {
             let key = render_key(&entry.path);
-            let preview = compact_preview(&entry.value, MAX_PREVIEW_BYTES);
+            let preview = compact_preview(&entry.value, preview_bytes);
             lines.push(format!("- {key}: {preview}"));
         }
         for change in &self.changed {
             let key = render_key(&change.path);
-            let from = compact_preview(&change.from, MAX_PREVIEW_BYTES);
-            let to = compact_preview(&change.to, MAX_PREVIEW_BYTES);
+            let from = compact_preview(&change.from, preview_bytes);
+            let to = compact_preview(&change.to, preview_bytes);
             lines.push(format!("~ {key}: {from} -> {to}"));
         }
         lines.join("\n")
     }
+}
+
+pub(crate) fn preview_bytes(doc: &Value) -> usize {
+    crate::operating::count(doc, "max_preview_bytes", MAX_PREVIEW_BYTES).min(MAX_PREVIEW_BYTES)
 }
 
 fn compact_preview(value: &Value, max_bytes: usize) -> String {
@@ -556,7 +569,7 @@ mod tests {
                 },
             ]
         );
-        let rendered = diff.render();
+        let rendered = diff.render(MAX_PREVIEW_BYTES);
         for leak in [
             "oldsecret",
             "newsecret",
@@ -592,7 +605,11 @@ mod tests {
                 value: json!({"[redacted]": {"text": "keep", "roles": ["all"]}}),
             }]
         );
-        assert!(!added_whole.render().contains("github_pat_"));
+        assert!(
+            !added_whole
+                .render(MAX_PREVIEW_BYTES)
+                .contains("github_pat_")
+        );
     }
 
     #[test]
@@ -625,7 +642,7 @@ mod tests {
                 },
             ]
         );
-        let rendered = added.render();
+        let rendered = added.render(MAX_PREVIEW_BYTES);
         assert!(rendered.contains("+ ways.[redacted]: "), "{rendered}");
         assert!(rendered.contains("+ ways.[redacted]#2: "), "{rendered}");
         assert!(!rendered.contains("alpha"), "{rendered}");
@@ -696,7 +713,7 @@ mod tests {
                 value: json!({"text": "dotted", "roles": ["all"]}),
             }]
         );
-        let rendered = diff.render();
+        let rendered = diff.render(MAX_PREVIEW_BYTES);
         assert!(rendered.contains(r"- ways.a\.text: "), "{rendered}");
         assert!(
             rendered.contains("~ ways.a.text: \"old\" -> \"new\""),
@@ -731,7 +748,7 @@ mod tests {
             "default": "quick",
             "limits": {"task\x1b[2J": 1}
         });
-        let rendered = deputy_lines(&deputy);
+        let rendered = deputy_lines(&deputy, MAX_PREVIEW_BYTES);
         assert!(!rendered.contains('\x1b'), "{rendered:?}");
         assert!(rendered.contains(r"bad\u{1b}[2J"), "{rendered}");
         assert!(rendered.contains(r"task\u{1b}[2J=1"), "{rendered}");
@@ -742,7 +759,7 @@ mod tests {
             2,
             &json!({"deputy": {"models": {"bad\x1b[2J": "csi \u{9b}2J"}}}),
         );
-        let rendered = diff.render();
+        let rendered = diff.render(MAX_PREVIEW_BYTES);
         assert!(!rendered.contains('\x1b'), "{rendered:?}");
         assert!(!rendered.contains('\u{9b}'), "{rendered:?}");
         assert!(rendered.contains(r"\u{9b}2J"), "{rendered}");
@@ -793,7 +810,7 @@ mod tests {
                 ]
             }
         });
-        let rendered = holds_lines(&doc).unwrap();
+        let rendered = holds_lines(&doc, MAX_PREVIEW_BYTES).unwrap();
         let lines: Vec<_> = rendered.lines().collect();
         assert_eq!(
             lines,
@@ -815,7 +832,7 @@ mod tests {
         assert!(diff.removed.is_empty());
         assert!(diff.changed.is_empty());
         assert_eq!(
-            diff.render(),
+            diff.render(MAX_PREVIEW_BYTES),
             "no differences between revision 3 and revision 5"
         );
     }
@@ -864,7 +881,7 @@ mod tests {
                 "at": "20261206T120000Z"
             }
         });
-        let rendered = schedules_lines(&schedules);
+        let rendered = schedules_lines(&schedules, MAX_PREVIEW_BYTES);
         let lines: Vec<_> = rendered.lines().collect();
         assert_eq!(
             lines,

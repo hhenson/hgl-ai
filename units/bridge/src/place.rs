@@ -7,7 +7,7 @@ pub(super) const PLACES: &str = "doc.coordinator.place.";
 const CONTRACT: &str = "doc.coordinator.place.v1";
 
 /// The name of the place document of the control seat `name`.
-fn document(name: &str) -> Option<String> {
+pub(super) fn document(name: &str) -> Option<String> {
     let token = kit::hub::key_token(name).ok()?;
     Some(format!("{PLACES}{token}"))
 }

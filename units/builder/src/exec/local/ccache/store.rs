@@ -153,6 +153,11 @@ impl Local {
     }
 
     fn history_page(&self, mirror: &Path, from: &str, cancel: &Cancel) -> io::Result<String> {
+        let rows = self
+            .operating
+            .read()
+            .cxx_history_rows
+            .unwrap_or(self.cxx_history_rows);
         let cmd = self.git_command(
             mirror,
             &[
@@ -161,7 +166,7 @@ impl Local {
                 "--first-parent",
                 "--no-show-signature",
                 "--format=%H %T",
-                &format!("--max-count={}", self.cxx_history_rows),
+                &format!("--max-count={rows}"),
                 if from == "refs/heads/input" {
                     "--skip=0"
                 } else {

@@ -34,6 +34,9 @@ pub trait Fixture: Send + Sync {
     async fn inject_note(&self, subject: &str, note: &Message);
     /// Store `bytes` as they are, under no id that the hub knows a repeat by.
     async fn inject(&self, subject: &str, bytes: Vec<u8>) -> Place;
+    /// Store `reply` on `subject` as an older program does: with the binding of its
+    /// request and without the sequence.
+    async fn inject_reply(&self, subject: &str, binding: &str, reply: &Message);
     /// Drop the record at `place`, as its age or a purge does.
     async fn remove(&self, place: &Place);
     /// Delete `stream` with all that it holds, and make it again as it was made.
@@ -81,7 +84,7 @@ impl Default for Memory {
 #[async_trait]
 impl Fixture for Memory {
     async fn connect(&self, identity: &str) -> Arc<dyn Hub> {
-        Arc::new(self.hub.connect(identity))
+        Arc::new(self.hub.connect(identity).keeping_receipts())
     }
 
     async fn inject_note(&self, subject: &str, note: &Message) {
@@ -90,6 +93,10 @@ impl Fixture for Memory {
 
     async fn inject(&self, subject: &str, bytes: Vec<u8>) -> Place {
         self.hub.inject(subject, bytes)
+    }
+
+    async fn inject_reply(&self, subject: &str, _: &str, reply: &Message) {
+        self.hub.inject_reply(subject, reply.clone());
     }
 
     async fn remove(&self, place: &Place) {
@@ -177,6 +184,7 @@ pub async fn run(f: &dyn Fixture) {
     // Last, since this resets the request stream on JetStream.
     Box::pin(answers_once_per_record(f)).await;
     Box::pin(forwards_each_request_record(f)).await;
+    Box::pin(hears_older_programs(f)).await;
 }
 
 async fn next(d: &mut Deliveries) -> Delivery {
@@ -422,14 +430,16 @@ pub async fn gives_again_what_is_not_acknowledged(f: &dyn Fixture) {
 /// Stuck on what it is first given, and has it when it is given again: the times at which
 /// the hub took each.
 struct Jams(
-    tokio::sync::mpsc::UnboundedSender<Option<crate::Time>>,
+    Option<tokio::sync::mpsc::UnboundedSender<Option<crate::Time>>>,
     std::sync::atomic::AtomicBool,
 );
 
 #[async_trait]
 impl Unit for Jams {
     async fn handle(&self, _: &Ctx, m: &Message) -> crate::Handled {
-        self.0.send(m.accepted_at()).unwrap();
+        if let Some(given) = &self.0 {
+            given.send(m.accepted_at()).unwrap();
+        }
         match self.1.swap(false, std::sync::atomic::Ordering::SeqCst) {
             true => crate::Handled::Stuck("jammed".into()),
             false => crate::Handled::Done,
@@ -452,7 +462,7 @@ pub async fn keeps_the_time_of_a_message_set_aside(f: &dyn Fixture) {
         .boot(clock.now(), None)
         .started(clock.now())
         .consume(&["evt.aside.jam"])
-        .start(Jams(tx, true.into()))
+        .start(Jams(Some(tx), true.into()))
         .await
         .unwrap();
     service.wait(|s| s.stuck.is_some()).await;
@@ -1579,6 +1589,87 @@ async fn forwards_each_request_record(f: &dyn Fixture) {
         reply(asker.request(ask(), until).await).body["value"],
         "second"
     );
+}
+
+/// Hosts are upgraded one after the other, so an older program answers, passes and has
+/// saved targets beside this one. It writes no request sequence.
+async fn hears_older_programs(f: &dyn Fixture) {
+    let asker = f.connect("asker").await;
+    let unit = f.connect("answerer").await;
+    let until = || f.clock().now() + chrono::Duration::minutes(1);
+    let value = |id: &str, v: &str| Reply::value(json!(v)).body(id);
+
+    // Its reply, and one to a target that it saved.
+    for id in ["older-reply", "older-target"] {
+        let ask = || Draft::new("req.answerer.add", json!({"a": 7})).id(id);
+        let mut requests = unit.requests("answerer").await.unwrap();
+        let serve = async {
+            let delivery = next(&mut requests).await;
+            let request = delivery.message.as_ref().unwrap();
+            let target = request.reply_target().unwrap();
+            if id == "older-reply" {
+                let draft = Draft::new("reply.answerer.add", value(id, "older"));
+                let (env, body) = draft.stamp("answerer", f.clock());
+                let place = Place::new("", 0);
+                let reply = Message { env, body, place };
+                f.inject_reply(target.subject(), &target.binding, &reply)
+                    .await;
+            } else {
+                let mut saved = serde_json::to_value(&target).unwrap();
+                assert!(saved.as_object_mut().unwrap().remove("origin").is_some());
+                let saved: ReplyTarget = serde_json::from_value(saved).unwrap();
+                unit.replace_reply(&saved, value(id, "older"))
+                    .await
+                    .unwrap();
+            }
+            delivery.ack().await.unwrap();
+        };
+        let (answer, ()) = tokio::join!(asker.request(ask(), until()), serve);
+        assert_eq!(reply(answer).body, value(id, "older"));
+        let again = asker.request(ask(), until()).await;
+        assert_eq!(reply(again).body, value(id, "older"));
+    }
+
+    // Its pass, under an id whose earlier record has a reply with its sequence.
+    let id = "older-pass";
+    let ask = || Draft::new("req.per-host.work.item", json!({})).id(id);
+    let router = f.connect("per-host.host-a").await;
+    let host = f.connect("per-host.host-b").await;
+    let stored = f.clock().now();
+    let mut shared = router.requests("per-host").await.unwrap();
+    let expired = asker.request(ask(), stored).await.unwrap();
+    assert_eq!(expired, Answer::NoAnswer { id: id.into() });
+    let first = next(&mut shared).await;
+    f.clock().advance(chrono::Duration::seconds(1));
+    let request = first.message.as_ref().unwrap();
+    router.answer(request, value(id, "first")).await.unwrap();
+    first.ack().await.unwrap();
+    drop(shared);
+    f.expire_requests(stored).await;
+
+    let mut shared = router.requests("per-host").await.unwrap();
+    let mut copies = host.addressed_requests("per-host").await.unwrap();
+    f.clock().advance(chrono::Duration::milliseconds(1));
+    let serve = async {
+        let original = next(&mut shared).await;
+        let pass = original.message.as_ref().unwrap().to_host("host-b");
+        let pass = pass.unwrap();
+        let place = f.inject(&pass.env.request_subject(), pass.encode()).await;
+        original.ack().await.unwrap();
+        let copy = next(&mut copies).await;
+        assert_eq!(copy.place(), &place);
+        let passed = copy.message.as_ref().unwrap();
+        assert_eq!(passed.env.origin, None);
+        // The first record's reply does not count as one to this pass. Its own does.
+        for v in ["second", "duplicate"] {
+            host.answer_once(passed, value(id, v)).await.unwrap();
+        }
+        copy.ack().await.unwrap();
+    };
+    let (answer, ()) = tokio::join!(asker.request(ask(), until()), serve);
+    assert_eq!(reply(answer).body, value(id, "second"));
+    let again = asker.request(ask(), until()).await;
+    assert_eq!(reply(again).body, value(id, "second"));
 }
 
 pub async fn rejects_malformed_binding_without_replacing_reply(f: &dyn Fixture) {
@@ -3424,6 +3515,28 @@ async fn a_purge_cannot_cross_bucket_replacement(f: &dyn Fixture) {
     );
 }
 
+/// Publish a jam event through the underlying `aside` hub and start a service on
+/// its wrapped connection. Return the running service, the event's place, and
+/// the stuck document once the service has recorded it. The next delivery succeeds.
+pub async fn start_wrapped_recovery(
+    hub: &dyn Hub,
+    wrapped: Arc<dyn Hub>,
+    clock: &ScriptedClock,
+) -> (Running, Place, Doc) {
+    let sent = hub.publish(event("evt.aside.jam", 1)).await.unwrap();
+    let name = format!("doc.aside.stuck.{}", sent.id);
+    let mut service = Service::new("aside", "v1", wrapped)
+        .boot(clock.now(), None)
+        .started(clock.now())
+        .consume(&["evt.aside.jam"])
+        .start(Jams(None, true.into()))
+        .await
+        .unwrap();
+    service.wait(|s| s.stuck.is_some()).await;
+    let stuck = hub.doc_get(&name).await.unwrap().unwrap();
+    (service, sent.place, stuck)
+}
+
 #[cfg(test)]
 #[tokio::test]
 async fn a_wrapped_service_trims_after_recovery() {
@@ -3434,26 +3547,19 @@ async fn a_wrapped_service_trims_after_recovery() {
         made: Default::default(),
         apply: Default::default(),
     });
-    let sent = hub.publish(event("evt.aside.jam", 1)).await.unwrap();
-    let name = format!("doc.aside.stuck.{}", sent.id);
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-    let mut service = Service::new("aside", "v1", wrapped)
-        .boot(f.clock.now(), None)
-        .started(f.clock.now())
-        .consume(&["evt.aside.jam"])
-        .start(Jams(tx, true.into()))
-        .await
-        .unwrap();
-    service.wait(|s| s.stuck.is_some()).await;
-    let stuck = hub.doc_get(&name).await.unwrap().unwrap();
+    let (mut service, place, stuck) =
+        start_wrapped_recovery(hub.as_ref(), wrapped, f.clock()).await;
+    let name = &stuck.name;
     f.clock.advance(chrono::Duration::seconds(30));
-    service.wait(|s| !s.handled.is_empty()).await;
+    service
+        .wait(|s| s.handled.iter().any(|(handled, _, _)| handled == &place))
+        .await;
     assert_eq!(
-        hub.doc_get(&name).await.unwrap().unwrap().value["hold"],
+        hub.doc_get(name).await.unwrap().unwrap().value["hold"],
         "past"
     );
     assert!(
-        hub.doc_get_at(&name, stuck.revision)
+        hub.doc_get_at(name, stuck.revision)
             .await
             .unwrap()
             .is_none()

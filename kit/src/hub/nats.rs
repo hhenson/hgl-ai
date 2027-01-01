@@ -41,7 +41,7 @@ use std::time::Duration;
 use async_nats::StatusCode;
 use async_nats::jetstream::{
     self, AckKind, ErrorCode,
-    consumer::{AckPolicy, DeliverPolicy, FromConsumer, PullConsumer, pull},
+    consumer::{AckPolicy, DeliverPolicy, FromConsumer, IntoConsumerConfig, PullConsumer, pull},
     context::Publish,
     kv,
     message::StreamMessage,
@@ -63,8 +63,8 @@ use crate::hub::{
     ReplyWrite, Result, Revision, Revisions, Seat, SendReceipt, StreamState, binding,
     bucket_made_again, check_durable, check_event_filters, check_inbox_filters, check_kv_key,
     check_limit, check_message_stream, check_name, control_inbox_filters, covers, event_step,
-    expiring_control_filters, expiring_note_filters, first_after, gap_before, is_host, is_sender,
-    is_token, matches, needs_host, reply_kind, returns, stream_and_subject, unit_of,
+    expiring_control_filters, expiring_note_filters, first_after, gap_before, is_host, is_reply_to,
+    is_sender, is_token, matches, needs_host, reply_kind, returns, stream_and_subject, unit_of,
 };
 use crate::settings::{self, Every};
 
@@ -109,7 +109,8 @@ pub const USER_INFO: &str = "$SYS.REQ.USER.INFO";
 /// The header of a reply that binds it to what its request fixed: the hex SHA-256 of
 /// the request's fixed envelope and body ([`binding`]).
 pub const REQUEST_HEADER: &str = "Hgl-Request";
-/// Original REQ sequence on passes and replies, independent of the content binding.
+/// Original REQ sequence on passes and replies, independent of the content binding. An
+/// older program writes none.
 const REQUEST_SEQ: &str = "Hgl-Request-Sequence";
 
 fn request_seq(headers: &async_nats::HeaderMap) -> Option<u64> {
@@ -396,6 +397,7 @@ impl std::fmt::Debug for NatsHub {
 struct Conn {
     client: async_nats::Client,
     js: jetstream::Context,
+    create_for: Mutex<Every>,
     identity: String,
     url: String,
     denials: Arc<Denials>,
@@ -586,14 +588,11 @@ impl Conn {
         let s = self.stream(stream).await?;
         self.guarded(&subject, async {
             for _ in 0..REOPENS {
-                let made = past_the_limit(
-                    || s.create_consumer_strict(config.clone()),
-                    |e| {
-                        matches!(e.kind(), ConsumerCreateStrictErrorKind::JetStream(api)
-                        if api.error_code() == ErrorCode::MAXIMUM_CONSUMERS_LIMIT)
-                    },
-                );
-                match Box::pin(made).await {
+                let made = self.create(stream, &subject, &config, "create");
+                match Box::pin(made)
+                    .await
+                    .map_err(jetstream::stream::ConsumerCreateStrictError::from)
+                {
                     Ok(consumer) => return Ok(consumer),
                     Err(e) if e.kind() == ConsumerCreateStrictErrorKind::AlreadyExists => {}
                     Err(e) => return Err(self.failed(&what, e)),
@@ -741,13 +740,52 @@ impl Conn {
         };
         let name = name.unwrap_or_default();
         let subject = format!("{API_PREFIX}.CONSUMER.CREATE.{stream}.{name}{filter}");
-        let s = self.stream(stream).await?;
-        let made = past_the_limit(|| s.create_consumer(config.clone()), at_limit);
-        let made = self.guarded(&subject, async {
+        self.guarded(&subject, async {
             let what = format!("opening {stream}/{name}");
-            Box::pin(made).await.map_err(|e| self.failed(&what, e))
-        });
-        made.await
+            Box::pin(self.create(stream, &subject, &config, ""))
+                .await
+                .map_err(|e| self.failed(&what, e))
+        })
+        .await
+    }
+
+    // async-nats 0.42 uses Client::request for CREATE, so Context::set_timeout
+    // cannot extend it. Send the same JetStream request with its own deadline.
+    async fn create(
+        &self,
+        stream: &str,
+        subject: &str,
+        config: &pull::Config,
+        action: &str,
+    ) -> std::result::Result<PullConsumer, ConsumerError> {
+        use jetstream::response::Response;
+        let payload = serde_json::json!({
+            "stream_name": stream, "config": config.clone().into_consumer_config(), "action": action
+        })
+        .to_string();
+        let info = retry_create(
+            || create_wait(&mut self.create_for.lock().unwrap()),
+            || async {
+                let request = async_nats::Request::new()
+                    .payload(payload.clone().into())
+                    .timeout(None);
+                let reply = self
+                    .client
+                    .send_request(subject.to_owned(), request)
+                    .await
+                    .map_err(jetstream::context::RequestError::from)?;
+                match serde_json::from_slice(&reply.payload)
+                    .map_err(|_| ConsumerErrorKind::Other)?
+                {
+                    Response::Ok::<jetstream::consumer::Info>(info) => Ok(info),
+                    Response::Err { error } => Err(ConsumerErrorKind::JetStream(error).into()),
+                }
+            },
+        )
+        .await?;
+        let config = pull::Config::try_from_consumer_config(info.config.clone())
+            .map_err(|_| ConsumerErrorKind::InvalidConsumerType)?;
+        Ok(PullConsumer::new(config, info, self.js.clone()))
     }
 }
 
@@ -758,11 +796,32 @@ impl NatsHub {
         Self::connect_with(url, &credential, clock).await
     }
 
+    /// As [`Self::connect`], for a unit that goes on where the hub is slow to answer: each
+    /// write and read of one document has `wait`, in place of the client's 5 and 10 s.
+    /// A write without an answer is not sent again, and may be there.
+    pub async fn connect_waiting(
+        url: &str,
+        seed_file: &Path,
+        clock: Arc<dyn Clock>,
+        wait: Duration,
+    ) -> Result<Self> {
+        Self::open(url, &Credential::read(seed_file)?, clock, Some(wait)).await
+    }
+
     /// Connect to `url` with `credential`.
     pub async fn connect_with(url: &str, cred: &Credential, clock: Arc<dyn Clock>) -> Result<Self> {
+        Self::open(url, cred, clock, None).await
+    }
+
+    async fn open(
+        url: &str,
+        cred: &Credential,
+        clock: Arc<dyn Clock>,
+        wait: Option<Duration>,
+    ) -> Result<Self> {
         let denials = Arc::new(Denials::default());
         let seen = denials.clone();
-        let client = async_nats::ConnectOptions::new()
+        let client = waiting(async_nats::ConnectOptions::new(), wait)
             .name(format!("hgl-ai {}", cred.identity))
             .connection_timeout(CONNECT_TIMEOUT)
             // An identity may subscribe to its own inbox only (hgl-ai#111).
@@ -796,7 +855,8 @@ impl NatsHub {
             return Err(HubError::Invalid(why));
         }
         let conn = Conn {
-            js: jetstream::with_prefix(client.clone(), API_PREFIX),
+            js: context(&client, wait),
+            create_for: Mutex::new(create_setting(settings::process_path().ok())),
             client,
             identity: known,
             url: url.to_owned(),
@@ -1181,18 +1241,22 @@ impl NatsHub {
         let reply = self.message(draft);
         let mut headers = async_nats::HeaderMap::new();
         headers.insert(REQUEST_HEADER, target.binding.as_str());
-        let seq = target.request_seq();
-        headers.insert(REQUEST_SEQ, seq.to_string().as_str());
+        if let Some(seq) = target.origin {
+            headers.insert(REQUEST_SEQ, seq.to_string().as_str());
+        }
         loop {
             let expected = match write {
                 ReplyWrite::Replace => None,
                 ReplyWrite::IfEmpty => Some(0),
                 ReplyWrite::Once => match self.conn.last_for_subject(REPLIES, subject).await? {
                     None => Some(0),
-                    Some(last) if request_seq(&last.headers).is_some_and(|n| n >= seq) => {
-                        return Ok(());
+                    Some(last) => {
+                        let at = stored_place(REPLIES, last.sequence, last.time)?.accepted_at;
+                        if target.answered_by(request_seq(&last.headers), at) {
+                            return Ok(());
+                        }
+                        Some(last.sequence)
                     }
-                    Some(last) => Some(last.sequence),
                 },
             };
             let stored = self
@@ -2333,25 +2397,70 @@ fn is_the_hubs_state(refusal: &jetstream::Error) -> bool {
     refusal.code() >= 500
 }
 
-/// `create` again after each pause while it is refused at the consumer limit; any other
-/// answer, and the last refusal, is returned (`reader::past_the_limit`).
-async fn past_the_limit<T, E: std::fmt::Display, F>(
-    mut create: impl FnMut() -> F,
-    at_limit: fn(&E) -> bool,
-) -> std::result::Result<T, E>
-where
-    F: Future<Output = std::result::Result<T, E>>,
-{
-    for pause in LIMIT_PAUSES_MS {
-        match create().await {
-            Err(e) if at_limit(&e) => {
-                tracing::debug!("no consumer slot for a reader, retrying in {pause} ms: {e}");
-                tokio::time::sleep(Duration::from_millis(pause)).await;
-            }
-            answer => return answer,
-        }
+/// A read of one document is a request of the client, a write one of the context.
+fn waiting(
+    options: async_nats::ConnectOptions,
+    wait: Option<Duration>,
+) -> async_nats::ConnectOptions {
+    match wait {
+        Some(_) => options.request_timeout(wait),
+        None => options,
     }
-    create().await
+}
+
+fn context(client: &async_nats::Client, wait: Option<Duration>) -> jetstream::Context {
+    let mut js = jetstream::with_prefix(client.clone(), API_PREFIX);
+    if let Some(wait) = wait {
+        js.set_timeout(wait);
+    }
+    js
+}
+
+fn create_setting(file: Option<PathBuf>) -> Every {
+    Every::new(file, "create_for", 60, 600)
+}
+
+fn create_wait(setting: &mut Every) -> Duration {
+    let previous = setting.secs;
+    if let Some(why) = setting.reread() {
+        tracing::warn!(%why, "opening reader");
+    } else if setting.secs <= CONNECT_TIMEOUT.as_secs() {
+        setting.secs = previous;
+        tracing::warn!(
+            "opening reader: [kit] create_for must exceed {CONNECT_TIMEOUT:?}, keeping {previous}s"
+        );
+    }
+    Duration::from_secs(setting.secs)
+}
+
+/// A lost reply can leave a live consumer. Replay the same named request
+/// (JetStream CreateConsumer binds an identical configuration).
+async fn retry_create<T, F>(
+    mut wait: impl FnMut() -> Duration,
+    mut create: impl FnMut() -> F,
+) -> std::result::Result<T, ConsumerError>
+where
+    F: Future<Output = std::result::Result<T, ConsumerError>>,
+{
+    let mut limits = LIMIT_PAUSES_MS.into_iter();
+    let mut timeouts = [500_u64, 1000, 2000].into_iter();
+    loop {
+        let answer = tokio::time::timeout(wait(), create())
+            .await
+            .unwrap_or_else(|_| Err(ConsumerErrorKind::TimedOut.into()));
+        let Err(e) = answer else { return answer };
+        let base = if at_limit(&e) {
+            limits.next()
+        } else if e.kind() == ConsumerErrorKind::TimedOut {
+            timeouts.next()
+        } else {
+            None
+        };
+        let Some(base) = base else { return Err(e) };
+        let pause = base + uuid::Uuid::new_v4().as_u128() as u64 % base;
+        tracing::debug!("opening reader, retrying in {pause} ms: {e}");
+        tokio::time::sleep(Duration::from_millis(pause)).await;
+    }
 }
 
 fn at_limit(e: &ConsumerError) -> bool {
@@ -2548,8 +2657,8 @@ impl Hub for NatsHub {
             while let Some(m) = replies.next().await {
                 let m = m?;
                 // LastPerSubject can start with an older record's reply.
-                // An untagged reply cannot prove which record it answered.
-                if m.headers.as_ref().and_then(request_seq) != Some(sent.place.seq) {
+                let tag = m.headers.as_ref().and_then(request_seq);
+                if !is_reply_to(tag, sent.place.seq) {
                     continue;
                 }
                 match Message::decode(&m.payload, place_of(&m)?.0) {
@@ -3416,13 +3525,94 @@ mod tests {
         store.put("other", "1".into()).await.unwrap();
         assert_eq!(names().await.unwrap(), left[2..]);
 
-        // Nothing was written, but an older copy may be there since the connection was lost.
+        // The same anchor after a restart lets the copy go on.
         let was = held.newest().await.unwrap();
         assert!(Arc::ptr_eq(&was, &held.newest().await.unwrap()));
         server.while_stopped(|_| ()).await;
         let is = held.newest().await.unwrap();
         assert_eq!(was, is);
-        assert!(!Arc::ptr_eq(&was[left[2]], &is[left[2]]));
+        assert!(Arc::ptr_eq(&was[left[2]], &is[left[2]]));
+    }
+
+    #[cfg(feature = "integration")]
+    #[tokio::test]
+    async fn repeated_named_create_binds_the_same_ephemeral_reader() {
+        use crate::testing::layout::{LaidOut, Layout};
+        let layout = Layout::read(&crate::testing::data::contracts()).unwrap();
+        let server = LaidOut::start(&layout, &["state"]).await;
+        let hub = server
+            .connect("state", Arc::new(crate::ScriptedClock::at_epoch()))
+            .await
+            .unwrap();
+        let stream = "KV_doc_state";
+        let name = crate::hub::new_id();
+        let config = pull::Config {
+            name: Some(name.clone()),
+            filter_subject: "$KV.doc_state.by.>".into(),
+            deliver_policy: DeliverPolicy::LastPerSubject,
+            ack_policy: AckPolicy::None,
+            inactive_threshold: READER_IDLE,
+            memory_storage: true,
+            ..Default::default()
+        };
+        let subject = format!(
+            "{API_PREFIX}.CONSUMER.CREATE.{stream}.{name}.{}",
+            config.filter_subject
+        );
+        let create = || hub.conn.create(stream, &subject, &config, "");
+        let first = create().await.unwrap();
+        let second = create().await.unwrap();
+        assert_eq!(second.cached_info().name, name);
+        assert_eq!(first.cached_info().created, second.cached_info().created);
+        let admin = server.admin().get_stream(stream).await.unwrap();
+        assert_eq!(admin.cached_info().state.consumer_count, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_waits_for_an_answer_as_long_as_it_was_told() {
+        for (wait, write, read) in [(None, 5, 10), (Some(Duration::from_secs(60)), 60, 60)] {
+            // Nothing listens there, so nothing answers.
+            let options = async_nats::ConnectOptions::new().retry_on_initial_connect();
+            let client = waiting(options, wait).connect("127.0.0.1:1").await.unwrap();
+            let started = tokio::time::Instant::now();
+            let sent = context(&client, wait)
+                .publish("a", "1".into())
+                .await
+                .unwrap();
+            assert!(is_unreachable(&sent.await.unwrap_err()));
+            assert_eq!(started.elapsed().as_secs(), write);
+            let started = tokio::time::Instant::now();
+            client.request("a", "1".into()).await.unwrap_err();
+            assert_eq!(started.elapsed().as_secs(), read);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn creation_has_a_live_deadline_and_bounded_jittered_retries() {
+        let dir = crate::testing::hub_process::OwnedDir::new("kit-create").unwrap();
+        let file = dir.path().join("host.toml");
+        let mut setting = create_setting(Some(file.clone()));
+        assert_eq!(create_wait(&mut setting), Duration::from_secs(60));
+        for (text, secs) in [("12s", 12), ("5s", 12), ("601s", 12)] {
+            std::fs::write(&file, format!("[kit]\ncreate_for = \"{text}\"\n")).unwrap();
+            assert_eq!(create_wait(&mut setting), Duration::from_secs(secs));
+        }
+        let mut starts = Vec::new();
+        let result = retry_create(
+            || create_wait(&mut setting),
+            || {
+                starts.push(tokio::time::Instant::now());
+                std::future::pending::<std::result::Result<(), ConsumerError>>()
+            },
+        )
+        .await;
+        assert_eq!(result.unwrap_err().kind(), ConsumerErrorKind::TimedOut);
+        assert_eq!(starts.len(), 4);
+        for (pair, base) in starts.windows(2).zip([500, 1000, 2000]) {
+            let elapsed = (pair[1] - pair[0]).as_millis();
+            assert!((12000 + base..12000 + 2 * base).contains(&elapsed));
+        }
+        assert_eq!(starts[3].elapsed(), Duration::from_secs(12));
     }
 
     #[test]
@@ -3895,17 +4085,17 @@ mod tests {
         ConsumerErrorKind::JetStream(api).into()
     }
 
-    /// Run `past_the_limit` against a hub that refuses `refusals` times with `code`.
+    /// Run `retry_create` against a hub that refuses `refusals` times with `code`.
     async fn run(code: u64, refusals: usize) -> (bool, usize, Duration) {
         let started = tokio::time::Instant::now();
         let mut calls = 0;
-        let answer = past_the_limit(
+        let answer = retry_create(
+            || Duration::from_secs(60),
             || {
                 calls += 1;
                 let refused = calls <= refusals;
                 async move { if refused { Err(refusal(code)) } else { Ok(()) } }
             },
-            at_limit,
         )
         .await;
         (answer.is_ok(), calls, started.elapsed())
@@ -3915,7 +4105,7 @@ mod tests {
     async fn a_reader_refused_at_the_limit_is_retried_until_a_slot_is_free() {
         let (ok, calls, waited) = run(10026, 3).await;
         assert_eq!((ok, calls), (true, 4));
-        assert_eq!(waited, Duration::from_millis(100 + 200 + 400));
+        assert!((700..1400).contains(&waited.as_millis()));
     }
 
     #[tokio::test(start_paused = true)]

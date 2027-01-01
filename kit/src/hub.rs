@@ -192,7 +192,7 @@ pub struct Envelope {
     /// Set only by the hub on delivery from the unit's private pass subject.
     #[serde(skip)]
     pub(crate) passed: bool,
-    /// Original REQ sequence carried privately on a pass.
+    /// Original REQ sequence carried privately on a pass. An older program passes none.
     #[serde(skip)]
     pub(crate) origin: Option<u64>,
     /// Of a request that is passed: how often its choice of host was changed. Each choice
@@ -586,6 +586,8 @@ pub struct ReplyTarget {
     pub(crate) id: String,
     pub(crate) subject: String,
     pub(crate) binding: String,
+    /// Original REQ sequence. `None` where an older program passed the request or saved
+    /// this target: the reply then goes without one, and is heard by its binding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) origin: Option<u64>,
     pub(crate) place: Place,
@@ -610,8 +612,23 @@ impl ReplyWrite {
 }
 
 impl ReplyTarget {
-    fn request_seq(&self) -> u64 {
-        self.origin.unwrap_or(self.place.seq)
+    /// Whether [`Hub::answer_once`] leaves the reply that is there, to the request `seq`
+    /// and stored `at`. A target of no known sequence has only the times to go by.
+    fn answered_by(&self, seq: Option<u64>, at: Option<Time>) -> bool {
+        match self.origin {
+            Some(own) => seq.is_some_and(|n| n >= own),
+            None => self.place.accepted_at.is_some_and(|own| at >= Some(own)),
+        }
+    }
+
+    /// Whether this is `held`, also as an older program saved it, without the sequence.
+    fn is_of(&self, held: &Self) -> bool {
+        let origin = self.origin.and(held.origin);
+        *self
+            == Self {
+                origin,
+                ..held.clone()
+            }
     }
 
     pub fn id(&self) -> &str {
@@ -671,6 +688,12 @@ pub(crate) fn binding(msg: &Message) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Whether a reply that carries `tag` is to the request record `seq`. One of an older
+/// program carries none and is heard by its binding alone.
+fn is_reply_to(tag: Option<u64>, seq: u64) -> bool {
+    tag.is_none_or(|n| n == seq)
+}
+
 enum NoteTarget<'a> {
     Legacy(&'a str),
     Seat(&'a Seat),
@@ -689,7 +712,10 @@ impl Message {
             id: self.env.id.clone(),
             subject,
             binding: binding(self),
-            origin: self.env.origin,
+            origin: self
+                .env
+                .origin
+                .or_else(|| (!self.env.passed).then_some(self.place.seq)),
             place: self.place.clone(),
             about: self.env.about.clone().map(|mut about| {
                 about.extra.clear();
@@ -764,7 +790,7 @@ impl Message {
     }
 
     /// Only an unaddressed request of the unit itself can be passed.
-    fn to_host(&self, host: &str) -> Result<Self> {
+    pub(crate) fn to_host(&self, host: &str) -> Result<Self> {
         check_name("req", &self.env.kind)?;
         if self.env.host.is_some()
             || !is_host(host)
@@ -1861,7 +1887,10 @@ mod tests {
         let wire = Message::decode(&passed.encode(), passed.place.clone()).unwrap();
         assert_eq!(saved.binding, binding(&original));
         assert_eq!(saved.place, passed.place);
-        assert_eq!(saved.request_seq(), original.place.seq);
+        assert_eq!(saved.origin, Some(original.place.seq));
+        // An older program passes no sequence: that of the copy is not the asker's.
+        passed.env.origin = None;
+        assert_eq!(passed.reply_target().unwrap().origin, None);
         assert_ne!(saved.binding, binding(&wire));
     }
 
