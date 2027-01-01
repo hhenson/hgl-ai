@@ -126,6 +126,36 @@ test("a reported block is shown as that alone, and is not counted for a person",
   assert.equal(model.story(wait, [], NOW, model.task(all, "demo.1", STATUS)).rounds[0].steps[0].says, "Reported as blocked");
 });
 
+test("the stated origin of an owner wait tells a report from a decision with the same text", () => {
+  const said = "Blocked: demo#12 waits on demo#41";
+  const from = (origin, detail) => ({ ...stopped(detail), origin });
+  const all = docs(
+    task(1, from("report", said), { labels: ["blocked"] }), task(2, from("decision", said), { labels: ["blocked"] }),
+    task(3, from("report", "blocked")), task(4, from("decision", "blocked")),
+    // The list of origins is open: another one is no report.
+    task(5, from("schedule", "blocked")), task(6, from("report")),
+    task(7, from("report", said)),
+  );
+  Object.assign(all, asks("q-1", "demo#7"));
+  const rows = model.tasks(all, STATUS, NOW).active;
+  const decide = "Read why it stopped and decide";
+  const expected = {
+    "demo#1": ["Reported as blocked", false, true, "", said],
+    "demo#2": ["Waits for a person", true, false, decide, said],
+    "demo#3": ["Reported as blocked", false, true, "", ""],
+    "demo#4": ["Waits for a person", true, false, decide, "blocked"],
+    "demo#5": ["Waits for a person", true, false, decide, "blocked"],
+    "demo#6": ["Reported as blocked", false, true, "", ""],
+    "demo#7": ["Waits for the owner’s answer", true, false, "Answer its question", said],
+  };
+  const says = (r) => [r.step, r.person, r.blocked, r.act, r.detail];
+  assert.deepEqual(Object.fromEntries(rows.map((r) => [r.name, says(r)])), expected);
+  assert.deepEqual(says(model.task(all, "demo.1", STATUS)), expected["demo#1"]);
+  assert.deepEqual(forPerson(all).tasks.map((r) => r.name), ["demo#2", "demo#4", "demo#5"]);
+  assert.equal(model.calls(forPerson(docs(all["doc.state.task.demo.1"]))),
+    "Nothing is known to wait for a person, but 1 task is reported as blocked.");
+});
+
 test("a blocked task with an open question waits for the answer, also without a worker", () => {
   const all = { ...docs(task(1, stopped("blocked"))), ...asks("q-1", "demo#1") };
   const { active, queue } = model.tasks(all, STATUS, NOW);
