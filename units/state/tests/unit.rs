@@ -8064,6 +8064,60 @@ async fn a_limited_reviewer_leaves_the_clean_tasks_landing_wait_in_force() {
     assert_eq!(get(&c, key).await["state"], before["state"]);
 }
 
+/// hgl-ai#8098: only a decision that starts a wait replaces the one for a review allowance.
+#[tokio::test]
+async fn an_ignored_decision_leaves_the_wait_for_a_review_allowance() {
+    let key = "task.demo.17";
+    let head = "a".repeat(40);
+    let on_pr = |mut event: Value| {
+        event["env"]["about"] = json!({"repo":"demo","issue":17,"pr":18,"head":head});
+        event
+    };
+    let mut asked = on_pr(example("evt.roles.blocked.v1", "blocked"));
+    asked["env"]["about"]["ask"] = json!("q-0123abcd");
+    let refused = on_pr(example("evt.roles.blocked.v1", "commit-refused"));
+    let close = owner_override("close", "q-0123abcd", "done");
+    let other = owner_override("close", "q-1234abcd", "done");
+    let mut escalate = on_pr(park());
+    escalate["body"]["action"] = json!("escalate");
+    escalate["body"]["rule"] = json!("worker-blocked");
+    escalate["body"]["trigger"] = json!(3);
+    let question = |trigger| on_pr(coordinator_question(trigger));
+    for (case, third, fourth, decision, ignored) in [
+        ("closed question", &asked, &close, &escalate, true),
+        ("open question", &asked, &other, &escalate, false),
+        ("refused commit", &refused, &other, &escalate, true),
+        ("older park", &question(3), &other, &question(2), true),
+        ("newer park", &question(3), &other, &question(5), false),
+    ] {
+        let (_, c) = context();
+        let p = Projector::default();
+        let mut open = forge_pr_at("opened", &head);
+        open["env"]["about"]["issue"] = json!(17);
+        let mut allowance = on_pr(park_for("allowance"));
+        allowance["body"]["rule"] = json!("ready-review");
+        let before = [open, ready(18, &head), third.clone(), fourth.clone()];
+        for (event, seq) in before.into_iter().chain([allowance]).zip(1..) {
+            apply(&p, &c, event, seq).await;
+        }
+        let waiting = get(&c, key).await;
+        assert_eq!(waiting["state"]["for"], "allowance", "{case}");
+        // The same from a warm fold and from a replay.
+        for handler in [&p, &Projector::default()] {
+            apply(handler, &c, decision.clone(), 6).await;
+            let task = get(&c, key).await;
+            if ignored {
+                assert_eq!(task["state"], waiting["state"], "{case}");
+                assert_eq!(task["open_waits"], waiting["open_waits"], "{case}");
+            } else {
+                let open = task["open_waits"].as_array().unwrap();
+                assert!(open.iter().any(|w| w["on"] == "owner"), "{case}");
+                assert!(open.iter().all(|w| w["on"] != "allowance"), "{case}");
+            }
+        }
+    }
+}
+
 fn author_allowance_turn(head: &str) -> [Value; 2] {
     let [_, mut start, mut end] = worker_turn("assign", "coordinator").map(in_v3);
     for turn in [&mut start, &mut end] {
