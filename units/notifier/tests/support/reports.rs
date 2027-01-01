@@ -764,18 +764,19 @@ async fn report_list_shows_a_paused_host_the_same_from_v1_and_v2() {
     for (id, other) in [(v1, v2), (v2, v1)] {
         let path = format!("state/{id}.examples/ok/from-bridge-host.json");
         let mut host: Value = serde_json::from_str(&CONTRACTS[&path]).unwrap();
+        // The host stays the example's, as its trees' keys name it.
         let paused = draining_host();
-        for field in ["host", "boot", "bridge", "drain", "seats"] {
+        for field in ["boot", "bridge", "drain", "seats"] {
             host[field] = paused[field].clone();
         }
         host["power"] = json!({ "state": "sleeping", "since": 1000, "grace_until": 2000 });
         assert!(schema::accepts(id, &host), "{host}");
         assert!(!schema::accepts(other, &host), "{host}");
-        fleet.state("doc.state.host.build-1", host).await;
+        fleet.state("doc.state.host.host-a", host).await;
 
         let text = report::list(&hub, &cmd).await.unwrap().text;
         let paused = "--- paused hosts and holds ---\n\
-                      host build-1: sleeping; draining since 20261218T150000Z; \
+                      host host-a: sleeping; draining since 20261218T150000Z; \
                       drained (hold #6); seat w3 held #6: kernel update\n\
                       --- yesterday's landings";
         assert!(text.contains(paused), "{id}: {text}");
