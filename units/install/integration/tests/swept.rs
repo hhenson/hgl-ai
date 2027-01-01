@@ -41,6 +41,29 @@ async fn asked(of: &mut Subscriber, times: usize) -> Result<()> {
     Ok(())
 }
 
+/// Until a start of the sweep has gone over the `state` bucket, which it writes to its log.
+/// `from` is the length of the log before that start, so a line that came first is read too.
+async fn swept(log: &Path, from: u64) -> Result<()> {
+    let mut tail = Command::new("tail")
+        .arg(format!("--bytes=+{}", from + 1))
+        .arg("--follow")
+        .arg(log)
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut lines = BufReader::new(tail.stdout.take().unwrap()).lines();
+    let line = format!(" state: {LIVE} keys (");
+    soon("the sweep's line on state", async {
+        while let Some(next) = lines.next_line().await? {
+            if next.contains(&line) {
+                return Ok(());
+            }
+        }
+        anyhow::bail!("the log is not followed any more")
+    })
+    .await?
+}
+
 /// The hub that apply made, as its administrator.
 struct Admin {
     client: Client,
@@ -337,16 +360,18 @@ async fn a_user_manager_starts_the_sweep_after_apply_a_kill_and_a_boot() -> Resu
     manager.control(&["stop", SERVICE])?;
     assert_eq!(manager.show(sweep::SERVICE, "ActiveState")?, "inactive");
     assert_eq!(manager.show(sweep::SERVICE, "Result")?, "success");
+    let log = p.home.join(".local/state/hgl-v3/logs/sweep.log");
+    let ended = fs::metadata(&log)?.len();
     manager.control(&["start", SERVICE])?;
-    let hub = Admin::of(&p).await?;
-    asked(&mut hub.requests("$JS.API.STREAM.CREATE.*").await?, 1).await?;
+    swept(&log, ended).await?;
     drop(manager);
 
-    // A boot starts both. The sweep's first call comes a second after its start.
+    // A boot starts both.
+    let ended = fs::metadata(&log)?.len();
     let manager = UserManager::boot(&p, server, dir.path())?;
     manager.control(&["is-system-running", "--wait"])?;
+    swept(&log, ended).await?;
     let hub = Admin::of(&p).await?;
-    asked(&mut hub.requests("$JS.API.STREAM.CREATE.*").await?, 1).await?;
     for unit in [SERVICE, sweep::SERVICE] {
         assert_eq!(manager.show(unit, "ActiveState")?, "active", "{unit}");
     }
@@ -356,8 +381,7 @@ async fn a_user_manager_starts_the_sweep_after_apply_a_kill_and_a_boot() -> Resu
             hub.keys(unit).await?
         );
     }
-    let log = fs::read_to_string(p.home.join(".local/state/hgl-v3/logs/sweep.log"))?;
-    println!("{log}");
+    println!("{}", fs::read_to_string(&log)?);
     assert_eq!(hub.keys("builder").await?, LIVE);
     Ok(())
 }
