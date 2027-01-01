@@ -3640,12 +3640,11 @@ async fn health_is_given_while_the_hub_does_not_answer_for_the_bucket() {
     let file = host_file("");
     let mut running = runs(&player, None, &file).await;
     let gate = player.hub.gate("stream:KV_doc_sample");
-    let asked = tokio::time::Instant::now();
     let (level, detail) = bucket_row(&mut player, &mut running).await;
     assert_eq!(level, "ok", "{detail}");
     assert!(detail.contains("the hub is asked now"), "{detail}");
-    assert!(asked.elapsed().is_zero(), "health waited");
     gate.reached().await;
+    assert_eq!(running.status().bucket_reads, 0, "the read is still held");
     for _ in 0..3 {
         tokio::time::advance(TEN_MINUTES).await;
         let (level, detail) = bucket_row(&mut player, &mut running).await;

@@ -144,7 +144,7 @@ impl Bucket {
                     .push("summarise and archive its history, or raise the limit in the host file");
             }
         } else if missing.is_none() {
-            parts.push("the hub is asked now: the next health has the figures".into());
+            parts.push("the hub is asked now: the figures come once it answers".into());
         }
         if !refused.is_empty() {
             parts.extend(refused);
