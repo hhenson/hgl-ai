@@ -527,31 +527,30 @@ fn session_leader_with_another_group() {
 /// TEMPORARY, for the measurement of hgl-ai#7928 and not to land: unrelated processes that
 /// start and end all the time while the sweep runs.
 struct Churn {
-    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    // The threads send to it for each process, and end when it is dropped.
+    open: Option<std::sync::mpsc::Receiver<()>>,
     threads: Vec<std::thread::JoinHandle<u32>>,
     since: std::time::Instant,
 }
 
 impl Churn {
     fn start() -> Self {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let (each, open) = std::sync::mpsc::channel();
         let threads = (0..16)
             .map(|_| {
-                let stop = stop.clone();
+                let each = each.clone();
                 std::thread::spawn(move || {
-                    let mut ended = 0;
-                    while !stop.load(Ordering::Relaxed) {
-                        if std::process::Command::new("true").status().is_ok() {
-                            ended += 1;
-                        }
+                    let mut count = 0;
+                    while let Ok(()) = each.send(()) {
+                        std::process::Command::new("true").status().unwrap();
+                        count += 1;
                     }
-                    ended
+                    count
                 })
             })
             .collect();
         Self {
-            stop,
+            open: Some(open),
             threads,
             since: std::time::Instant::now(),
         }
@@ -561,7 +560,7 @@ impl Churn {
 impl Drop for Churn {
     fn drop(&mut self) {
         use std::io::Write;
-        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        drop(self.open.take());
         let ended: u32 = self.threads.drain(..).filter_map(|t| t.join().ok()).sum();
         let mut load = [0f64; 3];
         // SAFETY: load has room for the three samples.
