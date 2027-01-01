@@ -2497,6 +2497,28 @@
           "minimum": 0,
           "description": "v2's [limits] min_free_gb (Limits): decimal GB free under the work root; below it no new tree is made."
         },
+        "hub_store_percent": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 99,
+          "description": "Added (hgl-ai#8414): the share of its limit, in percent, at which the hub's file store or memory store is reported as `high` (hub_store of evt.watcher.stall.v9). Absent: 70. No v2 value."
+        },
+        "hub_store_critical_percent": {
+          "type": "integer",
+          "minimum": 2,
+          "maximum": 100,
+          "description": "Added (hgl-ai#8414): the share, in percent, at which such a store is reported as `critical`. Above hub_store_percent, with the default for a row that is absent (reader check). Absent: 90. No v2 value."
+        },
+        "hub_store_full_within": {
+          "type": "string",
+          "pattern": "^\\s*0*[0-9]{1,7}(s|m|h|d)?\\s*$",
+          "description": "Added (hgl-ai#8414): a store that is full in less than this at its present growth is `critical` too, whatever its share. Zero, such as `0s`: the time left is not judged. Absent: 6h. No v2 value."
+        },
+        "hub_store_growth_over": {
+          "type": "string",
+          "pattern": "^\\s*0*[1-9][0-9]{0,6}(s|m|h|d)?\\s*$",
+          "description": "Added (hgl-ai#8414): the time, back from now, over which the growth of a store is measured. More than zero. Absent: 30m. No v2 value."
+        },
         "scheduler_stale": {
           "type": "string",
           "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",

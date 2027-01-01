@@ -43,7 +43,11 @@ A shape shared by every unit has a bare name in `common/`: `envelope.v1`, `reply
    than two versions named.
 
 Contracts older than this rule may break 1, 2 and 4; their next change-over brings them
-in line.
+in line. One exception, by the operator's ruling on hgl-ai#8414 (q-0b1599e3):
+`evt.watcher.stall`, and no other id, may stand in four versions, v2, v4, v6 and v9, until
+the hub holds none of the first three. That day is 14 days, the age of the stream `EVT`, after
+the watcher that writes v9 alone is installed. hgl-ai#8518 records the date, deletes the old
+versions and then removes this exception.
 
 Enforced today:
 
@@ -1569,6 +1573,89 @@ tree, no round end, and a new session. The note gives the controller no new righ
    `evt.coordinator.decision.v2` take a decision without an issue and make no task of it.
 3. The coordinator publishes the decision and sends the note (hgl-ai#7984). Until then it
    does neither, since a note sent earlier would only fail its turn.
+
+## The hub's store as a whole
+
+A full store refuses every write, so all units stop at once. `hub_store` of
+`evt.watcher.stall.v9` says so early, for the file store and the memory store each
+(hgl-ai#8414).
+
+**Source.** `/jsz` on the hub's monitor port, at the address `[hub_store] monitor` of the
+host file. It gives the use and the limit of each store and the size of each stream. The
+watcher runs on the hub's host and needs no right on the hub. A store without a limit is not
+judged.
+
+| Level | Reported when | Over when |
+| --- | --- | --- |
+| `high` | the store is at `hub_store_percent` or more | it is below that share |
+| `critical` | it is at `hub_store_critical_percent` or more, or full in less than `hub_store_full_within` | it is below that share and no longer full within that time |
+
+`critical` can come without `high`, where a store below the first share grows fast. The key is
+store and level, so a store has at most two incidents. Each is reported once and not repeated
+while it holds, also where its figures or the row in `limit` change. No event says that it is
+over: after that, a new crossing is a new event.
+
+The rows are in `stall_limits` of `doc.rules.v2`. Where one is absent, its default holds:
+
+| Row | Default |
+| --- | --- |
+| `hub_store_percent` | 70 |
+| `hub_store_critical_percent`, above the first | 90 |
+| `hub_store_full_within`; zero: the time left is not judged | 6h |
+| `hub_store_growth_over`, more than zero | 30m |
+
+Growth is the change of the use over the last `hub_store_growth_over`, as bytes in an hour. The
+watcher judges the time left, and works out `hours_left`, by the growth before any rounding.
+`growth_bytes_per_hour` is that growth rounded up to a whole byte, so a store that grows, however
+slowly, has at least 1.
+Until the watcher has figures for that long, also after a restart, `growth_bytes_per_hour` is
+absent, and the time left raises no alarm and ends none. Figures that cannot be read also
+do neither. `hours_left` is there only where the store grows, in whole hours rounded down: 0
+is less than an hour.
+
+The schema cannot say these, so the reader checks them: `largest` has at most three streams,
+largest first, and the second share is above the first, with the default for an absent row. A
+watcher that finds rules with shares in another order takes both defaults. The `reader-bad`
+examples show each.
+
+**The version.** v9 stands alone, as [the version rule](#when-a-version-goes) asks: it has
+each kind of v8, with the same fields, meaning and reader checks (the three sections on v6, v7
+and v8 above), and refers to no older version. No unit writes v7 or v8, so the hub holds
+neither: where the rollouts above have a unit read or write one of them, it takes v9, in the
+order below.
+
+**Rollout.** v2, v4, v6 and v9 stand side by side for a time, by the exception beside the
+version rule. Each step is installed before the next one lands.
+
+1. Both readers take v9, with the reader checks of every kind, beside v2, v4 and v6, which the
+   hub still holds. They land in this order, so that no fifth version is ever named:
+   1. The notifier (hgl-ai#8415), the only unit that names v8, takes v9 in its place.
+   2. State (hgl-ai#8426) adds v9. It goes there from v6 and names neither v7 nor v8.
+2. The watcher writes v9 and no other version (hgl-ai#8452), also for a stall recovered from
+   its outbox, and reports `hub_store` (hgl-ai#8402). Its `provides` has v9 and keeps v2, v4
+   and v6. A kind whose own rollout is not done is not reported yet.
+3. 14 days after step 2 the last v2, v4 and v6 have left the stream. Then, by hgl-ai#8518,
+   State and the notifier drop them from `consumes`, after them the watcher from `provides`,
+   and the next contracts change deletes each version that no `unit.toml` names.
+
+Before step 2 too:
+
+- The watcher's card (`design/v3/3-contracts.md`) lists the monitor port under Reads and this
+  stall under Guarantees, and its Never allows the defaults above (hgl-ai#8417).
+- A row of `urgent` in `doc.rules` names `hub_store` with the level `critical`, in the
+  defaults and in the rules in force (hgl-ai#8416). Without it the alarm goes to the digest
+  alone.
+
+What deploy makes of this order:
+
+- It holds a watcher that drops a version from `provides` while an installed or kept reader
+  consumes it. So in step 3 `provides` loses a version after the readers do, and that roll can
+  wait until no reader keeps a version from before.
+- No version of the watcher may provide v9 before step 1 is installed on every host. Once one
+  that does is wanted, deploy holds each reader of v9 until that watcher is installed, and the
+  watcher would go first. Until then nobody provides v9, which holds no reader.
+- To go back from step 2, a new version of the watcher writes the older versions again and
+  keeps v9 in `provides`. The 14 days start again once v9 alone is written.
 
 ## Programs of landed main in a turn
 
