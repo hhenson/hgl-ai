@@ -65,6 +65,7 @@ fn installed_contracts() {
                 | "landing-attempt.v6"
                 | "landing-attempt.v7"
                 | "landing-attempt.v8"
+                | "landing-attempt.v9"
                 | "evt.lander.landed.v1"
                 | "receiver-answer.v1"
                 | "health.v1"
