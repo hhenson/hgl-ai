@@ -714,6 +714,37 @@ mod tests {
     }
 
     #[test]
+    fn an_unrelated_exit_in_every_second_pass_leaves_the_sweep_to_be_repeated() {
+        // A member can fork and exit at each of these PIDs just the same, so
+        // the sweep proves nothing. The next one within the budget can.
+        let fresh: Vec<[u32; 2]> = (100..115).map(|pid| [7, pid]).collect();
+        let mut spoiled: Vec<&[u32]> = vec![&[7]];
+        spoiled.extend(fresh.iter().map(|pids| &pids[..]));
+        for (wait, clean) in [(0, false), (1, true)] {
+            let now = Cell::new(Duration::ZERO);
+            let mut sweeps = 0;
+            let result = drain(
+                Duration::ZERO,
+                Duration::from_secs(wait),
+                |_| {
+                    sweeps += 1;
+                    let lists: &[&[u32]] = if sweeps < 3 { &spoiled } else { &[&[7], &[7]] };
+                    sweep(lists, |_| Seen::Missing).0
+                },
+                || now.get(),
+                |d| now.set(now.get() + d),
+            );
+            if clean {
+                result.unwrap();
+                assert_eq!(sweeps, 3);
+            } else {
+                let error = result.unwrap_err().to_string();
+                assert_eq!(error, "process exited during session verification");
+            }
+        }
+    }
+
+    #[test]
     fn a_handoff_at_any_pid_is_followed_or_leaves_a_gap() {
         let chains: [&[&[u32]]; 4] = [
             // 1000 was reserved before the first list and visible after it.
