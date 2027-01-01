@@ -158,11 +158,13 @@ impl Memory {
         }
         // What bounds the step's start. Where two do, one alone changes nothing.
         let mut bounds = Vec::new();
-        if stuck.bound == Bound::Pool && rules.capped {
+        let lowers = rules.reserve >> 30 > 0;
+        // A larger pool needs room that the reserve leaves, or can leave.
+        if stuck.bound == Bound::Pool && rules.capped && (lowers || !rules.reserve_binds) {
             bounds.push(set("raise", "step_pool_gib", rules.pool_gib.into(), "GIB"));
         }
         let reserve = stuck.bound == Bound::Host || rules.reserve_binds;
-        if reserve && rules.reserve >> 30 > 0 {
+        if reserve && lowers {
             bounds.push(set("lower", "step_reserve_gib", rules.reserve >> 30, "GIB"));
         }
         if !bounds.is_empty() {
@@ -360,6 +362,13 @@ mod tests {
         let said = fix(&memory);
         let (pool, reserve) = said.split_once(" and also ").unwrap();
         assert!(pool.contains("raise step_pool_gib") && reserve.contains("lower step_reserve_gib"));
+        // The pool is all of the host's memory.
+        memory.rules.reserve = 0;
+        let said = fix(&memory);
+        assert!(!said.contains("step_pool_gib") && !said.contains("step_reserve_gib"));
+        // Without a reserve a smaller pool can still grow.
+        memory.rules.reserve_binds = false;
+        assert!(fix(&memory).contains("raise step_pool_gib"));
     }
 
     #[test]

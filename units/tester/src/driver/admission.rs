@@ -494,7 +494,10 @@ impl Host {
                 false => Lever::None,
             },
             Some(_) if exclusive => Lever::None,
-            Some(_) if !self.reserves_limit() => Lever::Jobs,
+            Some(_) if !self.reserves_limit() => match jobs > 1 {
+                true => Lever::Jobs,
+                false => Lever::None,
+            },
             // The reservation is the limit that ends the step, and that is not for tuning.
             _ if step.memcap_gb.is_some() => Lever::None,
             _ => Lever::Unmeasured,
@@ -3226,6 +3229,11 @@ mod tests {
         assert_eq!(lever(&limit, 100), Lever::None);
         assert_eq!(lever(&plain, 100), Lever::Unmeasured);
         assert_eq!(lever(&jobs, 100), Lever::Jobs);
+        // No step runs with fewer than one job, also where its budget holds only one.
+        for one in ["jobs=1", "job_budget_mib=1024"] {
+            let one = step(&format!("memory_per_job_mib=1024\n{one}"));
+            assert_eq!(lever(&one, 100), Lever::None);
+        }
         measured(&host, 20, 8);
         for step in [&limit, &plain, &jobs] {
             assert_eq!(lever(step, 100), Lever::Percent);
