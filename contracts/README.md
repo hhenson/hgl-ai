@@ -143,7 +143,7 @@ pattern is v2's check of that field.
 
 ## Reserved unit names
 
-No directory under `units/` has one of these names. Where a contract holds a unit,
+No directory under `units/` or `libs/` has one of these names. Where a contract holds a unit,
 each stands for a part of a repository that is not under `units/`:
 
 | Name | What it is |
