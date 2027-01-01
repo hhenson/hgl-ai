@@ -264,15 +264,21 @@ impl Following {
                     let tests = test_slots(&section, &lane.cfg.host)?;
                     let policy = queue::policy::Policy::read(&section, &lane.cfg.host)?;
                     let artifacts = figures::artifacts(&cfg)?;
-                    if let Some(pool) = pool {
-                        pool.adjust(&cfg)?;
-                    } else {
-                        let rules = figures::Rules::unpooled(&cfg);
-                        *lane.serial_jobs.write().unwrap() = rules;
-                    }
-                    apply_resource_limit(&lane, figures::resource_store(&cfg));
-                    lane.artifact_limit.set(artifacts);
-                    slots.configure(cfg.slots.unwrap_or(cfg.concurrency.max(1)), tests, policy);
+                    let (mut operating, waits) = crate::operating::Rules::parse(&section, &lane.cfg.host)?;
+                    operating.peer_slots.retain(|peer, _| lane.cfg.peers.contains_key(peer));
+                    lane.cfg.waits.apply_rules(waits, || {
+                        if let Some(pool) = pool {
+                            pool.adjust(&cfg)?;
+                        } else {
+                            let rules = figures::Rules::unpooled(&cfg);
+                            *lane.serial_jobs.write().unwrap() = rules;
+                        }
+                        apply_resource_limit(&lane, figures::resource_store(&cfg));
+                        lane.artifact_limit.set(artifacts);
+                        slots.configure(cfg.slots.unwrap_or(cfg.concurrency.max(1)), tests, policy);
+                        lane.operating.set(operating);
+                        Ok(())
+                    })?;
                     Ok(unknown)
                 },
             );
@@ -294,6 +300,19 @@ impl Following {
             };
             if let Some(n) = active["step_jobs"].as_u64() {
                 active["step_jobs"] = json!(n.min(processors as u64));
+            }
+            let operating = lane.operating.read();
+            let source = operating.source.unwrap_or(crate::exec::source::LIMITS);
+            let peer_slots: BTreeMap<_, _> = lane.cfg.peers.iter().map(|(name, peer)| {
+                (name, operating.peer_slots.get(name).copied().unwrap_or(peer.slots).max(1))
+            }).collect();
+            active["peer_slots"] = json!(peer_slots);
+            if let Some(remote) = &lane.cfg.remote {
+                active["probe_ms"] = json!(operating.probe_ms.unwrap_or(remote.lan.probe_ms));
+            } else {
+                active["source_cache_bytes"] = json!(operating.source_cache_bytes.or(lane.cfg.source_cache_bytes).unwrap_or(8 << 30));
+                active["cxx_history_rows"] = json!(operating.cxx_history_rows.or(lane.cfg.cxx_history_rows.map(std::num::NonZeroU16::get)).unwrap_or(1024));
+                active["source"] = json!({"entries": source.entries, "bytes": source.bytes, "depth": source.depth});
             }
             (applied, (active, pool_bytes))
         })

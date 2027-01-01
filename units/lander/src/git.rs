@@ -114,6 +114,14 @@ pub struct Pushed {
     pub(crate) receiver: String,
 }
 
+#[cfg(feature = "integration")]
+impl Pushed {
+    /// The structured refusal for this attempt, if the receiver sent one.
+    pub fn refusal(&self, nonce: &str) -> Option<crate::attempt::Refusal> {
+        crate::attempt::Refusal::read(&self.receiver, nonce)
+    }
+}
+
 pub(super) enum PushStatus {
     Pushed,
     Rejected,

@@ -212,7 +212,7 @@ fn a_line_is_redacted_escaped_and_bounded() {
         json!({"revision":9,"stamp":"20261218T160100Z","keys":sections,
             "reason":"é".repeat(200)}),
     ];
-    let text = view::log_lines(&events, false);
+    let text = view::log_lines(&events, false, &Value::Null);
     for leak in ["alice", "bysecret", "keysecret", "whysecret", "\x1b"] {
         assert!(!text.contains(leak), "leaked {leak:?}: {text}");
     }
@@ -276,4 +276,29 @@ fn the_json_flag_prints_the_selected_events() {
         let printed: Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(printed, want, "{args:?}");
     }
+}
+
+#[tokio::test]
+async fn the_log_uses_the_current_key_limit_for_historical_events() {
+    let (_, ctx) = fixture();
+    let base = change(&ctx, "base", "tasks_in_hand", json!(1)).await;
+    change(&ctx, "queue", "queue_priority", json!(["demo"])).await;
+    change(&ctx, "more-tasks", "tasks_in_hand", json!(2)).await;
+    let revert = message(
+        "operator",
+        "undo",
+        json!({"revert":base,"by":"op","reason":"restore"}),
+    );
+    let revision = ok(&ctx, &revert).await["revision"].to_string();
+    let filters = ["--from", &revision, "--to", &revision];
+    let original = log(&ctx, &filters).await.unwrap();
+    assert!(original.text.contains("[queue_priority, tasks_in_hand]"));
+
+    change(&ctx, "log-limit", "rules.max_log_keys", json!(1)).await;
+    let limited = log(&ctx, &filters).await.unwrap();
+    assert!(limited.text.contains("[queue_priority, +1 more]"));
+    assert_eq!(limited.value, original.value);
+
+    change(&ctx, "clear-limit", "rules.max_log_keys", Value::Null).await;
+    assert_eq!(log(&ctx, &filters).await.unwrap().text, original.text);
 }

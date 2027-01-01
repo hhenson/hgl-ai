@@ -40,6 +40,33 @@ there, also the front's `--config`, is a usage error.
 `hgl-ai issues` goes by the turn's relay and needs no credential; outside a turn it is refused.
 `serve`, `receive` and `hgl-ai forge` are refused there, and Git's hook is not compiled in.
 
+## Live operating settings
+
+The adaptor reads `doc.rules.rules` before startup and every 30 seconds, including
+in standby. The `forge` section can override `events` and the figures in
+`standby`, `comparison`, `refused`, `risk`, `read`, `tier`, `landed`,
+`decided`, `write`, `receipt` and `find`. For example,
+`forge.find.hits = 8` replaces the host file's hit count. Removing a field restores
+the local value, or the built-in default if the file omits it. Removing
+`forge.events` restores the startup subscriptions. Invalid updates leave the
+last usable overrides in force. Health reports the reason under `forge-rules`
+and shows the current event selection and figures in the respective checks.
+The `issues` check includes the effective `hits`, `visibility_looks` and
+`public_cache_s` (how long the cached public status can be used).
+
+`hgl-ai forge override` reads `forge.overrides.answer_wait_s` at invocation and
+falls back to its local wait if the override is absent or unreadable. The HTTP
+timeout remains a startup setting because write settlement can outlast the request
+and must stay above its transport timeout. Constants without fields in the
+contract retain their compiled values.
+
+Webhook signature verification, served repositories, writer identities and
+scopes, and independent receiver settings are controlled by the installation.
+The search directory and decision console URL are local settings. Rules can shorten
+the lifetime of cached public visibility within the host file’s limit.
+A lower valid local limit applies at the next search, including while an older
+rules snapshot is retained.
+
 ## Ways out
 
 ```
@@ -47,9 +74,9 @@ hgl-ai forge override read REPO N --reason TEXT [--thread ID] [--id ID]
 hgl-ai forge override skip|unskip MESSAGE --reason TEXT [--thread ID] [--id ID]
 ```
 
-The operator's own `[hub]` sends it. `override` alone lists the ways. Without an answer in
-`answer_wait_s` of `[forge.override]` (default `300`, read on the caller's own host) the
-outcome is not known: ask again with the `--id` that the command prints. In the table a
+The operator's own `[hub]` sends it. `override` alone lists the ways. If the effective
+`answer_wait_s` (default `300`) expires before an answer arrives, ask again with
+the `--id` that the command prints. In the table a
 command without its group is one of these.
 
 ```toml
@@ -148,8 +175,7 @@ row of a repository without `units/` has one scope, `paths = ["/"]`.
 
 The rows and the figures are read again at each attempt: a change needs no restart.
 A file that is not valid leaves the last good ones in force, and the health check
-`ready` says why. The other settings of `[forge]`, also `repositories` and
-`main_branch`, are read at the start only.
+`ready` says why. The adaptor reads `repositories` and `main_branch` at startup.
 
 **The worker.** A Ready names its task's worker in `seat_parts`: `impl` from the
 role `implementor`, `pin` from the role `pin-updater`. All else is the same for both.
