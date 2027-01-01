@@ -2660,6 +2660,195 @@ async fn disk_output_uses_the_current_rules_count() {
     assert!(with_default.contains("host-a=small"));
 }
 
+/// `watcher check` of one host with `trees` and `free` GB, with State's `inventory` beside it.
+async fn disk_check(trees: Value, free: u64, inventory: Option<Value>) -> command::WithValue {
+    let (mem, clock) = MemoryHub::scripted();
+    mem.connect("rules")
+        .doc_create(
+            "doc.rules.rules",
+            json!({"stall_limits": {"target_budget_gb": 1}}),
+        )
+        .await
+        .unwrap();
+    let mut host = json!({
+        "host": "host-a", "updated_at": utc_stamp(clock.now()), "free_measured": true,
+        "work_root_free_gb": free, "min_free_gb": 10,
+        "folded": {"place": 1, "id": "h1"}, "trees": trees
+    });
+    if let Some(rows) = inventory {
+        host["tree_inventory"] = rows;
+    }
+    mem.connect("state")
+        .doc_create("doc.state.host.host-a", host)
+        .await
+        .unwrap();
+    cmd::run_check(&mem.connect("watcher"))
+        .await
+        .unwrap_err()
+        .downcast()
+        .unwrap()
+}
+
+/// The text of that check on a full disk.
+async fn disk_lists(trees: Value, inventory: Option<Value>) -> String {
+    let text = disk_check(trees, 1, inventory).await.text;
+    assert!(text.contains("disk critical on host-a"), "{text}");
+    text
+}
+
+#[tokio::test]
+async fn disk_lists_are_of_a_host_whose_document_leaves_no_tree_out() {
+    let main = json!({"kind": "main", "key": "host-a=demo", "repo": "demo",
+        "size_bytes": 4_000_000_000_u64, "build_bytes": 3_000_000_000_u64});
+    let idle = json!({"kind": "task", "key": "host-a=demo=1",
+        "task": {"repo": "demo", "issue": 1}, "review": false,
+        "size_bytes": 9_000_000_000_u64, "build_bytes": 8_000_000_000_u64});
+    let listed = |text: &str| {
+        let lists = ["build output over 1 GB: ", "largest trees: "];
+        lists.map(|list| text.contains(&format!("{list}host-a=demo")))
+    };
+    // An idle main row passes both versions.
+    for id in ["doc.state.host.v1", "doc.state.host.v2"] {
+        let doc = json!({"host": "host-a", "folded": {"place": 1, "id": "h1"}, "trees": [main]});
+        assert!(schema::accepts(id, &doc), "{id}");
+    }
+    let mut built = main.clone();
+    built["user"] = json!("builder");
+    for (what, trees, inventory, lists) in [
+        (
+            "passes both, whole",
+            json!([main]),
+            Some(json!([main])),
+            true,
+        ),
+        (
+            "passes both, one dropped",
+            json!([main]),
+            Some(json!([idle, main])),
+            false,
+        ),
+        ("passes both, no inventory", json!([main]), None, true),
+        ("inventory null", json!([main]), Some(Value::Null), false),
+        (
+            "inventory no list",
+            json!([main]),
+            Some(json!({"rows": 1})),
+            false,
+        ),
+        ("v2 alone", json!([idle, main]), None, true),
+        ("v1 alone", json!([built]), Some(json!([main])), false),
+    ] {
+        let text = disk_lists(trees, inventory).await;
+        assert_eq!(listed(&text), [lists; 2], "{what}: {text}");
+    }
+}
+
+#[tokio::test]
+async fn a_tree_whose_key_names_another_row_is_left_out_and_named() {
+    let row = |key: &str, more: Value| {
+        let mut row = json!({"key": key, "task": {"repo": "demo", "issue": 12},
+            "review": false, "size_bytes": 4_000_000_000_u64, "build_bytes": 3_000_000_000_u64});
+        row.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        row
+    };
+    let main = |key: &str| {
+        let mut row = row(key, json!({"kind": "main", "repo": "demo"}));
+        row.as_object_mut().unwrap().remove("task");
+        row
+    };
+    let good = [
+        row("host-a=demo=12", json!({})),
+        row("host-a=demo=12=gate", json!({"kind": "gate"})),
+        row("host-a.w1.demo-12", json!({"seat": "w1"})),
+        row(
+            "host-a.w1.demo-12-review",
+            json!({"seat": "w1", "review": true}),
+        ),
+        main("host-a=demo"),
+    ];
+    let bad = [
+        row("host-b=demo=12", json!({})),
+        row("host-a=other=12", json!({})),
+        row("host-a=demo=13", json!({})),
+        row("host-b=demo=12=gate", json!({"kind": "gate"})),
+        row("host-a.w2.demo-12", json!({"seat": "w1"})),
+        row("host-a.w1.demo-13", json!({"seat": "w1"})),
+        row("host-a.w3.demo-12-review", json!({"seat": "w3"})),
+        main("host-a=other"),
+        main("host-b=demo"),
+    ];
+    let key = |row: &Value| row["key"].as_str().unwrap().to_owned();
+    let doc = json!({"host": "host-a", "folded": {"place": 1, "id": "h1"},
+        "trees": good.iter().chain(&bad).collect::<Vec<_>>()});
+    // The schema cannot tell them apart.
+    assert!(schema::accepts("doc.state.host.v2", &doc));
+    let (trees, misnamed) = disk::trees_from_host(&doc);
+    let labels: Vec<_> = trees.into_iter().map(|t| t.label).collect();
+    assert_eq!(labels, good.iter().map(key).collect::<Vec<_>>());
+    assert_eq!(misnamed, bad.iter().map(key).collect::<Vec<_>>());
+
+    // The check is incomplete, also where nothing else is wrong, and its disk check goes on.
+    for (free, stalls) in [(1, 1), (100, 0)] {
+        let err = disk_check(json!([good[0], bad[2]]), free, None).await;
+        let fault = "doc.state.host.host-a: tree key host-a=demo=13 names another tree";
+        assert_eq!(err.value["state_errors"], json!([fault]));
+        assert_eq!(err.value["stalls"].as_array().unwrap().len(), stalls);
+        assert!(!err.text.contains("fleet healthy"), "{}", err.text);
+        assert!(!err.text.contains("host-a=demo=13"), "{}", err.text);
+        assert!(err.text.contains("host-a=demo=12"), "{}", err.text);
+    }
+}
+
+#[test]
+fn a_tree_row_is_read_by_the_value_of_its_numbers() {
+    let read = |key: &str, issue: Value| {
+        let doc = json!({"host": "host-a", "folded": {"place": 1, "id": "h1"}, "trees": [
+            {"key": key, "task": {"repo": "demo", "issue": issue}, "review": false,
+             "size_bytes": 4e9, "build_bytes": 3e9}]});
+        assert!(schema::accepts("doc.state.host.v2", &doc), "{doc}");
+        disk::trees_from_host(&doc)
+    };
+    let (trees, misnamed) = read("host-a=demo=12", json!(12.0));
+    assert!(misnamed.is_empty(), "{misnamed:?}");
+    assert_eq!(
+        (trees[0].size_bytes, trees[0].build_bytes),
+        (4_000_000_000, Some(3_000_000_000))
+    );
+    // From 2^53 on a float can stand for another integer of the wire, so it names no row.
+    let wire = |text: &str| serde_json::from_str::<Value>(text).unwrap();
+    for (key, issue, same) in [
+        ("9007199254740991", "9007199254740991.0", true),
+        ("9007199254740992", "9007199254740992.0", false),
+        ("9007199254740992", "9007199254740993.0", false),
+        ("9007199254740993", "9007199254740993", true),
+        ("9007199254740992", "9007199254740993", false),
+    ] {
+        let (trees, misnamed) = read(&format!("host-a=demo={key}"), wire(issue));
+        let counts = (usize::from(same), usize::from(!same));
+        assert_eq!((trees.len(), misnamed.len()), counts, "{key} {issue}");
+    }
+    // A size names nothing, so no size that the schema takes is lost. Nor is a row without a key.
+    for (bytes, read) in [
+        ("9007199254740991.0", (1 << 53) - 1),
+        ("9007199254740992.0", 1 << 53),
+        ("1e30", u64::MAX),
+    ] {
+        let doc = json!({"host": "host-a", "folded": {"place": 1, "id": "h1"}, "trees": [
+            {"seat": "w1", "task": {"repo": "demo", "issue": wire(bytes)}, "review": false,
+             "size_bytes": wire(bytes), "build_bytes": wire(bytes)}]});
+        assert!(schema::accepts("doc.state.host.v2", &doc), "{doc}");
+        let (trees, misnamed) = disk::trees_from_host(&doc);
+        assert!(misnamed.is_empty(), "{misnamed:?}");
+        for list in [largest(&trees, 5), over_budget(&trees, 1, 5)] {
+            assert_eq!(list.len(), 1, "{bytes}");
+            assert_eq!(list[0].1, read, "{bytes}");
+            assert!(list[0].0.starts_with("demo#"), "{list:?}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn health_checks_are_of_the_rules_and_the_ledger() {
     let (mem, clock) = MemoryHub::scripted();

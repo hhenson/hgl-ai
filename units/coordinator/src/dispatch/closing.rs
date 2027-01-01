@@ -922,7 +922,7 @@ impl Handling<'_> {
         if evidence != Evidence::Unknown {
             return Ok(evidence);
         }
-        let until = hub.clock().now() + chrono::Duration::seconds(self.bind_seconds.into());
+        let until = hub.clock().now() + chrono::Duration::seconds(self.bind_seconds().into());
         let answer = self.reading.ask(hub, bind.void(), until).await?;
         let evidence = reconcile((hub, &self.reading), &bind, "", &mut None).await?;
         if evidence == Evidence::Unknown && matches!(answer, Answer::NoAnswer { .. }) {
