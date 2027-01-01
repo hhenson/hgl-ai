@@ -16,7 +16,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use async_nats::jetstream::{consumer::DeliverPolicy, stream::Stream};
+use async_nats::StatusCode;
+use async_nats::jetstream::consumer::{DeliverPolicy, PullConsumer, pull::BatchConfig};
+use async_nats::jetstream::stream::Stream;
 use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt};
 use hgl_ai_kit::hub::cred::Credential;
@@ -3054,6 +3056,51 @@ async fn waits_until(hub: &LaidOut) -> String {
     format!("waits for a message that the former process holds, until {until}")
 }
 
+/// The next pull of the service of `sample`, which health needs to name a former delivery.
+struct NextPull {
+    consumer: PullConsumer,
+    client: async_nats::Client,
+    pulls: async_nats::Subscriber,
+}
+
+impl NextPull {
+    /// From before the service starts. Its consumer is there already.
+    async fn watch(hub: &LaidOut) -> Self {
+        let client = hub.admin_client().clone();
+        let pulls = "$JS.API.CONSUMER.MSG.NEXT.EVT.sample~sample";
+        let pulls = client.subscribe(pulls).await.unwrap();
+        // Answered on the same connection, so the hub has the subscription before it.
+        let events = hub.admin().get_stream("EVT").await.unwrap();
+        let consumer = events.get_consumer("sample~sample").await.unwrap();
+        Self {
+            consumer,
+            client,
+            pulls,
+        }
+    }
+
+    /// Once the pull waits at the hub, where `service` is the service's own connection.
+    ///
+    /// The pull seen here may not be in the consumer's queue yet. The hub reads a connection
+    /// in turn and queues a pull as it reads it, so it is there once the hub has answered
+    /// what the service's connection asked after it. The hub takes that queue in turn too:
+    /// once it has answered a later pull, the service's waits.
+    async fn waits(mut self, service: &dyn Hub) {
+        self.pulls.next().await.expect("the service's pull");
+        service.doc_get("doc.sample.none").await.unwrap();
+        let inbox = async_nats::Subject::from(self.client.new_inbox());
+        let mut answers = self.client.subscribe(inbox.clone()).await.unwrap();
+        let now = BatchConfig {
+            batch: 1,
+            no_wait: true,
+            ..Default::default()
+        };
+        self.consumer.request_batch(now, inbox).await.unwrap();
+        let answer = answers.next().await.expect("the hub's answer");
+        assert!(answer.status.is_some_and(|s| s != StatusCode::OK));
+    }
+}
+
 /// Its message is done at once.
 struct Quick;
 
@@ -3123,7 +3170,9 @@ async fn health_names_a_message_that_a_former_process_holds_until_it_is_back() {
     let place = sample.publish().await;
     let held = former.next().await.unwrap().unwrap();
     drop(former);
+    let pull = NextPull::watch(&sample.laid).await;
     let mut service = sample.start().await;
+    pull.waits(&*sample.hub).await;
     let health = sample.health().await;
     assert_eq!(health["level"], "warn", "{health}");
     assert_eq!(health["detail"], waits_until(&sample.laid).await);
@@ -3281,6 +3330,7 @@ mod stopped {
         let (ended, ()) = tokio::join!(service.wait(), rest);
         assert_eq!(ended.unwrap().success(), !matches!(how, How::Killed));
         if matches!(how, How::Killed) {
+            let pull = NextPull::watch(&hub).await;
             let next = hgl_ai_kit::Service::new("sample", "v1", sample.clone())
                 .boot(clock.now(), None)
                 .host_file(&host)
@@ -3288,6 +3338,7 @@ mod stopped {
                 .start(Quick)
                 .await
                 .unwrap();
+            pull.waits(&*sample).await;
             let health = sample_health(&operator, clock.now()).await;
             assert_eq!(health["detail"], waits_until(&hub).await);
             next.stop_unless(std::future::ready(())).await;
