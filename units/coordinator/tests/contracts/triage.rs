@@ -641,18 +641,20 @@ async fn the_lists_of_triage_keep_to_the_reads_of_the_host_file() {
         assert!(early(&r).await.is_empty());
         assert_eq!(*gets.lock().unwrap(), (0, most));
 
+        // Each has a retry that is due. The watch publishes one only after its whole list.
         for n in 0..4 {
-            let doc = json!({"repo":format!("other-{n}"),"opened":[]});
+            let at = utc_stamp(r.ctx.hub.clock().now());
+            let pass = json!({"note":format!("triage-{n}"),"to":"triage","cause":"daily",
+                "at":at,"place":1,"ended":{"at":at,"how":"failed"},"retry_at":at});
+            let doc = json!({"repo":format!("other-{n}"),"pass":pass,"opened":[]});
             let key = format!("doc.coordinator.triage.other-{n}");
             r.ctx.hub.doc_create(&key, doc).await.unwrap();
         }
         *gets.lock().unwrap() = (0, 0);
         let live = hgl_ai_coordinator::Live::at(file.0.clone());
-        let mut watch = Box::pin(hgl_ai_coordinator::watch_retries(ctx.hub.clone(), live));
-        for _ in 0..50 {
-            assert!(futures::poll!(&mut watch).is_pending());
-            // The reads in hand are woken once this task gives way.
-            tokio::task::yield_now().await;
+        tokio::select! {
+            never = hgl_ai_coordinator::watch_retries(ctx.hub.clone(), live) => match never {},
+            () = r.p.hub.until(|_| !r.retry_wakes().is_empty()) => (),
         }
         assert_eq!(*gets.lock().unwrap(), (0, most));
     }
