@@ -103,6 +103,9 @@ impl History {
         if saved.mended.is_none() {
             saved.mended = self.mended.take();
         }
+        // Both are of this same EVT.
+        saved.shared = std::mem::take(&mut self.shared);
+        saved.stored = self.stored.clone();
         saved.health = self.health.take();
         *self = saved;
         self.report_health();

@@ -148,6 +148,11 @@
               "type": "string",
               "minLength": 1,
               "description": "A claim that could not be read: where on the host its file now is, whole."
+            },
+            "reader": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Added (hgl-ai#8146): the name of the reader's own tree (cmd.tree.make `at`) that had the claim; it goes by the task's tree's `key`. Absent: the claim was on the tree of `key` itself."
             }
           },
           "required": [

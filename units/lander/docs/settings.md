@@ -18,17 +18,19 @@
 | `figures.lease_seconds` | 120 | repository lease. A change takes a new lease at the next look |
 | `figures.lease_refreshes` | 3 | looks within one lease, at least 2 |
 | `figures.lease_retries` | 1 | new leases tried for one ask after a lost one |
+| `figures.not_ready_seconds` | 900 | seconds of unchanged stale evidence before the landing health check warns. Must be positive. The wait starts again after a restart or a change of reason. |
 | `figures.recheck_seconds` | 60 | longest wait before another look, within the share above |
 | `figures.refusal_retry_seconds` | 3 | wait after a refused push, once fenced and settled |
 | `figures.retry_seconds` | 30 | wait after other errors |
 | `figures.ask_seconds` | 30 | wait for a gate request or cancellation reply |
 | `figures.gates_ahead` | 6 | how many asks have a gate under way [at once](gates-ahead.md#gates-ahead), at least 1. With 1 only the first in line, and those that no builder took before. The builder's own limits say what runs |
 | `train_repositories` | [] | opt-in for repository trains with the sole `repository` target and for unit trains with named gate targets, including a single named unit. Unit trains require the coordinated Forge receiver switch described under [shared trains](trains.md#shared-trains-6010) |
+| `figures.train_reads` | 4 | maximum simultaneous pull reads per repository during train formation. Use 1 for serial reads |
 | `figures.batch` | 16 | maximum members in a new train. 0 pauses new shared trains of either kind and drains issued work and prior pushes. Individual gates under way can finish |
 | `figures.trains` | 4 | concurrent shared gates across selected repositories. 0 holds fresh trains |
 | `figures.recipe_min_others` | 4 | minimum other ready changes that can pass a root recipe edit. Set `recipe_wait.<repo>.min_others` for one repository |
 | `figures.recipe_max_trains` | 2 | maximum trains that can land ahead of a root recipe edit. Set `recipe_wait.<repo>.max_trains` for one repository. 0 gives the edit its turn immediately |
-| `figures.red_builds` | 24 | extra builds that [a red train](trains-red.md#a-red-train) may cost on one `main`. What does not fit is not sent, and the train waits for a person. 0 sends no change back |
+| `figures.red_builds` | 24 | extra builds (probes, repeats, and one for each change that goes back without a probe) that [a red train](trains-red.md#a-red-train) may cost on one `main`. What does not fit is not sent, and the train waits for a person. 0 sends no change back |
 | `figures.train_recheck_seconds` | 180 | wait after a train lands for its remaining members to qualify on the new main. 0 forms the next gate immediately |
 | `figures.stack_ahead` | 0 | on how many changes ahead of it a gate [may stand](gate.md#a-gate-on-top-of-those-ahead). With 0 on none |
 | `figures.risk_seconds` | 60 | wait for the forge to read the risk again, never past the lease |

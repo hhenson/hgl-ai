@@ -32,9 +32,19 @@ fn open(path: &Path) -> std::io::Result<std::fs::File> {
 impl FileLock {
     /// Take it, or `None` when another process (or handle) holds it.
     pub fn try_lock(path: &Path) -> std::io::Result<Option<FileLock>> {
+        Self::try_as(path, libc::LOCK_EX)
+    }
+
+    /// [`FileLock::shared`], or `None` while another process holds it exclusively. One that
+    /// only waits for that is not in the way.
+    pub fn try_shared(path: &Path) -> std::io::Result<Option<FileLock>> {
+        Self::try_as(path, libc::LOCK_SH)
+    }
+
+    fn try_as(path: &Path, kind: libc::c_int) -> std::io::Result<Option<FileLock>> {
         let f = open(path)?;
         // SAFETY: a valid descriptor.
-        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        if unsafe { libc::flock(f.as_raw_fd(), kind | libc::LOCK_NB) } == 0 {
             return Ok(Some(FileLock(f)));
         }
         let e = std::io::Error::last_os_error();
@@ -78,6 +88,14 @@ impl FileLock {
         f.write_all(bytes)
     }
 
+    /// Add to the locked file's contents.
+    pub fn append(&self, bytes: &[u8]) -> std::io::Result<()> {
+        use std::io::{Seek, Write};
+        let mut f = &self.0;
+        f.seek(std::io::SeekFrom::End(0))?;
+        f.write_all(bytes)
+    }
+
     /// Whether `path` still names the locked file: another process may have removed a
     /// stale lock file and created a new one there since it was opened.
     pub fn is_at(&self, path: &Path) -> bool {
@@ -108,10 +126,21 @@ impl FileLock {
     /// does not hold up the end of the program, as a blocking task of the runtime
     /// would. If nobody waits any longer, the thread lets the lock go.
     pub async fn wait(path: PathBuf) -> std::io::Result<FileLock> {
+        Self::wait_for(move || FileLock::lock(&path)).await
+    }
+
+    /// [`FileLock::shared`] in the same way.
+    pub async fn wait_shared(path: PathBuf) -> std::io::Result<FileLock> {
+        Self::wait_for(move || FileLock::shared(&path)).await
+    }
+
+    async fn wait_for(
+        take: impl FnOnce() -> std::io::Result<FileLock> + Send + 'static,
+    ) -> std::io::Result<FileLock> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         std::thread::Builder::new()
             .name("lock".into())
-            .spawn(move || drop(tx.send(FileLock::lock(&path))))?;
+            .spawn(move || drop(tx.send(take())))?;
         rx.await.map_err(std::io::Error::other)?
     }
 

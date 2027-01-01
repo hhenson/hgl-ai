@@ -98,6 +98,151 @@ async fn handoff_retry_and_verdict_replay_after_a_gap_and_interrupted_write() {
     assert_eq!(picture(&c).await, snapshots[5]);
 }
 
+const IMPL: &str = "doc.state.seat.worker.impl.demo.7";
+
+fn merged() -> [Value; 2] {
+    [
+        example("evt.builder.built.v4", "ready-merged"),
+        example("evt.tester.verdict.v2", "ready-merged"),
+    ]
+}
+
+/// The verdict with another value in each field that has to match the build.
+fn mismatches(verdict: &Value) -> Vec<Value> {
+    let other = json!("3".repeat(40));
+    let fields = ["build", "head", "base_sha", "tree"];
+    let wrong = fields.map(|field| {
+        let mut v = verdict.clone();
+        v["body"][field] = other.clone();
+        match field {
+            "build" => v["body"][field] = json!("20261220-020100-ab0009"),
+            // The envelope agrees, so only the build can refute it.
+            "head" => v["env"]["about"][field] = other.clone(),
+            _ => {}
+        }
+        v
+    });
+    wrong.into()
+}
+
+#[tokio::test]
+async fn only_the_verdict_of_the_merged_ready_ends_its_wait_also_after_a_replay() {
+    let [pass, verdict] = merged();
+    let mut failed = verdict.clone();
+    failed["body"]["status"] = json!("fail");
+    failed["body"]["word"] = json!("fail");
+    for last in [&verdict, &failed] {
+        let mut events = vec![seat(&pass), pass.clone()];
+        events.extend(mismatches(&verdict));
+        events.push(last.clone());
+        // It compares the live picture with a restart and a replay at each step.
+        let states = replay_steps(&events).await;
+        let (end, waiting) = states[1..].split_last().unwrap();
+        for (n, state) in waiting.iter().enumerate() {
+            assert_eq!(state[IMPL]["waits"]["on"], "test", "{n}");
+            assert_eq!(state[IMPL]["waits"]["result"], "running", "{n}");
+        }
+        assert!(end[IMPL]["waits"].is_null());
+        assert_eq!(end["doc.state.task.demo.7"]["state"]["name"], "QUEUED");
+    }
+}
+
+#[tokio::test]
+async fn a_verdict_counts_only_once_its_build_is_seen() {
+    let [pass, verdict] = merged();
+    let stop = test_retry(&pass);
+    for stopped in [false, true] {
+        let mut early = vec![seat(&pass)];
+        early.extend(stopped.then(|| stop.clone()));
+        let first = early.len();
+        let open = if stopped { "not-run" } else { "running" };
+
+        // Only verdicts of another checkout came before the build.
+        let mut events = early.clone();
+        events.extend(mismatches(&verdict));
+        let built = events.len();
+        events.extend([pass.clone(), verdict.clone()]);
+        let states = replay_steps(&events).await;
+        for state in &states[first..built] {
+            assert_eq!(state[IMPL]["waits"]["result"] == "not-run", stopped);
+        }
+        assert_eq!(states[built][IMPL]["waits"]["result"], open);
+        assert!(states[built + 1][IMPL]["waits"].is_null());
+
+        // The right one came before it, and is used when the build comes.
+        let mut events = early;
+        events.extend([verdict.clone(), pass.clone()]);
+        let states = replay_steps(&events).await;
+        let waits = &states[first][IMPL]["waits"];
+        assert_eq!(waits["result"] == "not-run", stopped, "{waits}");
+        let end = &states[first + 1];
+        assert!(end[IMPL]["waits"].is_null(), "{}", end[IMPL]["waits"]);
+        assert_eq!(end["doc.state.task.demo.7"]["state"]["name"], "QUEUED");
+    }
+}
+
+#[tokio::test]
+async fn an_early_verdict_counts_after_the_build_that_an_ask_waits_for() {
+    let [pass, verdict] = merged();
+    // The ask waits for a build again, or for the test of an older build.
+    let stopped = retry(&pass);
+    let mut older = pass.clone();
+    older["body"]["id"] = json!("20261220-010000-ab0008");
+    let mut fresh = pass.clone();
+    fresh["body"]["replaces"] = older["body"]["id"].clone();
+    for (before, build, on) in [(stopped, pass, "build"), (older, fresh, "test")] {
+        let mut early = vec![seat(&build), before];
+        early.extend(mismatches(&verdict));
+        for right in [false, true] {
+            let mut events = early.clone();
+            events.extend(right.then(|| verdict.clone()));
+            let built = events.len();
+            events.extend([build.clone(), verdict.clone()]);
+            let states = replay_steps(&events).await;
+            for state in &states[1..built] {
+                assert_eq!(state[IMPL]["waits"]["on"], on);
+            }
+            let waits = &states[built][IMPL]["waits"];
+            assert_eq!(waits.is_null(), right, "{on}: {waits}");
+            if !right {
+                assert_eq!(waits["on"], "test");
+                assert_eq!(waits["result"], "running");
+            }
+            let end = &states[built + 1];
+            assert!(end[IMPL]["waits"].is_null(), "{on}");
+            assert_eq!(end["doc.state.task.demo.7"]["state"]["name"], "QUEUED");
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_build_of_an_ended_ask_opens_no_wait_after_an_early_verdict() {
+    let [pass, verdict] = merged();
+    let [start, _] = assign_turn_seven();
+    for early in mismatches(&verdict).into_iter().skip(1).chain([verdict]) {
+        let events = [seat(&pass), early, start.clone(), pass.clone()];
+        let states = replay_steps(&events).await;
+        assert!(states[3][IMPL]["waits"].is_null());
+    }
+}
+
+#[tokio::test]
+async fn a_verdict_of_the_head_alone_ends_its_wait_and_not_that_of_a_merged_ready() {
+    let alone = example("evt.builder.built.v4", "ready-head-alone");
+    let mut with_tree = alone.clone();
+    with_tree["body"]["tree"] = json!("2".repeat(40));
+    let [pass, _] = merged();
+    for (pass, ends) in [(alone, true), (with_tree, true), (pass, false)] {
+        let mut verdict = example("evt.tester.verdict.v2", "ready-head-alone");
+        verdict["env"]["about"] = pass["env"]["about"].clone();
+        verdict["body"]["build"] = pass["body"]["id"].clone();
+        let states = replay_steps(&[seat(&pass), pass, verdict]).await;
+        assert_eq!(states[1][IMPL]["waits"]["result"], "running");
+        let waits = &states[2][IMPL]["waits"];
+        assert_eq!(waits.is_null(), ends, "{waits}");
+    }
+}
+
 #[tokio::test]
 async fn same_task_asks_survive_other_seats_late_failures_and_gates() {
     let (_, c) = context();

@@ -32,6 +32,8 @@ pub const MAX_STALL_REPEAT_SECS: u64 = 604_800;
 /// `[notifier.tuning]`, each figure with a default and a range.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct Tuning {
+    /// Maximum EVT steps per digest or question read.
+    pub event_batch: u32,
     /// Seconds for one channel's attempt, the secret read included.
     pub attempt_seconds: u32,
     /// Seconds until an item that no channel took is tried again. The wait doubles.
@@ -74,6 +76,7 @@ pub struct Tuning {
 impl Default for Tuning {
     fn default() -> Self {
         Self {
+            event_batch: 256,
             attempt_seconds: 10,
             retry_min_seconds: 30,
             retry_max_seconds: 1800,
@@ -101,7 +104,12 @@ struct Key {
     slot: fn(&mut Tuning) -> &mut u32,
 }
 
-const KEYS: [Key; 11] = [
+const KEYS: [Key; 12] = [
+    Key {
+        name: "event_batch",
+        range: 1..=4096,
+        slot: |t| &mut t.event_batch,
+    },
     Key {
         name: "attempt_seconds",
         range: 1..=120,
@@ -164,6 +172,11 @@ const KEYS: [Key; 11] = [
 ];
 
 impl Tuning {
+    pub(crate) fn batch(self) -> std::num::NonZeroUsize {
+        std::num::NonZeroUsize::new(self.event_batch as usize)
+            .unwrap_or(std::num::NonZeroUsize::MIN)
+    }
+
     /// Take each good value of the table, and the default of each key it leaves out.
     fn apply(&mut self, table: Option<&Value>, bad: &mut Vec<String>) {
         let empty = Table::new();
@@ -347,6 +360,10 @@ impl Settings {
         }
         let t = &mut self.tuning;
         for Key { name, range, slot } in &KEYS {
+            // doc.rules.v2 has no batch-size override.
+            if *name == "event_batch" {
+                continue;
+            }
             rule_integer(section, name, range.clone(), slot(t))?;
         }
         for (min, max, lower, upper) in [
@@ -558,7 +575,10 @@ impl Operating {
 
     fn last_usable(&self, mut local: Settings) -> Settings {
         if let Some((tuning, repos)) = &self.last {
-            local.tuning = *tuning;
+            local.tuning = Tuning {
+                event_batch: local.tuning.event_batch,
+                ..*tuning
+            };
             local.gate_speed.clone_from(repos);
         }
         local
@@ -704,6 +724,21 @@ impl Live {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_size_follows_the_file_even_when_rules_are_unavailable() {
+        let mut operating = Operating::default();
+        let mut local = Settings::default();
+        local.tuning.event_batch = 32;
+        let rules = serde_json::json!({"notifier":{"event_batch":64,"title_chars":80}});
+        let active = operating.effective(local.clone(), Ok(&rules));
+        assert_eq!(active.tuning.batch().get(), 32);
+        assert_eq!(active.tuning.title_chars, 80);
+        local.tuning.event_batch = 128;
+        let fallback = operating.effective(local, Err("unavailable".into()));
+        assert_eq!(fallback.tuning.batch().get(), 128);
+        assert_eq!(fallback.tuning.title_chars, 80);
+    }
 
     #[test]
     fn rules_validate_the_effective_retry_pair_against_the_file() {
