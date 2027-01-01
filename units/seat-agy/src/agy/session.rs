@@ -844,11 +844,36 @@ fn note_forgotten(login: &Path, b: &Binding, tag: &Tag) -> io::Result<()> {
     if text.len() == before {
         return Ok(());
     }
+    write_record(login, b, &text)
+}
+
+/// Replace the record in one step. Its stage has one name for each binding, which the
+/// caller holds: what an earlier command left there when it was cut off goes first.
+fn write_record(login: &Path, b: &Binding, text: &[u8]) -> io::Result<()> {
     let mark = binding_path(login, login::forgotten_mark(login, b))?;
-    let records = mark.parent().unwrap();
-    private_dir(records)?;
-    let records = rustix::fs::openat(rustix::fs::CWD, records, DIR, rustix::fs::Mode::empty())?;
-    write_at(&records, &b.key(), &text)
+    private_dir(mark.parent().unwrap())?;
+    let staged = staged_record(&mark);
+    transaction::remove(&staged)?;
+    let written = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&staged)
+        .and_then(|mut file| {
+            file.write_all(text)?;
+            file.sync_all()
+        })
+        .and_then(|()| fs::rename(&staged, &mark));
+    if written.is_err() {
+        let _ = transaction::remove(&staged);
+    }
+    written
+}
+
+/// No binding's key begins with a dot.
+fn staged_record(mark: &Path) -> PathBuf {
+    let key = mark.file_name().unwrap().to_string_lossy();
+    mark.with_file_name(format!(".{key}.new"))
 }
 
 /// Carry the forgotten record into the held binding, for the confined turn
@@ -1054,7 +1079,7 @@ pub fn settle(login: &Path, b: &Binding, dir: &Held) {
 
 fn clear_forgotten(login: &Path, b: &Binding, saved: impl Fn(&str) -> bool) -> io::Result<()> {
     match updated_record(login, b, saved)? {
-        Some((mark, text)) => write(&mark, text.as_bytes()),
+        Some((_, text)) => write_record(login, b, text.as_bytes()),
         None => Ok(()),
     }
 }
@@ -1112,7 +1137,7 @@ fn lock_ended(login: &Path) -> io::Result<Lock> {
 /// Publish what is staged as what ended `now`, under a name that no earlier transcript
 /// has: a second one of the same millisecond is `<binding>.again-2.<end>`, with the same
 /// time to go. The caller holds [`lock_ended`], so the name stays free.
-fn publish_ended(ended: &Path, binding: &str, now: DateTime<Utc>) -> io::Result<()> {
+fn publish_ended(ended: &Path, binding: &str, now: DateTime<Utc>) -> io::Result<PathBuf> {
     let end = now.format(ENDED);
     let mut to = ended.join(format!("{binding}.{end}"));
     let mut n = 1;
@@ -1120,7 +1145,13 @@ fn publish_ended(ended: &Path, binding: &str, now: DateTime<Utc>) -> io::Result<
         n += 1;
         to = ended.join(format!("{binding}.again-{n}.{end}"));
     }
-    fs::rename(ended.join(STAGED), to)
+    fs::rename(ended.join(STAGED), &to)?;
+    Ok(to)
+}
+
+/// Have the names in `dir` outlive a crash of the host.
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    fs::File::open(dir)?.sync_all()
 }
 
 /// Give the owner all permissions on `name` in `at`, and never on what a link there
@@ -1181,34 +1212,35 @@ fn open_conversations(dir: &Held) -> io::Result<Option<(OwnedFd, OwnedFd)>> {
 /// must not see, and a second name can be that of a sign-in.
 ///
 /// They go together, since a database without its log lacks messages: checked copies are
-/// staged, one rename publishes them, and only then does the binding lose its own. Cut off
-/// before the publication, this leaves the binding whole. Cut off between that and the
-/// next rename, the next forget keeps a second whole transcript. `copied` runs after each
-/// copy.
-fn keep(login: &Path, dir: &Held, now: DateTime<Utc>, mut copied: impl FnMut()) -> io::Result<()> {
-    use rustix::fs::{AtFlags, Dir, FileType, renameat, statat};
+/// staged, one rename publishes them, and only then does the binding lose its own. Each
+/// of these is on the disk before the next. Cut off before the publication, this leaves
+/// the binding whole. Cut off between that and the last rename, the next forget keeps a
+/// second whole transcript. What a process that a turn left running writes while they are
+/// copied fails this, and the next forget tries again.
+fn keep(
+    login: &Path,
+    dir: &Held,
+    now: DateTime<Utc>,
+    mut reached: impl FnMut(Step),
+) -> io::Result<()> {
+    use rustix::fs::{Stat, fstat, renameat};
     let Some((parent, from)) = open_conversations(dir)? else {
         return Ok(());
     };
     let mut files = Vec::new();
-    for entry in Dir::read_from(&from)? {
-        let entry = entry?;
-        let Ok(name) = entry.file_name().to_str() else {
-            continue;
-        };
-        let form = name.split_once('.');
-        if !form.is_some_and(|(id, form)| id_ok(id) && [DB, PB, LOG].contains(&form)) {
-            continue;
-        }
-        let stat = statat(&from, name, AtFlags::SYMLINK_NOFOLLOW)?;
-        if FileType::from_raw_mode(stat.st_mode as _) == FileType::RegularFile && stat.st_nlink == 1
-        {
-            files.push(name.to_owned());
-        }
+    for (name, _) in conversation_files(&from)? {
+        let file = open_to_copy(&from, &name)?;
+        files.push((name, file));
     }
     if files.is_empty() {
         return Ok(());
     }
+    // What is copied, once the owner's permissions are back on all of it.
+    let mut before = Vec::new();
+    for (name, file) in &files {
+        before.push((name.clone(), fstat(file)?));
+    }
+    reached(Step::Opened);
     // The binding's directory name, which also tells keys apart that differ in case.
     let name = dir.file_name().unwrap().to_string_lossy();
     let _lock = lock_ended(login)?;
@@ -1217,31 +1249,93 @@ fn keep(login: &Path, dir: &Held, now: DateTime<Utc>, mut copied: impl FnMut()) 
     transaction::remove(&staged)?;
     private_dir(&staged)?;
     let published = (|| {
-        let mut any = false;
-        for name in &files {
-            any |= copy_checked(&from, name, &staged.join(name))?;
-            copied();
+        for (name, file) in &files {
+            copy(file, &staged.join(name))?;
+            reached(Step::Copied);
         }
-        if any {
-            publish_ended(&ended, &name, now)
-        } else {
-            fs::remove_dir(&staged)
+        // Also none that came meanwhile, as a log does.
+        let states = |files: &[(String, Stat)]| -> Vec<_> {
+            let of = files.iter().map(|(name, stat)| (name.clone(), state(stat)));
+            of.collect()
+        };
+        if states(&conversation_files(&from)?) != states(&before) {
+            return Err(changed());
         }
+        sync_dir(&staged)?;
+        publish_ended(&ended, &name, now)
     })();
-    if let Err(e) = published {
-        // It can have filled the disk. The next one to hold the lock tries again.
-        let _ = transaction::remove(&staged);
-        return Err(e);
+    let published = match published {
+        Ok(published) => published,
+        Err(e) => {
+            // It can have filled the disk. The next one to hold the lock tries again.
+            let _ = transaction::remove(&staged);
+            return Err(e);
+        }
+    };
+    let detached = (|| {
+        sync_dir(&ended)?;
+        // That can be new too.
+        sync_dir(ended.parent().unwrap())?;
+        reached(Step::Published);
+        // All at once, so that a forget that fails after this keeps none of them again.
+        let conversations = Path::new(CONVERSATIONS).file_name().unwrap();
+        let aside = format!("conversations.{}", uuid::Uuid::new_v4());
+        Ok(renameat(&parent, conversations, &parent, aside)?)
+    })();
+    if detached.is_err() {
+        // The binding still has all of it, and each retry would add another.
+        let _ = transaction::remove(&published);
     }
-    // All at once, so that a forget that fails after this keeps none of them again.
-    let conversations = Path::new(CONVERSATIONS).file_name().unwrap();
-    let aside = format!("conversations.{}", uuid::Uuid::new_v4());
-    Ok(renameat(&parent, conversations, &parent, aside)?)
+    detached
 }
 
-/// Copy the conversation file `name` in `from` to `to`, with its time. `false`: it is no
-/// longer a file with this name alone.
-fn copy_checked(from: &OwnedFd, name: &str, to: &Path) -> io::Result<bool> {
+/// How far [`keep`] is, for a test that stops it there or changes a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    Opened,
+    Copied,
+    Published,
+}
+
+fn changed() -> io::Error {
+    io::Error::other("a conversation changed while it was copied")
+}
+
+/// What a write to a file, or another file in its place, changes.
+fn state(stat: &rustix::fs::Stat) -> impl PartialEq + use<> {
+    (
+        (stat.st_dev, stat.st_ino, stat.st_mode, stat.st_nlink),
+        (stat.st_size, stat.st_mtime, stat.st_mtime_nsec),
+        (stat.st_ctime, stat.st_ctime_nsec),
+    )
+}
+
+/// The files of conversations in `from` that have no second name, by name.
+fn conversation_files(from: &OwnedFd) -> io::Result<Vec<(String, rustix::fs::Stat)>> {
+    use rustix::fs::{AtFlags, Dir, FileType, statat};
+    let mut files = Vec::new();
+    for entry in Dir::read_from(from)? {
+        let entry = entry?;
+        let Ok(name) = entry.file_name().to_str() else {
+            continue;
+        };
+        let form = name.split_once('.');
+        if !form.is_some_and(|(id, form)| id_ok(id) && [DB, PB, LOG].contains(&form)) {
+            continue;
+        }
+        let stat = statat(from, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        if FileType::from_raw_mode(stat.st_mode as _) == FileType::RegularFile && stat.st_nlink == 1
+        {
+            files.push((name.to_owned(), stat));
+        }
+    }
+    files.sort_by(|(a, _), (b, _)| a.cmp(b));
+    Ok(files)
+}
+
+/// Open the conversation file `name` in `from`. It was a file with this name alone: if it
+/// is not now, something writes there.
+fn open_to_copy(from: &OwnedFd, name: &str) -> io::Result<fs::File> {
     use rustix::{
         fs::{Mode, OFlags, openat},
         io::Errno,
@@ -1256,24 +1350,30 @@ fn copy_checked(from: &OwnedFd, name: &str, to: &Path) -> io::Result<bool> {
         opened => opened,
     };
     let file = match opened {
-        Err(Errno::NOENT | Errno::LOOP) => return Ok(false),
+        Err(Errno::NOENT | Errno::LOOP) => return Err(changed()),
         opened => fs::File::from(opened?),
     };
     let meta = file.metadata()?;
     if !meta.is_file() || meta.nlink() != 1 {
-        return Ok(false);
+        return Err(changed());
     }
+    Ok(file)
+}
+
+/// Copy all of `file` to the new file `to`, with its time.
+fn copy(file: &fs::File, to: &Path) -> io::Result<()> {
+    let meta = file.metadata()?;
     let mut copy = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(to)?;
     // No more than there is now: a writer could go on for ever.
-    io::copy(&mut file.take(meta.len()), &mut copy)?;
+    if io::copy(&mut file.take(meta.len()), &mut copy)? != meta.len() {
+        return Err(changed());
+    }
     copy.set_modified(meta.modified()?)?;
-    // The binding's own goes next.
-    copy.sync_all()?;
-    Ok(true)
+    copy.sync_all()
 }
 
 /// Delete the transcripts of the tasks that ended `keep` or longer before `now`. One that
@@ -1369,7 +1469,7 @@ pub fn forget(login: &Path, b: &Binding, now: DateTime<Utc>) -> std::io::Result<
     if let Some(tag) = read_tag(&dir.join(TAG), b) {
         note_forgotten(login, b, &tag).map_err(failed("noting what is forgotten"))?;
     }
-    keep(login, &dir, now, || {}).map_err(failed("keeping the transcript"))?;
+    keep(login, &dir, now, |_| {}).map_err(failed("keeping the transcript"))?;
     transaction::remove(&dir).map_err(failed("removing the binding"))?;
     Ok(true)
 }
@@ -1489,36 +1589,107 @@ mod tests {
                 assert_eq!(fs::read(dir.join(name)).unwrap(), bytes, "{name}");
             }
         };
-        for stop_after in [1, 2] {
+        // The step to stop at, and how often it is reached by then.
+        for (stop, times) in [(Step::Copied, 1), (Step::Copied, 2), (Step::Published, 1)] {
             import_as(login, b"C1\nSQLite format 3\0data").unwrap();
             let held = prepare(login, &b).unwrap();
             let conversations = held.join(CONVERSATIONS);
             fs::write(conversations.join("C1.db-wal"), "log").unwrap();
             let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let mut copies = 0;
-                keep(login, &held, at(0), || {
-                    copies += 1;
-                    assert!(copies < stop_after, "stopped");
+                let mut left = times;
+                keep(login, &held, at(0), |step| {
+                    left -= i32::from(step == stop);
+                    assert!(left > 0, "stopped");
                 })
             }));
             assert!(stopped.is_err());
-            whole(&conversations);
-            let staged = ended_dir(login).unwrap().join(STAGED);
-            assert_eq!(ended(login), [staged]);
-            // Whoever is next clears it.
-            if stop_after == 1 {
-                expire(login, Duration::from_secs(60), at(1)).unwrap();
-                assert!(ended(login).is_empty());
-            }
-            // Published, and then stopped before the binding goes.
-            keep(login, &held, at(1), || {}).unwrap();
             drop(held);
+            whole(&conversations);
+            let found = ended(login);
+            let published = usize::from(stop == Step::Published);
+            assert_eq!(found.len(), 1);
+            if published == 1 {
+                whole(&found[0]);
+            } else {
+                assert!(found[0].ends_with(STAGED));
+            }
+            // Whoever is next clears what was staged, and nothing else.
+            if times == 1 {
+                expire(login, Duration::from_secs(60), at(1)).unwrap();
+                assert_eq!(ended(login).len(), published);
+            }
             assert!(super::forget(login, &b, at(2)).unwrap());
             let kept = ended(login);
-            assert_eq!(kept.len(), 1);
-            whole(&kept[0]);
+            assert_eq!(kept.len(), 1 + published);
+            kept.iter().for_each(|dir| whole(dir));
             expire(login, Duration::ZERO, at(2)).unwrap();
             assert!(ended(login).is_empty());
+        }
+    }
+
+    /// A forget that fails once the transcript is kept does not keep it again.
+    #[test]
+    fn a_kept_transcript_is_not_kept_again() {
+        let root = tempfile::tempdir().unwrap();
+        let login = root.path();
+        let b = worker();
+        import_as(login, b"C1\ndata").unwrap();
+        let held = prepare(login, &b).unwrap();
+        keep(login, &held, at(0), |_| {}).unwrap();
+        drop(held);
+        assert!(super::forget(login, &b, at(1)).unwrap());
+        assert_eq!(ended(login).len(), 1);
+    }
+
+    /// A process that a turn left running can write until the directory goes.
+    #[test]
+    fn a_transcript_that_changes_while_it_is_copied_is_not_published() {
+        type Change = fn(&Path);
+        let cases: [(&str, Step, Change); 6] = [
+            ("cut short", Step::Opened, |dir| {
+                fs::write(dir.join("C1.db-wal"), "l").unwrap()
+            }),
+            ("gone", Step::Opened, |dir| {
+                fs::remove_file(dir.join("C1.db-wal")).unwrap()
+            }),
+            ("a link", Step::Opened, |dir| {
+                fs::remove_file(dir.join("C1.db-wal")).unwrap();
+                std::os::unix::fs::symlink("C1.db", dir.join("C1.db-wal")).unwrap();
+            }),
+            ("another file", Step::Copied, |dir| {
+                fs::write(dir.join("new"), "log").unwrap();
+                fs::rename(dir.join("new"), dir.join("C1.db-wal")).unwrap();
+            }),
+            ("longer", Step::Copied, |dir| {
+                fs::write(dir.join("C1.db-wal"), "log and more").unwrap()
+            }),
+            ("a file more", Step::Copied, |dir| {
+                fs::write(dir.join("C2.db-wal"), "log").unwrap()
+            }),
+        ];
+        for (name, when, change) in cases {
+            let root = tempfile::tempdir().unwrap();
+            let login = root.path();
+            let b = worker();
+            import_as(login, b"C1\nSQLite format 3\0data").unwrap();
+            let held = prepare(login, &b).unwrap();
+            let conversations = held.join(CONVERSATIONS);
+            fs::write(conversations.join("C1.db-wal"), "log").unwrap();
+            let refused = keep(login, &held, at(0), |step| {
+                if step == when {
+                    change(&conversations);
+                }
+            });
+            assert_eq!(
+                refused.expect_err(name).to_string(),
+                "a conversation changed while it was copied",
+                "{name}"
+            );
+            assert!(ended(login).is_empty(), "{name}");
+            assert!(conversations.join("C1.db").exists(), "{name}");
+            drop(held);
+            assert!(forget(login, &b).unwrap(), "{name}");
+            assert_eq!(ended(login).len(), 1, "{name}");
         }
     }
 
@@ -2120,6 +2291,8 @@ mod tests {
         let mark = login::forgotten_mark(login, &b);
         private_dir(mark.parent().unwrap()).unwrap();
         fs::write(&mark, "C0").unwrap();
+        // What a forget left that was cut off before it replaced the record.
+        fs::write(staged_record(&mark), "C").unwrap();
         // A file in the way, also for a privileged user.
         let ended = ended_dir(login).unwrap();
         fs::write(&ended, "").unwrap();
@@ -2129,6 +2302,7 @@ mod tests {
             assert!(error.starts_with("keeping the transcript: "), "{error}");
             assert!(!error.contains(login.to_str().unwrap()), "{error}");
             assert_eq!(fs::read_to_string(&mark).unwrap(), noted);
+            assert_eq!(mark.parent().unwrap().read_dir().unwrap().count(), 1);
         }
         fs::remove_file(&ended).unwrap();
         assert!(forget(login, &b).unwrap());

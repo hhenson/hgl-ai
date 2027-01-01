@@ -256,10 +256,20 @@ fn agy_login_with(
     max_bytes: u64,
 ) -> Result<String, String> {
     let dir = login_log_dir(home)?;
-    let (logs, mut failed) = newest_changed(&dir, before)
+    let (logs, failed) = newest_changed(&dir, before)
         .map_err(|e| format!("agy's logs at {}: {e}", dir.display()))?;
+    account_in(logs, failed, |log| read_new_tail(log, before, max_bytes))
+}
+
+/// The account that the first of `logs` names that names one. `read` gives what a log has
+/// gained; `failed` is why an earlier look at one failed.
+fn account_in(
+    logs: Vec<PathBuf>,
+    mut failed: Option<std::io::Error>,
+    mut read: impl FnMut(&Path) -> std::io::Result<Option<String>>,
+) -> Result<String, String> {
     for log in logs {
-        match read_new_tail(&log, before, max_bytes) {
+        match read(&log) {
             Ok(text) => {
                 if let Some(account) = text.as_deref().and_then(agy_account) {
                     return Ok(account);
@@ -702,7 +712,7 @@ mod tests {
     /// no sign that nobody is signed in.
     #[test]
     fn agy_login_opens_the_newest_changed_logs_and_tells_a_failed_read() {
-        use std::{fs, os::unix::fs::PermissionsExt as _};
+        use std::fs;
         let d = tempfile::tempdir().unwrap();
         let dir = d.path().join("log");
         fs::create_dir(&dir).unwrap();
@@ -713,13 +723,9 @@ mod tests {
             file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(secs))
                 .unwrap();
         };
-        let mode = |name: &str, mode| {
-            fs::set_permissions(path(name), fs::Permissions::from_mode(mode)).unwrap();
-        };
         let line = "applyAuthResult: email=now@a.example, authMethod=consumer\n";
         // The newest of all, and it has not changed.
         write("same", line, 900);
-        mode("same", 0o000);
         let before = snapshot_logs(d.path()).unwrap();
         let login = || agy_login_with(d.path(), &before, 256);
         let nobody = Err("agy's newest logs name no signed-in account".to_string());
@@ -731,19 +737,38 @@ mod tests {
             write(&format!("new-{n}"), "diagnostic\n", 100 + n);
         }
         assert_eq!(login().unwrap(), "now@a.example");
-        let (logs, failed) = newest_changed(&dir, &before).unwrap();
-        assert!(failed.is_none());
+        let changed = || {
+            let (logs, failed) = newest_changed(&dir, &before).unwrap();
+            assert!(failed.is_none());
+            logs
+        };
+        let logs = changed();
         assert_eq!(logs.len(), AGY_LOGS_TRIED);
         assert_eq!((&logs[0], &logs[7]), (&path("new-7"), &path("account")));
 
         // One more is newer: the limit counts changed logs.
         write("new-8", "diagnostic\n", 108);
         assert_eq!(login(), nobody);
-        mode("new-8", 0o000);
-        let refused = login().unwrap_err();
+
+        // A failed read, whatever the one who runs this may read.
+        let failing = |kind: std::io::ErrorKind| {
+            account_in(changed(), None, |log| {
+                if log == path("new-8") {
+                    return Err(kind.into());
+                }
+                read_new_tail(log, &before, 256)
+            })
+        };
+        let denied = std::io::ErrorKind::PermissionDenied;
+        let refused = failing(denied).unwrap_err();
         assert!(refused.starts_with("agy's newest logs cannot be read: "));
+        // One that went since the scan is no failure.
+        assert_eq!(failing(std::io::ErrorKind::NotFound), nobody);
         // Another log that names the account still does.
         write("new-7", line, 107);
-        assert_eq!(login().unwrap(), "now@a.example");
+        assert_eq!(failing(denied).unwrap(), "now@a.example");
+        // A failed look at a log counts as a failed read.
+        let refused = account_in(Vec::new(), Some(denied.into()), |_| Ok(None));
+        assert!(refused.unwrap_err().contains("cannot be read"));
     }
 }
