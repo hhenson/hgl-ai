@@ -3,7 +3,7 @@
 //! a restarted service) finishes the same plan before planning its own.
 //! No host-local lock, clock lease, or assumption of consecutive revisions.
 use crate::{
-    ATTEMPTS, RULES, edit, flow,
+    RULES, edit, flow, operating,
     runbook::{key_revision, revision_key},
     schema, validate, waiver,
 };
@@ -224,6 +224,7 @@ async fn publish_change(
     archived: Option<Time>,
     id: &str,
     event: &Value,
+    attempts: usize,
 ) -> Result<Option<Revision>> {
     let draft = Draft::new("evt.rules.changed", event.clone()).id(id);
     // A legacy writer did not reserve a place. Also retain the lookup for
@@ -236,7 +237,7 @@ async fn publish_change(
     if (reserved.is_none() || !recent) && h.fetch(id).await?.is_some() {
         return Ok(Some(claim));
     }
-    for _ in 0..ATTEMPTS {
+    for _ in 0..attempts {
         // Only the first attempt can use the journal's original reservation.
         let tail = if let Some(seq) = reserved.take() {
             seq
@@ -316,7 +317,8 @@ async fn finish(
     }
     let archived = once(h, &revision_key(revision.0), archive).await?;
     let id = format!("rules-rev-{revision}");
-    let Some(claim) = publish_change(h, claim, tail, archived, &id, &event).await? else {
+    let attempts = operating::count(&plan.document, "attempts", crate::ATTEMPTS);
+    let Some(claim) = publish_change(h, claim, tail, archived, &id, &event, attempts).await? else {
         return Ok(None);
     };
     let mut result = json!({"state":"changed","revision":revision});
@@ -416,38 +418,50 @@ pub(crate) async fn apply_with_waiver_readers(
         let identity = json!([m.env.sender, seat, m.env.role, m.body]);
         fingerprint = format!("{:x}", Sha256::digest(serde_json::to_vec(&identity)?));
     }
-    'attempt: for _ in 0..ATTEMPTS {
-        let journal = h.doc_get(JOURNAL).await?;
-        if let Some(j) = &journal
-            && j.value.get("plan").is_some()
-        {
-            let plan: Plan = serde_json::from_value(j.value["plan"].clone())?;
-            if !plan.review_checked {
-                // A legacy plan may already have replaced RULES. Compare
-                // with its base, not today's bucket value or the claimed by.
-                ensure!(
-                    plan.document.get("review").is_none()
-                        && (plan.base.0 == 0 || at(h, plan.base.0).await?.get("review").is_none()),
-                    "pending review change lacks authorization evidence"
-                );
+    // The first successful recovery is free. Helping later claimants costs an attempt.
+    let mut free_recovery = true;
+    'attempt: for _ in 0..operating::attempts(h).await? {
+        let journal = loop {
+            let journal = h.doc_get(JOURNAL).await?;
+            if let Input::Request(m) = input
+                && let Some(saved) = h.doc_get(&receipt(&m.env.id)).await?
+            {
+                return replay(&saved.value, &fingerprint);
             }
-            if plan.document.get("review").is_some() {
-                validate::typed(&plan.document)?;
+            if let Some(j) = &journal
+                && j.value.get("plan").is_some()
+            {
+                let plan: Plan = serde_json::from_value(j.value["plan"].clone())?;
+                if !plan.review_checked {
+                    // A legacy plan may already have replaced RULES. Compare
+                    // with its base, not today's bucket value or the claimed by.
+                    ensure!(
+                        plan.document.get("review").is_none()
+                            && (plan.base.0 == 0
+                                || at(h, plan.base.0).await?.get("review").is_none()),
+                        "pending review change lacks authorization evidence"
+                    );
+                }
+                if plan.document.get("review").is_some() {
+                    validate::typed(&plan.document)?;
+                }
+                if finish(h, j.revision, plan, j.value["tail"].as_u64())
+                    .await?
+                    .is_none()
+                {
+                    continue 'attempt;
+                }
+            } else if let Some(j) = &journal
+                && let Some(outcome) = j.value.get("outcome")
+            {
+                settle(h, j.revision, outcome).await?;
+            } else {
+                break journal;
             }
-            finish(h, j.revision, plan, j.value["tail"].as_u64()).await?;
-            continue;
-        }
-        if let Some(j) = &journal
-            && let Some(outcome) = j.value.get("outcome")
-        {
-            settle(h, j.revision, outcome).await?;
-            continue;
-        }
-        if let Input::Request(m) = input
-            && let Some(saved) = h.doc_get(&receipt(&m.env.id)).await?
-        {
-            return replay(&saved.value, &fingerprint);
-        }
+            if !std::mem::take(&mut free_recovery) {
+                continue 'attempt;
+            }
+        };
         let current = h.doc_get(RULES).await?;
         let base = current.as_ref().map_or(Revision(0), |d| d.revision);
         let old = current.map_or_else(|| json!({}), |d| d.value);

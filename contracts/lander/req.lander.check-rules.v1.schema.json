@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "req.lander.check-rules, a whole request from Rules to the active Lander. New in v3. Compare current and proposed from one rules edit as in contracts/README.md, Checking landing rules. Reply once with check-rules-answer.v1. Read only, even on redelivery.",
+  "type": "object",
+  "required": ["current", "proposed"],
+  "properties": {
+    "current": {
+      "description": "Only the lander and flow sections of doc.rules.v2, whole. Preserve missing sections and map entries by omission, including when a set or revert removes one. An empty snapshot has neither section.",
+      "type": "object",
+      "properties": {
+        "lander": {"$ref": "../rules/doc.rules.v2.schema.json#/properties/lander"},
+        "flow": {"$ref": "../rules/doc.rules.v2.schema.json#/properties/flow"}
+      }
+    },
+    "proposed": {"$ref": "#/properties/current"}
+  }
+}

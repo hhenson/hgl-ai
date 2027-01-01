@@ -65,11 +65,25 @@ fn only_the_allowlisted_human_private_thread_reply_is_accepted() {
         bot_id: "BQABOT".into(),
     };
     let good = reply("a", "1720000000.000000", "1720000001.000001");
-    assert!(owner_reply(&serde_json::from_value(good.clone()).unwrap(), &cfg, &bot).is_some());
+    assert!(
+        owner_reply(
+            &serde_json::from_value(good.clone()).unwrap(),
+            &cfg,
+            &bot,
+            SLACK_TEXT_LIMIT
+        )
+        .is_some()
+    );
     for (path, value) in refused() {
         let bad = replace(good.clone(), path, value);
         assert!(
-            owner_reply(&serde_json::from_value(bad).unwrap(), &cfg, &bot).is_none(),
+            owner_reply(
+                &serde_json::from_value(bad).unwrap(),
+                &cfg,
+                &bot,
+                SLACK_TEXT_LIMIT
+            )
+            .is_none(),
             "{path}"
         );
     }
@@ -90,8 +104,14 @@ fn private_owner_design_mentions_route_the_whole_conversation_to_the_architect()
             "ts": "1720000000.123456", "text": "<@UBOT> Storage design\nCompare <formats> & costs"
         }}
     });
-    let parse =
-        |env: Value, cfg: &Slack| owner_topic(&serde_json::from_value(env).unwrap(), cfg, &bot);
+    let parse = |env: Value, cfg: &Slack| {
+        owner_topic(
+            &serde_json::from_value(env).unwrap(),
+            cfg,
+            &bot,
+            SLACK_TEXT_LIMIT,
+        )
+    };
     let topic = parse(good.clone(), &cfg).unwrap();
     assert_eq!(topic.title, "Storage design");
     assert_eq!(topic.body, "Compare <formats> & costs");
@@ -269,3 +289,64 @@ crate::integration_items! {
     mod slack_fixture;
 }
 crate::integration_items!("src_tests.rs");
+
+#[tokio::test]
+async fn operating_rules_follow_document_changes() {
+    let (memory, _) = memory_hub();
+    let writer = memory.connect("rules");
+    let operating = Arc::new(crate::rules::Reader::new(
+        Arc::new(memory.connect("slack")),
+        Arc::default(),
+    ));
+    let read = || operating.read();
+
+    assert!(read().await.answer_seconds.is_none());
+    let rev = writer
+        .doc_create(
+            RULES_DOC,
+            json!({"slack": {"answer_seconds": 42, "timezone": "Asia/Dubai", "text_limit": 3}}),
+        )
+        .await
+        .unwrap();
+    let rules = read().await;
+    assert_eq!(rules.answer_seconds.unwrap().get(), 42);
+    assert_eq!(rules.timezone.unwrap().name(), "Asia/Dubai");
+    assert_eq!(escaped_text("abcd", rules.text_limit()), "abc");
+    assert_eq!(escaped_text("<", rules.text_limit()), ".");
+
+    let rev = writer
+        .doc_update(RULES_DOC, json!({"slack": {"answer_seconds": 12}}), rev)
+        .await
+        .unwrap();
+    let rules = read().await;
+    assert_eq!(rules.answer_seconds.unwrap().get(), 12);
+    assert!(rules.timezone.is_none());
+    assert_eq!(rules.text_limit(), SLACK_TEXT_LIMIT);
+
+    let mut rev = rev;
+    for value in [
+        Value::Null,
+        json!(7),
+        json!([]),
+        json!({"slack": {"answer_seconds": 121}}),
+        json!({"slack": {"answer_seconds": 5, "timezone": "Invalid/Zone"}}),
+        json!({"slack": {"web_timeout": 0}}),
+    ] {
+        rev = writer.doc_update(RULES_DOC, value, rev).await.unwrap();
+        assert_eq!(read().await.answer_seconds.unwrap().get(), 12);
+    }
+
+    writer.doc_delete(RULES_DOC, rev).await.unwrap();
+    assert!(read().await.answer_seconds.is_none());
+}
+
+#[test]
+fn clipping_notice_only_replaces_text_that_exceeds_the_limit() {
+    let suffix = "\n… (full text in hgl-ai)";
+    assert_eq!(escaped_text("a", suffix.len()), "a");
+    assert_eq!(escaped_text("<&", "&lt;&amp;".len()), "&lt;&amp;");
+    assert_eq!(
+        escaped_text(&format!("é<{}", "x".repeat(suffix.len())), suffix.len() + 3),
+        format!("é{suffix}")
+    );
+}

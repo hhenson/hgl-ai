@@ -196,12 +196,33 @@ mod integration {
                 .stdin(std::process::Stdio::piped())
                 .spawn()
                 .unwrap();
-            if i % 2 == 0 {
-                // An unavailable handle still leaves an owned, unreaped child.
-                child.session_leader = None;
-            }
             let _input = child.take_stdin().unwrap();
-            child.wait().unwrap();
+            if i % 2 == 0 {
+                #[cfg(target_os = "linux")]
+                {
+                    // An unavailable handle still leaves an owned, unreaped child.
+                    child.session_leader = None;
+                }
+                child.wait().unwrap();
+            } else {
+                // SAFETY: waitid only writes the valid siginfo buffer. WNOWAIT
+                // leaves the child reserved for the shared drain.
+                let exited = unsafe {
+                    let mut info: libc::siginfo_t = std::mem::zeroed();
+                    libc::waitid(
+                        libc::P_PID,
+                        child.id(),
+                        &mut info,
+                        libc::WEXITED | libc::WNOWAIT,
+                    )
+                };
+                assert_eq!(exited, 0, "{}", io::Error::last_os_error());
+                child
+                    .drain_private_session(std::time::Duration::from_secs(1))
+                    .expect("shared session cleanup is available")
+                    .unwrap();
+                child.child.wait().unwrap();
+            }
             let pid: u32 = std::fs::read_to_string(&pidfile)
                 .unwrap()
                 .trim()

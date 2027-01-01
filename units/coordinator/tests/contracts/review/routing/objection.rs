@@ -70,6 +70,128 @@ async fn reviewed() -> (Player, UnitToml, Ctx, Answering) {
     (p, unit, ctx, answering)
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_withheld_signoff_escalates_after_the_author_round_limit() {
+    let (mut p, unit, ctx, answering) = reviewed().await;
+    let file = HostFile::new("architect-round-limit");
+    file.set("contract_rounds = 1");
+    let d = file.start(service());
+    let first = objects(&p, "architect-edits-1");
+    assert_eq!(d.handle(&ctx, &first).await, Handled::Done);
+    assert_eq!(all(&p, "note.sendback").len(), 1);
+    give(&ctx, &said(&p, "ready-2", HEAD, WORDS)).await;
+    let notes = requests(&p);
+    assert_eq!(notes.len(), 2);
+    let mut next = against("architect-edits-2");
+    next.env.about = notes[1].env.about.clone();
+    next.body["text"] = json!("Fix the boundary case and update the example.");
+    inject(&p, &mut next);
+    assert_eq!(d.handle(&ctx, &next).await, Handled::Done);
+    assert_eq!(all(&p, "note.sendback").len(), 1);
+    let shown = all(&p, "note.escalate");
+    assert_eq!(shown.len(), 1);
+    assert!(text(&shown[0]).contains("1 author round"));
+    let mut archives = ctx
+        .hub
+        .doc_keys("doc.coordinator.objection.")
+        .await
+        .unwrap();
+    assert_eq!(archives.len(), 2);
+    let second = archives
+        .pop()
+        .filter(|key| text(&shown[0]).contains(key.strip_prefix("doc.coordinator.").unwrap()))
+        .unwrap_or_else(|| archives.pop().unwrap());
+    let key = second.strip_prefix("doc.coordinator.").unwrap();
+    let archived = ctx.hub.doc_get(&second).await.unwrap().unwrap();
+    assert_eq!(archived.value["text"], next.body["text"]);
+    assert!(text(&shown[0]).contains(&format!("nats kv get doc_coordinator {key} --raw")));
+    assert!(!text(&shown[0]).contains("nats stream get EVT"));
+    assert!(asked(&p).is_empty());
+    assert!(answering.findings().is_empty());
+    assert!(p.check_published(&unit).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn escalation_can_retrieve_an_expired_objection_at_the_minimum_reason_budget() {
+    let (mut p, unit, ctx, answering) = reviewed().await;
+    let file = HostFile::new("architect-expired-escalation");
+    file.set("escalation_bytes = 64");
+    let d = file.start(service());
+    let mut expired = against("architect-expired");
+    expired.place.seq = 1_000_000;
+    expired.body["text"] = json!(format!(
+        "Needs a human decision. {}",
+        "More context. ".repeat(200)
+    ));
+    assert_eq!(d.handle(&ctx, &expired).await, Handled::Done);
+    let notes = all(&p, "note.escalate");
+    assert_eq!(notes.len(), 1);
+    let note = text(&notes[0]);
+    assert!(note.contains("0 author rounds"));
+    assert!(note.contains("EVT 1000000"));
+    let documents = ctx
+        .hub
+        .doc_keys("doc.coordinator.objection.")
+        .await
+        .unwrap();
+    assert_eq!(documents.len(), 1);
+    let key = documents[0].strip_prefix("doc.coordinator.").unwrap();
+    assert!(note.contains(&format!("nats kv get doc_coordinator {key} --raw")));
+    assert!(!note.contains("nats stream get EVT"));
+    assert!(all(&p, "note.sendback").is_empty());
+    assert!(answering.findings().is_empty());
+    assert!(p.check_published(&unit).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn archived_objections_are_delivered_and_approval_resets_the_count() {
+    for expired in [false, true] {
+        let (mut p, unit, ctx, answering) = reviewed().await;
+        let file = HostFile::new(&format!("architect-round-reset-{expired}"));
+        file.set("contract_rounds = 1");
+        let d = file.start(service());
+        let first = if expired {
+            let mut first = against("architect-edits-1");
+            first.place.seq = 41;
+            first.body["text"] = json!(format!(
+                "{WHY}\n{}\nLast archived edit.",
+                "More edits.\n".repeat(300)
+            ));
+            first
+        } else {
+            objects(&p, "architect-edits-1")
+        };
+        assert_eq!(d.handle(&ctx, &first).await, Handled::Done);
+        let notes = all(&p, "note.sendback");
+        assert_eq!(notes.len(), 1);
+        assert!(!text(&notes[0]).contains("EVT no longer has"));
+        assert_eq!(text(&notes[0]).contains("Last archived edit."), expired);
+        if !expired {
+            give(&ctx, &signs(&p, "signed")).await;
+        }
+        upgrade(&p, 49);
+        push(&ctx, 50).await;
+        let mut opened = pr(56, "opened-with-files", NEXT, Some(12));
+        opened.body["files"] = json!(["design/card"]);
+        give(&ctx, &opened).await;
+        give(&ctx, &pr(57, "read", NEXT, Some(12))).await;
+        give(&ctx, &ready(58, NEXT, Some(40))).await;
+        upgrade(&p, 58);
+        let mut next = against("architect-edits-2");
+        next.env.about.as_mut().unwrap().head = Some(NEXT.into());
+        inject(&p, &mut next);
+        assert_eq!(d.handle(&ctx, &next).await, Handled::Done);
+        assert_eq!(all(&p, "note.sendback").len(), if expired { 1 } else { 2 });
+        let escalations = all(&p, "note.escalate");
+        assert_eq!(escalations.len(), usize::from(expired));
+        if let Some(note) = escalations.first() {
+            assert!(text(note).contains("1 author round"));
+        }
+        assert!(answering.findings().is_empty());
+        assert!(p.check_published(&unit).is_empty());
+    }
+}
+
 #[tokio::test]
 async fn disputing_an_objection_keeps_the_review_that_is_out() {
     for reorder in [false, true] {
@@ -286,16 +408,13 @@ async fn an_objection_after_a_reviewers_findings_is_told_before_it_is_disputed()
     give(&ctx, &said(&p, "ready-1", HEAD, "Ready")).await;
     give(&ctx, &answer(&p, &asks(&p)[0], "finding", NEON, "findings")).await;
     give(&ctx, &objects(&p, "objection-1")).await;
-    assert_eq!(all(&p, "note.sendback").len(), 1);
-    // The author disputes what it was sent, and gets the objection.
-    give(&ctx, &said(&p, "ready-2", HEAD, WORDS)).await;
+
     let backs = all(&p, "note.sendback");
     assert_eq!(backs.len(), 2);
     assert!(text(&backs[1]).contains("breaks the agreed design"));
     assert!(!text(&backs[1]).contains("only a new head"));
     assert_eq!((requests(&p).len(), asks(&p).len()), (1, 1));
-    // Then each is asked for its answer.
-    give(&ctx, &said(&p, "ready-3", HEAD, WORDS)).await;
+    give(&ctx, &said(&p, "ready-2", HEAD, WORDS)).await;
     assert_eq!((requests(&p).len(), asks(&p).len()), (2, 2));
     assert_eq!((all(&p, "note.sendback").len(), waits(&p)), (2, 0));
     assert_eq!(p.check_published(&unit), Vec::<String>::new());
@@ -510,7 +629,11 @@ async fn long_findings_leave_room_for_the_objection_that_a_ready_disputes() {
         play(&finding).await;
 
         let (_, note) = sent_back(&p, ["note", "decision"]);
-        assert!(note.body["text"].to_string().len() <= 4096 + 2);
+        if name == "long" {
+            assert_eq!(text(&note).matches("More of the objection.").count(), 400);
+        } else {
+            assert!(note.body["text"].to_string().len() <= 4096 + 2);
+        }
         for part in [
             "review findings, an architect's objection",
             at(&objection).as_str(),

@@ -1,0 +1,24 @@
+{
+  "env": {
+    "id": "check-land-without-needs",
+    "kind": "req.lander.check-rules",
+    "v": 1,
+    "time": "20261231T202000Z",
+    "sender": "rules",
+    "until": "20261231T202100Z",
+    "reply": "_INBOX.rules.check-land-without-needs"
+  },
+  "body": {
+    "current": {},
+    "proposed": {
+      "flow": [
+        {
+          "id": "all",
+          "steps": {
+            "land": {}
+          }
+        }
+      ]
+    }
+  }
+}

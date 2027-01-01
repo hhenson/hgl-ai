@@ -1125,6 +1125,7 @@ impl CapCommand {
                 return Err(e);
             }
         };
+        #[cfg(target_os = "linux")]
         let session_leader = self
             .drain_session
             .then(|| hgl_ai_kit::session::Process::open(child.id()).ok())
@@ -1152,6 +1153,7 @@ impl CapCommand {
             author: None,
             pgid,
             session: self.drain_session,
+            #[cfg(target_os = "linux")]
             session_leader,
             #[cfg(target_os = "linux")]
             refusal: step.map(|step| step.started()),
@@ -1241,6 +1243,7 @@ pub struct CapChild {
     /// It leads a session that is a recorded command's container: what is left in it is
     /// signalled when it exits, before it is reaped.
     session: bool,
+    #[cfg(target_os = "linux")]
     session_leader: Option<hgl_ai_kit::session::Process>,
     /// Says why a sandboxed command was not started.
     #[cfg(target_os = "linux")]
@@ -1457,6 +1460,26 @@ impl Drop for CapChild {
 }
 
 impl CapChild {
+    /// The caller owns the private session's exited leader and keeps it unreaped.
+    fn drain_private_session(&mut self, grace: Duration) -> Option<io::Result<()>> {
+        use hgl_ai_kit::session::Session;
+
+        #[cfg(target_os = "linux")]
+        {
+            let leader = self.session_leader.take()?;
+            let session = Session::pin(leader, REPORT_GRACE).ok()?;
+            Some(session.cleanup(grace))
+        }
+        #[cfg(target_os = "macos")]
+        {
+            Some(Session::cleanup_unreaped(
+                self.child.id(),
+                grace,
+                REPORT_GRACE,
+            ))
+        }
+    }
+
     /// The launcher applied this marker to the command's inherited profile.
     #[cfg(target_os = "macos")]
     pub fn track_step(&mut self, tree: procs::macos::StepTree) {
@@ -1844,20 +1867,18 @@ impl CapChild {
                     // The shared drain covers a private session. A subreaper or scope
                     // can also own processes that left it. In the TERM phase the
                     // outcome also needs to know if cleanup escalated to KILL.
-                    let pinned = if !refused
+                    let shared = if !refused
                         && !matches!(phase, Phase::Term(_))
                         && !members.subreaper
                         && members.helper.is_none()
                         && scope_cg.is_none()
                     {
-                        self.session_leader.take().and_then(|leader| {
-                            hgl_ai_kit::session::Session::pin(leader, REPORT_GRACE).ok()
-                        })
+                        self.drain_private_session(remaining)
                     } else {
                         None
                     };
-                    let drained = if let Some(session) = pinned {
-                        session.cleanup(remaining).map(|()| false)
+                    let drained = if let Some(result) = shared {
+                        result.map(|()| false)
                     } else if refused {
                         drain_group(&mut self.child, remaining)
                     } else {

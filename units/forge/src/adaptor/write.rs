@@ -161,7 +161,7 @@ type Turn = BoxFuture<'static, OwnedMutexGuard<()>>;
 type Lane = Arc<tokio::sync::Mutex<()>>;
 
 pub(super) struct Writes {
-    figures: Source<Figures>,
+    pub(in crate::adaptor) figures: Source<Figures>,
     lanes: Mutex<BTreeMap<String, Lane>>,
     /// The requests that wait for the forge, by their ids: what each asks, and why.
     troubles: Mutex<BTreeMap<String, (String, String)>>,

@@ -443,6 +443,7 @@ impl Gate<'_> {
         hub: &dyn Hub,
         ask: &LandAsk,
         lease: hgl_ai_kit::Time,
+        train: bool,
     ) -> Result<risk::Proof> {
         let target = Target {
             repo: &ask.repo,
@@ -462,6 +463,15 @@ impl Gate<'_> {
             }
         }
         let (seen, _) = crate::tier::bound(target, &originals)?;
+        if train {
+            let read = risk::Read {
+                events: self.events,
+                issues: self.issues,
+                seen: &seen,
+            };
+            return risk::train_proof(hub, target, self.full_repo, &read, lease, self.risk_wait)
+                .await;
+        }
         let until = lease.min(hub.clock().now() + self.risk_wait);
         let proof = risk::ask(hub, target, seen.stay, until).await;
         proof.map_err(|e| on(1, format!("{e:#}")))
@@ -593,6 +603,7 @@ impl Gate<'_> {
         };
         let risk = risk::labels(hub, target, self.full_repo, &read, proof).await;
         let risk = st.take(1, risk);
+        st.risk_complete = risk.as_ref().is_some_and(|(at, _)| at.complete());
         let holds = (self.hold_labels)();
 
         let names = risk.as_ref().map(|(_, labels)| &labels.issue.current[..]);
@@ -637,7 +648,7 @@ impl Gate<'_> {
                 read.as_ref()
                     .ok()
                     .and_then(Option::as_ref)
-                    .map(|r| (r, present.after)),
+                    .map(|r| (r, present)),
             )
             .await;
         let facts = match facts {
@@ -939,7 +950,7 @@ impl Gate<'_> {
         file: &Value,
         policy: Result<&PolicyDoc, &str>,
         stage: Stage<'_>,
-        read: Option<(&contract_read::Read, u64)>,
+        read: Option<(&contract_read::Read, contract_read::Present)>,
     ) -> Result<Checked<'a>> {
         let broken = |at: String| anyhow::Error::new(Broken(at));
         ensure!(
@@ -1052,8 +1063,9 @@ impl Gate<'_> {
         // The exact reviews can only settle the rule if the last stage
         // was asked for after the designer's read.
         let mark_early = |facts: &mut Checked<'_>| {
-            if let Some((read, after)) = read {
-                facts.early = contract_read::early(target, originals, after, read, &facts.receipts);
+            if let Some((read, present)) = read {
+                facts.early =
+                    contract_read::early(target, originals, present, read, &facts.receipts);
             }
         };
         mark_early(&mut facts);

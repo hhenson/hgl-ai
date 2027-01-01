@@ -535,7 +535,18 @@ async fn cleanup_and_cancellation_reach_another_group() {
         time::Duration,
     };
     let _alone = HELPER.write().await;
-    for cancel in [false, true] {
+    enum Cleanup {
+        Explicit,
+        Cancel,
+        #[cfg(target_os = "macos")]
+        Unreaped,
+    }
+    for cleanup in [
+        Cleanup::Explicit,
+        Cleanup::Cancel,
+        #[cfg(target_os = "macos")]
+        Cleanup::Unreaped,
+    ] {
         let mut cmd = Command::new(std::env::current_exe().unwrap());
         cmd.args(["session_leader_with_another_group", "--exact"])
             .env("KIT_SESSION_LEADER", "1")
@@ -554,8 +565,6 @@ async fn cleanup_and_cancellation_reach_another_group() {
         }
         let mut child = cmd.spawn().unwrap();
         let input = child.stdin.take().unwrap();
-        let pin = Process::open(child.id()).unwrap();
-        let guard = Session::pin(pin, Duration::from_secs(5)).unwrap();
         let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
         let worker: i32 = lines.next().unwrap().unwrap().parse().unwrap();
         // SAFETY: getpgid only returns the process group.
@@ -564,10 +573,22 @@ async fn cleanup_and_cancellation_reach_another_group() {
             Process::open(worker as u32).unwrap().session().unwrap(),
             child.id()
         );
-        if cancel {
-            drop(guard);
-        } else {
-            guard.cleanup(Duration::from_secs(1)).unwrap();
+        let wait = Duration::from_secs(5);
+        let grace = Duration::from_secs(1);
+        let pin = || Session::pin(Process::open(child.id()).unwrap(), wait).unwrap();
+        match cleanup {
+            Cleanup::Explicit => pin().cleanup(grace).unwrap(),
+            Cleanup::Cancel => drop(pin()),
+            #[cfg(target_os = "macos")]
+            Cleanup::Unreaped => {
+                assert!(
+                    Session::cleanup_unreaped(child.id(), Duration::ZERO, Duration::ZERO).is_err()
+                );
+                child.kill().unwrap();
+                end_uncollected(&mut child);
+                assert!(alive(worker));
+                Session::cleanup_unreaped(child.id(), grace, wait).unwrap();
+            }
         }
         assert!(!alive(worker), "{}", seen(worker));
         assert!(!alive(child.id() as i32));

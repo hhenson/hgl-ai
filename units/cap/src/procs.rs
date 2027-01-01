@@ -118,10 +118,17 @@ impl Process {
     /// A number fixed for this process's life that a later process with its pid does not
     /// share: its start time in clock ticks since boot (Linux), its unique id (macOS).
     /// `ESRCH` when it exited or its pid moved to another process while it was read.
+    #[cfg(target_os = "linux")]
     pub fn start_token(&self) -> io::Result<u64> {
         let token = imp::start_token(self.pid())?;
         self.verify()?;
         Ok(token)
+    }
+
+    /// The Darwin unique ID used by existing takeover records.
+    #[cfg(target_os = "macos")]
+    pub fn start_token(&self) -> io::Result<u64> {
+        self.0.start_token()
     }
 
     fn verify(&self) -> io::Result<()> {
@@ -276,39 +283,6 @@ mod imp {
     pub fn environ(pid: u32) -> io::Result<Vec<OsString>> {
         let p = c_int::try_from(pid).map_err(|_| io::Error::from_raw_os_error(libc::ESRCH))?;
         Ok(procargs(p)?.1)
-    }
-
-    // Keep the unique ID format of existing takeover records.
-    pub fn start_token(pid: u32) -> io::Result<u64> {
-        #[repr(C)]
-        struct UniqueIdentifier {
-            uuid: [u8; 16],
-            unique_id: u64,
-            parent_unique_id: u64,
-            version: i32,
-            original_parent_version: i32,
-            reserved: [u64; 2],
-        }
-
-        const PROC_PIDUNIQIDENTIFIERINFO: c_int = 17;
-        let mut info = std::mem::MaybeUninit::<UniqueIdentifier>::uninit();
-        let size = size_of::<UniqueIdentifier>() as c_int;
-        // SAFETY: the flavor writes this layout and the buffer holds size bytes.
-        let read = unsafe {
-            libc::proc_pidinfo(
-                pid as c_int,
-                PROC_PIDUNIQIDENTIFIERINFO,
-                0,
-                info.as_mut_ptr().cast(),
-                size,
-            )
-        };
-        if read == size {
-            // SAFETY: libproc filled the structure.
-            Ok(unsafe { info.assume_init() }.unique_id)
-        } else {
-            Err(io::Error::from_raw_os_error(libc::ESRCH))
-        }
     }
 
     /// `KERN_PROCARGS2`: `argc`, the exec path, NUL padding, then `argc` NUL-terminated

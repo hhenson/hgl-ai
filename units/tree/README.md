@@ -37,6 +37,22 @@ host with many trees it takes minutes. `--no-size` leaves out the walk and both
 fields, for a caller that reads only keys, paths and users (hgl-ai#6569); the table
 then has `-` under `SIZE`.
 
+Tree reads its host file on each invocation and has no hub identity or rules
+reader. The host file controls the work root and authenticated clone destination.
+For hgl-ai#7630, entries in `doc.rules.v2` do not affect these settings:
+
+| Setting | Effective value |
+| --- | --- |
+| Stale age | Host file's `stale_after`, default 3 days |
+| Open directory depth during removal | 32 levels |
+| Git traversal depth for health | 32 levels |
+| Lock and workspace findings for health | 64 retained, 5 sampled |
+| Evidence file, place and names budgets | 10 MiB, 50 MiB and 4 MiB |
+| Reopen reason | 4,096 characters |
+| Restore tip batch | 1,024 tips |
+| Retirement copy details | 64 KiB |
+| Issue slug | 40 characters |
+
 Under the work root, `.tasks/<repo>-N` holds the primary tree and its
 `-test`, `-debug` and `-gate` siblings. A path of a build has no `#`: Java and the
 makefiles of GCC stop at one. A task that ever had a place as `<repo>#N` keeps
