@@ -11,7 +11,7 @@
       "$ref": "main-build.v1.schema.json#/properties/main_place/properties/line"
     },
     "tip": {
-      "description": "The furthest tip of main seen on this line.",
+      "description": "The furthest tip of main seen on this line. It only goes forward: where main is found behind it, a new line starts.",
       "$ref": "main-build.v1.schema.json#/properties/main_head"
     },
     "place": {

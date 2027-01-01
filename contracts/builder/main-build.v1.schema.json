@@ -40,7 +40,7 @@
           "$ref": "../common/envelope.v1.schema.json#/properties/id"
         },
         "head": {
-          "description": "The place of head. Left out where head is an ancestor of main_head but not on its first-parent line. Reader check: at most main_head, and equal to it only for the same commit.",
+          "description": "The place of head. Left out where head is an ancestor of main_head but not on its first-parent line. Reader check: at most main_head, equal to it if and only if both are the same commit, and never left out then.",
           "type": "integer",
           "minimum": 1
         },

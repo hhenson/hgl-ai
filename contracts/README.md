@@ -1016,30 +1016,34 @@ the number of commits on main's first-parent line from the root up to and with t
 Count on the full history, without grafts or replace refs.
 
 Places compare only on one line. A push straight to main can take it to a commit whose
-first parent is not the old tip, and a forced push can drop commits. Both can move it to
-another line, where a newer commit may have a lower place. So the builders of all hosts
-share `doc.builder.main-line.v1`, one per repository, and its `line` goes into each record.
-At admission, before the build ID is claimed, the builder reads it and compares the observed
-tip with the stored one:
+first parent is not the old tip, and a forced push can drop commits. After either, a newer
+commit may have a lower place, so a new line starts, and a line only goes forward. The
+builders of all hosts share `doc.builder.main-line.v1`, one per repository, and its `line`
+goes into each record. At admission, before the build ID is claimed, the builder reads it
+and compares the observed tip with the stored one:
 
 | The observed tip | The document |
 | --- | --- |
 | No document yet | Create it with a new `line` ID, the observed tip and its place |
-| Is the stored tip, or on its first-parent line | Stays. The place counts on the stored `line` |
+| Is the stored tip | Stays. The place counts on the stored `line` |
 | Has the stored tip on its own first-parent line | Same `line`, with the observed tip and its place |
-| Neither | A new `line` ID, the observed tip and its place |
+| Any other, also one behind the stored tip | A new `line` ID, the observed tip and its place |
 
-- If the clone lacks the stored tip, fetch and observe main again before the last row
-  applies. The tip observed then is `main_head`.
-- Each write is by revision. If it fails or its answer is lost, read again and decide again,
-  with another new ID where a line starts.
+- The last row applies only to a tip observed after the document was read. So fetch and
+  observe main again first, and compare again: a clone that was only late is then at the
+  stored tip or past it.
+- The tip observed last is `main_head`. Check the membership of `head` against it, and refuse
+  as above if that fails: a forced push may have dropped `head` in between.
+- Each write is by revision. If it fails or its answer is lost, read again, observe main again
+  and decide again, with another new ID where a line starts.
 - The place is part of the admission. An exact replay returns it as stored, and nothing adds
   or changes it later. Each outcome event copies it from the record.
 - If the history or the document cannot be read or written, the build goes on without
-  `main_place`. That never refuses or holds a build.
+  `main_place`. A missing place never refuses or holds a build; only failed membership does.
 
 `main_place.main_head` is always there. `main_place.head` is left out where the head came in
-by another parent of a merge: such a head is on main but has no place on the line.
+by another parent of a merge: such a head is on main but has no place on the line. Where
+`head` and `main_head` are the same commit, both places are there and equal.
 
 **Order.** A reader takes `main_place` from `doc.builder.build.v5` or its outcome event. For
 a test result it takes that of the build that the result names. Any record of the same
@@ -1051,17 +1055,20 @@ repository and line may give a commit's place.
 | One has none, and the other's place is that of the first's `main_head` or higher, on one line | The one without a place is older |
 | Any other | Unknown |
 
-A `head` above its `main_head`, or one place for two commits of a line, is a fault: the order
-of those records is unknown. Show unknown as such, and never settle it by the time of a
+These are faults, and the order of those records is unknown: a `head` above its `main_head`,
+one place for two commits of a line, two places for one commit of a line, and no `head` place
+where `head` is `main_head`. Show unknown as such, and never settle it by the time of a
 request, the order of arrival or a build ID. A test of an older commit that ends after that
 of a newer one changes nothing: the newer stays the newest tested.
 
-**Lag.** The highest known `main_head` place on the line less the place of the tested commit
-is the number of commits that main gained after it, up to that tip. Pushes without a landing
-are among them, so it is no number of landings. It leaves out what came after that tip: call
-it "at least", unless main is known to stand there still. For a head without a place, count
-from its own `main_head`, which gives a lower bound. Without `main_place`, or between
-different lines, the lag is unknown.
+**Lag.** The reader takes main's current line from `doc.builder.main-line.v1`. For a commit
+with a place on that `line`, the document's `place` less the commit's is the number of
+commits that main gained after it, up to the document's `tip`. Pushes without a landing are
+among them, so it is no number of landings. No builder may have seen what came after that
+tip: call it "at least", as of that tip, unless main is known to stand there still. For a head
+without a place, count from its own `main_head` on that line, which gives a lower bound. The
+lag to today's main is unknown without `main_place`, for a commit placed only on an earlier
+line, and where the document cannot be read.
 
 **Rollout.** The field is optional, so the versions stay, and a record without it is valid
 with its order unknown. The readers of hgl-ai#7984 and hgl-ai#7985 take it before the
