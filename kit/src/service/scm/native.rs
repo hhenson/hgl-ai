@@ -7,7 +7,10 @@ use windows_sys::Win32::System::EventLog::{
     DeregisterEventSource, EVENTLOG_ERROR_TYPE, RegisterEventSourceW, ReportEventW,
 };
 
-type Run = fn(Stop) -> anyhow::Result<()>;
+enum Run {
+    Ordinary(fn(Stop) -> anyhow::Result<()>),
+    WithExit(fn(Stop) -> anyhow::Result<Exit>),
+}
 
 static RUN: OnceLock<Run> = OnceLock::new();
 static HOST: OnceLock<Arc<Mutex<Host>>> = OnceLock::new();
@@ -20,7 +23,16 @@ pub(in crate::service) fn host() -> Option<Arc<Mutex<Host>>> {
 /// Run the worker on the service thread and finish its cleanup before returning.
 /// The dispatch result concerns the dispatcher itself. SCM receives the worker's
 /// result in SERVICE_STOPPED.
-pub fn dispatch(run: Run) -> io::Result<()> {
+pub fn dispatch(run: fn(Stop) -> anyhow::Result<()>) -> io::Result<()> {
+    start(Run::Ordinary(run))
+}
+
+/// Like [`dispatch`], with an explicit clean exit for a retired slot at startup.
+pub fn dispatch_with_exit(run: fn(Stop) -> anyhow::Result<Exit>) -> io::Result<()> {
+    start(Run::WithExit(run))
+}
+
+fn start(run: Run) -> io::Result<()> {
     RUN.set(run).map_err(|_| io::ErrorKind::AlreadyExists)?;
     // SCM ignores the name for OWN_PROCESS but requires a non-null entry.
     let mut name = [0u16];
@@ -84,8 +96,11 @@ unsafe extern "system" fn main(argc: u32, argv: *mut *mut u16) {
     if HOST.set(host.clone()).is_err() {
         std::process::exit(1);
     }
-    let result = RUN.get().expect("dispatcher registered")(stop);
-    let success = worker_success(result, |line| {
+    let result = match RUN.get().expect("dispatcher registered") {
+        Run::Ordinary(run) => run(stop).map(|()| Exit::Returned),
+        Run::WithExit(run) => run(stop),
+    };
+    let exit = worker_exit(result, |line| {
         let message: Vec<u16> = line.encode_utf16().chain([0]).collect();
         let strings = [message.as_ptr()];
         // SAFETY: SCM keeps argv[0] valid through this callback. The terminated
@@ -111,7 +126,7 @@ unsafe extern "system" fn main(argc: u32, argv: *mut *mut u16) {
     if host
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .finish(success)
+        .finish(exit)
         .is_err()
     {
         // No retry of STOPPED. Let SCM observe a failed process.

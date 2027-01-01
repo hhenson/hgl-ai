@@ -2096,6 +2096,7 @@ rules_retry          30s
 standby_return       2s
 step_output          5s
 transfer_idle        5m
+warm_wait            5m
 ";
         assert_eq!(super::waits("host-a", &doc), want);
 

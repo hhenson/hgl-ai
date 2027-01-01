@@ -142,9 +142,18 @@
       "maximum": 4294967295,
       "description": "How many places are in use. More than `places` where that was lowered while work ran."
     },
+    "running_gates": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 4294967295
+      },
+      "description": "How many gates of each repository run here, by repository: of two gates that wait, the one whose repository has fewer goes first. A repository that is not named has none. Absent: not known, which is not 0."
+    },
     "waiting": {
       "type": "array",
-      "description": "The work that waits here, the first to start first. A writer that cuts the list leaves out the last. Empty: none.",
+      "description": "The work that waits here for a place and for nothing else, the first to start first. A writer that cuts the list, even to an empty one, leaves out the last and counts them in `waiting_more`. Empty: none is listed, and none waits only where `waiting_more` is 0 too.",
       "items": {
         "type": "object",
         "description": "One ask that waits.",
@@ -185,7 +194,7 @@
       "type": "integer",
       "minimum": 0,
       "maximum": 4294967295,
-      "description": "How many more wait after those in `waiting`, where the writer cut the list. To count the work ahead of an ask, a reader adds all of them where the ask ranks after every one in `waiting`, and none of them otherwise. Absent: 0."
+      "description": "How many more wait for a place and for nothing else after those in `waiting`, where the writer cut the list. To count the work ahead of an ask, a reader adds all of them where the ask ranks after every one in `waiting` or that list is empty, and none of them otherwise. Absent: 0."
     }
   },
   "required": [

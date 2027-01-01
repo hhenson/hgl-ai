@@ -3,11 +3,11 @@
 //! inside the slice of the builder's start, and both have a CPU weight. It is the build's
 //! as it is now, so a gate that joins a running build or leaves it, and a changed setting,
 //! change it without another launch. A weight holds nothing back and reserves nothing.
-use super::admission::Host;
+use super::figures::Rules;
 use crate::{container::valid_slice, turn::Turn};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Weak;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 /// The build of an admitted step, and the number of its slice.
 struct Placed {
@@ -20,10 +20,10 @@ struct Placed {
 /// slice. The next build takes the number of one that has no step left, so there are never
 /// more slices than builds at a time, and none has to be stopped beside a launch.
 #[derive(Default)]
-pub(super) struct Places(BTreeMap<u64, Placed>);
+struct Places(BTreeMap<u64, Placed>);
 
 impl Places {
-    pub fn enter(&mut self, step: u64, run: &str, turn: Turn) {
+    fn enter(&mut self, step: u64, run: &str, turn: Turn) {
         let known = self.0.values().find(|p| p.run == run).map(|p| p.place);
         let place = known.unwrap_or_else(|| {
             let used: BTreeSet<usize> = self.0.values().map(|p| p.place).collect();
@@ -33,12 +33,12 @@ impl Places {
         self.0.insert(step, Placed { run, turn, place });
     }
 
-    pub fn leave(&mut self, step: u64) {
+    fn leave(&mut self, step: u64) {
         self.0.remove(&step);
     }
 
     /// The slice of `step`'s build in the slice `start`.
-    pub fn slice(&self, step: u64, start: &str) -> Option<String> {
+    fn slice(&self, step: u64, start: &str) -> Option<String> {
         within(start, self.0.get(&step)?.place)
     }
 
@@ -46,7 +46,7 @@ impl Places {
     /// `start` competes with it alone, so it has the sum of theirs, as far as systemd takes
     /// it: each build then has its own weight against what is outside, however many run.
     /// With no step it has that of a `build`.
-    pub fn weights(
+    fn weights(
         &self,
         start: &str,
         (build, gate): (u32, u32),
@@ -72,20 +72,101 @@ fn within(start: &str, place: usize) -> Option<String> {
     Some(format!("{stem}-build_{place}.slice")).filter(|name| valid_slice(name))
 }
 
+/// The weights of the running steps' builds. The pool says what starts and ends. Its lock
+/// may be held around a call here, and nothing here takes it.
+pub(super) struct Weights {
+    builds: Mutex<Builds>,
+    /// From the first launch in a slice on.
+    setter: OnceLock<Setter>,
+}
+
+struct Builds {
+    places: Places,
+    /// The builds that a gate has joined.
+    joined: BTreeSet<String>,
+    /// The weight of a build and that of a gate.
+    figures: (u32, u32),
+}
+
+impl Weights {
+    pub fn new(rules: &Rules) -> Arc<Self> {
+        let builds = Builds {
+            places: Places::default(),
+            joined: BTreeSet::new(),
+            figures: figures(rules),
+        };
+        Arc::new(Self {
+            builds: Mutex::new(builds),
+            setter: OnceLock::new(),
+        })
+    }
+
+    /// `step` is admitted. Its launch sets the weights, in [`Self::slice_in`].
+    pub fn enter(&self, step: u64, run: &str, turn: Turn) {
+        self.builds.lock().unwrap().places.enter(step, run, turn);
+    }
+
+    pub fn leave(&self, step: u64) {
+        self.change(|b| b.places.leave(step));
+    }
+
+    /// A gate has joined the build `run`, or left it.
+    pub fn gate_attached(&self, run: &str, attached: bool) {
+        self.change(|b| {
+            if attached {
+                b.joined.insert(run.to_owned());
+            } else {
+                b.joined.remove(run);
+            }
+        });
+    }
+
+    pub fn adjust(&self, rules: &Rules) {
+        self.change(|b| b.figures = figures(rules));
+    }
+
+    /// The slice of `step`'s build, inside `start`, the slice of this start's commands. It
+    /// gets its CPU weight while the step runs.
+    pub fn slice_in(self: &Arc<Self>, step: u64, start: &str) -> Option<String> {
+        let slice = self.builds.lock().unwrap().places.slice(step, start)?;
+        let new = || Setter::new(start, Arc::downgrade(self));
+        self.setter.get_or_init(new).wake();
+        Some(slice)
+    }
+
+    /// The CPU weights of the slices with running steps in `start`, as the builds are now.
+    pub fn within(&self, start: &str) -> BTreeMap<String, u32> {
+        let builds = self.builds.lock().unwrap();
+        let is_gate = |run: &str, turn| turn == Turn::Gate || builds.joined.contains(run);
+        builds.places.weights(start, builds.figures, is_gate)
+    }
+
+    fn change(&self, change: impl FnOnce(&mut Builds)) {
+        change(&mut self.builds.lock().unwrap());
+        if let Some(setter) = self.setter.get() {
+            setter.wake();
+        }
+    }
+}
+
+fn figures(rules: &Rules) -> (u32, u32) {
+    (rules.build_cpu_weight, rules.gate_cpu_weight)
+}
+
 /// Sets the weights on a thread of its own: the service manager's answer holds up neither
 /// a launch nor the pool.
-pub(super) struct Setter {
+struct Setter {
     /// The slice of the builder's start.
-    pub start: String,
+    start: String,
     wake: Sender<()>,
 }
 
 impl Setter {
-    pub fn new(start: &str, host: Weak<Host>) -> Self {
+    fn new(start: &str, weights: Weak<Weights>) -> Self {
         let (wake, wakes) = channel();
         if let Err(e) = std::thread::Builder::new()
             .name("cpu-weights".into())
-            .spawn(move || follow(&wakes, &host))
+            .spawn(move || follow(&wakes, &weights))
         {
             tracing::warn!("no CPU weights are set: {e}");
         }
@@ -96,19 +177,23 @@ impl Setter {
     }
 
     /// Something that the weights depend on has changed.
-    pub fn wake(&self) {
+    fn wake(&self) {
         let _ = self.wake.send(());
     }
 }
 
-fn follow(wakes: &Receiver<()>, host: &Weak<Host>) {
+fn follow(wakes: &Receiver<()>, weights: &Weak<Weights>) {
     let mut set = BTreeMap::new();
     while wakes.recv().is_ok() {
         // One look answers for all that came meanwhile.
         while wakes.try_recv().is_ok() {}
-        let Some(wanted) = host.upgrade().map(|host| host.weights()) else {
+        let Some(weights) = weights.upgrade() else {
             return;
         };
+        let Some(setter) = weights.setter.get() else {
+            continue;
+        };
+        let wanted = weights.within(&setter.start);
         apply(&mut set, wanted, crate::exec::launch::set_cpu_weight);
     }
 }

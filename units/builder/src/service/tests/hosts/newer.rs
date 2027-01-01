@@ -6,9 +6,9 @@ use super::{
     *,
 };
 
-const NEW: &str = "20261218-164000-1b0c33";
+pub(super) const NEW: &str = "20261218-164000-1b0c33";
 
-fn of_author(id: &str, head: &str) -> Message {
+pub(super) fn of_author(id: &str, head: &str) -> Message {
     let mut ask = role_request(id);
     ask.env.role = Some("implementor".into());
     ask.env.about.as_mut().unwrap().head = Some(head.into());

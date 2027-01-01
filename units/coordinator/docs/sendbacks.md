@@ -94,7 +94,7 @@ request is no draft. The base is the newest `main` that a lander event named. Wi
 none known, nothing goes back for the forge's word. A later failed gate or
 member-only conflict proves the head merged cleanly with main. A newer forge
 conflict still supplies the merge base alongside a member turn.
-If the forge says later that the head merges,
+If the forge says later that the head merges, or the lander proves it so,
 a send-back for its word alone is withdrawn and the change goes on as it is, also
 with a further Ready.
 
