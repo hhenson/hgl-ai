@@ -70,6 +70,29 @@ impl TrainMain {
     }
 }
 
+/// A fact of a receipt that a stage can select on, in the order in which they are matched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Key {
+    Seat,
+    Family,
+    Model,
+    Effort,
+    Runtime,
+}
+
+impl Key {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Seat => "seat",
+            Self::Family => "family",
+            Self::Model => "model",
+            Self::Effort => "effort",
+            Self::Runtime => "runtime",
+        }
+    }
+}
+
 /// Who may review: each key a list of globs (`*`, `?`) over the receipt's recorded
 /// text. A missing key accepts anything; an unknown value never matches a present key.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,13 +112,21 @@ pub struct Reviewer {
 
 impl Reviewer {
     /// The present keys in a fixed order, each with its globs.
-    pub fn keys(&self) -> impl Iterator<Item = (&'static str, &[String])> {
+    pub fn keys(&self) -> impl Iterator<Item = (Key, &[String])> {
+        // Each field by name: a new one does not compile until it has its key.
+        let Self {
+            seat,
+            family,
+            model,
+            effort,
+            runtime,
+        } = self;
         [
-            ("seat", &self.seat),
-            ("family", &self.family),
-            ("model", &self.model),
-            ("effort", &self.effort),
-            ("runtime", &self.runtime),
+            (Key::Seat, seat),
+            (Key::Family, family),
+            (Key::Model, model),
+            (Key::Effort, effort),
+            (Key::Runtime, runtime),
         ]
         .into_iter()
         .filter_map(|(k, v)| v.as_deref().map(|v| (k, v)))
@@ -357,7 +388,7 @@ impl Policy {
         for (name, r) in &self.reviewers {
             check_id("reviewer group", name, limits)?;
             for (k, globs) in r.keys() {
-                check_globs(&format!("reviewers.{name}"), k, globs)?;
+                check_globs(&format!("reviewers.{name}"), k.as_str(), globs)?;
             }
         }
         if self.rule.is_empty() || self.rule.len() > MAX_RULES {
@@ -407,7 +438,7 @@ impl Policy {
                 }
                 Some(ReviewerRef::Inline(r)) => {
                     for (k, globs) in r.keys() {
-                        check_globs(&format!("{at}: reviewer"), k, globs)?;
+                        check_globs(&format!("{at}: reviewer"), k.as_str(), globs)?;
                     }
                 }
             }

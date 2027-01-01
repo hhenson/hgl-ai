@@ -1,5 +1,7 @@
 //! During handover every tester counts the running reservations in all live
-//! ledgers. Only ordinary steps wait for earlier pools' queues (#6308).
+//! ledgers. Only ordinary steps wait for earlier pools' queues (#6308). A queue of a fixed
+//! main's steps alone is not shown to other pools, and those steps wait for every queue
+//! that is, also a later pool's.
 use super::capacity::Capacity;
 use super::figures::Rules;
 use super::peaks::Peaks;
@@ -182,6 +184,13 @@ impl State {
     }
 }
 
+impl State {
+    /// Whether a step waits that other pools have to know of.
+    fn shows_queue(&self) -> bool {
+        self.queue.iter().any(|w| w.class() < MAIN)
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct WaitTime {
     queued: Duration,
@@ -198,6 +207,7 @@ impl WaitTime {
 struct Waiting {
     run: String,
     gate: bool,
+    last: bool,
     source: Option<(String, Box<Step>)>,
     key: (u64, usize),
     need: Need,
@@ -209,7 +219,24 @@ struct Waiting {
     starved: Option<u64>,
 }
 
+const GATE: u8 = 0;
+const ORDINARY: u8 = 1;
+const MAIN: u8 = 2;
+
+/// Gates are before all others, and the steps of a fixed main behind them.
+fn class(gate: bool, last: bool) -> u8 {
+    match (gate, last) {
+        (true, _) => GATE,
+        (false, false) => ORDINARY,
+        (false, true) => MAIN,
+    }
+}
+
 impl Waiting {
+    fn class(&self) -> u8 {
+        class(self.gate, self.last)
+    }
+
     fn elapsed(&self, now: Duration) -> WaitTime {
         WaitTime {
             queued: self
@@ -619,12 +646,12 @@ impl Host {
     }
 
     /// The gate covers both ledger generations and the live memory sample.
-    fn free(&self, state: &State, gate: bool) -> std::io::Result<(Capacity, u64, Peers)> {
+    fn free(&self, state: &State, class: u8) -> std::io::Result<(Capacity, u64, Peers)> {
         let mut pool = self.rules().total;
         let mut running: Vec<_> = state.running.values().cloned().collect();
         #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
         let mut peers = match &self.ledger {
-            Some(ledger) => ledger.peers(&mut running, gate)?,
+            Some(ledger) => ledger.peers(&mut running, class)?,
             None => Peers::default(),
         };
         // The pool may be larger now than the one that a reduced grant holds whole.
@@ -710,7 +737,7 @@ impl Host {
         }
         ledger.publish_waiter(&mut state)?;
         if check_profiles {
-            self.free(&state, false)?;
+            self.free(&state, ORDINARY)?;
         }
         Ok(())
     }
@@ -763,6 +790,7 @@ impl Host {
             return;
         }
         let len = state.queue.len();
+        let shown = state.shows_queue();
         let now = self.now(monotonic);
         state.queue.retain(|w| {
             if remove(w.key) {
@@ -773,7 +801,7 @@ impl Host {
             }
         });
         if state.queue.len() != len {
-            if state.queue.is_empty() && self.ledger.is_some() {
+            if shown != state.shows_queue() && self.ledger.is_some() {
                 state.waiter_dirty = true;
                 self.publish_dirty_waiter(state);
             }
@@ -821,7 +849,7 @@ impl Host {
             state
                 .queue
                 .make_contiguous()
-                .sort_by_key(|w| (!w.gate, w.since));
+                .sort_by_key(|w| (w.class(), w.since));
             state.notify();
         }
     }
@@ -834,6 +862,7 @@ impl Host {
         BuildAdmission {
             host: self.clone(),
             gate: false,
+            last: false,
         }
     }
 }
@@ -843,6 +872,7 @@ impl Host {
 #[derive(Clone)]
 pub struct BuildAdmission {
     gate: bool,
+    last: bool,
     pub(super) host: Arc<Host>,
 }
 
@@ -860,6 +890,11 @@ impl BuildAdmission {
         self
     }
 
+    pub(crate) fn last(mut self, last: bool) -> Self {
+        self.last = last;
+        self
+    }
+
     pub(super) fn client(&self, wake: impl Fn() + Send + Sync + 'static) -> Client {
         let mut state = self.host.state.lock().unwrap();
         let id = state.next_id;
@@ -867,6 +902,7 @@ impl BuildAdmission {
         Client {
             run: String::new(),
             gate: self.gate,
+            last: self.last,
             wait: Mutex::default(),
             host: self.host.clone(),
             id,
@@ -878,6 +914,7 @@ impl BuildAdmission {
 pub(super) struct Client {
     run: String,
     gate: bool,
+    last: bool,
     wait: Mutex<Option<crate::build::Admission>>,
     host: Arc<Host>,
     id: u64,
@@ -1048,7 +1085,7 @@ impl Client {
         let clock = || self.host.now(&clock);
         let requested = clock();
         let key = (self.id, index);
-        let was_empty = state.queue.is_empty();
+        let shown = state.shows_queue();
         let ledger = self.host.ledger.as_ref();
         let gate = ledger.map(Ledger::gate).transpose();
         let mut permit = match &gate {
@@ -1094,12 +1131,14 @@ impl Client {
                 waiter.need = need;
             } else if queue {
                 let gate = self.gate || state.promoted.contains(&self.run);
-                let at = state.queue.partition_point(|w| w.gate || !gate);
+                let own = class(gate, self.last);
+                let at = state.queue.partition_point(|w| w.class() <= own);
                 state.queue.insert(
                     at,
                     Waiting {
                         run: self.run.clone(),
                         gate,
+                        last: self.last,
                         source: source.map(|(scope, s)| (scope.to_owned(), Box::new(s.clone()))),
                         key,
                         need,
@@ -1115,7 +1154,7 @@ impl Client {
             state.wakes.insert(self.id, self.wake.clone());
         }
         if let Some(l) = ledger {
-            state.waiter_dirty |= was_empty != state.queue.is_empty();
+            state.waiter_dirty |= shown != state.shows_queue();
             if gate.is_ok()
                 && let Err(e) = l.publish_waiter(state)
             {
@@ -1145,7 +1184,8 @@ impl Client {
         let rules = self.host.rules();
         let total = rules.total;
         let gate = self.gate || state.promoted.contains(&self.run);
-        let (mut free, left, peers) = self.host.free(state, gate)?;
+        let rank = class(gate, self.last);
+        let (mut free, left, peers) = self.host.free(state, rank)?;
         let available = (!self.host.session).then_some(free.bytes);
         free.bytes = free.bytes.min(left);
         // Where the sample is of memory that is available (Linux), it can be less than the
@@ -1164,11 +1204,15 @@ impl Client {
             return Ok(None);
         }
         let request = |n: &Need| reach.map_or(n.minimum, |reach| n.alone(reach, total / 2));
-        // A gate need never wait for an ordinary request, even a protected one.
+        // A gate need never wait for an ordinary request, even a protected one, and neither
+        // of them for a fixed main.
         // A small measured step still records its full grant for subsequent checks.
         let ahead = state.queue.iter().take_while(|w| w.key != key).find(|w| {
             w.need.minimum <= total
-                && (if need.small {
+                && (if rank == MAIN && w.class() < MAIN {
+                    // Also a small step takes memory that the waiter will need.
+                    true
+                } else if need.small {
                     let gate_request = if left >= total {
                         // A small retry can inspect a gate's exclusive grant without
                         // starting or advancing its empty-pool watch.
@@ -1177,9 +1221,9 @@ impl Client {
                     } else {
                         w.need.minimum
                     };
-                    !gate && w.gate && (w.need.small || gate_request <= free.bytes)
-                } else if gate != w.gate {
-                    w.gate
+                    w.class() < rank && (w.need.small || gate_request <= free.bytes)
+                } else if rank != w.class() {
+                    w.class() < rank
                 } else {
                     request(&w.need) <= free.bytes || w.elapsed(now).queued >= rules.backfill
                 })
@@ -1501,7 +1545,7 @@ impl Ledger {
 
     fn publish_waiter(&self, state: &mut State) -> std::io::Result<()> {
         if state.waiter_dirty {
-            publish(&self.path, !state.queue.is_empty())?;
+            publish(&self.path, state.shows_queue())?;
             state.waiter_dirty = false;
         }
         Ok(())
@@ -1553,8 +1597,8 @@ impl Ledger {
         self.own.rewrite(&record(reserved))
     }
 
-    /// Gates ignore other queues. Every step counts all live reservations.
-    fn peers(&self, running: &mut Vec<Running>, gate: bool) -> std::io::Result<Peers> {
+    /// Gates ignore other queues, and a fixed main waits for each. Every step counts all live reservations.
+    fn peers(&self, running: &mut Vec<Running>, class: u8) -> std::io::Result<Peers> {
         let mut peers = Peers::default();
         for entry in std::fs::read_dir(&self.dir)? {
             let entry = entry?;
@@ -1594,7 +1638,11 @@ impl Ledger {
                     ),
                 )
             })?;
-            peers.queued |= !gate && self.predecessors.queued(&path)?;
+            peers.queued |= match class {
+                GATE => false,
+                ORDINARY => self.predecessors.queued(&path)?,
+                _ => waiter(&path).try_exists()? || self.predecessors.queued(&path)?,
+            };
             let entries = std::fs::read(details(&path))
                 .ok()
                 .and_then(|data| serde_json::from_slice::<Vec<Running>>(&data).ok())
@@ -2441,6 +2489,69 @@ mod tests {
         assert!(leader.take(4 << 30, true).is_some());
         host.forget_gate("ready");
         assert!(leader.take(4 << 30, true).is_none());
+    }
+
+    #[test]
+    fn a_fixed_main_waits_for_ordinary_steps_and_never_holds_one_up() {
+        let (host, at, _) = sampled(12);
+        let ordinary = host.build().client(|| {});
+        let main = host.build().last(true).client(|| {});
+        let held = ordinary.take(8 << 30, false).unwrap();
+        assert!(main.take(9 << 30, true).is_none());
+        // Past the backfill bound an ordinary waiter would hold up those after it.
+        at(1000);
+        let second = ordinary.take(2 << 30, true).unwrap();
+        assert!(ordinary.take(10 << 30, true).is_none());
+        // What is free is enough for this one, but an ordinary step waits.
+        let other = host.build().last(true).client(|| {});
+        assert!(other.take(1 << 30, true).is_none());
+        drop((held, second));
+        assert!(main.take(9 << 30, true).is_none());
+        drop(ordinary.take(10 << 30, true).unwrap());
+        assert!(main.take(9 << 30, true).is_some());
+    }
+
+    #[test]
+    fn a_small_step_of_a_fixed_main_yields_to_a_waiter_that_does_not_fit_yet() {
+        for gate in [false, true] {
+            let (host, _, _) = sampled(12);
+            measured(&host, 1, 8);
+            let before = host.build().for_gate(gate).client(|| {});
+            let main = host.build().last(true).client(|| {});
+            let ask = || main.admit_ready(0, "demo", &step("")).unwrap();
+            let held = before.take(8 << 30, false).unwrap();
+            assert!(before.take(10 << 30, true).is_none());
+            assert!(ask().is_none());
+            drop(held);
+            drop(before.take(10 << 30, true).unwrap());
+            assert!(ask().is_some());
+        }
+    }
+
+    #[test]
+    fn a_fixed_main_holds_up_no_other_pool_and_waits_for_each() {
+        let dir = tempfile::tempdir().unwrap();
+        let (old, new) = (shared_gib(dir.path(), 12), shared_gib(dir.path(), 12));
+        let shown = || waiter(&old.ledger.as_ref().unwrap().path).exists();
+        let main = old.build().last(true).client(|| {});
+        let ready = old.build().client(|| {});
+        let next = new.build().client(|| {});
+        let held = next.take(8 << 30, false).unwrap();
+        assert!(main.take(9 << 30, true).is_none());
+        assert!(!shown());
+        let second = next.take(2 << 30, true).unwrap();
+        // The marker follows the highest class that waits.
+        assert!(ready.take(10 << 30, true).is_none());
+        assert!(shown());
+        assert!(next.take(1 << 30, false).is_none());
+        ready.end_wait(10 << 30);
+        assert!(!shown());
+        // The later pool's own waiter is before the earlier pool's main.
+        assert!(next.take(11 << 30, true).is_none());
+        drop((held, second));
+        assert!(main.take(9 << 30, true).is_none());
+        drop(next.take(11 << 30, true).unwrap());
+        assert!(main.take(9 << 30, true).is_some());
     }
 
     #[test]
@@ -3324,7 +3435,7 @@ mod tests {
         drop((small, big));
         assert_eq!(
             outgoing
-                .free(&outgoing.state.lock().unwrap(), false)
+                .free(&outgoing.state.lock().unwrap(), ORDINARY)
                 .unwrap()
                 .1,
             100

@@ -95,18 +95,13 @@ fn shared_landing_examples_and_invalid_settings() {
             paths(["tests/Cargo.toml"]),
         ] {
             let check = |pr: &[String]| gate.assess(&files, &labels(&task, pr));
-            assert!(
-                check(&[])
-                    .unwrap_err()
-                    .to_string()
-                    .contains("missing PR tier")
-            );
-            assert!(
-                check(&["tier-1".into()])
-                    .unwrap_err()
-                    .to_string()
-                    .contains("minimum 2")
-            );
+            let missing = check(&[]).unwrap_err();
+            assert_eq!(missing.to_string(), "missing PR tier (minimum 2)");
+            assert_eq!(missing.downcast_ref::<Shortfall>().unwrap().minimum, 2);
+            let low = check(&["tier-1".into()]).unwrap_err();
+            let said = "PR tier 1 below minimum 2: add tier-2 to the PR. No change needs less";
+            assert_eq!(low.to_string(), said);
+            assert_eq!(low.downcast_ref::<Shortfall>().unwrap().actual, Some(1));
             assert_eq!(
                 check(&["TIER-2".into()]).unwrap(),
                 Assessment {

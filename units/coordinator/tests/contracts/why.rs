@@ -614,3 +614,17 @@ fn why_uses_the_first_parts_fold_when_a_later_part_has_an_older_high_place() {
     }
     assert_eq!(reasons(&rig.json("hgl-ai#12")), ["folded", "ahead"]);
 }
+
+#[test]
+fn why_says_what_the_task_waits_for() {
+    let rig = Rig::new();
+    let first = rig.event(&decision("first", 12, "folded"));
+    rig.timeline(12, &[&first]);
+    let mut doc = example("coordinator/doc.coordinator.waiting.v1.examples/ok/unknown-kind.json");
+    doc["task"] = json!({"repo":"hgl-ai","issue":12});
+    rig.doc("coordinator", "doc.coordinator.waiting.hgl-ai.12", doc);
+    let (code, out, err) = rig.ask(&["why", "hgl-ai#12"]);
+    assert_eq!(code, 0, "{err}");
+    let want = "waits since 20261231T083400Z for demo#41; other (release) (said by implementor)";
+    assert!(out.contains(want), "{out}");
+}

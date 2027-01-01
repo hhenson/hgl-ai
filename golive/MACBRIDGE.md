@@ -161,5 +161,5 @@ No live provider, forge push, NATS or coordinator receipt is involved.
 
 Use `BENCH_INHERITED=1` only inside an existing Seatbelt seat. When cap
 confirms nested profiles are refused, the turns use the outer Seatbelt
-and cap limits. This was the scope of the recorded run. Run from an unconfined
+and cap limits. This was the scope on mac256. Run from an unconfined
 Mac to verify separate reviewer and implementor profiles.
