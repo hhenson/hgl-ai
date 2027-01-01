@@ -41,19 +41,42 @@ pub struct Main {
     pub met: Mutex<Vec<Fault>>,
 }
 
-/// The check that `script` runs with the program of the build, where it does nothing else:
-/// one plain command, to which the comparison can add its options.
-fn guard(script: &str) -> Option<&str> {
-    let args = script
+/// Whether `script` only runs a check with the program of the build, and that on the whole
+/// repository: one plain command, to which the comparison can add its options. The paths of
+/// its findings are then those of the change. Main has no change that `change` could judge.
+pub(super) fn guard(script: &str, cwd: &str) -> bool {
+    let blank = [' ', '\t'];
+    let plain = |c: char| c.is_ascii_alphanumeric() || " \t._/=-".contains(c);
+    let Some(args) = script
         .trim()
-        .strip_prefix("\"$")?
-        .strip_prefix(CHECKS_ENV)?
-        .strip_prefix("\" ")?;
-    let plain = |c: char| c.is_ascii_alphanumeric() || " ._/=-".contains(c);
-    if !args.chars().all(plain) {
-        return None;
+        .strip_prefix("\"$")
+        .and_then(|rest| rest.strip_prefix(CHECKS_ENV))
+        .and_then(|rest| rest.strip_prefix('"'))
+        .filter(|args| args.starts_with(blank) && args.chars().all(plain))
+    else {
+        return false;
+    };
+    let mut words = args.split(blank).filter(|word| !word.is_empty()).peekable();
+    // The program takes its group as a first word too.
+    words.next_if_eq(&"checks");
+    if words
+        .next()
+        .is_none_or(|check| check == "change" || check.starts_with('-'))
+    {
+        return false;
     }
-    args.split_ascii_whitespace().next()
+    // Without `--root` the program takes the top of the checkout, wherever it runs.
+    while let Some(word) = words.next() {
+        let root = match word.strip_prefix("--root") {
+            Some("") => words.next(),
+            Some(rest) => rest.strip_prefix('='),
+            None => continue,
+        };
+        if root != Some(".") || !matches!(cwd, "" | ".") {
+            return false;
+        }
+    }
+    true
 }
 
 /// What a finding is known by. Its line and the commit move while the fault stays.
@@ -64,6 +87,20 @@ pub(crate) fn key(finding: &Value) -> String {
 }
 
 impl Main {
+    /// Take what the steps met, each finding of one step alone: of the built-in check where
+    /// that met it, and else of the step of the recipe (hgl-ai#8424).
+    pub(crate) fn take_met(&self) -> Vec<Fault> {
+        let mut met = std::mem::take(&mut *self.met.lock().unwrap());
+        met.sort_by_key(|fault| !fault.step.starts_with("checks-"));
+        let mut told = BTreeSet::new();
+        met.retain_mut(|fault| {
+            fault.findings.retain(|f| !told.contains(&key(f)));
+            told.extend(fault.findings.iter().map(key));
+            !fault.findings.is_empty()
+        });
+        met
+    }
+
     /// The same check of the tree and of the main that it starts from, each as one line of
     /// JSON after one with its name. The checkout of main borrows the objects of the build's
     /// own, which a step cannot write.
@@ -160,14 +197,13 @@ impl StepContext<'_> {
         exit: Option<i32>,
         cancel: &Cancel,
     ) -> Compared {
-        let reserved = crate::lane::reserved_check(step);
-        let guard = guard(&spec.script);
-        // Main has no change that `change` could judge.
+        // Main has no change that `checks-change` could judge.
         let Some(main) = self.opts.main.as_ref().filter(|_| {
             exit == Some(FOUND)
-                && (reserved || guard.is_some())
-                && step.name != "checks-change"
-                && guard != Some("change")
+                && match crate::lane::reserved_check(step) {
+                    true => step.name != "checks-change",
+                    false => guard(&spec.script, &spec.cwd),
+                }
                 && !cancel.is_cancelled()
                 && !spec.time.is_zero()
         }) else {
@@ -194,16 +230,8 @@ impl StepContext<'_> {
             return Compared::Fails;
         };
         tracing::warn!(step = %step.name, %why, "a check finds a fault of main");
-        // The built-in check of the same build tells what a step of the recipe repeats.
-        let repeats = !reserved
-            && guard.is_some_and(|check| {
-                let name = format!("checks-{check}");
-                self.recipe.steps.iter().any(|s| s.name == name)
-            });
-        if !repeats {
-            let step = step.name.clone();
-            main.met.lock().unwrap().push(Fault { step, findings });
-        }
+        let step = step.name.clone();
+        main.met.lock().unwrap().push(Fault { step, findings });
         Compared::Excused(crate::redact::single_line(&why, 400))
     }
 }

@@ -1348,6 +1348,92 @@ fn gate_retries_before_fail_fast_and_keeps_both_logs() {
     }
 }
 
+/// The lint of a kept gate and the command of its row share one retry and one log.
+#[test]
+fn an_integration_lint_shares_the_retry_and_the_log_of_its_step() {
+    // The exits in order, whether the step passes, and the log of its first attempt.
+    type Case<'a> = (&'a [(&'a str, i32)], bool, Option<&'a str>);
+    let cases: [Case; 5] = [
+        (&[("lint", 0), ("unit", 0)], true, None),
+        (
+            &[("lint", 1), ("lint", 0), ("unit", 0)],
+            true,
+            Some("error: lint 1"),
+        ),
+        (&[("lint", 1), ("lint", 2)], false, Some("error: lint 1")),
+        (
+            &[("lint", 0), ("unit", 1), ("unit", 0)],
+            true,
+            Some("error: unit 1"),
+        ),
+        (
+            &[("lint", 1), ("lint", 0), ("unit", 2)],
+            false,
+            Some("error: lint 1"),
+        ),
+    ];
+    for (runs, pass, first_log) in cases {
+        let mut build = Build::new(&[("unit", &[])]);
+        build.opts.gate = true;
+        build.opts.integration_lint = Some(
+            Recipe::parse(
+                "repo = 'fixture'\n[[step]]\nname = 'unit'\nrun = 'lint'\nparser = 'cargo'\n",
+            )
+            .unwrap()
+            .steps
+            .remove(0),
+        );
+        let left = std::sync::Mutex::new(runs.iter());
+        let exec = Script(|step: &StepSpec, log: &Path, _: &Cancel| {
+            let (script, exit) = left.lock().unwrap().next().unwrap();
+            assert_eq!(step.script, *script);
+            let word = if *exit == 0 { "warning" } else { "error" };
+            std::fs::write(log, format!("{word}: {script} {exit}")).unwrap();
+            StepRun {
+                exit: Some(*exit),
+                wall: std::time::Duration::from_millis(10),
+                ..Default::default()
+            }
+        });
+        let s = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+        assert!(left.lock().unwrap().next().is_none(), "{runs:?}");
+        let unit = &s.steps[0];
+        let status = if pass {
+            StepStatus::Pass
+        } else {
+            StepStatus::Fail
+        };
+        assert_eq!(unit.status, status, "{runs:?}");
+        assert_eq!(unit.flaky, pass && first_log.is_some(), "{runs:?}");
+        assert_eq!(unit.wall_ms, 10 * runs.len() as u64);
+        let read = |name| crate::log::read(&build.opts.log_dir, &s, Some(name), None).unwrap();
+        let (last, exit) = runs[runs.len() - 1];
+        let log = match (last, exit) {
+            ("lint", _) => format!("error: lint {exit}"),
+            (_, 0) => "warning: lint 0\nwarning: unit 0".into(),
+            _ => format!("warning: lint 0\nerror: unit {exit}"),
+        };
+        assert_eq!(read("unit"), log.as_bytes(), "{runs:?}");
+        assert_eq!(unit.log_bytes, log.len() as u64);
+        assert!(!build.opts.log_dir.join("unit@lint.log").exists());
+        assert_eq!(unit.first_attempt.is_some(), first_log.is_some());
+        if let (Some(first), Some(text)) = (&unit.first_attempt, first_log) {
+            assert_eq!(read("unit@first"), text.as_bytes());
+            let reason = text.contains("lint").then_some("integration lint: failed");
+            assert_eq!(first.reason.as_deref(), reason);
+        }
+        if last == "lint" {
+            assert_eq!(unit.reason.as_deref(), Some("integration lint: failed"));
+        }
+        // Each finding still names its own line of the joined log.
+        for found in &s.errors {
+            let range = found.start as usize..found.end as usize;
+            assert!(log[range].contains(&found.message), "{found:?} in {log:?}");
+        }
+        assert_eq!(s.errors_total, u64::from(!pass), "{runs:?}");
+    }
+}
+
 /// hgl-ai#3009
 #[test]
 fn a_retry_that_cannot_start_leaves_the_failure() {
@@ -1465,28 +1551,28 @@ fn an_excused_step_runs_no_command_for_its_alert_alone() {
 }
 
 /// hgl-ai#8424: a step of the recipe that only runs the program of main is compared as a
-/// built-in check is. Where that one is in the build too, it tells the fault.
+/// built-in check is. Where that one met the fault too, it alone tells it.
 #[test]
 fn a_recipe_step_of_the_checks_program_is_compared_with_main() {
     let found = serde_json::json!({"rule":"r","file":"f","message":"m"});
     let report = |at: &str| format!("at {at}\n{}\n", serde_json::json!({"findings":[found]}));
     let literals = "\"$HGL_AI_CHECKS\" literals";
     let layers = "\"$HGL_AI_CHECKS\" layers --root . AGENTS.md";
-    let chained = "\"$HGL_AI_CHECKS\" literals; exit 3";
-    let change = "\"$HGL_AI_CHECKS\" change";
+    let both = &[("checks-literals", literals), ("literals", literals)][..];
     let (pass, fail) = (StepStatus::Pass, StepStatus::Fail);
-    for (steps, changed, status, told) in [
-        (&[("layers", layers)][..], "other", pass, &["layers"][..]),
-        (&[("layers", layers)], "f", fail, &[]),
+    for (steps, without, changed, status, told) in [
         (
-            &[("checks-literals", literals), ("literals", literals)],
+            &[("layers", layers)][..],
+            None,
             "other",
             pass,
-            &["checks-literals"],
+            &["layers"][..],
         ),
-        (&[("literals", chained)], "other", fail, &[]),
-        (&[("change", change)], "other", fail, &[]),
-        (&[("literals", "literals")], "other", fail, &[]),
+        (&[("layers", layers)], None, "f", fail, &[]),
+        (both, None, "other", pass, &["checks-literals"]),
+        // The built-in check is left out, and the step of the recipe tells it.
+        (both, Some("checks-literals"), "other", pass, &["literals"]),
+        (&[("literals", "literals")], None, "other", fail, &[]),
     ] {
         let mut text = "repo = 'fixture'\n".to_owned();
         for (name, run) in steps {
@@ -1500,6 +1586,7 @@ fn a_recipe_step_of_the_checks_program_is_compared_with_main() {
         });
         build.opts.main = Some(main.clone());
         build.opts.keep_going = true;
+        build.opts.without = without.map(str::to_owned);
         let exec = Script(|step: &StepSpec, log: &Path, _: &Cancel| {
             let compared = step.name.strip_suffix("@main");
             if let Some(of) = compared {
@@ -1514,11 +1601,74 @@ fn a_recipe_step_of_the_checks_program_is_compared_with_main() {
             }
         });
         let driven = build.run::<1>(&exec, &Cancel::default(), |_| {});
-        assert_eq!(statuses(&driven.summary), vec![status; steps.len()]);
-        let met = main.met.lock().unwrap();
+        for step in &driven.summary.steps {
+            if Some(step.name.as_str()) != without {
+                assert_eq!(step.status, status, "{}", step.name);
+            }
+        }
+        let met = main.take_met();
         let met: Vec<_> = met.iter().map(|fault| fault.step.as_str()).collect();
         assert_eq!(met, told, "{steps:?}");
     }
+}
+
+#[test]
+fn only_a_plain_check_of_the_whole_repository_is_a_guard() {
+    for (args, cwd, is) in [
+        (" literals", "", true),
+        ("\tliterals", ".", true),
+        (" checks \t units --rule tests --rule script\n", "", true),
+        (" literals", "units/demo", true),
+        (" layers --root . AGENTS.md", "", true),
+        (" layers --root=. AGENTS.md", "", true),
+        (" layers --root . AGENTS.md", "units/demo", false),
+        (" layers --root sub AGENTS.md", "", false),
+        (" layers --root=sub AGENTS.md", "", false),
+        (" layers --root . --root sub AGENTS.md", "", false),
+        (" change", "", false),
+        ("\tchecks\tchange", "", false),
+        (" --json change", "", false),
+        (" checks --json change", "", false),
+        (" literals; exit 3", "", false),
+        (" literals\nexit 3", "", false),
+        (" literals > out", "", false),
+        ("literals", "", false),
+        ("", "", false),
+    ] {
+        let script = format!("\"$HGL_AI_CHECKS\"{args}");
+        assert_eq!(
+            super::known::guard(&script, cwd),
+            is,
+            "{script:?} in {cwd:?}"
+        );
+    }
+    assert!(!super::known::guard("literals", ""));
+}
+
+/// A step of the recipe keeps what the built-in checks did not meet, each line of it.
+#[test]
+fn a_finding_is_told_for_one_step_of_a_build() {
+    use super::known::{Fault, Main};
+    let found =
+        |rule: &str, line| serde_json::json!({"rule":rule,"file":"f","line":line,"message":"m"});
+    let fault = |step: &str, findings: &[serde_json::Value]| Fault {
+        step: step.into(),
+        findings: findings.to_vec(),
+    };
+    let main = Main::default();
+    *main.met.lock().unwrap() = vec![
+        fault("plans", &[found("a", 1), found("b", 1), found("b", 2)]),
+        fault("again", &[found("a", 1)]),
+        fault("checks-units", &[found("a", 1)]),
+    ];
+    assert_eq!(
+        main.take_met(),
+        [
+            fault("checks-units", &[found("a", 1)]),
+            fault("plans", &[found("b", 1), found("b", 2)]),
+        ]
+    );
+    assert!(main.met.lock().unwrap().is_empty());
 }
 
 /// A first run that judged nothing, or whose comparison did not finish, leaves the findings

@@ -254,7 +254,7 @@ pub(super) fn require_private_mounts(test: &str) -> bool {
             Err(error) => panic!("cannot probe private job mounts: {error}"),
         }
     };
-    writeln!(io::stderr(), "not run: {test}: {reason}").unwrap();
+    writeln!(io::stderr().lock(), "not run: {test}: {reason}").unwrap();
     false
 }
 

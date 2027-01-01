@@ -53,7 +53,7 @@ impl Lane {
         let Some(main) = &job.opts.main else {
             return Ok(());
         };
-        let faults = std::mem::take(&mut *main.met.lock().unwrap());
+        let faults = main.take_met();
         if faults.is_empty() {
             return Ok(());
         }
