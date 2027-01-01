@@ -73,10 +73,18 @@ pub async fn statuses(
 async fn read(hub: &dyn Hub, body: Value, wait: Duration) -> Result<Value> {
     let value = ask(hub, "forge", Draft::new("req.forge.read", body), wait).await?;
     ensure!(
-        schema::accepts("forge-read-result.v1", &value),
+        schema::accepts("forge-read-result.v1", &value) && one_list(&value),
         "the forge adaptor's answer does not match its contract"
     );
     Ok(value)
+}
+
+fn one_list(value: &Value) -> bool {
+    let present = ["label", "issues", "commit", "statuses"].map(|key| value.get(key).is_some());
+    matches!(
+        present,
+        [true, true, false, false] | [false, false, true, true]
+    )
 }
 
 /// Whether `sender` is the unit: a builder or a tester is one on its host, any other has
@@ -142,6 +150,26 @@ mod tests {
             ("tester.build-a", "builder"),
         ] {
             assert!(!is_unit(sender, unit), "{sender}");
+        }
+    }
+}
+
+#[test]
+fn neither_list_can_carry_even_one_field_of_the_other() {
+    for (own, other) in [
+        (["label", "issues"], ["commit", "statuses"]),
+        (["commit", "statuses"], ["label", "issues"]),
+    ] {
+        let mut value = json!({"repo":"demo","as_of":"20261224T060000Z"});
+        let fields = json!({"commit":"a".repeat(40),"statuses":[],"label":"bug","issues":[]});
+        for key in own {
+            value[key] = fields[key].clone();
+        }
+        assert!(one_list(&value));
+        for key in other {
+            let mut mixed = value.clone();
+            mixed[key] = fields[key].clone();
+            assert!(!one_list(&mixed));
         }
     }
 }

@@ -43,6 +43,7 @@ pub fn wanted(r: &Entry, gate: &[String]) -> Vec<Proof> {
         build: None,
         run: None,
         status,
+        integration: None,
         url: None,
     };
     let listed = |platform: &str| r.proof.iter().find(|p| p.platform == platform);
