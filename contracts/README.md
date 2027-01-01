@@ -31,7 +31,7 @@ A shape shared by every unit has a bare name in `common/`: `envelope.v1`, `reply
 ```
 contracts/<unit>/<id>.schema.json
 contracts/<unit>/<id>.examples/ok/*.json     every reader accepts each
-contracts/<unit>/<id>.examples/bad/*.json    every reader refuses each
+contracts/<unit>/<id>.examples/bad/*.json    every reader of this version alone refuses each
 contracts/<unit>/<id>.examples/reader-bad/*.json   the schema accepts each, and a reader that uses the field refuses it
 contracts/<unit>/hub.toml                    the unit's rights on the hub
 ```
@@ -40,8 +40,15 @@ Every contract has at least one `ok` and one `bad` example. A `bad` example brea
 thing, which its file name says. Each example stands alone, but the kit sends a
 unit's `ok` request examples on one hub, so an id names one thing across them
 and the same build id always means the same build.
+A reader that takes two versions under one key, such as `doc.state.host.v1` and `.v2`,
+refuses a value only when it is invalid under both. A `bad` example of one version may be
+valid under the other, and such a reader accepts it: `main-with-string-user` and
+`task-with-forged-seat` of `doc.state.host.v2` can pass v1.
 No contract tool runs the optional `reader-bad` examples. The tests of the
 unit that reads the field exercise them.
+
+Where two versions share a document's key, a reader of both refuses a `bad` example only
+if it is bad as each version.
 
 ## The schema
 
@@ -743,6 +750,13 @@ own checks. For rollback, remove those
 land steps through the rules first, then disable v5 writes. Retain v5
 readers while saved attempts or reachable marks can still name v5.
 
+## Requesting a designer's read
+
+For the [designer's read workflow](../units/coordinator/docs/contract-read.md#the-designers-read-of-a-contract),
+[`override.coordinator.v4`](coordinator/override.coordinator.v4.schema.json)
+defines the operator's `step read` request for a specific pull request and full
+head (#7722). Coordinator support is tracked in #7703.
+
 ## The places of a standing role
 
 A standing role has an ordered list of places, each an account with a model and an
@@ -918,9 +932,70 @@ boot, or one without that evidence, is no running version.
 3. `turns_at_limit` waits for step 1's readers, but not for `doc.state.host.v2`, and for
    the watcher card (`design/v3/3-contracts.md`) to list `evt.bridge.turn` under Reads
    (hgl-ai#7420). The watcher then consumes `evt.bridge.turn.v2` and `.v3` and reports it.
+   The kind also waits until the notifier of hgl-ai#8052 runs. An older one reads v6 but records
+   what it told by host and turn, without `since`, so after its upgrade a replay could be
+   told twice or a new crossing stay silent. If the watcher that reports it (hgl-ai#7969)
+   has to run first, `stall_limits.turns_at_limit` stays unset in `doc.rules.v2` until that
+   notifier runs: without it the check is off.
 
 Until then the watcher keeps v2 and v4, and both stay for the readers and the stored
 events that have them.
+
+## A train held by the red build limit
+
+Where the next step of a red train does not fit in `figures.red_builds`, the train waits
+for a person (hgl-ai#8013). Three contracts show it:
+
+| Contract | For |
+| --- | --- |
+| `doc.lander.held.v1`, key `doc.lander.held.<repo>` | the watcher, and the notifier before it reminds |
+| `held` in a row of `cmd.lander.status.v1` | a person who runs `hgl-ai land status` |
+| `train_held` of `evt.watcher.stall.v7` | state and the notifier |
+
+**The document** is there only while the train is held.
+
+| At a look of the lander | Document |
+| --- | --- |
+| The next step does not fit and no work is under way | created, with `since` of now |
+| Still held, another value differs | replaced, `since` stays |
+| Still held, nothing differs | not written |
+| The next step is sent, the train lands or is given up, or it waits for another reason | deleted |
+
+A drop, a higher figure or a move of `main` deletes nothing by itself: the look after it
+decides. The lander writes and deletes by revision under its queue lease. After a restart
+it first settles the document against its dispatch document and keeps `since`. A missing
+document says that no train is known to be held, which also holds for a lander that does
+not write it yet.
+
+**The stall.** The watcher reports at the first tick that finds the document, and again once
+for each change of `spent`, `next` or `figure`. A stall is over when the document is gone or
+has another `since`, `spent`, `next` or `figure`: the later report takes its place. A change
+of `members` or `command` alone is not reported, so a reminder takes both from the document
+as it is then. The `--at` of a drop command can change so.
+
+v7 takes v6 whole by reference, so v6's schema stays as long as v7 does. Its reader checks
+are v6's and, for `train_held` as for the document: each member once, and `spent` and `next`
+together more than `figure` unless that is 0. The `reader-bad` examples show each.
+
+The examples follow one train of `demo`. `hold` needs 43 builds more with 20 of 24 spent.
+In `figure-raised-too-little` the figure is 40, so the document is replaced and a second
+stall goes out. At 63 the train goes on: the document is deleted, and `train-goes-on` of
+the status has no `held`. `held-again-after-recovery` is a later hold with its own `since`.
+
+**Rollout.** In order, but for the lander's write of the document. That needs no reader and
+may come at any time before step 4.
+
+1. The cards (`design/v3/3-contracts.md`) name `doc.lander.held`: the lander's under Owns,
+   the watcher's and the notifier's under Reads (hgl-ai#8019).
+2. State and the notifier read v7, with its reader checks. A notifier without it reads a v7
+   as v2 and refuses it. Before a reminder of a `train_held` the notifier reads
+   `doc.lander.held.v1`, to see whether the stall is over.
+3. A row of `urgent` in `doc.rules` names `train_held`. Without it the stall goes to the
+   digest alone, with no reminder. Before step 4 the row matches nothing and does no harm.
+4. Once all of this and the lander's write are in place everywhere, the watcher consumes the
+   document and publishes `train_held` as v7. Its other kinds keep their versions.
+
+To go back, stop the watcher's v7 first. The readers stay while the hub holds such an event.
 
 ## Full runs of a fixed main
 
@@ -1099,6 +1174,118 @@ release or a roll.
 Turn the setting on only once the tester and the other readers of main builds read
 `doc.builder.build.v6` beside v5, and the readers of main runs read `evt.tester.run.v3`
 beside v2. A reader tells the build records apart by `asked.event` and `asked.request`.
+
+### The controller's note of a failure
+
+The coordinator tells the controller of a failure of main once (hgl-ai#8024). Such a run has
+a repository and a head and no task, so `note.escalate.v1` cannot carry it: its
+`env.about.issue` is required, and it opens the controller's topic of that task. The note
+is a kind of its own, `note.main-failure.v1`, and `note.escalate.v1` stays as it is.
+
+| | Decision | Note |
+| --- | --- | --- |
+| Contract | `evt.coordinator.decision.v2`, action `alert`, rule `main-failure`, state `applied` | `note.main-failure.v1` |
+| `env.id` | `main-failure-` and the SHA-256, in lower-case hex, of the `env.id` of the outcome that it answers, whatever that id's length | `note-` and the decision's id |
+| `env.about` | `repo`, `head` | `repo`, `head`, and the decision's id as `step` |
+| Recipient | `to`, the one seat with the role `controller` | `env.to`, the same |
+| Text | `reason` | `text`, the same, at most 8192 characters |
+
+The action is not `escalate`: the note of an applied `escalate` is `note.escalate`, and
+`req.coordinator.again` answers one.
+
+The ids in the examples come from these outcome ids, hashed as UTF-8 with no newline:
+
+| Example of the note, and of the decision with `main-failure-` before it | `env.id` of the outcome |
+| --- | --- |
+| `tests` | `demo-main-linux-tests-01` |
+| `build` | `demo-main-macos-build-01` |
+| `test-in-failing-step` | `demo-main-linux-tests-02` |
+
+**What counts.** The outcomes are `evt.builder.built.v5` and `evt.tester.verdict.v3`.
+
+- A streak is of a step or of a test. Its key is the repository, the unit, the platform pair,
+  `build` or `test` for the kind of outcome, the step's name and, for a test, its name in
+  `tests.failures`. No id of a run, a build or a batch is in it, so it is the same for each
+  main. Each step that fails has its streak, and each test that is named has its own.
+- An entry of `tests.failures` whose name is its step's is the step's failure: the tester
+  could read no failed test. It names no test, so it has no streak of its own and no test
+  line in the text, and it does not count as a name below.
+- It starts with the first `fail` and ends with the next known pass of the same key. Each
+  outcome counts once, by its `env.id`.
+- A step passed where its row says `pass`.
+- A test passed only where the outcome proves it. The step's row has counts,
+  `tests.failures` names as many tests of the step as its `failed`, this test is not among
+  them, and one of these holds:
+  - The row says `pass` and `skipped` is 0. Only here does a test that is gone count as
+    passed.
+  - The step's `cases.names` has the test, in the same spelling as in `tests.failures`.
+    Today the tester adds the program to a failure's name and not to a case's. Another
+    spelling proves nothing.
+- Anything else leaves a test unknown: no counts, a test that may have been skipped, or one
+  that a failed step may not have reached. Its streak stays open and its last known pass
+  stays as it was. If it fails again, that is the same streak. The step's own streak does
+  not rest on this: once the step passed, its next failure is told.
+- Skipped, not-run and stopped work neither starts nor ends a streak. Nor does an outcome of
+  an older main than the newest one counted for the same unit and pair.
+- One decision has every streak that starts with one outcome. A later main that fails in
+  the same steps and tests has no decision. One with other failures has a decision for those.
+
+For example, test A fails on main 1. On main 2 its step passes with one case passed and one
+skipped, and no names. The step's streak ends and A is unknown. If A fails on main 3, the
+step starts a new streak, and the one decision names the step. A is listed there with its
+last known pass, from before main 1.
+
+If instead the step fails on main 2 in another test B and ends before it reaches A, B is
+told and A is unknown, also with `skipped` 0. If A then fails on main 3, nothing is told.
+
+**The text.** An entry for each step that failed and has a new streak, its own or a test's,
+and under it its tests: each with a new streak and, where the step's is new, each other that
+failed. Every entry has its own last known pass, since a test can pass while its step still
+fails. In the example `test-in-failing-step`, `parse::tabs` passed on a main where the step
+failed. That rests on `cases.names` of that main's outcome.
+
+**Order and replay.** The coordinator keeps a record of each decision: its id, text and
+recipient, its streaks, and for the decision and the note each `pending` or `confirmed`.
+
+1. One write starts the streaks and makes the record, with both `pending`.
+2. It publishes the decision. The hub's acknowledgement makes that `confirmed`, in a write.
+3. Then it does the same with the note.
+
+After a restart, what is `confirmed` is never published again, whatever the hub still keeps.
+What is `pending` is looked up by its id. If it is there, it becomes `confirmed`. If not, it
+is published as saved, under the same id. The record stays after its streaks end, for at
+least as long as EVT can deliver the outcome again.
+
+One case stays uncertain: a message went out, its acknowledgement was lost, and the hub's
+copy expired before the restart. It is published again, and the readers make that harmless.
+The bridge keeps `doc.bridge.note.<id>` after NOTE has dropped the note, and an id with an
+`end` there is acknowledged without a second turn. A reader of the decision keys what it
+does by `env.id`, so the same id is the same fact.
+
+While the rules name no single controller, the streaks are saved with no record, and no
+decision is made. Once there is one, each outcome with such a streak still open has its
+decision.
+
+**The controller's turn.** It is the seat's own turn, with the target `inbox`: no topic, no
+tree, no round end, and a new session. The note gives the controller no new right.
+
+- It may read, and use the commands that its role already has, such as `rules set`.
+- It sends no note. `coordinator again` is refused, since there is no escalation and no
+  worker. `req.builder.again` and `req.tester.again` are for work that was not run, and a
+  failure is a result. Only the operator, or the builder after a landing, starts a run of
+  main.
+- It ends with a finding: what it did, or what it could not do and who can. That is the
+  summary of the turn. Nothing waits for it, and it ends no streak.
+
+**Rollout.** In order:
+
+1. Roles takes `note.main-failure.v1` in a controller's turn without a task. Today it
+   refuses that turn.
+2. Every bridge that can serve the controller, also after a move, has those roles and
+   passes the note to the seat's own turn. State and the other readers of
+   `evt.coordinator.decision.v2` take a decision without an issue and make no task of it.
+3. The coordinator publishes the decision and sends the note (hgl-ai#7984). Until then it
+   does neither, since a note sent earlier would only fail its turn.
 
 ## Rights follow the names
 

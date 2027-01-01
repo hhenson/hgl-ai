@@ -10,9 +10,10 @@ fn paths<const N: usize>(items: [&str; N]) -> BTreeSet<String> {
 fn labels(task: &[String], pull: &[String]) -> Labels {
     let subject = |names: &[String]| LabelHistory {
         current: names.to_vec(),
-        high: has_label(names, "risk-high"),
+        high: has_label(names, "risk-high").then(|| "risk-high".into()),
     };
     Labels {
+        task: "#7".into(),
         issue: subject(task),
         pr: subject(pull),
         ..Default::default()
@@ -211,6 +212,126 @@ fn tier_paths_and_precedence() {
         vec!["risk:any".into()],
     ] {
         assert!(owner.assess(&paths([]), &labels(&task, &two)).is_err());
+    }
+}
+
+fn demo_gate() -> Gate {
+    let gate = json!({"tier3_paths":["contracts/","ci/"]});
+    serde_json::from_value(gate).unwrap()
+}
+
+/// hgl-ai#7264: a fact for each case, with its text.
+#[test]
+fn a_tier_below_the_minimum_names_what_raised_it_and_what_clears_it() {
+    let gate = demo_gate();
+    let task = |extra: &str| labels(&["risk:ordinary".into(), extra.into()], &["tier-2".into()]);
+    let none = paths(["src/a"]);
+    let on = "risk-high on closing issue #9, until the owner removes it";
+    let unknown = "unknown label history of PR #8, until the forge reads it whole";
+    let mut closing = task("bug");
+    closing.closing = vec![
+        LabelHistory::default(),
+        LabelHistory {
+            high: Some(on.into()),
+            ..Default::default()
+        },
+    ];
+    let mut unread = task("bug");
+    unread.pr.high = Some(unknown.into());
+    let sensitive = labels(&["risk:sensitive".into()], &["tier-2".into()]);
+    let one = "contracts/a in tier3_paths (contracts/), until the change leaves it out";
+    let two =
+        "contracts/a and 1 more in tier3_paths (contracts/), until the change leaves them out";
+    let more = format!("{two}; ci/x in tier3_paths (ci/), until the change leaves it out");
+    let risk = "risk:sensitive on task #7, until its risk is another";
+    let label = "tier-3 on task #7, until it is removed";
+    let several = paths(["src/a", "contracts/a", "contracts/b", "ci/x"]);
+    for (files, labels, cause) in [
+        (&paths(["src/a", "contracts/a"]), &task("bug"), one),
+        (&several, &task("bug"), more.as_str()),
+        (&none, &sensitive, risk),
+        (&none, &task("Tier-3"), label),
+        (&none, &closing, on),
+        (&none, &unread, unknown),
+        (&several, &sensitive, format!("{more}; {risk}").as_str()),
+    ] {
+        let why = gate.assess(files, labels).unwrap_err().to_string();
+        let said = "PR tier 2 below minimum 3: add tier-3 to the PR, or clear each cause: ";
+        assert_eq!(why, format!("{said}{cause}"));
+        let mut missing = labels.clone();
+        missing.pr.current.clear();
+        let why = gate.assess(files, &missing).unwrap_err().to_string();
+        let said = "missing PR tier (minimum 3): add tier-3 to the PR, or clear each cause: ";
+        assert_eq!(why, format!("{said}{cause}"));
+    }
+    // Nothing raised it: a tier-2 label on the task asks for no more.
+    let mut low = task("tier-2");
+    low.pr.current = vec!["tier-1".into()];
+    let why = gate.assess(&none, &low).unwrap_err().to_string();
+    let said = "PR tier 1 below minimum 2: add tier-2 to the PR. No change needs less";
+    assert_eq!(why, said);
+    low.pr.current.clear();
+    let why = gate.assess(&none, &low).unwrap_err().to_string();
+    assert_eq!(why, "missing PR tier (minimum 2)");
+}
+
+#[test]
+fn causes_that_do_not_fit_a_status_line_are_counted() {
+    let gate = demo_gate();
+    let mut many = labels(&["risk:sensitive".into()], &["tier-2".into()]);
+    let high = |n: u64| format!("risk-high on closing issue #{n}, until the owner removes it");
+    many.closing = (100..120)
+        .map(|n| LabelHistory {
+            high: Some(high(n)),
+            ..Default::default()
+        })
+        .collect();
+    let long = format!("contracts/{}", "a".repeat(600));
+    let files = paths([long.as_str()]);
+    let why = gate.assess(&files, &many).unwrap_err().to_string();
+    assert_eq!(standing::line(&why).len(), why.chars().count(), "{why}");
+    assert!(why.contains(": add tier-3 to the PR, "), "{why}");
+    assert!(why.contains("aaa...aaa"), "{why}");
+    // Each of the 22 is there whole or counted.
+    let (shown, left) = why.rsplit_once("; ").unwrap();
+    let left: usize = left.strip_suffix(" more").unwrap().parse().unwrap();
+    let named = (100..120).filter(|n| shown.contains(&high(*n))).count();
+    assert!(named > 0 && shown.contains("risk:sensitive on task #7, "));
+    assert_eq!(2 + named + left, 22, "{why}");
+    // The last cause needs no room for a count: it fills the line, or is one too long.
+    let low = |last: usize| {
+        let mut two = labels(&["risk:sensitive".into()], &["tier-2".into()]);
+        two.pr.high = Some("x".repeat(last));
+        let why = gate.assess(&paths(["src/a"]), &two).unwrap_err();
+        why.to_string()
+    };
+    let room = standing::LINE - (low(1).len() - 1);
+    assert_eq!(low(room).len(), standing::LINE);
+    assert!(low(room).ends_with('x'));
+    assert!(low(room + 1).ends_with("; 1 more"));
+}
+
+#[test]
+fn a_path_is_masked_then_told_apart_then_shortened() {
+    assert_ne!(shown("contracts/caf\u{e9}"), shown("contracts/caf\u{e8}"));
+    assert_eq!(shown("contracts/caf\u{e9}"), "contracts/caf\\u{e9}");
+    assert_eq!(shown("contracts/a b"), "contracts/a b");
+    let long = shown(&format!("contracts/{}/end.json", "\u{e9}".repeat(600)));
+    assert!(long.len() <= 120 && long.is_ascii(), "{long}");
+    let (start, end) = long.split_once("...").unwrap();
+    assert!(
+        start.ends_with("\\u{e9}") && end.starts_with("\\u{e9}"),
+        "{long}"
+    );
+    assert!(end.ends_with("/end.json"), "{long}");
+    // The secret lies across either cut.
+    let secret = format!("ghp_{}", "S3cret".repeat(6));
+    for lead in 30..130 {
+        for tail in [20, 40, 200] {
+            let path = format!("{}/{secret}/{}", "x".repeat(lead), "y".repeat(tail));
+            let said = shown(&path);
+            assert!(!said.contains("ghp_") && !said.contains("S3c"), "{said}");
+        }
     }
 }
 
@@ -601,8 +722,12 @@ fn risk_high_survives_omission_push_redelivery_and_restart_per_subject() {
         // As the document has them, with what the events showed.
         let assess = |seen: &Seen, tier: &str| {
             let mut labels = labels(&["risk:ordinary".into()], &[tier.into()]);
-            labels.issue.high = seen.high.contains(&(t.repo.into(), t.issue));
-            labels.pr.high = seen.high.contains(&(t.repo.into(), t.pr));
+            let high = |n| {
+                let shown = seen.high.contains(&(t.repo.into(), n));
+                shown.then(|| "risk-high".into())
+            };
+            labels.issue.high = high(t.issue);
+            labels.pr.high = high(t.pr);
             gate.assess(&files, &labels)
         };
         let first = facts::seen(t, &events).unwrap();

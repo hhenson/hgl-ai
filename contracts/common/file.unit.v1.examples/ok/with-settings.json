@@ -1,0 +1,11 @@
+{
+  "name": "seat-demo",
+  "job": "Runs a demo CLI for a seat.",
+  "platforms": [
+    "linux-x86_64"
+  ],
+  "settings": [
+    "account",
+    "usage"
+  ]
+}

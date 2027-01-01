@@ -73,7 +73,8 @@ State writes to the bucket at every event, so "nothing was written" is rare. The
 the ones that suffer. What does the harm is the last-of-each-key readers: the coordinator's
 above, and each `doc_keys`, which the watcher, the notifier, the owner unit, `state list`,
 `status` and state itself use. State lists `event.` at each start and full read, `picture.`
-at each save, and three kinds of document at each start.
+once, a day after a build from before hgl-ai#8060 was the writer, and again only if that list
+is cut short or its result is lost, and three kinds of document at each start.
 
 ## Why the bucket has so many keys and files
 
@@ -83,7 +84,8 @@ at each save, and three kinds of document at each start.
   picture parts fill a file and are then replaced. The few events in it stay.
 - **A deleted key stays a key.** `doc_delete` is a KV purge, which writes a marker. On the test
   hub 2,000 deletes took no key away. So each picture part that was ever replaced is still a
-  key. How many of the live keys that are needs one count there.
+  key. How many of the live keys that are needs one count there. Since hgl-ai#8060 a part is
+  written over and not removed.
 
 ## What needs old events
 

@@ -150,10 +150,11 @@ impl Unit for Release {
             },
             "evt.owner.answer" => kept(self.preparer.answer(msg).await, &env.id),
             // The records say what came of it.
-            "evt.builder.built"
-            | "evt.builder.not_run"
-            | "evt.tester.verdict"
-            | "evt.tester.not_run" => {
+            "evt.tester.verdict" | "evt.tester.not_run" if proof::is_release(&msg.body) => {
+                kept(self.preparer.tested(msg).await, &env.id)
+            }
+            "evt.tester.verdict" | "evt.tester.not_run" => Handled::Done,
+            "evt.builder.built" | "evt.builder.not_run" => {
                 if proof::is_release(&msg.body) {
                     self.preparer.wake();
                 }

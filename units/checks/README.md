@@ -138,6 +138,8 @@ A new `oneOf` that only rules out values with a new field passes, where no calle
 schema can have known that field. That stays open, and the `oneOf` is `stricter`, where there
 is a link under `contracts/`, or where a file without the schema suffix that a schema refers
 to gains a reference that leads to the changed schema.
+Below an existing `oneOf` it passes where nothing that applied to the same object could name
+the field before the change.
 
 `one-area.tsv` lists paths that may change together across areas. The table is empty.
 Each tab-separated row requires a change to its first entry and permits only paths

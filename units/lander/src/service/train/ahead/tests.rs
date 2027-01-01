@@ -345,14 +345,22 @@ async fn record_compile(
     row: &crate::ahead::Position,
     failed: bool,
 ) -> Result<Message> {
-    let job = &row.jobs[0];
+    record_job(h, row, &row.jobs[0], failed).await
+}
+
+async fn record_job(
+    h: &dyn Hub,
+    row: &crate::ahead::Position,
+    job: &Job,
+    failed: bool,
+) -> Result<Message> {
     let mut doc = fixture!("builder/doc.builder.build.v4.examples/ok/compiled-kept");
     if failed {
         doc.as_object_mut().unwrap().remove("proof");
         doc["status"] = json!("fail");
         doc["steps"] = json!([{"name":"compile","status":"fail"}]);
     }
-    for key in ["id", "unit", "head", "compile_only"] {
+    for key in ["id", "unit", "head", "compile_only", "platform", "arch"] {
         doc[key] = job.body[key].clone();
     }
     doc["tree"] = json!(row.member.staged.tree);
@@ -637,6 +645,25 @@ async fn takeover_during_successor_failure_and_release() -> Result<()> {
         assert_eq!(count(), 5 + step);
         assert!(train.failed_compile.is_none());
     }
+
+    // The refusal and both repeats are three. At that figure the next failure sends nobody back.
+    let row = j.ahead().rows[1].clone();
+    events.insert(
+        row.jobs[0].build().to_owned(),
+        record_compile(&builder, &row, true).await?,
+    );
+    let mut figures = peer.settings.clone();
+    for most in [0, 3, 4] {
+        figures.figures.red_builds = most;
+        let mut look = peer.look(&gate, &events, &[]);
+        (look.later, look.successor, look.settings) = (true, 1, &figures);
+        let mut train = Train::default();
+        let check = &mut review::Check::default();
+        Box::pin(lander.ahead(&mut j, look, &mut train, check)).await?;
+        let held = (most < 4).then(|| Held::new(3, 1, most));
+        assert_eq!(train.failed_compile.is_some(), held.is_none());
+        assert_eq!(train.held, held);
+    }
     Ok(())
 }
 
@@ -692,6 +719,11 @@ async fn staged_pair(peer: &Peer) -> Result<(Journal, TrainGate)> {
 }
 
 async fn finish_run(peer: &Peer, job: &Job) -> Result<Message> {
+    let run = fixture!("tester/doc.tester.run.v2.examples/ok/kept-gate");
+    end_run(peer, job, run["id"].as_str().unwrap(), "pass").await
+}
+
+async fn end_run(peer: &Peer, job: &Job, id: &str, status: &str) -> Result<Message> {
     let builder = peer.memory.connect("builder.lab1");
     let key = format!("doc.builder.build.{}", job.build());
     let mut doc = builder.doc_get(&key).await?.unwrap();
@@ -701,23 +733,28 @@ async fn finish_run(peer: &Peer, job: &Job) -> Result<Message> {
     admission["request"]["body"] = gate.body.clone();
     admission["request"]["env"]["id"] = json!(gate.id);
     admission["request"]["env"]["about"] = json!(job.about);
+    admission["run"] = json!(id);
     doc.value["gate"] = admission;
     let mut run = fixture!("tester/doc.tester.run.v2.examples/ok/kept-gate");
-    for key in ["unit", "head", "base_sha", "tree"] {
+    run["id"] = json!(id);
+    run["status"] = json!(status);
+    if status == "fail" {
+        run["tests"]["failed"] = json!(1);
+    }
+    for key in ["unit", "head", "base_sha", "tree", "platform", "arch"] {
         run[key] = doc.value[key].clone();
     }
     run["asked"]["event"]["unit"] = job.body["unit"].clone();
     run["asked"]["event"]["build"] = json!(job.build());
     run["build"] = json!(job.build());
-    run["steps"] = json!([{"name":"unit","status":"pass"}]);
+    run["steps"] = json!([{"name":"unit","status":status}]);
     run["recipe_rev"] = gate.body["test_rev"].clone();
     builder.doc_update(&key, doc.value, doc.revision).await?;
     let mut event = fixture!("tester/evt.tester.verdict.v1.examples/ok/kept-gate");
     event["env"]["about"] = json!(job.about);
     event["body"] = run.clone();
     event["body"].as_object_mut().unwrap().remove("asked");
-    event["body"]["word"] = json!("pass");
-    let id = run["id"].as_str().unwrap();
+    event["body"]["word"] = json!(status);
     peer.memory
         .connect("tester.test-a")
         .doc_create(&format!("doc.tester.run.{id}"), run)
@@ -783,6 +820,51 @@ async fn landing_promotes_only_the_predicted_base_and_takeover_recovers_the_gate
         assert!(matches!(progress, Progress::Passed(_)));
         assert_eq!(peer.sent("req.builder.run"), 2);
         assert_eq!(peer.sent("ask.gate"), 1);
+    }
+    Ok(())
+}
+
+/// One member on two platforms. Its gate has failed on one, and the figure is spent: nobody goes
+/// back, that is said with the command, and the other run is stopped all the same.
+#[tokio::test(start_paused = true)]
+async fn a_failed_kept_gate_at_the_figure_is_held_and_its_other_run_is_stopped() -> Result<()> {
+    for most in [0, 3] {
+        let peer = Peer::open().await?;
+        let mut settings = peer.settings.clone();
+        settings.figures.red_builds = most;
+        let mut j = peer.take("one").await?;
+        let (_, _, gate) = formation::tests::gated(&["alpha"])?;
+        enqueue(&mut j, &gate.members[0], 1, &peer.clock).await?;
+        j.save_train(gate.members.clone(), Some(gate.clone()), Default::default())
+            .await?;
+        peer.step(&mut j, false, &BTreeMap::new(), &[]).await?;
+        let row = j.ahead().rows[0].clone();
+        assert_eq!(row.jobs.len(), 2);
+        let builder = peer.memory.connect("builder.lab1");
+        let mut proofs = BTreeMap::new();
+        for job in &row.jobs {
+            let built = record_job(&builder, &row, job, false).await?;
+            proofs.insert(job.build().to_owned(), built);
+        }
+        peer.step(&mut j, false, &proofs, &[]).await?;
+        let jobs = j.ahead().rows[0].jobs.clone();
+        let verdict = end_run(&peer, &jobs[0], "20261218-164510-a70108", "fail").await?;
+        end_run(&peer, &jobs[1], "20261218-164510-a70109", "running").await?;
+        let book = j.ahead().clone();
+        j.pin_ahead(&book, &gate, most as usize).await?;
+
+        let events = [&proofs[jobs[0].build()], &verdict];
+        let mut look = peer.look(&gate, &proofs, &events);
+        look.settings = &settings;
+        let mut train = Train::default();
+        let check = &mut review::Check::default();
+        let progress = Box::pin(peer.lander.ahead(&mut j, look, &mut train, check)).await?;
+        assert!(matches!(progress, Progress::Waiting));
+        assert_eq!(train.held, Some(Held::new(most as usize, 1, most)));
+        assert!(train.alarm.unwrap().contains("red_builds"));
+        let h = peer.lander.hub.as_ref();
+        assert!(cancel::is_stopped(h, jobs[1].build()).await?);
+        assert_eq!(peer.sent("ask.cancel"), 1);
     }
     Ok(())
 }

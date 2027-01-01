@@ -25,6 +25,17 @@ evidence for another visit and contradictory answers send nothing back.
 Contradictory answers still go to the controller. A refusal that comes
 before its PR's task is known is kept with the PR until then.
 
+With `blocking_member`, `lander.group_conflict.REPO` applies on each look.
+The default `wait` keeps all member-only refusals from starting a turn.
+The latest refusal names the blocking PR to wait for. Its landing, closure,
+removal or replacement releases the wait. A later missing batch line for
+the same entry also prompts a fresh ask. The coordinator keeps release
+evidence by repository and PR even before it knows the waiting PR's task.
+The land retry checks the queue even without an event. Health warns if
+the wait outlives the entry. Set `turn` to send the member conflict back
+immediately. The note names the blocking PR. Only a conflict with main
+instructs an author to merge main, including on an operator assignment.
+
 A failed gate can have its fault elsewhere: in `main`, in a host, or in another
 change of a shared train. One more Ready at the same head says so, if its EVT
 place is after that refusal (#6624). It speaks only of gates that failed at this
@@ -80,8 +91,10 @@ forge adaptor may never confirm it (#4428). With `forge_conflicts` 1, `mergeable
 false in a `pull-request-opened` at the current head is such a conflict too, with
 or without the comparison. There has to be a Ready at that head, and the pull
 request is no draft. The base is the newest `main` that a lander event named. With
-none known, nothing goes back. A gate that failed later ran on a clean merge, so
-then the statement counts no more. If the forge says later that the head merges,
+none known, nothing goes back for the forge's word. A later failed gate or
+member-only conflict proves the head merged cleanly with main. A newer forge
+conflict still supplies the merge base alongside a member turn.
+If the forge says later that the head merges,
 a send-back for its word alone is withdrawn and the change goes on as it is, also
 with a further Ready.
 
