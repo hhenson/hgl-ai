@@ -779,6 +779,68 @@ async fn room_during_a_pin_writer_waits_for_its_head_before_the_first_note() {
     }
 }
 
+/// Dispatch was paused when the push was refused, and one task may start now.
+async fn resumed_pin() -> (Player, UnitToml, Ctx) {
+    let (p, unit, ctx) = setup_unopened(19, true, None, None).await;
+    bind_pin(&p, 0).await;
+    upgrade(&p, 20);
+    let mut end = pinned(0);
+    end.body["outcome"] = json!("blocked");
+    let mut blocked = refused_pin(&end);
+    inject(&p, &mut blocked);
+    inject(&p, &mut end);
+    pin_end(&p, &end).await;
+    play(&ctx, &end).await;
+    play(&ctx, &blocked).await;
+    let parked: Vec<_> = decisions(&p, "park")
+        .into_iter()
+        .filter(|m| m.body["rule"] == "pin-ready-blocked")
+        .collect();
+    assert_eq!(parked.len(), 1);
+    assert!(parked[0].body["reason"].to_string().contains("paused"));
+    assert!(inputs(&ctx).await.is_empty());
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["tasks_in_hand"] = json!(1);
+    })
+    .await;
+    (p, unit, ctx)
+}
+
+/// This event starts the implementor of the parked pin, and its copy starts none.
+async fn starts_pin_once(p: &mut Player, unit: &UnitToml, ctx: &Ctx, m: &Message) {
+    let answering = p.answer_requests(unit).await;
+    play(ctx, m).await;
+    play(ctx, m).await;
+    assert_eq!(all(p, "req.bridge.bind").len(), 1);
+    let notes = all(p, "note.sendback");
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].env.recipient(), Some(author()));
+    assert!(text(&notes[0]).contains(&format!("Pins pushed at {HEAD} on update-pins")));
+    assert!(decisions(p, "escalate").is_empty());
+    assert!(answering.findings().is_empty());
+    assert_eq!(p.check_published(unit), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_pin_parked_by_a_pause_starts_when_the_limit_rises() {
+    let (mut p, unit, ctx) = resumed_pin().await;
+    let mut raised = changed(0);
+    raised.env.id = "raised".into();
+    raised.body["keys"] = json!(["tasks_in_hand"]);
+    inject(&p, &mut raised);
+    starts_pin_once(&mut p, &unit, &ctx, &raised).await;
+}
+
+/// Nothing else is in the queue or under review, so the pin alone asks for the round.
+#[tokio::test]
+async fn a_pin_parked_by_a_pause_starts_at_the_regular_round() {
+    let (mut p, unit, ctx) = resumed_pin().await;
+    crate::room::check_queue(&mut Default::default(), &ctx).await;
+    let round = crate::room::work_events(&p, "evt.coordinator.decision");
+    assert_eq!(round.len(), 1);
+    starts_pin_once(&mut p, &unit, &ctx, &round[0]).await;
+}
+
 #[tokio::test]
 async fn a_later_pin_push_confirmed_by_round_end_retires_the_parked_head() {
     let (mut p, unit, ctx) = setup_unopened(19, true, None, None).await;

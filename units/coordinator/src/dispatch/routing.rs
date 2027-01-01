@@ -375,14 +375,15 @@ impl Routing {
     }
 
     /// Whether a place that comes free, or a hold that ends, can let something of it
-    /// go out. A refusal that names no such wait counts too: nothing else ends it.
+    /// go out. A refusal that names no such wait counts too, also once its park is out,
+    /// as where dispatch is paused: nothing else ends it.
     pub(super) fn waits_for_place(&self) -> bool {
         let orders = [&self.review, &self.sendback].into_iter().flatten();
         self.waits_for_room()
             || self.unbound.is_some()
             || orders
                 .filter(|o| o.intent.waits.is_none())
-                .any(|o| !o.sent || o.intent.missing.is_some())
+                .any(|o| !o.sent || o.intent.missing.is_some() || o.intent.action == "park")
     }
 
     fn slot(&mut self, slot: Slot) -> Option<&mut Order> {
