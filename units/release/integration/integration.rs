@@ -12,7 +12,10 @@ use chrono::Duration;
 use futures::StreamExt as _;
 use hgl_ai_kit::{
     Answer, Draft, Hub, Reply, UtcClock,
-    hub::memory::MemoryHub,
+    hub::{
+        memory::MemoryHub,
+        relay::{NOTE_TOKEN_ENV, RELAY_ENV},
+    },
     key_token,
     testing::{
         hub_process::OwnedDir,
@@ -65,14 +68,18 @@ fn layout() -> Layout {
 }
 
 /// The unit's program: in the pack's `bin/` where this test runs from its `tests/`.
-fn program() -> PathBuf {
+fn program() -> Command {
     let exe = std::env::current_exe().unwrap();
     let dir = exe.parent().unwrap();
-    if dir.ends_with("tests") {
+    let program: PathBuf = if dir.ends_with("tests") {
         dir.with_file_name("bin").join("hgl-ai-release")
     } else {
         env!("CARGO_BIN_EXE_hgl-ai-release").into()
-    }
+    };
+    let mut command = Command::new(program);
+    // A turn has them, and the program is to go to this test's hub.
+    command.env_remove(RELAY_ENV).env_remove(NOTE_TOKEN_ENV);
+    command
 }
 
 /// The service answers with its own credential, and `status` reads with the caller's.
@@ -109,7 +116,7 @@ async fn live_service_and_commands() {
         format!("[hub]\nurl = {url:?}\ncredential = {operator:?}\n"),
     );
     let run = |args: &[&str], host_file: &PathBuf| {
-        let mut command = Command::new(program());
+        let mut command = program();
         command.env("HGL_AI_HOST_FILE", host_file).args(args);
         command.output().unwrap()
     };
@@ -124,7 +131,7 @@ async fn live_service_and_commands() {
     assert_eq!(run(&["release", "status"], &missing).status.code(), Some(1));
 
     let _daemon = Daemon(
-        Command::new(program())
+        program()
             .env("HGL_AI_HOST_FILE", &served)
             .arg("serve")
             .spawn()
@@ -683,7 +690,7 @@ fn the_proof_runs_over_http_and_git() {
     fs::write(&host, text).unwrap();
     let trace = dir.path().join("trace");
     let proof = || {
-        let mut command = Command::new(program());
+        let mut command = program();
         command
             .env("HGL_AI_HOST_FILE", &host)
             .env("GIT_TRACE_CURL", &trace)
