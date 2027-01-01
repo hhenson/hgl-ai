@@ -483,18 +483,15 @@ fn node(
                     closed_list(out, at, "oneOf", &format!("oneOf[{i}] is new"));
                 }
             }
-            let known = all.map(Known::Here).or_else(|| {
-                let said = elsewhere?.said(parent, now)?;
-                Some(Known::Elsewhere(said))
-            });
-            second_matches(
-                [parent, now],
-                [o, n],
-                &required_here,
-                known.as_ref(),
-                at,
-                out,
-            );
+            // Each is enough to tell that a property is new: the tree also follows a
+            // reference, where the words here stop.
+            let said = elsewhere.and_then(|elsewhere| elsewhere.said(parent, now));
+            let known: Vec<Known> = all
+                .map(Known::Here)
+                .into_iter()
+                .chain(said.map(Known::Elsewhere))
+                .collect();
+            second_matches([parent, now], [o, n], &required_here, &known, at, out);
         }
         (None, Some(branches)) => {
             let said = elsewhere
@@ -556,14 +553,16 @@ fn second_matches(
     [parent, now]: [&Value; 2],
     [old_branches, new_branches]: [&[Value]; 2],
     required_above: &[&str],
-    known: Option<&Known>,
+    known: &[Known],
     at: &str,
     out: &mut Comparison,
 ) {
     for (j, branch) in new_branches.iter().enumerate() {
         let grown = match old_branches.get(j) {
             Some(was) => accepts_more(was, branch, required_above),
-            None => !known.is_some_and(|old| needs_new_field(branch, old, Some(parent), Some(now))),
+            None => !known
+                .iter()
+                .any(|old| needs_new_field(branch, old, Some(parent), Some(now))),
         };
         // What the schema around the branches says holds for every old value too, such as
         // an `enum` that did not have the branch's value yet.
@@ -1515,6 +1514,33 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn an_appended_exclusion_is_judged_through_an_outer_branchs_reference() {
+        let appended = |target: Value, referred: Value| {
+            let [old, new] = [json!([{}]), json!([{}, {"required": ["b"]}])].map(|branches| {
+                let mut inner = props(json!({"a": {}}));
+                if branches.as_array().unwrap().len() > 1 {
+                    inner["properties"]["b"] = json!({});
+                }
+                inner["oneOf"] = branches;
+                let mut root = props(json!({"target": inner, "referred": referred}));
+                root["oneOf"] = json!([{"properties": {"target": target}}]);
+                root
+            });
+            kinds(old, new)
+        };
+        let refused = [(Kind::Stricter, "properties.target.oneOf".to_owned())];
+        let here = json!({"$ref": "#/properties/referred"});
+        let nested = json!({"oneOf": [here]});
+        for target in [here, nested] {
+            assert_eq!(appended(target.clone(), json!({})), []);
+            assert_eq!(appended(target, json!({"properties": {"b": {}}})), refused);
+        }
+        // Nothing tells what it refers to.
+        let gone = json!({"$ref": "gone.json"});
+        assert_eq!(appended(gone, json!({})), refused);
     }
 
     #[test]
