@@ -365,7 +365,7 @@ pub fn run_parsed(
     let result = parsed.and_then(|ctx| match ctx.args.first().map(String::as_str) {
         Some("health") => health(cmd, &ctx),
         _ => match handled::asked(cmd.unit(), &ctx)? {
-            Some(host) => handled::run(cmd.unit(), host.as_deref(), &ctx),
+            Some(asked) => handled::run(&asked, &ctx),
             None => cmd.run_with_io(
                 &ctx,
                 &mut io::BufReader::new(stdin),

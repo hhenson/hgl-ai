@@ -478,11 +478,21 @@ and its `Cost`, the milliseconds, the hub calls and the writes among them. It ke
 `Service::history` runs (1024), of this process alone. The health of each service has the row
 `handled`, which names the five slowest of them, the slowest first. It never warns.
 
-`hgl-ai <unit> handled [--host HOST] [--json]` shows the operator every run kept, the newest
-first. The kit has this command for each unit, and takes the word before the unit sees it. It
-asks `req.<unit>.health` with the body `{"handled": true}`, for which the row has them all, and
-reads the hub from `[hub]` of the operator's host file. `--host` names the instance of a unit
-that runs on each host. The service answers between two messages; the command waits 60 s.
+`hgl-ai GROUP handled [--unit UNIT] [--host HOST] [--json]` shows the operator every run kept,
+the newest first. It asks `req.<unit>.health` with the body `{"handled": true}`, for which the
+row has them all. The service answers between two messages; the command waits 60 s.
+
+- `GROUP` is a command group of any installed program that runs `command::main` or
+  `command::run_parsed`. Without `--unit` it asks that program's own unit: `hgl-ai land handled`
+  asks the lander. The kit takes `handled` as the first word, or as the second with only options
+  after it, before the unit sees it.
+- `--unit` names any other service, so its own program need not have the command. The builder's
+  program on Windows has not: `hgl-ai build handled --host HOST` from another host asks it, or
+  `hgl-ai GROUP handled --unit builder --host HOST` by any program that has.
+- `--host` names the instance of a unit that runs on each host.
+- The hub is that of `[hub]` in the operator's host file.
+
+What the figures mean:
 
 - A message that is tried again has one run for each try, and a run that is cut off counts too.
 - The calls are those that the handler makes through `ctx.hub`. One that reads many documents

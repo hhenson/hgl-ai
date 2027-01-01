@@ -16,7 +16,6 @@ use std::ffi::OsStr;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use futures::StreamExt;
@@ -2744,9 +2743,9 @@ struct Fence {
     until: std::sync::Mutex<Option<crate::Time>>,
     /// It has no lease and refuses nothing, also once the handler has returned.
     free: bool,
-    /// The calls passed on, and in the upper half the writes among them: one number, so that
-    /// work beside the handler never shows a write that is no call yet.
-    count: AtomicU64,
+    /// The calls passed on, and the writes among them: under one lock, so that work beside
+    /// the handler never shows a write that is no call yet.
+    count: std::sync::Mutex<(u32, u32)>,
 }
 
 impl Fence {
@@ -2755,7 +2754,7 @@ impl Fence {
             hub,
             until: std::sync::Mutex::new(Some(until)),
             free: false,
-            count: AtomicU64::new(0),
+            count: std::sync::Mutex::default(),
         }
     }
 
@@ -2768,20 +2767,25 @@ impl Fence {
 
     /// The calls passed on so far, and the writes among them.
     fn counted(&self) -> (u32, u32) {
-        let count = self.count.load(Ordering::Relaxed);
-        (count as u32, (count >> 32) as u32)
+        *self.count.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn count(&self, more: u32) {
+        let mut count = self.count.lock().unwrap_or_else(|e| e.into_inner());
+        let (calls, writes) = *count;
+        *count = (calls.saturating_add(1), writes.saturating_add(more));
     }
 
     /// The hub, for one call that writes nothing.
     fn call(&self) -> &dyn Hub {
-        self.count.fetch_add(1, Ordering::Relaxed);
+        self.count(0);
         &*self.hub
     }
 
     /// The hub, for one call that writes `what`, where the fence is open.
     fn write(&self, what: &str) -> Result<&dyn Hub> {
         self.open(what)?;
-        self.count.fetch_add((1 << 32) | 1, Ordering::Relaxed);
+        self.count(1);
         Ok(&*self.hub)
     }
 
@@ -3436,6 +3440,20 @@ mod tests {
         assert_eq!(hub.take_reply(&custom).unwrap().body["value"], "late hook");
         assert_eq!(hub.take_reply(&default).unwrap().body["reason"], LATE);
         assert_eq!(hub.take_reply(&on_time).unwrap().body["value"], "in time");
+    }
+
+    #[test]
+    fn a_full_count_stays_and_never_has_more_writes_than_calls() {
+        let (hub, clock) = MemoryHub::scripted();
+        let fence = Fence::new(Arc::new(hub.connect("worker")), clock.now());
+        *fence.count.lock().unwrap() = (u32::MAX - 1, 7);
+        fence.count(0);
+        assert_eq!(fence.counted(), (u32::MAX, 7));
+        fence.count(1);
+        assert_eq!(fence.counted(), (u32::MAX, 8));
+        *fence.count.lock().unwrap() = (u32::MAX, u32::MAX);
+        fence.count(1);
+        assert_eq!(fence.counted(), (u32::MAX, u32::MAX));
     }
 
     #[tokio::test]
