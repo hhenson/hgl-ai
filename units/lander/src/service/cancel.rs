@@ -1,13 +1,86 @@
 //! Interrupt work at the host that owns it. The durable stop goes first:
 //! after a builder wins the race and publishes a pass, even a tester
 //! that has not seen the event yet will find the reason before starting.
+//! So no landing waits for the host, whose answer only says that it is free (hgl-ai#8493).
 use super::*;
 use crate::journal::{SentGate, TrainGate, TrainJobs};
+use futures::StreamExt;
+use hgl_ai_kit::landing::cancellation;
+
+const MARKS: &str = "doc.lander.cancel.";
 
 #[derive(Default)]
 pub(super) struct Work {
     builds: tokio::sync::OnceCell<hub::Held>,
     runs: tokio::sync::OnceCell<hub::Held>,
+    owed: Arc<Owed>,
+    /// The builds whose pack a builder is asked to give back.
+    releasing: Arc<std::sync::Mutex<BTreeSet<String>>>,
+}
+
+/// The requests to interrupt work that no host has answered, by the name of its record.
+#[derive(Default)]
+struct Owed(std::sync::Mutex<BTreeMap<String, Debt>>);
+
+struct Debt {
+    unit: &'static str,
+    host: String,
+    reason: String,
+    /// A request is under way.
+    asking: bool,
+    /// The host gave a sign of life meanwhile, so it is asked again if that one is lost.
+    seen: bool,
+}
+
+impl Owed {
+    fn all(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Debt>> {
+        self.0.lock().expect("cancellations")
+    }
+
+    /// Whether to ask once more now. Without an answer the debt stays until the next sign.
+    fn again(&self, name: &str) -> bool {
+        let mut all = self.all();
+        let Some(debt) = all.get_mut(name) else {
+            return false;
+        };
+        debt.asking = std::mem::take(&mut debt.seen);
+        debt.asking
+    }
+
+    /// Ask until the host has answered or gives no more sign of life.
+    async fn ask(&self, h: &dyn Hub, name: &str, mut work: Value, wait: chrono::Duration) {
+        loop {
+            let (unit, reason) = match self.all().get(name) {
+                Some(debt) => (debt.unit, debt.reason.clone()),
+                None => return,
+            };
+            let until = h.clock().now() + wait;
+            match interrupt(h, unit, &work, &reason, until).await {
+                Ok(()) => {
+                    self.all().remove(name);
+                    return;
+                }
+                Err(e) => tracing::warn!(%name, "work given up is not interrupted yet: {e:#}"),
+            }
+            if !self.again(name) {
+                return;
+            }
+            match h.doc_get(name).await {
+                Ok(Some(doc)) if pending(&doc.value) => work = doc.value,
+                Ok(_) => {
+                    self.all().remove(name);
+                    return;
+                }
+                // The record as it was will do.
+                Err(e) => tracing::warn!(%name, "work given up is not read: {e}"),
+            }
+        }
+    }
+}
+
+fn record_name(unit: &str, id: &str) -> String {
+    let of = if unit == "tester" { "run" } else { "build" };
+    format!("doc.{unit}.{of}.{id}")
 }
 
 fn pending(r: &Value) -> bool {
@@ -37,6 +110,18 @@ fn automatic(b: &Value) -> bool {
             }
             _ => false,
         }
+}
+
+/// Whether `r` is the release run that the tester began by itself for the build `b`.
+fn is_release_of(r: &Value, b: &Value) -> bool {
+    (r["retry_of"].is_null() || r["automatic_retry"] == true)
+        && r["replaces"].is_null()
+        && r["asked"]["event"]["kind"] == "evt.builder.built"
+        && r["asked"]["event"]["build"] == r["build"]
+        && r["asked"]["request"].is_null()
+        && ["id", "repo", "head", "purpose"]
+            .iter()
+            .all(|&k| r[if k == "id" { "build" } else { k }] == b[k])
 }
 
 /// Coordinator repeats preserve the request. Manual replacements can copy it too.
@@ -76,13 +161,7 @@ fn gate_owns(b: &Value, repo: &str, gate: &TrainGate, jobs: &TrainJobs) -> bool 
         .is_some_and(|job| plan::owns_gate(b, repo, tip, base, job.target(), &job.build, id))
 }
 
-pub(super) async fn interrupt(
-    h: &dyn Hub,
-    unit: &str,
-    r: &Value,
-    reason: &str,
-    until: Time,
-) -> Result<()> {
+async fn interrupt(h: &dyn Hub, unit: &str, r: &Value, reason: &str, until: Time) -> Result<()> {
     let id = r["id"].as_str().context("missing work id")?;
     let host = r["host"].as_str().context("missing work host")?;
     let kind = format!("req.{unit}.cancel");
@@ -99,20 +178,22 @@ pub(super) async fn interrupt(
     let (_, reply) = Reply::of(&m.body)
         .filter(|(of, _)| of == &request && is_service(&m.env.sender, unit))
         .context("invalid reply to cancellation")?;
-    ensure!(
-        reply.state != Said::Refused,
-        "{unit} refused cancellation of {id}"
-    );
+    if reply.state == Said::Refused {
+        let why = reply.reason.unwrap_or_default();
+        ensure!(why != plan::LATE, "{host} read it too late");
+        // Asked again it says the same. The stop is there all the same.
+        tracing::warn!(%id, %host, why = %redact(&why), "{unit} refused a cancellation");
+    }
     Ok(())
 }
 
 pub(super) async fn is_stopped(h: &dyn Hub, id: &str) -> Result<bool> {
-    let stop = h.doc_get(&format!("doc.lander.cancel.{id}")).await?;
+    let stop = h.doc_get(&format!("{MARKS}{id}")).await?;
     Ok(stop.is_some())
 }
 
 pub(super) async fn mark(h: &dyn Hub, id: &str, reason: &str) -> Result<String> {
-    let key = format!("doc.lander.cancel.{id}");
+    let key = format!("{MARKS}{id}");
     let body = json!({"id":id,"reason":reason});
     ensure!(
         schema::accepts("doc.lander.cancel.v1", &body),
@@ -170,6 +251,10 @@ impl Work {
             {
                 continue;
             }
+            let needed = pending(b) || (b["status"] == "pass" && b["test"].is_object());
+            if !needed || is_stopped(h, b["id"].as_str().unwrap_or_default()).await? {
+                continue;
+            }
             if pending(b) {
                 running.insert(b["id"].as_str().context("missing gate build id")?);
             }
@@ -177,16 +262,11 @@ impl Work {
                 tests.insert(b["id"].as_str().context("missing gate build id")?);
             }
         }
-        let runs = self
-            .runs
-            .get_or_try_init(|| h.doc_hold("doc.tester.run."))
-            .await?
-            .newest()
-            .await?;
+        let runs = self.runs(h).await?;
         for doc in runs.values() {
             let r = &doc.value;
             if r["repo"] == repo && r["purpose"] == "gate" && plan::automatic_release(r) {
-                if pending(r) {
+                if pending(r) && !is_stopped(h, r["build"].as_str().unwrap_or_default()).await? {
                     running.insert(r["build"].as_str().context("missing test build id")?);
                 }
                 if let Some(id) = r["build"].as_str() {
@@ -216,16 +296,18 @@ impl Work {
 
     /// A changed base or policy invalidates a decision, but leaves its
     /// running gate alone. A withdrawal or failure can stop its own work.
-    /// In both cases wait for the build *and* its automatic release test.
+    /// In the first case wait for the build *and* its automatic release test. Work that has
+    /// its stop is waited for in neither.
     pub(super) async fn train_ended(
         &self,
-        h: &dyn Hub,
+        h: &Arc<dyn Hub>,
         repo: &str,
         gate: &TrainGate,
         jobs: &TrainJobs,
         answers: &plan::Asked,
         stop: Option<(&str, chrono::Duration)>,
     ) -> Result<Option<BTreeSet<String>>> {
+        let (bus, h) = (h, h.as_ref());
         let tip = &gate.tip().merge;
         let base = &gate.members[0].staged.main;
         ensure!(
@@ -237,25 +319,24 @@ impl Work {
         let builds = self.builds(h).await?;
         let mut tests = BTreeSet::new();
         let mut pending = false;
+        let mut running = BTreeSet::new();
         // Documents can precede the events. Return every failed ID so
         // isolation cannot attribute the gate from only the first event.
         let mut failed_builds = BTreeSet::new();
-        let mut observe = |b: &Value| -> Result<bool> {
-            Ok(match b["status"].as_str() {
-                Some("fail") => {
-                    failed_builds
-                        .insert(b["id"].as_str().context("missing failed build")?.to_owned());
-                    false
-                }
-                Some("stopped" | "not-run") => false,
+        let mut observe = |b: &Value| -> Result<()> {
+            let id =
+                || -> Result<String> { Ok(b["id"].as_str().context("missing build id")?.into()) };
+            match b["status"].as_str() {
+                Some("fail") => _ = failed_builds.insert(id()?),
+                Some("stopped" | "not-run") => {}
                 Some("pass") => {
                     if b["test"].is_object() {
-                        tests.insert(b["id"].as_str().context("missing build id")?.to_owned());
+                        tests.insert(id()?);
                     }
-                    false
                 }
-                _ => true,
-            })
+                _ => _ = running.insert(id()?),
+            }
+            Ok(())
         };
         for (id, job) in jobs {
             let reply = answers.get(id).map(|(_, told)| told);
@@ -292,17 +373,19 @@ impl Work {
                 );
                 // A save before the send can outlive the sender. Do not
                 // abandon an accepted request merely because a read failed.
-                if reply.is_some() || h.clock().now() < job.until {
+                if let Some((reason, _)) = stop {
+                    mark(h, &job.build, reason).await?;
+                } else if is_stopped(h, &job.build).await? {
+                    // A builder that recorded it all the same reads the stop.
+                } else if reply.is_some() || h.clock().now() < job.until {
                     pending = true;
                 } else {
-                    // Fence a late admission after an ambiguous send. A
-                    // builder that recorded work concurrently must finish.
+                    // Fence a late admission after an ambiguous send.
                     mark(h, &job.build, &format!("ended: replaced by {base}")).await?;
-                    pending |= h.doc_get(&key).await?.is_some();
                 }
                 continue;
             };
-            pending |= observe(b)?;
+            observe(b)?;
             if let Some((reason, _)) = stop {
                 mark(h, &job.build, reason).await?;
             }
@@ -316,11 +399,14 @@ impl Work {
                     name.strip_prefix("doc.builder.build.") == b["id"].as_str(),
                     "wrong train retry ID"
                 );
-                pending |= observe(b)?;
+                observe(b)?;
             }
         }
         if let Some((reason, wait)) = stop {
-            self.stop(h, reason, owns, wait).await?;
+            self.stop(bus, reason, owns, wait).await?;
+        }
+        for id in running {
+            pending |= !is_stopped(h, &id).await?;
         }
         // Drain even superseded physical jobs. Only failures the gate
         // still judges (including their producers) can name a culprit.
@@ -333,12 +419,7 @@ impl Work {
         if tests.is_empty() {
             return Ok((!pending).then_some(failed));
         }
-        let runs = self
-            .runs
-            .get_or_try_init(|| h.doc_hold("doc.tester.run."))
-            .await?
-            .newest()
-            .await?;
+        let runs = self.runs(h).await?;
         let mut finished = BTreeSet::new();
         for (name, doc) in runs.iter() {
             let r = &doc.value;
@@ -356,26 +437,28 @@ impl Work {
                 name.strip_prefix("doc.tester.run.") == r["id"].as_str(),
                 "wrong train run ID"
             );
-            match r["status"].as_str() {
-                Some("pass" | "fail" | "stopped" | "not-run") => {
-                    if r["status"] == "fail" {
-                        let id = r["id"].as_str().context("missing failed run")?;
-                        if !plan::run_replaced(h, id).await? {
-                            failed.insert(id.to_owned());
-                        }
+            if matches!(
+                r["status"].as_str(),
+                Some("pass" | "fail" | "stopped" | "not-run")
+            ) {
+                if r["status"] == "fail" {
+                    let id = r["id"].as_str().context("missing failed run")?;
+                    if !plan::run_replaced(h, id).await? {
+                        failed.insert(id.to_owned());
                     }
-                    finished.insert(build.to_owned());
                 }
-                _ => pending = true,
+                finished.insert(build.to_owned());
             }
         }
-        Ok((!pending && tests == finished).then_some(failed))
+        for id in tests.difference(&finished) {
+            pending |= !is_stopped(h, id).await?;
+        }
+        Ok((!pending).then_some(failed))
     }
 
     /// Stop the work of a search that has no purpose any more. Unlike [Self::train_ended] this
-    /// waits for no work and no reply: once this returns, each job has its durable stop, also
-    /// one still being admitted, which its host reads by itself. The request to interrupt it
-    /// only frees the host earlier.
+    /// looks at no result: once this returns, each job has its durable stop, also one still
+    /// being admitted, which its host reads by itself.
     pub(super) async fn give_up(
         &self,
         h: &Arc<dyn Hub>,
@@ -395,38 +478,205 @@ impl Work {
                 mark(h.as_ref(), &job.build, reason).await?;
             }
         }
-        let stops = self.mark_all(h.as_ref(), reason, owns).await?;
-        let until = h.clock().now() + wait;
-        for (unit, work, why) in stops {
-            let h = h.clone();
-            tokio::spawn(async move {
-                if let Err(e) = interrupt(h.as_ref(), unit, &work, &why, until).await {
-                    let id = &work["id"];
-                    tracing::warn!(%id, "work given up is not interrupted: {e:#}");
-                }
-            });
-        }
-        Ok(())
+        self.stop(h, reason, owns, wait).await
     }
 
     // Read each bucket once, then its changes. A gate failure concerns every
     // target, including builds whose replies were lost before a restart.
     async fn stop(
         &self,
-        h: &dyn Hub,
+        h: &Arc<dyn Hub>,
         reason: &str,
         matches: impl Fn(&Value) -> bool,
         wait: chrono::Duration,
     ) -> Result<()> {
-        let stops = self.mark_all(h, reason, matches).await?;
-        let until = h.clock().now() + wait;
-        let requests = stops
-            .iter()
-            .map(|(unit, work, why)| interrupt(h, unit, work, why, until));
-        for result in join_all(requests).await {
-            result?;
+        for (unit, work, why) in self.mark_all(h.as_ref(), reason, matches).await? {
+            self.ask(h, unit, &work, &why, wait)?;
         }
         Ok(())
+    }
+
+    /// Have the host of this work interrupt it, which only frees the host earlier: its durable
+    /// stop is there. Nobody waits for the answer. A host that gives none is asked again at
+    /// its next sign of life ([Self::redeliver]).
+    pub(super) fn ask(
+        &self,
+        h: &Arc<dyn Hub>,
+        unit: &'static str,
+        work: &Value,
+        reason: &str,
+        wait: chrono::Duration,
+    ) -> Result<()> {
+        // Nobody has it yet, and who takes it reads the stop.
+        let Some(host) = work["host"].as_str() else {
+            return Ok(());
+        };
+        let name = record_name(unit, work["id"].as_str().context("missing work id")?);
+        {
+            let mut owed = self.owed.all();
+            if owed.get(&name).is_some_and(|debt| debt.asking) {
+                return Ok(());
+            }
+            let debt = Debt {
+                unit,
+                host: host.into(),
+                reason: reason.into(),
+                asking: true,
+                seen: false,
+            };
+            owed.insert(name.clone(), debt);
+        }
+        let (h, owed, work) = (h.clone(), self.owed.clone(), work.clone());
+        let asked = async move { owed.ask(h.as_ref(), &name, work, wait).await };
+        // It runs beside the rounds too.
+        #[cfg(feature = "integration")]
+        let asked = RISK_RETRY.scope((), asked);
+        tokio::spawn(asked);
+        Ok(())
+    }
+
+    /// Have a builder give back the pack of this build. `done` follows once it says that it
+    /// did. Without an answer the next look at the record asks again.
+    pub(super) fn release(
+        &self,
+        h: &Arc<dyn Hub>,
+        build: &str,
+        request: Draft,
+        wait: chrono::Duration,
+        done: impl FnOnce() + Send + 'static,
+    ) {
+        let releasing = self.releasing.clone();
+        let build = build.to_owned();
+        if !releasing.lock().expect("releases").insert(build.clone()) {
+            return;
+        }
+        let h = h.clone();
+        let asked = async move {
+            let id = hub::new_id();
+            let answer = h.request(request.id(&id), h.clock().now() + wait).await;
+            releasing.lock().expect("releases").remove(&build);
+            match answer {
+                Ok(Answer::Reply(m))
+                    if Reply::of(&m.body).is_some_and(|(of, r)| {
+                        of == id && r.state == Said::Done && is_service(&m.env.sender, "builder")
+                    }) =>
+                {
+                    done();
+                }
+                Ok(_) => tracing::warn!(%build, "pack release pending"),
+                Err(e) => tracing::warn!(%build, "pack release pending: {e}"),
+            }
+        };
+        #[cfg(feature = "integration")]
+        let asked = RISK_RETRY.scope((), asked);
+        tokio::spawn(asked);
+    }
+
+    /// Ask each host that did not answer again once it gives a sign of life, also for an
+    /// earlier run of the lander. Never ends.
+    pub(super) async fn redeliver(
+        &self,
+        h: &Arc<dyn Hub>,
+        figures: impl Fn() -> Figures,
+    ) -> Result<()> {
+        loop {
+            if let Err(e) = self.follow_signs(h, &figures).await {
+                let why = redact(&format!("{e:#}"));
+                tracing::warn!(%why, "the signs of life are not read");
+            }
+            let clock = h.clock();
+            let again = clock.now() + seconds(figures().recheck_seconds);
+            clock.until(again).await;
+        }
+    }
+
+    async fn follow_signs(&self, h: &Arc<dyn Hub>, figures: &impl Fn() -> Figures) -> Result<()> {
+        // Each begins with the signs that are there. They are read after the debts.
+        let mut signs = futures::stream::select(
+            h.doc_watch_all("doc.builder.alive.").await?,
+            h.doc_watch_all("doc.tester.alive.").await?,
+        );
+        self.recall(h.as_ref()).await?;
+        while let Some(sign) = signs.next().await {
+            let sign = sign?;
+            // A deletion names none.
+            let Some(host) = sign.value["host"].as_str() else {
+                continue;
+            };
+            let names: Vec<_> = {
+                let mut owed = self.owed.all();
+                let of = owed.iter_mut().filter(|(_, debt)| {
+                    debt.host == host && sign.name.split('.').nth(1) == Some(debt.unit)
+                });
+                of.filter_map(|(name, debt)| {
+                    debt.seen = debt.asking;
+                    (!debt.asking).then(|| (name.clone(), debt.unit, debt.reason.clone()))
+                })
+                .collect()
+            };
+            let wait = seconds(figures().ask_seconds);
+            for (name, unit, reason) in names {
+                match h.doc_get(&name).await? {
+                    Some(doc) if pending(&doc.value) => {
+                        self.ask(h, unit, &doc.value, &reason, wait)?;
+                    }
+                    _ => _ = self.owed.all().remove(&name),
+                }
+            }
+        }
+        anyhow::bail!("the watch ended")
+    }
+
+    /// What an earlier run asked for and may have had no answer to: each work with a durable
+    /// stop that has not ended.
+    async fn recall(&self, h: &dyn Hub) -> Result<()> {
+        let marks = h.doc_keys(MARKS).await?;
+        if marks.is_empty() {
+            return Ok(());
+        }
+        let marked: BTreeSet<_> = marks.iter().filter_map(|m| m.strip_prefix(MARKS)).collect();
+        let builds = self.builds(h).await?;
+        let runs = self.runs(h).await?;
+        let mut left = Vec::new();
+        for b in builds.values().map(|doc| &doc.value) {
+            if pending(b) && automatic(b) && b["id"].as_str().is_some_and(|id| marked.contains(id))
+            {
+                left.push(("builder", b, &b["id"]));
+            }
+        }
+        for r in runs.values().map(|doc| &doc.value) {
+            if pending(r)
+                && let Some(id) = r["build"].as_str().filter(|id| marked.contains(id))
+                && let Some(b) = builds.get(&record_name("builder", id))
+                && is_release_of(r, &b.value)
+            {
+                left.push(("tester", r, &r["build"]));
+            }
+        }
+        for (unit, work, build) in left {
+            let (Some(id), Some(host), Some(build)) =
+                (work["id"].as_str(), work["host"].as_str(), build.as_str())
+            else {
+                continue;
+            };
+            if let Some(reason) = cancellation(h, build).await? {
+                let debt = Debt {
+                    unit,
+                    host: host.into(),
+                    reason,
+                    asking: false,
+                    seen: false,
+                };
+                let name = record_name(unit, id);
+                self.owed.all().entry(name).or_insert(debt);
+            }
+        }
+        Ok(())
+    }
+
+    async fn runs(&self, h: &dyn Hub) -> Result<hub::HeldDocs> {
+        let hold = || h.doc_hold("doc.tester.run.");
+        Ok(self.runs.get_or_try_init(hold).await?.newest().await?)
     }
 
     /// Write each durable stop. Gives the unit, the record and the reason of what is under way.
@@ -452,12 +702,7 @@ impl Work {
             return Ok(Vec::new());
         }
         // A test queued after this snapshot reads its stop at admission.
-        let runs = self
-            .runs
-            .get_or_try_init(|| h.doc_hold("doc.tester.run."))
-            .await?
-            .newest()
-            .await?;
+        let runs = self.runs(h).await?;
         let mut under_way = Vec::new();
         for (b, why) in stopped.values() {
             if pending(b) {
@@ -467,13 +712,8 @@ impl Work {
         for doc in runs.values() {
             let r = &doc.value;
             if pending(r)
-                && (r["retry_of"].is_null() || r["automatic_retry"] == true)
-                && r["replaces"].is_null()
-                && r["asked"]["event"]["kind"] == "evt.builder.built"
-                && r["asked"]["event"]["build"] == r["build"]
-                && r["asked"]["request"].is_null()
                 && let Some((b, why)) = r["build"].as_str().and_then(|id| stopped.get(id))
-                && ["repo", "head", "purpose"].iter().all(|k| r[k] == b[k])
+                && is_release_of(r, b)
             {
                 under_way.push(("tester", r.clone(), why.clone()));
             }
@@ -502,7 +742,7 @@ impl Work {
     /// automatic retries and sends whose admission reply is still in flight.
     pub(super) async fn covered(
         &self,
-        h: &dyn Hub,
+        h: &Arc<dyn Hub>,
         prefix: &[&LandAsk],
         tip: &str,
         sent: &[SentGate],
@@ -511,7 +751,8 @@ impl Work {
         let reason = format!("ended: replaced by {tip}");
         let unrecorded =
             |row: &SentGate| prefix.iter().any(|a| a.pr == row.pr && a.head == row.head);
-        self.stop_unrecorded(h, sent, &reason, unrecorded).await?;
+        self.stop_unrecorded(h.as_ref(), sent, &reason, unrecorded)
+            .await?;
         let shorter = |b: &Value| {
             let about = &b["asked"]["request"]["env"]["about"];
             b["purpose"] == "gate"
@@ -525,7 +766,7 @@ impl Work {
     /// `sent`: the saved requests of the repository.
     pub(super) async fn failed(
         &self,
-        h: &dyn Hub,
+        h: &Arc<dyn Hub>,
         (gate, sent): (&plan::Gate<'_>, &[SentGate]),
         platform: &str,
         settings: &Settings,
@@ -553,7 +794,8 @@ impl Work {
                 && (!stacked || row.base == gate.staged.main)
         };
         let reason = format!("ended: the gate failed on {platform}");
-        self.stop_unrecorded(h, sent, &reason, unrecorded).await?;
+        self.stop_unrecorded(h.as_ref(), sent, &reason, unrecorded)
+            .await?;
         self.stop(h, &reason, sibling, seconds(settings.figures.ask_seconds))
             .await?;
         Ok(true)
@@ -561,7 +803,7 @@ impl Work {
 
     pub(super) async fn replaced(
         &self,
-        h: &dyn Hub,
+        h: &Arc<dyn Hub>,
         repo: &str,
         pr: u64,
         (head, train_tip, sent): (&str, Option<&str>, &[SentGate]),
@@ -571,7 +813,8 @@ impl Work {
         ensure!(full_head(head), "invalid replacement head");
         let reason = format!("ended: replaced by {head}");
         let unrecorded = |row: &SentGate| row.pr == pr && row.head != head;
-        self.stop_unrecorded(h, sent, &reason, unrecorded).await?;
+        self.stop_unrecorded(h.as_ref(), sent, &reason, unrecorded)
+            .await?;
         // Ready requests usually name only the task. Require evidence that
         // their commit actually belonged to this PR. A worker may already be
         // building the next push, which the forge has yet to announce.

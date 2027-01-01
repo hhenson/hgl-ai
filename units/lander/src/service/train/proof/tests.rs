@@ -504,7 +504,7 @@ async fn a_collision_drains_the_owning_job_and_its_release_run() -> Result<()> {
     let mut pair = Pair::of(&gate.tip().tree, 7, &draft);
     let (hub, _) = MemoryHub::scripted();
     let builder = hub.connect("builder");
-    let lander = hub.connect("lander");
+    let lander: Arc<dyn Hub> = Arc::new(hub.connect("lander"));
     let work = cancel::Work::default();
     let answers = plan::Asked::new();
     let build = format!("doc.builder.build.{}", pair.build["id"].as_str().unwrap());
@@ -531,6 +531,43 @@ async fn a_collision_drains_the_owning_job_and_its_release_run() -> Result<()> {
             .await?,
         Some(BTreeSet::new())
     );
+    Ok(())
+}
+
+/// hgl-ai#8493: no answer and no end of it is waited for, also at a later look.
+#[tokio::test(start_paused = true)]
+async fn a_stopped_job_holds_no_gate_while_its_host_is_silent() -> Result<()> {
+    let (gate, draft) = repository_gate()?;
+    let mut saved = job(&draft);
+    saved.unit = None;
+    let jobs = TrainJobs::from([(draft.id.clone().unwrap(), saved)]);
+    let answers = plan::Asked::new();
+    for testing in [false, true] {
+        let mut pair = Pair::of(&gate.tip().tree, 7, &draft);
+        let (hub, _) = MemoryHub::scripted();
+        let lander: Arc<dyn Hub> = Arc::new(hub.connect("lander"));
+        let build = pair.build["id"].as_str().unwrap().to_owned();
+        if testing {
+            pair.run["status"] = json!("running");
+            let run = format!("doc.tester.run.{}", pair.run["id"].as_str().unwrap());
+            hub.connect("tester").doc_create(&run, pair.run).await?;
+        } else {
+            pair.build["status"] = json!("running");
+        }
+        let key = format!("doc.builder.build.{build}");
+        hub.connect("builder").doc_create(&key, pair.build).await?;
+        let work = cancel::Work::default();
+        let look = async |stop| {
+            work.train_ended(&lander, "demo", &gate, &jobs, &answers, stop)
+                .await
+        };
+        assert_eq!(look(None).await?, None);
+        let reason = format!("ended: replaced by {}", "e".repeat(40));
+        let ended = Some(BTreeSet::new());
+        assert_eq!(look(Some((&reason, seconds(30)))).await?, ended);
+        assert!(cancel::is_stopped(lander.as_ref(), &build).await?);
+        assert_eq!(look(None).await?, ended);
+    }
     Ok(())
 }
 

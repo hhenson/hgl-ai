@@ -43,7 +43,9 @@ impl Job {
 }
 
 impl Lander {
-    async fn release_job(&self, j: &Job, until: Time) -> Result<bool> {
+    /// Whether the pack of this compile is given back, by the builder's record. This asks for
+    /// it and waits for no reply: one that comes wakes the repository for another look.
+    async fn release_job(&self, j: &Job, wait: chrono::Duration) -> Result<bool> {
         let h = self.hub.as_ref();
         let key = format!("doc.builder.build.{}", j.build());
         let Some(doc) = h.doc_get(&key).await? else {
@@ -64,37 +66,30 @@ impl Lander {
         let Some(host) = b["host"].as_str() else {
             return Ok(self.now() >= j.until);
         };
-        let id = hub::new_id();
+        if matches!(b["status"].as_str(), Some("queued" | "running")) {
+            let base = j.body["base"].as_str().context("missing compile base")?;
+            let reason = cancel::mark(h, j.build(), &format!("ended: replaced by {base}")).await?;
+            self.cancellations
+                .ask(&self.hub, "builder", b, &reason, wait)?;
+        }
         let request = Draft::new(
             "req.builder.release-pack",
             json!({"build":j.build(),"stack":stack}),
         )
-        .host(host)
-        .id(&id);
-        let stop = async {
-            if matches!(b["status"].as_str(), Some("queued" | "running")) {
-                let base = j.body["base"].as_str().context("missing compile base")?;
-                let reason =
-                    cancel::mark(h, j.build(), &format!("ended: replaced by {base}")).await?;
-                cancel::interrupt(h, "builder", b, &reason, until).await?;
-            }
-            Ok::<_, anyhow::Error>(())
-        };
-        let (released, stopped) = futures::join!(h.request(request, until), stop);
-        if let Err(e) = stopped {
-            tracing::warn!(build=%j.build(),reason=%e,"could not interrupt retired compile");
-        }
-        let Answer::Reply(m) = released? else {
-            return Ok(self.now() >= j.until);
-        };
-        Ok(Reply::of(&m.body).is_some_and(|(of, r)| {
-            of == id && r.state == Said::Done && is_service(&m.env.sender, "builder")
-        }) || self.now() >= j.until)
+        .host(host);
+        let repo = b["repo"].as_str().map(|name| self.repo(name));
+        self.cancellations
+            .release(&self.hub, j.build(), request, wait, move || {
+                if let Some(repo) = repo {
+                    repo.news.send_modify(|n| *n += 1);
+                }
+            });
+        Ok(self.now() >= j.until)
     }
 
     async fn release_old(&self, book: &mut Book, fig: &Figures) {
-        let until = self.now() + seconds(fig.ask_seconds);
-        let results = join_all(book.retired.iter().map(|job| self.release_job(job, until))).await;
+        let wait = seconds(fig.ask_seconds);
+        let results = join_all(book.retired.iter().map(|job| self.release_job(job, wait))).await;
         let mut done = results.into_iter();
         book.retired.retain(|job| match done.next() {
             Some(Ok(true)) => {
@@ -131,10 +126,7 @@ impl Lander {
     // Release and admission share the builder lock. A deadline alone
     // doesn't settle a handoff whose answer was lost.
     async fn ended_before_retry(&self, job: &Job, fig: &Figures) -> Result<bool> {
-        if !self
-            .release_job(job, self.now() + seconds(fig.ask_seconds))
-            .await?
-        {
+        if !self.release_job(job, seconds(fig.ask_seconds)).await? {
             return Ok(false);
         }
         if job.gate.is_none() {
@@ -379,13 +371,14 @@ fn work_at<'a>(
 /// A tester can claim a run between our read and cancellation. It reads
 /// the durable build mark at admission, including after a takeover.
 async fn stop_siblings(
-    h: &dyn Hub,
+    (bus, work): (&Arc<dyn Hub>, &cancel::Work),
     jobs: &[Job],
     runs: &[Value],
     failures: &[plan::TrainFailure],
     reason: &str,
-    until: Time,
+    wait: chrono::Duration,
 ) -> Result<()> {
+    let h = bus.as_ref();
     let mut marked = BTreeMap::new();
     for job in jobs {
         if job.gate.is_some() && !failures.iter().any(|f| f.build == job.build()) {
@@ -393,14 +386,10 @@ async fn stop_siblings(
             marked.insert(job.build(), why);
         }
     }
-    let mut stops = Vec::new();
     for run in runs {
         let build = run["build"].as_str().context("missing sibling build")?;
         let why = marked.get(build).context("unowned sibling run")?;
-        stops.push(cancel::interrupt(h, "tester", run, why, until));
-    }
-    for result in join_all(stops).await {
-        result?;
+        work.ask(bus, "tester", run, why, wait)?;
     }
     Ok(())
 }
@@ -870,15 +859,14 @@ impl Lander {
                 }
                 if s.gate.stop_on_failure {
                     let reason = format!("ended: the gate failed on {}", failures[0].platform);
-                    let until = self.now() + seconds(s.figures.ask_seconds);
                     j.refresh().await?;
                     let stopped = stop_siblings(
-                        self.hub.as_ref(),
+                        (&self.hub, &self.cancellations),
                         &row.jobs,
                         &runs,
                         &failures,
                         &reason,
-                        until,
+                        seconds(s.figures.ask_seconds),
                     )
                     .await;
                     match stopped {
@@ -897,19 +885,21 @@ impl Lander {
                 }
                 // Every admission without a visible run must be fenced
                 // before isolation. A concurrent admission wins the lock.
+                // Work that has its stop is not waited for.
                 let mut settled = runs.is_empty();
                 for job in &row.jobs {
                     let key = format!("doc.builder.build.{}", job.build());
                     let d = self.hub.doc_get(&key).await?.context("lost kept gate")?;
                     if let Some(id) = d.value["gate"]["run"].as_str() {
                         let run = self.hub.doc_get(&format!("doc.tester.run.{id}")).await?;
-                        settled &= run.is_some_and(|r| match r.value["status"].as_str() {
+                        settled &= match run.as_ref().and_then(|r| r.value["status"].as_str()) {
                             Some("fail") => failures.iter().any(|f| f.failed_id() == id),
                             Some("pass" | "not-run" | "stopped") => true,
-                            _ => false,
-                        });
+                            _ => cancel::is_stopped(self.hub.as_ref(), job.build()).await?,
+                        };
                     } else {
-                        settled &= self.ended_before_retry(job, &s.figures).await?;
+                        settled &= cancel::is_stopped(self.hub.as_ref(), job.build()).await?
+                            || self.ended_before_retry(job, &s.figures).await?;
                     }
                 }
                 if settled {

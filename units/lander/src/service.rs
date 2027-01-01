@@ -786,7 +786,7 @@ impl Lander {
             let prefix = record.stack_prefix();
             if !prefix.is_empty() {
                 let wait = seconds(self.settings.current().figures.ask_seconds);
-                let h = self.hub.as_ref();
+                let h = &self.hub;
                 let tip = &record.staged.merge;
                 let sent = journal.sent();
                 let stop = self.cancellations.covered(h, &prefix, tip, sent, wait);

@@ -23,7 +23,7 @@
 | `figures.recheck_seconds` | 60 | longest wait before another look, within the share above |
 | `figures.refusal_retry_seconds` | 3 | wait after a refused push, once fenced and settled |
 | `figures.retry_seconds` | 30 | wait after other errors |
-| `figures.ask_seconds` | 30 | wait for a gate request or cancellation reply |
+| `figures.ask_seconds` | 30 | wait for a gate request reply. A cancellation that has no reply by then is sent again at the host's next sign of life, and holds up nothing |
 | `figures.repository_rounds` | 4 | maximum concurrent repository rounds, at least 1. Set in the host file only. Reducing it lets active rounds finish. Idle repositories and those waiting for a lease use no place. |
 | `figures.gates_ahead` | 6 | how many asks have a gate under way [at once](gates-ahead.md#gates-ahead), at least 1. With 1 only the first in line, and those that no builder took before. The builder's own limits say what runs |
 | `train_repositories` | [] | opt-in for repository trains with the sole `repository` target and for unit trains with named gate targets, including a single named unit. Unit trains require the coordinated Forge receiver switch described under [shared trains](trains.md#shared-trains-6010) |

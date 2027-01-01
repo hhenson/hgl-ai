@@ -864,6 +864,8 @@ async fn a_failed_kept_gate_at_the_figure_is_held_and_its_other_run_is_stopped()
         assert!(train.alarm.unwrap().contains("red_builds"));
         let h = peer.lander.hub.as_ref();
         assert!(cancel::is_stopped(h, jobs[1].build()).await?);
+        let asked = next_request(&peer.memory.connect("tester.test-a"), "tester").await?;
+        assert_eq!(asked.env.kind, "req.tester.cancel");
         assert_eq!(peer.sent("ask.cancel"), 1);
     }
     Ok(())
@@ -1083,6 +1085,49 @@ async fn stopped_test_waits_through_takeover_before_retrying() -> Result<()> {
     Ok(())
 }
 
+async fn next_request(h: &dyn Hub, unit: &str) -> Result<Message> {
+    let delivery = h.requests(unit).await?.next().await.unwrap()?;
+    let m = delivery.message.clone().unwrap();
+    delivery.ack().await?;
+    Ok(m)
+}
+
+/// hgl-ai#8493: the round goes on, and the reply of the builder wakes the next one.
+#[tokio::test(start_paused = true)]
+async fn a_pack_is_given_back_without_a_wait_for_its_builder() -> Result<()> {
+    let peer = Peer::open().await?;
+    let (mut j, _) = staged_pair(&peer).await?;
+    let builder = peer.memory.connect("builder.lab1");
+    record_compile(&builder, &j.ahead().rows[0], false).await?;
+    let old = j.ahead().rows[0].jobs[0].clone();
+    let mut figures = peer.settings.figures.clone();
+    figures.ask_seconds = 30;
+    let repo = old.body["repo"].as_str().unwrap();
+    let mut news = peer.lander.repo(repo).news.subscribe();
+    // The clock stands still, so a wait for the answer would never end.
+    peer.lander.clean_ahead(&mut j, &figures, true).await?;
+    assert_eq!(j.ahead().retired.as_slice(), std::slice::from_ref(&old));
+
+    let release = "req.builder.release-pack";
+    let mut asked = next_request(&builder, "builder").await?;
+    while asked.env.kind != release {
+        assert_eq!(asked.env.kind, "req.builder.run");
+        asked = next_request(&builder, "builder").await?;
+    }
+    assert_eq!(asked.body["build"], old.build());
+    let key = format!("doc.builder.build.{}", old.build());
+    let mut doc = builder.doc_get(&key).await?.unwrap();
+    doc.value["reservation_ended"] = json!({"reason":"release","at":"20261218T164530Z"});
+    builder.doc_update(&key, doc.value, doc.revision).await?;
+    builder
+        .answer(&asked, Reply::done().body(&asked.env.id))
+        .await?;
+    news.changed().await?;
+    peer.lander.clean_ahead(&mut j, &figures, true).await?;
+    assert!(j.ahead().retired.is_empty());
+    Ok(())
+}
+
 #[tokio::test(start_paused = true)]
 async fn cancellation_marks_a_claim_in_flight_and_uses_the_first_reason() -> Result<()> {
     let peer = Peer::open().await?;
@@ -1100,21 +1145,12 @@ async fn cancellation_marks_a_claim_in_flight_and_uses_the_first_reason() -> Res
     let run = json!({"build":first.build(),"id":"20261218-164510-a70106","host":"test-a"});
     let jobs = [first, second];
     let reason = "ended: the gate failed on macos-arm64";
-    // No tester replies. The durable marks must already cover both builds.
-    assert!(
-        stop_siblings(h, &jobs, &[run], &[], reason, peer.clock.now())
-            .await
-            .is_err()
-    );
+    // No tester replies, and nobody waits for that. The durable marks cover both builds.
+    let by = (&peer.lander.hub, &peer.lander.cancellations);
+    stop_siblings(by, &jobs, &[run], &[], reason, seconds(30)).await?;
     assert!(cancel::is_stopped(h, jobs[1].build()).await?);
-    let sent = peer
-        .memory
-        .stored()
-        .into_iter()
-        .find(|m| m.subject.ends_with("ask.cancel"))
-        .unwrap()
-        .decode()
-        .unwrap();
+    let sent = next_request(&peer.memory.connect("tester.test-a"), "tester").await?;
+    assert_eq!(sent.env.kind, "req.tester.cancel");
     assert_eq!(sent.body["reason"], prior);
     Ok(())
 }

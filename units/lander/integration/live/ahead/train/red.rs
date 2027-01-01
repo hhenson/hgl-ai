@@ -1260,6 +1260,47 @@ async fn a_search_that_a_member_left_is_given_up_and_the_rest_has_its_gate_at_on
     Ok(())
 }
 
+/// hgl-ai#8493: one platform fails, and the builder of the other is stopped. The search and the
+/// landing go on, and that builder is asked again once it is back, here by another lander.
+#[tokio::test]
+async fn a_landing_goes_on_while_a_stopped_builder_answers_no_cancellation() -> Result<()> {
+    let red: Rule = |prs, _| prs.contains(&35);
+    let mut play = whole_stack_of(&FOUR[..3], Work::BuildFails, 24, red).await?;
+    let silent = requests(&play.run).pop().unwrap();
+    play.done.insert(silent.env.id.clone());
+    let builder = play.run.fleet.hub("builder");
+    let mute = builder.doc_create(MUTE, json!({})).await?;
+    let id = &silent.body["id"];
+    let key = format!("doc.builder.build.{}", id.as_str().unwrap());
+    let mut doc = builder.doc_get(&key).await?.unwrap();
+    for field in ["repo", "head", "purpose"] {
+        doc.value[field] = silent.body[field].clone();
+    }
+    doc.value["host"] = json!("build-a");
+    builder.doc_update(&key, doc.value, doc.revision).await?;
+    let play = play.lands(&[34, 36]).await?;
+    assert!(is_given_up(&play, &silent).await?);
+    let doc = builder.doc_get(&key).await?.unwrap();
+    assert!(matches!(
+        doc.value["status"].as_str(),
+        Some("queued" | "running")
+    ));
+
+    builder.doc_delete(MUTE, mute).await?;
+    let of = |hub: &MemoryHub| {
+        let all = stated(hub, "req.builder.cancel");
+        all.iter().filter(|m| m.body["id"] == *id).count()
+    };
+    let before = of(&play.run.hub);
+    assert!(before > 0);
+    let sign = json!({"unit":"builder","host":"build-a"});
+    builder
+        .doc_create("doc.builder.alive.build-a", sign)
+        .await?;
+    play.run.until(|hub| of(hub) > before).await?;
+    play.stop().await
+}
+
 /// The red tip is below the one that left, so the search is still of use.
 #[tokio::test]
 async fn a_search_goes_on_when_a_member_above_its_red_tip_leaves() -> Result<()> {
