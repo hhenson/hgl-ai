@@ -9,14 +9,15 @@ if [ "$#" = 4 ] && [ "$1 $2 $3" = 'change --json --request' ] ||
   [ "$2" = --json ] && request=$4 || request=$3
   # Beside a link to this program a test can leave the answer, or ask for the request.
   root=${0%/*}
-  if [ -L "$0" ]; then cp "$request" "$root/change-request.json"; fi
+  request=$(cat "$request")
+  if [ -L "$0" ]; then printf '%s\n' "$request" > "$root/change-request.json"; fi
   if [ -f "$root/change-answer.json" ]; then
     cat "$root/change-answer.json"
     exit "$(cat "$root/change-answer.exit")"
   fi
   # The areas of the request's paths. Two areas pass only as the kit's dependencies with
   # locks of units (units/checks, `one-area`).
-  paths=$(grep -oE '"([^"\\]|\\.)*":"[ab][a-z]*"' "$request" | sed 's/":".*//; s/^"//' | sort -u)
+  paths=$(printf '%s\n' "$request" | grep -oE '"([^"\\]|\\.)*":"[ab][a-z]*"' | sed 's/":".*//; s/^"//' | sort -u)
   areas=$(printf '%s\n' "$paths" | sed -n \
     -e 's|^units/\([^/]*\)/.*|units/\1|p;t' -e 's|^\(kit\)/.*|\1|p;t' \
     -e 's|^\(contracts\)/.*|\1|p;t' -e 's|..*|other|p' | sort -u)
