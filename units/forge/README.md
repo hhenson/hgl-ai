@@ -197,11 +197,21 @@ another task has claimed are refused.
 to name other issues settled in the same repository. The adaptor writes them
 on one `Also settles` line below the generated task line. Use `Part of #TASK`
 or `Refs #TASK` to replace the task's closing line with `Part of #TASK`.
-A Ready without directives leaves the description alone. The worker receives a
+A Ready without directives leaves the closing lines alone. The worker receives a
 refusal for unknown issues and references to another repository.
 A new pull request is created with these lines. On an existing one the adaptor edits
 the description. Forgejo has no conditional edit, so a change that somebody makes
 between the read just before that write and the write itself is lost.
+
+**The author's words** stand in the description too, above the adaptor's marker, between `<!-- forge-ready -->` and `<!-- /forge-ready -->`.
+They are the Ready's headline and the body that its author sent.
+What roles adds is left out: the first line, the paragraph on the model and the test result. So are the closing lines.
+A later Ready replaces that part alone, also at the same head. The adaptor then reports no push.
+All else in the description stays, and a Ready without such words changes nothing there.
+If somebody took out the two lines, the words are put above the marker again. Without the marker the description is left alone.
+Credentials and home paths are masked.
+A space of no width after a closing word before a reference, and after the `@` of a login, keeps the words from closing an issue or notifying anybody.
+After 60000 characters they are cut at a paragraph, and a line says so.
 
 **A refusal** says its cause and what to do, in the log and in the health check
 `ready`, which shows the newest ones, one for each task. A task's refusal goes once a
