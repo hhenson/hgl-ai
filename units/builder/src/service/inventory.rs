@@ -352,7 +352,7 @@ impl Worker {
                 self.exact_recipe(h, repo, unit, base.context("missing gate base")?)
                     .await?
             }
-            "iterate" | "custom" | "artifact" | "release" => {
+            "iterate" | "custom" | "artifact" | "release" | "main" => {
                 self.exact_recipe(h, repo, unit, head).await?
             }
             _ => {

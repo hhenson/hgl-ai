@@ -17,6 +17,7 @@ use super::{Identity, Probe, Service};
 pub struct System {
     /// Deadline of each step.
     pub step: Duration,
+    pub(crate) operating: crate::operating::Live,
     /// Files holding pinned ssh host keys, as ssh reads them.
     pub known_hosts: Vec<PathBuf>,
 }
@@ -31,7 +32,18 @@ impl System {
         }
         known_hosts.push("/etc/ssh/ssh_known_hosts".into());
         known_hosts.push("/etc/ssh/ssh_known_hosts2".into());
-        Self { step, known_hosts }
+        Self {
+            step,
+            known_hosts,
+            operating: Default::default(),
+        }
+    }
+
+    fn deadline(&self) -> Duration {
+        self.operating
+            .read()
+            .probe_ms
+            .map_or(self.step, Duration::from_millis)
     }
 
     async fn output(&self, cmd: &mut Command, limit: Duration) -> Option<String> {
@@ -48,7 +60,7 @@ impl System {
         for file in self.known_hosts.iter().filter(|f| f.is_file()) {
             let mut cmd = Command::new("ssh-keygen");
             cmd.arg("-F").arg(host).arg("-f").arg(file);
-            if let Some(out) = self.output(&mut cmd, self.step).await {
+            if let Some(out) = self.output(&mut cmd, self.deadline()).await {
                 keys.extend(key_set(&out));
             }
         }
@@ -64,14 +76,15 @@ impl System {
         if pinned.is_empty() {
             return Identity::Unverified(format!("no host key pinned for {host}"));
         }
-        let secs = self.step.as_secs_f64().ceil().max(1.0) as u64;
+        let deadline = self.deadline();
+        let secs = deadline.as_secs_f64().ceil().max(1.0) as u64;
         let mut cmd = Command::new("ssh-keyscan");
         cmd.arg("-T")
             .arg(secs.to_string())
             .arg("-p")
             .arg(addr.port().to_string())
             .arg(addr.ip().to_string());
-        let limit = Duration::from_secs(secs) + self.step;
+        let limit = Duration::from_secs(secs) + deadline;
         let scanned = self
             .output(&mut cmd, limit)
             .await
@@ -96,11 +109,11 @@ impl System {
             Ok(c) => c,
             Err(e) => return Identity::Unverified(format!("no TLS verifier: {e}")),
         };
-        let Ok(Ok(tcp)) = timeout(self.step, TcpStream::connect(addr)).await else {
+        let Ok(Ok(tcp)) = timeout(self.deadline(), TcpStream::connect(addr)).await else {
             return Identity::Unverified("no answer for the TLS handshake".into());
         };
         let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
-        match timeout(self.step, connector.connect(name, tcp)).await {
+        match timeout(self.deadline(), connector.connect(name, tcp)).await {
             Ok(Ok(_)) => Identity::Verified,
             Ok(Err(e)) => {
                 let cert = e
@@ -120,21 +133,22 @@ impl System {
 
 impl Probe for System {
     async fn via(&self, peer: &str) -> Option<IpAddr> {
+        let deadline = self.deadline();
         // `tailscale ping` stops at the first direct pong; DERP pongs come first.
         let mut cmd = Command::new("tailscale");
         cmd.arg("ping")
             .arg("--c")
             .arg("3")
             .arg("--timeout")
-            .arg(format!("{}ms", self.step.as_millis()))
+            .arg(format!("{}ms", deadline.as_millis()))
             .arg(peer);
-        let out = self.output(&mut cmd, self.step * 4).await?;
+        let out = self.output(&mut cmd, deadline * 4).await?;
         parse_via(&out)
     }
 
     async fn answers(&self, addr: SocketAddr) -> bool {
         matches!(
-            timeout(self.step, TcpStream::connect(addr)).await,
+            timeout(self.deadline(), TcpStream::connect(addr)).await,
             Ok(Ok(_))
         )
     }

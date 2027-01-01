@@ -566,3 +566,49 @@ async fn an_unskip_passes_no_refusal_of_which_one_event_went_out() {
         running.stop().await.unwrap();
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn startup_retires_only_consumed_slots_and_keeps_unskip_sources() {
+    let (bus, _) = MemoryHub::scripted();
+    let hub = bus.connect(ROLE);
+    let key = cursor("demo");
+    let source = "doc.forge.deferred.old";
+    hub.doc_create(source, json!({"id":"old"})).await.unwrap();
+    hub.doc_create(&key, json!(1)).await.unwrap();
+    for seq in [0, 1] {
+        hub.doc_create(&format!("{key}.{seq}"), json!({"id":seq}))
+            .await
+            .unwrap();
+    }
+    let ingress = receiver(&bus);
+    ready::load(&ingress).await.unwrap();
+    assert!(hub.doc_get(&format!("{key}.0")).await.unwrap().is_none());
+    assert!(hub.doc_get(&format!("{key}.1")).await.unwrap().is_some());
+    assert!(hub.doc_get(source).await.unwrap().is_some());
+    assert_eq!(hub.doc_get(&key).await.unwrap().unwrap().value, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn migrating_consumed_ready_slots_writes_only_the_migration_flag() {
+    let (bus, _) = MemoryHub::scripted();
+    let hub = bus.connect(ROLE);
+    for id in 0..64 {
+        let key = cursor(&format!("repo-{id}"));
+        hub.doc_create(&key, json!(1)).await.unwrap();
+        hub.doc_create(&format!("{key}.0"), json!({"id":id}))
+            .await
+            .unwrap();
+    }
+    let before = bus.writes().len();
+    ready::load(&receiver(&bus)).await.unwrap();
+    let bytes: usize = bus
+        .writes()
+        .iter()
+        .skip(before)
+        .map(|write| serde_json::to_vec(&write.value).unwrap().len())
+        .sum();
+    assert_eq!(bytes, b"true".len());
+    let left = hub.doc_keys("doc.forge.retry.").await.unwrap();
+    assert_eq!(left.len(), 64);
+    assert!(left.iter().all(|key| !key.ends_with(".0")));
+}

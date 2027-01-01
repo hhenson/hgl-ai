@@ -17,6 +17,8 @@ pub struct Builder {
     pub short_slots: Option<u32>,
     /// The longest usual time, in minutes, of a run that may take one.
     pub short_minutes: Option<u32>,
+    /// Warn a waiting gate after this many seconds when all places are full. 0: off.
+    pub short_wait_seconds: Option<u32>,
     pub step_pool_gib: Option<u32>,
     pub step_reserve_gib: Option<u32>,
     pub step_backfill_seconds: Option<u32>,
@@ -174,6 +176,8 @@ pub struct Figures {
     /// How often one read of an artifact is asked for, each time for that long. A builder
     /// whose answer the hub had no room for is there again after it.
     pub artifact_tries: u32,
+    /// Ordinary progress events per minute for each run.
+    pub progress_per_minute: u32,
     /// How long a run that has ended waits for its last progress events.
     pub progress_wait_seconds: u32,
     /// What the files that one test step leaves may take together. 0: no limit. The
@@ -214,6 +218,7 @@ impl Default for Figures {
             program_names: 32,
             artifact_wait_seconds: 300,
             artifact_tries: 3,
+            progress_per_minute: 4,
             progress_wait_seconds: 5,
             step_artifacts_mib: 256,
             build_artifacts_gib: 16,
@@ -243,6 +248,9 @@ impl Figures {
         }
         if !(1..=100).contains(&self.artifact_tries) {
             return Err("artifact_tries is not 1 to 100".into());
+        }
+        if self.progress_per_minute == 0 {
+            return Err("progress_per_minute must be positive".into());
         }
         if self.progress_wait_seconds > 600 {
             return Err("progress_wait_seconds is not 0 to 600".into());
@@ -371,6 +379,7 @@ impl std::fmt::Display for Figures {
             program_names,
             artifact_wait_seconds: artifact,
             artifact_tries: tries,
+            progress_per_minute,
             progress_wait_seconds: progress,
             step_artifacts_mib: step,
             build_artifacts_gib: build,
@@ -396,7 +405,7 @@ impl std::fmt::Display for Figures {
         write!(
             f,
             "program_slots={program_slots} program_names={program_names} artifact_wait_seconds={artifact} artifact_tries={tries} \
-             progress_wait_seconds={progress} \
+             progress_per_minute={progress_per_minute} progress_wait_seconds={progress} \
              step_artifacts_mib={step} build_artifacts_gib={build} \
              standby_return_seconds={standby} rules_retry_seconds={rules} \
              cpu_weight={cpu_weight} peer_grace_seconds={peer_grace_seconds} \
@@ -468,6 +477,7 @@ fn the_limits_and_waits_are_settings() {
         ("standby_return_seconds=301", "standby_return_seconds"),
         ("cpu_weight=0", "cpu_weight"),
         ("cpu_weight=10001", "cpu_weight"),
+        ("progress_per_minute=0", "progress_per_minute"),
         ("peer_grace_seconds=0", "peer_grace_seconds"),
         ("peer_grace_seconds=86401", "peer_grace_seconds"),
         ("rules_retry_seconds=0", "rules_retry_seconds"),

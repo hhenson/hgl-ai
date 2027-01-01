@@ -220,6 +220,7 @@ pub(crate) fn line(text: &str) -> String {
 
 #[derive(Debug, Clone)]
 struct Row {
+    stale: bool,
     status: Status,
     record: String,
     end: Option<End>,
@@ -228,6 +229,7 @@ struct Row {
 
 #[derive(Default)]
 pub struct Standing {
+    pub(crate) risk_complete: bool,
     pub(crate) flow: Option<crate::flow::Flow>,
     join_failed: bool,
     rows: BTreeMap<usize, Row>,
@@ -238,6 +240,21 @@ pub struct Standing {
     pub(crate) word: Option<String>,
     /// No override lands this head now, so none is named.
     pub(crate) gone: bool,
+}
+
+/// Classify the original proof before a join-only failure moves to line 9.
+/// A gate wait may mention an older build while its replacement is running.
+fn stale_proof(item: usize, error: &anyhow::Error) -> bool {
+    if error.is::<crate::contract_read::Rejected>() {
+        return true;
+    }
+    if !matches!(item, 2 | 3) {
+        return false;
+    }
+    let why = error.to_string();
+    why.contains("present visit")
+        || why.contains("not asked for after the designer's read")
+        || why.contains("hub storage time unavailable")
 }
 
 impl Standing {
@@ -253,6 +270,7 @@ impl Standing {
         let e = match checked {
             Ok(v) => {
                 self.rows.entry(item).or_insert(Row {
+                    stale: false,
                     status: Status::Holds,
                     record: "ok".into(),
                     end: None,
@@ -262,9 +280,16 @@ impl Standing {
             }
             Err(e) => e,
         };
+        let stale = stale_proof(item, &e);
+        self.record_error(item, e, stale);
+        None
+    }
+
+    fn record_error(&mut self, item: usize, e: anyhow::Error, stale: bool) {
         let unmet = e.downcast_ref::<Unmet>();
         self.gone |= unmet.is_some_and(|u| u.gone);
         let row = Row {
+            stale,
             status: unmet.map_or(Status::Missing, |u| u.status),
             record: line(&if item == 2 && e.is::<Broken>() {
                 format!("the chain of turns breaks at {e}")
@@ -289,7 +314,6 @@ impl Standing {
         if item <= 7 {
             self.first.get_or_insert(e);
         }
-        None
     }
 
     pub(crate) fn apply(&mut self, flow: crate::flow::Flow) {
@@ -316,7 +340,8 @@ impl Standing {
                     .is_some_and(|u| u.status == Status::Fails);
             self.join_failed |= join || veto;
             if join && !land {
-                self.record::<()>(9, Err(on(9, format!("cannot join: {e}"))));
+                let reason = on(9, format!("cannot join: {e}"));
+                self.record_error(9, reason, stale_proof(item, e));
             }
         }
         if land {
@@ -392,11 +417,19 @@ impl Standing {
 
     fn row(&self, item: usize) -> Row {
         self.rows.get(&item).cloned().unwrap_or(Row {
+            stale: false,
             status: Status::Missing,
             record: "not judged: an earlier prerequisite is unmet".into(),
             end: None,
             lacked: None,
         })
+    }
+
+    pub(crate) fn stale_evidence(&self) -> Option<&str> {
+        self.rows
+            .values()
+            .find(|row| row.status == Status::Missing && row.stale)
+            .map(|row| row.record.as_str())
     }
 
     pub fn holds(&self) -> bool {
@@ -474,12 +507,14 @@ impl Standing {
         let rows: Vec<_> = (1..=9)
             .map(|n| match n {
                 8 => Row {
+                    stale: false,
                     status: Status::Holds,
                     record: asked.clone(),
                     end: None,
                     lacked: None,
                 },
                 9 if !self.rows.contains_key(&9) => Row {
+                    stale: false,
                     status: Status::Holds,
                     record: "land singly".into(),
                     end: None,

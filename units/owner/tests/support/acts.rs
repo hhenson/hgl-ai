@@ -2,10 +2,13 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use futures::StreamExt as _;
 use hgl_ai_kit::clock::utc_stamp;
 
 use super::{
-    gate::{Gate, commit, decision, deploy, filed, land, of, priority, queued, rolled, task},
+    gate::{
+        Gate, commit, decision, deploy, filed, land, leftovers, of, priority, queued, rolled, task,
+    },
     rules::set,
     *,
 };
@@ -154,6 +157,36 @@ async fn an_act_is_offered_once_its_cards_are_enough() {
     .await;
     let row = gate.row("task", [2, 1, 1, 0, 0]).await;
     assert_eq!(row["offer"], false);
+}
+
+#[tokio::test]
+async fn changing_the_rules_recounts_cards_without_a_thread_write() {
+    let mut gate = Gate::new().await;
+    gate.forge(filed);
+    for id in ["p-1", "p-2"] {
+        gate.proposes(task(id)).await;
+        gate.accepts(&format!("t-{id}"), id).await;
+    }
+    let row = gate.row("task", [2, 2, 0, 0, 0]).await;
+    assert_eq!(row["offer"], false);
+
+    let local = gate.doc(RULES).await;
+    let mut overridden = local.clone();
+    overridden["owner"] = json!({ "acts_cards": 1 });
+    for (id, rules, cards, offer) in [
+        ("rules-override", overridden, 1, true),
+        ("rules-restore", local, 2, false),
+    ] {
+        gate.fleet.set_rules(rules).await;
+        let doc = gate.fleet.owner().doc_get(RULES).await.unwrap().unwrap();
+        let mut event = rule(&gate.thread, json!(["owner.acts_cards"]));
+        event.as_object_mut().unwrap().remove("thread");
+        event["revision"] = json!(doc.revision.0);
+        gate.fleet.rule_changed(&mut gate.up, id, event).await;
+        let row = gate.row("task", [cards, cards, 0, 0, 0]).await;
+        assert_eq!(row["offer"], offer);
+    }
+    gate.up.stop().await.unwrap();
 }
 
 /// A rule that has its earlier value again on the seventh day was undone, and on the eighth
@@ -505,6 +538,66 @@ async fn the_question_of_the_tap_holds_up_no_change() {
         let since = gate.since("p-1").await;
         assert!(since["free"].is_null(), "{since}");
         assert!(since["set"].is_object(), "{since}");
+        gate.up.stop().await.unwrap();
+    }
+}
+
+/// The unit is stopped with the rule set, before it has written down whether that needed the tap.
+/// The next start asks the same again, and the answer from before the change stands, also where the
+/// rules of then would give another.
+#[tokio::test]
+async fn a_stop_does_not_lose_whether_a_rule_needed_its_tap() {
+    let account = |host: &str, workers: u64| json!({ "host": host, "workers": workers });
+    for (key, now, then, later, free) in [
+        ("tasks_in_hand", json!(6), json!(8), json!(7), true),
+        // To set `then` again needs no tap at `later`, and in the next one it does.
+        (
+            "accounts.a",
+            account("host-a", 1),
+            account("host-b", 1),
+            account("host-b", 2),
+            false,
+        ),
+        (
+            "accounts.a",
+            account("host-a", 1),
+            account("host-a", 2),
+            account("host-b", 2),
+            true,
+        ),
+    ] {
+        let mut gate = Gate::ruled("tap").await;
+        gate.changes("accounts", json!({ "a": account("host-a", 1) }))
+            .await;
+        gate.proposes(set("p-1", key, then)).await;
+        gate.taps_on("t-1", "p-1", now).await;
+        // As above: the rules wait until the answer is at its write.
+        let bus = gate.fleet.bus.clone();
+        let name = format!("doc.owner.proposed.{}.p-1", gate.thread);
+        let change = bus.gate(&format!("put:{RULES}"));
+        let answer = bus.gate(&format!("put:{name}"));
+        gate.rules();
+        answer.reached().await;
+        change.reached().await;
+        change.open();
+        gate.becomes("p-1", "done").await;
+        assert!(gate.since("p-1").await["free"].is_null(), "{key}");
+        gate.changes(key, later).await;
+        gate.up.stop().await.unwrap();
+        assert_eq!(leftovers(&gate.fleet).await.len(), 1, "{key}");
+
+        gate.up = gate.fleet.start().await;
+        gate.free("p-1", free).await;
+        gate.changed().await;
+        assert_eq!(gate.sets().len(), 1, "{key}");
+        let gone = async {
+            let hub = gate.fleet.owner();
+            let mut writes = hub.doc_watch_all("doc.owner.doing.").await.unwrap();
+            while !leftovers(&gate.fleet).await.is_empty() {
+                writes.next().await.unwrap().unwrap();
+            }
+        };
+        gone.await;
         gate.up.stop().await.unwrap();
     }
 }

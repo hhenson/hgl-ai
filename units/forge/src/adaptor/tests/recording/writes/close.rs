@@ -608,3 +608,24 @@ async fn a_post_that_was_only_accepted_is_never_sent_again() {
         assert_eq!(rig.writes(), [path]);
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn expiry_while_saving_a_close_releases_the_claim_without_a_patch() {
+    let rig = Rig::new();
+    let body = close("k");
+    rig.board(|b| b.faults.extend([Fault::Fine, Fault::Status(412)]));
+    assert!(rig.not_closed("a", &body).contains("waits on an open one"));
+    let key = format!("doc.forge.write.{}", crate::fact::digest("k"));
+    let saving = rig.bus.gate(&format!("wrote:{key}"));
+    let mut msg = rig.v3("b", &body);
+    msg.env.until = Some(rig.clock.now() + chrono::Duration::seconds(1));
+    let mut asked = rig.begin(msg);
+    assert!(poll(&mut asked).is_none());
+    saving.reached().await;
+    rig.clock.advance(chrono::Duration::seconds(1));
+    saving.open();
+    assert_eq!(poll(&mut asked).unwrap().state, State::Refused);
+    assert_eq!(rig.writes(), BOTH);
+    assert!(rig.closed("c", &body));
+    assert_eq!(rig.writes(), [BOTH[0], BOTH[1], BOTH[1]]);
+}

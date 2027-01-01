@@ -1,0 +1,19 @@
+{
+  "env": {
+    "id": "01JFH000000000000000000626",
+    "kind": "req.builder.override",
+    "v": 4,
+    "time": "20261231T150000Z",
+    "sender": "operator",
+    "until": "20261231T150500Z",
+    "reply": "_INBOX.operator.626"
+  },
+  "body": {
+    "way": "without",
+    "item": {
+      "id": "20261231-121500-72ea0b"
+    },
+    "reason": "the clippy step is at fault; the artifact is needed to roll a fix",
+    "value": "clippy"
+  }
+}

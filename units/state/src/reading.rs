@@ -1,7 +1,7 @@
 //! How far the first read of the history is, for health, and the gate that
 //! keeps the events and the unit's `up` back until it ends. Requests are
 //! answered meanwhile.
-use crate::{Projector, late, saved::Fold, usual::Shown};
+use crate::{Projector, late, policy::Policy, saved::Fold, usual::Shown};
 use async_trait::async_trait;
 use chrono::Duration;
 use futures::{StreamExt, stream};
@@ -15,8 +15,6 @@ use tokio::sync::watch;
 
 /// The check of `health.v1` that says how far the reading is.
 const CHECK: &str = "picture";
-/// The steps between two chances for the service to answer a request.
-const TURN: usize = 64;
 
 #[derive(Default)]
 struct Now {
@@ -29,6 +27,8 @@ struct Now {
     /// How the reading began: from a saved picture or not.
     from: String,
     unsaved: Option<String>,
+    rules_problem: Option<String>,
+    invalid_rules: bool,
     /// The place of the entry for which no picture is saved.
     unsettled: Option<u64>,
     /// The history is read beside the writer.
@@ -63,15 +63,12 @@ impl BesideReads {
         Duration::nanoseconds(1_000_000_000 / i64::from(self.0))
     }
 }
-/// What a reading may catch up on after a timer that woke late. A hub that was slow
-/// for longer is not asked for all of that at once.
-const LAG: Duration = Duration::milliseconds(100);
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Reading {
-    now: Mutex<Now>,
+    now: Arc<Mutex<Now>>,
     /// A setting, and no progress: it is here since every fold has the reading.
-    pub shown: Shown,
+    pub policy: Policy,
     /// Another setting: whose saved picture is read and written.
     pub fold: Fold,
     /// None: as fast as the hub gives them.
@@ -81,7 +78,10 @@ pub(super) struct Reading {
 impl Reading {
     pub fn showing(shown: Shown) -> Self {
         Self {
-            shown,
+            policy: Policy {
+                shown,
+                ..Policy::default()
+            },
             ..Self::default()
         }
     }
@@ -109,7 +109,9 @@ impl Reading {
                     return;
                 }
                 let time = clock.now();
-                let at = now.turn.map_or(time, |next| next.max(time - LAG));
+                let at = now.turn.map_or(time, |next| {
+                    next.max(time - Duration::milliseconds(self.policy.lag_ms))
+                });
                 if at <= time {
                     now.turn = Some(at + reads.gap());
                     return;
@@ -158,6 +160,12 @@ impl Reading {
     pub fn began(&self, from: String) {
         self.now().from = from;
     }
+    pub fn rules_problem(&self, problem: Option<String>) {
+        self.now().rules_problem = problem;
+    }
+    pub fn invalid_rules(&self, invalid: bool) {
+        self.now().invalid_rules = invalid;
+    }
     pub fn saved(&self, failed: Option<String>) {
         self.now().unsaved = failed;
     }
@@ -168,7 +176,7 @@ impl Reading {
     /// also lets the service answer.
     pub async fn step(&self, what: &str, done: usize, total: usize) {
         self.now().step = format!("{done} of {total} {what}");
-        if done % TURN == TURN - 1 {
+        if done % self.policy.turn == self.policy.turn - 1 {
             tokio::task::yield_now().await;
         }
     }
@@ -192,6 +200,20 @@ impl Reading {
         } else {
             Check::ok(CHECK, format!("history read{}", now.from))
         }];
+        if let Some(why) = &now.rules_problem {
+            checks.push(Check::warn(
+                "operating rules",
+                format!("keeping previous values: {why}"),
+                "check the state section of the rules and hub access",
+            ));
+        }
+        if now.invalid_rules {
+            checks.push(Check::warn(
+                "timeline retention",
+                "invalid rules document, timeline removal is suspended",
+                "correct the rules or use `hgl-ai rules revert N --reason TEXT`",
+            ));
+        }
         if let Some(why) = &now.unsaved {
             checks.push(Check::warn(
                 "saved picture",
@@ -393,6 +415,9 @@ impl Hub for Gated {
     async fn doc_delete(&self, name: &str, revision: Revision) -> Result<()> {
         self.hub.doc_delete(name, revision).await
     }
+    async fn doc_purge_before(&self, name: &str, keep: Revision, created: Time) -> Result<()> {
+        self.hub.doc_purge_before(name, keep, created).await
+    }
     async fn doc_watch(&self, name: &str) -> Result<Revisions> {
         self.hub.doc_watch(name).await
     }
@@ -401,5 +426,78 @@ impl Hub for Gated {
     }
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
         self.hub.doc_keys(prefix).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hgl_ai_kit::{Ctx, Handled, Service, Unit, hub::memory::MemoryHub};
+    use serde_json::json;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[derive(Default)]
+    struct Recovers(AtomicBool);
+
+    #[async_trait]
+    impl Unit for Recovers {
+        async fn handle(&self, _: &Ctx, _: &Message) -> Handled {
+            if self.0.swap(true, Ordering::Relaxed) {
+                Handled::Done
+            } else {
+                Handled::Stuck("try again".into())
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn gated_recovery_trims_history_after_ack_and_keeps_newer_write() {
+        let (bus, clock) = MemoryHub::scripted();
+        let hub = Arc::new(bus.connect("state"));
+        let kind = "evt.state.jam";
+        let sent = hub.publish(Draft::new(kind, json!({}))).await.unwrap();
+        let name = format!("doc.state.stuck.{}", sent.id);
+        let ack = bus.gate(&format!("ack:{}", sent.place));
+        let (gated, gate) = gate(hub.clone(), Projector::default());
+        let retry = Duration::seconds(30);
+        let mut running = Service::new("state", "v1", gated)
+            .boot(clock.now(), None)
+            .started(clock.now())
+            .retry(retry)
+            .consume(&[kind])
+            .start(Recovers::default())
+            .await
+            .unwrap();
+        gate.open(hub.as_ref()).await.unwrap();
+        running.wait(|s| s.stuck.is_some()).await;
+        let stuck = hub.doc_get(&name).await.unwrap().unwrap();
+
+        clock.advance(retry);
+        ack.reached().await;
+        let past = hub.doc_get(&name).await.unwrap().unwrap();
+        assert_eq!(past.value["hold"], "past");
+        assert_eq!(
+            hub.doc_get_at(&name, stuck.revision).await.unwrap(),
+            Some(stuck.clone())
+        );
+        let mut newer_value = past.value.clone();
+        newer_value["why"] = json!("a newer write");
+        let newer_revision = hub
+            .doc_update(&name, newer_value.clone(), past.revision)
+            .await
+            .unwrap();
+        let newer = hub.doc_get(&name).await.unwrap().unwrap();
+        assert_eq!(newer.revision, newer_revision);
+        assert_eq!(newer.value, newer_value);
+
+        ack.open();
+        running.wait(|s| !s.handled.is_empty()).await;
+        assert_eq!(hub.doc_get_at(&name, stuck.revision).await.unwrap(), None);
+        assert_eq!(
+            hub.doc_get_at(&name, past.revision).await.unwrap(),
+            Some(past)
+        );
+        assert_eq!(hub.doc_get(&name).await.unwrap(), Some(newer));
+        running.stop().await.unwrap();
     }
 }

@@ -7,7 +7,7 @@ impl Lane {
         cancel: &Cancel,
         progress: &mut dyn FnMut(&Summary),
     ) -> Result<Summary> {
-        self.execute_with_progress(job, cancel, &mut |s, _| progress(s))
+        self.execute_with_progress(job, cancel, &mut |s, _, _| progress(s))
     }
 
     /// The builder packs even when a recipe step already used the name `pack`.
@@ -15,18 +15,10 @@ impl Lane {
         &self,
         job: &Prepared,
         cancel: &Cancel,
-        progress: &mut dyn FnMut(&Summary, bool),
+        progress: &mut dyn FnMut(&Summary, bool, bool),
     ) -> Result<Summary> {
-        let mut start = driver::start(
-            &job.meta,
-            self.exec.as_ref(),
-            &job.opts.log_dir,
-            BuildStatus::Running,
-        );
         let synthetic = !job.recipe.steps.iter().any(|s| s.name == "pack");
         let total = (job.recipe.steps.len() + usize::from(synthetic)) as u32;
-        start.total_steps = None;
-        progress(&start, false);
         // The packing below is a step that runs, also where the plan left out the
         // recipe's own `pack`.
         let without = job.opts.without.as_deref() == Some("pack");
@@ -40,21 +32,27 @@ impl Lane {
             total_steps: s.total_steps.map(|n| n + packs),
             ..s.clone()
         };
+        let mut resources = crate::exec::resource::Build {
+            lane: self,
+            job,
+            staged: None,
+        };
         let (driven, cxx_candidate) = driver::drive_for_pack(
             self.exec.as_ref(),
             &job.ws,
             &job.recipe,
             &job.meta,
             &job.opts,
+            Some(&mut resources),
             cancel,
-            &mut |s| progress(&counted(s), false),
+            &mut |s| progress(&counted(s), false, false),
         );
         let mut summary = driven.summary;
         let runs = counted(&summary).total_steps;
         if driven.unreachable {
             let last = counted(&summary);
             // For the readers of its logs. The record can miss this one: the error has it too.
-            progress(&last, false);
+            progress(&last, false, true);
             return Err(Unsupervised(Box::new(last)).into());
         }
         summary.total_steps = Some(total);
@@ -64,6 +62,12 @@ impl Lane {
         };
         // The tester reads the packed tests.toml, from a step that passed. Where the plan
         // left out the recipe's own `pack`, the packing below is that row.
+        if job.main_plan.is_some() && summary.status == BuildStatus::Pass {
+            // A skipped recipe command does not suppress the tester archive.
+            summary
+                .steps
+                .retain(|s| s.name != "pack" || s.status != crate::build::StepStatus::Skipped);
+        }
         if job.whole.is_some() && summary.status == BuildStatus::Pass {
             summary.steps.retain(|s| {
                 s.name != "pack"
@@ -82,7 +86,7 @@ impl Lane {
                 .into(),
             );
             summary.steps.push(row);
-            progress(&running(&summary), false);
+            progress(&running(&summary), false, true);
         } else if summary.status == BuildStatus::Pass
             && !without
             && !summary
@@ -98,8 +102,9 @@ impl Lane {
                     crate::build::StepStatus::Running,
                 ));
             }
-            progress(&start, true);
-            if let Err(error) = crate::pack::pack(self, job, &mut summary, cancel) {
+            progress(&start, true, false);
+            if let Err(error) = crate::pack::pack(self, job, &mut summary, cancel, resources.staged)
+            {
                 // Its own files and copies are the builder's, not the change's.
                 let host = error.is::<crate::exec::HostFault>() || error.is::<std::io::Error>();
                 let (step, build) = if host {
@@ -119,7 +124,7 @@ impl Lane {
                 summary.total_steps = Some(summary.steps.len() as u32);
             }
             if adds {
-                progress(&running(&summary), false);
+                progress(&running(&summary), false, true);
             }
         }
         if let Some(candidate) = cxx_candidate {

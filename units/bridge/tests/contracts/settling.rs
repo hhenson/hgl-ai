@@ -88,6 +88,24 @@ impl Hub for Lossy {
     async fn note_inbox(&self, durable: &str, seat: &Seat) -> hub::Result<NoteInbox> {
         self.hub.note_inbox(durable, seat).await
     }
+    async fn expiring_note_inbox(
+        &self,
+        durable: &str,
+        seat: &Seat,
+        idle: std::time::Duration,
+    ) -> hub::Result<NoteInbox> {
+        self.hub.expiring_note_inbox(durable, seat, idle).await
+    }
+
+    async fn expiring_control_inbox(
+        &self,
+        durable: &str,
+        name: &str,
+        idle: std::time::Duration,
+    ) -> hub::Result<NoteInbox> {
+        self.hub.expiring_control_inbox(durable, name, idle).await
+    }
+
     async fn control_inbox(&self, durable: &str, name: &str) -> hub::Result<NoteInbox> {
         self.hub.control_inbox(durable, name).await
     }

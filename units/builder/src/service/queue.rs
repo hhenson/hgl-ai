@@ -1,8 +1,10 @@
 //! Drain stops new starts, while the hub keeps queued records available
 //! for resume. A successor takes them through startup reconciliation.
 use super::*;
+pub(super) mod policy;
 use crate::{lane::gates::Gate, turn::gates_first};
 use hgl_ai_kit::clock::Time;
+use policy::Policy;
 use std::pin::pin;
 use std::sync::Weak;
 use tokio::sync::watch;
@@ -22,6 +24,10 @@ mod tests {
     async fn later_gates_from_another_repo_take_turns_at_two_places() {
         for later in [1, 2] {
             let places = Places::new(2);
+            if later == 2 {
+                let policy = Policy::read(&json!({"queue_order":{"a":[]}}), "a").unwrap();
+                places.configure(2, BTreeMap::new(), policy);
+            }
             let ask = |repo, n| places.build(places.number(), &gate(repo, n)).unwrap();
             let a: Vec<_> = (1..=24).map(|n| ask("a", n)).collect();
             let first = a[0].take().unwrap();
@@ -29,6 +35,15 @@ mod tests {
             let b: Vec<_> = (1..=later).map(|n| ask("b", 24 + n)).collect();
             assert!(b[0].take().is_none());
             drop(first);
+            let now = crate::parse_stamp("20261218T163500Z").unwrap();
+            for (asker, position, count) in [(&a[2], later as usize + 1, 1), (&b[0], 1, 0)] {
+                let (at, _, rule, _) = asker.position(&places.0.borrow(), now);
+                assert_eq!(at, position);
+                assert!(
+                    rule.contains(&format!("fewer running gates first ({count} in repo)")),
+                    "{rule}"
+                );
+            }
             assert!(a[2].take().is_none());
             let other = b[0].take().unwrap();
             drop(second);
@@ -44,6 +59,29 @@ mod tests {
                 assert!(a[3].take().is_some());
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn main_waits_behind_later_ready_and_gate() {
+        let places = Places::new(1);
+        let main = places
+            .build(
+                1,
+                &json!({"id":"main","repo":"demo","purpose":"main","unit":"repository"}),
+            )
+            .unwrap();
+        let ready = places
+            .build(
+                2,
+                &json!({"id":"ready","repo":"demo","purpose":"ready","issue":1}),
+            )
+            .unwrap();
+        let gate = places.build(3, &gate("demo", 2)).unwrap();
+        assert!(main.take().is_none());
+        drop(gate.take().unwrap());
+        assert!(main.take().is_none());
+        drop(ready.take().unwrap());
+        assert!(main.take().is_some());
     }
 
     #[tokio::test(start_paused = true)]
@@ -86,7 +124,7 @@ mod tests {
 
 /// What a queued build waits for. Those that need only a place start first.
 #[derive(Clone, PartialEq, Eq)]
-enum For {
+pub(super) enum For {
     Slot,
     TestSlot,
     Tree(String),
@@ -99,7 +137,11 @@ enum For {
 /// unit while it borrows a checkout. None is a missing task identity.
 pub(super) type Tree = Option<(String, u64)>;
 
+#[derive(Default)]
 struct Build {
+    purpose: String,
+    priority: bool,
+    since: Option<Time>,
     id: String,
     repo: String,
     test_repo: Option<String>,
@@ -109,6 +151,9 @@ impl Build {
     fn of(id: &str, r: &Value) -> Self {
         Self {
             id: id.into(),
+            purpose: r["purpose"].as_str().unwrap_or_default().into(),
+            priority: false,
+            since: r["started_at"].as_str().and_then(crate::parse_stamp),
             repo: r["repo"].as_str().unwrap_or_default().into(),
             test_repo: test_repo(r).map(str::to_owned),
         }
@@ -117,7 +162,7 @@ impl Build {
 
 /// What a build asks for.
 enum Ask {
-    Build(Tree, Build, Option<Gate>),
+    Build(Tree, Box<Build>, Option<Gate>),
     /// A build of this unit already starting or running on a peer.
     Peer(String),
     /// The end of a build that replaces an input. Like the next, nothing here gives it.
@@ -143,6 +188,8 @@ enum First {
 
 /// The places of the host, the checkouts in use and the builds that wait.
 pub(super) struct Held {
+    policy: Policy,
+    clock: Option<Arc<dyn hgl_ai_kit::clock::Clock>>,
     /// Below 0 while the builders beside this one run more builds than there are places.
     free: isize,
     limit: isize,
@@ -234,7 +281,7 @@ impl Held {
 
     /// The builds that wait, in the order in which they start, with what each waits for.
     /// One whose checkout is in use cannot start, so it changes the order of no other.
-    fn order(&self) -> Vec<(u64, For)> {
+    pub(super) fn order(&self, now: Option<Time>) -> Vec<(u64, For)> {
         let priority = |turn: Turn, ask: &Ask| match ask {
             Ask::Build(_, build, _) if self.is_gate(turn, build) => Turn::Gate,
             _ => turn,
@@ -273,10 +320,16 @@ impl Held {
             .filter(|(_, (_, ask))| can_start(ask))
             .collect();
         ready.sort_by_key(|(_, (turn, ask))| match ask {
-            Ask::Build(_, build, _) if self.is_gate(*turn, build) => {
-                (false, counts.get(&build.repo).copied().unwrap_or_default())
+            Ask::Build(_, build, _) => {
+                let gate = self.is_gate(*turn, build);
+                let running = if gate {
+                    counts.get(&build.repo).copied().unwrap_or_default()
+                } else {
+                    0
+                };
+                self.rank(gate, build, now, running)
             }
-            _ => (true, 0),
+            _ => policy::Rank::Ordinary(usize::MAX, true, 0),
         });
         for (n, (_, ask)) in ready {
             if after_activation(*n, ask) {
@@ -297,8 +350,8 @@ impl Held {
             }
         }
         let starts: BTreeSet<_> = order.iter().map(|(n, _)| *n).collect();
-        // The others keep the order asked. A gate goes first only among those that wait
-        // for the same checkout.
+        // Preserve arrival order across blocked checkouts. Within one
+        // checkout show the order that would apply if it were free.
         let mut waits = Vec::new();
         let mut deferred = Vec::new();
         let mut same: BTreeMap<_, Vec<_>> = BTreeMap::new();
@@ -309,18 +362,21 @@ impl Held {
                 deferred.push((*n, For::Activation));
             } else if self.capped(ask) {
                 deferred.push((*n, For::TestSlot));
-            } else if let Ask::Build(tree, ..) = ask
+            } else if let Ask::Build(tree, build, _) = ask
                 && !starts.contains(n)
             {
                 waits.push(tree);
                 same.entry(tree)
                     .or_default()
-                    .push((*n, priority(*turn, ask)));
+                    .push((*n, self.rank(self.is_gate(*turn, build), build, now, 0)));
             }
         }
         let mut same: BTreeMap<_, _> = same
             .into_iter()
-            .map(|(tree, line)| (tree, gates_first(line, |w| w.1).into_iter()))
+            .map(|(tree, mut line)| {
+                line.sort_by(|a, b| a.1.cmp(&b.1));
+                (tree, line.into_iter())
+            })
             .collect();
         for tree in waits {
             let next = same.get_mut(tree).and_then(|line| line.next());
@@ -454,11 +510,12 @@ impl Drop for Asker<'_> {
 
 impl Asker<'_> {
     /// Its place in the line, and what it waits for.
-    fn position(&self, held: &Held) -> (usize, For) {
-        let order = held.order();
+    fn position(&self, held: &Held, now: Time) -> (usize, For, String, Option<Time>) {
+        let order = held.order(Some(now));
         let at = order.iter().position(|(asked, _)| *asked == self.asked);
         let at = at.expect("it waits");
-        (at + 1, order[at].1.clone())
+        let (rule, deadline) = held.rule(self.asked, now);
+        (at + 1, order[at].1.clone(), rule, deadline)
     }
 
     /// The build that ended last of those with its checkout, and when, if each of them has
@@ -488,7 +545,7 @@ impl Asker<'_> {
                 || held.stopped > 0
                 || held.closed
                 || held.first != First::Over
-                || held.order().first() != Some(&own)
+                || held.order(held.clock.as_ref().map(|c| c.now())).first() != Some(&own)
             {
                 return false;
             }
@@ -499,7 +556,7 @@ impl Asker<'_> {
                 let reader = held.trees.contains_key(&tree);
                 held.enter(&tree, &build.id);
                 got = Some(What::Tree(tree, build.id.clone(), reader));
-                grant = Some(held.start(turn, build));
+                grant = Some(held.start(turn, *build));
             }
             true
         });
@@ -572,6 +629,8 @@ impl Drop for Attachment<'_> {
 impl Places {
     pub(super) fn new(free: usize) -> Self {
         Self(Arc::new(watch::Sender::new(Held {
+            policy: Policy::default(),
+            clock: None,
             free: free.try_into().unwrap_or(isize::MAX),
             limit: free.try_into().unwrap_or(isize::MAX),
             used: 0,
@@ -593,12 +652,18 @@ impl Places {
         })))
     }
 
+    #[cfg(test)]
     pub(super) fn resize(&self, slots: u32, tests: BTreeMap<String, u32>) {
+        self.configure(slots, tests, Policy::default());
+    }
+
+    pub(super) fn configure(&self, slots: u32, tests: BTreeMap<String, u32>, policy: Policy) {
         self.0.send_if_modified(|held| {
             let limit = slots as isize;
-            if limit == held.limit && tests == held.test_slots {
+            if limit == held.limit && tests == held.test_slots && held.policy == policy {
                 return false;
             }
+            held.policy = policy;
             held.test_slots = tests;
             held.free += limit - held.limit;
             held.limit = limit;
@@ -676,6 +741,10 @@ impl Places {
     /// The checkouts are listed, so places can be removed.
     pub(super) fn listed(&self) {
         self.0.send_modify(|held| held.first = First::Landings);
+    }
+
+    pub(super) fn pending_removals(&self) -> Vec<(String, u64)> {
+        self.0.borrow().retiring.iter().flatten().cloned().collect()
     }
 
     /// A cleanup retry takes no slot. Check it in the same step that grants a checkout.
@@ -775,9 +844,9 @@ impl Places {
                 .as_ref()
                 .map(|(repo, _)| repo.clone())
                 .unwrap_or_default(),
-            test_repo: None,
+            ..Build::default()
         };
-        self.ask(asked, turn, Ask::Build(tree, build, None))
+        self.ask(asked, turn, Ask::Build(tree, Box::new(build), None))
             .taken(cancel)
             .await
     }
@@ -786,7 +855,11 @@ impl Places {
         Ok(self.ask(
             asked,
             turn(r),
-            Ask::Build(tree(r), Build::of(field(r, "id")?, r), Gate::of(r)),
+            Ask::Build(
+                tree(r),
+                Box::new(Build::of(field(r, "id")?, r)),
+                Gate::of(r),
+            ),
         ))
     }
 
@@ -1059,13 +1132,35 @@ impl Worker {
         stop: impl Future<Output = ()>,
         peer_turn: Option<Hold>,
     ) -> Result<Option<(Option<Hold>, Hold)>> {
-        let asker = self.slots.build(asked, &row.doc.value)?;
+        let r = &row.doc.value;
+        let issue = r["asked"]["request"]["env"]["about"]["issue"]
+            .as_u64()
+            .or_else(|| r["issue"].as_u64())
+            .or_else(|| r["landing"].as_u64())
+            .filter(|n| *n > 0);
+        let repo = field(r, "repo")?.to_owned();
+        self.slots.0.send_if_modified(|held| {
+            held.clock.get_or_insert_with(|| h.clock());
+            false
+        });
+        let asker = self.slots.build(asked, r)?;
         // Rejoin at the original number before releasing the unit. Even a
         // concurrently polled retry now sees this build ahead of it.
         drop(peer_turn);
+        let label = async {
+            if policy::priority(h, &repo, issue).await {
+                self.slots.0.send_modify(|held| {
+                    if let Some((_, Ask::Build(_, build, _))) = held.line.get_mut(&asked) {
+                        build.priority = true;
+                    }
+                });
+            }
+            std::future::pending::<()>().await
+        };
         let taken = async {
             tokio::select! {
                 biased;
+                () = label => unreachable!(),
                 taken = asker.taken(cancel) => taken.map(Some),
                 () = stop => Ok(None),
                 error = self.never_freed(h, &asker) => Err(error),
@@ -1093,11 +1188,24 @@ impl Worker {
         let clock = h.clock();
         let mut line = self.slots.0.subscribe();
         loop {
-            let (position, what) = asker.position(&line.borrow_and_update());
+            let (position, what, rule, deadline) =
+                asker.position(&line.borrow_and_update(), clock.now());
+            let aged = async {
+                if let Some(at) = deadline {
+                    clock.until(at).await;
+                } else {
+                    std::future::pending().await
+                }
+            };
             let stated = {
                 let mut write = pin!(self.state(h, row, |r| {
                     r["queue_position"] = position.into();
-                    r["reason"] = self.wait_reason(what, r, input).into();
+                    let ranked = matches!(what, For::Slot | For::Tree(_));
+                    let mut reason = self.wait_reason(what, r, input);
+                    if ranked && !rule.is_empty() {
+                        reason.push_str(&format!(" (queue order: {rule})"));
+                    }
+                    r["reason"] = reason.into();
                 }));
                 // The hub may never answer the write, which must not hold up the end.
                 tokio::select! {
@@ -1123,6 +1231,7 @@ impl Worker {
                 biased;
                 got = &mut end => return got,
                 changed = line.changed() => changed?,
+                () = aged => self.slots.0.send_modify(|_| {}),
                 () = self.lane.cfg.waits.pause(clock.as_ref(), |w| w.owner_retry), if !stated => {}
             }
         }

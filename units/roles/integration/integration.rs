@@ -201,7 +201,7 @@ tree)
     elif [ "$2" = remove ]; then
         echo "$*" >>removals
         # Hold tree until roles stops it, or answer outside the examples.
-        if [ -p hold ]; then echo held >started; exec cat hold; fi
+        if [ -p hold ]; then head -n 1 <>hold & echo $! >descendant; echo held >started; wait; fi
         if [ -f remove-answer ]; then cat remove-answer; exit "$(cat remove-exit)"; fi
         shift 2
         exec remove/program "$@"
@@ -1297,6 +1297,121 @@ fn a_turn_starts_while_an_unrelated_process_cannot_be_read() {
     assert!(other.try_wait().unwrap().is_none());
     drop(other.stdin.take());
     assert!(other.wait().unwrap().success());
+}
+
+fn review_rules(bridge: &std::net::TcpListener, account_host: &str) {
+    let read = relay::Taken::next(bridge);
+    assert_eq!(read.1["read"], json!({"doc":"doc.rules"}));
+    let rules = json!({
+        "accounts":{"a":{"host":account_host,"runtime":"codex"}},
+        "mix":[{"role":"review","class":"complex","models":[{"accounts":["a"]}]}]
+    });
+    read.answer(&json!({"ok":{"revision":7,"value":rules}}).to_string());
+}
+
+#[test]
+fn ready_names_the_oversize_review_diff_before_requesting_a_build() {
+    let f = Fixture::implementor();
+    f.host_file("[roles]\n[seat-codex]\nmax_prompt_chars = 10\n");
+    let result = f.while_held_with(
+        &assign(),
+        &prepared::ARGS,
+        |bridge| {
+            review_rules(bridge, "host-a");
+            assert!(prepared::serve(bridge, prepared::accept).is_some());
+        },
+        |_| {},
+    );
+    refused_ready(&f, &result, "16777216 bytes and 10 characters");
+    names(&result, "The review diff is", &["Split the change"]);
+    assert!(find(&result, "evt.roles.ready").is_none());
+}
+
+#[test]
+fn ready_refuses_unavailable_bridge_review_rules() {
+    for (reply, reason) in [
+        (r#"{"ok":{"missing":true}}"#, "rules document is missing"),
+        (r#"{"error":"rules unavailable"}"#, "rules unavailable"),
+    ] {
+        let f = Fixture::implementor();
+        let result = f.while_held_with(
+            &assign(),
+            &prepared::ARGS,
+            |bridge| {
+                let read = relay::Taken::next(bridge);
+                assert_eq!(read.1["read"], json!({"doc":"doc.rules"}));
+                read.answer(reply);
+                assert!(prepared::serve(bridge, prepared::accept).is_some());
+            },
+            |_| {},
+        );
+        refused_ready(&f, &result, reason);
+        assert!(find(&result, "evt.roles.ready").is_none());
+    }
+}
+
+#[test]
+fn ready_refuses_a_failed_read_of_labels_used_by_review_policy() {
+    let f = Fixture::implementor();
+    let result = f.while_held_with(
+        &assign(),
+        &prepared::ARGS,
+        |bridge| {
+            let rules = relay::Taken::next(bridge);
+            assert_eq!(rules.1["read"], json!({"doc":"doc.rules"}));
+            rules.answer(
+                &json!({"ok":{"revision":7,"value":{
+                    "review":{"rule":[{
+                        "when":{"risk":["unknown"]},"path":[{"stage":[{"id":"review"}]}]
+                    }]}
+                }}})
+                .to_string(),
+            );
+            let state = relay::Taken::next(bridge);
+            assert_eq!(state.1["read"], json!({"doc":"doc.state.task.demo.12"}));
+            state.answer(r#"{"error":"task state unavailable"}"#);
+            assert!(prepared::serve(bridge, prepared::accept).is_some());
+        },
+        |_| {},
+    );
+    refused_ready(
+        &f,
+        &result,
+        "Cannot check review size for Ready without task state",
+    );
+    assert!(find(&result, "evt.roles.ready").is_none());
+}
+
+#[test]
+fn a_release_pass_rechecks_the_current_review_limits() {
+    let f = Fixture::new();
+    let first = f.turn(&assign());
+    let build = &find(&first, "req.builder.run").unwrap()["body"]["id"];
+    let pass = f.ready_pass(&first["handoff"], build);
+    f.host_file("[roles]\n[seat-codex]\nmax_prompt_chars = 10\n");
+    let result = f.while_held_with(
+        &pass,
+        &prepared::ARGS,
+        |bridge| {
+            assert!(prepared::serve(bridge, prepared::accept).is_some());
+            let record = relay::Taken::next(bridge);
+            assert_eq!(
+                record.1["read"]["doc"],
+                format!("doc.builder.build.{}", build.as_str().unwrap())
+            );
+            record.answer(r#"{"ok":{"missing":true}}"#);
+            review_rules(bridge, "host-a");
+        },
+        |_| panic!("a model ran"),
+    );
+    assert!(find(&result, "evt.roles.ready").is_none(), "{result}");
+    refused_ready(&f, &result, "10 characters");
+    names(
+        &result,
+        "The review diff is",
+        &["10 characters", "Split the change"],
+    );
+    assert_eq!(f.run.runs().len(), 1);
 }
 
 #[test]

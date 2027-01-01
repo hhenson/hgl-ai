@@ -11,6 +11,15 @@ pub(super) struct Pending {
 }
 
 pub trait Admin: Send + Sync + 'static {
+    fn main_tip(
+        &self,
+        _repo: &str,
+        _unit: &str,
+        _head: &str,
+        _pair: (&str, &str),
+    ) -> Result<String> {
+        anyhow::bail!("main admission unavailable")
+    }
     fn life(&self, _key: &str) -> Result<Option<u64>> {
         Ok(None)
     }
@@ -23,6 +32,11 @@ pub trait Admin: Send + Sync + 'static {
 }
 
 impl Admin for Lane {
+    fn main_tip(&self, repo: &str, unit: &str, head: &str, pair: (&str, &str)) -> Result<String> {
+        let (tip, pairs) = self.fixed_main(repo, unit, head)?;
+        anyhow::ensure!(pairs.contains(&pair), "pair outside main matrix");
+        Ok(tip)
+    }
     fn life(&self, key: &str) -> Result<Option<u64>> {
         let list = self.listed()?;
         let rows = list.as_array().context("invalid tree list")?;

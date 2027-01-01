@@ -112,6 +112,14 @@ impl Command for Build {
                     Ok(settings::load_from(&ctx.host_file()?, "hub")?)
                 })
                 .await?;
+                if cmd == "run" && args.windows(2).any(|p| p == ["--purpose", "main"]) {
+                    ensure!(
+                        ctx.request.is_none() && hub.identity() == "operator",
+                        "main requires the operator"
+                    );
+                    let cfg: Settings = settings::load_from(&ctx.host_file()?, "builder")?;
+                    return fixed_main(hub.as_ref(), cfg, args).await;
+                }
                 return client(hub.as_ref(), cmd, args, ctx.request.clone()).await;
             }
             let path = ctx.host_file()?;
@@ -156,6 +164,7 @@ pub(crate) fn end(runtime: tokio::runtime::Runtime, left: &AtomicBool) {
 const HELP: &str = "\
 hgl-ai build COMMAND
 run --request FILE                     ask for a build
+run --purpose main --repo REPO --head SHA [--unit UNIT]
 run --purpose iterate --repo REPO --issue N --head SHA --unit UNIT --steps A,B
                                        TEST only the named build steps
 again BUILD                            ask again for a build that did not run
@@ -307,6 +316,8 @@ pub(crate) async fn serve(
                     let lock = standby::lock(path).await?;
                     tracing::info!("builder.lock is free: taking work");
                     unit.starting();
+                    // The outgoing owner may have published a newer baseline while we waited.
+                    restore_waits(h.as_ref(), &host, &waits).await?;
                     clear_handover(h.as_ref(), &key).await?;
                     lock
                 }
@@ -356,7 +367,7 @@ pub(crate) async fn serve(
         resources = Some(worker.follow_resources(h.clone()).await);
         let requests = serve_requests(&worker, h.as_ref(), &mut running, start);
         tokio::pin!(requests);
-        let starting = worker.start(h.clone());
+        let starting = worker.start_with_restored_waits(h.clone());
         tokio::pin!(starting);
         let mut requests_ended = None;
         let ownership = loop {
@@ -815,9 +826,11 @@ impl Filter {
                 "--purpose" => {
                     if !matches!(
                         value.as_str(),
-                        "iterate" | "ready" | "gate" | "custom" | "release" | "artifact"
+                        "iterate" | "ready" | "gate" | "custom" | "release" | "artifact" | "main"
                     ) {
-                        return Err(bad("iterate, ready, gate, custom, release or artifact"));
+                        return Err(bad(
+                            "iterate, ready, gate, custom, release, artifact or main",
+                        ));
                     }
                     once(&mut filter.purpose, flag, value.clone())?;
                 }
@@ -990,21 +1003,40 @@ impl SpeedFilter {
         }
         Ok(filter)
     }
-    fn apply(&self, rows: &mut Vec<Value>) {
-        rows.retain(|r| {
-            r["status"] == "pass"
-                && r["reused"].is_null()
-                && r["replaced"].is_null()
-                && r["without"].is_null()
-                && self.unit.as_deref().is_none_or(|unit| r["unit"] == unit)
-                && self.repo.as_deref().is_none_or(|repo| r["repo"] == repo)
-                && self.platform.is_none_or(|platform| platform.matches(r))
-        });
-        if let Some(limit) = self.limit {
-            // An ID starts with the time it was made.
-            rows.sort_by(|a, b| b["id"].as_str().cmp(&a["id"].as_str()));
-            rows.truncate(limit);
+    fn eligible(&self, r: &Value) -> bool {
+        r["status"] == "pass"
+            && r["reused"].is_null()
+            && r["replaced"].is_null()
+            && r["without"].is_null()
+            && self.unit.as_deref().is_none_or(|unit| r["unit"] == unit)
+            && self.repo.as_deref().is_none_or(|repo| r["repo"] == repo)
+            && self.platform.is_none_or(|platform| platform.matches(r))
+    }
+
+    async fn rows(&self, h: &dyn Hub) -> Result<Vec<Value>> {
+        let Some(limit) = self.limit else {
+            let mut rows = records(h).await?;
+            rows.retain(|r| self.eligible(r));
+            return Ok(rows);
+        };
+        // Build IDs begin with their timestamp. Keep reads in that order.
+        let mut keys = h.doc_keys(PREFIX).await?;
+        keys.sort_unstable();
+        let mut reads = stream::iter(keys.into_iter().rev())
+            .map(|key| async move { h.doc_get(&key).await })
+            .buffered(limit.min(LOOKUPS));
+        let mut rows = Vec::new();
+        while let Some(doc) = reads.next().await {
+            if let Some(doc) = doc?
+                && self.eligible(&doc.value)
+            {
+                rows.push(doc.value);
+                if rows.len() == limit {
+                    break;
+                }
+            }
         }
+        Ok(rows)
     }
 }
 /// Whether the result in `row` counts no more: its work, maybe another build's, is replaced.
@@ -1404,8 +1436,7 @@ pub(crate) async fn client(
         }
         "speed" => {
             let filter = SpeedFilter::parse(args)?;
-            let mut rows = records(h).await?;
-            filter.apply(&mut rows);
+            let rows = filter.rows(h).await?;
             let mut groups: BTreeMap<String, Vec<Summary>> = BTreeMap::new();
             for r in &rows {
                 let key = format!(
@@ -1761,3 +1792,65 @@ fn summarize(runs: &[&Summary]) -> Stats {
 
 #[cfg(test)]
 mod tests;
+
+async fn fixed_main(h: &dyn Hub, cfg: Settings, args: &[String]) -> Result<Done> {
+    let mut options = BTreeMap::new();
+    for pair in args.chunks(2) {
+        ensure!(
+            pair.len() == 2
+                && matches!(
+                    pair[0].as_str(),
+                    "--purpose" | "--repo" | "--head" | "--unit"
+                )
+                && options.insert(pair[0].as_str(), pair[1].as_str()).is_none(),
+            "invalid main option {}",
+            pair[0]
+        );
+    }
+    ensure!(
+        options.get("--purpose") == Some(&"main"),
+        "expected --purpose main"
+    );
+    let repo = *options.get("--repo").context("missing --repo")?;
+    let unit = options
+        .get("--unit")
+        .copied()
+        .unwrap_or(crate::unit::REPOSITORY);
+    let head = *options.get("--head").context("missing --head")?;
+    check_repo(repo)?;
+    crate::check_head(head)?;
+    let matrix = if unit == crate::unit::REPOSITORY || crate::unit::is_area(unit) {
+        cfg.main_pairs(repo, unit)?
+    } else {
+        let lane = Lane::for_shell(cfg).await?;
+        let input = (repo.to_owned(), unit.to_owned(), head.to_owned());
+        tokio::task::spawn_blocking(move || lane.fixed_main(&input.0, &input.1, &input.2))
+            .await??
+            .1
+    };
+    let batch = new_build_id();
+    let mut builds = Vec::new();
+    let mut errors = Vec::new();
+    for (platform, arch) in matrix {
+        let id = new_build_id();
+        let body = json!({"purpose":"main","batch":batch,"id":id,"repo":repo,"unit":unit,"head":head,"platform":platform,"arch":arch});
+        match ask(h, Draft::new("req.builder.run", body.clone()).v(4)).await {
+            Ok(Ok(reply))
+                if reply.state == State::Accepted
+                    && reply.value.as_ref().is_some_and(|v| v["id"] == id) => {}
+            Ok(Ok(reply)) => errors.push(format!(
+                "{id}: {}",
+                reply.reason.unwrap_or_else(|| "unexpected reply".into())
+            )),
+            Ok(Err(ask)) => errors.push(format!("{id}: no answer to {ask}")),
+            Err(e) => errors.push(format!("{id}: {e}")),
+        }
+        builds.push(body);
+    }
+    ensure!(
+        errors.is_empty(),
+        "main batch {batch} {builds:?}: {}",
+        errors.join(", ")
+    );
+    display(json!({"batch":batch,"builds":builds}))
+}

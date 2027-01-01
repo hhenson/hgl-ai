@@ -235,7 +235,10 @@ impl Lane {
             meta.base_sha = Some(head.into());
         }
         let fetched_main = self.git(&ws.src, &["rev-parse", "origin/main"])?;
-        let main = if let Some(base) = &ws.base_sha {
+        let main = if purpose == "main" {
+            ensure!(sha == head, "wrong main checkout");
+            head.to_owned()
+        } else if let Some(base) = &ws.base_sha {
             base.clone()
         } else if matches!(purpose, "artifact" | "release") {
             head.to_owned()
@@ -253,7 +256,7 @@ impl Lane {
         };
         let main = main.as_str();
         let proof = matches!(purpose, "gate" | "ready");
-        let judge = (repo == crate::unit::HOME)
+        let judge = (repo == crate::unit::HOME && purpose != "main")
             .then(|| self.judge(&ws, main, programs))
             .transpose()?;
         let train = if let Some(judge) = judge.as_ref().filter(|_| proof) {
@@ -335,6 +338,7 @@ impl Lane {
         if !matches!(purpose, "iterate" | "custom") {
             self.check_jobs(&recipe)?;
         }
+        let landed_resources = recipe == landed && reviewed.is_none();
         let recipe_rev = digest(&serde_json::to_vec(&recipe)?);
         meta.recipe_rev = Some(recipe_rev);
         if let Some(rev) = b["recipe_rev"].as_u64() {
@@ -357,6 +361,9 @@ impl Lane {
                 latest.is_ok_and(|active| active == recipe)
             });
         let platform = self.exec.platform();
+        let main_plan = (purpose == "main")
+            .then(|| self.fixed_plan(&ws.src, unit, &recipe, reviewed.as_ref()))
+            .transpose()?;
         let decisions: Vec<_> = recipe
             .left_out
             .iter()
@@ -398,7 +405,7 @@ impl Lane {
             )?);
             ensure!(
                 recipe.steps.iter().all(|s| !left_out.contains(&s.name)),
-                "compile step omitted"
+                compile::invalid("compile step omitted")
             );
         }
         let without = record["without"].as_str();
@@ -476,6 +483,9 @@ impl Lane {
             toolchains: BTreeMap::from([("toolchain".into(), self.cfg.toolchain.clone())]),
             ..Default::default()
         };
+        if purpose == "main" {
+            inputs["main_run"] = id.into();
+        }
         let work_key = Identity::of(b, &inputs, &recipe, &lane, without, &packed).key();
         if let Some(whole) = &whole {
             // A repository gate's producer must prove the comparison even when
@@ -614,6 +624,8 @@ impl Lane {
             ..planning
         };
         Ok(Prepared {
+            main_plan,
+            landed_resources,
             gate_plan,
             compile_archived,
             checked_base: main.to_owned(),
@@ -669,12 +681,22 @@ impl Lane {
 
     pub fn refresh_recipe(&self, repo: &str, unit: &str) -> Result<()> {
         ensure!(crate::recipe::name_ok(unit), "bad unit");
+        self.with_main(repo, |src, head| {
+            self.landed_recipe(src, repo, unit, head, true).map(drop)
+        })
+    }
+
+    pub(super) fn with_main<T>(
+        &self,
+        repo: &str,
+        read: impl FnOnce(&str, &str) -> Result<T>,
+    ) -> Result<T> {
         ensure!(hgl_ai_kit::hub::is_repo(repo), "invalid repository");
         // No build has this id. The marker keeps it until the checkout is free, also over
         // a restart.
         let id = crate::build::new_build_id();
         let (marker, _held) = self.hold_shell_marker(&id)?;
-        let build = (|| -> Result<()> {
+        let build = (|| -> Result<T> {
             let result = self.change_tree(
                 "make",
                 &format!("{}={repo}", self.cfg.host),
@@ -686,8 +708,7 @@ impl Lane {
             self.fetch_main(src, repo, &Cancel::default())?;
             let head = self.git(src, &["rev-parse", "origin/main"])?;
             crate::check_head(&head)?;
-            self.landed_recipe(src, repo, unit, &head, true)?;
-            Ok(())
+            read(src, &head)
         })();
         if self.free_owned(&id)? {
             fs::remove_file(marker)?;

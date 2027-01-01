@@ -13,10 +13,11 @@ use crate::{
     report::{self, BODY_BYTES, Body, Cmd},
     sender, service,
     settings::Live,
-    wake, way,
+    stall, wake, way,
 };
 
 const HEALTH_USAGE: &str = "usage: hgl-ai notifier health [--json]";
+const TASKS_USAGE: &str = "usage: hgl-ai notifier tasks ID, with the ID that the message names";
 const REPORT_REQUEST: &str = "report takes no --request";
 const SETTINGS_FIX: &str = "name a host file that this login can read, with a [notifier] table";
 const CREDENTIAL_FIX: &str =
@@ -194,9 +195,24 @@ impl command::Command for Notifier {
                         Ok(wake::show(hub.as_ref(), &query).await?)
                     });
             }
+            ["tasks", ..] if ctx.request.is_some() => {
+                return Err(command::Usage("tasks takes no --request".into()).into());
+            }
+            ["tasks", id] if stall::is_told_id(id) => {
+                return tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?
+                    .block_on(async {
+                        let hub = command::hub(ctx, || reader(ctx)).await?;
+                        let shown = stall::show_tasks(hub.as_ref(), id).await?;
+                        shown.with_context(|| format!("no message {id} is on record"))
+                    });
+            }
+            ["tasks", ..] => return Err(command::Usage(TASKS_USAGE.into()).into()),
             [] | ["serve"] => None,
             _ => {
-                let text = "usage: hgl-ai notifier serve | health | wakes [OPTIONS] | override\n\
+                let text = "usage: hgl-ai notifier serve | health | wakes [OPTIONS] | tasks ID | \
+                            override\n\
                             wakes options: [--open] [--day YYYYMMDD | --days N] [--event PREFIX] \
                             [--stage count|beside|instead]";
                 return Err(command::Usage(text.into()).into());
@@ -274,7 +290,9 @@ fn raw_usage_error(args: &[String]) -> Option<command::Usage> {
             }
             None
         }
-        ["wakes", ..] if has_request => Some(command::Usage("wakes takes no --request".into())),
+        [name @ ("wakes" | "tasks"), ..] if has_request => {
+            Some(command::Usage(format!("{name} takes no --request")))
+        }
         _ => None,
     }
 }
@@ -637,6 +655,24 @@ mod tests {
             let (code, out, err) = call(bad, "");
             assert_eq!((code, out.as_str()), (usage, ""), "{bad:?}");
             assert!(err.contains("usage: hgl-ai notifier wakes"), "{err}");
+        }
+    }
+
+    #[test]
+    fn tasks_takes_one_id_and_no_request() {
+        for (args, want) in [
+            (&["tasks"][..], TASKS_USAGE),
+            (&["tasks", "a.b"], TASKS_USAGE),
+            (&["tasks", "0123456789ABCDEF"], TASKS_USAGE),
+            (&["tasks", "0123456789abcdef", "more"], TASKS_USAGE),
+            (
+                &["tasks", "0123456789abcdef", "--request", "-"],
+                "tasks takes no --request",
+            ),
+        ] {
+            let (code, out, err) = call(args, "not json");
+            assert_eq!((code, out.as_str()), (command::EXIT_USAGE, ""), "{args:?}");
+            assert!(err.contains(want), "{err}");
         }
     }
 

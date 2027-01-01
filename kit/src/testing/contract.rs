@@ -153,7 +153,7 @@ where
         }
     };
     let name = unit.name.clone();
-    let ask = |player: &mut Player, what: &str, body: Value| player.ask(&name, what, body);
+    let ask = |player: &mut Player, what: &str, body: Value| player.ask_at(&name, what, body);
     // The kit's own: health, and a way out that names nothing.
     for (what, body, refused) in [
         ("health", json!({}), false),
@@ -164,8 +164,8 @@ where
         ),
     ] {
         match ask(&mut player, what, body) {
-            Ok(id) => {
-                if wait(&mut running, &answering, |s| s.answered.contains(&id))
+            Ok((id, place)) => {
+                if wait(&mut running, &answering, |s| finished(s, &id, &place))
                     .await
                     .is_none()
                 {
@@ -173,6 +173,10 @@ where
                 }
                 r.played.push(format!("req.{name}.{what}"));
                 let reply = reply_to(&player, &id);
+                if reply.is_none() {
+                    r.findings.push(format!("req.{name}.{what}: no answer"));
+                    continue;
+                }
                 if reply.as_ref().map(|r| r.state == State::Refused) != Some(refused) {
                     r.findings
                         .push(format!("req.{name}.{what}: the reply {reply:?}"));
@@ -439,11 +443,16 @@ async fn give_to_inboxes(
         } else if answered {
             break;
         } else {
-            let asked = player.ask(name, "health", json!({}));
-            let id = asked.expect("health is asked of any unit");
-            let answer = wait(running, answering, |s| s.answered.contains(&id));
+            let asked = player.ask_at(name, "health", json!({}));
+            let (id, place) = asked.expect("health is asked of any unit");
+            let answer = wait(running, answering, |s| finished(s, &id, &place));
             if answer.await.is_none() {
                 return given;
+            }
+            if reply_to(player, &id).is_none() {
+                r.findings.push(format!(
+                    "req.{name}.health: no answer while checking inboxes"
+                ));
             }
             answered = true;
         }
@@ -491,6 +500,10 @@ async fn wait(
         status = running.wait(done) => Some(status),
         () = answering.failed() => None,
     }
+}
+
+fn finished(status: &Status, id: &str, place: &Place) -> bool {
+    status.settled.contains(place) || status.deferred.iter().any(|request| request == id)
 }
 
 fn reply_to(player: &Player, id: &str) -> Option<Reply> {
@@ -1061,6 +1074,46 @@ mod tests {
     }
 
     struct Idle;
+
+    #[tokio::test]
+    async fn a_synthetic_request_cannot_wait_past_deferral_or_unread_settlement() {
+        struct Silent;
+        #[async_trait::async_trait]
+        impl Unit for Silent {
+            async fn answer_or_later(
+                &self,
+                _: &crate::Ctx,
+                msg: &crate::Message,
+                _: Reply,
+            ) -> crate::hub::Result<bool> {
+                if msg.env.kind.ends_with(".health") {
+                    Ok(false)
+                } else {
+                    Err(crate::hub::HubError::Invalid("no answer".into()))
+                }
+            }
+        }
+        let mut player = Player::new(&roots()).unwrap();
+        let mut running = Service::new("asker", "v1", player.connect("asker"))
+            .boot(chrono::DateTime::UNIX_EPOCH, None)
+            .start(Silent)
+            .await
+            .unwrap();
+        let (health, first) = player.ask_at("asker", "health", json!({})).unwrap();
+        let (skip, second) = player
+            .ask_at(
+                "asker",
+                "override",
+                json!({"way":"skip", "item":{"id":"absent"}, "reason":"test"}),
+            )
+            .unwrap();
+        let status = running
+            .wait(|s| s.deferred.contains(&health) && s.unread.contains(&second))
+            .await;
+        assert!(!finished(&status, "other", &first));
+        assert!(finished(&status, &health, &first));
+        assert!(finished(&status, &skip, &second));
+    }
 
     #[async_trait::async_trait]
     impl Unit for Idle {}

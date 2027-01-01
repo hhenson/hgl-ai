@@ -82,7 +82,8 @@ pub fn shared(s: &Summary, roots: &[&Path]) -> Summary {
     for f in &mut b.tests.failures {
         clean(&mut f.step);
         clean(&mut f.name);
-        f.message = crate::redact::shared_lines(&f.message, roots);
+        // A short root can grow when it becomes [path].
+        f.message = crate::reason::fit(crate::redact::shared_lines(&f.message, roots));
         source(&mut f.source);
     }
     for (mut code, count) in std::mem::take(&mut b.warnings).into_iter().take(SHOWN) {

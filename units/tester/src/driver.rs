@@ -3,7 +3,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::build::{BUILD_VERSION, BuildStatus, Platform, Summary, Tests};
+use crate::build::{
+    BUILD_VERSION, BuildStatus, NotRunCause, Platform, StepStatus, StepSummary, Summary, Tests,
+};
 use crate::config::{AfterFailure, DEFAULT_AFTER_FAILURE_MINUTES};
 use crate::exec::{Cancel, Executor, HostError, Workspace};
 use crate::recipe::{Recipe, Step, StepTrigger};
@@ -15,11 +17,13 @@ mod capacity;
 mod failed;
 pub(crate) mod figures;
 pub(crate) mod peaks;
+mod refused;
 mod resident;
 mod schedule;
 mod step;
 pub(crate) mod test_retry;
 pub(crate) mod times;
+pub(crate) use refused::{NoPlan, check_names};
 use step::StepContext;
 
 pub use crate::selection::Trigger;
@@ -275,7 +279,8 @@ pub(crate) fn plan<'a>(
     recipe: &'a Recipe,
     platform: Platform,
     opts: &Options,
-) -> Result<Plan<'a>, String> {
+) -> Result<Plan<'a>, NoPlan> {
+    check_names(recipe, platform, opts)?;
     let steps = recipe
         .plan(platform, opts.only.as_deref())
         .map_err(|e| e.to_string())?;
@@ -313,18 +318,7 @@ pub(crate) fn plan<'a>(
     };
     let named = opts.only.is_some();
     // Whoever names a step is shown what became of it, so the plan keeps one
-    // that its trigger leaves out. A processor is refused, as a platform is.
-    if let Some(step) = steps
-        .iter()
-        .find(|s| named && !s.on_arch(Some(std::env::consts::ARCH)))
-    {
-        let why = format!(
-            "step {:?} does not run on {}",
-            step.name,
-            std::env::consts::ARCH
-        );
-        return Err(why);
-    }
+    // that its trigger leaves out.
     let planned: Vec<_> = steps
         .into_iter()
         .filter(|step| {
@@ -364,18 +358,42 @@ pub(crate) fn plan<'a>(
         .collect();
     // A build's plan can leave out every step, and its run passes.
     let none = match by_plan {
-        Some(_) => planned.is_empty(),
+        Some(_) => false,
         None => planned
             .iter()
             .all(|(_, plan)| plan.trigger_skip.is_some() && plan.left_for.is_none()),
     };
-    if none || opts.only.as_ref().is_some_and(|o| o.len() != planned.len()) {
-        return Err("no matching test plan for this platform".into());
+    if none {
+        return Err("no matching test plan for this platform".to_owned().into());
     }
     Ok(Plan {
         rows: planned,
         absent,
     })
+}
+
+pub(crate) fn skipped_step(
+    index: usize,
+    name: &str,
+    plan: selection::StepPlan,
+    opts: &Options,
+) -> StepSummary {
+    let mut step = StepSummary::new(name, StepStatus::Skipped);
+    step.index = u32::try_from(index + 1).ok();
+    step.selection = plan.selection;
+    step.trigger_skip = plan.trigger_skip;
+    step.left_for = plan.left_for;
+    if plan.omitted {
+        step.reason = Some(
+            if opts.without.as_deref() == Some(name) {
+                "left out by the override (without)"
+            } else {
+                "left out by the landed recipe"
+            }
+            .into(),
+        );
+    }
+    step
 }
 
 pub fn drive(
@@ -440,9 +458,23 @@ fn drive_at_width<const WIDTH: usize>(
         absent,
     } = match plan(recipe, exec.platform(), opts) {
         Ok(plan) => plan,
-        Err(why) => return failed(s, why),
+        Err(refused) => {
+            s.not_run_cause = refused.invalid.then_some(NotRunCause::InvalidRequest);
+            return failed(s, refused.why);
+        }
     };
     s.total_steps = Some(planned.len() as u32);
+    if planned.is_empty() {
+        s.status = BuildStatus::Pass;
+        if cancel.is_cancelled() {
+            s = cancelled(s, "ended");
+        }
+        s.ended_at = Some(utc_now_stamp());
+        return Driven {
+            summary: s,
+            unreachable: false,
+        };
+    }
     let indices: Vec<_> = planned
         .iter()
         .enumerate()

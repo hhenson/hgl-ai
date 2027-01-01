@@ -14,6 +14,8 @@ use std::{
     time::Duration,
 };
 
+pub(crate) mod live;
+
 const KEPT: &str = "settings.json";
 const LOCK: &str = "settings.lock";
 
@@ -116,7 +118,21 @@ pub const HELP_ANSWER: Wait = Wait {
     least: 1,
     most: 60,
 };
-const ALL: [&Wait; 12] = [
+/// A preparation helper can itself wait on the forge.
+pub const PREPARE_ANSWER: Wait = Wait {
+    name: "prepare_answer",
+    least: 1,
+    ..FORGE_ANSWER
+};
+pub const STATE_SWEEP: Wait = Wait {
+    name: "state_sweep",
+    default: 86400,
+    least: 60,
+    most: 604800,
+};
+const ALL: [&Wait; 14] = [
+    &PREPARE_ANSWER,
+    &STATE_SWEEP,
     &RUN_GRACE,
     &RUN_KILL_WAIT,
     &FORGE_ANSWER,
@@ -313,6 +329,12 @@ pub struct Limits {
 
 impl Limits {
     pub fn read(env: &Env) -> Self {
+        let mut limits = Self::read_host(env);
+        live::apply(&mut limits);
+        limits
+    }
+
+    fn read_host(env: &Env) -> Self {
         let kept = crate::turn::state_dir(env)
             .map_err(io::Error::other)
             .and_then(Kept::open)

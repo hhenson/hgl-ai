@@ -1,0 +1,17 @@
+{
+  "env": {
+    "id": "rs-lander-invalid-repo",
+    "kind": "req.rules.set",
+    "v": 1,
+    "time": "20261231T170000Z",
+    "sender": "operator",
+    "until": "20261231T170500Z",
+    "reply": "_INBOX.operator.rs-lander-invalid-repo"
+  },
+  "body": {
+    "key": "lander.group_proof.demo=other",
+    "value": "full",
+    "reason": "adjust the landing gate",
+    "by": "operator"
+  }
+}

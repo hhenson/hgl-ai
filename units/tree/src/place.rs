@@ -374,8 +374,11 @@ impl Place {
     pub fn remember_head(&self, trees: &Trees) {
         if let Some(task) = &self.task
             && self.suffix != Some("gate")
-            && self.record_pushed_head(trees, task).is_err()
+            && let Err(error) = self.record_pushed_head(trees, task)
         {
+            if let TreeError::BranchBlocked(reason) = &error {
+                tracing::warn!(key = %self.key, reason = %crate::refresh_label(reason), "free without a pushed head proof");
+            }
             let _ = std::fs::remove_file(self.dir.join(PUSHED_HEAD));
         }
     }

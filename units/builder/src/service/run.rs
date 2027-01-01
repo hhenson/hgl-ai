@@ -280,7 +280,12 @@ impl Worker {
         let history = self.history(h).await?;
         let rows = values(&history);
         let here = self.package(&rows, &d.value, &missing.unit, &missing.version);
-        if here.is_none() && self.replaced_among(h, &d.value, &rows).await?.is_none() {
+        if here.is_none()
+            && self
+                .replaced_among(h, &d.value, rows.iter().copied())
+                .await?
+                .is_none()
+        {
             self.save_openings(h, d).await;
             return Ok(error);
         }
@@ -313,7 +318,11 @@ impl Worker {
             }
             replaced = true;
         }
-        Ok(replaced && self.replaced_among(h, r, &rows).await?.is_some())
+        Ok(replaced
+            && self
+                .replaced_among(h, r, rows.iter().copied())
+                .await?
+                .is_some())
     }
 
     /// Free the checkout of the build `d` and queue it again as `waiting`, its record from
@@ -405,6 +414,7 @@ impl Worker {
         let Some((mut d, end_asked)) = self.take_queued(h.as_ref(), id, cancel).await? else {
             return Ok(());
         };
+        fixed::check_record(&d.value)?;
         // Its submission stopped before it could look.
         if !ids::keeps(h.as_ref(), &d.value).await? {
             return ids::withdraw(h.as_ref(), &d.value).await;
@@ -596,6 +606,9 @@ impl Worker {
         }
         if let Some(plan) = &job.gate_plan {
             r["gate_plan"] = plan.clone();
+        }
+        if let Some(plan) = &job.main_plan {
+            r["main_plan"] = plan.clone();
         }
         r["planned"] = json!(job.recipe.steps.iter().map(|s| &s.name).collect::<Vec<_>>());
         let name = job.identity.key();

@@ -183,6 +183,10 @@ pub struct Recipe {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Resource {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock: Option<String>,
     pub paths: Vec<String>,
     pub run: Run,
     pub platforms: Vec<Platform>,
@@ -190,7 +194,7 @@ pub struct Resource {
     pub output: String,
 }
 
-fn resource_name(name: &str) -> bool {
+pub(crate) fn resource_name(name: &str) -> bool {
     source_name_ok(name) && !name.contains('-')
 }
 
@@ -574,6 +578,7 @@ pub enum Need {
     Source(String),
     /// `git:NAME`: a pinned `[[git]]` dependency.
     Git(String),
+    Resource(String, String),
 }
 
 impl Need {
@@ -584,6 +589,12 @@ impl Need {
                     .all(|c| c.is_ascii_alphanumeric() || "_.+-".contains(c))
         };
         let (kind, name) = s.split_once(':').unwrap_or(("step", s));
+        if kind == "resource" {
+            let (name, mode) = name.split_once('/').unwrap_or((name, "plain"));
+            if resource_name(name) && name_ok(mode) {
+                return Ok(Need::Resource(name.into(), mode.into()));
+            }
+        }
         if !ok(name) {
             return Err(RecipeError::Invalid(format!("need {s:?}")));
         }
@@ -594,7 +605,7 @@ impl Need {
             "source" => Ok(Need::Source(name.into())),
             "git" => Ok(Need::Git(name.into())),
             _ => Err(RecipeError::Invalid(format!(
-                "need {s:?}: use sdk:, tool:, step:, source: or git:"
+                "need {s:?}: use sdk:, tool:, step:, source:, resource: or git:"
             ))),
         }
     }
@@ -607,6 +618,7 @@ impl std::fmt::Display for Need {
             Need::Tool(n) => write!(f, "tool:{n}"),
             Need::Step(n) => write!(f, "step:{n}"),
             Need::Source(n) => write!(f, "source:{n}"),
+            Need::Resource(n, m) => write!(f, "resource:{n}/{m}"),
             Need::Git(n) => write!(f, "git:{n}"),
         }
     }
@@ -767,6 +779,11 @@ impl Recipe {
     /// in the builder's joint plan and stay intact in the packed file.
     #[cfg(unix)]
     pub(crate) fn test_plan(text: &str) -> Result<Self, RecipeError> {
+        Self::test_steps(text, false)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn test_steps(text: &str, allow_empty: bool) -> Result<Self, RecipeError> {
         let mut plan = Self::without_compile(text)?;
         for step in &mut plan.steps {
             let mut names = BTreeSet::new();
@@ -784,11 +801,15 @@ impl Recipe {
             }
             step.needs.retain(|n| !n.starts_with("resource:"));
         }
-        plan.validate()?;
+        plan.validate_steps(allow_empty)?;
         Ok(plan)
     }
 
     pub fn validate(&self) -> Result<(), RecipeError> {
+        self.validate_steps(false)
+    }
+
+    fn validate_steps(&self, allow_empty: bool) -> Result<(), RecipeError> {
         let bad = |m: String| Err(RecipeError::Invalid(m));
         if self.unit.as_deref().is_some_and(|s| !unit_ok(s)) {
             return bad("invalid unit".into());
@@ -798,7 +819,15 @@ impl Recipe {
             if !resource_name(&r.name)
                 || !name_ok(&r.mode)
                 || !pairs.insert((&r.name, &r.mode))
-                || r.paths.is_empty()
+                || (r.paths.is_empty() && r.git.is_none())
+                || r.git
+                    .as_ref()
+                    .is_some_and(|name| !self.git_dependencies.iter().any(|d| &d.name == name))
+                || r.lock.as_ref().is_some_and(|path| {
+                    r.git.is_none()
+                        || !generated_path_ok(path)
+                        || path.rsplit('/').next() != Some("Cargo.lock")
+                })
                 || !r.paths.iter().all(|p| path_pattern_ok(p))
                 || r.platforms.is_empty()
                 || r.output.contains(['\\', ':', '\0'])
@@ -851,7 +880,7 @@ impl Recipe {
         {
             return bad(format!("repo {:?}", self.repo));
         }
-        if self.steps.is_empty() {
+        if !allow_empty && self.steps.is_empty() {
             return bad("no steps".into());
         }
         if self
@@ -1052,6 +1081,7 @@ impl Recipe {
             {
                 return Err(at(&format!("time {t:?}: use 90s, 40m, 2h")));
             }
+            let mut resources = BTreeSet::new();
             for n in &s.needs {
                 match Need::parse(n)? {
                     Need::Step(dep) if !seen.contains(&dep) => {
@@ -1059,6 +1089,11 @@ impl Recipe {
                     }
                     Need::Source(src) if !self.sources.iter().any(|x| x.name == src) => {
                         return Err(at(&format!("needs source {src}, which is not declared")));
+                    }
+                    Need::Resource(name, mode) => {
+                        if !pairs.contains(&(&name, &mode)) || !resources.insert(name.clone()) {
+                            return Err(at(&format!("unknown or repeated resource {name}/{mode}")));
+                        }
                     }
                     Need::Git(git) if !self.git_dependencies.iter().any(|x| x.name == git) => {
                         return Err(at(&format!(

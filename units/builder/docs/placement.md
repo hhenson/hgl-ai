@@ -231,3 +231,22 @@ in its health. Each host waits for all platforms
 before removing its own task place. Completion wakes pending cleanups. A
 pending join also retries after 30 seconds if a wake fails or tree
 removal is busy.
+
+### One fixed main
+
+An operator runs `hgl-ai build run --purpose main --repo REPO --head SHA`.
+The default unit is `repository`.
+Add `--unit UNIT` to select one unit.
+The result lists the batch and the build ID of each platform.
+A refusal on one platform leaves the accepted IDs on the hub.
+
+Set `builder.main_platforms.<repo>.platforms` in the operator's and builders' host settings to the landing matrix.
+An entry under `builder.main_platforms.<repo>.units.<unit>` overrides it for `repository`, `kit` or `contracts`.
+For example, an array can contain `linux-x86_64` and `macos-arm64`.
+For a unit under `units/`, run the command where the builder can read the tree.
+Its matrix comes from that commit's `unit.toml`.
+
+Each builder verifies ancestry against freshly fetched main before acceptance.
+The build uses the requested commit's recipes and runs behind foreground work.
+A passing record reserves one tester run and lists its plan under `handoff`.
+Acceptance and build success alone give no test verdict.

@@ -9,77 +9,68 @@ pub(super) enum Stop {
     Leave(oneshot::Sender<()>),
     /// The request service has ended: the loop may end too.
     Alone,
-    /// The second signal: the turns that still run are cut short, as by a crash.
-    Cut,
 }
 
 /// The seat loop from the first signal on.
 pub(super) struct Leaving {
-    pub bridge: Bridge,
     pub mailbox: kit::Revisions,
     pub stops: mpsc::Receiver<Stop>,
-    /// When the leases that are left are refreshed next, and when they are overdue.
+    /// When the leases that are left are refreshed next.
     pub beat: Time,
-    pub expiry: Time,
 }
 
 impl Leaving {
-    pub async fn run(mut self) -> Result<()> {
-        let ended = self.attend().await;
-        // What is cut short has ended before the lock of its seat goes.
-        self.bridge.cut_short().await;
-        ended
-    }
-
-    async fn attend(&mut self) -> Result<()> {
+    pub async fn run(mut self, bridge: &mut Bridge) -> Result<()> {
         let Self {
-            bridge,
             mailbox,
             stops,
             beat,
-            expiry,
-        } = self;
+        } = &mut self;
         let clock = bridge.bus.hub.clock();
         let bus = bridge.bus.waiting();
         let link = bridge.bus.link.clone().context("no link to the hub")?;
         link.serves();
         let mut alone = false;
+        let mut after_beat = false;
         while !alone || bridge.has_work() {
             link.runs(bridge.runs_turn());
-            let by = *expiry;
+            let progress = outage::Step::new(&link);
+            let give_turn = std::mem::take(&mut after_beat);
             let step = async {
                 tokio::select! {
                     biased;
                     Some(stop) = stops.recv() => match stop {
                         Stop::Alone => alone = true,
-                        Stop::Cut => {
-                            bridge.give_back().await;
-                            bridge.cut_short().await;
-                        }
                         Stop::Leave(done) => {
                             let _ = done.send(());
                         }
                     },
-                    () = clock.until(*beat) => {
-                        *beat = clock.now() + chrono::Duration::seconds(30);
-                        *expiry = *beat + chrono::Duration::seconds(60);
+                    () = tuning::wait_beat(&*clock,*beat,give_turn) => {
+                        after_beat = true;
+                        progress.at("refreshing remaining seats");
                         bridge.beat_leaving(&bus).await?;
+                        *beat = clock.now() + tuning::beat();
                     }
                     Some(completed) = bridge.turns.join_next() => {
+                        progress.at("finishing a turn");
                         bridge.turn_over(&bus, completed?).await?;
                     }
                     Some(done) = bridge.chores.join_next() => {
                         let (name, done) = done?;
+                        progress.at("finishing a chore");
                         bridge.finish_chore(&name, done).await;
                     }
                     next = mailbox.next() => {
+                        progress.at("handling forwarded mail");
                         bridge.forwarded(next.context("mailbox closed")??).await?;
                     }
                     (name, step) = bound::next(&mut bridge.bound) => {
+                        progress.at("handling a worker");
                         bridge.step_bound(&name, step).await;
                     }
                     // Its inbox is closed: only a replay ends here.
                     (name, done) = next_delivery(&mut bridge.seats) => {
+                        progress.at("finishing a replay");
                         if let Err(error) = done
                             && let Some(seat) = bridge.seats.get_mut(&name)
                         {
@@ -87,14 +78,11 @@ impl Leaving {
                         }
                     }
                 }
+                progress.at("releasing idle seats");
                 bridge.release_idle().await;
                 Ok::<_, anyhow::Error>(())
             };
-            tokio::select! {
-                biased;
-                () = clock.until(by) => return Err(link.overdue().into()),
-                done = step => done?,
-            }
+            progress.run(&link, step).await?;
         }
         Ok(())
     }
@@ -149,12 +137,21 @@ impl Bridge {
                 // Before its lock goes, which it has until it is dropped.
                 seat.replays.shutdown().await;
                 return_notes(seat.give_up(), after).await;
+                bound::retire_reader(
+                    &self.bus,
+                    &seat.cfg.name,
+                    format!("control-{}", seat.cfg.name),
+                    true,
+                    seat._lock.clone(),
+                )
+                .await;
             }
         }
         let idle = self.bound.iter().filter(|(_, bound)| !bound.stays());
         for name in idle.map(|(name, _)| name.clone()).collect::<Vec<_>>() {
             if let Some(mut bound) = self.bound.remove(&name) {
                 return_notes(bound.release().await, after).await;
+                bound.retire_reader(&self.bus, true).await;
             }
         }
     }
@@ -162,7 +159,9 @@ impl Bridge {
     /// Refresh the seats that are left, and state that their turns still run.
     async fn beat_leaving(&mut self, bus: &Bus) -> Result<()> {
         self.beat_seats(bus).await?;
-        self.beat_bound().await;
+        let next = bus.hub.clock().now() + tuning::beat();
+        self.beat_bound(self.worker_deadline(next, bound::Leases::cutoff(next)))
+            .await;
         let busy = |seat: &&mut SeatRt| seat.running.is_some() && seat.held.is_none();
         for seat in self.seats.values_mut().filter(busy) {
             if let Err(error) = seat.beat(bus, &self.state).await {
@@ -174,7 +173,7 @@ impl Bridge {
     }
 
     /// End what still runs, and only then let its seats go. The next bridge recovers them.
-    async fn cut_short(&mut self) {
+    pub(super) async fn cut_short(&mut self) {
         self.turns.shutdown().await;
         self.chores.shutdown().await;
         self.seats.clear();
@@ -204,6 +203,34 @@ pub(super) async fn return_notes(held: Vec<Delivery>, after: std::time::Duration
         if let Err(error) = d.nak(after).await {
             tracing::warn!("a held note comes again later: {error}");
             return;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kit::Clock;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ready_completion_gets_a_turn_after_an_overrun() {
+        let clock = kit::ScriptedClock::at_epoch();
+        let beat = clock.now() + tuning::beat();
+        clock.advance(chrono::Duration::seconds(32));
+        let mut turns = tokio::task::JoinSet::new();
+        let (sent, ready) = oneshot::channel();
+        turns.spawn(async move { sent.send(()).unwrap() });
+        ready.await.unwrap();
+        tokio::select! {
+            biased;
+            ()=tuning::wait_beat(&clock,beat,true)=>panic!("overdue beat displaced a completed turn"),
+            result=turns.join_next()=>result.unwrap().unwrap(),
+        }
+        // A continuing supply of work cannot displace the next renewal.
+        tokio::select! {
+            biased;
+            ()=tuning::wait_beat(&clock,beat,false)=>{},
+            ()=std::future::ready(())=>panic!("missed the next renewal"),
         }
     }
 }

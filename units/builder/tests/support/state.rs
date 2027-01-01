@@ -170,6 +170,13 @@ impl Played {
     }
 }
 impl Admin for Played {
+    fn main_tip(&self, repo: &str, unit: &str, head: &str, pair: (&str, &str)) -> Result<String> {
+        ensure!(
+            repo == "demo" && unit == "cli" && matches!(pair, ("linux", "aarch64" | "x86_64")),
+            "unknown main"
+        );
+        Ok(head.to_owned())
+    }
     fn remove_place(&self, place: &str, _: &str, _: Option<u64>) -> Result<Value> {
         let mut idle = self.0.lock().unwrap();
         ensure!(idle.remove(place), "unknown place");
@@ -186,4 +193,12 @@ impl Admin for Played {
         );
         Ok(())
     }
+}
+
+pub async fn fixed(hub: &dyn Hub, root: &Path) -> Worker {
+    let cfg=serde_json::from_value(json!({"host":"host-a","root":root,"tree":"unused","checks":"unused","toolchain":"fixture"})).unwrap();
+    hub.doc_create("doc.builder.control.host-a", json!({"state":"draining"}))
+        .await
+        .unwrap();
+    Worker::new(Lane::for_shell(cfg).await.unwrap()).with_admin(Arc::new(Played::new()))
 }

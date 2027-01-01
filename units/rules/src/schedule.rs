@@ -230,7 +230,7 @@ pub struct ScheduleSpec {
 }
 
 impl ScheduleSpec {
-    pub fn check(&self) -> Result<(), String> {
+    fn check_with_min_period(&self, min_period: Secs) -> Result<(), String> {
         if self.not_after <= 0 {
             return Err("not_after must be positive".into());
         }
@@ -239,8 +239,8 @@ impl ScheduleSpec {
         }
         match &self.schedule {
             Schedule::Every { period, .. } => {
-                if *period < MIN_PERIOD {
-                    return Err(format!("period must be at least {MIN_PERIOD}s"));
+                if *period < min_period {
+                    return Err(format!("period must be at least {min_period}s"));
                 }
             }
             Schedule::After { .. } => {
@@ -268,8 +268,8 @@ pub struct ScheduleDef {
 }
 
 impl ScheduleDef {
-    pub fn check(&self) -> Result<(), String> {
-        self.spec.check()?;
+    pub fn check_with_min_period(&self, min_period: Secs) -> Result<(), String> {
+        self.spec.check_with_min_period(min_period)?;
         if self.by.is_empty() || self.by.len() > 64 {
             return Err("schedule author must be 1 to 64 bytes".into());
         }

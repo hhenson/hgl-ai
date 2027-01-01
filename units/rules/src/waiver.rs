@@ -1,5 +1,5 @@
 //! Task waiver decisions and expiry for the rules writer.
-use crate::{ATTEMPTS, edit, redact::single_line, schema, store, validate::map};
+use crate::{edit, operating, redact::single_line, schema, store, validate::map};
 use anyhow::{Context, Result, bail, ensure};
 use chrono::Duration;
 use hgl_ai_kit::{
@@ -10,7 +10,8 @@ use hgl_ai_kit::{
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
-// Add a proof once every service enforcing it reads task waivers.
+// Before enabling the first proof, define retention for push receipts and
+// bindings. Only enable a proof once every service enforcing it reads waivers.
 pub(crate) const READABLE_PROOFS: &[&str] = &[];
 
 fn end(waiver: &Value) -> Option<Time> {
@@ -312,7 +313,7 @@ async fn remember_push(
 ) -> Result<Option<Value>> {
     let key = receipt_key(token, pr, push);
     let previous = visits.iter().find(|visit| visit["push"] == push);
-    for _ in 0..ATTEMPTS {
+    for _ in 0..operating::attempts(h).await? {
         let old = h.doc_get(&key).await?;
         let original = old.as_ref().map(|doc| &doc.value).or(previous);
         if original.is_none()
@@ -370,7 +371,7 @@ pub async fn record_head(h: &dyn Hub, event: &Message) -> Result<()> {
         return remember_binding(h, &token, pr, &incoming).await;
     };
     let key = push_key(&token, pr);
-    for _ in 0..ATTEMPTS {
+    for _ in 0..operating::attempts(h).await? {
         let old = h.doc_get(&key).await?;
         // Read both older formats during upgrade.
         let prior = old.as_ref().map(|doc| &doc.value);

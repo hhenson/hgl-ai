@@ -63,6 +63,60 @@ use serde_json::{Value, json};
 pub fn check(m: &Message) -> Result<()> {
     let b = &m.body;
     let env = &m.env;
+    if env.v == 4 || b["purpose"] == "main" {
+        ensure!(
+            env.v == 4
+                && b["purpose"] == "main"
+                && env.sender == "operator"
+                && env.reply.is_some()
+                && env.until.is_some(),
+            "main requires an operator v4 request"
+        );
+        let wire = m.to_json();
+        ensure!(
+            ["seat", "seat_parts", "role"]
+                .iter()
+                .all(|k| wire["env"].get(k).is_none()),
+            "main has no seat"
+        );
+        if let Some(a) = &env.about {
+            ensure!(
+                a.issue.is_none()
+                    && a.pr.is_none()
+                    && a.repo.as_ref().is_none_or(|s| b["repo"] == *s)
+                    && a.head.as_ref().is_none_or(|s| b["head"] == *s),
+                "wrong main scope"
+            );
+        }
+        ensure!(
+            [
+                "cold",
+                "keep_going",
+                "recipe_rev",
+                "requester",
+                "notify",
+                "test",
+                "steps",
+                "host",
+                "tree",
+                "full",
+                "measurement",
+                "worktree_trigger",
+                "compile_only",
+                "issue",
+                "pr",
+                "base",
+                "for",
+                "without",
+                "life",
+                "ready_alternatives"
+            ]
+            .iter()
+            .all(|k| b.get(k).is_none()),
+            "main takes no task or build options"
+        );
+        return Ok(());
+    }
     if let Some(options) = b.get("compile_only") {
         ensure!(
             env.v == 3
@@ -252,7 +306,7 @@ pub fn trigger(body: &Value) -> crate::build::Trigger {
         trigger
     } else if body["purpose"] == "release" {
         Trigger::ReleaseTag
-    } else if body["purpose"] == "artifact" {
+    } else if body["purpose"] == "artifact" || body["purpose"] == "main" {
         Trigger::Full
     } else {
         Trigger::PullRequest {
@@ -269,6 +323,7 @@ pub fn handoff(body: &Value) -> Option<Value> {
         return None;
     }
     match body["purpose"].as_str()? {
+        "main" => None,
         "iterate" | "custom" => body.get("test").cloned(),
         _ => Some(json!({"release":true})),
     }
@@ -281,6 +336,9 @@ pub(crate) fn same_ask(a: &Value, b: &Value) -> bool {
         return true;
     }
     let (a, b) = (&a["request"], &b["request"]);
+    if a["body"]["purpose"] == "main" || b["body"]["purpose"] == "main" {
+        return false;
+    }
     a.is_object()
         && b.is_object()
         && ["kind", "v", "sender", "role", "seat", "seat_parts", "about"]

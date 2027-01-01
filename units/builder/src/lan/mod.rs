@@ -196,7 +196,7 @@ type Key = (String, Service);
 
 /// Resolves and caches paths. One per process; cheap to share by reference.
 pub struct Resolver<P> {
-    probe: P,
+    pub(crate) probe: P,
     lan: Lan,
     cache: Mutex<HashMap<Key, (Instant, Resolution)>>,
 }

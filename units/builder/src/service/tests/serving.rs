@@ -2,6 +2,7 @@
 mod gates;
 mod merged;
 mod newer;
+mod recovery;
 mod rolls;
 use super::{
     faulty::{Fault, Faulty},
@@ -498,7 +499,7 @@ async fn a_follower_shows_the_second_preparation_after_a_failed_leader() {
         .value;
     assert_eq!(
         waiting["reason"],
-        format!("waits for the checkout of {FIRST}")
+        format!("waits for the checkout of {FIRST} (queue order: ready)")
     );
     assert_eq!(waiting["queue_position"], 1);
     let go = site
@@ -869,7 +870,8 @@ async fn a_record_follows_its_build_from_the_queue_to_the_end() {
         let row = rows.next().await.unwrap().unwrap().value;
         if row["status"] == "queued" && !row["queue_position"].is_null() {
             assert_eq!(row["queue_position"], 1);
-            let why = "waits for its turn on host-a, which runs one build at a time";
+            let why =
+                "waits for its turn on host-a, which runs one build at a time (queue order: ready)";
             assert_eq!(row["reason"], why);
             drop(slot.take().expect("one place in the queue"));
         }
@@ -981,20 +983,168 @@ async fn a_build_outlives_a_step_that_its_record_does_not_take() {
 #[tokio::test(start_paused = true)]
 async fn a_build_outlives_the_progress_that_the_hub_does_not_take() {
     let progress = "evt.builder.progress";
-    for all in [false, true] {
-        let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
-        if all {
-            (0..64).for_each(|_| site.memory.cut(progress, 0));
+    let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    site.memory.cut(progress, 0);
+    site.submit(FIRST).await;
+    let row = site.ended(FIRST).await;
+    assert_eq!(row["status"], "pass", "{row}");
+    site.worker.drained().await;
+    let events: Vec<_> = site
+        .memory
+        .stored()
+        .into_iter()
+        .filter(|m| m.subject == progress)
+        .map(|m| m.decode().unwrap())
+        .filter(|m| m.body["fields"][0]["value"] == m.body["fields"][0]["total"])
+        .collect();
+    let steps = row["steps"].as_array().unwrap().len();
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        events[0].body["fields"][0],
+        json!({"name":"steps","value":steps,"total":steps})
+    );
+}
+
+async fn save_result_with_final_progress(site: &Site) -> Value {
+    let mut row = record(FIRST, "pass");
+    row["notify"] = "seat-a".into();
+    row["purpose"] = "iterate".into();
+    row["final_progress"] = json!({
+        "work":{"kind":"build","id":FIRST},
+        "platform":"linux-x86_64",
+        "fields":[{"name":"steps","value":1,"total":1}]
+    });
+    site.h.doc_create(&key(FIRST), row.clone()).await.unwrap();
+    row
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_final_progress_leaves_the_result_and_note_deliverable() {
+    let site = Site::new("").await;
+    let row = save_result_with_final_progress(&site).await;
+    let held = site.memory.gate("publish:evt.builder.progress");
+    publish(site.h.as_ref(), &row, &site.worker.lane)
+        .now_or_never()
+        .expect("result delivery waited for progress")
+        .unwrap();
+    assert!(held.reached().now_or_never().is_some());
+    let ended = site.saved(FIRST).await;
+    assert_eq!(ended["published"], true);
+    assert_eq!(ended["final_progress"], row["final_progress"]);
+    let stored = site.memory.stored();
+    let subjects: Vec<_> = stored.iter().map(|m| m.subject.as_str()).collect();
+    assert_eq!(subjects, [BUILT, "note.seat-a"]);
+
+    held.open();
+    site.worker
+        .retry_published_progress(site.h.as_ref(), &mut String::new())
+        .await
+        .unwrap();
+    let events = site.memory.stored();
+    assert_eq!(events.len(), 3);
+    let progress = events[2].decode().unwrap();
+    assert_eq!(progress.env.id, format!("progress-final-{FIRST}"));
+    assert_eq!(progress.body, row["final_progress"]);
+    assert!(site.saved(FIRST).await.get("final_progress").is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_progress_rejection_leaves_the_result_and_note_deliverable() {
+    let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    let h = Faulty::picked(&site.h, |call, name, _| {
+        if call == "publish" && name == "evt.builder.progress" {
+            Fault::Invalid
         } else {
-            site.memory.cut(progress, 1);
+            Fault::No
         }
-        site.submit(FIRST).await;
-        let row = site.ended(FIRST).await;
-        assert_eq!(row["status"], "pass", "{row}");
-        site.worker.drained().await;
-        let sent = site.memory.stored();
-        assert_eq!(sent.iter().any(|s| s.subject == progress), !all);
+    });
+    let row = save_result_with_final_progress(&site).await;
+    site.worker.reconcile_runs(h).await.unwrap();
+
+    let ended = site.saved(FIRST).await;
+    assert_eq!(ended["status"], "pass");
+    assert_eq!(ended["published"], true);
+    assert!(ended["final_progress"].is_object());
+    let stored = site.memory.stored();
+    let subjects: Vec<_> = stored.iter().map(|m| m.subject.as_str()).collect();
+    assert!(subjects.contains(&BUILT));
+    assert!(subjects.contains(&"note.seat-a"));
+    assert!(!subjects.contains(&"evt.builder.progress"));
+
+    // Startup can reconcile the published row even if clearing its marker would fail.
+    let marker = key(FIRST);
+    let fail_clear = Faulty::picked(&site.h, move |call, name, value| {
+        if call == "put" && name == marker && value.get("final_progress").is_none() {
+            Fault::Away
+        } else {
+            Fault::No
+        }
+    });
+    site.worker
+        .reconcile_runs(fail_clear.clone())
+        .await
+        .unwrap();
+    let mut after = String::new();
+    site.worker
+        .retry_published_progress(fail_clear.as_ref(), &mut after)
+        .await
+        .unwrap();
+    assert!(site.saved(FIRST).await.get("final_progress").is_some());
+    for _ in 0..2 {
+        site.worker
+            .retry_published_progress(site.h.as_ref(), &mut after)
+            .await
+            .unwrap();
     }
+    let events: Vec<_> = site
+        .memory
+        .stored()
+        .into_iter()
+        .map(|m| m.decode().unwrap())
+        .filter(|m| m.env.id == format!("progress-final-{FIRST}"))
+        .collect();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].body, row["final_progress"]);
+    assert!(site.saved(FIRST).await.get("final_progress").is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn final_progress_retry_batches_advance_past_rejected_snapshots() {
+    let site = Site::new("").await;
+    for n in 0..9 {
+        let id = format!("20261218-163500-{n:06x}");
+        let mut row = record(&id, "pass");
+        row["published"] = true.into();
+        row["final_progress"] = json!({
+            "work":{"kind":"build","id":id},"platform":"linux-x86_64",
+            "fields":[{"name":"steps","value":1,"total":1}]
+        });
+        site.h.doc_create(&key(&id), row).await.unwrap();
+    }
+    let h = Faulty::at(
+        &site.h,
+        "publish",
+        "evt.builder.progress",
+        Fault::Invalid,
+        8,
+    );
+    let mut after = String::new();
+    site.worker
+        .retry_published_progress(h.as_ref(), &mut after)
+        .await
+        .unwrap();
+    assert_eq!(after, key("20261218-163500-000007"));
+    assert!(site.memory.stored().is_empty());
+    site.worker
+        .retry_published_progress(h.as_ref(), &mut after)
+        .await
+        .unwrap();
+    let events = site.memory.stored();
+    assert_eq!(events.len(), 8);
+    assert_eq!(
+        events[0].decode().unwrap().body["work"]["id"],
+        "20261218-163500-000008"
+    );
 }
 
 /// hgl-ai#4518: the hub is away for the last progress of a pass and for the reads after it.
@@ -1026,16 +1176,21 @@ async fn a_pass_outlives_a_hub_that_is_away_as_it_ends() {
     assert_eq!(row["status"], "pass", "{row}");
     assert!(*missed.lock().unwrap() >= 3);
     site.worker.drained().await;
-    // Nothing said then whose build it was, so that progress is not told.
+    // The final count is told once, after ownership is confirmed again.
     let told = site
         .memory
         .stored()
         .into_iter()
         .map(|m| m.decode().unwrap());
-    let mut steps = told
+    let steps = told
         .filter(|m| m.env.kind == "evt.builder.progress")
         .map(|m| m.body["fields"][0].clone());
-    assert!(steps.all(|steps| steps["value"] != steps["total"]));
+    assert_eq!(
+        steps
+            .filter(|steps| steps["value"] == steps["total"])
+            .count(),
+        1
+    );
 }
 
 /// hgl-ai#6162: main has moved on since the former builder of the build chose it. And the
@@ -1232,17 +1387,39 @@ async fn overall_limit_ends_prepare_and_pack_even_with_live_host_beats() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_successor_cannot_free_a_tree_with_an_unproven_local_writer() {
+async fn cleanup_retries_a_busy_generation_without_touching_current_jobs() {
+    use crate::exec::{Executor, local::Local};
+    let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    let mut lane = Lane::new(site.worker.lane.cfg.clone()).await.unwrap();
+    let root = &lane.cfg.root;
+    let open = || {
+        Local::new(root.clone(), Default::default(), Default::default())
+            .toolchain_host(root.join("no-tools").into_os_string(), None)
+            .recorded_with(crate::cap::Method::Rlimit)
+            .unwrap()
+    };
+    let outgoing = open();
+    let old = root.join("fetch.1/archive");
+    fs::create_dir_all(&old).unwrap();
+    let successor = open();
+    successor.take_over(&Default::default()).unwrap();
+    let current = successor.jobs_dir().join(FIRST);
+    fs::create_dir_all(&current).unwrap();
+    lane.exec = Arc::new(successor);
+    let next = Worker::new(lane);
+    next.free_kept(site.h.as_ref(), None).await;
+    assert!(old.exists());
+    drop(outgoing);
+    next.free_kept(site.h.as_ref(), None).await;
+    assert!(!old.exists());
+    assert!(current.exists());
+}
+
+async fn successor_with_record(site: &Site, what: &str, writable: String) -> (Worker, String) {
     use crate::exec::{
         local::Local,
         record::{Container, Record, Records},
     };
-    let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
-    site.list_build();
-    let mut row = site.ask(FIRST);
-    row["status"] = "running".into();
-    row["taking_tree"] = true.into();
-    site.h.doc_create(&key(FIRST), row).await.unwrap();
     let root = site.worker.lane.cfg.root.clone();
     let nonce = crate::exec::launch::new_nonce().unwrap();
     let records = Records::new(root.join("records"));
@@ -1250,13 +1427,13 @@ async fn a_successor_cannot_free_a_tree_with_an_unproven_local_writer() {
         records
             .create(Record {
                 nonce: nonce.clone(),
-                what: "tree".into(),
+                what: what.into(),
                 owner: 1,
                 container: Container::Session {
                     sid: Some(u32::MAX),
                     leader: Some(1),
                 },
-                roots: vec!["/".into()],
+                roots: vec![writable],
                 boot: crate::procs::boot_id(),
                 slice: None,
             })
@@ -1270,6 +1447,18 @@ async fn a_successor_cannot_free_a_tree_with_an_unproven_local_writer() {
     );
     let next = Worker::new(lane);
     next.lane.exec.unit_launcher().unwrap().take_over().unwrap();
+    (next, nonce)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_successor_cannot_free_a_tree_with_an_unproven_local_writer() {
+    let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    site.list_build();
+    let mut row = site.ask(FIRST);
+    row["status"] = "running".into();
+    row["taking_tree"] = true.into();
+    site.h.doc_create(&key(FIRST), row).await.unwrap();
+    let (next, nonce) = successor_with_record(&site, "tree", "/".into()).await;
     next.reconcile_runs(site.h.clone()).await.unwrap();
     let row = site.saved(FIRST).await;
     assert_eq!(row["status"], "not-run");
@@ -2422,6 +2611,19 @@ async fn a_record_keeps_the_failure_whose_retry_lost_the_host() {
         let why = "the retry could not start: the remote dropped";
         assert!(lint["reason"].as_str().unwrap().ends_with(why), "{lint}");
         site.worker.drained().await;
+        let terminal: Vec<_> = site
+            .memory
+            .stored()
+            .into_iter()
+            .map(|m| m.decode().unwrap())
+            .filter(|m| {
+                m.env.id == format!("progress-final-{FIRST}") || m.env.kind == "evt.builder.not_run"
+            })
+            .collect();
+        assert_eq!(terminal.len(), 2);
+        assert_eq!(terminal[0].env.kind, "evt.builder.progress");
+        assert_eq!(terminal[0].body["fields"][0]["value"], steps.len());
+        assert_eq!(terminal[1].env.kind, "evt.builder.not_run");
     }
 }
 
@@ -3002,7 +3204,9 @@ async fn a_restart_keeps_the_last_good_figures_and_shows_its_own_alone() {
         next.shows.send_replace(Some(epoch));
         let row = follow(&next).await;
         assert_eq!(row["owner"], epoch);
-        assert_eq!(row["in_force"]["figures"], figures);
+        for (name, value) in figures.as_object().unwrap() {
+            assert_eq!(&row["in_force"]["figures"][name], value);
+        }
         assert_eq!(row["in_force"]["rules_revision"], good.0);
         assert_eq!(row["refused"]["rules_revision"], bad.0, "{row}");
         starts.push(next);
@@ -3030,6 +3234,71 @@ async fn a_restart_keeps_the_last_good_figures_and_shows_its_own_alone() {
     let row = follow(&next).await;
     assert_eq!(row["in_force"]["figures"]["step_backfill_seconds"], 120);
     assert_eq!(row["in_force"]["set"], json!({}));
+}
+
+#[tokio::test(start_paused = true)]
+async fn operating_rules_change_and_reset_on_the_existing_watch() {
+    let site = Site::with("[[step]]\nname='lint'\nrun='true'\n", |_| {}).await;
+    let rules = site.memory.connect("rules");
+    let name = "doc.rules.rules";
+    let follow = site.worker.follow_resources(site.h.clone()).await;
+    let mut rows = site
+        .h
+        .doc_watch("doc.builder.resources.host-a")
+        .await
+        .unwrap();
+    let mut next = async || rows.next().await.unwrap().unwrap().value;
+    let defaults = next().await;
+    let lane = &site.worker.lane;
+    let default_waits = lane.cfg.waits.get();
+    let good = json!({"builder":{
+        "waits":{"host-a":{"kept_retry":45}},
+        "source_cache_bytes":{"host-a":0},
+        "cxx_history_rows":{"host-a":20},
+        "source":{"host-a":{"depth":8}},
+        "probe_ms":{"host-a":50},
+        "peer_slots":{"host-a":{"unconfigured":2}}
+    }});
+    let revision = rules.doc_create(name, good.clone()).await.unwrap();
+    let applied = next().await;
+    assert!(applied["refused"].is_null());
+    assert_eq!(applied["in_force"]["figures"]["source_cache_bytes"], 0);
+    assert_eq!(applied["in_force"]["figures"]["cxx_history_rows"], 20);
+    assert_eq!(applied["in_force"]["figures"]["source"]["depth"], 8);
+    assert_eq!(
+        lane.cfg.waits.get().kept_retry,
+        std::time::Duration::from_secs(45)
+    );
+    assert!(lane.operating.read().peer_slots.is_empty());
+    assert_eq!(lane.operating.read().probe_ms, Some(50));
+
+    let mut bad = good;
+    bad["builder"]["waits"]["host-a"]["kept_retry"] = json!(90);
+    bad["builder"]["probe_ms"]["host-a"] = json!(49);
+    let revision = rules.doc_update(name, bad, revision).await.unwrap();
+    let refused = next().await;
+    assert!(
+        refused["refused"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("probe_ms")
+    );
+    assert_eq!(refused["in_force"], applied["in_force"]);
+    assert_eq!(
+        lane.cfg.waits.get().kept_retry,
+        std::time::Duration::from_secs(45)
+    );
+
+    rules.doc_update(name, json!({}), revision).await.unwrap();
+    let reset = next().await;
+    assert!(reset["refused"].is_null());
+    assert_eq!(
+        reset["in_force"]["figures"],
+        defaults["in_force"]["figures"]
+    );
+    assert_eq!(lane.cfg.waits.get(), default_waits);
+    assert_eq!(lane.operating.read().probe_ms, None);
+    follow.abort();
 }
 
 /// hgl-ai#3897: also on a lane without a step pool, and for the next step that ends.
@@ -3283,7 +3552,7 @@ async fn landed_units_run_together_and_a_later_unit_waits_for_activation() {
     assert!(waits.as_mut().now_or_never().is_none());
     assert_eq!(
         site.saved(THIRD).await["reason"],
-        format!("waits for build {FIRST} of the same unit")
+        format!("waits for build {FIRST} of the same unit (queue order: artifact)")
     );
     assert_eq!(slots.available_permits(), 1);
 
@@ -3604,4 +3873,44 @@ async fn the_lane_passes_the_checks_proof_base_only_to_proof_compile() {
             "{purpose}"
         );
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn fixed_main_builds_the_requested_commit_and_reserves_one_test_plan() {
+    let site=Site::new("[[step]]\nname='compile'\nrun='true'\non=['main']\n[[step]]\nname='other'\nrun='false'\non=['nightly']").await;
+    site.run(|_, _, _, _| Script::pass());
+    let body = json!({"repo":"hgl-ai","unit":"demo","purpose":"main","id":FIRST,"batch":"batch","head":HEAD,"platform":site.worker.lane.exec.platform(),"arch":site.worker.lane.arch});
+    let asked = json!({"request":{"body":body,"env":{"kind":"req.builder.run","v":4,"id":"fixed","sender":"operator","reply":"_INBOX.operator.fixed","time":"20261218T163500Z","until":"20261218T164000Z"}}});
+    let mut row = site.worker.initial(site.h.as_ref(), FIRST, asked);
+    row["batch"] = "batch".into();
+    row["ask"] = "fixed".into();
+    row["main_head"] = crate::lane::scripted::MAIN.into();
+    site.worker
+        .submit(site.h.clone(), row.clone())
+        .await
+        .unwrap();
+    let result = site.ended(FIRST).await;
+    site.worker.drained().await;
+    assert_eq!(result["status"], "pass", "{result}");
+    assert_eq!(result["checkout_sha"], HEAD);
+    assert_eq!(result["steps"][0]["status"], "pass");
+    assert_eq!(result["steps"][1]["status"], "skipped");
+    assert_eq!(
+        result["handoff"]["test_plan"],
+        json!([{"name":"suite","status":"planned"}])
+    );
+    let examples = crate::examples::Examples::new();
+    let mut contracts = Contracts::open(&examples.roots()).unwrap();
+    assert_eq!(
+        contracts.check("doc.builder.build.v5", &result),
+        Vec::<String>::new(),
+        "{result}"
+    );
+    site.worker
+        .submit(site.h.clone(), row.clone())
+        .await
+        .unwrap();
+    assert_eq!(site.saved(FIRST).await["handoff"], result["handoff"]);
+    row["asked"]["request"]["body"]["batch"] = "other".into();
+    assert!(site.worker.submit(site.h.clone(), row).await.is_err());
 }

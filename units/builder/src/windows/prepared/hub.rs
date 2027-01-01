@@ -323,6 +323,22 @@ fn progress() {
     }
 }
 
+/// Fence admission while invalidating the checkpoint for an older writer.
+pub fn prepare_rollback() -> Result<()> {
+    let path = settings::process_path()?;
+    let cfg: Settings = settings::load_from(&path, "builder")?;
+    let server: HubSettings = settings::load_from(&path, "hub")?;
+    let root = BuilderRoot::open(&cfg.root)?;
+    let _lead = root
+        .try_lead()?
+        .context("stop both services before rollback")?;
+    tokio::runtime::Runtime::new()?.block_on(async {
+        let hub =
+            NatsHub::connect(&server.url, &server.credential_path()?, Arc::new(UtcClock)).await?;
+        windows_hub::prepare_rollback(&hub, &cfg.host).await
+    })
+}
+
 pub fn serve(stop: Option<scm::Stop>) -> Result<()> {
     let path = settings::process_path()?;
     let cfg: Settings = settings::load_from(&path, "builder")?;

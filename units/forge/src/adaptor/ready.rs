@@ -839,6 +839,36 @@ pub(super) async fn bindings(hub: &dyn Hub) -> crate::Result<Vec<(String, u64, u
     Ok(bound.collect())
 }
 
+pub(super) async fn indexed(ingress: &Ingress) -> crate::Result<Vec<(String, u64, u64)>> {
+    if let Some(bound) = ingress.claims.bindings() {
+        return Ok(bound);
+    }
+    // Risk can load independently. Only Ready starts tracking claimed branches.
+    bindings(ingress.hub.as_ref()).await
+}
+
+pub(super) async fn bound_issue(
+    ingress: &Ingress,
+    hub: &dyn Hub,
+    repo: &ForgejoForge,
+    pr: u64,
+) -> crate::Result<Option<u64>> {
+    let full = repo.full(&repo.repo);
+    let issue = match ingress.claims.issue(full.clone(), pr) {
+        Some(issue) => issue,
+        None => bindings(hub)
+            .await?
+            .into_iter()
+            .find(|b| b.0 == full && b.1 == pr)
+            .map(|b| b.2),
+    };
+    let Some(issue) = issue else { return Ok(None) };
+    let verified = is_bound(hub, repo, pr, issue)
+        .await
+        .map_err(|_| crate::invalid("cannot verify landing binding"))?;
+    Ok(verified.then_some(issue))
+}
+
 /// Before the first event: the tasks in hand and their queued Readies.
 pub(super) async fn load(ingress: &Ingress) -> crate::Result<()> {
     claims::load(ingress).await?;
@@ -852,14 +882,15 @@ pub(super) async fn is_bound(
     pr: u64,
     issue: u64,
 ) -> std::result::Result<bool, hgl_ai_kit::HubError> {
-    let doc = hub.doc_get(&binding_key(&repo.repo, issue)).await?;
-    Ok(doc.is_some_and(|doc| {
-        serde_json::from_value::<Intent>(doc.value).is_ok_and(|intent| {
-            intent.repository == repo.full(&repo.repo)
-                && intent.issue == issue
-                && intent.prs().any(|own| own == pr)
-        })
-    }))
+    let key = binding_key(&repo.repo, issue);
+    let Some(doc) = hub.doc_get(&key).await? else {
+        return Ok(false);
+    };
+    let intent = serde_json::from_value::<Intent>(doc.value)
+        .map_err(|_| hgl_ai_kit::HubError::Invalid(format!("invalid task binding {key}")))?;
+    Ok(intent.repository == repo.full(&repo.repo)
+        && intent.issue == issue
+        && intent.prs().any(|own| own == pr))
 }
 
 // Publication commits after the PR binding. Use the original task only
@@ -1589,6 +1620,8 @@ async fn publish(
         intent.starts.clear();
         intent.rejected = None;
         intent.passing = passing;
+        // Include a commit whose reply is lost. Landings verify the document.
+        ingress.claims.index(&intent);
         revision = hub
             .doc_update(&key, json!(intent), revision)
             .await
@@ -1596,8 +1629,19 @@ async fn publish(
     }
     // Where the save failed, the next attempt at the evidence asks the hub.
     binding.saved();
+    let waiting = if progress.anchor.is_none() {
+        ingress.anchors.waiting((name.clone(), number))
+    } else {
+        Ok(false)
+    };
+    if waiting == Ok(true) {
+        return Err(retry("the first read of the branch history is pending"));
+    }
     *proving = true;
-    let found = sync::current_position(repo, number, &pull, &progress, moved, None).await;
+    let found = match waiting {
+        Ok(_) => sync::current_position(repo, number, &pull, &progress, moved, None).await,
+        Err(failure) => Err(failure),
+    };
     let sync::Position {
         push: position,
         updates,

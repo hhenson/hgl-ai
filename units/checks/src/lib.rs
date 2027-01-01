@@ -27,6 +27,7 @@ mod release_workflow;
 pub mod rust_source;
 pub mod schema;
 mod scripts;
+mod settings;
 pub mod skills;
 pub mod source;
 mod test_code;
@@ -47,6 +48,7 @@ pub struct Checks;
 const USAGE: &str = concat!(
     "usage: hgl-ai checks change|contracts|units|literals [--root DIR] [--base REV] [--rule RULE]...\n",
     "       hgl-ai checks layers [--root DIR] [--rule RULE]... FILE...\n",
+    "       hgl-ai checks settings [--root DIR]\n",
     "       hgl-ai checks skills [--root DIR] [--rule RULE]...\n",
     "       hgl-ai checks health [--json]",
 );
@@ -70,6 +72,7 @@ impl Checks {
             Some("change") => change::run(ctx),
             Some("contracts") => contracts::run(ctx),
             Some("units") => units::run(ctx),
+            Some("settings") => settings::run(ctx),
             Some("literals") => literals::run(ctx),
             Some("layers") => layers::run(ctx),
             Some("skills") => skills::run(ctx),
@@ -167,6 +170,24 @@ mod tests {
         }
         let names: Vec<&str> = checks.iter().map(name).collect();
         assert_eq!(names, ["git", "one-area", "schemas"]);
+    }
+
+    #[test]
+    fn settings_prints_each_current_path_once_with_local_metadata() {
+        let request = json!({"tree": {
+            "units/demo/service-readers.tsv": "demo/main:Settings\t-",
+            "units/checks/settings.tsv": "demo\tlimit\t1\tservice\tno\tmove: legacy\tdemo/main:Settings",
+            "units/demo/src/main.rs": "struct Settings {\n/// setting: 4 | file | move: quota\nlimit: Option<u64> }"
+        }});
+        let done = Checks
+            .run(&req_ctx(&["checks", "settings"], request))
+            .unwrap();
+        let row = "demo\tlimit\t4\tservice\tfile\tmove: quota\tdemo/main:Settings";
+        assert_eq!(done.value["rows"], json!([row]));
+        assert_eq!(
+            done.text,
+            format!("# unit\tname\tdefault\tsource\tlive\treason\treader\n{row}")
+        );
     }
 
     #[test]

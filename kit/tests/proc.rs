@@ -302,13 +302,21 @@ mod unreadable {
         let Some(ready) = std::env::var_os(READY) else {
             return;
         };
-        // SAFETY: each call changes only this process.
-        unsafe {
-            assert_eq!(libc::prctl(libc::PR_SET_DUMPABLE, 0), 0);
-            std::fs::write(ready, std::process::id().to_string()).unwrap();
-            loop {
-                libc::pause();
-            }
+        // SAFETY: changes only this process.
+        assert_eq!(unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0) }, 0);
+        std::fs::write(ready, std::process::id().to_string()).unwrap();
+        if std::env::var_os("KIT_PROC_CHECK_PIPE").is_some() {
+            use std::io::Write as _;
+            // The test releases us only once run has returned, while we still hold stderr.
+            std::fs::read("probe").unwrap();
+            let closed = std::io::stderr()
+                .write_all(b"probe")
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::BrokenPipe);
+            std::fs::write("result", closed.to_string()).unwrap();
+        }
+        loop {
+            // SAFETY: waits for a signal in this helper.
+            unsafe { libc::pause() };
         }
     }
 
@@ -348,12 +356,13 @@ mod unreadable {
         let _alone = HELPER.write().await;
         let d = OwnedDir::new("kit-proc").unwrap();
         // The shell reads the pid from the pipe, so the run ends once the helper is closed.
-        let script = "mkfifo ready; setsid \"$@\" </dev/null >/dev/null 2>&1 & \
+        let script = "mkfifo ready probe result; setsid \"$@\" </dev/null >/dev/null & \
             read -r pid <ready; echo \"$pid\"";
         let mut spec = sh(script, d.path());
         spec.args.push("sh".into());
         spec.args.extend(command());
         spec.env.push((READY.into(), "ready".into()));
+        spec.env.push(("KIT_PROC_CHECK_PIPE".into(), "yes".into()));
         let mut pid = None;
         let limits = Limits {
             kill_grace: Duration::ZERO,
@@ -367,6 +376,12 @@ mod unreadable {
         let helper = Helper(pid.expect("the helper's pid"));
         assert!(r.ended.success() && alive(helper.0), "{r:?}");
         assert!(!r.reaped);
+        std::fs::write(d.path().join("probe"), b"check").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(d.path().join("result")).unwrap(),
+            "true",
+            "the stderr reader survived cleanup"
+        );
     }
 
     /// One that was there before the run is not of it, also where both started in one tick.
@@ -490,5 +505,94 @@ mod ready {
             ended = service.wait() => panic!("the service ended first: {ended:?}"),
         }
         service.kill().await.unwrap();
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn session_leader_with_another_group() {
+    use std::os::unix::process::CommandExt;
+    if std::env::var_os("KIT_SESSION_LEADER").is_none() {
+        return;
+    }
+    // Both processes stay alive until signalled or the test closes stdin.
+    let mut child = std::process::Command::new("cat")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    tell_test(&child.id().to_string());
+    child.wait().unwrap();
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn cleanup_and_cancellation_reach_another_group() {
+    use hgl_ai_kit::session::{Process, Session};
+    use std::{
+        io::{BufRead, BufReader},
+        os::unix::process::CommandExt,
+        process::{Command, Stdio},
+        time::Duration,
+    };
+    let _alone = HELPER.write().await;
+    enum Cleanup {
+        Explicit,
+        Cancel,
+        #[cfg(target_os = "macos")]
+        Unreaped,
+    }
+    for cleanup in [
+        Cleanup::Explicit,
+        Cleanup::Cancel,
+        #[cfg(target_os = "macos")]
+        Cleanup::Unreaped,
+    ] {
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args(["session_leader_with_another_group", "--exact"])
+            .env("KIT_SESSION_LEADER", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        // SAFETY: setsid is async-signal-safe.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            });
+        }
+        let mut child = cmd.spawn().unwrap();
+        let input = child.stdin.take().unwrap();
+        let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+        let worker: i32 = lines.next().unwrap().unwrap().parse().unwrap();
+        // SAFETY: getpgid only returns the process group.
+        assert_eq!(unsafe { libc::getpgid(worker) }, worker);
+        assert_eq!(
+            Process::open(worker as u32).unwrap().session().unwrap(),
+            child.id()
+        );
+        let wait = Duration::from_secs(5);
+        let grace = Duration::from_secs(1);
+        let pin = || Session::pin(Process::open(child.id()).unwrap(), wait).unwrap();
+        match cleanup {
+            Cleanup::Explicit => pin().cleanup(grace).unwrap(),
+            Cleanup::Cancel => drop(pin()),
+            #[cfg(target_os = "macos")]
+            Cleanup::Unreaped => {
+                assert!(
+                    Session::cleanup_unreaped(child.id(), Duration::ZERO, Duration::ZERO).is_err()
+                );
+                child.kill().unwrap();
+                end_uncollected(&mut child);
+                assert!(alive(worker));
+                Session::cleanup_unreaped(child.id(), grace, wait).unwrap();
+            }
+        }
+        assert!(!alive(worker), "{}", seen(worker));
+        assert!(!alive(child.id() as i32));
+        drop(input);
+        child.wait().unwrap();
     }
 }

@@ -8,35 +8,55 @@ use hgl_ai_kit::adaptor::turn::{Parsed, is_network, is_quota, is_rate_limit, str
 #[derive(Debug, Default)]
 pub struct Parser {
     p: Parsed,
+    answered: bool,
     quota_hint: bool,
     rate_limit_hint: bool,
     /// The last structured error is the provider's content refusal.
-    content_refusal: bool,
+    content_refusal: Option<&'static str>,
+}
+
+/// Fixed provider messages that can be reported verbatim. In particular,
+/// mentioning a limit in these refusals does not mean it was reached.
+pub(super) fn policy_message(msg: &str) -> Option<&'static str> {
+    const MESSAGES: [&str; 3] = [
+        "Request blocked by policy.",
+        "Request blocked by policy. This does not count toward your usage limit.",
+        "Request blocked by policy, not by a rate limit.",
+    ];
+    MESSAGES.into_iter().find(|&known| known == msg)
 }
 
 /// Whether a structured error is the provider's refusal of the content: by its code where
 /// the stream gives one, else by its wording. codex-cli gives only the message today.
 /// `invalid_prompt` also stands for malformed requests, so there the wording decides.
-fn is_content_refusal(code: Option<&str>, msg: &str) -> bool {
-    const CODES: [&str; 4] = [
-        "cyber_policy",
-        "bio_policy",
-        "misalignment_policy_violation",
-        "content_policy_violation",
-    ];
-    // Each names the content or its risk: an account can be flagged too.
-    const PATTERNS: [&str; 4] = [
-        "flagged for possible cybersecurity risk",
-        "flagged for possible biological risk",
-        "prompt was flagged as potentially violating",
-        "blocked due to a misalignment policy violation",
-    ];
+fn content_refusal(code: Option<&str>, msg: &str) -> Option<&'static str> {
+    const CYBER: &str = "This content was flagged for possible cybersecurity risk.";
+    const BIO: &str = "This content was flagged for possible biological risk.";
+    const MISALIGNMENT: &str = "Request blocked due to a misalignment policy violation.";
+    const POLICY: &str = "Request blocked by content policy.";
     match code {
-        Some(code) if code != "invalid_prompt" => CODES.contains(&code),
-        _ => {
+        Some("cyber_policy") => Some(CYBER),
+        Some("bio_policy") => Some(BIO),
+        Some("misalignment_policy_violation") => Some(MISALIGNMENT),
+        Some("content_policy_violation") => Some(POLICY),
+        None | Some("invalid_prompt") => {
+            if let Some(reason) = policy_message(msg) {
+                return Some(reason);
+            }
             let t = msg.to_lowercase();
-            PATTERNS.iter().any(|p| t.contains(p))
+            [
+                ("flagged for possible cybersecurity risk", CYBER),
+                ("flagged for possible biological risk", BIO),
+                ("prompt was flagged as potentially violating", POLICY),
+                (
+                    "blocked due to a misalignment policy violation",
+                    MISALIGNMENT,
+                ),
+            ]
+            .into_iter()
+            .find_map(|(pattern, reason)| t.contains(pattern).then_some(reason))
         }
+        Some(_) => None,
     }
 }
 
@@ -48,6 +68,14 @@ impl Parser {
     /// The session id seen so far.
     pub fn session_id(&self) -> Option<&str> {
         self.p.session_id.as_deref()
+    }
+
+    pub fn answered(&self) -> bool {
+        self.answered
+    }
+
+    pub fn refusal_reason(&self) -> Option<&'static str> {
+        self.content_refusal
     }
 
     /// The tokens of the result, once seen.
@@ -83,6 +111,9 @@ impl Parser {
     }
     fn codex(&mut self, v: &Value) {
         match str_at(v, "type") {
+            Some("item.completed") if v["item"]["type"] == "agent_message" => {
+                self.answered = true;
+            }
             Some("thread.started") => {
                 if let Some(id) = str_at(v, "thread_id").filter(|s| super::session::id_ok(s)) {
                     self.p.session_id = Some(id.to_string());
@@ -112,22 +143,21 @@ impl Parser {
         }
     }
     fn error(&mut self, code: Option<&str>, msg: &str) {
-        self.content_refusal = is_content_refusal(code, msg);
+        self.content_refusal = content_refusal(code, msg);
         // A content refusal that mentions a limit does not say that one is spent.
-        if !self.content_refusal {
+        if self.content_refusal.is_none() {
             let rate_limit = is_rate_limit(msg);
             self.quota_hint |= rate_limit || is_quota(msg);
             self.rate_limit_hint |= rate_limit;
         }
-        let msg: String = msg.chars().take(500).collect();
-        self.p.error = Some(msg);
+        self.p.error = Some(msg.to_owned());
     }
 
     /// The verdict once the process ended (`exited_ok`: exit status 0). A quota refusal is
     /// known from the runtime's error protocol.
     pub fn finish(mut self, exited_ok: bool, stderr_tail: &str) -> Parsed {
         let success = exited_ok && self.p.result_ok == Some(true);
-        if !success && self.content_refusal && self.p.result_ok == Some(false) {
+        if !success && self.content_refusal.is_some() && self.p.result_ok == Some(false) {
             // The provider refused the content, before or after work. That is the turn's
             // cause: a limit or network error that it got past earlier is not.
             self.p.refused = true;
@@ -264,6 +294,8 @@ mod tests {
         for error in [
             r#"{"code":"cyber_policy","message":"Request blocked by policy. This does not count toward your usage limit."}"#,
             r#"{"code":"cyber_policy","message":"Request blocked by policy, not by a rate limit."}"#,
+            r#"{"message":"Request blocked by policy. This does not count toward your usage limit."}"#,
+            r#"{"message":"Request blocked by policy, not by a rate limit."}"#,
             r#"{"message":"This content was flagged for possible cybersecurity risk. This does not count toward your usage limit."}"#,
         ] {
             let mut parser = Parser::new();

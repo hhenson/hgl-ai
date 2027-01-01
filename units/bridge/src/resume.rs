@@ -157,6 +157,7 @@ mod tests {
             ready: false,
             read: None,
             tree: None,
+            undo: Default::default(),
         };
         opts.played_tree = Some(Arc::new(|words| {
             assert_eq!(words[0], "verify-head");

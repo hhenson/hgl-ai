@@ -1,4 +1,4 @@
-//! Review receipts and designer contract reads as pull request comments. The
+//! Review receipts, designer contract reads and architect objections as pull request comments. The
 //! comment is saved first, masked, so a forge that is away holds back no other event,
 //! and one worker writes. What the author wrote stands in a code block: there it
 //! mentions nobody, refers to no issue and is no markup.
@@ -7,10 +7,13 @@ use super::{
     due::{Due, Job, Trouble},
     figures::Source,
     landings,
-    missed::{Missed, Which, create},
+    missed::{Missed, Scan, Which, create},
     ready,
 };
-use crate::{MAX_JSON, fact::digest};
+use crate::{
+    MAX_JSON,
+    fact::{digest, exact_commit},
+};
 use hgl_ai_kit::hub::{is_head, is_host};
 use hgl_ai_kit::{Check, Handled, Hub, HubError, Message, redact::redact};
 use regex::Regex;
@@ -53,10 +56,10 @@ impl Figures {
     }
 }
 
-/// One comment, shared by receipts and contract reads.
+/// One comment, shared by receipts, contract reads and objections.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Comment {
-    /// The digest of the event's ID.
+    /// The digest of the event's ID, or the objection's identity and part number.
     event: String,
     repo: String,
     pr: u64,
@@ -107,9 +110,7 @@ fn receipt(msg: &Message) -> Result<Option<Comment>, Handled> {
 }
 
 fn contract_read(msg: &Message, outcome: &str) -> Option<Comment> {
-    if msg.env.role.as_deref() != Some("designer")
-        || !msg.env.sender.strip_prefix("bridge.").is_some_and(is_host)
-    {
+    if msg.env.role.as_deref() != Some("designer") {
         return None;
     }
     let about = msg.env.about.as_ref()?;
@@ -136,11 +137,66 @@ fn contract_read(msg: &Message, outcome: &str) -> Option<Comment> {
     })
 }
 
-fn comment(msg: &Message) -> Result<Option<Comment>, Handled> {
+fn bridge(msg: &Message) -> bool {
+    msg.env.sender.strip_prefix("bridge.").is_some_and(is_host)
+}
+
+/// A withheld sign-off can name the PR alone, without a task or a step.
+fn objection(msg: &Message) -> Option<Vec<Comment>> {
+    if msg.body.get("commit_refused").is_some() {
+        return None;
+    }
+    let about = msg.env.about.as_ref()?;
+    let repo = about.repo.as_ref()?;
+    let pr = about.pr.filter(|pr| *pr > 0)?;
+    let head = about.head.as_deref().filter(|head| exact_commit(head))?;
+    let seq = msg.place.seq;
+    let id = digest(&(&msg.env.id, head, seq));
+    // Mask the whole objection before a boundary can divide a secret.
+    let said = redact(&plain(msg.body["text"].as_str()?));
+    let parts = parts(&said);
+    let total = parts.len();
+    Some(parts.into_iter().enumerate().map(|(index, part)| {
+        let number = index + 1;
+        Comment {
+            event: format!("{id}-{number:08}"),
+            repo: repo.clone(),
+            pr,
+            text: format!(
+                "Architect sign-off: **withheld** for head {head} at EVT {seq}, part {number} of {total}.\n\n{}",
+                fenced(part)
+            ),
+            settled: false,
+        }
+    }).collect())
+}
+
+/// Leave room for the heading, marker and both fences even in a run of backticks.
+fn parts(text: &str) -> Vec<&str> {
+    const MAX_FENCE: usize = 2000;
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut count = 0;
+    let mut ticks = 0;
+    for (at, ch) in text.char_indices() {
+        if count == SHOWN || (ch == '`' && ticks == MAX_FENCE - 1) {
+            parts.push(&text[start..at]);
+            start = at;
+            count = 0;
+            ticks = 0;
+        }
+        count += 1;
+        ticks = if ch == '`' { ticks + 1 } else { 0 };
+    }
+    parts.push(&text[start..]);
+    parts
+}
+
+fn comments(msg: &Message) -> Result<Vec<Comment>, Handled> {
     // The subscription receives every role's result. Check the event contract
     // before deciding whether valid text belongs on a pull request.
     let (schema, outcome) = match (msg.env.kind.as_str(), msg.env.v) {
-        (SUBJECT, _) => return receipt(msg),
+        (SUBJECT, _) => return receipt(msg).map(|one| one.into_iter().collect()),
         (BLOCKED, 1) => ("evt.roles.blocked.v1", "blocked"),
         (DONE, 2) => ("evt.roles.done.v2", "passed"),
         _ => return Err(Handled::Refused("unsupported role result".into())),
@@ -148,7 +204,13 @@ fn comment(msg: &Message) -> Result<Option<Comment>, Handled> {
     if !crate::schema::accepts(schema, &msg.body) {
         return Err(Handled::Refused("invalid role result".into()));
     }
-    Ok(contract_read(msg, outcome))
+    if !bridge(msg) {
+        return Ok(Vec::new());
+    }
+    if msg.env.kind == BLOCKED && msg.env.role.as_deref() == Some("architect") {
+        return Ok(objection(msg).unwrap_or_default());
+    }
+    Ok(contract_read(msg, outcome).into_iter().collect())
 }
 
 /// The comment's text, of a body that the schema accepts.
@@ -205,9 +267,12 @@ pub(super) fn block(said: &str) -> String {
         Some((end, _)) => (&said[..end], "\n\nThe rest is left out: it is too long."),
         None => (said.as_str(), ""),
     };
-    let said = broken(said);
-    let fence = fence(&said);
-    format!("{fence}text\n{said}\n{fence}{cut}")
+    format!("{}{cut}", fenced(&broken(said)))
+}
+
+fn fenced(said: &str) -> String {
+    let fence = fence(said);
+    format!("{fence}text\n{said}\n{fence}")
 }
 
 /// What stands before a saved comment's code block, and the block's fence.
@@ -215,7 +280,8 @@ static OPENING: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"\A(?:Review receipt: \*\*(?:clean|findings)\*\* for head [0-9a-f]{40}, on main [0-9a-f]{40}",
         r"(?:, without what is in [0-9a-f]{40})?|",
-        r"Designer contract read: \*\*(?:blocked|passed)\*\* for head [0-9a-f]{40} at EVT [0-9]+",
+        r"Designer contract read: \*\*(?:blocked|passed)\*\* for head [0-9a-f]{40} at EVT [0-9]+|",
+        r"Architect sign-off: \*\*withheld\*\* for head [0-9a-f]{40} at EVT [0-9]+, part [1-9][0-9]* of [1-9][0-9]*",
         r")\.\n\n(`{3,})text\n",
     ))
     .expect("opening pattern")
@@ -263,55 +329,88 @@ fn fence(text: &str) -> String {
     "`".repeat(runs.max().unwrap_or(0).max(2) + 1)
 }
 
+/// A designer's block and an architect's objection share a subject. Each must
+/// resume from its own position, including when an older Forge saved only reads.
+struct Cursor {
+    missed: Missed,
+    role: Option<&'static str>,
+}
+
+impl Cursor {
+    fn accepts(&self, msg: &Message) -> bool {
+        self.missed.kind() == msg.env.kind
+            && self
+                .role
+                .is_none_or(|role| msg.env.role.as_deref() == Some(role))
+    }
+}
+
 /// What is not settled, by document. A start finds it in the documents again.
 pub(super) struct Receipts {
-    figures: Source<Figures>,
+    pub(in crate::adaptor) figures: Source<Figures>,
     due: Due,
-    missed: [Missed; 3],
+    cursors: [Cursor; 4],
 }
 
 impl Receipts {
     pub fn new(figures: Figures, file: Option<PathBuf>) -> Self {
         Self {
             figures: Source::new(figures, file, |cfg| cfg.receipt.valid()),
-            due: Due::new("a review receipt or contract read is not on its pull request"),
-            missed: [
-                Missed::new(
-                    SUBJECT,
-                    THROUGH,
-                    "a review receipt among them may not be on its pull request",
-                )
-                .starting_now(),
-                Missed::new(
-                    BLOCKED,
-                    "doc.forge.contract-read-blocked",
-                    "a blocked contract read among them may not be on its pull request",
-                ),
-                Missed::new(
-                    DONE,
-                    "doc.forge.contract-read-done",
-                    "a passed contract read among them may not be on its pull request",
-                ),
+            due: Due::new(
+                "a review receipt, contract read or architect objection is not on its pull request",
+            ),
+            cursors: [
+                Cursor {
+                    missed: Missed::new(
+                        SUBJECT,
+                        THROUGH,
+                        "a review receipt among them may not be on its pull request",
+                    )
+                    .starting_now(),
+                    role: None,
+                },
+                Cursor {
+                    missed: Missed::new(
+                        BLOCKED,
+                        "doc.forge.contract-read-blocked",
+                        "a blocked contract read among them may not be on its pull request",
+                    ),
+                    role: Some("designer"),
+                },
+                Cursor {
+                    missed: Missed::new(
+                        DONE,
+                        "doc.forge.contract-read-done",
+                        "a passed contract read among them may not be on its pull request",
+                    ),
+                    role: Some("designer"),
+                },
+                Cursor {
+                    missed: Missed::new(
+                        BLOCKED,
+                        "doc.forge.architect-objection",
+                        "an architect objection among them may not be on its pull request",
+                    ),
+                    role: Some("architect"),
+                },
             ],
         }
     }
 
-    fn cursor(&self, kind: &str) -> Option<&Missed> {
-        self.missed.iter().find(|cursor| cursor.kind() == kind)
-    }
-
     /// How far the read of EVT is, while one runs.
     pub fn reading(&self) -> Option<String> {
-        self.missed.iter().find_map(Missed::reading)
+        self.cursors
+            .iter()
+            .find_map(|cursor| cursor.missed.reading())
     }
 
     pub fn check(&self) -> Check {
         let (Figures { retry_s }, wrong) = self.figures.now();
         let figures = format!("retry_s {retry_s}");
         let gone = self
-            .missed
+            .cursors
             .iter()
-            .filter_map(Missed::gone)
+            .filter_map(|cursor| cursor.missed.gone())
             .collect::<Vec<_>>();
         let told = gone
             .iter()
@@ -322,7 +421,7 @@ impl Receipts {
             (None, None) => Check::warn(
                 "receipt",
                 format!("{figures}{told}"),
-                "nothing waits for a receipt or contract read; the next start clears this",
+                "nothing waits for a receipt, contract read or architect objection; the next start clears this",
             ),
             (Some(((pr, why), more)), _) => Check::warn(
                 "receipt",
@@ -339,28 +438,38 @@ impl Receipts {
 }
 
 pub(super) async fn handle(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Handled {
-    let Some(cursor) = ingress.receipts.cursor(&msg.env.kind) else {
-        return Handled::Done;
-    };
-    let comment = match comment(msg) {
-        Ok(Some(comment)) => comment,
-        Ok(None) => return Handled::Done,
+    let comments = match comments(msg) {
+        Ok(comments) if comments.is_empty() => return Handled::Done,
+        Ok(comments) => comments,
         Err(refused) => return refused,
     };
-    if cursor.leaves_out(&msg.place) {
+    let Some(cursor) = ingress
+        .receipts
+        .cursors
+        .iter()
+        .find(|cursor| cursor.accepts(msg))
+    else {
+        return Handled::Done;
+    };
+    if cursor.missed.leaves_out(&msg.place) {
         return Handled::Done;
     }
-    match take(ingress, hub, &comment).await {
-        Ok(()) => {
-            cursor.passed(hub, &msg.place).await;
-            Handled::Done
+    for comment in &comments {
+        if take(ingress, hub, comment, None).await.is_err() {
+            return Handled::Stuck("could not save the pull request comment".into());
         }
-        Err(_) => Handled::Stuck("could not save the pull request comment".into()),
     }
+    cursor.missed.passed(hub, &msg.place).await;
+    Handled::Done
 }
 
 // An event that comes again does not change its saved comment.
-async fn take(ingress: &Ingress, hub: &dyn Hub, comment: &Comment) -> Result<(), HubError> {
+async fn take(
+    ingress: &Ingress,
+    hub: &dyn Hub,
+    comment: &Comment,
+    scan: Option<&mut Scan<'_>>,
+) -> Result<(), HubError> {
     if ready::ours(ingress, &comment.repo).is_none() {
         return Ok(());
     }
@@ -368,8 +477,12 @@ async fn take(ingress: &Ingress, hub: &dyn Hub, comment: &Comment) -> Result<(),
     match hub.doc_get(&key).await? {
         Some(doc) if doc.value["settled"] == true => return Ok(()),
         Some(_) => (),
-        None => create(hub, &key, json!(comment)).await?,
+        None => {
+            super::recovery::mark(hub, &key).await?;
+            create(hub, &key, json!(comment)).await?;
+        }
     }
+    Scan::renew(scan, hub, &key).await?;
     ingress.receipts.due.add(key, hub.clock().now());
     Ok(())
 }
@@ -378,28 +491,37 @@ async fn take(ingress: &Ingress, hub: &dyn Hub, comment: &Comment) -> Result<(),
 /// its last saved event. The consumer does not give one that it passed before this kind was
 /// among its filters (#3469).
 pub(super) async fn load(ingress: &Ingress) -> crate::Result<()> {
+    catch_up(ingress, Which::All).await?;
     let hub = ingress.hub.as_ref();
-    let unread = |_| crate::invalid("could not recover pull request comments");
-    for key in hub.doc_keys(PREFIX).await.map_err(unread)? {
-        let doc = hub.doc_get(&key).await.map_err(unread)?;
-        if doc.is_some_and(|doc| doc.value["settled"] != true) {
-            ingress.receipts.due.add(key, hub.clock().now());
-        }
+    for doc in ingress.unfinished(PREFIX).await? {
+        ingress.receipts.due.add(doc.name, hub.clock().now());
     }
-    catch_up(ingress, Which::All).await
+    Ok(())
 }
 
 /// Save each event in EVT since the last one of its kind that was saved.
 pub(super) async fn catch_up(ingress: &Ingress, which: Which) -> crate::Result<()> {
-    let hub = ingress.hub.as_ref();
-    let unread = |_| crate::invalid("could not recover pull request comments");
-    for missed in &ingress.receipts.missed {
-        let Some(mut scan) = missed.scan(hub, which).await.map_err(unread)? else {
+    let hub = &super::later::ServiceHub::startup(ingress);
+    let unread = |error: hgl_ai_kit::HubError| {
+        hub.failure(format!(
+            "save receipts recovery progress: {}",
+            hgl_ai_kit::redact::redact(&error.to_string())
+        ))
+    };
+    for cursor in &ingress.receipts.cursors {
+        let Some(mut scan) = cursor.missed.scan(ingress, which).await? else {
             continue;
         };
-        while let Some(msg) = scan.next().await.map_err(unread)? {
-            if let Ok(Some(comment)) = comment(&msg) {
-                take(ingress, hub, &comment).await.map_err(unread)?;
+        while let Some(msg) = scan.next().await? {
+            if !cursor.accepts(&msg) {
+                continue;
+            }
+            if let Ok(comments) = comments(&msg) {
+                for comment in &comments {
+                    take(ingress, hub, comment, Some(&mut scan))
+                        .await
+                        .map_err(unread)?;
+                }
             }
         }
         scan.finish().await.map_err(unread)?;
@@ -429,6 +551,7 @@ async fn attempt(ingress: &Ingress, key: &str) -> Result<(), Trouble> {
     const HUB: &str = "the hub could not be read or written";
     let hub = ingress.hub.as_ref();
     let failed = |_| (key.to_owned(), HUB.to_owned());
+    let ticket = super::recovery::ticket(hub, key).await.map_err(failed)?;
     let Some(doc) = hub.doc_get(key).await.map_err(failed)? else {
         return Ok(());
     };
@@ -436,6 +559,7 @@ async fn attempt(ingress: &Ingress, key: &str) -> Result<(), Trouble> {
         return Err((key.to_owned(), "its document is not readable".into()));
     };
     if comment.settled {
+        super::recovery::clear(hub, key, ticket).await;
         return Ok(());
     }
     // The row can have left the settings since.
@@ -447,7 +571,11 @@ async fn attempt(ingress: &Ingress, key: &str) -> Result<(), Trouble> {
     comment.settled = true;
     comment.text.clear();
     match hub.doc_update(key, json!(comment), doc.revision).await {
-        Ok(_) | Err(HubError::Conflict { .. }) => Ok(()),
+        Ok(_) => {
+            super::recovery::clear(hub, key, ticket).await;
+            Ok(())
+        }
+        Err(HubError::Conflict { .. }) => Ok(()),
         Err(_) => Err((comment.name(), HUB.into())),
     }
 }
