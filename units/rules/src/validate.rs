@@ -8,7 +8,7 @@ use crate::{
     schedule::ScheduleDef,
     schema,
     screen::{ScreenMode, ScreenRule},
-    store,
+    standing, store,
     usage_dispatch::Policy,
     ways,
 };
@@ -177,16 +177,27 @@ fn deputy_faults(doc: &Value) -> Vec<String> {
 /// Earlier versions stored the section unchecked. As with [`changed_rows`], a stored one
 /// stays until it is corrected or removed, and its faults block no other change. A change
 /// of the section must leave none, and no other change may add one.
-fn deputy(doc: &Value, old: &Value) -> Result<()> {
-    let stored = if doc.get("deputy") == old.get("deputy") {
-        deputy_faults(old)
+pub(crate) fn no_new_fault(
+    section: &str,
+    faults: fn(&Value) -> Vec<String>,
+    doc: &Value,
+    old: &Value,
+) -> Result<()> {
+    let stored = if doc.get(section) == old.get(section) {
+        faults(old)
     } else {
         vec![]
     };
-    if let Some(fault) = deputy_faults(doc).into_iter().find(|f| !stored.contains(f)) {
+    if let Some(fault) = faults(doc).into_iter().find(|f| !stored.contains(f)) {
         anyhow::bail!(fault);
     }
     Ok(())
+}
+
+/// Whether an account of `runtime` takes `effort`. Only kimi's efforts are known here.
+pub(crate) fn takes_effort(runtime: &Value, effort: Option<&Value>) -> bool {
+    runtime != "kimi"
+        || effort.is_none_or(|e| matches!(text(e), "low" | "medium" | "high" | "xhigh" | "max"))
 }
 
 fn bindings(doc: &Value) -> Result<()> {
@@ -217,14 +228,10 @@ fn bindings(doc: &Value) -> Result<()> {
             model.is_object() && row.get("family").is_none_or(|f| *f == model["family"]),
             "missing model or mismatched family"
         );
-        if account["runtime"] == "kimi"
-            && let Some(e) = row.get("effort")
-        {
-            ensure!(
-                matches!(text(e), "low" | "medium" | "high" | "xhigh" | "max"),
-                "invalid kimi effort"
-            );
-        }
+        ensure!(
+            takes_effort(&account["runtime"], row.get("effort")),
+            "invalid kimi effort"
+        );
     }
     for row in rows(&doc["mix"]) {
         for offer in rows(&row["models"]) {
@@ -618,7 +625,8 @@ pub async fn document(h: &dyn Hub, doc: &Value, old: &Value, event: &Value) -> R
     figure_hosts("roles", doc, old)?;
     changed_rows(doc, old)?;
     repositories(doc, old)?;
-    deputy(doc, old)?;
+    no_new_fault("deputy", deputy_faults, doc, old)?;
+    standing::check(doc, old)?;
     for (id, v) in map(&doc["screen_rules"]) {
         let rule: ScreenRule = serde_json::from_value(v.clone())?;
         let before: Option<ScreenRule> =
