@@ -28,7 +28,7 @@
   "waiting": [
     {
       "id": "build-3",
-      "class": "release",
+      "class": "later-class",
       "priority": true,
       "repo": "demo",
       "asked_at": "20270101T115900Z"

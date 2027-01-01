@@ -153,12 +153,12 @@
           "id": {
             "type": "string",
             "pattern": "^[A-Za-z0-9_-]{1,160}$",
-            "description": "The id of the build, the run or the turn."
+            "description": "The id of the build or the run; for a turn, of the note that waits for it."
           },
           "class": {
             "type": "string",
             "pattern": "^[a-z][a-z0-9-]{0,31}$",
-            "description": "What doc.rules.v2 `hosts.order` orders by. Open list: `gate`, `ready`, `iterate`, `artifact`; a reader takes any other as \"other\"."
+            "description": "What doc.rules.v2 `hosts.order` orders by. A release build is `artifact`; work of none of the four, such as a custom build or a turn, is `other`. Open list: `gate`, `ready`, `iterate`, `artifact`; a reader takes any other as \"other\"."
           },
           "priority": {
             "type": "boolean",
@@ -167,7 +167,7 @@
           "repo": {
             "type": "string",
             "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
-            "description": "The repository."
+            "description": "The repository. Absent: the work is of none, such as a deputy's turn."
           },
           "asked_at": {
             "type": "string",
@@ -178,7 +178,6 @@
         "required": [
           "id",
           "class",
-          "repo",
           "asked_at"
         ]
       }
