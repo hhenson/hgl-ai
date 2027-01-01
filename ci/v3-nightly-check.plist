@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+Tells of a night on a Mac that failed or came to no result (the check option of
+ci/v3-nightly.sh, hgl-ai#8238), at 07:00: five hours after the start, which is the time limit on
+Linux. ci/v3-nightly.plist says how to install it. launchd starts nothing when another job
+fails, so this one reads the result. It also runs when it is loaded, as at a start of the host.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>v3-nightly-check</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>-c</string>
+    <string>export HOME=~; set -a; . ~/.config/hgl-ai/v3-nightly.env || exit; set +a; exec /bin/sh "$HGL_AI_NIGHTLY_SCRIPT" --check "$HGL_AI_NIGHTLY_DIR" &gt;&gt;"$HGL_AI_NIGHTLY_DIR.out" 2&gt;&amp;1</string>
+  </array>
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Hour</key>
+    <integer>7</integer>
+    <key>Minute</key>
+    <integer>0</integer>
+  </dict>
+  <!-- The place that it tells may be away for some minutes. -->
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>ThrottleInterval</key>
+  <integer>300</integer>
+</dict>
+</plist>
