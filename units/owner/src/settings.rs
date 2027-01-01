@@ -99,6 +99,16 @@ struct Key {
     slot: fn(&mut Tuning) -> &mut u32,
 }
 
+impl Key {
+    fn set(&self, tuning: &mut Tuning, number: Option<u32>) -> bool {
+        let Some(number) = number.filter(|n| self.range.contains(n)) else {
+            return false;
+        };
+        *(self.slot)(tuning) = number;
+        true
+    }
+}
+
 const KEYS: [Key; 19] = [
     Key {
         name: "messages_kept",
@@ -220,15 +230,15 @@ impl Tuning {
                 return bad;
             }
         };
-        for Key { name, range, slot } in &KEYS {
+        for key in &KEYS {
+            let Key { name, range, slot } = key;
             let given = match table.get(*name) {
                 None => {
                     *slot(self) = *slot(&mut Self::default());
                     continue;
                 }
                 Some(Value::Integer(n)) => {
-                    if let Some(n) = u32::try_from(*n).ok().filter(|n| range.contains(n)) {
-                        *slot(self) = n;
+                    if key.set(self, u32::try_from(*n).ok()) {
                         continue;
                     }
                     n.to_string()
@@ -255,24 +265,19 @@ impl Tuning {
             return Ok(self);
         };
         let owner = owner.as_object().ok_or("owner is not an object")?;
-        for Key { name, range, slot } in &KEYS {
-            let Some(value) = owner.get(*name) else {
+        // The outbox admits words before contacting the hub.
+        for key in KEYS.iter().filter(|key| key.name != "waiting_kib") {
+            let Some(value) = owner.get(key.name) else {
                 continue;
             };
-            let number = value
-                .as_u64()
-                .and_then(|n| u32::try_from(n).ok())
-                .filter(|n| range.contains(n))
-                .ok_or_else(|| {
-                    format!(
-                        "owner.{name} needs an integer from {} to {}",
-                        range.start(),
-                        range.end()
-                    )
-                })?;
-            // The outbox admits words before contacting the hub.
-            if *name != "waiting_kib" {
-                *slot(&mut self) = number;
+            let number = value.as_u64().and_then(|n| u32::try_from(n).ok());
+            if !key.set(&mut self, number) {
+                return Err(format!(
+                    "owner.{} needs an integer from {} to {}",
+                    key.name,
+                    key.range.start(),
+                    key.range.end()
+                ));
             }
         }
         Ok(self)
@@ -543,7 +548,7 @@ mod tests {
             .doc_create(
                 RULES,
                 json!({"owner": {
-                    "find_rows": 100, "answer_wait_seconds": 15, "waiting_kib": 1024
+                    "find_rows": 100, "answer_wait_seconds": 15, "waiting_kib": "ignored"
                 }}),
             )
             .await

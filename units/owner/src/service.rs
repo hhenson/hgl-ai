@@ -293,6 +293,9 @@ impl Unit for Owner {
         if msg.env.v != 1 || !schema::accepts(&format!("{kind}.v1"), &msg.body) {
             return Handled::Refused(format!("not {kind}.v1"));
         }
+        if kind == RULES_CHANGED {
+            self.index.acts.wake();
+        }
         let hub = &self.noted(ctx);
         if let Err(e) = self.resume(hub).await {
             return Handled::Stuck(e.to_string());

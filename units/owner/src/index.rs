@@ -323,7 +323,7 @@ impl Index {
                     false => Check::warn(
                         "search",
                         said,
-                        "report a search that stays slow, or raise find_slow_ms in [owner.tuning]",
+                        "report a search that stays slow, or raise owner.find_slow_ms in the rules",
                     ),
                 }
             }
