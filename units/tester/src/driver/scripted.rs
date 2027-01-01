@@ -1290,6 +1290,24 @@ fn a_blocked_tool_leaves_its_step_not_run_and_the_rest_run() {
     assert!(result.steps[0].log.is_none());
 }
 
+#[test]
+fn oversized_explicit_cap_is_refused_before_prerequisites() {
+    let host = super::admission::Host::new(24 << 30, 8, true);
+    let mut build = Build::new(&[("image", &["sdk:missing", "tool:stopped-while-probing"])]);
+    build.recipe.steps[0].memcap_gb = Some(28);
+    build.opts.admission = Some(host.build());
+    let exec = Script(|_: &StepSpec, _: &Path, _: &Cancel| panic!("no step starts"));
+    let result = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+    assert_eq!(result.status, BuildStatus::NotRun);
+    assert_eq!(statuses(&result), [StepStatus::NotRun]);
+    assert_eq!(
+        result.steps[0].reason.as_deref(),
+        Some(
+            "step image requests 30064771072 bytes, host step budget is 25769803776 bytes. In tests.toml, lower the `memcap_gb = 28` line for this step"
+        )
+    );
+}
+
 /// hgl-ai#6124: a step names its compiler in `CC` or `CXX` and in no need. A value for all
 /// steps says nothing of one.
 #[test]

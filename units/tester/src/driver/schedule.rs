@@ -219,7 +219,12 @@ impl<'a> Schedule<'a> {
                 .rev()
                 .filter_map(|&dep| self.slots[dep].summary.as_ref())
                 .find(|s| s.status != StepStatus::Pass);
-            let spec = ctx.prepare(index, step, self.after(index));
+            let spec = ctx
+                .opts
+                .admission
+                .as_ref()
+                .map_or(Ok(()), |policy| policy.host.check_explicit_cap(step))
+                .and_then(|()| ctx.prepare(index, step, self.after(index)));
             if child.is_cancelled() && !external.is_cancelled() {
                 return false;
             }

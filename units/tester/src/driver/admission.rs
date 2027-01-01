@@ -306,6 +306,20 @@ pub(crate) fn physical_memory() -> std::io::Result<u64> {
 }
 
 impl Rules {
+    fn check_explicit_cap(&self, step: &Step) -> Result<(), HostError> {
+        if let Some(gib) = step.memcap_gb
+            && step.memcap_bytes() > self.total
+        {
+            return Err(HostError::Failed(format!(
+                "step {} requests {} bytes, host step budget is {} bytes. In tests.toml, lower the `memcap_gb = {gib}` line for this step",
+                step.name,
+                step.memcap_bytes(),
+                self.total
+            )));
+        }
+        Ok(())
+    }
+
     /// A named host rule wins over the recipe. Clamp to the execution site.
     pub(crate) fn jobs_for(&self, step: &Step, processors: usize) -> Result<usize, String> {
         let explicit = self
@@ -374,6 +388,14 @@ impl Host {
         self.reread();
         self.rules()
             .check_recipe(recipe, platform, std::env::consts::ARCH, self.processors)
+    }
+
+    pub(super) fn check_explicit_cap(&self, step: &Step) -> Result<(), HostError> {
+        if step.memcap_gb.is_some() {
+            self.reread();
+            self.rules().check_explicit_cap(step)?;
+        }
+        Ok(())
     }
 
     pub(super) fn jobs(&self, step: &Step) -> Result<usize, String> {
@@ -946,16 +968,9 @@ impl Client {
                 .before_queue
                 .saturating_add(self.host.now(monotonic).saturating_sub(attempted));
         }
-        if let Some(gib) = step.memcap_gb
-            && step.memcap_bytes() > rules.total
-        {
+        if let Err(error) = rules.check_explicit_cap(step) {
             self.host.remove_waiters(&mut state, |k| k == key);
-            return Err(HostError::Failed(format!(
-                "step {} requests {} bytes, host step budget is {} bytes. In tests.toml, lower the `memcap_gb = {gib}` line for this step",
-                step.name,
-                step.memcap_bytes(),
-                rules.total
-            )));
+            return Err(error);
         }
         let need = self
             .host
