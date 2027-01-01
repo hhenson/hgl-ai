@@ -78,6 +78,11 @@ touch "$TMPDIR/proof""#
 #[test]
 #[cfg(all(feature = "integration", target_os = "linux"))]
 fn step_and_parent_use_work_scratch_and_runner_scratch_is_removed() {
+    if !crate::exec::mounts::require_private_mounts(
+        "step_and_parent_use_work_scratch_and_runner_scratch_is_removed",
+    ) {
+        return;
+    }
     let fixture = tempfile::tempdir().unwrap();
     let work = fixture.path().canonicalize().unwrap();
     let [src, build, tmp] = ["src", "build", "scratch"].map(|name| work.join(name));
@@ -155,12 +160,15 @@ touch "$TMPDIR/proof"
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "integration", target_os = "linux"))]
 #[test]
 fn concurrent_jobs_have_private_mounts() {
     use crate::exec::mounts::Mounts;
     use std::io::{BufRead, BufReader, Write};
 
+    if !crate::exec::mounts::require_private_mounts("concurrent_jobs_have_private_mounts") {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let work = dir.path().canonicalize().unwrap();
     let mut children = Vec::new();

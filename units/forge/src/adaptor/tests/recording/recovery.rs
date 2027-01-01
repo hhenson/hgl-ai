@@ -1,5 +1,9 @@
 use super::*;
-use hgl_ai_kit::hub::nats::{MAX_DOC_BYTES, MAX_MESSAGE_BYTES};
+use hgl_ai_kit::{
+    Ctx, Draft, Handled, Message, Unit,
+    hub::nats::{MAX_DOC_BYTES, MAX_MESSAGE_BYTES},
+};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 mod comments;
 mod downtime;
@@ -12,6 +16,77 @@ const ISSUE: &str = "repos/Owner/alpha/issues/12";
 const PR_ISSUE: &str = "repos/Owner/alpha/issues/40";
 const PULL_REF: &str = "repos/Owner/alpha/git/refs/pull/40/head";
 const OPEN: &str = "repos/Owner/alpha/issues?state=open&limit=50";
+
+struct JamsOnce(AtomicBool);
+
+#[async_trait::async_trait]
+impl Unit for JamsOnce {
+    async fn handle(&self, _: &Ctx, _: &Message) -> Handled {
+        if self.0.swap(false, Ordering::Relaxed) {
+            Handled::Stuck("jammed".into())
+        } else {
+            Handled::Done
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn later_hub_trims_recovered_history_after_acknowledgment() {
+    let (bus, clock) = MemoryHub::scripted();
+    let ingress = receiver(&bus);
+    let wrapped = Arc::new(later::LaterHub::new(ingress.clone()));
+    let hub = &ingress.hub;
+    let kind = "evt.forge.jam";
+    let sent = hub.publish(Draft::new(kind, json!({}))).await.unwrap();
+    let ack = bus.gate(&format!("ack:{}", sent.place));
+    let name = format!("doc.{ROLE}.stuck.{}", sent.id);
+    let retry = chrono::Duration::seconds(30);
+    let now = hub.clock().now();
+    let mut service = Service::new(ROLE, "test", wrapped)
+        .boot(now, None)
+        .started(now)
+        .boot_id("test")
+        .retry(retry)
+        .consume(&[kind])
+        .start(JamsOnce(true.into()))
+        .await
+        .unwrap();
+
+    service.wait(|s| s.stuck.is_some()).await;
+    let stuck = hub.doc_get(&name).await.unwrap().unwrap();
+    assert_eq!(stuck.value["hold"], "stuck");
+    clock.advance(retry);
+    ack.reached().await;
+    let past = hub.doc_get(&name).await.unwrap().unwrap();
+    assert_eq!(past.value["hold"], "past");
+    assert!(
+        hub.doc_get_at(&name, stuck.revision)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let mut current = past.value.clone();
+    current["why"] = json!("a newer write");
+    let newer = hub
+        .doc_update(&name, current.clone(), past.revision)
+        .await
+        .unwrap();
+
+    ack.open();
+    service.wait(|s| !s.handled.is_empty()).await;
+    assert!(
+        hub.doc_get_at(&name, stuck.revision)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let kept = hub.doc_get_at(&name, past.revision).await.unwrap().unwrap();
+    assert_eq!(kept.value, past.value);
+    let kept = hub.doc_get(&name).await.unwrap().unwrap();
+    assert_eq!(kept.revision, newer);
+    assert_eq!(kept.value, current);
+    service.stop().await.unwrap();
+}
 
 fn stored_head(sha: &str) -> String {
     json!([{"ref":"refs/pull/40/head","object":{"type":"commit","sha":sha}}]).to_string()

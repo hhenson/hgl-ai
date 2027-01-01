@@ -609,8 +609,8 @@ pub fn resources(rows: &[Value]) -> String {
         "SLOTS",
         "USED",
         "WAITING",
-        "EXTRA SLOTS",
-        "EXTRA MIN",
+        "SHORT SLOTS",
+        "SHORT MIN",
         "CPUS/STEP",
         "LOAD 1M",
         "FOR STEPS",
@@ -645,7 +645,7 @@ pub fn resources(rows: &[Value]) -> String {
             .map(cell)
             .collect();
         // Used and set. A tester from before these slots shows neither.
-        let extra = match &fig["short_slots"] {
+        let reserved = match &fig["short_slots"] {
             Value::Null => "-".to_owned(),
             slots => format!("{}/{slots}", short.len()),
         };
@@ -662,14 +662,14 @@ pub fn resources(rows: &[Value]) -> String {
             notes.push(if good.is_null() { "none" } else { "ok" }.to_owned());
         }
         if !short.is_empty() {
-            notes.push(format!("in extra slots: {}", short.join(", ")));
+            notes.push(format!("in extra short slots: {}", short.join(", ")));
         }
         lines.push(vec![
             cell(&row["host"]),
             cell(&fig["slots"]),
             cell(&row["used"]),
             cell(&row["waiting"]),
-            extra,
+            reserved,
             cell(&fig["short_minutes"]),
             cell(&fig["step_jobs"]),
             load,

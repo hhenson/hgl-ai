@@ -137,7 +137,7 @@ seat's.
 4. keeps the lease and the lock of each seat with a turn. It answers the host's mailbox for
    these seats alone, follows their documents and serves the commands of their turns. It
    lets each go once the turn's end is published, and the next bridge takes it at its beat;
-5. ends after the last turn and the last chore.
+5. waits for the last turn, the last chore and any follow command or cleanup still running.
 
 - No time limit of its own ends a turn that hangs: cap ends the model's run, and
   `bridge end turn` the rest. The request goes to the new bridge, which passes it on.
@@ -620,6 +620,12 @@ retires the exact armed revision. A prepared record can also be retired
 by revision, as can a first call that failed to spawn. A matching settled
 journal lets the new host finish delivery even if the old host stopped
 before removing its attempt.
+Both follow commands have `tree_limit_s`. On expiry the bridge kills the
+processes in the command's private session, verifies that it is empty
+and reaps the child before releasing the tree. If verification is
+inconclusive, cleanup keeps the tree lock and retries even after the PR
+closes. A graceful stop waits through these retries. A second signal
+can force exit before verification finishes.
 An armed attempt always goes to `roles follow-check` first, even if the
 offer still stands. A failed or inconclusive check keeps the attempt and
 shows the PR in live health. A closed or landed PR retires its attempt.
@@ -784,7 +790,9 @@ reports a send failure after eight unsuccessful attempts.
   tree, and health (`claims`) names the tree and why. Where tree names another user the
   turn owes no free, and nothing is held for it.
 - `chores.rs`: forgetting a copy and clearing. A failure is tried again at the
-  next beat. The adaptor is not run for a binding that no turn ran under.
+  next beat. Each forget has `usage_limit_s`. On expiry the bridge kills the
+  command group, reaps the child and keeps the copy pending. The adaptor
+  is not run for a binding that no turn ran under.
 - `topics.rs`: a control seat's note that names a task runs in the topic's
   document and session. The topic follows the seat's row at its next note.
   An end-wait for it goes to the host that serves its desk, whatever host the
@@ -1124,6 +1132,9 @@ Not here yet: `full` and `replay`.
   authorized control sender.
 - The restart rule and durable, boot-specific drain answer are new in v3.
   `doc.bridge.drains.<host>` keeps the decisions and publication marks.
+  Once a published hold of an earlier boot is inactive, the bridge keeps
+  its ID in `doc.bridge.drain-receipt.<host>.<id>` before removing the
+  answer by revision. A bridge with older rules sees the receipt too.
   One that cannot be read is written again at the start (hgl-ai#4387): the old value goes to
   `doc.bridge.drains-kept.<host>.<revision>`, the answers come from this host's own
   `evt.bridge.drain`, and what was not published is decided again from the rules. Where the

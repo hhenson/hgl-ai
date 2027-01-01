@@ -123,10 +123,12 @@ what the wake was published for, where a plain watch can still be behind it.
   after the read, in one life of the bucket: the same creation time, on the same connection.
   The hub gives a bucket that it restores a new creation time, and must stop for files that are
   put back in its store. Never swap those under a server that runs.
-- It reads all again where it cannot show that it goes on in the same life of the bucket: one
-  made again or restored, and each time that the connection was made again. So too after a key
-  was purged by hand. If the last revision it was given is gone, it reads on if it receives
-  a later revision or deletion marker for that key. Otherwise it reads all again.
+- After reconnecting, a completed copy resumes at its last revision if the bucket has the
+  same creation time, its tail has not moved back and that revision still has its timestamp.
+  After a read with concurrent writes or gaps in stored history, it also checks the subject
+  list. It fills again if the pages disagree, a known key is gone or replay misses a listed key.
+  On the same connection a later
+  revision or deletion marker for the same key can also replace a missing last revision.
 - Not seen: one revision taken out by hand with an older one of its key kept, where something
   else was written to the bucket during the call before or since. No unit may do it. The next
   write of that document mends it.
@@ -493,6 +495,16 @@ and outstanding deliveries, then have the hub administrator update the
 wait in place to match the new setting before restarting. Keep the cursor.
 A filter change or rollback can restore 300 s. Request readers
 and seat and control inboxes remain uncapped with their existing 300 s wait.
+
+## Opening a reader
+
+Each creation attempt reads `[kit] create_for` from the host file. The default is
+`"60s"`. Accept 6 to 600 seconds and keep the last good value on error.
+The opening deadline is still `hub_away`. To leave room for a retry, each
+attempt reserves six seconds or half that budget, whichever is smaller.
+Within the deadline a timed-out creation request gets up to three retries
+with the same name and configuration. The pauses grow from 0.5–1 second
+to 1–2 and 2–4 seconds, capped at a quarter of `hub_away`.
 
 ## What a reader gives back as it stops
 

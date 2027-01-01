@@ -85,15 +85,16 @@ impl<'a> Schedule<'a> {
                     Need::Step(dep) => absent.get(dep.as_str()).cloned(),
                     _ => None,
                 });
-                // Omission bypasses this step, never its prerequisites.
-                if plan.omitted
+                // An omitted or carried step supplies no workspace. Dependents
+                // must still wait for any inputs rebuilt behind it.
+                if (plan.omitted || plan.carried)
                     && let Some(why) = &missing
                 {
                     absent.insert(step.name.as_str(), why.clone());
                 }
                 indices.insert(
                     step.name.as_str(),
-                    if plan.omitted {
+                    if plan.omitted || plan.carried {
                         deps.clone()
                     } else {
                         vec![index]
@@ -196,18 +197,8 @@ impl<'a> Schedule<'a> {
             st.status = StepStatus::Stopped;
             st.reason = Some("stopped before it started".into());
         } else if slot.plan.is_skipped() {
-            st.status = StepStatus::Skipped;
-            st.left_for = slot.plan.left_for;
-            if slot.plan.omitted {
-                st.reason = Some(
-                    if ctx.opts.without.as_ref() == Some(&step.name) {
-                        "left out by the override (without)"
-                    } else {
-                        "left out by the landed recipe"
-                    }
-                    .into(),
-                );
-            }
+            st = super::skipped_step(index, &step.name, slot.plan, ctx.opts);
+            st.admission_wait_ms = slot.unlaunched_wait_ms;
         } else if let Some(why) = &self.stop_rest {
             st.status = StepStatus::Skipped;
             st.reason = Some(why.clone());
@@ -290,7 +281,7 @@ impl<'a> Schedule<'a> {
                 && slot.missing.is_none()
                 && slot.deps.iter().all(|&dep| due[dep]);
             due.push(starts);
-            if !starts {
+            if !starts || slot.summary.is_some() {
                 continue;
             }
             let step = slot.step;
@@ -584,6 +575,7 @@ impl<'a> Schedule<'a> {
             }
         }
         (st.errors, st.warnings) = self.findings[index].add(&st.name, done.parsed);
+        st.tests = Some(self.findings[index].counts());
         self.slots[index].summary = Some(st);
         Collect::fill_ordered(&self.findings, &mut self.summary);
     }
@@ -657,6 +649,35 @@ pub(super) fn run(
 ) -> Driven {
     assert!(width > 0);
     let mut state = Schedule::new(plan, absent, summary, ctx.started);
+    if let Some(prior) = &ctx.opts.resume {
+        // Keep prerequisite edges and recipe positions. Logs and resource
+        // measurements belong to the execution named by carried_from.
+        for (index, slot) in state.slots.iter_mut().enumerate() {
+            if slot.plan.carried {
+                let original = &prior.rows[&slot.step.name];
+                let mut row = StepSummary::new(&slot.step.name, StepStatus::Pass);
+                row.carried_from.clone_from(&original.carried_from);
+                row.flaky = original.flaky;
+                row.unchanged = original.unchanged;
+                row.tests.clone_from(&original.tests);
+                if let Some(counts) = &row.tests {
+                    state.findings[index] = Collect::carried(counts);
+                }
+                row.index = u32::try_from(index + 1).ok();
+                row.selection = slot.plan.selection;
+                slot.summary = Some(row);
+            }
+        }
+        if let Some(counts) = &prior.legacy
+            && state
+                .slots
+                .iter()
+                .any(|slot| slot.plan.carried && prior.rows[&slot.step.name].tests.is_none())
+        {
+            state.findings.push(Collect::carried(counts));
+        }
+        Collect::fill_ordered(&state.findings, &mut state.summary);
+    }
     let child = Cancel::default();
     let forward = child.clone();
     let _hook = external.hook(move || forward.cancel());

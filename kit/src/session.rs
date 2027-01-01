@@ -86,6 +86,12 @@ impl Process {
         self.handle.signal(sig)
     }
 
+    /// Return the Darwin unique process ID captured at open after verifying the handle.
+    #[cfg(target_os = "macos")]
+    pub fn start_token(&self) -> io::Result<u64> {
+        self.handle.start_token()
+    }
+
     /// Check the identity after looking up the session by numeric PID.
     pub fn session(&self) -> io::Result<u32> {
         let sid = session_id(self.pid)?;

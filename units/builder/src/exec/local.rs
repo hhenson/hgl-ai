@@ -36,6 +36,7 @@ pub struct Local {
     cxx_cache_bytes: u64,
     source_cache_bytes: u64,
     cxx_history_rows: u16,
+    operating: crate::operating::Live,
     sdk: BTreeMap<String, String>,
     sdk_adoption: hgraph_sdk::Adoption,
     git: Git,
@@ -88,6 +89,7 @@ impl Local {
             cxx_cache_bytes: 0,
             source_cache_bytes: 8 << 30,
             cxx_history_rows: 1024,
+            operating: Default::default(),
             sdk,
             sdk_adoption: Default::default(),
             git,
@@ -137,6 +139,11 @@ impl Local {
     #[cfg(test)]
     pub(crate) fn on_platform(mut self, platform: Platform) -> Self {
         self.platform = platform;
+        self
+    }
+
+    pub(crate) fn with_operating(mut self, operating: crate::operating::Live) -> Self {
+        self.operating = operating;
         self
     }
 
@@ -1155,7 +1162,11 @@ impl Local {
             curl: "/usr/bin/curl".into(),
             tar: "/usr/bin/tar".into(),
             profiled: true,
-            limits: super::source::LIMITS,
+            limits: self
+                .operating
+                .read()
+                .source
+                .unwrap_or(super::source::LIMITS),
         };
         let mut source_runner = |cmd: &Command, log: &Path, run: &Path, phase| {
             let network = phase == super::source::Phase::Download;
@@ -1240,7 +1251,11 @@ impl Local {
             curl: find_on_path("curl").ok_or("sources: curl is not on PATH")?,
             tar: find_on_path("tar").ok_or("sources: tar is not on PATH")?,
             profiled: false,
-            limits: super::source::LIMITS,
+            limits: self
+                .operating
+                .read()
+                .source
+                .unwrap_or(super::source::LIMITS),
         };
         let archives = super::source::archive_dir(&self.sources_dir())?;
         let base = Path::new(&ws.build).join("hgl-ai-sources");
@@ -1328,7 +1343,12 @@ impl Local {
 
     /// A cancelled last reader must leave a trim for the periodic sweep.
     pub(crate) fn reclaim_sources(&self, path: &Path, cancel: &Cancel) {
-        if let Err(error) = super::source::trim(path, self.source_cache_bytes, cancel) {
+        let budget = self
+            .operating
+            .read()
+            .source_cache_bytes
+            .unwrap_or(self.source_cache_bytes);
+        if let Err(error) = super::source::trim(path, budget, cancel) {
             if cancel.is_cancelled() {
                 self.deferred_trims
                     .lock()
