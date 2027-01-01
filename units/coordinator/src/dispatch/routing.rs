@@ -443,6 +443,16 @@ impl Routing {
                 .any(|o| !o.sent || o.intent.missing.is_some())
     }
 
+    /// Whether a rule about places, holds or the pause can change what a sent park
+    /// without a wait says. No end can. One of an earlier version does not say, and is
+    /// looked at once.
+    pub(super) fn waits_for_a_rule(&self) -> bool {
+        self.sendback.as_ref().is_some_and(|o| {
+            let i = &o.intent;
+            i.action == "park" && i.waits.is_none() && i.rule_frees != Some(false)
+        })
+    }
+
     fn slot(&mut self, slot: Slot) -> Option<&mut Order> {
         match slot {
             Slot::Alert => self.alert.as_deref_mut(),
@@ -523,6 +533,7 @@ impl Intent {
             whole: String::new(),
             missing: None,
             waits: None,
+            rule_frees: None,
             reviewer: None,
             needs_effort: None,
             rule: None,
@@ -2008,6 +2019,15 @@ impl Handling<'_> {
                     && order.intent.needs_effort != Some(needs)
                 {
                     order.intent.needs_effort = Some(needs);
+                    rev = j.save(hub, Some(rev)).await?;
+                }
+                // What holds a park can change with no other decision.
+                if slot == Slot::Sendback
+                    && let Some(frees) = want.as_ref().and_then(|i| i.rule_frees)
+                    && let Some(order) = j.row.routing.sendback.as_mut()
+                    && order.intent.rule_frees != Some(frees)
+                {
+                    order.intent.rule_frees = Some(frees);
                     rev = j.save(hub, Some(rev)).await?;
                 }
                 continue;

@@ -1161,6 +1161,24 @@ impl Pool<'_> {
         })
     }
 
+    /// Whether a rule about places, holds or the pause can turn this refusal of a new
+    /// implementor into a start or a wait. With the task admitted nothing else may stand
+    /// in its way, such as a mix with no model. A spent account does not: once the pause
+    /// ends, the task has to be listed for the allowance. A refusal with no cause ends
+    /// with an event of the task itself.
+    pub(crate) fn rule_frees(&self, w: &Worker, class: Complexity, refused: &Refusal) -> bool {
+        if refused.cause.is_none() {
+            return false;
+        }
+        let mut active = self.snapshot.in_hand();
+        active.insert(w.task.clone());
+        let active = self.snapshot.keeping(active, &w.task);
+        match self.choose(w, class, Request::Bind, None, &active, |options, _| options) {
+            Ok(_) => true,
+            Err(why) => why.wait().is_some() || why.cause == Some(Cause::Hold),
+        }
+    }
+
     /// Of the accounts that the pick offers, the one that lets most tasks land.
     fn choose(
         &self,

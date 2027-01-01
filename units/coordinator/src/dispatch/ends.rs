@@ -34,6 +34,8 @@ pub(super) struct Look {
     pub(super) waiting: bool,
     /// Those too that a hold can keep from an account, whatever else they wait for.
     holds: bool,
+    /// Those parked by the pause, a hold or a limit of zero, which a rule alone ends.
+    rules: bool,
     /// Each of these repositories.
     repos: BTreeSet<String>,
 }
@@ -64,6 +66,7 @@ impl Look {
         self.all |= other.all;
         self.waiting |= other.waiting;
         self.holds |= other.holds;
+        self.rules |= other.rules;
         self.repos.extend(other.repos);
         self
     }
@@ -78,6 +81,7 @@ impl Look {
             || self.repos.contains(&row.task.repo)
             || (self.waiting && row.routing.waits_for_place())
             || (self.holds && row.routing.waits_beside_a_hold())
+            || (self.rules && row.routing.waits_for_a_rule())
     }
 
     /// What a change of these rules can move. Places and holds decide who can be
@@ -93,6 +97,7 @@ impl Look {
         match m.body["keys"].as_array() {
             Some(keys) if !keys.is_empty() && keys.iter().all(places) => Self {
                 holds: keys.iter().any(holds),
+                rules: true,
                 ..Self::waiting()
             },
             _ => Self::all(),
