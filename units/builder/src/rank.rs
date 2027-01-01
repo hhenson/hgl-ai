@@ -33,6 +33,18 @@ pub(crate) fn of_record(r: &Value) -> Rank {
     })
 }
 
+/// The time of the ask in `asked`, by the envelope of its request.
+pub(crate) fn asked_at(asked: &Value) -> Option<Time> {
+    crate::parse_stamp(asked["request"]["env"]["time"].as_str()?)
+}
+
+/// Count the record `r` as asked `at`, and no later than now.
+pub(crate) fn ask_at(r: &mut Value, at: Time, now: Time) {
+    let mut rank = of_record(r);
+    rank.asked = Some(at.min(now));
+    r["rank"] = serde_json::json!(rank);
+}
+
 pub(crate) fn is_gate(rank: &Rank) -> bool {
     rank.class == GATE
 }
@@ -41,7 +53,8 @@ pub(crate) fn is_main(rank: &Rank) -> bool {
     rank.class == MAIN
 }
 
-/// Lower goes first. Equal places keep the order of arrival.
+/// Lower goes first: after the gates of the repository the earliest ask. Equal places keep
+/// the order of arrival.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Place {
     /// A build of main goes after all others, and never by its age.
@@ -117,9 +130,10 @@ impl Order {
         let rank = Rank {
             class: if gate { GATE } else { &rank.class }.into(),
             priority: rank.priority && !main,
-            asked: rank.asked.filter(|_| now.is_some() && !main),
+            asked: rank.asked,
         };
-        let now = now.unwrap_or_default();
+        // Nothing has waited at the earliest time there is.
+        let now = now.filter(|_| !main).unwrap_or(Time::MIN_UTC);
         Place {
             main,
             key: key(&rank, &self.0, now, gate.then_some(running)),

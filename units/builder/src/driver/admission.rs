@@ -1882,31 +1882,25 @@ impl Client {
             .filter(|(place, n, _)| (place, *n) < (&own, arrived))
             .collect();
         line.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
-        // A gate holds back what goes after it also while it does not fit, and everything
-        // does so to main. A measured small step yields only to a gate that can run now.
-        if let Some((.., w)) = line.iter().find(|(place, _, w)| {
-            (own.main && !place.main)
-                || (!is_gate
-                    && state.is_gate(&w.run, &w.rank)
-                    && (!ask.small || w.ask.fits(view, free.bytes, &rules)))
-        }) {
-            return behind(w.ask.minimum);
-        }
-        // Otherwise backfill until the bound. Small requests may pass for one more
-        // interval, subject to the shared byte limit.
-        if !ask.small {
-            for (.., w) in &line {
-                let ahead = w.ask.minimum;
-                if view.holds(ahead, free.bytes) && (!passed || may_pass(ahead)) {
+        // Whoever can run now goes first. What cannot is passed until the backfill bound, but
+        // for a gate, and nothing passes for main. A small request passes what cannot run,
+        // and another one as small for one more interval, by the shared byte limit.
+        for (place, _, w) in &line {
+            let ahead = w.ask.minimum;
+            let gate = !is_gate && state.is_gate(&w.run, &w.rank);
+            let fits = w.ask.fits(view, free.bytes, &rules);
+            if (own.main && !place.main)
+                || (gate && !ask.small)
+                || (fits && (gate || !passed || may_pass(ahead)))
+            {
+                return behind(ahead);
+            }
+            let age = w.elapsed(now).queued;
+            if !ask.small && age >= rules.backfill {
+                if !may_pass(bytes) || age >= rules.backfill.saturating_mul(2) {
                     return behind(ahead);
                 }
-                let age = w.elapsed(now).queued;
-                if age >= rules.backfill {
-                    if !may_pass(bytes) || age >= rules.backfill.saturating_mul(2) {
-                        return behind(ahead);
-                    }
-                    passed = true;
-                }
+                passed = true;
             }
         }
         drop(line);
@@ -3579,6 +3573,80 @@ mod tests {
         drop(second);
         assert!(ask(&other).is_none());
         assert!(ask(&first).is_some());
+    }
+
+    /// Two builds that are alike, of which the one asked first came here last.
+    #[test]
+    fn the_steps_of_the_earlier_ask_go_first_whatever_came_first() {
+        let now = crate::parse_stamp("20261218T163500Z").unwrap();
+        for (section, older_first) in [(json!({}), true), (json!({"queue_order":{"a":[]}}), false)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let free = Arc::new(Mutex::new(0));
+            let ([_, host], at) = sharing_pools(dir.path(), &free, (0, 0));
+            host.set_order(Order::read(&section, "a").unwrap());
+            host.set_wall(|| Arc::new(ScriptedClock::new(now)));
+            let gate = |run: &str, seconds| {
+                let rank = Rank {
+                    asked: Some(now - chrono::Duration::seconds(seconds)),
+                    ..rank::of("gate")
+                };
+                host.build().ranked(rank, run).for_run(run).client(|| {})
+            };
+            let (newer, older) = (gate("newer", 10), gate("older", 40));
+            let work = step("jobs=8\nmemory_per_job_mib=1024");
+            let ask = |c: &Client| c.admit(0, "demo", &work, 1).unwrap();
+            at(1);
+            assert!(ask(&newer).is_none());
+            at(2);
+            assert!(ask(&older).is_none());
+            *free.lock().unwrap() = 8 << 30;
+            let (first, second) = match older_first {
+                true => (&older, &newer),
+                false => (&newer, &older),
+            };
+            assert!(ask(second).is_none(), "{section}");
+            assert!(ask(first).is_some(), "{section}");
+        }
+    }
+
+    #[test]
+    fn a_small_gate_passes_a_ready_only_while_that_cannot_run() {
+        let host = Host::new(100, 8, true);
+        let ready_first = json!({"queue_order":{"a":["ready","gate","artifact","iterate"]}});
+        host.set_order(Order::read(&ready_first, "a").unwrap());
+        let busy = host.build().client(|| {}).take(60, false).unwrap();
+        let ready = host.build().of("ready").client(|| {});
+        let gate = host.build().of("gate").client(|| {});
+        let small = || {
+            let ask = Ask {
+                small: true,
+                ..5.into()
+            };
+            let mut state = host.state.lock().unwrap();
+            gate.request(&mut state, 0, ask, || Duration::ZERO, true)
+        };
+        assert!(ready.take(70, true).is_none());
+        assert!(small().is_some());
+        drop(busy);
+        assert!(small().is_none());
+        assert!(ready.take(70, true).is_some());
+        assert!(small().is_some());
+    }
+
+    /// An idle pool with too little free for the estimate of a whole-pool step.
+    #[test]
+    fn a_step_that_the_idle_minimum_holds_back_is_passed_by_one_that_fits() {
+        const G: u64 = 1 << 30;
+        let host = measured_pool(16 * G, Arc::new(Mutex::new(4 * G)), None);
+        let ready_first = json!({"queue_order":{"a":["ready","gate","artifact","iterate"]}});
+        host.set_order(Order::read(&ready_first, "a").unwrap());
+        let ready = host.build().of("ready").client(|| {});
+        let gate = host.build().of("gate").client(|| {});
+        let whole = step("jobs=16\nmemory_per_job_mib=1024");
+        assert!(ready.admit(0, "demo", &whole, 1).unwrap().is_none());
+        let one = step("jobs=1\nmemory_per_job_mib=1024");
+        assert!(gate.admit(0, "demo", &one, 1).unwrap().is_some());
     }
 
     /// Only a gate holds back what would fit, until the backfill window expires.

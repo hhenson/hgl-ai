@@ -1104,7 +1104,7 @@ impl Worker {
         id: &str,
         issue: u64,
         asked: Value,
-        seq: u64,
+        landed: &Message,
     ) -> Result<()> {
         let name = claim_doc(id);
         if h.doc_get(&name).await?.is_none() {
@@ -1120,7 +1120,8 @@ impl Worker {
             let here = &self.lane.cfg.host;
             let owner = selected.as_ref().unwrap_or(here);
             let candidate = json!({"host":owner,
-                "unsupported":selected.is_none(), "asked":asked, "landing":issue, "landing_seq":seq});
+                "unsupported":selected.is_none(), "asked":asked, "landing":issue, "landing_seq":landed.place.seq,
+                "asked_at":utc_stamp(landed.env.time)});
             match h.doc_create(&name, candidate).await {
                 // Its owner may not have come to this landing yet.
                 Ok(_) if owner != here => {
@@ -1275,6 +1276,13 @@ impl Worker {
             r["landing"] = issue.into();
             if let Some(seq) = claim.value.get("landing_seq") {
                 r["landing_seq"] = seq.clone();
+            }
+            // Its owner may come to the claim much later than the landing.
+            if let Some(at) = claim.value["asked_at"]
+                .as_str()
+                .and_then(crate::parse_stamp)
+            {
+                rank::ask_at(&mut r, at, h.clock().now());
             }
             let unavailable = claim.value["unsupported"] == true;
             if unavailable {

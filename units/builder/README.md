@@ -146,8 +146,9 @@ the issue's priority wins. The builder reads `priority` from
 `doc.state.task.<repo>.<issue>` on joining the line. Landed artifacts use
 the issue saved in `landing`. A missing, failed or
 outstanding read counts as ordinary and never holds a start. Gate ties
-still favour a repository with fewer gates running, then arrival order.
-After 60 minutes from when the builder took the ask, eligible builds go first,
+still favour a repository with fewer gates running. Then the earliest ask goes
+first, and last the order of arrival.
+After 60 minutes from the time of the request, eligible builds go first,
 oldest first, including after a restart or a move.
 
 The record carries this as `rank`: `class`, `priority` and `asked`. The steps of

@@ -2510,6 +2510,78 @@ async fn priority_and_age_survive_rejoining_the_queue() {
     }
 }
 
+/// The hub may or may not have the last statement of the queue, so the record is read again.
+#[tokio::test(start_paused = true)]
+async fn a_lost_statement_of_the_queue_leaves_the_rank_of_the_grant() {
+    let (memory, h) = hub();
+    let root = tempfile::tempdir().unwrap();
+    let worker = worker(root.path()).await;
+    memory
+        .connect("state")
+        .doc_create(
+            "doc.state.task.demo.2",
+            json!({"repo":"demo","issue":2,"priority":true}),
+        )
+        .await
+        .unwrap();
+    let mut r = record(FIRST, "queued");
+    r["asked"] = json!({"request":{"env":{"about":{"issue":2}}}});
+    h.doc_create(&key(FIRST), r).await.unwrap();
+    let mut d = get(h.as_ref(), FIRST).await.unwrap();
+    let busy = worker.slots.acquire().await.unwrap();
+    let end = Cancel::default();
+    let mut claim = Box::pin(worker.claim(h.as_ref(), &mut d, &end));
+    memory.cut(&key(FIRST), 0);
+    assert!(claim.as_mut().now_or_never().is_none());
+    let row = get(h.as_ref(), FIRST).await.unwrap().value;
+    assert_ne!(row["rank"]["priority"], true, "{row}");
+    drop(busy);
+    drop(claim.await.unwrap().unwrap());
+    let row = get(h.as_ref(), FIRST).await.unwrap().value;
+    assert_eq!(row["status"], "running");
+    assert_eq!(row["rank"]["priority"], true, "{row}");
+}
+
+/// The wait counts from the request, but from `again` for a build that is asked again.
+#[tokio::test(start_paused = true)]
+async fn a_late_request_keeps_its_time_and_again_has_its_own() {
+    let (_, h) = hub();
+    let root = tempfile::tempdir().unwrap();
+    let worker = worker(root.path()).await;
+    worker.quiesce();
+    let now = h.clock().now();
+    let at = |minutes| now + chrono::Duration::minutes(minutes);
+    let ask = |minutes| {
+        let env = json!({"time":utc_stamp(at(minutes))});
+        json!({"request":{"env":env,"body":{"purpose":"ready"}}})
+    };
+    let asked = |minutes| {
+        let r = worker.initial(h.as_ref(), FIRST, ask(minutes));
+        rank::of_record(&r).asked.unwrap()
+    };
+    assert_eq!(asked(-30), at(-30));
+    assert_eq!(asked(30), now, "a clock that is ahead");
+
+    let old = record(FIRST, "not-run");
+    h.doc_create(&key(FIRST), old.clone()).await.unwrap();
+    let mut m = message(&json!({}));
+    m.env.time = at(-5);
+    let again = worker.again_as(h.clone(), &m, &old, "again", SECOND.into());
+    again.await.unwrap();
+    let again = get(h.as_ref(), SECOND).await.unwrap().value;
+    assert_eq!(rank::of_record(&again).asked, Some(at(-5)));
+}
+
+#[test]
+fn a_move_keeps_the_age_of_a_record_without_a_rank() {
+    let old = json!({"purpose":"ready","started_at":"20261218T163500Z"});
+    let mut next = json!({"purpose":"ready","started_at":"20261218T173500Z",
+        "rank":{"class":"ready","asked":"2026-12-18T17:35:00Z"}});
+    absent::keep(&old, &mut next);
+    assert_eq!(next["started_at"], old["started_at"]);
+    assert_eq!(rank::of_record(&next), rank::of_record(&old));
+}
+
 /// hgl-ai#8247: its steps wait by this rank, so it has the priority without a wait too.
 #[tokio::test(start_paused = true)]
 async fn a_build_that_starts_at_once_records_the_rank_of_its_ask() {

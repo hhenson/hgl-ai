@@ -241,6 +241,7 @@ impl Worker {
             });
         }
         let mut r = self.initial(h.as_ref(), &id, old["asked"].clone());
+        rank::ask_at(&mut r, m.env.time, h.clock().now());
         if !old["asked_order"].is_null() {
             r["asked_order"] = old["asked_order"].clone();
         }

@@ -64,6 +64,31 @@ mod tests {
         }
     }
 
+    /// A build that moves here keeps the time of its ask.
+    #[tokio::test(start_paused = true)]
+    async fn the_earlier_ask_goes_first_whatever_came_first() {
+        for (section, older_first) in [(json!({}), true), (json!({"queue_order":{"a":[]}}), false)]
+        {
+            let places = Places::new(1);
+            let ranks = Order::read(&section, "a").unwrap();
+            places.configure(1, BTreeMap::new(), ranks);
+            let ask = |n, asked: &str| {
+                let mut r = gate("demo", n);
+                r["rank"] = json!({"class":"gate","asked":asked});
+                places.build(n, &r).unwrap()
+            };
+            let newer = ask(1, "2026-12-18T16:35:30Z");
+            let older = ask(2, "2026-12-18T16:35:00Z");
+            let (first, second) = match older_first {
+                true => (&older, &newer),
+                false => (&newer, &older),
+            };
+            assert!(second.take().is_none(), "{section}");
+            drop(first.take().unwrap());
+            assert!(second.take().is_some());
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn main_waits_behind_later_ready_and_gate() {
         let places = Places::new(1);
@@ -1161,6 +1186,7 @@ impl Worker {
         // What an earlier wait read of the priority counts no more.
         let mut rank = rank::of_record(&row.doc.value);
         rank.priority = false;
+        row.granted = None;
         row.doc.value["rank"] = json!(rank);
         self.slots.0.send_if_modified(|held| {
             held.clock.get_or_insert_with(|| h.clock());
@@ -1201,6 +1227,7 @@ impl Worker {
         // The steps of the build have the rank with which it got its place.
         rank.priority = label.output_mut().is_some_and(|priority| *priority);
         row.doc.value["rank"] = json!(rank);
+        row.granted = Some(rank);
         Ok(taken)
     }
 

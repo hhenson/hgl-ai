@@ -449,13 +449,14 @@ impl Worker {
         self.admin = admin;
         self
     }
-    /// The record of a build that is asked now. Its `rank` is made here alone: a move keeps
-    /// it, and the line adds the priority of the task.
+    /// The record of a build for what was `asked`. Its `rank` is made here, with the time of
+    /// the request. A build that is asked anew has [`rank::ask_at`] its own time, a move keeps
+    /// the rank, and the line adds the priority of the task.
     fn initial(&self, h: &dyn Hub, id: &str, asked: Value) -> Value {
         let b = asked_body(&asked);
         let now = h.clock().now();
         let rank = Rank {
-            asked: Some(now),
+            asked: Some(rank::asked_at(&asked).map_or(now, |at| at.min(now))),
             ..rank::of(b["purpose"].as_str().unwrap_or_default())
         };
         let mut r = json!({"v":1,"repo":b["repo"],"id":id,"unit":b["unit"],"purpose":b["purpose"],
@@ -792,8 +793,7 @@ impl Worker {
                         // An ID that is held for another build stays that one's, so another
                         // delivery comes to the same one again.
                         for n in 1.. {
-                            let placed =
-                                self.place_artifact(h.clone(), &id, issue, asked(&id), m.place.seq);
+                            let placed = self.place_artifact(h.clone(), &id, issue, asked(&id), m);
                             match placed.await {
                                 Err(error) if error.is::<IdTaken>() => {
                                     id = next_id(m, &format!("{name}-{platform}-{n}"));
@@ -809,6 +809,7 @@ impl Worker {
                         let mut r = self.initial(h.as_ref(), &id, asked);
                         r["landing"] = issue.into();
                         r["landing_seq"] = m.place.seq.into();
+                        rank::ask_at(&mut r, m.env.time, h.clock().now());
                         // The event service owns retries and must be able to
                         // mark the landing stuck for skip and unskip.
                         let mut created = Creation::New;

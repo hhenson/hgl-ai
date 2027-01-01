@@ -194,6 +194,8 @@ impl Worker {
             }
             let by = free_id(h, id).await?;
             let mut r = self.initial(h, &by, old["asked"].clone());
+            let now = h.clock().now();
+            rank::ask_at(&mut r, now, now);
             retry_of(&mut r, old);
             if !old["without"].is_null() {
                 r["without"] = old["without"].clone();
