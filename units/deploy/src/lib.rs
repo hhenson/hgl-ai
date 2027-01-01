@@ -11,6 +11,7 @@ mod files;
 pub mod health;
 mod held;
 mod image;
+mod kits;
 pub mod limits;
 pub mod line;
 pub mod local;
