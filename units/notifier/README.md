@@ -120,7 +120,7 @@ unless it is set otherwise. Where they would have more, the parts are cut shorte
 ### The digest
 
 On each `evt.scheduler.tick` of the `digest` schedule (that has not passed its `not_after`),
-the notifier reads the `EVT` stream by place (`event_next`) from after the last settled
+the notifier reads the `EVT` stream by place in filtered batches (`event_batch`) from after the last settled
 digest through the tick's place, so events passed over earlier are not lost while the hub
 holds them. Events that already received an immediate `doc.notifier.item.<id>` when handled
 are skipped, preserving the routing decision made at handle time even if `urgent` rules
@@ -132,6 +132,11 @@ change later:
 - overrides (`evt.<unit>.override`), counted by unit and way;
 - currently set-aside messages (`aside` of `doc.state.unit.*`, joining multi-part sets and
   ignoring `withdrawn` documents).
+
+The queue keeps the digest scan and each urgent question's last checked place in memory
+across retries. After a restart these reads begin again at the settled boundary or the
+question. A skipped expired tick records its place in the `missed`
+field of `doc.notifier.digest`. Health warns until `through` reaches it.
 
 If nothing is in the window and nothing is set aside, the cursor advances and nothing is sent.
 Otherwise one `doc.notifier.item.<tick id>` is written (`high` priority when open `p2`
@@ -318,7 +323,9 @@ hour before it. `hgl-ai report list --gate-speed` shows the retained reports, up
 - **An hour waits** while a gate that was asked by its end has no result, up to 6 hours after the
   gate was asked. Then the hours that ended in that time are reported as partial, and no later
   hour counts that gate as open. It is tried each minute, and no urgent event waits for it. Hours that were
-  missed are reported in their order at the next tick.
+  missed are reported in their order at the next tick. While an hour waits, the reporter
+  keeps the build and run names up to date from changes, reads new records and refreshes
+  outstanding gates. A restart or a change of repositories starts a fresh read.
 - **The page.** The first hour in which the first repository has a median under the target (15 minutes by default) on both
   platforms, and whose records are complete, sends the owner one urgent item,
   `doc.notifier.item.gate-speed-lift`, delivered as any other. No row of `urgent` covers it, and it
@@ -381,12 +388,14 @@ follow one ntfy topic or Slack channel, or name both in `to`.
 | `stall_repeat_min_seconds` | 3600 | 1 to 86400 | First wait before an active stall is pushed again |
 | `stall_repeat_max_seconds` | 28800 | 1 to 604800 | Up to which an active stall's repeat wait doubles |
 | `wake_most_minutes` | 1440 | 1 to 10080 | Caps `gather_minutes` and each row's `minutes` in `wakes`. Each write of `doc.notifier.wakes` has it as `most_minutes` |
+| `event_batch` | 256 | 1 to 4096 | EVT steps per read for digest and question scans |
 | `wake_row_bytes` | 1024 | 512 to 16384 | Bytes of a row of `wakes`, as JSON, that the record keeps whole |
 
 ### Live rules
 
-The `notifier` section of `doc.rules.v2` overrides the tuning fields above and
-the ordered `gate_speed` repository list. Omitted fields inherit the host file
+The `notifier` section of `doc.rules.v2` overrides the tuning fields above except
+for `event_batch`, which follows the host file. It also overrides the ordered
+`gate_speed` repository list. Omitted fields inherit the host file
 or the defaults above. An empty `gate_speed` list disables the report. Retry
 and stall repeat minima must fit their effective maxima. The running service's
 `operating settings` health check shows effective values and warns when it keeps
@@ -432,7 +441,7 @@ Copied at `fae84b3177ab514c1e0b390b6f6fa8a98cfec344`.
 | `crates/notify/src/{lib,http,email,secret,tests}.rs` | `src/notify/` | The attempt's time-out is a setting |
 | `Notify`, `SmtpTls` and the channel checks of `crates/config/src/console.rs` | `src/channel.rs` | `to` is required: there are no console users here |
 | `on_new_question`, `on_status_from`, `tell_status`, `send_disk`, `p1_retry`, `disk_retry`, `p1_backoff`, `p1_loop`, `restore`, `restore_disk`, `undelivered` of `crates/console/src/service.rs` | `src/item.rs`, `src/sender.rs`, `src/service.rs` | The lists under `P1_KEY` and `DISK_KEY` are one document for each item, each with its own wait. The rules' rows replace the alert markers |
-| `crates/owner/src/digest.rs` and `p2_batch`, `p2_prune`, `p2_round` of `crates/console/src/service.rs` (at `825164c7a`) | `src/digest.rs`, `src/sender.rs`, `src/service.rs` | Triggered by `evt.scheduler.tick` (`digest`), reads `EVT` by place (`event_next`) and `doc.state.unit.*`, delivers through `doc.notifier.item.<tick id>`, advances `doc.notifier.digest` only after settlement |
+| `crates/owner/src/digest.rs` and `p2_batch`, `p2_prune`, `p2_round` of `crates/console/src/service.rs` (at `825164c7a`) | `src/digest.rs`, `src/sender.rs`, `src/service.rs` | Triggered by `evt.scheduler.tick` (`digest`), reads `EVT` by place in filtered batches (`event_batch`) and `doc.state.unit.*`, delivers through `doc.notifier.item.<tick id>`, advances `doc.notifier.digest` only after settlement |
 
 Copied at `825164c7a`, the commit that hgl-ai#5320 was checked at.
 

@@ -179,7 +179,9 @@ wait for the owner, with the escalation's reason or, under the label, the note's
 The answer or the close of a question takes that question off the list. The task then
 waits for what is left, so for `change` where that is issues. Where nothing is left it
 waits no longer for that event, also under the label `blocked`, and where the event or
-its `escalate` comes after the question ended.
+its `escalate` comes after the question ended. An event that starts no wait leaves an
+earlier one as it is, with the text of its own event under the label. An `escalate` of an
+earlier event than the one waited for changes nothing.
 
 `evt.roles.blocked` with `commit_refused` makes the task wait for `change`, with
 the rule, file and line in `state.detail` (hgl-ai#4243). Of several it gives the
@@ -257,9 +259,14 @@ as split in hgl-ai#2391. All paths below are relative to the v2 source tree.
 
 For #2669 the same port keeps the table and pipeline tests. No tests were
 omitted from #2391. Typed requester and ask matching has no v2 source.
-State reads built v1 to v4. A name selects a control seat. Worker and
-topic results use the kit's seat parts. Only the request envelope ID
-correlates a result with its ask, within that seat and task.
+State reads built v1 to v4 and verdicts v1 and v2. A v2 verdict of a Ready
+counts only once State has seen the build that it names, for the same ask, and
+only if its `head`, `base_sha` and `tree` are those of that build. A verdict
+with neither `base_sha` nor `tree`, of a head alone, is not compared by tree.
+One that comes before its build takes effect right after the build, unless its
+ask has ended by then (hgl-ai#7392). A name selects a control seat. Worker and
+topic results use the kit's seat parts. Only the request envelope ID correlates
+a result with its ask, within that seat and task.
 A result of any version ends the progress of its build, also progress that is
 delivered after it. A compile-only v3 that passed is `compiled` in the timeline
 and no test verdict. When a pull request closes, builder progress that names it
@@ -435,6 +442,18 @@ request resumes from its journal. A new writer can keep the finished result
 in its own document and project events while the copy is unavailable.
 The kit receives no final answer until the result
 copy is safe.
+
+### A slow hub
+
+```toml
+[state]
+answer_for = "60s"   # how long the service waits for the hub's answer to one write or read
+```
+
+From 6 to 600 seconds, read at the start. The hub can take many seconds for the first write to
+a document that is old, and a service that gives up there folds the whole history again. A
+write names the revision that it replaces and is not sent again. If its answer is lost, the
+next pass reads the document first, and writes only what differs.
 
 ### Operating rules
 

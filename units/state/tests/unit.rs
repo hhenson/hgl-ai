@@ -9698,6 +9698,68 @@ async fn a_question_that_ends_leaves_what_else_the_block_waits_for() {
 }
 
 #[tokio::test]
+async fn each_report_keeps_its_own_wait_and_escalation() {
+    let (ask, over) = ("q-0123abcd", "q-1234abcd");
+    let thread = |id: &str| json!({"thread":id});
+    let issue = json!({"issue":{"repo":"demo","issue":41}});
+    let mut first = blocked_on(json!([thread(ask)]));
+    first["body"]["text"] = json!("Blocked: the first question.");
+    let mut mixed = blocked_on(json!([thread(ask), issue]));
+    mixed["body"]["text"] = json!("Blocked: the first question.");
+    let late = blocked_on(json!([thread(over)]));
+    let mut late_asked = late.clone();
+    late_asked["env"]["about"]["ask"] = json!(over);
+    let mut answer = example("evt.owner.answer.v1", "accept");
+    answer["env"]["about"] = json!({"repo":"demo","issue":12});
+    let close = |id: &str| owner_override("close", id, "done");
+    let escalate = |place: u64| {
+        let mut v = park();
+        v["body"]["action"] = json!("escalate");
+        v["body"]["rule"] = json!("worker-blocked");
+        v["body"]["trigger"] = json!(place);
+        v
+    };
+    let label = || labelled(&["blocked"]);
+    // A report with nothing left leaves the wait of the one before it.
+    for late in [late, late_asked] {
+        for end in [answer.clone(), close(ask)] {
+            let events = [close(over), first.clone(), late.clone(), end.clone()];
+            let states = tasks_after(&events).await;
+            assert_waits(&states[2], "owner", "blocked");
+            assert_eq!(states[3]["state"]["name"], "QUEUED", "{}", states[3]);
+            let events = [
+                close(over),
+                mixed.clone(),
+                late.clone(),
+                label(),
+                escalate(3),
+                end,
+            ];
+            let states = tasks_after(&events).await;
+            assert_waits(&states[3], "owner", "the first question");
+            assert_eq!(states[4]["state"], states[3]["state"]);
+            assert_waits(&states[5], "change", "demo#41");
+        }
+    }
+    // A late escalation of an earlier report leaves the wait of a later one,
+    // whether the earlier is over or not.
+    let second = blocked_on(json!([issue]));
+    for events in [
+        vec![first.clone(), answer, second.clone(), escalate(1)],
+        vec![first.clone(), close(ask), second.clone(), escalate(1)],
+        vec![first.clone(), second.clone(), escalate(1)],
+        vec![first, second.clone(), label(), escalate(1)],
+    ] {
+        let state = last_state(&events).await;
+        assert_eq!(state["for"], "change", "{state}");
+        assert_eq!(state["detail"], "demo#41", "{state}");
+    }
+    let state = last_state(&[mixed, second, escalate(2)]).await;
+    assert_eq!(state["for"], "owner", "{state}");
+    assert_eq!(state["detail"], "waiting for a dependency", "{state}");
+}
+
+#[tokio::test]
 async fn an_escalated_wait_of_an_unknown_kind_keeps_the_notes_text_under_the_label() {
     let mut unknown = blocked_on(json!([{"later-kind":{"any":1}}]));
     let text = "Blocked: demo#12 waits for a release of the kit.";

@@ -426,8 +426,10 @@ pub trait Executor: Send + Sync {
         Ok(ws.clone())
     }
     /// The last attempt of `step` is over. `keep` its changes for a step that
-    /// builds on it.
-    fn settle(&self, _step: &StepSpec, _keep: bool) {}
+    /// builds on it. Return true only for a verified empty change set.
+    fn settle(&self, _step: &StepSpec, _keep: bool) -> bool {
+        false
+    }
     /// Why no host can start `script`, the `run` of a step, whatever the pack has.
     fn check_command(&self, _script: &str) -> Result<(), String> {
         Ok(())

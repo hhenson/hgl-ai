@@ -835,7 +835,7 @@ mod tests {
 
 /// Only the retained document can supply a production policy. No deserializer
 /// or external struct literal can construct the judge input.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct PolicyDoc {
     pub(crate) flow: Value,
     revision: u64,

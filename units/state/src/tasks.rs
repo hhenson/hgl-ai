@@ -173,23 +173,23 @@ struct Hold {
     since: String,
 }
 
-// What a blocked note says, its place, and what of its `waits_for` is not over
-// as far as the owner's questions tell. `awaited` is None without a list that
-// counts, and empty once every entry is over.
+// What an evt.roles.blocked says, the question of its envelope, and what of its
+// `waits_for` is not over as far as the owner's questions tell. `awaited` is None
+// without a list that counts, and empty once every entry is over.
 #[derive(Clone, Serialize, Deserialize)]
-struct BlockedNote {
-    place: u64,
+struct Report {
     text: String,
+    ask: Option<String>,
     awaited: Option<Vec<Awaited>>,
     named: Option<NamedWait>,
 }
 
-impl BlockedNote {
-    fn new(place: u64, text: String, awaited: Option<Vec<Awaited>>) -> Self {
+impl Report {
+    fn new(text: String, ask: Option<String>, awaited: Option<Vec<Awaited>>) -> Self {
         let named = awaited.as_deref().and_then(named_wait);
         Self {
-            place,
             text,
+            ask,
             awaited,
             named,
         }
@@ -209,7 +209,12 @@ impl BlockedNote {
             self.named = named_wait(awaited);
         }
     }
-    /// What the task waits for by this note, and the detail.
+    /// Whether its question is over, so that an escalation has none to wait for.
+    fn is_answered(&self) -> bool {
+        let over = |ask: &String| self.awaited.is_some() && !self.awaits(ask);
+        self.ask.as_ref().is_some_and(over)
+    }
+    /// What the task waits for by this report, and the detail.
     fn wait(&self) -> (String, String) {
         match &self.named {
             Some(named) => (named.on.clone(), named.detail.clone()),
@@ -392,8 +397,9 @@ pub(super) struct Work {
     // The wait that each report of work that was not run began, by the
     // report's EVT place. The coordinator's decision names that place.
     not_run: BTreeMap<u64, Wait>,
-    // The question of each evt.roles.blocked that named one, by its place.
-    blocked_asks: BTreeMap<u64, String>,
+    // Each evt.roles.blocked by its place, save one of a refused commit. A wait
+    // or an escalation can be for another than the last.
+    reports: BTreeMap<u64, Report>,
     // The places of the events that told of a refused commit.
     refused_commits: BTreeSet<u64>,
     // The ends of turns that a restart cut short before any commit.
@@ -407,8 +413,8 @@ pub(super) struct Work {
     ready_at: Option<u64>,
     // The place of the event that last began the task again after an end.
     revived: u64,
-    // What the last blocked note says, until the next Ready.
-    blocked_note: Option<BlockedNote>,
+    // The place of the last report, until the next Ready.
+    last_report: Option<u64>,
     stopped: Option<Stopped>,
     done: bool,
     // The task's number is a pull request's, and that is closed. It is apart from
@@ -427,6 +433,14 @@ pub(super) struct Work {
     // The units that the issue's labels name.
     units: BTreeSet<String>,
     timeline: Vec<Value>,
+    // What changed since `render`: the task, and its timeline.
+    #[serde(skip)]
+    due: bool,
+    #[serde(skip)]
+    due_rows: bool,
+    #[cfg(test)]
+    #[serde(skip)]
+    pub renders: usize,
     bytes: usize,
     part: usize,
     first: Value,
@@ -454,7 +468,7 @@ impl Work {
     fn settle(&mut self) {
         self.landing = None;
         self.ready_at = None;
-        self.blocked_note = None;
+        self.last_report = None;
         self.stopped = None;
         self.waiting.clear();
         self.reviews.clear();
@@ -678,7 +692,7 @@ impl Work {
         self.row["headline"].as_str()
     }
     pub fn waiting_on_ask(&self, ask: &str) -> bool {
-        if self.blocked_note.as_ref().is_some_and(|n| n.awaits(ask)) {
+        if !self.is_done() && self.reports.values().any(|report| report.awaits(ask)) {
             return true;
         }
         self.waiting
@@ -707,12 +721,9 @@ impl Work {
         if ask.is_none() {
             // An escalated block names only its event. It waits on the same
             // question, so what ends that wait ends this one.
-            ask = escalated.and_then(|at| self.blocked_asks.get(&at).cloned());
+            ask = escalated.and_then(|at| self.reports.get(&at)?.ask.clone());
         }
         if e.kind == "evt.roles.blocked" {
-            if let Some(ask) = &ask {
-                self.blocked_asks.insert(place, ask.clone());
-            }
             // The role event has no turn id. Match only a unique active seat.
             let env = &e.msg.env;
             let parts = env.seat_parts.as_ref().map(|s| fleet::address(&json!(s)));
@@ -733,24 +744,25 @@ impl Work {
                 });
             }
         }
-        // A report whose every entry is over starts no wait, and neither does
-        // its escalation, nor one that comes after the end of its question.
-        if let Some(note) = &self.blocked_note {
-            let late = escalated == Some(note.place);
-            let asked = ask.as_ref().filter(|_| late && note.awaited.is_some());
-            if (note.is_over() && (late || note.place == place))
-                || asked.is_some_and(|ask| !note.awaits(ask))
-            {
-                return;
-            }
+        // A report whose every entry is over starts no wait. Neither does an
+        // escalation that comes after that, after the end of its question, or
+        // while the task waits for a later report.
+        if self.reports.get(&place).is_some_and(Report::is_over) {
+            return;
+        }
+        if let Some(at) = escalated
+            && let Some(report) = self.reports.get(&at)
+            && (report.is_over() || report.is_answered() || self.waits_for_later(at))
+        {
+            return;
         }
         // Nothing will answer a closed question, whichever event came first.
         // It starts no wait, so it replaces none either, unless the report
         // names something else that is not over.
         let closed = |id: &String| fleet.closed_asks.contains(id);
         if ask.as_ref().is_some_and(closed) {
-            let note = self.blocked_note.as_ref();
-            if !note.is_some_and(|note| note.place == place && note.awaited.is_some()) {
+            let report = self.reports.get(&place);
+            if report.is_none_or(|report| report.awaited.is_none()) {
                 return;
             }
             ask = None;
@@ -841,26 +853,26 @@ impl Work {
         });
     }
     fn resolve_ask(&mut self, ask: &str, origin: u64, e: &Event) {
-        // The wait of the last blocked note, or of its escalation, goes on for
-        // what else the note names.
+        // The wait that stands for a report, or for its escalation, goes on for
+        // what else the report names. A later report need not have ended it.
         let mut rest = None;
-        if let Some(note) = &mut self.blocked_note
-            && note.place < origin
-            && note.awaits(ask)
-        {
-            note.resolve(ask);
+        for (&place, report) in self.reports.range_mut(..origin) {
+            if !report.awaits(ask) {
+                continue;
+            }
+            report.resolve(ask);
             if let Some(stopped) = &mut self.stopped
-                && stopped.said == note.place
+                && stopped.said == place
                 && stopped.wait < origin
                 && let Some(key) = self
                     .waiting
                     .keys()
                     .find(|key| matches!(key, Wait::Owner { place, .. } if *place == stopped.wait))
                 && let Some(wait) = self.waiting.remove(&key.clone())
-                && !note.is_over()
+                && !report.is_over()
             {
-                stopped.wait = note.place;
-                rest = Some((note.place, note.wait(), wait));
+                stopped.wait = place;
+                rest = Some((place, report.wait(), wait));
             }
         }
         self.waiting.retain(|key, _| {
@@ -908,7 +920,7 @@ impl Work {
         self.unblock(ready.place);
         self.ready_at = self.ready_at.max(Some(ready.place));
         // The forge can confirm a Ready after a newer block.
-        self.blocked_note.take_if(|note| note.place < ready.place);
+        self.last_report.take_if(|place| *place < ready.place);
         self.fixing = false;
         let mut authors = self.turns.values_mut().filter(|turn| {
             turn.state == "CODING"
@@ -1480,9 +1492,11 @@ impl Work {
                 if let Some(awaited) = &mut awaited {
                     awaited.retain(|entry| !matches!(entry, Awaited::Thread(id) if closed(id)));
                 }
-                let note = BlockedNote::new(e.msg.place.seq, text, awaited);
-                let (on, detail) = note.wait();
-                self.blocked_note = Some(note);
+                let ask = e.about["ask"].as_str().map(str::to_owned);
+                let report = Report::new(text, ask, awaited);
+                let (on, detail) = report.wait();
+                self.reports.insert(e.msg.place.seq, report);
+                self.last_report = Some(e.msg.place.seq);
                 self.block(e, &on, &detail, fleet)
             }
             // Helper done closes the helper's assignment. The requester
@@ -1738,11 +1752,9 @@ impl Work {
                 &landing.detail
             } else if wait.on == "owner"
                 && self.stands_for_block(key)
-                && let Some(note) = self.block_named()
-                // The note's own wait, and not its escalation, names these.
-                && !(note.named.is_some() && self.stopped.as_ref().is_some_and(|s| s.wait == note.place))
+                && let Some(said) = self.block_text()
             {
-                &note.text
+                said
             } else {
                 &wait.detail
             };
@@ -1753,12 +1765,12 @@ impl Work {
                 matches!(key, Wait::Admission { paused: true, .. }),
             );
         }
-        // The label outlasts the wait that the note began, unless the note
+        // The label outlasts the wait that the report began, unless the report
         // named what it waited for and all of that is over.
-        if let Some(note) = self.block_named().filter(|note| !note.is_over()) {
-            return match &note.named {
+        if let Some(report) = self.labelled_report().filter(|report| !report.is_over()) {
+            return match &report.named {
                 Some(named) => ("WAITING", &named.on, &named.detail, false),
-                None => ("WAITING", "owner", &note.text, false),
+                None => ("WAITING", "owner", &report.text, false),
             };
         }
         ("QUEUED", "", "", false)
@@ -1768,11 +1780,31 @@ impl Work {
         let stopped = self.stopped.as_ref();
         matches!(key, Wait::Owner { place, .. } if stopped.is_some_and(|s| s.wait == *place))
     }
-    /// The last blocked note, while the issue has the label `blocked`.
-    fn block_named(&self) -> Option<&BlockedNote> {
+    /// Whether the task waits for a report after the one at `place`.
+    fn waits_for_later(&self, place: u64) -> bool {
+        let said = self.stopped.as_ref().map(|stopped| stopped.said);
+        said.is_some_and(|said| said > place && self.reports.contains_key(&said))
+            && self.waiting.keys().any(|key| self.stands_for_block(key))
+    }
+    /// The last report, while the issue has the label `blocked`.
+    fn labelled_report(&self) -> Option<&Report> {
         let blocked = |name: &Value| text(name).eq_ignore_ascii_case("blocked");
         let labelled = rows(&self.row["labels"]).iter().any(blocked);
-        self.blocked_note.as_ref().filter(|_| labelled)
+        let last = self.last_report.filter(|_| labelled)?;
+        self.reports.get(&last)
+    }
+    /// What the label makes of the owner's wait that stands for a blocked turn:
+    /// the text of the last report, or of the one waited for where the last is
+    /// over. A report's own wait, unlike its escalation, keeps what it names.
+    fn block_text(&self) -> Option<&String> {
+        let last = self.labelled_report()?;
+        let stopped = self.stopped.as_ref()?;
+        let own = self.reports.get(&stopped.wait);
+        if own.is_some_and(|report| report.named.is_some()) {
+            return None;
+        }
+        let waited = self.reports.get(&stopped.said).filter(|_| last.is_over());
+        Some(&waited.unwrap_or(last).text)
     }
     /// Whether a note or a binding that the task waits for is the seat's.
     fn awaits(&self, inbox: &str) -> bool {
@@ -2191,19 +2223,54 @@ impl Work {
         if !self.is_done() || self.first.get("done_at").is_none() {
             self.append(t, e, row, out);
         }
-        out.insert(format!("doc.state.task.{}", t.key()), self.row.clone());
+        self.due = true;
+        if !e.far {
+            self.render(t, out);
+        }
         ended
     }
+    pub fn is_due(&self) -> bool {
+        self.due
+    }
+    // The task and its timeline as the last event left them.
+    pub fn render(&mut self, t: &Task, out: &mut BTreeMap<String, Value>) {
+        #[cfg(test)]
+        {
+            self.renders += 1;
+        }
+        if std::mem::take(&mut self.due_rows) {
+            self.render_part(t, out);
+            let key = format!("doc.state.timeline.{}", t.key());
+            out.insert(key, self.first.clone());
+        }
+        out.insert(format!("doc.state.task.{}", t.key()), self.row.clone());
+        self.due = false;
+    }
+    fn render_part(&mut self, t: &Task, out: &mut BTreeMap<String, Value>) {
+        if self.part == 0 {
+            self.first["rows"] = json!(self.timeline);
+            return;
+        }
+        let n = self.part + 1;
+        let mut tail = t.value();
+        tail["part"] = json!(n);
+        tail["folded"] = self.first["folded"].clone();
+        tail["rows"] = json!(self.timeline);
+        out.insert(format!("doc.state.timeline.{}.{n}", t.key()), tail);
+    }
     fn append(&mut self, t: &Task, e: &Event, row: Value, out: &mut BTreeMap<String, Value>) {
-        let key = format!("doc.state.timeline.{}", t.key());
         let size = serde_json::to_vec(&row).unwrap().len() + 1;
         if self.bytes + size > thread::PART_BYTES {
+            if self.due_rows {
+                self.render_part(t, out);
+            }
             self.timeline.clear();
             self.bytes = 0;
             self.part += 1;
         }
         self.bytes += size;
         self.timeline.push(row);
+        self.due_rows = true;
         if self.first.is_null() {
             self.first = t.value();
         }
@@ -2216,16 +2283,6 @@ impl Work {
         } else {
             remove(&mut self.first, &["done_at"]);
         }
-        if self.part == 0 {
-            self.first["rows"] = json!(self.timeline);
-        } else {
-            let mut tail = t.value();
-            tail["part"] = json!(self.part + 1);
-            tail["folded"] = e.folded.clone();
-            tail["rows"] = json!(self.timeline);
-            out.insert(format!("{key}.{}", self.part + 1), tail);
-        }
-        out.insert(key, self.first.clone());
     }
 }
 
