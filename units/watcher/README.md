@@ -36,7 +36,7 @@ Neither names its version. A document is refused only where both versions refuse
 `watcher check` fills its lists of largest and over-budget trees from a document that
 passes v2 and leaves no tree out, also where it passes v1. v1 drops idle task trees from
 `trees`, and State keeps every row in `tree_inventory` beside it: where the two differ in
-length, the host is not listed. Its other checks go on.
+length, or the inventory is there and is no list, the host is not listed. Its other checks go on.
 
 A row whose key names another host, task, repository or kind is left out of the
 lists and named in `state_errors`, so the check is incomplete. The other checks go on.

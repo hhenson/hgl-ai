@@ -2728,6 +2728,13 @@ async fn disk_lists_are_of_a_host_whose_document_leaves_no_tree_out() {
             false,
         ),
         ("passes both, no inventory", json!([main]), None, true),
+        ("inventory null", json!([main]), Some(Value::Null), false),
+        (
+            "inventory no list",
+            json!([main]),
+            Some(json!({"rows": 1})),
+            false,
+        ),
         ("v2 alone", json!([idle, main]), None, true),
         ("v1 alone", json!([built]), Some(json!([main])), false),
     ] {
@@ -2821,6 +2828,24 @@ fn a_tree_row_is_read_by_the_value_of_its_numbers() {
         let (trees, misnamed) = read(&format!("host-a=demo={key}"), wire(issue));
         let counts = (usize::from(same), usize::from(!same));
         assert_eq!((trees.len(), misnamed.len()), counts, "{key} {issue}");
+    }
+    // A size names nothing, so no size that the schema takes is lost. Nor is a row without a key.
+    for (bytes, read) in [
+        ("9007199254740991.0", (1 << 53) - 1),
+        ("9007199254740992.0", 1 << 53),
+        ("1e30", u64::MAX),
+    ] {
+        let doc = json!({"host": "host-a", "folded": {"place": 1, "id": "h1"}, "trees": [
+            {"seat": "w1", "task": {"repo": "demo", "issue": wire(bytes)}, "review": false,
+             "size_bytes": wire(bytes), "build_bytes": wire(bytes)}]});
+        assert!(schema::accepts("doc.state.host.v2", &doc), "{doc}");
+        let (trees, misnamed) = disk::trees_from_host(&doc);
+        assert!(misnamed.is_empty(), "{misnamed:?}");
+        for list in [largest(&trees, 5), over_budget(&trees, 1, 5)] {
+            assert_eq!(list.len(), 1, "{bytes}");
+            assert_eq!(list[0].1, read, "{bytes}");
+            assert!(list[0].0.starts_with("demo#"), "{list:?}");
+        }
     }
 }
 

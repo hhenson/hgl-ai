@@ -129,18 +129,32 @@ pub struct HostTree {
 
 /// Whether `trees` leaves no tree of the host out. State's v1 drops idle task trees, and
 /// keeps each row of the heartbeat in `tree_inventory` beside it (`units/state/README.md`).
+/// An inventory that is there and is no list shows nothing.
 pub fn lists_every_tree(doc: &Value) -> bool {
-    let rows = |field: &str| doc[field].as_array().map(Vec::len);
-    rows("tree_inventory").is_none_or(|all| rows("trees") == Some(all))
+    let Some(inventory) = doc.get("tree_inventory") else {
+        return true;
+    };
+    match (inventory.as_array(), doc["trees"].as_array()) {
+        (Some(all), Some(trees)) => all.len() == trees.len(),
+        _ => false,
+    }
 }
 
-/// A count or a number of a document, by its value: the schema's `integer` takes `12.0` too.
-/// A float from 2^53 on can be the rounding of another integer, so it is none.
-fn whole(value: &Value) -> Option<u64> {
+/// A size by its value: the schema's `integer` takes `12.0` too. One past `u64` is its
+/// largest, so no size that the schema takes is lost.
+fn size(value: &Value) -> Option<u64> {
     value.as_u64().or_else(|| {
         let n = value.as_f64()?;
-        (n.fract() == 0.0 && (0.0..9_007_199_254_740_992.0).contains(&n)).then_some(n as u64)
+        (n.fract() == 0.0 && n >= 0.0).then_some(n as u64)
     })
+}
+
+/// An issue's number by its value. A float from 2^53 on can be the rounding of another
+/// number, so it is none.
+fn issue_number(value: &Value) -> Option<u64> {
+    value
+        .as_u64()
+        .or_else(|| size(value).filter(|n| *n < 1 << 53))
 }
 
 /// Whether the key of a `doc.state.host.v2` row names that row: the reader check of
@@ -156,7 +170,7 @@ fn key_names_row(host: &str, row: &Value) -> bool {
             .is_some_and(|repo| key == format!("{host}={repo}"));
     }
     let task = &row["task"];
-    let (Some(repo), Some(issue)) = (task["repo"].as_str(), whole(&task["issue"])) else {
+    let (Some(repo), Some(issue)) = (task["repo"].as_str(), issue_number(&task["issue"])) else {
         return false;
     };
     if let Some(seat) = row["seat"].as_str() {
@@ -183,16 +197,15 @@ pub fn trees_from_host(doc: &Value) -> (Vec<HostTree>, Vec<String>) {
             misnamed.extend(key.map(str::to_owned));
             continue;
         }
-        let Some(size_bytes) = whole(&t["size_bytes"]) else {
+        let Some(size_bytes) = size(&t["size_bytes"]) else {
             continue;
         };
         let label = if let Some(key) = key {
             key.to_owned()
-        } else if let (Some(repo), Some(issue), Some(seat)) = (
-            t["task"]["repo"].as_str(),
-            whole(&t["task"]["issue"]),
-            t["seat"].as_str(),
-        ) {
+        } else if let (Some(repo), Some(seat)) = (t["task"]["repo"].as_str(), t["seat"].as_str()) {
+            let issue = &t["task"]["issue"];
+            // No key to hold it against: one that cannot be read exactly stays as written.
+            let issue = issue_number(issue).map_or_else(|| issue.to_string(), |n| n.to_string());
             let review = if t["review"] == true { ", review" } else { "" };
             format!("{repo}#{issue} ({seat}{review})")
         } else {
@@ -202,7 +215,7 @@ pub fn trees_from_host(doc: &Value) -> (Vec<HostTree>, Vec<String>) {
             host: host.to_owned(),
             label,
             size_bytes,
-            build_bytes: whole(&t["build_bytes"]),
+            build_bytes: size(&t["build_bytes"]),
         });
     }
     (trees, misnamed)
