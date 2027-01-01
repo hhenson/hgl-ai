@@ -630,3 +630,10 @@ fn a_shortened_message_tells_what_it_still_shows() {
     assert_eq!(shorten(message).unwrap(), want);
     assert_eq!(first_line(want).unwrap(), "why");
 }
+
+/// hgl-ai#8089: a passed case with its time is left out like one without.
+#[test]
+fn a_passed_case_with_its_time_is_not_among_the_last_lines() {
+    let told = told("test a ... ok\ntest b ... ok <1.234s>\nkilled\n");
+    assert!(told.starts_with("killed\n[no reason found;"), "{told}");
+}
