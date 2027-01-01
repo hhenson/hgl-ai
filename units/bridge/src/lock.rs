@@ -26,6 +26,13 @@ impl FileLock {
         Self::taken(file).map(Some)
     }
 
+    /// Share the lock without waiting; `Ok(None)` when somebody has it alone. Whoever takes
+    /// it alone finds it taken until the last that shares it is gone, in any process.
+    pub fn try_shared(path: &Path) -> std::io::Result<Option<FileLock>> {
+        let file = open(path)?;
+        Ok(flock(&file, libc::LOCK_SH | libc::LOCK_NB)?.then(|| FileLock { file }))
+    }
+
     /// Wait for the lock. The wait has a thread of its own, which does not hold up the
     /// end of the program, as a blocking task of the runtime would. If nobody waits any
     /// longer, the thread lets the lock go.
@@ -75,8 +82,27 @@ pub struct Locks {
 
 /// A seat's lock file as this process has it, for all that act for the seat here.
 pub struct SeatLock {
-    _file: FileLock,
+    file: FileLock,
     served: AtomicBool,
+    /// Of the lock of a tree's user: its turns here, each with the ID that roles gets once
+    /// the command is about to start. The file has the IDs for the other bridge.
+    turns: Mutex<BTreeMap<u64, Option<String>>>,
+}
+
+impl SeatLock {
+    fn set_turns(
+        &self,
+        change: impl FnOnce(&mut BTreeMap<u64, Option<String>>),
+    ) -> std::io::Result<()> {
+        let mut turns = self.turns.lock().unwrap();
+        change(&mut turns);
+        let text = serde_json::to_vec(&turns.values().collect::<Vec<_>>())?;
+        // Cut short, it is no list, and no turn is known by it.
+        let mut file = &self.file.file;
+        file.set_len(0)?;
+        file.rewind()?;
+        file.write_all(&text)
+    }
 }
 
 /// The hold of the one that serves a control seat, retires it or forgets its sessions.
@@ -90,78 +116,74 @@ impl Drop for ServingLock {
     }
 }
 
-/// The lock of a task's tree as this process has it, and who has the tree by it here.
-struct Tree {
-    _lock: Arc<SeatLock>,
-    users: Mutex<Users>,
-}
-
-#[derive(Default)]
-struct Users {
-    last: u64,
-    turns: BTreeMap<u64, Turn>,
-    freeing: Option<Freeing>,
-}
-
-struct Turn {
-    user: String,
-    /// The ID that roles gets, once the command is about to start.
-    id: Option<String>,
-}
-
-struct Freeing {
-    user: String,
-    /// It has the lock that roles keeps for the task, so no turn at all is admitted.
-    task: bool,
-}
-
-/// What a turn in a task's tree holds. The other turns there share the tree's lock.
+/// What a turn in a task's tree holds, shared with the other turns there in this process.
 pub struct TurnLock {
-    tree: Arc<Tree>,
     at: u64,
+    user: Arc<SeatLock>,
+    _turns: Arc<SeatLock>,
+    _tree: Arc<SeatLock>,
 }
 
 impl TurnLock {
     /// The turn's command starts with this ID.
-    pub fn starts(&self, id: &str) {
-        let mut users = self.tree.users.lock().unwrap();
-        if let Some(turn) = users.turns.get_mut(&self.at) {
-            turn.id = Some(id.into());
-        }
+    pub fn starts(&self, id: &str) -> std::io::Result<()> {
+        self.user.set_turns(|turns| {
+            turns.insert(self.at, Some(id.into()));
+        })
     }
 }
 
 impl Drop for TurnLock {
     fn drop(&mut self) {
-        self.tree.users.lock().unwrap().turns.remove(&self.at);
+        // A file that is not written names no live turn, and the claims wait.
+        let _ = self.user.set_turns(|turns| {
+            turns.remove(&self.at);
+        });
     }
 }
 
 /// What frees an ended claim on a task's tree holds: no turn of its user is in the tree, nor
-/// is admitted. It shares the tree's lock, so a follow command, a cleanup and another bridge
-/// stay out until it goes, also where the turns that were there end before it.
-pub struct FreeLock(Arc<Tree>);
+/// is admitted, in any bridge. It shares the tree's lock, so who needs that alone stays out
+/// until it goes, also where the turns that were there end before it.
+pub struct FreeLock {
+    data: PathBuf,
+    tree: String,
+    user: String,
+    task: Option<FileLock>,
+    _user: FileLock,
+    _tree: FileLock,
+}
 
 impl FreeLock {
     /// Whether the lock that roles keeps for the task can be taken: each turn in the tree has
     /// a lock of its own there, as `own` says of its user and ID. No turn is admitted from
     /// then on. A turn whose command has not got that far can still need the task's.
-    pub fn task(&self, own: impl Fn(&str, &str) -> bool) -> bool {
-        let mut users = self.0.users.lock().unwrap();
-        let free = users
-            .turns
-            .values()
-            .all(|turn| turn.id.as_ref().is_some_and(|id| own(&turn.user, id)));
-        if let Some(freeing) = &mut users.freeing {
-            freeing.task = free;
+    pub fn task(&mut self, own: impl Fn(&str, &str) -> bool) -> std::io::Result<bool> {
+        let Some(task) = alone(&self.data, &admits(&self.tree))? else {
+            return Ok(false);
+        };
+        for entry in std::fs::read_dir(self.data.join("seats"))? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let user = name.to_str().and_then(|name| name.strip_suffix(USER));
+            let Some(user) = user.filter(|user| {
+                let end = user.strip_prefix(&self.tree);
+                end.is_some_and(|end| end.starts_with('=')) && *user != self.user
+            }) else {
+                continue;
+            };
+            if FileLock::is_free(&entry.path())? {
+                continue;
+            }
+            let text = std::fs::read(entry.path())?;
+            let turns = serde_json::from_slice::<Vec<Option<String>>>(&text);
+            let named = |turn: &Option<String>| turn.as_ref().is_some_and(|id| own(user, id));
+            if !turns.is_ok_and(|turns| turns.iter().all(named)) {
+                return Ok(false);
+            }
         }
-        free
-    }
-}
-
-impl Drop for FreeLock {
-    fn drop(&mut self) {
-        self.0.users.lock().unwrap().freeing = None;
+        self.task = Some(task);
+        Ok(true)
     }
 }
 
@@ -169,91 +191,71 @@ impl Drop for FreeLock {
 /// one data directory, and only the one that has a seat's lock acts for the seat
 /// (hgl-ai#4953). A topic goes by the lock of its control seat. A task's tree has a lock
 /// too, by its key `HOST=REPO=ISSUE`, which is no seat's name: the turns there share it
-/// with what frees a claim ([`TurnLock`], [`FreeLock`], hgl-ai#5032), and a follow command or
-/// a cleanup has it alone ([`alone`]).
+/// with what frees a claim ([`TurnLock`], [`FreeLock`], hgl-ai#5032), and a follow command, a
+/// cleanup or a bridge from before this has it alone ([`alone`]).
 ///
 /// Each lock is one open file for as long as anything here has it. The README, "Open files of
 /// a worker", says what does.
 #[derive(Default)]
-pub struct SeatLocks {
-    open: Mutex<BTreeMap<String, Weak<SeatLock>>>,
-    /// The tasks' trees among them.
-    trees: Mutex<BTreeMap<String, Weak<Tree>>>,
-}
+pub struct SeatLocks(Mutex<BTreeMap<String, Weak<SeatLock>>>);
 
 impl SeatLocks {
     /// The lock `name`, shared with whoever has it in this process. None: another
     /// process has it.
     pub fn share(&self, data: &Path, name: &str) -> std::io::Result<Option<Arc<SeatLock>>> {
-        let mut held = self.open.lock().unwrap();
+        self.open(data, name, FileLock::try_exclusive)
+    }
+
+    fn open(
+        &self,
+        data: &Path,
+        name: &str,
+        take: impl FnOnce(&Path) -> std::io::Result<Option<FileLock>>,
+    ) -> std::io::Result<Option<Arc<SeatLock>>> {
+        let mut held = self.0.lock().unwrap();
         if let Some(lock) = held.get(name).and_then(Weak::upgrade) {
             return Ok(Some(lock));
         }
         held.retain(|_, lock| lock.strong_count() > 0);
-        let Some(file) = FileLock::try_exclusive(&file(data, name))? else {
+        let Some(file) = take(&file(data, name))? else {
             return Ok(None);
         };
         let lock = Arc::new(SeatLock {
-            _file: file,
+            file,
             served: AtomicBool::new(false),
+            turns: Default::default(),
         });
         held.insert(name.into(), Arc::downgrade(&lock));
         Ok(Some(lock))
     }
 
-    /// The tree `name`, shared with whoever has it in this process.
-    fn tree(&self, data: &Path, name: &str) -> std::io::Result<Option<Arc<Tree>>> {
-        let mut trees = self.trees.lock().unwrap();
-        if let Some(tree) = trees.get(name).and_then(Weak::upgrade) {
-            return Ok(Some(tree));
-        }
-        trees.retain(|_, tree| tree.strong_count() > 0);
-        let Some(lock) = self.share(data, name)? else {
+    /// The hold of a turn of `user` in the tree `tree`. None: another bridge has a turn there,
+    /// somebody has the tree alone, or a claim is being freed that the turn could meet.
+    pub fn turn(&self, data: &Path, tree: &str, user: &str) -> std::io::Result<Option<TurnLock>> {
+        let Some(_tree) = self.open(data, tree, FileLock::try_shared)? else {
             return Ok(None);
         };
-        let tree = Arc::new(Tree {
-            _lock: lock,
-            users: Default::default(),
-        });
-        trees.insert(name.into(), Arc::downgrade(&tree));
-        Ok(Some(tree))
-    }
-
-    /// The hold of a turn of `user` in the tree `name`. None: another process has the tree,
-    /// or a claim is being freed that the turn could meet.
-    pub fn turn(&self, data: &Path, name: &str, user: &str) -> std::io::Result<Option<TurnLock>> {
-        let Some(tree) = self.tree(data, name)? else {
+        // Until the turn is in its user's file.
+        let Some(_admits) = FileLock::try_shared(&file(data, &admits(tree)))? else {
             return Ok(None);
         };
-        let at = {
-            let mut users = tree.users.lock().unwrap();
-            let freeing = users.freeing.as_ref();
-            if freeing.is_some_and(|free| free.task || free.user == user) {
-                return Ok(None);
-            }
-            users.last += 1;
-            let (at, user) = (users.last, user.into());
-            users.turns.insert(at, Turn { user, id: None });
-            at
-        };
-        Ok(Some(TurnLock { tree, at }))
-    }
-
-    /// The hold of what frees an ended claim of `user` on the tree `name`. None: another
-    /// process has the tree, a turn of the user is there, or another claim is being freed.
-    pub fn free(&self, data: &Path, name: &str, user: &str) -> std::io::Result<Option<FreeLock>> {
-        let Some(tree) = self.tree(data, name)? else {
+        let Some(_turns) = self.share(data, &format!("{tree}.turns"))? else {
             return Ok(None);
         };
-        {
-            let mut users = tree.users.lock().unwrap();
-            if users.freeing.is_some() || users.turns.values().any(|turn| turn.user == user) {
-                return Ok(None);
-            }
-            let (user, task) = (user.into(), false);
-            users.freeing = Some(Freeing { user, task });
-        }
-        Ok(Some(FreeLock(tree)))
+        let Some(user) = self.share(data, &format!("{user}.user"))? else {
+            return Ok(None);
+        };
+        let mut at = 0;
+        user.set_turns(|turns| {
+            at = turns.last_key_value().map_or(0, |(last, _)| last + 1);
+            turns.insert(at, None);
+        })?;
+        Ok(Some(TurnLock {
+            at,
+            user,
+            _turns,
+            _tree,
+        }))
     }
 
     /// The lock of a control seat, for one holder. None: another has it, here or not.
@@ -266,7 +268,7 @@ impl SeatLocks {
 
     /// Whether another process has the lock `name`.
     pub fn elsewhere(&self, data: &Path, name: &str) -> std::io::Result<bool> {
-        let held = self.open.lock().unwrap();
+        let held = self.0.lock().unwrap();
         if held.get(name).is_some_and(|lock| lock.strong_count() > 0) {
             return Ok(false);
         }
@@ -277,6 +279,31 @@ impl SeatLocks {
 /// The lock `name` for this one holder. None: another has it, here or not.
 pub fn alone(data: &Path, name: &str) -> std::io::Result<Option<FileLock>> {
     FileLock::try_exclusive(&file(data, name))
+}
+
+/// The hold of what frees an ended claim of `user` on the tree `tree`. None: somebody has the
+/// tree alone, a turn of the user is there, or a claim of the user is being freed.
+pub fn free(data: &Path, tree: &str, user: &str) -> std::io::Result<Option<FreeLock>> {
+    let Some(_tree) = FileLock::try_shared(&file(data, tree))? else {
+        return Ok(None);
+    };
+    let _user = alone(data, &format!("{user}.user"))?;
+    Ok(_user.map(|_user| FreeLock {
+        data: data.into(),
+        tree: tree.into(),
+        user: user.into(),
+        task: None,
+        _user,
+        _tree,
+    }))
+}
+
+/// How the file of a tree's user ends ([`SeatLocks::turn`]).
+const USER: &str = ".user.lock";
+
+/// Shared by each admission to the tree, and had alone by a free that lets none begin.
+fn admits(tree: &str) -> String {
+    format!("{tree}.admits")
 }
 
 fn file(data: &Path, name: &str) -> PathBuf {

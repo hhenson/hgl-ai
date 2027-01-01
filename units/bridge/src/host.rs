@@ -54,7 +54,7 @@ impl Look for Here {
 
 /// Who has a tree, each as `{key, user}`. A reader in a tree of its own is there by the
 /// task's key, as tree frees it (hgl-ai#8146). The event leaves these readers out.
-fn users(rows: &[Value]) -> Vec<Value> {
+pub(super) fn users(rows: &[Value]) -> Vec<Value> {
     let mut found = Vec::new();
     for row in rows {
         let users = std::iter::once(row).chain(bindings::list(row, "reads"));

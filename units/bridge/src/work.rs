@@ -884,8 +884,13 @@ pub(super) fn run(
         link.runs(true);
     }
     let tree = job.tree.take();
-    if let Some(tree) = &tree {
-        tree.starts(&job.id);
+    if let Some(tree) = &tree
+        && let Err(error) = tree.starts(&job.id)
+    {
+        tracing::warn!(
+            "claims beside {} wait, as its lock does not name it: {error}",
+            job.id
+        );
     }
     turns.spawn(async move {
         let _tree = tree;

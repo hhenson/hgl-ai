@@ -116,11 +116,14 @@ seat's.
   `DATA/seats/HOST=REPO=ISSUE.lock`. A turn has it from its admission until
   its command has ended and its result is handled, and a claim is freed only under it
   (`claims.rs`).
-  Within one bridge the turns and the free share it, so a turn of one user does not keep the ended claim of another.
-  The free keeps it to its end, also where the turns beside it end first.
-  Meanwhile no turn of the claim's user is admitted, and none at all where the free has the lock that roles keeps for the task.
-  It takes that one only once the claim lock of each turn in the tree names that turn: any other turn can still need the task's.
-  While the other bridge, a follow command or a cleanup has the tree, every claim waits.
+  The turns and the free share it, also between the bridges, so a turn of one user does not keep the ended claim of another.
+  A follow command, a cleanup and a bridge from before this take it alone: every claim waits for them, and they for the last that shares it.
+  Beside it are, with the same stem:
+  - `.turns.lock`: the bridge that has turns in the tree. The other admits none there.
+  - `=read-ROLE.user.lock`, `=read-topic-NAME.user.lock` or `=write.user.lock`: the user's turns, with their IDs in the file. A free has that of its claim's user.
+  - `.admits.lock`: shared by an admission while it takes these, and had alone by a free that takes the lock which roles keeps for the task. Then no turn is admitted.
+
+  A free takes that lock of roles only once the claim lock of each turn in the tree names that turn: any other turn can still need the task's.
   A turn that finds it taken is not begun, and its note waits. A topic's close does not take it: one that ends busy runs
   again.
 - A request about a turn or a wait of such a seat goes to the host's own mailbox,
@@ -143,7 +146,7 @@ seat's.
   document at any moment. Without it a bridge that ends its last turns beside this one could
   take the seat for a `ready` or a `seat renew`, and both would act for it. So a wait does
   not close it.
-- A turn admitted for a task's tree adds the lock of that tree, from its admission until its
+- A turn admitted for a task's tree adds the lock of that tree, `.turns` and its user's, from its admission until its
   result is handled and the result's messages are sent, also between the tries of a start. The
   other turns there share it. A turn with no such tree has none.
 - A turn whose command has started adds the socket of its endpoint and its request file, both

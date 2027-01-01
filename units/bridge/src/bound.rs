@@ -928,7 +928,7 @@ async fn admitting(
 }
 
 impl Bound {
-    fn open(bus: &Bus, name: &str, seen: Value, at: Revision) -> Self {
+    pub(super) fn open(bus: &Bus, name: &str, seen: Value, at: Revision) -> Self {
         let seat = seat::parts(name).expect("a checked seat name");
         Self {
             name: name.into(),
@@ -4372,8 +4372,7 @@ mod tests {
             let of: Seat = serde_json::from_value(seat.clone()).unwrap();
             let held = trees.admission(&of, &[]).hold(&bus).await.unwrap();
             for other in &seats {
-                let locks = &bus.bound.locks;
-                let free = locks.free(dir.path(), tree, &claims::of(tree, other));
+                let free = lock::free(dir.path(), tree, &claims::of(tree, other));
                 assert_eq!(free.unwrap().is_some(), other != seat, "{seat} {other}");
             }
             drop(held);
