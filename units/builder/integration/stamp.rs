@@ -56,6 +56,30 @@ fn with_cap(test: &str) -> bool {
     false
 }
 
+/// What failed in a build's record: each step that did not pass, its errors by their
+/// place and the failed tests by name.
+fn failed(row: &Value) -> String {
+    let list = |of: &Value| of.as_array().cloned().unwrap_or_default();
+    let text = |of: &Value| of.as_str().unwrap_or_default().to_owned();
+    let mut lines = vec![format!("the build ended {}", row["status"])];
+    for step in list(&row["steps"]) {
+        if step["status"] != "pass" {
+            let (name, status) = (text(&step["name"]), text(&step["status"]));
+            lines.push(format!("step {name}: {status} {}", text(&step["reason"])));
+        }
+    }
+    for e in list(&row["errors"]) {
+        let (step, file) = (text(&e["step"]), text(&e["file"]));
+        let message = text(&e["message"]);
+        lines.push(format!("{step}: {file}:{}: {message}", e["line"]));
+    }
+    for t in list(&row["tests"]["failures"]) {
+        let (step, name) = (text(&t["step"]), text(&t["name"]));
+        lines.push(format!("{step}: test {name}: {}", text(&t["message"])));
+    }
+    lines.join("\n")
+}
+
 /// A builder on one repository, whose checkout is always the one that tree gives.
 struct Rig {
     _temp: tempfile::TempDir,
@@ -172,7 +196,7 @@ impl Rig {
         self.worker.drained().await;
         let name = format!("doc.builder.build.{}", id.as_str().unwrap());
         let row = self.hub.doc_get(&name).await.unwrap().unwrap().value;
-        assert_eq!(row["status"], "pass", "{row}");
+        assert_eq!(row["status"], "pass", "{}", failed(&row));
         row
     }
 
@@ -184,10 +208,12 @@ impl Rig {
     }
 }
 
-/// Copy the tracked files of this tree that the service is built from.
+/// Copy the tracked files of this tree that the service is built from, with the Rust that
+/// it pins: without the pin the build takes the host's default one, and its Clippy can
+/// refuse what the pinned one allows (hgl-ai#8533).
 fn copy_tree(to: &Path, paths: &[&str]) {
     let from = Path::new("../..").canonicalize().unwrap();
-    let mut args = vec!["ls-files", "-z", "--"];
+    let mut args = vec!["ls-files", "-z", "--", "rust-toolchain.toml"];
     args.extend(paths);
     for file in git(&from, &args).split('\0').filter(|f| !f.is_empty()) {
         let dest = to.join(file);
@@ -339,13 +365,17 @@ async fn the_gate_of_another_repository_still_answers_for_its_artifact() {
 
 /// Build `unit` of this tree by its reviewed plan, and run its suites from the pack alone.
 /// The fixture says only where the crates are, how many jobs run and that nothing is
-/// optimised.
+/// optimised. Nor is there debug information: with it a test program of the kit is larger
+/// than what a step keeps (`step_artifacts_mib`, hgl-ai#8533).
 async fn runs_from_its_pack(test: &str, unit: &'static str) {
     if !with_cap(test) {
         return;
     }
     // Two of these tests at once keep to four jobs.
-    let env = format!("CARGO_BUILD_JOBS=2 CARGO_HOME='{}'", cargo_home().display());
+    let env = format!(
+        "CARGO_BUILD_JOBS=2 CARGO_PROFILE_DEV_DEBUG=0 CARGO_HOME='{}'",
+        cargo_home().display()
+    );
     let plan = format!("units/builder/plans/hgl-ai/{unit}");
     let mut rig = Rig::new("hgl-ai", unit, |src| {
         copy_tree(src, &["contracts", "kit", &plan]);
