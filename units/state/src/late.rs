@@ -176,7 +176,9 @@ pub(super) async fn relink(
     let mut places: Vec<_> = old.ids.values().copied().filter(|&s| s >= from).collect();
     places.push(msg.place.seq);
     places.sort_unstable();
-    let later = read_entries(hub, &places, "later events read", reading).await?;
+    let later = past::History::of(hub, reading, places)
+        .read(0..u64::MAX, "later events read")
+        .await?;
     let count = old.entries + 1;
     refold(hub, old, at, &later, Some(msg.place.seq), count, reading).await
 }
