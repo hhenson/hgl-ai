@@ -11,7 +11,7 @@ use crate::{
     list::{Entry, Rehearsal},
     plan,
     run::{self, Run, State, StepState},
-    waits::{self, REHEARSAL},
+    waits::{self, REHEARSAL, Waits},
 };
 
 #[derive(Clone, Copy)]
@@ -21,8 +21,13 @@ pub enum Waiver<'a> {
 }
 
 impl Waiver<'_> {
-    /// `on_tag`: the dry run passed on the tag itself ([`waits::Waits::is_rehearsed_on_tag`]).
-    pub(crate) fn steps(self, r: &Entry, run: &Run, on_tag: bool) -> Result<Vec<String>, String> {
+    /// `waits`: what the run waits for. `None`: it cannot be read, so no dry run on the tag counts.
+    pub(crate) fn steps(
+        self,
+        r: &Entry,
+        run: &Run,
+        waits: Option<&Waits>,
+    ) -> Result<Vec<String>, String> {
         match self {
             Self::Publish(head) => {
                 if run.state != State::Preparing
@@ -72,6 +77,7 @@ impl Waiver<'_> {
                 {
                     return Err("the release must be abandoned".into());
                 }
+                let on_tag = waits.is_some_and(|w| w.is_rehearsed_on_tag(r));
                 let next = plan::after(r).into_iter().find(|s| match s.name.as_str() {
                     RECHECK => false,
                     // Nothing of the branch fulfills a newly required tag rehearsal.
@@ -154,14 +160,14 @@ impl Preparer {
         let Ok(run) = doc.run else {
             return Ok(Err("the release run cannot be read".into()));
         };
-        let on_tag = match waits::of(hub, &run).await {
-            Ok(w) => w.waits.is_rehearsed_on_tag(),
+        let waits = match waits::of(hub, &run).await {
+            Ok(held) => Some(held.waits),
             Err(e) if e.is::<HubError>() => return Err(e),
-            Err(_) => false,
+            Err(_) => None,
         };
         let steps = || {
             let r = self.released(repo)?;
-            waiver.steps(r, &run, on_tag)
+            waiver.steps(r, &run, waits.as_ref())
         };
         let (mut saved, revision) = match pending {
             Some((saved, revision)) => {

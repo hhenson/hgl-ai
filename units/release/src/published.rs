@@ -402,14 +402,18 @@ pub fn compare(archives: &[Archive], page: &Page, read: &BTreeMap<String, Sum>) 
 }
 
 /// What the checksum file beside an archive says, and whether it names the archive. `None`: it
-/// names another file, or says more than that.
+/// names another file, or is not one line as `sha256sum` writes it. A name can hold spaces, so all
+/// that comes after the separator is the name.
 fn sum_beside<'a>(text: &'a str, archive: &str) -> Option<(&'a str, bool)> {
-    let mut words = text.split_whitespace();
-    let sum = words.next().unwrap_or_default();
-    // A `*` before the name marks a file that was read as binary.
-    let of = words.next().map(|of| of.strip_prefix('*').unwrap_or(of));
-    let is_alone = words.next().is_none() && of.is_none_or(|of| of == archive);
-    is_alone.then_some((sum, of.is_some()))
+    let record = text.strip_suffix('\n').unwrap_or(text);
+    let record = record.strip_suffix('\r').unwrap_or(record);
+    let Some((sum, of)) = record.split_once(' ') else {
+        return (!record.contains(char::is_whitespace)).then_some((record, false));
+    };
+    // The second character is the mode: a space, or `*` for a file that was read as binary. Some
+    // tools write none.
+    let of = of.strip_prefix([' ', '*']).unwrap_or(of);
+    (of == archive).then_some((sum, true))
 }
 
 /// The same of a file that this unit's workflow made, which always names its archive.
@@ -618,7 +622,14 @@ pub(crate) mod tests {
             ];
             compare(&archives, &page(&files), &sums(&files))
         };
-        for good in ["", "  a.zip\n", " *a.zip\n"] {
+        for good in [
+            "",
+            "\n",
+            "  a.zip\n",
+            " *a.zip\n",
+            "  a.zip\r\n",
+            " a.zip\n",
+        ] {
             side(&format!("{sum}{good}")).unwrap();
         }
         // Another checksum, that of another archive, more than one, and none.
@@ -627,6 +638,9 @@ pub(crate) mod tests {
             other.as_str(),
             &format!("{sum}  b.zip"),
             &format!("{sum}  a.zip {sum}"),
+            &format!("{sum}   a.zip\n"),
+            &format!("{sum}\na.zip\n"),
+            &format!("{sum}  a.zip\n{sum}  a.zip\n"),
             "x",
         ] {
             let why = side(bad).unwrap_err().to_string();

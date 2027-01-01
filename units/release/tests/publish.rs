@@ -1170,6 +1170,58 @@ async fn a_check_is_not_settled_while_the_tag_has_no_rehearsal_of_its_own() {
     assert_eq!(case.bench.run("hgraph").await, run);
 }
 
+/// The dry run on the tag passed for the one workflow, and then the list names a second.
+#[tokio::test]
+async fn a_workflow_that_the_list_adds_has_its_own_dry_run_on_the_tag() {
+    use hgl_ai_release::{
+        list::{How, Rehearsal},
+        prepare::Waiver,
+    };
+    const ADDED: &str = "Added";
+    let mut case = Case::new("none").await;
+    let entry = |case: &mut Case, with: &dyn Fn(&mut hgl_ai_release::list::Entry)| {
+        let list = std::sync::Arc::get_mut(&mut case.bench.list).unwrap();
+        with(
+            list.releases
+                .iter_mut()
+                .find(|r| r.repo == "hgraph")
+                .unwrap(),
+        );
+    };
+    entry(&mut case, &|r| r.rehearsal = Rehearsal::Tag);
+    // The tag starts the one that publishes, and the unit starts the dry run.
+    case.out(|out| out.ends = vec!["success"; 2]);
+    for _ in 0..2 {
+        case.after(1).await;
+    }
+    let run = case.after(60).await;
+    assert_eq!(run["stop"]["step"], "check-pypi", "{run}");
+    assert_eq!(step(&run, "rehearsal")["state"], "done");
+    assert!(shown(&case.bench).await.contains("override settle"));
+    let made = case.calls();
+
+    entry(&mut case, &|r| match &mut r.how {
+        How::Sources(release) => release.trigger.workflows.push(ADDED.into()),
+        How::Adapter(_) => panic!("hgraph has its sources"),
+    });
+    assert!(!shown(&case.bench).await.contains("override settle"));
+    let request = Waiver::Settle {
+        step: "check-pypi",
+        run: Some("ask-1"),
+    };
+    let preparer = case.bench.preparer();
+    let settled = preparer.waive("skip", "hgraph", request).await.unwrap();
+    assert!(settled.is_err());
+    acts(&case.bench, "hgraph", Act::Again).await;
+    let run = case.look().await;
+    assert_eq!(step(&run, "rehearsal")["state"], "open", "{run}");
+    // The first one's pass stands.
+    assert_eq!(
+        case.calls(),
+        [made, vec![format!("start {ADDED}")]].concat()
+    );
+}
+
 #[tokio::test]
 async fn a_cleared_blocker_still_names_the_waiver_on_the_question_and_event() {
     cleared_blocker(true).await;

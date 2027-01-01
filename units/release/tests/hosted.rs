@@ -748,7 +748,18 @@ async fn verify_wants_a_checksum_file_to_name_its_own_archive() {
     let held = String::from_utf8(w.read(&side)).unwrap();
     let more = format!("{} {}\n", held.trim_end(), archive(INTEL));
     let unnamed = held.split(' ').next().unwrap();
-    for bad in [&held.replace(ARM, INTEL), &more, unnamed] {
+    // A name that begins with a space, a name on a line of its own, and a second record.
+    let spaced = held.replace("  ", "   ");
+    let apart = held.replace("  ", "\n");
+    let twice = held.repeat(2);
+    for bad in [
+        &held.replace(ARM, INTEL),
+        &more,
+        unnamed,
+        &spaced,
+        &apart,
+        &twice,
+    ] {
         w.write(&side, bad);
         let why = w.bad(&Step::Verify).await;
         assert!(why.contains(&archive(ARM)) && w.told().is_empty(), "{why}");

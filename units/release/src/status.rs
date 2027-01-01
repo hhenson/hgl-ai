@@ -114,10 +114,9 @@ pub fn stalls(run: &Run, waits: &Result<Waits>, list: &List) -> Vec<Stall> {
             step: &stop.step,
             run: Some(&run.id),
         };
-        let on_tag = waits.as_ref().is_ok_and(Waits::is_rehearsed_on_tag);
         if list
             .release(&run.repo)
-            .is_some_and(|r| settle.steps(r, run, on_tag).is_ok())
+            .is_some_and(|r| settle.steps(r, run, waits.as_ref().ok()).is_ok())
         {
             let command = format!(
                 "hgl-ai release override settle {} {} --run {} --reason REASON",

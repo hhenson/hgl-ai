@@ -118,10 +118,11 @@ impl Preparer {
             return Ok(None);
         };
         // The list can ask for a dry run on the tag after one on the branch passed or was set
-        // aside, under the same step name. Only the tag's own pass counts for it.
+        // aside, under the same step name, or name another workflow since. Only a pass of each on
+        // the tag counts for it.
         if r.rehearsal == Rehearsal::Tag && held.run.done(REHEARSAL) {
             match waits::of(self.hub.as_ref(), &held.run).await {
-                Ok(w) if w.waits.is_rehearsed_on_tag() => {}
+                Ok(w) if w.waits.is_rehearsed_on_tag(r) => {}
                 Ok(_) => {
                     remove_step(&mut held.value, REHEARSAL);
                     self.save(held).await?;
