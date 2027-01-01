@@ -219,7 +219,7 @@ async fn order(
     }
     glimpse.tell(owner, who, memory);
     if let Some(last) = reach(&read) {
-        memory.place(who, last);
+        memory.place(who, last, 0);
     }
 }
 
@@ -701,7 +701,7 @@ async fn subject(
     }
     let mut ids = BTreeSet::new();
     let read = timeline(repo, &api, &mut ids).await;
-    let mut elsewhere = Vec::new();
+    let mut bound = 0;
     for (named, glimpse) in showed {
         // A reference that leads here can have led elsewhere a moment before.
         // Then the two timelines have no record in common.
@@ -714,9 +714,10 @@ async fn subject(
         if read.as_ref().is_ok_and(|read| other(&read.rows)) {
             // Or this read does not show what they have in common. Ids only rise over
             // all timelines, so as a bound they hide no later record of this one. A
-            // whole read of another timeline gives no order here, so its bound waits.
+            // whole read of another timeline gives no order to what only came along
+            // with the reference.
             if glimpse.whole {
-                elsewhere.push(glimpse);
+                bound = bound.max(glimpse.ids.last().copied().unwrap_or(0));
             } else {
                 glimpse.reach(who, memory);
             }
@@ -753,18 +754,15 @@ async fn subject(
                     && !t.added
                     && !present.contains(&lower)
                 {
-                    memory.removed_between(who, label, t.order.1, last);
+                    memory.removed_between(who, label, t.order.1, last, bound);
                 }
             }
         }
-        memory.place(who, last)
+        memory.place(who, last, bound)
     });
     // Even a doubtful or partial read proves an ID was already visible. It cannot
     // place sightings, but the next read must not treat that ID as new.
-    memory.reach(who, most);
-    for glimpse in elsewhere {
-        glimpse.reach(who, memory);
-    }
+    memory.reach(who, most.max(bound));
     remember(&history, who, memory);
     for name in now.iter().flatten() {
         memory.see(who, name);

@@ -572,6 +572,50 @@ async fn a_removal_seen_by_a_reference(shared: bool, fails: bool) {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_whole_read_by_a_reference_bounds_what_the_same_attempt_sees() {
+    const LABELS: &str = "owner/tools/issues/5/labels";
+    let tools = |w: &mut World, change: fn(&mut Item)| {
+        let to = ("owner/tools".to_owned(), 5);
+        change(w.items.get_mut(&to).unwrap());
+    };
+    // `older`: the read by the new name shows a removal from before that one.
+    for older in [false, true] {
+        let mut world = World::new();
+        let to = ("owner/tools".to_owned(), 5);
+        let old = world.item(12);
+        old.moved = Some(to.clone());
+        let removed = |id| event(id, false, "tier-2", DATE, owner());
+        old.timeline.push(removed(243259));
+        let item = Item {
+            timeline: older.then(|| removed(243000)).into_iter().collect(),
+            ..Item::default()
+        };
+        world.items.insert(to, item);
+        let rig = Rig::unbound(world).await;
+        bind(&rig.bus, 40, 12).await;
+        // The first attempt with the task is the one that sees the label.
+        rig.world(|w| {
+            tools(w, |t| t.labels = vec!["tier-2".into()]);
+            w.at(LABELS, 2, move |w| tools(w, |t| t.labels.clear()));
+        });
+        let rig = rig.restarted().await;
+        let doc = rig.current().await;
+        let order = [(5, "tier-2".into(), Some(243260))];
+        assert_eq!(seen(&doc), order, "{older}");
+        rig.world(|w| {
+            w.edit("", DATE);
+            tools(w, |t| {
+                t.timeline = vec![event(243259, false, "tier-2", DATE, owner())];
+            });
+        });
+        let doc = asked(&rig, "stable").await;
+        let history = &subject(&doc["read"], "owner/tools", 5)["transitions"];
+        assert_eq!(history["state"], "unknown");
+        assert_eq!(seen(&doc), order, "{older}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn every_look_at_the_pr_says_how_far_its_timeline_was_read() {
     let comment = |w: &mut World| {
         let comment = json!({"id":5000,"type":"comment"});

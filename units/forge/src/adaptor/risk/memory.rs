@@ -244,6 +244,8 @@ pub(super) struct Memory {
     removed: BTreeMap<Key, (u64, u64)>,
     /// What this attempt itself saw.
     saw: BTreeSet<Key>,
+    /// The rows that are on their subject only since a reference came to lead there.
+    carried: BTreeSet<Key>,
     /// The subjects whose timeline this attempt read further than any before.
     reached: BTreeSet<IssueRef>,
     /// The labels that a result of the document has a transition of.
@@ -266,6 +268,7 @@ impl Memory {
             whole: whole(&doc["seen"]),
             missing: None,
             saw: BTreeSet::new(),
+            carried: BTreeSet::new(),
             reached: BTreeSet::new(),
             had: BTreeSet::new(),
             led: led(&doc["read"]).collect(),
@@ -319,12 +322,14 @@ impl Memory {
     /// The attempt saw this label on the subject.
     pub fn see(&mut self, who: &IssueRef, label: &str) {
         self.rows.add(who, label, None);
+        self.carried.remove(&key(who, label));
         self.saw.insert(key(who, label));
     }
 
     /// The attempt read this transition, and it does not clear the label.
     pub fn transition(&mut self, who: &IssueRef, label: &str, id: u64) {
         self.rows.add(who, label, Some(id));
+        self.carried.remove(&key(who, label));
         self.saw.insert(key(who, label));
     }
 
@@ -339,10 +344,11 @@ impl Memory {
 
     /// A label disappeared between the two name reads, and the whole timeline
     /// between them, up to `last`, has its removal. Only one beyond everything
-    /// read before that timeline can explain it. Call this before [`Self::place`].
-    pub fn removed_between(&mut self, who: &IssueRef, label: &str, id: u64, last: u64) {
+    /// read before that timeline can explain it, and beyond `bound`, as in
+    /// [`Self::place`]. Call this before that one.
+    pub fn removed_between(&mut self, who: &IssueRef, label: &str, id: u64, last: u64, bound: u64) {
         let key = key(who, label);
-        if id > self.rows.last.get(who).copied().unwrap_or(0)
+        if id > self.rows.last.get(who).copied().unwrap_or(0).max(bound)
             && let Some(row) = self.rows.of.get_mut(&key)
         {
             // Never less than it was: each earlier `from` less one was read.
@@ -355,18 +361,30 @@ impl Memory {
     /// began after all that was seen on it so far. So a later record came after
     /// that too. This gives the `last` to state: a record that was deleted, or
     /// that this read did not show, does not make it smaller.
-    pub fn place(&mut self, who: &IssueRef, last: u64) -> u64 {
+    ///
+    /// `bound` is the greatest id of a timeline that was read before for a reference
+    /// to this subject, and that can be this one or another. What was seen here is
+    /// placed after it too. What came along with a reference is not: an order on
+    /// another timeline is none here.
+    pub fn place(&mut self, who: &IssueRef, last: u64, bound: u64) -> u64 {
         self.reach(who, last);
         let last = self.rows.last.get(who).copied().unwrap_or(0);
-        for (_, row) in self.rows.of.iter_mut().filter(|((of, _), _)| of == who) {
-            row.from = row.from.or(Some(last + 1));
+        let most = last.max(bound);
+        for (key, row) in self.rows.of.iter_mut().filter(|((of, _), _)| of == who) {
+            let after = if self.carried.contains(key) {
+                last
+            } else {
+                most
+            };
+            row.from = row.from.or(Some(after + 1));
         }
         if self.unplaced.remove(who) {
             self.whole = match self.whole {
                 Whole::Yes => Whole::Yes,
-                Whole::No(from) => Whole::No(later(from, Some(last + 1))),
+                Whole::No(from) => Whole::No(later(from, Some(most + 1))),
             };
         }
+        self.reach(who, bound);
         last
     }
 
@@ -409,8 +427,11 @@ impl Memory {
         let rows = self.rows.of.iter().filter(|((who, _), _)| who == old);
         let rows = rows.map(|((_, label), row)| (label.clone(), row.label.clone()));
         for (key, label) in rows.collect::<Vec<_>>() {
-            self.rows
-                .merge((to.clone(), key), Row { label, from: None });
+            let key = (to.clone(), key);
+            if !self.rows.of.contains_key(&key) {
+                self.carried.insert(key.clone());
+            }
+            self.rows.merge(key, Row { label, from: None });
         }
         let had = self.had.iter().filter(|(who, _)| who == old);
         let had = had.map(|(_, label)| (to.clone(), label.clone()));
@@ -610,8 +631,8 @@ mod tests {
     fn removed(doc: &Value, who: &IssueRef) -> Memory {
         let mut memory = Memory::of(doc);
         memory.see(who, "tier-2");
-        memory.removed_between(who, "tier-2", 243259, 243259);
-        memory.place(who, 243259);
+        memory.removed_between(who, "tier-2", 243259, 243259, 0);
+        memory.place(who, 243259, 0);
         memory
     }
 
