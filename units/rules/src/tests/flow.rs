@@ -166,6 +166,42 @@ async fn group_conflict_is_set_and_cleared_per_repository_beside_batch() {
 }
 
 #[tokio::test]
+async fn a_stored_group_conflict_of_no_repository_is_not_published_again() {
+    let bad: Value = serde_json::from_str(include_str!(
+        "../../../../contracts/rules/doc.rules.v2.examples/reader-bad/lander-group-conflict-invalid-repo.json"
+    ))
+    .unwrap();
+    let why = "invalid repository in lander.group_conflict";
+
+    // An edit beside it, and a revert to it.
+    let (_, ctx) = fixture();
+    let stored = ctx.hub.doc_create(RULES, bad.clone()).await.unwrap();
+    for m in [
+        set("beside", "tasks_in_hand", json!(2)),
+        revert("back", &json!(stored)),
+    ] {
+        let reply = Rules.request(&ctx, &m).await;
+        assert_eq!(reply.state, State::Refused);
+        assert!(reply.reason.unwrap().contains(why));
+        assert_eq!(current(&ctx).await, bad);
+    }
+
+    // Startup restores the last archived revision where the document is gone.
+    let (_, ctx) = fixture();
+    let archive = json!({"document":bad,"event":{
+        "revision":1,"request":"old","by":"op","reason":"adjust","keys":["lander"],
+        "verb":"set","stamp":"20261218T000000Z"
+    }});
+    let key = crate::runbook::revision_key(1);
+    ctx.hub.doc_create(&key, archive).await.unwrap();
+    let err = store::apply(ctx.hub.as_ref(), store::Input::Initialize)
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").contains(why), "{err:#}");
+    assert!(ctx.hub.doc_get(RULES).await.unwrap().is_none());
+}
+
+#[tokio::test]
 async fn default_document_has_no_flow_and_show_reports_active_omissions() {
     let (_, ctx) = fixture();
     store::apply(ctx.hub.as_ref(), store::Input::Initialize)

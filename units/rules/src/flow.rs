@@ -75,8 +75,10 @@ pub fn check(doc: &Value) -> Result<()> {
             schema::section("lander", lander),
             "invalid lander: batch takes integers from 0 to 64 and group_conflict wait or turn, by repository"
         );
-        for (repo, _) in map(&lander["batch"]) {
-            ensure!(hub::is_repo(repo), "invalid repository in lander.batch");
+        for field in ["batch", "group_conflict"] {
+            for (repo, _) in map(&lander[field]) {
+                ensure!(hub::is_repo(repo), "invalid repository in lander.{field}");
+            }
         }
     }
     Ok(())
