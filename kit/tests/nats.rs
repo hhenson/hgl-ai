@@ -3031,10 +3031,15 @@ impl NextPull {
         }
     }
 
-    /// Once the pull waits at the hub. The hub takes the pulls of a consumer in turn: once
-    /// it has answered one made after the service's, it has the service's.
-    async fn waits(mut self) {
+    /// Once the pull waits at the hub, where `service` is the service's own connection.
+    ///
+    /// The pull seen here may not be in the consumer's queue yet. The hub reads a connection
+    /// in turn and queues a pull as it reads it, so it is there once the hub has answered
+    /// what the service's connection asked after it. The hub takes that queue in turn too:
+    /// once it has answered a later pull, the service's waits.
+    async fn waits(mut self, service: &dyn Hub) {
         self.pulls.next().await.expect("the service's pull");
+        service.doc_get("doc.sample.none").await.unwrap();
         let inbox = async_nats::Subject::from(self.client.new_inbox());
         let mut answers = self.client.subscribe(inbox.clone()).await.unwrap();
         let now = BatchConfig {
@@ -3119,7 +3124,7 @@ async fn health_names_a_message_that_a_former_process_holds_until_it_is_back() {
     drop(former);
     let pull = NextPull::watch(&sample.laid).await;
     let mut service = sample.start().await;
-    pull.waits().await;
+    pull.waits(&*sample.hub).await;
     let health = sample.health().await;
     assert_eq!(health["level"], "warn", "{health}");
     assert_eq!(health["detail"], waits_until(&sample.laid).await);
@@ -3285,7 +3290,7 @@ mod stopped {
                 .start(Quick)
                 .await
                 .unwrap();
-            pull.waits().await;
+            pull.waits(&*sample).await;
             let health = sample_health(&operator, clock.now()).await;
             assert_eq!(health["detail"], waits_until(&hub).await);
             next.stop_unless(std::future::ready(())).await;
