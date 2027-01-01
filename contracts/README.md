@@ -1198,6 +1198,98 @@ request for its existing kinds. Existing writers retain their versions for
 their existing purposes. Landing and release readers exclude main runs from
 proof. Scheduling, reporting and monitoring belong to hgl-ai#7595.
 
+### Automatic main runs after a landing
+
+A landing alone authorizes nothing, and the lander never sends `req.builder.run.v4`:
+that request stays the operator's. For an opted-in repository the builder itself starts
+one batch, as it does for a landed artifact, and sends no request.
+
+**Authority** is the operator's standing setting in the builder's own host settings,
+`builder.main_after_landing.<repo>`. Its `units` are the names of the units to run, with the
+reserved names. Its `opt_in` is a name for this opt-in, and the operator gives a new one
+each time the setting is turned on. Without units or without a name it is off, and that is
+the default. It is no section of `doc.rules`, so a sender of `req.rules.set` cannot grant
+it. The builder that claims a batch goes by its own setting. The claim then authorizes
+exactly its builds on any host.
+
+**From when** an opt-in counts is a place in EVT, in the hub's order. Each builder keeps
+it in `doc.builder.main-opt-in.v1`, one for its host, the repository and the name:
+
+- **A name without a document:** the builder creates it with the last place in EVT. The
+  opt-in is in force from that write, and until then the builder's health says that it is
+  not. Every landing up to that place starts nothing.
+- **A name whose document is `on`:** the place stands, also after a restart and when the
+  list of units changes. Each landing after it counts, whenever it is delivered and also
+  when it came while the builder was down. A builder that stops or fails a write before it
+  settles such a landing takes it again and decides it by the same place.
+- **The setting is off or has another name:** the builder writes `off` in the document
+  before it settles a landing of the repository, and tries again if that fails.
+- **A name whose document is `off`:** it starts nothing, and health asks for a new name.
+
+So turning the setting on again revives no landing, since a new name has a later place. It
+does not rest on the `off` write: if that failed, the new name still has its own place. An
+old name used again is an operator's error. The builder refuses it where `off` was written,
+and else takes it as the same opt-in. If EVT was made again, its places do not compare:
+the builder writes the document that is `on` anew with the last place in the new one.
+
+Each builder decides for itself: one that is off settles no landing for another. A landing
+that the hub stored again counts at the first place of its envelope ID, here and in the
+order below.
+
+**Evidence** is an `evt.lander.landed.v1` from the hub-authenticated `lander`, with any
+`mark`. `head` is its `merge.resulting_main`. `about.head` is the pull request's and
+never the one to build. Where `head` has its claim already, the builder resumes that and
+checks no more. Else, before it claims, it checks that:
+
+1. its setting opts `about.repo` in, the `doc.builder.main-opt-in.v1` of that name is `on`,
+   and the landing stands after its place, in the same EVT;
+2. no later landing of that repository is on the hub, by the hub's order;
+3. `head` is the tip or an ancestor of the configured primary's `refs/heads/main`. The
+   observed tip is `main_head`;
+4. the matrix of each listed unit at `head` resolves, by the rules above.
+
+It then creates `doc.builder.main-batch.v1` under the repository and `head`, only if it
+is absent, with the landing whole, its place, and for each build an ID that no other row
+has. That one write is the claim, before any build record, event or work. It is never
+changed. Before the write and on each read the builder refuses a claim that has the same
+unit, platform and arch twice, or an ID twice. Two units can share a platform pair.
+
+| Landing | Result |
+| --- | --- |
+| Repository not opted in | No claim, build record or event. |
+| At or before the place of the opt-in, also delivered again later | No claim. Opting in revives no landing: the next one is the first that counts. |
+| After that place, and the builder was down or stopped before it settled it | It counts: delivered again, it is decided by the same place. |
+| Another repository | Nothing for this one. Each repository has its own setting and claims. |
+| Touches none of the listed units | A batch: `units` of the landing selects nothing, as a change outside a unit can break it. |
+| A later landing is on the hub | No claim. The later one decides. |
+| Delivered again, or to another builder | The claim stands. Resume its unfinished builds under the same IDs. |
+| Another landing with the same `resulting_main`, as in a train | The same key, so the same batch. |
+| `head` not on main, or a matrix that does not resolve | No claim. The builder's health says why. |
+| Main or the setting cannot be read | Undecided: keep the delivery and try again. |
+
+A claimed batch runs to its end at its `head`, also when main moves or the setting goes.
+When to claim, and so how landings close together become one batch, is hgl-ai#7982's.
+An operator's batch of the same commit is separate: neither stands for the other.
+
+Each build is persisted as `doc.builder.build.v6`, which names the landing in
+`asked.event`. `doc.builder.build.v5` remains for the operator's request. Before acting on
+a v6 record, the builder matches its batch, repository, `head`, unit, platform pair and ID
+to the claim, and refuses one that is not there. The tester matches the event to the build
+record, as above, and reads no claim. `ask` is the landing's envelope ID in the record and
+in each outcome.
+
+For a run whose build record has `asked.event` the tester emits `evt.tester.run.v3` for
+lifecycle, with `by` `builder` at the start. `evt.tester.run.v2` remains for the operator's
+runs. Everything else above holds unchanged: the fixed checkout, the platform checks, the
+steps, the handoff, `evt.builder.built.v5`, `evt.builder.not_run.v2`, `doc.tester.run.v3`,
+`evt.tester.verdict.v3` and `evt.tester.not_run.v2`. The landing's issue, pull request and
+task go into no build, event or run. The batch is no proof for a landing, a gate, a
+release or a roll.
+
+Turn the setting on only once the tester and the other readers of main builds read
+`doc.builder.build.v6` beside v5, and the readers of main runs read `evt.tester.run.v3`
+beside v2. A reader tells the build records apart by `asked.event` and `asked.request`.
+
 ### The controller's note of a failure
 
 The coordinator tells the controller of a failure of main once (hgl-ai#8024). Such a run has
@@ -1295,7 +1387,8 @@ tree, no round end, and a new session. The note gives the controller no new righ
 - It may read, and use the commands that its role already has, such as `rules set`.
 - It sends no note. `coordinator again` is refused, since there is no escalation and no
   worker. `req.builder.again` and `req.tester.again` are for work that was not run, and a
-  failure is a result. Only the operator starts a run of main.
+  failure is a result. Only the operator, or the builder after a landing, starts a run of
+  main.
 - It ends with a finding: what it did, or what it could not do and who can. That is the
   summary of the turn. Nothing waits for it, and it ends no streak.
 
