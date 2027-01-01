@@ -134,6 +134,37 @@ async fn ready_lints_integration_even_without_a_lint_in_the_recipe() {
     );
 }
 
+/// Their steps run in `kit/`, which has no `integration.toml`.
+#[tokio::test(start_paused = true)]
+async fn the_kit_and_the_contracts_keep_their_plan_and_the_tree_of_the_kit() {
+    let steps = "[[step]]\nname='compile'\nrun='true'\n";
+    for unit in [crate::unit::KIT, crate::unit::CONTRACTS] {
+        let site = Site::with_unit(unit, steps, None, |_| {}).await;
+        let tests = crate::unit::path(unit, "tests.toml");
+        fs::write(
+            site.root.path().join("task/src").join(tests),
+            include_str!("../../../../plans/hgl-ai/kit/tests.toml")
+                .replace("unit = \"kit\"", &format!("unit = \"{unit}\"")),
+        )
+        .unwrap();
+        let record = gate(&site, FIRST, unit);
+        let lane = &site.worker.lane;
+        let job = lane.prepare(&record, &[], &Cancel::default()).unwrap();
+        let own: Vec<_> = (job.recipe.steps.iter())
+            .filter(|s| !crate::lane::reserved_check(s))
+            .map(|s| (s.name.as_str(), s.run_for(crate::build::Platform::Linux)))
+            .collect();
+        assert_eq!(own, [("compile", Some("true"))], "{unit}");
+        assert!(job.opts.integration_lint.is_none());
+        let asked = site.script.asked.lock().unwrap();
+        let kit: Vec<_> = asked
+            .iter()
+            .filter(|git| git.starts_with("ls-tree HEAD -- kit"))
+            .collect();
+        assert_eq!(kit, ["ls-tree HEAD -- kit"], "{unit}");
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn kept_fallback_preserves_the_landers_build_rows_and_admits_the_pack() {
     let steps = r#"

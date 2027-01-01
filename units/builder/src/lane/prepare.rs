@@ -451,15 +451,23 @@ impl Lane {
             );
         }
         // One `ls-tree` reads the kit for the key and finds the marker of integration tests.
-        let marker = (proof && unit != crate::unit::REPOSITORY && b["steps"].is_null())
-            .then(|| crate::unit::path(package, "integration.toml"));
+        // The kit and the contracts have no marker, and a path in `kit` would hide its tree.
+        let marker = (proof
+            && unit != crate::unit::REPOSITORY
+            && !crate::unit::is_area(unit)
+            && b["steps"].is_null())
+        .then(|| crate::unit::path(package, "integration.toml"));
         let mut list = vec!["ls-tree", "HEAD", "--", "kit"];
         list.extend(marker.as_deref());
         let listed = self.git(&ws.src, &list)?;
-        let (kit, marked): (Vec<_>, Vec<_>) =
-            listed.lines().partition(|line| line.ends_with("\tkit"));
+        let entry = |path: &str| {
+            let found = |line: &&str| line.split_once('\t').is_some_and(|(_, at)| at == path);
+            listed.lines().find(found)
+        };
+        let kit = entry("kit").unwrap_or_default();
+        let marked = marker.as_deref().and_then(entry).is_some();
         let mut integration_lint = None;
-        if !marked.is_empty() && !recipe.steps.is_empty() {
+        if marked && !recipe.steps.is_empty() {
             integration_lint = compile::add_integration_lint(&mut recipe, platform, b)?;
             if let Some(lint) = &mut integration_lint {
                 lint.cwd = crate::unit::dir(package);
@@ -486,7 +494,7 @@ impl Lane {
         // merges of independent changes to the kit.
         let mut inputs = json!({"tree":tree,"left_out":left_out,"recipe":recipe_rev,
             "checks":judge.as_ref().map(|j| &j.identity),
-            "kit":kit.concat()});
+            "kit":kit});
         if let Some(lint) = &integration_lint {
             inputs["integration_lint"] = json!(lint);
         }
