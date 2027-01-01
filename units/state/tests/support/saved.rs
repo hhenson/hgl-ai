@@ -790,11 +790,21 @@ pub(super) async fn assert_whole(c: &Ctx, fold: &str) {
     for section in head["sections"].as_array().unwrap() {
         for part in section["parts"].as_array().unwrap() {
             let name = part.as_str().unwrap();
-            let text = get(c, &format!("picture.{name}")).await["text"].clone();
+            let text = text_of(&get(c, &format!("picture.{name}")).await);
             let digest = head["digests"][name].as_str().unwrap_or(name);
-            assert_eq!(sha256(text.as_str().unwrap()), digest, "{fold}: {name}");
+            assert_eq!(sha256(&text), digest, "{fold}: {name}");
         }
     }
+}
+
+/// Of a stored part. One of an earlier build is not compressed.
+pub(super) fn text_of(part: &Value) -> String {
+    if let Some(text) = part["text"].as_str() {
+        return text.to_owned();
+    }
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let data = STANDARD.decode(part["zstd"].as_str().unwrap()).unwrap();
+    String::from_utf8(zstd::stream::decode_all(data.as_slice()).unwrap()).unwrap()
 }
 
 fn sha256(text: &str) -> String {
@@ -1118,6 +1128,131 @@ async fn a_thousand_saves_leave_no_more_keys_than_two() {
     let keys = keys_ever(&bus);
     println!("one fold: {after_two} keys after 2 saves, {keys} after 1,000");
     assert!(keys <= after_two, "{keys} and {after_two}");
+}
+
+/// The revisions of saved parts that the hub still has, and their bytes.
+async fn kept(bus: &MemoryHub, c: &Ctx) -> (usize, usize) {
+    let mut by_key: BTreeMap<String, Vec<hgl_ai_kit::Revision>> = BTreeMap::new();
+    for write in bus.writes() {
+        let part = write.name.strip_prefix(PARTS);
+        if part.is_some_and(|name| !name.starts_with("head.") && name != "folds") {
+            by_key.entry(write.name).or_default().push(write.revision);
+        }
+    }
+    let (mut revisions, mut bytes) = (0, 0);
+    for (key, written) in by_key {
+        // The hub keeps no more of a key.
+        for &at in written
+            .iter()
+            .rev()
+            .take(hgl_ai_kit::hub::nats::HISTORY as usize)
+        {
+            if let Some(doc) = c.hub.doc_get_at(&key, at).await.unwrap() {
+                revisions += 1;
+                bytes += doc.value["zstd"].as_str().unwrap().len();
+            }
+        }
+    }
+    (revisions, bytes)
+}
+
+/// The slots that the head of `fold` names, and the bytes that it says are in them.
+async fn named(c: &Ctx, fold: &str) -> (usize, usize) {
+    let sizes = get(c, &format!("picture.head.{fold}")).await["sizes"].clone();
+    let sizes = sizes.as_object().unwrap();
+    let bytes = sizes.values().map(|n| n.as_u64().unwrap() as usize);
+    (sizes.len(), bytes.sum())
+}
+
+#[tokio::test]
+async fn many_saves_leave_each_kept_fold_one_picture_and_no_old_revision() {
+    let (bus, c) = context();
+    let both = ["a", "b"].map(|fold| Projector::saving_as(fold, 1));
+    for seq in 1..=200 {
+        let mut event = edit(seq);
+        event["body"]["number"] = json!(101 + seq % 7 * 40);
+        apply(&both[seq as usize / 50 % 2], &c, event, seq).await;
+        if seq % 20 == 0 {
+            let mut all = (0, 0);
+            for fold in saved_folds(&c).await {
+                let (slots, bytes) = named(&c, &fold).await;
+                all = (all.0 + slots, all.1 + bytes);
+            }
+            assert_eq!(kept(&bus, &c).await, all, "{seq}");
+        }
+    }
+    assert_eq!(saved_folds(&c).await, ["a", "b"]);
+}
+
+#[tokio::test]
+async fn the_parts_of_a_discarded_picture_go_with_the_next_save() {
+    let (bus, c) = context();
+    let p = Projector::saving_as("a", 1);
+    for seq in 1..=3 {
+        apply(&p, &c, edit(seq), seq).await;
+    }
+    overwrite(&c, "picture.head.a", json!({"discarded":true})).await;
+    // This one reads everything, and its picture takes the first slots.
+    apply(&Projector::saving_as("a", 1), &c, edit(4), 4).await;
+    let (parts, bytes) = named(&c, "a").await;
+    assert!(slots(&c, "a").await > parts as u64);
+    assert_eq!(kept(&bus, &c).await, (parts, bytes));
+}
+
+// While a save is under way, the picture before it is whole and the new parts are beside it.
+#[tokio::test]
+async fn a_save_that_is_cut_short_leaves_at_most_two_pictures() {
+    let (bus, c) = context();
+    let counted = rejection::RejectOnce::new(c.hub.clone());
+    let held = Ctx {
+        unit: "state".into(),
+        hub: counted.clone(),
+    };
+    apply(&Projector::saving_as("a", 1), &c, edit(1), 1).await;
+    let (_, before) = named(&c, "a").await;
+    let first = slots(&c, "a").await;
+    for seq in 2..=12 {
+        // All but the last of the new parts are written, each time.
+        let p = Projector::saving_as("a", 1);
+        let last = format!("{PARTS}a.{}", first + 1);
+        let write = counted.hold_write(&last);
+        let mut save = Box::pin(apply(&p, &held, edit(seq), seq));
+        tokio::select! {
+            () = &mut save => panic!("it wrote no second part"),
+            () = write.reached.notified() => {}
+        }
+        drop(save);
+        assert_whole(&c, "a").await;
+        let (_, bytes) = kept(&bus, &c).await;
+        assert!(bytes <= 2 * before + 2_000, "{seq}: {bytes} and {before}");
+    }
+    apply(&Projector::saving_as("a", 1), &c, edit(13), 13).await;
+    assert_eq!(kept(&bus, &c).await, named(&c, "a").await);
+}
+
+#[tokio::test]
+async fn two_saves_of_one_process_are_the_minutes_of_the_rules_apart() {
+    let (bus, c, clock) = timed();
+    let rules = json!({"state":{"save_events":2,"save_minutes":10}});
+    let writer = bus.connect("rules");
+    writer.doc_create("doc.rules.rules", rules).await.unwrap();
+    let p = Projector::default();
+    let through = async || get(&c, HEAD).await["through"].as_u64().unwrap();
+    for seq in 1..=8 {
+        apply(&p, &c, edit(seq), seq).await;
+        if seq >= 2 {
+            assert_eq!(through().await, 2, "{seq}");
+        }
+    }
+    clock.advance(chrono::Duration::minutes(10));
+    apply(&p, &c, edit(9), 9).await;
+    assert_eq!(through().await, 9);
+    // The time alone is no reason.
+    clock.advance(chrono::Duration::minutes(10));
+    apply(&p, &c, edit(10), 10).await;
+    assert_eq!(through().await, 9);
+    apply(&p, &c, edit(11), 11).await;
+    assert_eq!(through().await, 11);
 }
 
 #[tokio::test]

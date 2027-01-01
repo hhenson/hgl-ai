@@ -7,16 +7,27 @@
 //! picture in order, with the digest of each. A part is in a numbered slot of its
 //! fold, `doc.state.picture.<fold>.<n>`. A part that did not change stays in its
 //! slot. One that did goes into a slot that the last head does not name, so the
-//! last whole picture can be read until the next head is written. Slots are used
-//! again and not removed, so their number does not grow with the saves.
+//! last whole picture can be read until the next head is written. Then the slots that
+//! only the last head names are emptied. So between two saves a fold has one picture in
+//! the hub, and during one at most two.
+//!
+//! The hub keeps the last revisions of a key, but a removal takes them all. So a slot is
+//! only written where nothing is, and never written over: a part has one revision.
+//!
+//! A point (`late::Point`) is saved as what differs from the next later one, and the last
+//! point from the picture: what they share is there once, as in memory.
 //!
 //! `doc.state.picture.folds` says which folds have slots, and how many. So nothing
 //! is listed, but once after a build that named a part by its digest, when that build
 //! can no longer write.
 use super::*;
+use base64::{Engine, engine::general_purpose::STANDARD};
 use hgl_ai_kit::Revision;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    io::{Read, Write},
+};
 
 const HEADS: &str = "doc.state.picture.head.";
 const PARTS: &str = "doc.state.picture.";
@@ -33,8 +44,12 @@ const CHECK: i64 = 60;
 /// build looks at nothing while it writes its parts. But its process has ended by then:
 /// it is stopped before the next one starts, and killed if it does not end.
 const SETTLED: i64 = 24 * 60 * 60;
-// As a string in JSON a part can take twice its size, below the hub's limit.
+/// Of the text. What cannot be compressed takes a third more in the hub, below its limit.
 const PART_BYTES: usize = 500 * 1024;
+/// A part is written more often than it is read.
+const LEVEL: i32 = 3;
+/// The most that a head has as JSON, below the hub's limit for a document.
+const HEAD_BYTES: usize = 1_000_000;
 /// The issues whose tasks are saved together. Work is mostly on issues with
 /// near numbers, so the parts of old ones stay as they are.
 const GROUP: u64 = 50;
@@ -60,14 +75,6 @@ fn head_key(fold: &str) -> String {
     format!("{HEADS}{fold}")
 }
 
-/// The events between two saves, and so about the most that a start reads.
-pub(super) struct Every(pub u64);
-impl Default for Every {
-    fn default() -> Self {
-        Self(1_000)
-    }
-}
-
 #[derive(Serialize, Deserialize)]
 struct Head {
     /// Of the writer's document when it was saved: `rebuild::Claim`.
@@ -81,9 +88,12 @@ struct Head {
     /// the name of a part is its digest.
     #[serde(default)]
     digests: BTreeMap<String, String>,
+    /// The bytes of the text in each of those slots, as it is stored.
+    #[serde(default)]
+    sizes: BTreeMap<String, u64>,
     sections: Vec<Section>,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Section {
     name: String,
     /// Each is a key after [`PARTS`], also in an earlier build. So that build keeps
@@ -167,18 +177,19 @@ pub(super) async fn list_later(hub: &dyn Hub) -> Result<()> {
     }
 }
 
-/// Have `fold` in [`FOLDS`] with at least `slots`, and not as gone.
-async fn register(hub: &dyn Hub, fold: &Fold, slots: u64) -> Result<()> {
+/// Have `fold` in [`FOLDS`] with at least `slots`, and not as gone. Gives how many it has.
+async fn register(hub: &dyn Hub, fold: &Fold, slots: u64) -> Result<u64> {
     loop {
         let (mut folds, at) = Folds::read(hub).await?;
-        let known = folds.slots.get(&fold.0).is_some_and(|&n| n >= slots);
-        if known && !folds.gone.contains_key(&fold.0) {
-            return Ok(());
+        let known = folds.slots.get(&fold.0).copied().filter(|&n| n >= slots);
+        if let Some(known) = known.filter(|_| !folds.gone.contains_key(&fold.0)) {
+            return Ok(known);
         }
         folds.raise(&fold.0, slots);
         folds.gone.remove(&fold.0);
+        let all = folds.slots[&fold.0];
         if folds.write(hub, Some(at)).await?.is_some() {
-            return Ok(());
+            return Ok(all);
         }
     }
 }
@@ -192,11 +203,30 @@ pub(super) async fn resume(
     defer_tail: bool,
     reading: &Reading,
 ) -> Result<Result<Picture, String>> {
+    loop {
+        let head = reading.fold.head();
+        let Some(doc) = hub.doc_get(&head).await? else {
+            return Ok(Err("no picture of this fold is saved".into()));
+        };
+        let at = doc.revision;
+        let found = resume_at(hub, doc.value, delivering, before, defer_tail, reading).await?;
+        // A save that ended meanwhile has emptied slots that this head names.
+        if found.is_ok() || revision_of(hub, &head).await? == Some(at) {
+            return Ok(found);
+        }
+    }
+}
+
+async fn resume_at(
+    hub: &dyn Hub,
+    head: Value,
+    delivering: Option<u64>,
+    before: Option<u64>,
+    defer_tail: bool,
+    reading: &Reading,
+) -> Result<Result<Picture, String>> {
     let no = |why: &str| Ok(Err(why.to_owned()));
-    let Some(doc) = hub.doc_get(&reading.fold.head()).await? else {
-        return no("no picture of this fold is saved");
-    };
-    let Ok(head) = serde_json::from_value::<Head>(doc.value) else {
+    let Ok(head) = serde_json::from_value::<Head>(head) else {
         return no("the saved picture was set aside");
     };
     let writer = hub.doc_get(WRITER).await?;
@@ -315,12 +345,13 @@ async fn load(hub: &dyn Hub, head: &Head, reading: &Reading) -> Result<Option<Pi
         let (part, _, Some(doc)) = read? else {
             return Ok(None);
         };
-        let piece = super::text(&doc.value["text"]);
         // In an earlier build's picture the name is the digest.
-        if digest(piece) != head.digests.get(part).map_or(part, String::as_str) {
+        let known = head.digests.get(part).map_or(part, String::as_str);
+        let piece = expand(super::text(&doc.value["zstd"])).ok();
+        let Some(piece) = piece.filter(|piece| digest(piece) == known) else {
             return Ok(None);
-        }
-        texts.insert(part, piece.to_owned());
+        };
+        texts.insert(part, piece);
     }
     // A damaged picture falls back to the index.
     let mut picture = join(&head.sections, &texts)
@@ -391,16 +422,31 @@ async fn write(hub: &dyn Hub, picture: &Picture, beside: bool, reading: &Reading
     let last = old
         .as_ref()
         .and_then(|doc| serde_json::from_value::<Head>(doc.value.clone()).ok());
-    let last = last.map(|head| head.digests).unwrap_or_default();
-    let texts = split(picture)?;
-    let Placed {
-        sections,
-        digests,
-        changed,
-        slots,
-    } = place(fold, &texts, &last);
+    let held = last.as_ref().map(Held::of).unwrap_or_default();
+    let mut packed = Packed::of(split(picture)?, &held, reading).await?;
+    let all = packed.points();
+    let (placed, head) = loop {
+        let placed = place(fold, &packed, &held);
+        let head = serde_json::to_value(Head {
+            epoch: picture.epoch.clone(),
+            through: picture.through,
+            entries: picture.entries,
+            // The documents in the hub are then the writer's.
+            compare: beside,
+            digests: placed.digests.clone(),
+            sizes: placed.sizes.clone(),
+            sections: placed.sections.clone(),
+        })?;
+        let fits =
+            placed.bytes() <= reading.policy.picture_bytes && head.to_string().len() <= HEAD_BYTES;
+        if fits || packed.points() == 0 {
+            break (placed, head);
+        }
+        packed.leave_out_oldest();
+    };
+    let Placed { changed, slots, .. } = &placed;
     // Before the head, so that what is cut short here is found.
-    register(hub, fold, slots).await?;
+    let slots = register(hub, fold, *slots).await?;
     // As it was, and still of use. A save of this fold that began before can no longer
     // write its head.
     let revision = match old {
@@ -411,21 +457,56 @@ async fn write(hub: &dyn Hub, picture: &Picture, beside: bool, reading: &Reading
             hub.doc_create(&own, head).await?
         }
     };
-    let head = serde_json::to_value(Head {
-        epoch: picture.epoch.clone(),
-        through: picture.through,
-        entries: picture.entries,
-        // The documents in the hub are then the writer's.
-        compare: beside,
-        digests,
-        sections,
-    })?;
-    put_parts(hub, &changed, &own, revision, reading).await?;
+    put_parts(hub, changed, &own, revision, reading).await?;
     if beside && !is_beside(hub, picture, reading).await? {
         return Ok(false);
     }
-    hub.doc_update(&own, head, revision).await?;
+    let revision = hub.doc_update(&own, head, revision).await?;
+    let (bytes, points) = (placed.bytes(), packed.points());
+    let wrote: usize = changed.iter().map(|(_, data)| data.len()).sum();
+    if points < all || bytes > reading.policy.picture_bytes {
+        let (limit, left_out) = (reading.policy.picture_bytes, all - points);
+        tracing::warn!(
+            bytes,
+            limit,
+            left_out,
+            points,
+            "the saved picture is too large, and its oldest points are left out"
+        );
+    }
+    tracing::info!(bytes, wrote, points, "saved the picture");
+    let mut freed: Vec<_> = match &last {
+        Some(head) => head.digests.keys().cloned().collect(),
+        // It was discarded, and does not say where its parts are.
+        None => (0..slots).map(|n| fold.slot(n)).collect(),
+    };
+    freed.retain(|slot| !placed.digests.contains_key(slot));
+    match empty(hub, freed, &own, revision).await {
+        // The picture is saved. A slot that is not emptied is so before it is used again.
+        Err(e) if !is_conflict(&e) => {
+            tracing::warn!(error = %e, "old parts of the saved picture stay for now");
+        }
+        _ => {}
+    }
     Ok(true)
+}
+
+/// Remove the texts in `freed`, which the head `own`, now at `revision`, does not name.
+/// Each is removed at a revision read before the look at the head. So where another
+/// program of this fold came after it and uses the slot, the removal fails.
+async fn empty(hub: &dyn Hub, freed: Vec<String>, own: &str, revision: Revision) -> Result<()> {
+    let mut there = Vec::new();
+    for slot in freed {
+        let key = format!("{PARTS}{slot}");
+        if let Some(at) = revision_of(hub, &key).await? {
+            there.push((key, at));
+        }
+    }
+    check_head(hub, own, Some(revision)).await?;
+    for (key, at) in there {
+        hub.doc_delete(&key, at).await?;
+    }
+    Ok(())
 }
 
 /// Whether another fold writes, in the epoch of `picture`. A writer of this fold saves
@@ -438,39 +519,113 @@ async fn is_beside(hub: &dyn Hub, picture: &Picture, reading: &Reading) -> Resul
     }))
 }
 
+/// By the digest of its text, each slot that the last head names and the bytes in it.
+#[derive(Default)]
+struct Held(BTreeMap<String, (String, u64)>);
+impl Held {
+    fn of(head: &Head) -> Self {
+        let slots = head.digests.iter();
+        let known = slots.filter_map(|(slot, digest)| {
+            let bytes = *head.sizes.get(slot)?;
+            Some((digest.clone(), (slot.clone(), bytes)))
+        });
+        Self(known.collect())
+    }
+}
+
+/// A picture in parts, each known by the digest of its text. Equal texts are one part.
+struct Packed {
+    /// The parts of each section, in order.
+    sections: Vec<(String, Vec<String>)>,
+    /// What is stored of each part that the last head has not.
+    new: BTreeMap<String, String>,
+}
+impl Packed {
+    async fn of(texts: SectionTexts, held: &Held, reading: &Reading) -> Result<Self> {
+        let count = |text: &str| text.len().div_ceil(PART_BYTES).max(1);
+        let total = texts.iter().map(|(_, text)| count(text)).sum();
+        let mut done = 0;
+        let (mut sections, mut new) = (Vec::new(), BTreeMap::new());
+        for (name, text) in texts {
+            let mut parts = Vec::new();
+            for piece in pieces(&text) {
+                let what = "parts of the picture compressed";
+                reading.step(what, done, total).await;
+                done += 1;
+                let digest = digest(piece);
+                if !held.0.contains_key(&digest) && !new.contains_key(&digest) {
+                    new.insert(digest.clone(), compress(piece)?);
+                }
+                parts.push(digest);
+            }
+            sections.push((name, parts));
+        }
+        Ok(Self { sections, new })
+    }
+    /// The numbers of the points, the oldest first.
+    fn numbers(&self) -> BTreeSet<usize> {
+        let names = self.sections.iter();
+        names.filter_map(|(name, _)| point_of(name)).collect()
+    }
+    fn points(&self) -> usize {
+        self.numbers().len()
+    }
+    /// Each point rests on the later ones alone.
+    fn leave_out_oldest(&mut self) {
+        let numbers = self.numbers();
+        let oldest = numbers.first().copied();
+        let last = numbers.len() <= 1;
+        // The picture has documents for its points alone.
+        self.sections.retain(|(name, _)| {
+            (oldest.is_none() || point_of(name) != oldest) && !(last && name == "docs")
+        });
+    }
+}
+fn point_of(section: &str) -> Option<usize> {
+    let (n, _) = section.strip_prefix("point/")?.split_once('/')?;
+    n.parse().ok()
+}
+
 /// Where the parts of a picture go.
 struct Placed<'a> {
     sections: Vec<Section>,
     digests: BTreeMap<String, String>,
-    /// The slots to write.
+    sizes: BTreeMap<String, u64>,
+    /// The slots to write, and what is stored in each.
     changed: Vec<(String, &'a str)>,
     /// One more than the highest of those, or 0.
     slots: u64,
 }
+impl Placed<'_> {
+    fn bytes(&self) -> u64 {
+        self.sizes.values().sum()
+    }
+}
 
-/// `last` has the digest of each slot that the last head names. Such a slot keeps its
-/// text. Equal texts share one.
-fn place<'a>(fold: &Fold, texts: &'a SectionTexts, last: &BTreeMap<String, String>) -> Placed<'a> {
-    let mut free = (0..).filter(|&n| !last.contains_key(&fold.slot(n)));
-    let held = last.iter().map(|(slot, of)| (of.clone(), slot.clone()));
-    let mut at: BTreeMap<String, String> = held.collect();
+/// A slot that the last head names keeps its text, and no other goes into it.
+fn place<'a>(fold: &Fold, packed: &'a Packed, held: &Held) -> Placed<'a> {
+    let taken: BTreeSet<_> = held.0.values().map(|(slot, _)| slot.as_str()).collect();
+    let mut free = (0..).filter(|&n| !taken.contains(fold.slot(n).as_str()));
+    let mut at = held.0.clone();
     let mut placed = Placed {
         sections: Vec::new(),
         digests: BTreeMap::new(),
+        sizes: BTreeMap::new(),
         changed: Vec::new(),
         slots: 0,
     };
-    for (name, text) in texts {
+    for (name, digests) in &packed.sections {
         let mut parts = Vec::new();
-        for piece in pieces(text) {
-            let digest = digest(piece);
-            let slot = at.entry(digest.clone()).or_insert_with(|| {
+        for digest in digests {
+            let (slot, bytes) = at.entry(digest.clone()).or_insert_with(|| {
                 let n = free.next().expect("there is always a higher number");
+                let data = packed.new[digest].as_str();
                 placed.slots = n + 1;
-                placed.changed.push((fold.slot(n), piece));
-                fold.slot(n)
+                placed.changed.push((fold.slot(n), data));
+                (fold.slot(n), data.len() as u64)
             });
-            placed.digests.insert(slot.clone(), digest);
+            placed.digests.insert(slot.clone(), digest.clone());
+            placed.sizes.insert(slot.clone(), *bytes);
             parts.push(slot.clone());
         }
         let name = name.clone();
@@ -479,7 +634,8 @@ fn place<'a>(fold: &Fold, texts: &'a SectionTexts, last: &BTreeMap<String, Strin
     placed
 }
 
-/// Write each of `changed` into its slot, while the head `own` is at `revision`.
+/// Write each of `changed` into its slot, while the head `own` is at `revision`. What a
+/// save that was cut short left there is removed first.
 ///
 /// A program that was replaced can still be in here. Its slots are free by the head that
 /// it knew, and the revision of each was read before the check of the head. The program
@@ -501,7 +657,7 @@ async fn put_parts(
     check_head(hub, own, Some(revision)).await?;
     let now = || hub.clock().now().timestamp();
     let mut checked = now();
-    for (n, ((slot, piece), mut at)) in changed.iter().zip(there).enumerate() {
+    for (n, ((slot, data), mut at)) in changed.iter().zip(there).enumerate() {
         reading
             .step("parts of the picture saved", n, changed.len())
             .await;
@@ -511,15 +667,24 @@ async fn put_parts(
             checked = now();
             check_head(hub, own, Some(revision)).await?;
         }
-        while write_at(hub, &key, json!({"text":piece}), at)
-            .await?
-            .is_none()
-        {
+        while !put_anew(hub, &key, json!({"zstd":data}), at).await? {
             at = revision_of(hub, &key).await?;
             check_head(hub, own, Some(revision)).await?;
         }
     }
     Ok(())
+}
+
+/// Write `value` with no revision before it, where the document is still at `at`. False:
+/// another write came first.
+async fn put_anew(hub: &dyn Hub, key: &str, value: Value, at: Option<Revision>) -> Result<bool> {
+    if let Some(at) = at {
+        match hub.doc_delete(key, at).await {
+            Err(HubError::Conflict { .. }) => return Ok(false),
+            removed => removed?,
+        }
+    }
+    Ok(write_at(hub, key, value, None).await?.is_some())
 }
 
 async fn revision_of(hub: &dyn Hub, key: &str) -> Result<Option<Revision>> {
@@ -798,200 +963,231 @@ fn pieces(mut text: &str) -> Vec<&str> {
     out
 }
 
-type SectionTexts = Vec<(String, Arc<str>)>;
+/// As a part is stored.
+fn compress(text: &str) -> Result<String> {
+    Ok(STANDARD.encode(zstd::bulk::compress(text.as_bytes(), LEVEL)?))
+}
+fn expand(data: &str) -> Result<String> {
+    let data = STANDARD.decode(data)?;
+    Ok(String::from_utf8(zstd::stream::decode_all(
+        data.as_slice(),
+    )?)?)
+}
+
+/// `text`, compressed as if `newer` came before it: where the two are equal it takes next
+/// to nothing, wherever that is.
+fn patch(text: &str, newer: &str) -> Result<String> {
+    use zstd::stream::write::Encoder;
+
+    let mut to = Encoder::with_ref_prefix(Vec::new(), LEVEL, newer.as_bytes())?;
+    let reach = (text.len() + newer.len()).max(1).ilog2() + 1;
+    to.window_log(reach.clamp(10, WINDOW_LOG))?;
+    to.long_distance_matching(true)?;
+    to.write_all(text.as_bytes())?;
+    Ok(STANDARD.encode(to.finish()?))
+}
+fn unpatch(data: &str, newer: &str) -> Result<String> {
+    use zstd::stream::read::Decoder;
+
+    let data = STANDARD.decode(data)?;
+    let mut from = Decoder::with_ref_prefix(data.as_slice(), newer.as_bytes())?;
+    from.window_log_max(WINDOW_LOG)?;
+    let mut text = String::new();
+    from.read_to_string(&mut text)?;
+    Ok(text)
+}
+/// The most that zstd takes: it finds what is equal up to 2 GiB back.
+const WINDOW_LOG: u32 = 31;
+
+/// What an older map of shared values has otherwise than a `newer` one.
+#[derive(Serialize, Deserialize)]
+struct Changed<K, V> {
+    set: Vec<(K, V)>,
+    /// The keys that only the newer one has.
+    gone: Vec<K>,
+}
+fn changed<'a, K: Ord, V>(
+    old: &'a BTreeMap<K, Arc<V>>,
+    newer: &'a BTreeMap<K, Arc<V>>,
+) -> Changed<&'a K, &'a V> {
+    let is_shared = |k: &K, v: &Arc<V>| newer.get(k).is_some_and(|new| Arc::ptr_eq(new, v));
+    let set = old.iter().filter(|(k, v)| !is_shared(k, v));
+    Changed {
+        set: set.map(|(k, v)| (k, v.as_ref())).collect(),
+        gone: newer.keys().filter(|k| !old.contains_key(k)).collect(),
+    }
+}
+impl<K: Ord + Clone, V> Changed<K, V> {
+    /// The older map. It shares with `newer` what did not change.
+    fn from(self, newer: &BTreeMap<K, Arc<V>>) -> BTreeMap<K, Arc<V>> {
+        let mut old = newer.clone();
+        for k in &self.gone {
+            old.remove(k);
+        }
+        old.extend(self.set.into_iter().map(|(k, v)| (k, Arc::new(v))));
+        old
+    }
+}
+
+type SectionTexts = Vec<(String, String)>;
 
 fn split(picture: &Picture) -> Result<SectionTexts> {
-    let mut work = BTreeMap::new();
-    let mut threads = BTreeMap::new();
-    let mut out = split_picture(picture, &mut work, &mut threads)?;
-    let stored = serde_json::to_string(&picture.stored)?;
-    out.push(("stored".into(), stored.into()));
+    let text = serde_json::to_string::<Picture>;
+    let mut ids: Vec<_> = picture.ids.iter().map(|(id, seq)| (seq, id)).collect();
+    // By place, so that a later event changes only the last part.
+    ids.sort_unstable();
+    let mut rest = text(picture)?;
+    let mut days = serde_json::to_string(&picture.days)?;
+    let mut out: SectionTexts = vec![
+        ("rest".into(), rest.clone()),
+        ("ids".into(), serde_json::to_string(&ids)?),
+        ("days".into(), days.clone()),
+        ("stored".into(), serde_json::to_string(&picture.stored)?),
+    ];
+    groups("work", &picture.work, &mut out)?;
+    groups("threads", &picture.threads, &mut out)?;
+    if picture.points.is_empty() {
+        return Ok(out);
+    }
     // Unchanged documents stay in the hub. For a rewind, retain the values
     // on both sides of each point for keys that changed across any point.
-    let mut changed = BTreeSet::new();
+    let mut keys = BTreeSet::new();
     for point in &picture.points {
         let old = &point.picture.docs;
-        changed.extend(
+        keys.extend(
             old.keys()
                 .chain(picture.docs.keys())
                 .filter(|&key| old.get(key) != picture.docs.get(key)),
         );
     }
-    let docs = |p: &Picture| {
-        let rows: Vec<_> = changed
-            .iter()
-            .filter_map(|&key| p.docs.get(key).map(|doc| (key, doc.as_ref())))
-            .collect();
-        serde_json::to_string(&rows)
+    let docs_of = |p: &Picture| -> BTreeMap<String, Arc<Value>> {
+        let docs = keys.iter().filter_map(|&key| p.docs.get_key_value(key));
+        docs.map(|(key, doc)| (key.clone(), Arc::clone(doc)))
+            .collect()
     };
-    if !picture.points.is_empty() {
-        out.push(("docs".into(), docs(picture)?.into()));
-    }
-    for (n, point) in picture.points.iter().enumerate() {
-        let prefix = format!("point/{n}");
-        out.push((
-            format!("{prefix}/link"),
-            serde_json::to_string(&(&point.link, point.place))?.into(),
-        ));
-        out.push((format!("{prefix}/docs"), docs(&point.picture)?.into()));
-        for (name, text) in split_picture(&point.picture, &mut work, &mut threads)? {
-            out.push((format!("{prefix}/{name}"), text));
+    let mut docs = docs_of(picture);
+    let rows: Vec<_> = docs.iter().map(|(key, doc)| (key, doc.as_ref())).collect();
+    out.push(("docs".into(), serde_json::to_string(&rows)?));
+    let mut newer = picture;
+    // Each against the one after it, so that the older ones can be left out.
+    for (n, point) in picture.points.iter().enumerate().rev() {
+        let old = &point.picture;
+        let (old_rest, old_days) = (text(old)?, serde_json::to_string(&old.days)?);
+        let old_docs = docs_of(old);
+        for (name, text) in [
+            ("link", serde_json::to_string(&(&point.link, point.place))?),
+            ("rest", patch(&old_rest, &rest)?),
+            ("days", patch(&old_days, &days)?),
+            (
+                "work",
+                serde_json::to_string(&changed(&old.work, &newer.work))?,
+            ),
+            (
+                "threads",
+                serde_json::to_string(&changed(&old.threads, &newer.threads))?,
+            ),
+            ("docs", serde_json::to_string(&changed(&old_docs, &docs))?),
+        ] {
+            out.push((format!("point/{n}/{name}"), text));
         }
+        (newer, rest, days, docs) = (old, old_rest, old_days, old_docs);
     }
     Ok(out)
 }
 
-fn split_picture<'a>(
-    picture: &'a Picture,
-    work: &mut WrittenGroups<'a, tasks::Work>,
-    threads: &mut WrittenGroups<'a, thread::Thread>,
-) -> Result<SectionTexts> {
-    let mut ids: Vec<_> = picture.ids.iter().map(|(id, seq)| (seq, id)).collect();
-    // By place, so that a later event changes only the last part.
-    ids.sort_unstable();
-    let mut out: SectionTexts = vec![
-        ("rest".to_owned(), serde_json::to_string(picture)?.into()),
-        ("ids".to_owned(), serde_json::to_string(&ids)?.into()),
-        (
-            "days".to_owned(),
-            serde_json::to_string(&picture.days)?.into(),
-        ),
-    ];
-    groups("work", &picture.work, work, &mut out)?;
-    groups("threads", &picture.threads, threads, &mut out)?;
-    Ok(out)
-}
-type GroupRows<'a, T> = Vec<(&'a Task, &'a Arc<T>)>;
-type WrittenGroups<'a, T> = BTreeMap<(&'a str, u64), (GroupRows<'a, T>, Arc<str>)>;
-
-fn groups<'a, T: Serialize>(
+fn groups<T: Serialize>(
     kind: &str,
-    of: &'a BTreeMap<Task, Arc<T>>,
-    written: &mut WrittenGroups<'a, T>,
+    of: &BTreeMap<Task, Arc<T>>,
     out: &mut SectionTexts,
 ) -> Result<()> {
     let mut groups: BTreeMap<_, Vec<_>> = BTreeMap::new();
     for (task, v) in of {
         let group = (task.repo.as_str(), task.issue / GROUP);
-        groups.entry(group).or_default().push((task, v));
+        groups.entry(group).or_default().push((task, v.as_ref()));
     }
     for ((repo, n), rows) in groups {
-        let same = written.get(&(repo, n)).filter(|(previous, _)| {
-            previous.len() == rows.len()
-                && previous
-                    .iter()
-                    .zip(&rows)
-                    .all(|((old, a), (new, b))| old == new && Arc::ptr_eq(a, b))
-        });
-        let text = if let Some((_, text)) = same {
-            Arc::clone(text)
-        } else {
-            let values: Vec<_> = rows
-                .iter()
-                .map(|(task, value)| (*task, value.as_ref()))
-                .collect();
-            let text: Arc<str> = serde_json::to_string(&values)?.into();
-            written.insert((repo, n), (rows, Arc::clone(&text)));
-            text
-        };
-        out.push((format!("{kind}/{repo}/{n}"), text));
+        out.push((format!("{kind}/{repo}/{n}"), serde_json::to_string(&rows)?));
     }
     Ok(())
-}
-
-// Equal part lists describe the same complete section. Decode work and
-// thread groups once and share their rows between the main picture and points.
-type Rows<T> = Vec<(Task, Arc<T>)>;
-
-#[derive(Default)]
-struct Groups<'a> {
-    work: BTreeMap<&'a [String], Rows<tasks::Work>>,
-    threads: BTreeMap<&'a [String], Rows<thread::Thread>>,
 }
 
 fn join(sections: &[Section], texts: &BTreeMap<&str, String>) -> Result<Picture> {
-    let mut base = Vec::new();
-    let mut points: BTreeMap<usize, Vec<_>> = BTreeMap::new();
+    let mut picture = Picture::default();
+    let (mut rest, mut days) = (None, None);
+    let mut points: BTreeMap<usize, BTreeMap<&str, String>> = BTreeMap::new();
+    let mut others = Vec::new();
     for section in sections {
-        let parts = section.parts.as_slice();
-        if let Some(point) = section.name.strip_prefix("point/") {
-            let (n, name) = point.split_once('/').context("invalid point section")?;
-            points.entry(n.parse()?).or_default().push((name, parts));
-        } else {
-            base.push((section.name.as_str(), parts));
-        }
-    }
-    let mut groups = Groups::default();
-    let mut picture = join_picture(&base, texts, &mut groups)?;
-    for parts in points.into_values() {
-        let link_parts = parts.iter().find(|(name, _)| *name == "link");
-        let link_text = section_text(link_parts.context("no point link")?.1, texts);
-        let (link, place) = serde_json::from_str(&link_text)?;
-        let point = late::Point {
-            link,
-            place,
-            picture: join_picture(&parts, texts, &mut groups)?,
-        };
-        picture.points.push(point);
-    }
-    Ok(picture)
-}
-
-fn section_text(parts: &[String], texts: &BTreeMap<&str, String>) -> String {
-    parts
-        .iter()
-        .map(|part| texts[part.as_str()].as_str())
-        .collect()
-}
-
-fn shared_rows<'a, T: serde::de::DeserializeOwned>(
-    parts: &'a [String],
-    texts: &BTreeMap<&str, String>,
-    cache: &mut BTreeMap<&'a [String], Rows<T>>,
-    to: &mut BTreeMap<Task, Arc<T>>,
-) -> Result<()> {
-    use std::collections::btree_map::Entry;
-
-    let rows = match cache.entry(parts) {
-        Entry::Occupied(rows) => rows.into_mut(),
-        Entry::Vacant(slot) => {
-            let rows: Vec<(Task, T)> = serde_json::from_str(&section_text(parts, texts))?;
-            slot.insert(rows.into_iter().map(|(t, v)| (t, Arc::new(v))).collect())
-        }
-    };
-    to.extend(rows.iter().cloned());
-    Ok(())
-}
-
-fn join_picture<'a>(
-    sections: &[(&str, &'a [String])],
-    texts: &BTreeMap<&str, String>,
-    groups: &mut Groups<'a>,
-) -> Result<Picture> {
-    let rest = sections.iter().find(|(name, _)| *name == "rest");
-    let mut picture: Picture =
-        serde_json::from_str(&section_text(rest.context("no picture")?.1, texts))?;
-    for (name, parts) in sections {
-        match name.split('/').next().unwrap_or_default() {
-            "rest" | "link" => {}
-            "docs" => {
-                let rows: Vec<(String, Value)> = serde_json::from_str(&section_text(parts, texts))?;
-                picture.docs = rows.into_iter().map(|(k, v)| (k, Arc::new(v))).collect();
+        let text: String = section
+            .parts
+            .iter()
+            .map(|part| texts[part.as_str()].as_str())
+            .collect();
+        match section.name.as_str() {
+            "rest" => {
+                picture = serde_json::from_str(&text)?;
+                rest = Some(text);
             }
+            name if name.starts_with("point/") => {
+                let n = point_of(name).context("invalid point section")?;
+                let name = name.rsplit('/').next().unwrap_or_default();
+                points.entry(n).or_default().insert(name, text);
+            }
+            name => others.push((name, text)),
+        }
+    }
+    let mut rest = rest.context("no picture")?;
+    for (name, text) in others {
+        match name.split('/').next().unwrap_or_default() {
+            "docs" => picture.docs = shared(&text)?,
             "ids" => {
-                let ids: Vec<(u64, String)> = serde_json::from_str(&section_text(parts, texts))?;
+                let ids: Vec<(u64, String)> = serde_json::from_str(&text)?;
                 picture.ids = ids.into_iter().map(|(seq, id)| (id, seq)).collect();
             }
-            "stored" => picture.stored = serde_json::from_str(&section_text(parts, texts))?,
-            "days" => picture.days = serde_json::from_str(&section_text(parts, texts))?,
-            "work" => shared_rows(parts, texts, &mut groups.work, &mut picture.work)?,
-            "threads" => shared_rows(parts, texts, &mut groups.threads, &mut picture.threads)?,
+            "stored" => picture.stored = serde_json::from_str(&text)?,
+            "days" => {
+                picture.days = serde_json::from_str(&text)?;
+                days = Some(text);
+            }
+            "work" => picture.work.extend(shared(&text)?),
+            "threads" => picture.threads.extend(shared(&text)?),
             other => anyhow::bail!("unknown section {other}"),
         }
     }
+    let mut days = days.context("no days")?;
     picture.saved = picture.entries;
     picture.saved_through = picture.through;
+    let mut before: Vec<late::Point> = Vec::new();
+    for texts in points.into_values().rev() {
+        let text = |name: &str| texts.get(name).with_context(|| format!("no point {name}"));
+        let newer = before.last().map_or(&picture, |point| &point.picture);
+        rest = unpatch(text("rest")?, &rest)?;
+        days = unpatch(text("days")?, &days)?;
+        let mut old: Picture = serde_json::from_str(&rest)?;
+        old.days = serde_json::from_str(&days)?;
+        old.work = serde_json::from_str::<Changed<_, _>>(text("work")?)?.from(&newer.work);
+        old.threads = serde_json::from_str::<Changed<_, _>>(text("threads")?)?.from(&newer.threads);
+        old.docs = serde_json::from_str::<Changed<_, _>>(text("docs")?)?.from(&newer.docs);
+        old.saved = old.entries;
+        old.saved_through = old.through;
+        let (link, place) = serde_json::from_str(text("link")?)?;
+        before.push(late::Point {
+            link,
+            place,
+            picture: old,
+        });
+    }
+    before.reverse();
+    picture.points = before;
     Ok(picture)
+}
+
+fn shared<K, V>(text: &str) -> Result<BTreeMap<K, Arc<V>>>
+where
+    K: serde::de::DeserializeOwned + Ord,
+    V: serde::de::DeserializeOwned,
+{
+    let rows: Vec<(K, V)> = serde_json::from_str(text)?;
+    Ok(rows.into_iter().map(|(k, v)| (k, Arc::new(v))).collect())
 }
 
 /// A map whose key is no string, as a list of pairs.
@@ -1072,23 +1268,119 @@ mod tests {
         assert_eq!(pieces(""), [""]);
     }
 
-    #[test]
-    fn identical_groups_share_rows_after_loading() {
-        let task = Task {
-            repo: "demo".into(),
-            issue: 17,
+    /// A picture of `issues` tasks and then `points` points, each with 20 events of other
+    /// tasks after it.
+    async fn with_points(issues: u64, points: u64) -> Picture {
+        let (bus, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+        let ctx = Ctx {
+            unit: "state".into(),
+            hub: Arc::new(bus.connect("state")),
         };
-        let text = serde_json::to_string(&[(&task, thread::Thread::default())]).unwrap();
-        let digest = digest(&text);
-        let texts = BTreeMap::from([(digest.as_str(), text)]);
-        let first = [digest.clone()];
-        let second = [digest.clone()];
-        let mut cache = BTreeMap::new();
-        let mut current = BTreeMap::new();
-        let mut rewind = BTreeMap::new();
-        shared_rows::<thread::Thread>(&first, &texts, &mut cache, &mut current).unwrap();
-        shared_rows::<thread::Thread>(&second, &texts, &mut cache, &mut rewind).unwrap();
-        assert!(Arc::ptr_eq(&current[&task], &rewind[&task]));
+        let issue = include_str!(
+            "../../../contracts/forge/evt.forge.issue.v1.examples/ok/opened-with-text.json"
+        );
+        let review = include_str!(
+            "../../../contracts/forge/evt.forge.review.v1.examples/ok/changes-with-text.json"
+        );
+        let p = Projector::saving_every(u64::MAX);
+        let mut seq = 0;
+        let mut give = async |text: &str, of: &str, n: u64| {
+            seq += 1;
+            let mut v: Value = serde_json::from_str(text).unwrap();
+            v["env"]["id"] = json!(format!("event-{seq}"));
+            v["env"]["about"] = json!({"repo":"demo", of: n});
+            if of == "issue" {
+                v["body"]["number"] = json!(n);
+                // Nothing here compresses well.
+                v["body"]["title"] = json!(digest(&format!("{n} {seq}")));
+                v["body"]["body"] = json!(digest(&format!("{seq}")).repeat(3));
+            } else {
+                v["env"]["about"]["head"] = json!("a".repeat(40));
+            }
+            let wire = serde_json::to_vec(&v).unwrap();
+            let msg = Message::decode(&wire, Place::new(EVENTS, seq)).unwrap();
+            assert_eq!(p.handle(&ctx, &msg).await, Handled::Done);
+        };
+        for n in 1..=issues {
+            give(issue, "issue", n).await;
+        }
+        for point in 1..=points {
+            give(review, "pr", 1_000_000 + point).await;
+            for n in 1..=20 {
+                give(issue, "issue", point * 31 % issues + n).await;
+            }
+        }
+        p.0.slot.lock().await.take().unwrap()
+    }
+
+    async fn packed(picture: &Picture) -> (Vec<Section>, BTreeMap<String, u64>, Picture) {
+        let texts = split(picture).unwrap();
+        let held = Held::default();
+        let packed = Packed::of(texts, &held, &Reading::default()).await.unwrap();
+        let placed = place(&Fold("a".into()), &packed, &held);
+        let stored = placed.changed.iter();
+        let texts = stored.map(|(slot, data)| (slot.as_str(), expand(data).unwrap()));
+        let joined = join(&placed.sections, &texts.collect()).unwrap();
+        (placed.sections, placed.sizes, joined)
+    }
+
+    #[tokio::test]
+    async fn a_saved_point_has_only_what_changed_and_reads_back_shared() {
+        let picture = with_points(600, 3).await;
+        assert_eq!(picture.points.len(), 3);
+        let (sections, sizes, joined) = packed(&picture).await;
+        let bytes = |of: &dyn Fn(&str) -> bool| -> u64 {
+            let slots: BTreeSet<_> = sections
+                .iter()
+                .filter(|section| of(&section.name))
+                .flat_map(|section| &section.parts)
+                .collect();
+            slots.into_iter().map(|slot| sizes[slot]).sum()
+        };
+        let own = bytes(&|name| point_of(name).is_none());
+        for n in 0..3 {
+            let point = bytes(&|name| point_of(name) == Some(n));
+            assert!(point * 8 < own, "point {n}: {point} of {own}");
+        }
+
+        let text = |v: &Picture| {
+            let value = (v, &v.days, &v.stored, &v.ids);
+            serde_json::to_string(&value).unwrap()
+        };
+        let rows = |v: &Picture| {
+            let work: Vec<_> = v.work.iter().collect();
+            let threads: Vec<_> = v.threads.iter().collect();
+            let work = work.iter().map(|(t, w)| (t, w.as_ref()));
+            let threads = threads.iter().map(|(t, w)| (t, w.as_ref()));
+            serde_json::to_string(&(work.collect::<Vec<_>>(), threads.collect::<Vec<_>>())).unwrap()
+        };
+        assert!(text(&joined) == text(&picture) && rows(&joined) == rows(&picture));
+        assert_eq!(joined.points.len(), 3);
+        for (new, old) in joined.points.iter().zip(&picture.points) {
+            assert!(new.link == old.link && new.place == old.place);
+            let (new, old) = (&new.picture, &old.picture);
+            assert!(text(new) == text(old) && rows(new) == rows(old));
+            // Of the documents that differ between any two, each has the one of its time.
+            for key in joined.docs.keys() {
+                assert_eq!(new.docs.get(key), old.docs.get(key), "{key}");
+            }
+            let shared = |(task, work): (&Task, &Arc<tasks::Work>)| {
+                joined.work.get(task).is_some_and(|w| Arc::ptr_eq(w, work))
+            };
+            let count = new.work.iter().filter(|row| shared(*row)).count();
+            assert!(count >= 540, "{count} tasks are shared");
+        }
+    }
+
+    #[test]
+    fn a_patch_gives_the_text_again_and_is_small_where_little_changed() {
+        let newer: String = (0..40_000).map(|n| digest(&format!("{n}"))).collect();
+        let old = format!("{}x{}", &newer[..1_000_000], &newer[1_000_100..]);
+        for (text, from) in [(&*old, &*newer), (&*old, ""), ("", &*newer), ("", "")] {
+            assert!(unpatch(&patch(text, from).unwrap(), from).unwrap() == text);
+        }
+        let bytes = patch(&old, &newer).unwrap().len();
+        assert!(bytes < 1_000, "{bytes}");
     }
 
     #[test]

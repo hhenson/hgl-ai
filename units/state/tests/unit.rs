@@ -10663,7 +10663,7 @@ async fn reader_stopped_stalls_are_recorded_and_replayed() {
             .unwrap();
         let part = ids["parts"][0].as_str().unwrap();
         let saved = get(&c, &format!("picture.{part}")).await;
-        let ids: Value = serde_json::from_str(saved["text"].as_str().unwrap()).unwrap();
+        let ids: Value = serde_json::from_str(&saved::text_of(&saved)).unwrap();
         assert_eq!(ids, json!([[1, entry["message"]["env"]["id"]]]), "{name}");
     }
 }
