@@ -344,12 +344,13 @@ mod tests {
             folded: json!({"id":"e".repeat(160),"place":u64::MAX}),
             ..Default::default()
         };
-        day.lines = (0..1_000).map(|n| row("landing", n, 1_000)).collect();
+        const ROWS: usize = 1_800;
+        day.lines = (0..ROWS).map(|n| row("landing", n, TEXT_CHARS)).collect();
         let doc = day.document("2026-12-22", Policy::default());
         let size = serde_json::to_vec(&doc).unwrap().len();
         assert!(size <= BYTES && size > BYTES - 4_096, "{size}");
         let cut = doc["cut"].as_u64().unwrap();
-        assert_eq!(rows(&doc["lines"]).len() as u64 + cut, 1_000);
+        assert_eq!(rows(&doc["lines"]).len() as u64 + cut, ROWS as u64);
         assert_eq!(numbers(&doc)[0], cut);
     }
 
