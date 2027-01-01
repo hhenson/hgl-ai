@@ -115,7 +115,8 @@ async fn a_lowered_pool_refuses_the_explicit_limit() {
         .find(|r| r["build"] == built["body"]["id"])
         .unwrap();
     assert_eq!(run["status"], "not-run");
-    assert_eq!(run["steps"], json!([]));
+    assert_eq!(run["steps"][0]["status"], "not-run");
+    assert_eq!(run["steps"][0]["reason"], run["reason"]);
     let reason = run["reason"].as_str().unwrap();
     assert!(reason.contains("step unit requests 2147483648 bytes"));
     assert!(reason.contains("host step budget is 1073741824 bytes"));

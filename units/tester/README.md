@@ -932,13 +932,14 @@ serial execution still govern when a step can start.
   than those adds that much (hgl-ai#4461), and the step waits for that reservation.
 - An explicit `memcap_gb` above the pool size is refused immediately. The
   refusal names the step, both sizes and the setting in `tests.toml`.
+  An omitted `memcap_gb` gives the step the smaller of 32 GiB and the pool size.
+  A step can use memory up to its limit, and its new peak counts from the next run.
 - Before the first step starts, the tester checks each step that is due against the pool
   (hgl-ai#8447). If one can never fit, no step runs and the run ends as `not-run`. Its
   reason names the step with the largest `memcap_gb` above the pool, or else the one with
-  the largest estimate. A fixed main and a request for named programs still run the steps
-  that fit.
-  An omitted `memcap_gb` gives the step the smaller of 32 GiB and the pool size.
-  A step can use memory up to its limit, and its new peak counts from the next run.
+  the largest estimate. Each step of the plan keeps its row: what was due is `not-run`,
+  and what the plan leaves out is `skipped` as ever. A fixed main and a request for named
+  programs still run the steps that fit.
 - The peaks come from the hub's records of the runs, read at the start, and then from
   each step that ends. So a restart or a closed task loses none.
 

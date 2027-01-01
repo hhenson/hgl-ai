@@ -269,6 +269,17 @@ fn pass() -> StepRun {
     }
 }
 
+/// The result, and the steps that were started.
+fn run<const WIDTH: usize>(build: &Build, cancel: &Cancel) -> (Summary, Vec<String>) {
+    let ran = std::sync::Mutex::new(Vec::new());
+    let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
+        ran.lock().unwrap().push(step.name.clone());
+        pass()
+    });
+    let s = build.run::<WIDTH>(&exec, cancel, |_| {}).summary;
+    (s, ran.into_inner().unwrap())
+}
+
 fn statuses(s: &Summary) -> Vec<StepStatus> {
     s.steps.iter().map(|step| step.status).collect()
 }
@@ -1300,7 +1311,7 @@ fn oversized_explicit_cap_is_refused_before_prerequisites() {
     let exec = Script(|_: &StepSpec, _: &Path, _: &Cancel| panic!("no step starts"));
     let result = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
     assert_eq!(result.status, BuildStatus::NotRun);
-    assert!(result.steps.is_empty());
+    assert_eq!(statuses(&result), [StepStatus::NotRun]);
     assert_eq!(
         result.reason.as_deref(),
         Some(

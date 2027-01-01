@@ -283,9 +283,21 @@ impl<'a> Schedule<'a> {
         due
     }
 
-    /// Why a step of this run can never have its memory in the host's pool, whatever else
-    /// runs there (hgl-ai#8447).
-    fn never_fits(&self, ctx: &StepContext<'_>, external: &Cancel) -> Option<String> {
+    /// The row of step `index` that ends without a start.
+    fn unstarted(&self, index: usize, status: StepStatus, why: String) -> StepSummary {
+        let slot = &self.slots[index];
+        let mut st = StepSummary::new(&slot.step.name, status);
+        st.index = u32::try_from(index + 1).ok();
+        st.selection = slot.plan.selection;
+        st.trigger_skip = slot.plan.trigger_skip;
+        st.reason = Some(why);
+        st
+    }
+
+    /// Refuse the run if a step that is due can never have its memory in the host's pool,
+    /// whatever else runs there (hgl-ai#8447). Each step of the plan keeps its row. The result
+    /// is why.
+    fn refuse_oversized(&mut self, ctx: &StepContext<'_>, external: &Cancel) -> Option<String> {
         let policy = ctx.opts.admission.as_ref()?;
         // A fixed main runs once, and a finding answers for each of its programs: both have
         // what the other steps give. A run that failed has its result.
@@ -299,7 +311,21 @@ impl<'a> Schedule<'a> {
         let steps = self.slots.iter().zip(self.due());
         let steps = steps.filter(|(slot, due)| *due && slot.summary.is_none());
         let steps: Vec<_> = steps.map(|(slot, _)| slot.step).collect();
-        policy.host.never_fits(&ctx.opts.measured_as, &steps)
+        let (name, why) = policy.host.never_fits(&ctx.opts.measured_as, &steps)?;
+        for index in 0..self.slots.len() {
+            let slot = &self.slots[index];
+            if slot.summary.is_some() {
+                continue;
+            }
+            let reason = match &slot.missing {
+                Some(missing) => missing.clone(),
+                None if slot.step.name == name => why.clone(),
+                None => format!("not run: {name} can never fit this host's step budget"),
+            };
+            let st = self.unstarted(index, StepStatus::NotRun, reason);
+            self.slots[index].summary = Some(st);
+        }
+        Some(why)
     }
 
     /// Fail each step that is due and whose command no host can start, and leave out the
@@ -324,11 +350,7 @@ impl<'a> Schedule<'a> {
                 continue;
             };
             let why = format!("test command cannot start: {why}");
-            let mut st = StepSummary::new(&step.name, StepStatus::Fail);
-            st.index = u32::try_from(index + 1).ok();
-            st.selection = slot.plan.selection;
-            st.trigger_skip = slot.plan.trigger_skip;
-            st.reason = Some(why.clone());
+            let st = self.unstarted(index, StepStatus::Fail, why.clone());
             let parsed = Parsed {
                 tests: vec![super::failed::of_step(&step.name, why, 0..0)],
                 ..Default::default()
@@ -694,7 +716,6 @@ pub(super) fn run(
     width: usize,
 ) -> Driven {
     assert!(width > 0);
-    let unscheduled = ctx.opts.admission.is_some().then(|| summary.clone());
     let mut state = Schedule::new(plan, absent, summary, ctx.started);
     if let Some(prior) = &ctx.opts.resume {
         // Keep prerequisite edges and recipe positions. Logs and resource
@@ -737,13 +758,10 @@ pub(super) fn run(
     }
     state.stated = state.ended();
     state.refuse_commands(ctx, external, &child);
-    if let Some(mut summary) = unscheduled
-        && let Some(why) = state.never_fits(ctx, external)
-    {
-        // No row and no carried count: a later retry still goes by the attempt before this.
-        summary.total_steps = None;
+    if let Some(why) = state.refuse_oversized(ctx, external) {
+        state.snapshot();
         return Driven {
-            summary: super::not_run(summary, why),
+            summary: super::not_run(state.summary, why),
             unreachable: false,
         };
     }
