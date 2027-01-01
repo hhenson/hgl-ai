@@ -115,8 +115,9 @@ pub struct Fleet {
     logins: BTreeMap<Login, Value>,
     // The seats that the bridge last called limited, with their login.
     limited: BTreeMap<String, Login>,
-    // Questions that the operator closed. A thread never opens again.
-    pub(super) closed_asks: BTreeSet<String>,
+    // Questions that the owner answered or the operator closed. A thread never
+    // opens again.
+    pub(super) ended_asks: BTreeSet<String>,
     pub(super) requests: requests::Requests,
 }
 impl Fleet {
@@ -391,7 +392,11 @@ impl Fleet {
                 }
             }
             "evt.bridge.account" => self.login(e, out),
+            "evt.owner.answer" => self
+                .ended_asks
+                .extend(tasks::ended_ask(e).map(str::to_owned)),
             "evt.tester.run" if b["event"] == "started" => self.requests.started(e),
+            "evt.tester.run" if b["event"] == "ended" => self.requests.finished(e),
             "evt.builder.not_run"
             | "evt.tester.not_run"
             | "evt.builder.built"
@@ -421,9 +426,8 @@ impl Fleet {
                 self.unit(e, out);
             }
             _ if e.kind.ends_with(".override") => {
-                if let Some(ask) = tasks::closed_ask(e) {
-                    self.closed_asks.insert(ask.into());
-                }
+                self.ended_asks
+                    .extend(tasks::ended_ask(e).map(str::to_owned));
                 self.unit(e, out);
             }
             _ => {}

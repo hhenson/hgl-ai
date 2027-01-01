@@ -170,6 +170,23 @@ impl Played {
     }
 }
 impl Admin for Played {
+    fn main_targets(
+        &self,
+        repo: &str,
+        head: &str,
+        only: Option<&str>,
+    ) -> Result<(String, hgl_ai_builder::request::MainTargets)> {
+        ensure!(
+            repo == "demo" && only.is_none_or(|name| name == "cli"),
+            "unknown main"
+        );
+        Ok((
+            head.into(),
+            ["aarch64", "x86_64"]
+                .map(|arch| ("cli".into(), "linux".into(), arch.into()))
+                .into(),
+        ))
+    }
     fn remove_place(&self, place: &str, _: &str, _: Option<u64>) -> Result<Value> {
         let mut idle = self.0.lock().unwrap();
         ensure!(idle.remove(place), "unknown place");
@@ -186,4 +203,12 @@ impl Admin for Played {
         );
         Ok(())
     }
+}
+
+pub async fn fixed(hub: &dyn Hub, root: &Path) -> Worker {
+    let cfg=serde_json::from_value(json!({"host":"host-a","root":root,"tree":"unused","checks":"unused","toolchain":"fixture"})).unwrap();
+    hub.doc_create("doc.builder.control.host-a", json!({"state":"draining"}))
+        .await
+        .unwrap();
+    Worker::new(Lane::for_shell(cfg).await.unwrap()).with_admin(Arc::new(Played::new()))
 }

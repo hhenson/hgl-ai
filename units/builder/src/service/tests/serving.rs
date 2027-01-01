@@ -2579,6 +2579,35 @@ async fn a_named_test_or_step_runs_what_main_alone_runs_and_a_ready_does_not() {
     assert_eq!(keys.iter().collect::<BTreeSet<_>>().len(), 4);
 }
 
+/// hgl-ai#8244: only the place that a task keeps takes part in the two trials.
+#[tokio::test(start_paused = true)]
+async fn the_trials_are_for_their_repository_and_not_for_a_cold_build() {
+    let site = Site::new("[[step]]\nname='check'\nrun='true'\n").await;
+    let lane = &site.worker.lane;
+    let prepare = |cold: bool| {
+        let mut ask = site.ask(FIRST);
+        ask["asked"]["request"]["body"]["cold"] = cold.into();
+        let job = lane.prepare(&ask, &[], &Default::default()).unwrap();
+        (job.opts.incremental, job.opts.rust_seed_gib)
+    };
+    // Zero has the builder clear what a trial left.
+    assert_eq!(prepare(false), (false, Some(0)));
+    let repo = site.ask(FIRST)["repo"].as_str().unwrap().to_owned();
+    for (named, kept) in [
+        (repo.as_str(), (true, Some(40))),
+        ("other", (false, Some(0))),
+    ] {
+        let section = json!({
+            "cargo_incremental":{&lane.cfg.host:{named:true}},
+            "rust_seed_gib":{&lane.cfg.host:{named:40}},
+        });
+        let (rules, _) = crate::operating::Rules::parse(&section, &lane.cfg.host).unwrap();
+        lane.operating.set(rules);
+        assert_eq!(prepare(false), kept, "{named}");
+        assert_eq!(prepare(true), (false, None), "{named}");
+    }
+}
+
 /// hgl-ai#4038: the builder's own disk is no fault of the change.
 #[tokio::test(start_paused = true)]
 async fn a_pack_that_the_host_fails_is_not_run() {
@@ -3354,6 +3383,8 @@ async fn operating_rules_change_and_reset_on_the_existing_watch() {
         "waits":{"host-a":{"kept_retry":45}},
         "source_cache_bytes":{"host-a":0},
         "cxx_history_rows":{"host-a":20},
+        "cargo_incremental":{"host-a":{"demo":true}},
+        "rust_seed_gib":{"host-a":{"demo":40}},
         "source":{"host-a":{"depth":8}},
         "probe_ms":{"host-a":50},
         "peer_slots":{"host-a":{"unconfigured":2}}
@@ -3364,6 +3395,9 @@ async fn operating_rules_change_and_reset_on_the_existing_watch() {
     assert_eq!(applied["in_force"]["figures"]["source_cache_bytes"], 0);
     assert_eq!(applied["in_force"]["figures"]["cxx_history_rows"], 20);
     assert_eq!(applied["in_force"]["figures"]["source"]["depth"], 8);
+    let figures = &applied["in_force"]["figures"];
+    assert_eq!(figures["cargo_incremental"], json!({"demo":true}));
+    assert_eq!(figures["rust_seed_gib"], json!({"demo":40}));
     assert_eq!(
         lane.cfg.waits.get().kept_retry,
         std::time::Duration::from_secs(45)
@@ -3971,6 +4005,187 @@ async fn the_lane_passes_the_checks_proof_base_only_to_proof_compile() {
             [vec![expected.to_owned()]],
             "{purpose}"
         );
+    }
+}
+
+async fn run_fixed_main(recipe: &str) -> (Site, Value, Value, String) {
+    use crate::unit::HOME;
+    let site = Site::new(recipe).await;
+    let unit = "demo";
+    let tests = site
+        .root
+        .path()
+        .join("task/src")
+        .join(crate::unit::path(unit, "tests.toml"));
+    let original =
+        format!("repo='{HOME}'\nunit='{unit}'\n[[step]]\nname='suite'\nrun='test'\non=['main']\n");
+    fs::write(&tests, &original).unwrap();
+    let changed = original.replace("run='test'", "run='other'");
+    site.run(move |_, _, _, _| {
+        fs::write(&tests, &changed).unwrap();
+        Script::pass()
+    });
+    let body = json!({"repo":HOME,"unit":unit,"purpose":"main","id":FIRST,"batch":"batch","head":HEAD,"platform":site.worker.lane.exec.platform(),"arch":site.worker.lane.arch});
+    let asked = json!({"request":{"body":body,"env":{"kind":"req.builder.run","v":4,"id":"fixed","sender":"operator","reply":"_INBOX.operator.fixed","time":"20261218T163500Z","until":"20261218T164000Z"}}});
+    let mut row = site.worker.initial(site.h.as_ref(), FIRST, asked);
+    row["batch"] = "batch".into();
+    row["ask"] = "fixed".into();
+    row["main_head"] = crate::lane::scripted::MAIN.into();
+    site.worker
+        .submit(site.h.clone(), row.clone())
+        .await
+        .unwrap();
+    let result = site.ended(FIRST).await;
+    site.worker.drained().await;
+    assert_eq!(
+        result["total_steps"],
+        result["steps"].as_array().unwrap().len()
+    );
+    (site, row, result, original)
+}
+
+#[tokio::test(start_paused = true)]
+async fn fixed_main_archive_cannot_replace_a_dependency_blocked_pack() {
+    let (_, _, result, _) = run_fixed_main(
+        r#"
+[[step]]
+name="prepare"
+on=["nightly"]
+run="true"
+[[step]]
+name="pack"
+on=["main"]
+needs=["step:prepare"]
+run="true"
+"#,
+    )
+    .await;
+    assert_eq!(result["status"], "fail", "{result}");
+    assert!(result.get("handoff").is_none());
+    let pack = &result["steps"][1];
+    assert_eq!(pack["name"], "pack");
+    assert_eq!(pack["status"], "skipped");
+    assert_eq!(pack["reason"], "needs step prepare, which did not pass");
+}
+
+async fn main_fixture(recipe: &str) -> Value {
+    let (site, mut row, result, original) = run_fixed_main(recipe).await;
+    assert_eq!(result["status"], "pass", "{result}");
+    assert_eq!(result["checkout_sha"], HEAD);
+    assert_eq!(
+        result["handoff"]["test_plan"],
+        json!([{"name":"suite","status":"planned"}])
+    );
+    let steps = result["steps"].as_array().unwrap();
+    let archive = steps.last().unwrap();
+    let runs = steps.iter().filter(|step| step["status"] == "pass").count();
+    let writes = site.memory.writes();
+    let packing = writes
+        .iter()
+        .find(|w| {
+            w.name == key(FIRST)
+                && w.value["status"] == "running"
+                && w.value["steps"].as_array().is_some_and(|rows| {
+                    rows.iter()
+                        .any(|s| s["name"] == archive["name"] && s["status"] == "running")
+                })
+        })
+        .expect("missing archive progress");
+    assert_eq!(packing.value["total_steps"], runs, "{}", packing.value);
+    assert_eq!(archive["status"], "pass");
+    let starts: Vec<_> = site
+        .memory
+        .stored()
+        .into_iter()
+        .filter(|event| event.subject == "evt.builder.progress")
+        .map(|event| event.decode().unwrap().body)
+        .filter(|body| body["fields"][1]["name"] == "step")
+        .map(|body| body["fields"][1]["value"].clone())
+        .collect();
+    assert_eq!(starts.last(), Some(&archive["name"]), "{starts:?}");
+    if archive["name"] != "pack" {
+        assert!(!starts.contains(&json!("pack")));
+    }
+    assert!(
+        archive["artifacts"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("artifacts/pack/tests.toml"))
+    );
+    let packed = site
+        .worker
+        .lane
+        .cfg
+        .root
+        .join("artifacts")
+        .join(FIRST)
+        .join("pack/tests.toml");
+    assert_eq!(fs::read_to_string(packed).unwrap(), original);
+    let examples = crate::examples::Examples::new();
+    let mut contracts = Contracts::open(&examples.roots()).unwrap();
+    assert_eq!(
+        contracts.check("doc.builder.build.v5", &result),
+        Vec::<String>::new(),
+        "{result}"
+    );
+    site.worker
+        .submit(site.h.clone(), row.clone())
+        .await
+        .unwrap();
+    assert_eq!(site.saved(FIRST).await["handoff"], result["handoff"]);
+    row["asked"]["request"]["body"]["batch"] = "other".into();
+    assert!(site.worker.submit(site.h.clone(), row).await.is_err());
+    result
+}
+
+#[tokio::test(start_paused = true)]
+async fn fixed_main_builds_the_requested_commit_and_reserves_one_test_plan() {
+    let result = main_fixture(
+        r#"
+[[left_out]]
+what="package"
+package="skip"
+by="review"
+on="2026-12-01"
+why="not shipped"
+[[step]]
+name="compile"
+run="true"
+on=["main"]
+[[step]]
+name="other"
+run="false"
+on=["nightly"]
+[[step]]
+name="omitted"
+package="skip"
+run="false"
+[[step]]
+name="pack"
+platforms=["windows"]
+run="false"
+"#,
+    )
+    .await;
+    assert_eq!(result["steps"][0]["status"], "pass");
+    for index in 1..=3 {
+        assert_eq!(result["steps"][index]["status"], "skipped");
+        assert!(result["steps"][index]["reason"].is_string());
+    }
+    assert_eq!(result["steps"][3]["name"], "pack");
+    assert_eq!(result["steps"][4]["name"], "test-archive");
+}
+
+#[tokio::test(start_paused = true)]
+async fn fixed_main_packs_scripts_when_every_command_is_excluded() {
+    for (name, filter, archive) in [
+        ("build", "platforms=['windows']", "pack"),
+        ("build", "on=['nightly']", "pack"),
+        ("pack", "on=['nightly']", "test-archive"),
+    ] {
+        let result = main_fixture(&format!("[[step]]\nname='{name}'\nrun='false'\n{filter}")).await;
+        assert_eq!(result["steps"][0]["status"], "skipped");
+        assert_eq!(result["steps"][1]["name"], archive);
     }
 }
 

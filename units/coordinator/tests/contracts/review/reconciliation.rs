@@ -26,7 +26,7 @@ async fn duplicate_before_skipped_read_uses_the_original_place() {
         for m in &inputs[..2] {
             play(&ctx, m).await;
         }
-        p.hub.cut("doc.coordinator.pool", 0);
+        p.hub.cut(POOL, 0);
         assert!(matches!(
             service().handle(&ctx, &inputs[2]).await,
             Handled::Stuck(_)
@@ -630,17 +630,9 @@ async fn expired_original_waits_for_a_fresh_comparison_without_stalling_delivery
 
     // Restore the journal on the same fixture with only the later EVT
     // inputs retained. Keep their places by filling slot 7 with another ID.
-    let journal = ctx
-        .hub
-        .doc_get("doc.coordinator.pool")
-        .await
-        .unwrap()
-        .unwrap();
+    let journal = row::pool(&ctx).await;
     let (restart, recovered, _b) = joined().await;
-    revise(&restart, "coordinator", "doc.coordinator.pool", |v| {
-        *v = journal.value
-    })
-    .await;
+    row::edit_pool(&restart, |v| *v = journal.value).await;
     let mut original = events[0].clone();
     events[0] = ready(7, HEAD, None);
     events[0].env.id = "unrelated".into();

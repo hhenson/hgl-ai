@@ -218,8 +218,8 @@ async fn a_block_that_is_no_refusal_goes_to_the_controller_as_before() {
 #[tokio::test]
 async fn a_cut_at_any_write_gives_one_send_back_and_one_decision() {
     for (point, after) in [
-        ("doc.coordinator.pool", 0),
-        ("doc.coordinator.pool", 1),
+        (POOL, 0),
+        (POOL, 1),
         ("inbox", 0),
         ("inbox-ack", 0),
         ("evt.coordinator.decision", 0),

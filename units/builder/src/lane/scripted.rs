@@ -95,6 +95,8 @@ pub(crate) struct Script {
     pub train: Mutex<Train>,
     /// Before the changes of a train's members are read.
     pub members: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Before a Rust seed would change the times of the sources.
+    pub seeding: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Each process that the lane asked for: a Git command, or `checks`.
     pub asked: Mutex<Vec<String>>,
 }
@@ -379,7 +381,8 @@ impl Script {
         let recipe_suffix = format!(":{recipe}");
         let head_recipe = format!("HEAD:{recipe}");
         let head_pack = format!("HEAD:{}", crate::unit::path(unit, "pack.sh"));
-        let head_tests = format!("HEAD:{}", crate::unit::path(unit, "tests.toml"));
+        let tests = crate::unit::path(unit, "tests.toml");
+        let head_tests = format!("HEAD:{tests}");
         let unit_tree = format!("040000 tree {unit}\t{dir}");
         let change = format!("A\0{}\0", self.changed_path());
         let train = *self.train.lock().unwrap();
@@ -524,6 +527,18 @@ impl Script {
             ["cat-file", "blob", RECIPE] => &self.recipe,
             ["show", path] if *path == head_recipe && changed => merged_recipe.as_deref().unwrap(),
             ["show", path] if *path == head_recipe => &self.recipe,
+            ["ls-tree", "HEAD", "--", path] if *path == tests => {
+                if Path::new(src).join(&tests).is_file() {
+                    "tests"
+                } else {
+                    ""
+                }
+            }
+            ["cat-file", "blob", path] if *path == head_tests => {
+                file = fs::read_to_string(Path::new(src).join(&tests))
+                    .map_err(|error| HostError::Failed(error.to_string()))?;
+                &file
+            }
             ["show", path]
                 if [head_tests.as_str(), &head_pack, "HEAD:tests.toml"].contains(path) =>
             {
@@ -592,6 +607,19 @@ impl Script {
 }
 
 impl Executor for Script {
+    fn rust_seed(
+        &self,
+        _: &Workspace,
+        _: &str,
+        _: Option<&str>,
+        _: u32,
+        _: &Cancel,
+    ) -> Result<Option<crate::exec::RustSeed>, HostError> {
+        if let Some(seen) = self.seeding.lock().unwrap().take() {
+            seen();
+        }
+        Ok(None)
+    }
     fn kind(&self) -> &'static str {
         "local"
     }

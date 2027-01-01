@@ -744,6 +744,25 @@ async fn kit_units_read_one_checkout_and_the_last_returns_it() {
     share_checkout(kit().await).await;
 }
 
+/// hgl-ai#8279: a seed changes the times of sources that a reader could compile by then.
+#[tokio::test(start_paused = true)]
+async fn a_checkout_is_lent_only_after_its_rust_seed() {
+    let site = kit().await;
+    let (started, finish) = site.hold_step();
+    let go = site
+        .hold_phase(&site.script.seeding, FIRST, submit(&site, FIRST, "demo"))
+        .await;
+    assert!(!site.worker.lane.lends());
+    go.send(()).unwrap();
+    tokio::select! {
+        result = started => result.unwrap(),
+        row = site.ended(FIRST) => panic!("first never ran: {row}"),
+    }
+    assert!(site.worker.lane.lends());
+    finish.send(()).unwrap();
+    assert_eq!(site.ended(FIRST).await["status"], "pass");
+}
+
 async fn share_checkout(site: Site) {
     let (started, mut steps) = tokio::sync::mpsc::unbounded_channel();
     site.run(move |ws, _, _, _| {

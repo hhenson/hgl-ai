@@ -30,7 +30,7 @@ issues are already in the 3953 (union by ID). The +131 reviews on #746 are insid
 
 ## Probes (a scratch Forgejo 15.0.12, loopback, SQLite WAL)
 
-Two runs of the `forge-api-spike` step (since removed) on linux192. First: `772f41e9`, build
+Two runs of the `forge-api-spike` step (since removed) on `host-1`. First: `772f41e9`, build
 `20261203-144820-fe7c89`; two probes broke on defects of the script. Second: `472cfeca`, build
 `20261203-145933-fa9269`. A step that passes only ran; read the per-probe result. Scope of every
 row: a disposable forge started by the step on loopback, its own scratch directory, no TLS, one

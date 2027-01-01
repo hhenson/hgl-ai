@@ -111,6 +111,7 @@ struct Progress {
     id: String,
     work: String,
     platform: String,
+    archive: Option<String>,
     about: About,
     task: Option<Value>,
     total: usize,
@@ -129,6 +130,7 @@ impl Progress {
             id,
             work,
             platform,
+            archive: r["main_plan"]["archive"].as_str().map(str::to_owned),
             total,
             usual,
             about: change(r),
@@ -142,7 +144,12 @@ impl Progress {
         let total = summary.total_steps.map_or(self.total, |n| n as usize);
         let mut fields = vec![json!({"name":"steps","value":steps_done(summary),"total":total})];
         if let Some(step) = step {
-            fields.push(json!({"name":"step","value":step}));
+            // The driver calls the archive pack even when the recipe skipped pack.
+            let name = match step.as_str() {
+                "pack" => self.archive.as_deref().unwrap_or("pack"),
+                name => name,
+            };
+            fields.push(json!({"name":"step","value":name}));
         }
         fields.push(json!({"name":"elapsed_s","value":summary.wall_ms/1000,"unit":"s"}));
         if let Some(ms) = self.usual {
@@ -338,6 +345,7 @@ impl Worker {
                             r.as_object_mut().unwrap().remove("admission");
                         }
                         r["steps"] = json!(shown.steps);
+                        fixed::normalize(r);
                         if let Some(total) = shown.total_steps {
                             r["total_steps"] = json!(total);
                         }
