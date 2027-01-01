@@ -6,6 +6,7 @@
 use std::future::Future;
 use std::ops::RangeInclusive;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -26,6 +27,8 @@ const SECONDS: RangeInclusive<u64> = 1..=ACK_WAIT.as_secs();
 #[derive(Clone)]
 pub(super) struct Standby {
     open: watch::Receiver<bool>,
+    /// It was seen open, and stays so for requests, health and events alike.
+    opened: Arc<AtomicBool>,
     /// `[kit] return_after_s` of the host file.
     after: Arc<Mutex<Count>>,
 }
@@ -35,6 +38,7 @@ impl Standby {
         let after = Count::new(file, "return_after_s", DEFAULT, SECONDS);
         let this = Self {
             open,
+            opened: Arc::default(),
             after: Arc::new(Mutex::new(after)),
         };
         // Read at once, so that a value that turns bad later leaves this one in force.
@@ -43,7 +47,16 @@ impl Standby {
     }
 
     pub(super) fn is_open(&self) -> bool {
-        *self.open.borrow()
+        self.seen(&self.open.borrow())
+    }
+
+    /// Whether it is open, with `open` as the sender has it now. Called while that value is
+    /// borrowed: a change that follows wakes [`Self::messages`], which then finds it opened.
+    fn seen(&self, open: &bool) -> bool {
+        if *open {
+            self.opened.store(true, Ordering::Release);
+        }
+        self.opened.load(Ordering::Acquire)
     }
 
     /// The wait in force, read again, and why it is not the file's.
@@ -82,7 +95,8 @@ impl Standby {
                     Ok(mine) => return Some(mine),
                     Err(back) => back,
                 };
-                // One that is not returned comes again after the hub's own wait.
+                // Dropped unsettled, it is given back once more, then without the wait. Where
+                // that fails too, it comes again after the hub's own.
                 if let Err(error) = d.nak(after).await {
                     tracing::warn!(place = %d.place(), %error, "cannot give a request back");
                 }
@@ -98,9 +112,9 @@ impl Standby {
         &self,
         consume: impl Future<Output = Result<Deliveries>> + Send + 'static,
     ) -> Deliveries {
-        let mut open = self.open.clone();
+        let (this, mut open) = (self.clone(), self.open.clone());
         let opened = async move {
-            if open.wait_for(|open| *open).await.is_err() {
+            if open.wait_for(|open| this.seen(open)).await.is_err() {
                 // Whoever could open it is gone.
                 std::future::pending::<()>().await;
             }
@@ -168,13 +182,15 @@ mod tests {
         }
 
         async fn start_on(&self, open: &watch::Sender<bool>, event: &str) -> Result<Running> {
+            self.service(open, event).start(Worker).await
+        }
+
+        fn service(&self, open: &watch::Sender<bool>, event: &str) -> Service {
             Service::new("worker", "v1", Arc::new(self.hub.connect("worker")))
                 .boot(self.clock.now(), None)
                 .host_file(&self.dir.path().join("host.toml"))
                 .consume(&[event])
                 .standby(open.subscribe())
-                .start(Worker)
-                .await
         }
 
         /// Ask `kind` under `id`: the request's place.
@@ -270,6 +286,63 @@ mod tests {
         assert_eq!(running.status().handled[0].0, place);
         let checks = bench.health(&mut running, "health").await;
         assert!(!names(&checks).contains(&"standby"), "{checks:?}");
+        running.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn once_opened_it_stays_open() {
+        let bench = Bench::new();
+        let open = watch::Sender::new(false);
+        let mut running = bench.start(&open).await;
+        open.send_replace(true);
+        bench.publish().await;
+        running.wait(|s| s.handled.len() == 1).await;
+        open.send_replace(false);
+        let work = bench.ask("req.worker.work", "work");
+        running.wait(|s| s.settled.contains(&work)).await;
+        assert_eq!(bench.reply("work"), "worked");
+        let checks = bench.health(&mut running, "health").await;
+        assert!(!names(&checks).contains(&"standby"), "{checks:?}");
+        bench.publish().await;
+        running.wait(|s| s.handled.len() == 2).await;
+        running.stop().await.unwrap();
+    }
+
+    /// Health or a request saw it open first, and the sender went back before the events'
+    /// part looked.
+    #[tokio::test]
+    async fn the_events_open_where_another_part_saw_it_open() {
+        let open = watch::Sender::new(false);
+        let standby = Standby::new(open.subscribe(), None);
+        let none = async { Ok(stream::empty().boxed()) };
+        let mut events = standby.messages(none);
+        assert!(futures::poll!(events.next()).is_pending());
+        open.send_replace(true);
+        assert!(standby.checks().is_empty());
+        open.send_replace(false);
+        assert!(events.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn the_units_own_way_to_answer_is_not_asked_before_it_is_open() {
+        struct Defers;
+
+        #[async_trait]
+        impl Unit for Defers {
+            async fn answer_or_later(&self, _: &Ctx, _: &Message, _: Reply) -> Result<bool> {
+                Ok(false)
+            }
+        }
+
+        let bench = Bench::new();
+        let open = watch::Sender::new(false);
+        let service = bench.service(&open, EVENT);
+        let mut running = service.start(Defers).await.unwrap();
+        let checks = bench.health(&mut running, "before").await;
+        assert!(names(&checks).contains(&"standby"), "{checks:?}");
+        open.send_replace(true);
+        bench.ask("req.worker.health", "after");
+        running.wait(|s| s.deferred == ["after"]).await;
         running.stop().await.unwrap();
     }
 

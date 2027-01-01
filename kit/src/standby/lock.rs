@@ -6,10 +6,36 @@ use std::fs::{File, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// Held until it is dropped.
+/// The lock on an open file, until it is dropped.
+#[must_use]
+pub struct Lock(File);
+
+impl Lock {
+    /// `None`: another has it, and the caller does not `wait`.
+    pub fn acquire(file: File, wait: bool) -> io::Result<Option<Self>> {
+        loop {
+            let taken = match wait {
+                true => file.lock().map_err(TryLockError::Error),
+                false => file.try_lock(),
+            };
+            match taken {
+                Ok(()) => return Ok(Some(Self(file))),
+                Err(TryLockError::WouldBlock) => return Ok(None),
+                Err(TryLockError::Error(e)) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(TryLockError::Error(e)) => return Err(e),
+            }
+        }
+    }
+
+    pub fn file(&self) -> &File {
+        &self.0
+    }
+}
+
+/// The lock on the file of a path. Held until it is dropped.
 #[must_use]
 pub struct FileLock {
-    file: File,
+    _lock: Lock,
     _parent: Parent,
 }
 
@@ -19,18 +45,18 @@ type Parent = crate::windows::Directory;
 #[cfg(not(windows))]
 struct Parent;
 
-impl Drop for FileLock {
+impl Drop for Lock {
     fn drop(&mut self) {
         // A child that another thread forks has a copy of the descriptor until `exec`, and
         // Windows may unlock a closed file late: closing it alone is not enough.
-        let _ = self.file.unlock();
+        let _ = self.0.unlock();
     }
 }
 
 impl FileLock {
     /// Take it. `None`: another process has it, or another `FileLock` of this one.
     pub fn try_lock(path: &Path) -> io::Result<Option<FileLock>> {
-        Self::open(path, true)?.try_take()
+        Self::acquire(path, true, false)
     }
 
     /// Wait for it, on a thread of its own: that does not hold up the end of the program,
@@ -40,22 +66,31 @@ impl FileLock {
         let (tx, rx) = tokio::sync::oneshot::channel();
         std::thread::Builder::new()
             .name("lock".into())
-            .spawn(move || drop(tx.send(Self::open(&path, true).and_then(Opened::take))))?;
-        rx.await.map_err(io::Error::other)?
+            .spawn(move || drop(tx.send(Self::acquire(&path, true, true))))?;
+        let lock = rx.await.map_err(io::Error::other)??;
+        Ok(lock.expect("waited for"))
     }
 
     /// Whether nobody has it. It makes no file. For the moment of the look it has the lock
     /// itself, so a [`Self::try_lock`] just then finds it taken.
     pub fn is_free(path: &Path) -> io::Result<bool> {
-        match Self::open(path, false) {
-            Ok(opened) => Ok(opened.try_take()?.is_some()),
+        match Self::acquire(path, false, false) {
+            Ok(lock) => Ok(lock.is_some()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
             Err(e) => Err(e),
         }
     }
 
+    fn acquire(path: &Path, create: bool, wait: bool) -> io::Result<Option<Self>> {
+        let (file, parent) = Self::open(path, create)?;
+        Ok(Lock::acquire(file, wait)?.map(|lock| Self {
+            _lock: lock,
+            _parent: parent,
+        }))
+    }
+
     #[cfg(not(windows))]
-    fn open(path: &Path, create: bool) -> io::Result<Opened> {
+    fn open(path: &Path, create: bool) -> io::Result<(File, Parent)> {
         if create && let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
@@ -65,46 +100,16 @@ impl FileLock {
             .read(true)
             .write(true)
             .open(path)?;
-        Ok(Opened(file, Parent))
+        Ok((file, Parent))
     }
 
     #[cfg(windows)]
-    fn open(path: &Path, create: bool) -> io::Result<Opened> {
+    fn open(path: &Path, create: bool) -> io::Result<(File, Parent)> {
         let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "no path of a lock");
         let parent = Parent::open(path.parent().ok_or_else(invalid)?, create)?;
         let name = path.file_name().and_then(|n| n.to_str());
         let file = parent.lock_file(name.ok_or_else(invalid)?, create)?;
-        Ok(Opened(file, parent))
-    }
-}
-
-/// The file, not locked yet.
-struct Opened(File, Parent);
-
-impl Opened {
-    fn try_take(self) -> io::Result<Option<FileLock>> {
-        match self.0.try_lock() {
-            Ok(()) => Ok(Some(self.held())),
-            Err(TryLockError::WouldBlock) => Ok(None),
-            Err(TryLockError::Error(e)) => Err(e),
-        }
-    }
-
-    fn take(self) -> io::Result<FileLock> {
-        loop {
-            match self.0.lock() {
-                Ok(()) => return Ok(self.held()),
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(e),
-            }
-        }
-    }
-
-    fn held(self) -> FileLock {
-        FileLock {
-            file: self.0,
-            _parent: self.1,
-        }
+        Ok((file, parent))
     }
 }
 
@@ -120,7 +125,7 @@ mod tests {
         let first = FileLock::try_lock(&path).unwrap().expect("free");
         assert!(FileLock::try_lock(&path).unwrap().is_none());
         // What a child forked by another thread has until `exec`.
-        let _copy = first.file.try_clone().unwrap();
+        let _copy = first._lock.file().try_clone().unwrap();
         drop(first);
         assert!(FileLock::try_lock(&path).unwrap().is_some());
     }

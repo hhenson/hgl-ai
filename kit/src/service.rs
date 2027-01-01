@@ -391,7 +391,7 @@ impl Service {
     /// Start beside the service that this one replaces. Until `open` is true it takes no
     /// work: it publishes `up`, answers `health` with the check `standby` and the unit's
     /// own, gives every other request back to the hub after `[kit] return_after_s`, and
-    /// opens no consumer of events. Once true it stays open. A sender that is dropped
+    /// opens no consumer of events. Once seen true it stays open. A sender that is dropped
     /// before that leaves it a standby.
     pub fn standby(mut self, open: watch::Receiver<bool>) -> Self {
         self.standby = Some(open);
@@ -1795,7 +1795,16 @@ impl<U: Unit> Runner<U> {
         .with_reason();
         let mut answered = true;
         if m.env.reply.is_some() {
-            match self.unit.answer_or_later(&self.ctx, &m, reply).await {
+            // A standby asks its unit for nothing but its checks.
+            let waits = self.standby.as_ref().is_some_and(|s| !s.is_open());
+            let sent = match waits {
+                true => {
+                    let body = reply.body(&m.env.id);
+                    self.ctx.hub.answer(&m, body).await.map(|()| true)
+                }
+                false => self.unit.answer_or_later(&self.ctx, &m, reply).await,
+            };
+            match sent {
                 Ok(true) => {}
                 Ok(false) => {
                     self.note(|s| s.deferred.push(id));
