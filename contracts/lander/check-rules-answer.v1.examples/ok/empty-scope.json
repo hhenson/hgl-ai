@@ -1,0 +1,8 @@
+{
+  "id": "check-empty-scope",
+  "state": "done",
+  "value": {
+    "scope": [],
+    "repositories": []
+  }
+}

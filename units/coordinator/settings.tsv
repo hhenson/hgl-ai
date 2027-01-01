@@ -19,7 +19,6 @@ coordinator	coordinator.ready_linux_weight	1	rules	yes	rules: doc.rules.v2	doc.r
 coordinator	coordinator.ready_macos_weight	1	rules	yes	rules: doc.rules.v2	doc.rules.v2#coordinator.ready_macos_weight
 coordinator	coordinator.refill_files	200	rules	yes	rules: doc.rules.v2	doc.rules.v2#coordinator.refill_files
 coordinator	coordinator.review_reason_bytes	256	rules	yes	rules: doc.rules.v2	doc.rules.v2#coordinator.review_reason_bytes
-coordinator	coordinator.review_search_limit	100000	rules	yes	rules: doc.rules.v2	doc.rules.v2#coordinator.review_search_limit
 coordinator	coordinator.review_value_bytes	128	rules	yes	rules: doc.rules.v2	doc.rules.v2#coordinator.review_value_bytes
 coordinator	coordinator.round_evidence_bytes	1200	rules	yes	rules: doc.rules.v2	doc.rules.v2#coordinator.round_evidence_bytes
 coordinator	coordinator.seat_failure_threshold	3	rules	yes	rules: doc.rules.v2	doc.rules.v2#coordinator.seat_failure_threshold

@@ -250,7 +250,7 @@ impl Lander {
             ..gate
         };
         let (mut waits, mut failed, mut stop) = (Vec::new(), false, false);
-        let settings = self.settings.current();
+        let settings = self.settings.for_repo(&gate.ask.repo);
         let more = format!(" on top of {names}");
         let mut exact = 0;
         for platform in &planned.platforms {
@@ -373,7 +373,7 @@ impl Lander {
         let sent = lane.sent.as_slice();
         let (mut waits, mut whole) = (Vec::new(), true);
         let mut ended = None;
-        let settings = self.settings.current();
+        let settings = self.settings.for_repo(&ask.repo);
         for (target, recipe) in targets.iter().zip(recipes) {
             let unit = target.unit.as_str();
             let recipe = required(unit, recipe)?;
@@ -564,7 +564,7 @@ impl Lander {
         if !open.iter().any(|asking| asking.fresh_wide) {
             return false;
         }
-        let wide = self.settings.current().wide;
+        let wide = self.settings.for_repo(&lane.repo).wide;
         let mut room = match wide.allows(self.now()) {
             true => (wide.at_once as usize).saturating_sub(wide_begun),
             false => 0,
@@ -587,7 +587,7 @@ impl Lander {
 
     /// `batch = 0` holds fresh gates while allowing work of begun gates to finish.
     pub(super) async fn filter_paused_batches(&self, repo: &str, open: &mut Vec<Asking>) -> bool {
-        let s = self.settings.current();
+        let s = self.settings.for_repo(repo);
         let held = open.iter().any(|a| a.fresh_repository)
             && Batch::read(self.hub.as_ref(), repo, s.figures.batch)
                 .await

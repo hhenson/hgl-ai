@@ -6,6 +6,7 @@ mod flow;
 mod glob;
 pub mod health;
 mod hold;
+mod operating;
 mod redact;
 mod review_policy;
 mod ruling;
