@@ -1868,7 +1868,8 @@ async fn status_matches_the_saved_gates_in_landing_order() -> anyhow::Result<()>
     let mut alpha = json!({
         "train_gate": {"members": [member(42, "a", "b"), member(17, "b", "c")],
                        "platforms": ["linux-x86_64"]},
-        "train_refusals": 2
+        "train_refusals": 2,
+        "train_held": {"spent": 24, "next": 1, "figure": 24, "command": "go on"}
     });
     let beta = json!({
         "train_gate": {"members": [member(31, "a", "b")], "platforms": ["linux-x86_64"]}
@@ -1892,6 +1893,10 @@ async fn status_matches_the_saved_gates_in_landing_order() -> anyhow::Result<()>
         let run: Value = serde_json::from_str(example)?;
         let rows = Journal::train_status(&h, run["args"][1].as_str()).await?;
         assert_eq!(json!(rows), run["result"]);
+        // Only the text has it, until the contract describes it.
+        for row in rows.iter().filter(|row| row.repo == "alpha") {
+            assert!(row.to_string().ends_with("To go on: go on"), "{row}");
+        }
     }
     alpha["train_gate"]["members"][1]["staged"]["pr"] = json!(42);
     h.doc_update(key, alpha, rev).await?;

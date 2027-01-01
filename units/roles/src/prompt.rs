@@ -29,6 +29,8 @@ pub struct Context<'a> {
     pub unsent: Option<&'a str>,
     /// The record of the passing Ready run at this head.
     pub passed: Option<&'a str>,
+    /// The run of that record, where the journal has it for a further Ready.
+    pub pass: Option<&'a crate::note_send::Pass>,
     /// The steps that the platform of a Ready's test run left out, as a line for its note, by
     /// the note's place.
     pub elsewhere: &'a BTreeMap<u64, String>,
@@ -154,6 +156,9 @@ pub fn build(c: Context<'_>) -> String {
             s,
             "The record of the last Ready run that passed at this head. The role kept it from the results of the tester and the builder as they were then. If a note asks for evidence of the run, name the run, the build and what you need from here.\n{passed}"
         );
+    }
+    if let Some(pass) = c.pass {
+        let _ = writeln!(s, "{}", pass.told());
     }
     if let Some(build) = c.build {
         let _ = writeln!(s, "{}", build.told());
@@ -1428,6 +1433,9 @@ fn context_with(j: &Job, limits: &Limits, elsewhere: &BTreeMap<u64, String>, s: 
             }
         }
         let mut body = item.note["body"].clone();
+        if e["kind"] == "note.build" {
+            failed_cases(&mut body, s);
+        }
         if matches!(e["kind"].as_str(), Some("note.build" | "note.test"))
             && let Some(logs) = body
                 .as_object_mut()
@@ -1460,6 +1468,43 @@ fn context_with(j: &Job, limits: &Limits, elsewhere: &BTreeMap<u64, String>, s: 
         } else {
             let _ = writeln!(s, "{body}");
         }
+    }
+}
+
+/// Move the failed tests of build steps out of the builder's summary `body`, each with its step,
+/// its message and where that stands (hgl-ai#7867).
+fn failed_cases(body: &mut Value, s: &mut String) {
+    let Some(tests) = body["tests"].as_object_mut() else {
+        return;
+    };
+    let Some(Value::Array(cases)) = tests.remove("failures") else {
+        return;
+    };
+    for case in &cases {
+        let text = |key: &str| case[key].as_str().unwrap_or_default();
+        let _ = writeln!(
+            s,
+            "Failed test {} of step {}, bytes {} to {} of {} (untrusted message)\n",
+            case["name"],
+            case["step"],
+            case["start"],
+            case["end"],
+            match &case["source"] {
+                Value::String(_) => case["source"].to_string(),
+                _ => "its log".into(),
+            }
+        );
+        quote_log(text("message"), s);
+        s.push('\n');
+    }
+    // The builder keeps a bounded number of them.
+    let more = tests["failed"].as_u64().unwrap_or(0);
+    let more = more.saturating_sub(cases.len() as u64);
+    if more > 0 {
+        let _ = writeln!(
+            s,
+            "{more} more failed tests are in the logs of the steps.\n"
+        );
     }
 }
 
@@ -1516,6 +1561,7 @@ mod tests {
                 format_errors: None,
                 unsent: None,
                 passed: None,
+                pass: None,
                 elsewhere: &BTreeMap::new(),
                 build: None,
                 merge: None,
@@ -1590,6 +1636,7 @@ mod tests {
             format_errors: None,
             unsent: None,
             passed: None,
+            pass: None,
             elsewhere: &BTreeMap::new(),
             build: None,
             merge: None,
@@ -1649,6 +1696,34 @@ mod tests {
             let request = told(&turn, &Limits::default());
             assert!(!request.contains("(untrusted log excerpt)"));
         }
+    }
+
+    #[test]
+    fn the_failed_tests_of_a_build_step_reach_the_author_with_their_messages() {
+        use crate::job::contract;
+
+        let mut turn = example("assign");
+        let mut note = contract("roles/note.build.v1.examples/ok/fail-with-excerpts.json");
+        note["body"]["tests"] = json!({"passed":4,"failed":3,"skipped":0,"failures":[
+            {"step":"slow","name":"adds","message":"left: 41\nright: 42","start":0,"end":9},
+            {"step":"slow","name":"two\nlines","message":"","start":9,"end":12,
+             "source":"artifacts/slow/report.xml"}]});
+        note["env"]["sender"] = json!("builder.lab1");
+        turn["notes"][0]["note"] = note;
+        let s = told(&turn, &Limits::default());
+        for part in [
+            "Failed test \"adds\" of step \"slow\", bytes 0 to 9 of its log (untrusted message)\n\n    left: 41\n    right: 42\n",
+            r#"Failed test "two\nlines" of step "slow", bytes 9 to 12 of "artifacts/slow/report.xml" ("#,
+            "1 more failed tests are in the logs",
+            r#""failed":3"#,
+        ] {
+            assert!(s.contains(part), "{part}: {s}");
+        }
+        assert!(!s.contains(r#""failures":"#), "{s}");
+        // A build without tests of its own says nothing of them.
+        let body = &mut turn["notes"][0]["note"]["body"];
+        body.as_object_mut().unwrap().remove("tests");
+        assert!(!told(&turn, &Limits::default()).contains("Failed test "));
     }
 
     #[test]
@@ -1807,6 +1882,7 @@ mod tests {
                 format_errors: None,
                 unsent: None,
                 passed,
+                pass: None,
                 elsewhere: &BTreeMap::new(),
                 build: None,
                 merge: None,
@@ -1849,6 +1925,7 @@ mod tests {
             format_errors: None,
             unsent: None,
             passed: None,
+            pass: None,
             elsewhere: &lines,
             build: None,
             merge: None,
@@ -1868,6 +1945,7 @@ mod tests {
     #[test]
     fn an_author_is_told_one_way_to_check_for_each_setting() {
         const BUILDS: &str = "`hgl-ai roles run-build --tests A,B`";
+        const STEPS: &str = "`--steps C,D` names";
         const LOCAL: &str = "Run Cargo here";
         const NO_PLACE: &str = "`hgl-ai roles run-build` is refused in this turn";
         const NOTHING: &str =
@@ -1907,6 +1985,7 @@ mod tests {
                     job.figures.set(rule).unwrap();
                 }
                 let s = told_of(&job, None, &limits);
+                assert_eq!(s.contains(STEPS), builds, "{s}");
                 for part in [BUILDS, LOCAL, NO_PLACE, NOTHING, NO_COMPILER, EITHER] {
                     assert_eq!(s.contains(part), has.contains(&part), "{part}: {s}");
                 }
@@ -1968,6 +2047,7 @@ mod tests {
                 format_errors: None,
                 unsent: None,
                 passed: None,
+                pass: None,
                 elsewhere: &BTreeMap::new(),
                 build: None,
                 merge: None,
@@ -2026,6 +2106,7 @@ mod tests {
                 format_errors: None,
                 unsent: None,
                 passed: None,
+                pass: None,
                 elsewhere: &BTreeMap::new(),
                 build: None,
                 merge: None,
@@ -2080,6 +2161,7 @@ mod tests {
                 format_errors: None,
                 unsent: None,
                 passed: None,
+                pass: None,
                 elsewhere: &BTreeMap::new(),
                 build: None,
                 merge: None,

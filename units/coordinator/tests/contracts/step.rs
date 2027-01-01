@@ -882,6 +882,23 @@ async fn the_command_asks_once_for_one_id_and_says_what_came_of_it() {
         .map(|m| (m.env.until.unwrap() - m.env.time).num_seconds())
         .collect();
     assert_eq!((asked.first(), asked.last()), (Some(&40), Some(&50)));
+    // The live rules go over the host file, and `--wait` over both.
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["coordinator"] = json!({"override_request_seconds": 90});
+    })
+    .await;
+    for (id, given, seconds) in [("ov-7", "", 90), ("ov-8", " --wait 50", 50)] {
+        let (code, said) = ask(&format!(
+            "override step hgl-ai#999 assign --reason now --id {id}{given}"
+        ))
+        .await;
+        assert_eq!(code, 1, "{said}");
+        let mut stored = p.hub.stored().into_iter().map(|s| s.decode().unwrap());
+        let m = stored
+            .find(|m| m.env.id == id && m.env.kind == "req.coordinator.override")
+            .unwrap();
+        assert_eq!((m.env.until.unwrap() - m.env.time).num_seconds(), seconds);
+    }
     let head = "0123456789abcdef0123456789abcdef01234567";
     let review = format!("override step hgl-ai#999 review --pr 3 --head {head} --reason now");
     let (code, said) = ask(&format!("{review} --id ov-3")).await;

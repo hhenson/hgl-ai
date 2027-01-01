@@ -1,5 +1,6 @@
 //! Triage passes (#4553): each day by the scheduler's tick, which these tests
 //! play, and after enough new issues.
+use super::review::routing::altered::Altered;
 use super::*;
 use hgl_ai_kit::{Level, clock::utc_stamp};
 
@@ -616,6 +617,48 @@ async fn a_backlog_is_kept_in_parts_and_all_of_them_count() {
     r.published();
 }
 
+/// Where the hub has no batch reads, the host file says how many documents are asked for
+/// at once, also by the watch of the retries.
+#[tokio::test]
+async fn the_lists_of_triage_keep_to_the_reads_of_the_host_file() {
+    for most in [1, 3] {
+        let file = HostFile::new(&format!("triage-reads-{most}"));
+        file.set(&format!("document_reads = {most}"));
+        let r = Rig::with(json!({"repos":[],"new_issues":4})).await;
+        let (mut first, issues) = backlog(&r, [1000, 2000, 3000]).await;
+        for mut m in issues {
+            r.play(&mut m).await;
+        }
+        assert_eq!(early(&r).await.len(), 4);
+        inject(&r.p, &mut first);
+        let altered = Altered::new(&r.ctx);
+        let gets = altered.gets.clone();
+        let mut ctx = r.ctx.clone();
+        ctx.hub = Arc::new(altered);
+        let d = file.start(dispatch());
+        assert_eq!(d.handle(&ctx, &first).await, Handled::Done);
+        assert!(early(&r).await.is_empty());
+        assert_eq!(*gets.lock().unwrap(), (0, most));
+
+        // Each has a retry that is due. The watch publishes one only after its whole list.
+        for n in 0..4 {
+            let at = utc_stamp(r.ctx.hub.clock().now());
+            let pass = json!({"note":format!("triage-{n}"),"to":"triage","cause":"daily",
+                "at":at,"place":1,"ended":{"at":at,"how":"failed"},"retry_at":at});
+            let doc = json!({"repo":format!("other-{n}"),"pass":pass,"opened":[]});
+            let key = format!("doc.coordinator.triage.other-{n}");
+            r.ctx.hub.doc_create(&key, doc).await.unwrap();
+        }
+        *gets.lock().unwrap() = (0, 0);
+        let live = hgl_ai_coordinator::Live::at(file.0.clone());
+        tokio::select! {
+            never = hgl_ai_coordinator::watch_retries(ctx.hub.clone(), live) => match never {},
+            () = r.p.hub.until(|_| !r.retry_wakes().is_empty()) => (),
+        }
+        assert_eq!(*gets.lock().unwrap(), (0, most));
+    }
+}
+
 #[tokio::test]
 async fn an_old_issue_is_kept_only_until_the_time_is_final() {
     for settled in [false, true] {
@@ -866,7 +909,10 @@ async fn manual_tick_is_no_daily_evidence_and_a_failed_pass_is_never_green() {
     // Only a pass that succeeds counts.
     assert_eq!(r.check_job().await["state"], "overdue");
     r.p.clock.advance(chrono::Duration::minutes(10));
-    let mut watch = Box::pin(hgl_ai_coordinator::watch_retries(r.ctx.hub.clone()));
+    let mut watch = Box::pin(hgl_ai_coordinator::watch_retries(
+        r.ctx.hub.clone(),
+        Default::default(),
+    ));
     assert!(futures::poll!(&mut watch).is_pending());
     r.again(&r.retry_wakes().remove(0)).await;
     r.end(&r.notes()[2], "failed").await;
@@ -1448,7 +1494,10 @@ async fn expected_work_whose_first_pass_failed_is_overdue_after_a_stop() {
         r.play(&mut r.tick("first")).await;
         if retried {
             r.end(&r.notes()[0], "failed").await;
-            let mut watch = Box::pin(hgl_ai_coordinator::watch_retries(r.ctx.hub.clone()));
+            let mut watch = Box::pin(hgl_ai_coordinator::watch_retries(
+                r.ctx.hub.clone(),
+                Default::default(),
+            ));
             assert!(futures::poll!(&mut watch).is_pending());
             r.p.clock.advance(chrono::Duration::minutes(10));
             assert!(futures::poll!(&mut watch).is_pending());
@@ -1654,7 +1703,10 @@ async fn a_failed_pass_waits_then_retries_once() {
     r.end(&first, "failed").await;
     r.play(&mut r.tick("early-tick")).await;
 
-    let mut watch = Box::pin(hgl_ai_coordinator::watch_retries(r.ctx.hub.clone()));
+    let mut watch = Box::pin(hgl_ai_coordinator::watch_retries(
+        r.ctx.hub.clone(),
+        Default::default(),
+    ));
     assert!(futures::poll!(&mut watch).is_pending());
     r.p.clock.advance(chrono::Duration::minutes(7));
     assert!(futures::poll!(&mut watch).is_pending());

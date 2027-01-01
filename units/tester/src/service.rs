@@ -33,6 +33,8 @@ const KEPT: [&str; 9] = [
 ];
 /// What a row keeps beside it while there is room: a restart reserves by these.
 const MEASURED: [&str; 3] = ["jobs", "peak_bytes", "reserved_bytes"];
+/// What the contract of a fixed main needs of a row besides.
+const MAIN: &str = "reason";
 
 /// Whether the run fits a message, if need be with only the kept part of its
 /// rows: every suite's identity and outcome, even for verbose recipes.
@@ -40,10 +42,14 @@ fn fit_rows(run: &mut Value) -> Result<bool> {
     if serde_json::to_vec(run)?.len() <= RUN_LIMIT {
         return Ok(true);
     }
+    let main = plan::fixed::is(run);
     for more in [&MEASURED[..], &[]] {
         for row in run["steps"].as_array_mut().into_iter().flatten() {
             if let Some(row) = row.as_object_mut() {
-                row.retain(|k, _| KEPT.contains(&k.as_str()) || more.contains(&k.as_str()));
+                row.retain(|k, _| {
+                    let k = k.as_str();
+                    KEPT.contains(&k) || more.contains(&k) || (main && k == MAIN)
+                });
             }
         }
         if serde_json::to_vec(run)?.len() <= RUN_LIMIT {
@@ -105,6 +111,9 @@ fn fit_result(run: &mut Value) -> Result<()> {
         for field in ["errors", "warnings", "reused"] {
             run.as_object_mut().unwrap().remove(field);
         }
+        if plan::fixed::is(run) {
+            plan::fixed::explain(run);
+        }
     }
     ensure!(
         serde_json::to_vec(run)?.len() <= RUN_LIMIT,
@@ -117,7 +126,12 @@ fn key(id: &str) -> String {
     format!("{PREFIX}{id}")
 }
 fn judged(r: &Value) -> bool {
-    matches!(r["status"].as_str(), Some("pass" | "fail"))
+    // Only a fixed main is `skipped`: it has no test that applies.
+    matches!(r["status"].as_str(), Some("pass" | "fail" | "skipped"))
+}
+/// Whether a verdict is saved that is still to be published.
+fn owes_verdict(r: &Value) -> bool {
+    judged(r) && r["published"] != true && r["sent_verdict"] != true
 }
 fn pending(r: &Value) -> bool {
     matches!(r["status"].as_str(), Some("running" | "queued"))
@@ -135,7 +149,9 @@ pub(crate) fn way_out(r: &Value) -> Option<String> {
             format!("{over} end {id} --reason TEXT")
         }
         "running" => format!("{over} end {id} --reason TEXT"),
-        _ if r["kind"] == "rehearsal" || r["kept_gate"].is_string() => return None,
+        _ if r["kind"] == "rehearsal" || r["kept_gate"].is_string() || plan::fixed::is(r) => {
+            return None;
+        }
         "not-run" if r["ready_rebuild"] == true => return None,
         "not-run" => format!("hgl-ai test again {id}"),
         _ if r["replaced"].is_object() => format!("hgl-ai test again {id}"),
@@ -147,6 +163,9 @@ pub(crate) fn way_out(r: &Value) -> Option<String> {
 fn past(r: &Value) -> String {
     if r["kept_gate"].is_string() {
         return format!(": {}", kept::ONCE);
+    }
+    if plan::fixed::is(r) && !pending(r) {
+        return format!(": {}", plan::fixed::ONCE);
     }
     let way = match judged(r) && r["kind"] == "release" && r["replaced"].is_null() {
         true => r["id"]
@@ -313,7 +332,10 @@ impl Tester {
             }
             "evt.builder.built" => {
                 // Validate the declared version without falling back to an older reader.
-                ensure!(matches!(m.env.v, 1..=4), "unsupported version");
+                ensure!(
+                    matches!(m.env.v, 1..=plan::fixed::BUILT),
+                    "unsupported version"
+                );
                 format!("evt.builder.built.v{}", m.env.v)
             }
             kind => format!("{kind}.v1"),
@@ -321,6 +343,11 @@ impl Tester {
         let errors = self.contracts.lock().unwrap().check(&id, &m.to_json());
         ensure!(errors.is_empty(), "{}", errors.join(", "));
         match m.env.kind.as_str() {
+            "evt.builder.built" if m.env.v == plan::fixed::BUILT => {
+                let mut contracts = self.contracts.lock().unwrap();
+                let errors = contracts.check_value("main-envelope.v1", &m.to_json()["env"]);
+                ensure!(errors.is_empty(), "{}", errors.join(", "));
+            }
             "evt.builder.built"
                 if m.body["status"] == "pass"
                     && !m.body["test"].is_null()
@@ -525,6 +552,7 @@ mod beside;
 mod beside_tests;
 mod cancel;
 mod closing;
+mod fixed;
 mod gone;
 mod hosts;
 #[cfg(test)]
@@ -819,6 +847,9 @@ fn not_run(r: &mut Value, reason: &str, cause: Option<&str>) {
             row["status"] = "stopped".into();
         }
     }
+    if plan::fixed::is(r) {
+        plan::fixed::explain(r);
+    }
 }
 /// Send what is still to be said of a run that has ended.
 async fn announce(worker: &Worker, h: &dyn Hub, mut r: Value) -> Result<()> {
@@ -1078,15 +1109,33 @@ impl Worker {
             };
             self.finish(h, id, &result).await
         } else {
-            if judged(&r)
-                && r["published"] != true
-                && r["sent_verdict"] != true
-                && kept::handed(h, &r).await?
-            {
-                self.recover_kept(h, &r).await?;
+            if owes_verdict(&r) {
+                let fault = if plan::fixed::is(&r) {
+                    plan::fixed::check_run(&r).err().map(|e| e.to_string())
+                } else if kept::handed(h, &r).await? {
+                    self.kept_fault(h, &r).await?
+                } else {
+                    None
+                };
+                if let Some(why) = fault {
+                    self.withdraw(h, id, &why).await?;
+                }
             }
             self.complete(h, id).await
         }
+    }
+
+    /// End a run as not run whose saved verdict nobody was told and that proves nothing.
+    async fn withdraw(&self, h: &dyn Hub, id: &str, why: &str) -> Result<()> {
+        amend(h, id, |r| {
+            let ours = self.current(r) && owes_verdict(r);
+            if ours {
+                not_run(r, why, None);
+            }
+            Ok(ours)
+        })
+        .await
+        .map(drop)
     }
 
     // One failed delivery must not hold a slot or block other runs. Retry
@@ -1564,12 +1613,12 @@ impl Worker {
         {
             return Ok(());
         }
-        // A peer's claim transfer fences its writes. Never execute a kept
-        // handoff again if any previous owner could have started it.
+        // A peer's claim transfer fences its writes. Never execute a kept handoff or a
+        // fixed main again if any previous owner could have started it.
         if d.value["claims"]
             .as_array()
             .is_some_and(|claims| claims.iter().any(|c| c["state"] == "running"))
-            && kept::handed(h.as_ref(), &d.value).await?
+            && (plan::fixed::is(&d.value) || kept::handed(h.as_ref(), &d.value).await?)
         {
             bail!("tester restarted");
         }
@@ -1641,7 +1690,13 @@ impl Worker {
         let r = &d.value;
         let repo = r["repo"].as_str().unwrap_or_default();
         let check_ready = Lane::needs_ready_recipe(r, &b);
-        let mut turn = self.enter_run_checking(id, repo, crate::lane::landing(r), check_ready);
+        let mut turn = self.enter_run_checking(
+            id,
+            repo,
+            crate::lane::landing(r),
+            check_ready,
+            plan::fixed::is(r),
+        );
         let checked = if check_ready {
             // A queued Ready needs this artifact for execution anyway. Keep its
             // entry ineligible until the recipe establishes that it has work.
@@ -1978,7 +2033,7 @@ impl Worker {
         r: &Value,
         b: &Value,
         (cancel, begun): (&Cancel, &AtomicBool),
-        (steps, revision): (Vec<crate::build::StepSummary>, u64),
+        (steps, revision): (Vec<crate::build::StepSummary>, Option<u64>),
         held: &mut beside::Held,
     ) -> Result<()> {
         let id = field(r, "id")?;
@@ -1989,7 +2044,7 @@ impl Worker {
         if let Some(d) = self.begin(h.as_ref(), id, None).await? {
             let mut summary: Summary = serde_json::from_value(d.value)?;
             summary.status = BuildStatus::Pass;
-            summary.recipe_rev = Some(revision);
+            summary.recipe_rev = revision;
             summary.total_steps = Some(steps.len() as u32);
             summary.steps = steps;
             self.finish_job(h, id, Ok(summary), held.take()).await;
@@ -2219,6 +2274,11 @@ impl Worker {
                         )
                         .into()
                 }
+                if plan::fixed::is(&r)
+                    && let Err(e) = plan::fixed::settle(&mut r, &bounded)
+                {
+                    not_run(&mut r, &e.to_string(), None);
+                }
             }
             Err(e) => {
                 let (error, cause) = self.logged(e);
@@ -2295,7 +2355,11 @@ impl Worker {
     fn disposable(r: &Value) -> bool {
         task(r).is_none()
             && (r["status"] == "pass"
-                || (lane::shared(r) && matches!(r["status"].as_str(), Some("not-run" | "stopped"))))
+                || (lane::shared(r)
+                    && matches!(
+                        r["status"].as_str(),
+                        Some("not-run" | "stopped" | "skipped")
+                    )))
     }
 
     async fn rescan_output(&self, h: &Bus) -> Result<()> {
@@ -2676,6 +2740,11 @@ impl Worker {
     async fn handle(&self, h: &dyn Hub, m: &Message) -> Result<()> {
         let b = &m.body;
         match m.env.kind.as_str() {
+            "evt.builder.built" if m.env.v == plan::fixed::BUILT => {
+                if b["status"] == "pass" {
+                    self.take_main(h, m).await?;
+                }
+            }
             "evt.builder.built"
                 if b["compile_only"].is_null()
                     && b["status"] == "pass"

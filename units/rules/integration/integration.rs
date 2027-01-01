@@ -619,6 +619,56 @@ async fn a_command_in_a_turn_goes_by_the_relay_and_serve_does_not() {
     service.stop().await.unwrap();
 }
 
+/// The coordinator reads each change of one repository from a service that stays up.
+#[tokio::test]
+async fn group_conflict_changes_on_a_running_service() {
+    use hgl_ai_rules::{RULES, command::run, start};
+    let live = LaidOut::start(&layout(), &["rules", "operator", "coordinator"]).await;
+    let writer = live.connect("rules", Arc::new(UtcClock)).await.unwrap();
+    let service = start(Arc::new(writer)).await.unwrap();
+    let operator = live.connect("operator", Arc::new(UtcClock)).await.unwrap();
+    let reader = live
+        .connect("coordinator", Arc::new(UtcClock))
+        .await
+        .unwrap();
+    let ask = async |key: &str, value: Value| {
+        let body = json!({"key":key,"value":value,"by":"op","reason":"adjust"});
+        run(&operator, &["rules".into(), "set".into()], Some(&body)).await
+    };
+    let key = "lander.group_conflict.demo";
+    let batch = json!({"demo":5});
+    ask("lander.batch.demo", json!(5)).await.unwrap();
+    for mode in ["wait", "turn", "wait", "turn"] {
+        let reply = ask(key, json!(mode)).await.unwrap();
+        assert_eq!(reply.value["state"], "changed");
+        let doc = reader.doc_get(RULES).await.unwrap().unwrap();
+        assert_eq!(reply.value["revision"], doc.revision.0);
+        let both = json!({"batch":batch,"group_conflict":{"demo":mode}});
+        assert_eq!(doc.value["lander"], both);
+    }
+    let before = reader.doc_get(RULES).await.unwrap().unwrap();
+    for (key, value, why) in [
+        (key, json!("later"), "group_conflict wait or turn"),
+        (
+            "lander.group_conflict.a=b",
+            json!("turn"),
+            "invalid repository in lander.group_conflict",
+        ),
+    ] {
+        let Err(err) = ask(key, value).await else {
+            panic!("accepted {key}");
+        };
+        assert!(format!("{err:#}").contains(why), "{err:#}");
+        assert_eq!(reader.doc_get(RULES).await.unwrap().unwrap(), before);
+    }
+    let cleared = ask(key, Value::Null).await.unwrap();
+    assert_eq!(cleared.value["state"], "changed");
+    let doc = reader.doc_get(RULES).await.unwrap().unwrap();
+    assert_eq!(doc.value["lander"]["batch"], batch);
+    assert!(doc.value["lander"]["group_conflict"].get("demo").is_none());
+    service.stop().await.unwrap();
+}
+
 #[tokio::test]
 async fn show_sections_and_diff_revisions() {
     let layout = layout();

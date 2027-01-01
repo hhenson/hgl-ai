@@ -380,7 +380,7 @@ the settled `.gitignore` bares any of that, and a checkpoint leaves it out.
 
 ## Builds that an author asks for
 
-`hgl-ai roles run-build [--unit U] [--platform P] [--tests A,B [--times N]]` in an implementor's turn asks for a build of its change before the work is done (#7356).
+`hgl-ai roles run-build [--unit U] [--platform P] [--steps A,B] [--tests A,B [--times N]]` in an implementor's turn asks for a build of its change before the work is done (#7356).
 The turn ends with it, as with a Ready, and has one of the two.
 After the push the role sends one `req.builder.run` with purpose `iterate` for the pushed head.
 It is no Ready: no Ready follows from its result, and `note.build` or `note.test` starts the next turn of the model.
@@ -388,14 +388,17 @@ It is no Ready: no Ready follows from its result, and `note.build` or `note.test
 - `--unit` and `--platform` choose as for a Ready. Of the platforms one is asked for, without alternatives.
 - `--tests` names steps of the unit's `tests.toml`. A name that is not there, or whose step does not run on the platform and processor asked for, is refused, as the tester would give no result for it.
 - A named step whose `on` lacks `main` is refused too, also beside others that would run: the run of named tests would skip it, and could still pass (#7437). The refusal names each such step, its `on` and whether a Ready or the landing runs it, for the unit `repository` with the limits of its test plan: platform, paths and a release cut.
-- Without `--tests` the request names each step of the unit's `recipe.toml` that runs on the platform: the builder refuses an author's `iterate` build that names nothing. Both files of `kit`, `contracts` and a unit that has none yet are those of its plan, `units/builder/plans/REPO/UNIT/`, as the checkout has it.
-- For the unit `repository` the builder chooses the host. The request names this host's platform where it names build steps or the steps differ by platform, and a processor where they differ by that: the one that alone runs all that is asked for on that platform. Where both do, the builder chooses. A recipe with steps for each processor gets this host's. For another platform it is refused then, as nothing here says which processor a builder there has.
+- `--steps` names steps of the unit's `recipe.toml`, alone or beside `--tests` (#7867). The request has them in `steps`, with `worktree_trigger` `manual`, so the builder runs them whatever else their `on` has, with the steps that they and the named tests need. Use it for a step that only main runs. Refused, as the builder would refuse it: a name that the recipe does not have for the platform and processor, and a named step, or one that it needs there, whose `on` lacks `main`. Where the builder chooses the host, a need is refused only if no host would take the step. A need that a `left_out` decision names there is left to the builder, which knows whether main has the decision; what it needs in turn is still checked.
+- Without `--steps` and `--tests` the request names each step of the unit's `recipe.toml` that runs on the platform: the builder refuses an author's `iterate` build that names nothing. Both files of `kit`, `contracts` and a unit that has none yet are those of its plan, `units/builder/plans/REPO/UNIT/`, as the checkout has it.
+- For the unit `repository` the builder chooses the host. The request names this host's platform where neither option is given, or where the steps that they name differ by platform, and a processor where they differ by that: the one that alone runs all that is asked for on that platform. Where both do, the builder chooses. A recipe with steps for each processor gets this host's. For another platform it is refused then, as nothing here says which processor a builder there has.
 - The command looks in the checkout, so that a wrong name can be corrected, and the round end again at the pushed commit, which decides.
 - A refused push, or a run that failed, asks for nothing.
 - The journal has the last ask in `build`: its ID, head, request and turn and, once a turn brought it, the status. An answer is matched by the turn that asked, since a build that is made again has another ID.
 - A task has one such build at a time. While the seat waits for one, no other is asked for, also not at a new head. To end the older one for the newer is the builder's (#7372).
 - The same ask at the same head is refused once it is answered. Where the seat waits for nothing and no answer came, the builder refused the ask or the wait was ended, so it goes again.
 - Where the rules give no builder a place for the repository (`builder.test_slots.HOST.REPO`), the command is refused, since the build would stay in the queue. The prompt says so. Rules that could not be read refuse nothing.
+
+The prompt shows each failed test of a `note.build` with its step, its message and the file and bytes where that stands, and then the excerpts of the failed steps.
 
 A build that did not run gives no note (`evt.builder.not_run`, note.build.v1), so the author goes on waiting.
 The coordinator asks for it again a number of times, or not at all where the request is invalid, and then tells the controller.
@@ -460,6 +463,18 @@ free text of a `reason`. Nothing is cut. Each later prompt of the author at
 that head shows the record, so a send-back for missing evidence can be answered.
 It is as it was at the pass: a run that was replaced since is still in it.
 
+Beside that text the journal keeps the pass itself (`pass`, #8155): the head, the run,
+the build, its platform and the result as the Ready shows it. A Ready that a pass made
+names the run and the build in `tested` (#7206). An override, a pin updater's Ready and
+one that a rule sent without a pass have no `tested`. Nothing is read from the text, so
+a journal from before the field has no pass.
+
+A later Ready at that head goes out at once with its new words and that pass, and asks
+for no build (#8135). All checks of a Ready are made again. The newest `main` is not
+merged before it, as that would make another head. A Ready asks for a build as before at
+a new head, where `--platform` names one that the run was not on, and where a later Ready
+build of that head failed.
+
 The tester gives no row for a step that is not for the OS of its run. So the result of
 a Ready's tests ends with a line such as `Not run here: check-lists-pins, linux.`
 (#7376), in the author's note, in the kept record and in the Ready. Each result has the
@@ -513,8 +528,8 @@ controller uses `hgl-ai coordinator again ESCALATION --reason TEXT`. That answer
 escalation, and gives one more turn for each role and head. If the rules still cannot be
 read in that turn and the head is the same, a second one is refused: the owner decides, and
 `hgl-ai coordinator override step REPO#N assign --reason TEXT` gives the next turn. A turn
-whose request is not one order alone cannot keep its Ready: it is refused. So is that of a
-release pass.
+whose request is not one order alone cannot keep its Ready: it is refused. A Ready with a
+pass is kept as said below.
 
 Where the work is pushed and the round end then refuses the Ready, or cannot ask
 for its build, the turn is `failed` with the ending `crashed`, and
@@ -525,8 +540,21 @@ the rules, also where the role is killed or the turn is ended by then, and drops
 before the build is asked for. So no later turn sends a Ready that was stated as
 refused. If it cannot be dropped, nothing
 is asked for: the turn ends `prep-failed` and the Ready stays kept. A run that
-failed itself, a round end that is owed or refused, a pin updater's turn and one
-that takes in a release pass do not state it.
+failed itself, a round end that is owed or refused and a pin updater's turn do not
+state it. One that takes in a release pass states it where the review's size refuses
+the Ready.
+
+Where a Ready has a pass and the review limits cannot be checked, since the rules, the
+task's state or `main` could not be read, the turn ends `clean` with the reason in `why`
+(#7949). The journal keeps the reason and the author's words with the pass. The Ready goes
+out, with no model, when the same pass comes again, or the order that asked for it and no
+writer began since. Labels that the rules need for this task and its state lacks count as not read.
+Any other note goes to the model, which is told the reason: its Ready at that head needs no build.
+Such a turn begins without the newest `main`, unless it has a send-back. If the limits cannot
+be checked for a Ready of the model either, and the turn's request is not one order alone, it
+is refused, and the journal keeps the pass and the words as they were. Once the limits are
+checked, a Ready that they refuse is `failed` as above, and no later turn sends it. The Ready
+of an override takes the place of one that waits.
 
 The role reads `platforms` of `units/UNIT/unit.toml` as data and runs
 nothing of a recipe. `--platform` limits the list to one OS. Of what is
@@ -633,7 +661,7 @@ While a question on the worker's own task is open, no Ready goes out (#4504):
 | `note send --kind ready` | refused; the reason names the question |
 | a Ready sent earlier in the turn that asks | dropped, and `ask` says so |
 | a Ready that the journal kept for a build | not sent: the turn goes to the model |
-| the release pass of a Ready build | makes no Ready; the turn ends `clean` with no message |
+| the release pass of a Ready build | makes no Ready; the turn ends `clean` with no message. The journal keeps the pass |
 
 The owner's `note.answer` lifts it, and so does `ask withdraw`. The worker then
 sends the Ready again. A question that is closed without an answer
@@ -943,7 +971,7 @@ the run. Roles counts the entire prompt, including the diff. The host table's
 At Ready, roles checks the full diff against the task class's review offers.
 Every stage of a fitting review path needs an offer that meets both limits.
 Roles uses its host's settings for local offers and runtime defaults for remote
-ones. If the rules cannot be read through the bridge, Ready is refused. An
+ones. If the rules cannot be read through the bridge, the Ready waits. An
 oversized diff stops Ready with its size and the seat limits so the author can
 split the change. The reviewer checks its own limits with the actual prompt.
 

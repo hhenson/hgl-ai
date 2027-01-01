@@ -1328,3 +1328,50 @@ async fn operator_assign_never_treats_a_member_as_main() {
         keeps_contracts(&mut p, &unit);
     }
 }
+
+/// The forge's word sent the head back while its land ask was out. The lander's
+/// later answer shows that it merges with `main`.
+#[tokio::test]
+async fn a_member_conflict_withdraws_the_send_back_of_the_forges_word() {
+    for again in [false, true] {
+        let (mut p, unit, ctx, _a) = queued(|r| {
+            carries(r);
+            r["coordinator"] = json!({"forge_conflicts": 1});
+        })
+        .await;
+        queue(&p, Some(&member_ask())).await;
+        let stated = |seq| {
+            let mut m = pr(seq, "opened", HEAD, None);
+            m.body = json!({"kind":"pull-request-opened","mergeable":false});
+            m
+        };
+        give(&ctx, &stated(42)).await;
+        let notes = all(&p, "note.sendback");
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].body["conflict"], json!({"base": MAIN}));
+        give(&ctx, &conflict(43, &asked(&p)[0])).await;
+        assert_eq!(asked(&p).len(), 1);
+        if again {
+            // The forge's newer word counts again, and sends it back anew.
+            give(&ctx, &stated(44)).await;
+        }
+        give(&ctx, &first(45, PREFIX)).await;
+        let sent = (asked(&p).len(), all(&p, "note.sendback").len());
+        assert_eq!(sent, if again { (1, 2) } else { (2, 1) });
+        keeps_contracts(&mut p, &unit);
+    }
+}
+
+#[tokio::test]
+async fn an_operators_land_names_the_member_that_the_head_waits_for() {
+    use super::unrun::{take, wants};
+    let (mut p, unit, ctx, _a) = waits_for_member().await;
+    let why = take(&ctx, &wants("ov-wait", 40, HEAD)).await.unwrap_err();
+    assert_eq!(why, "waits for demo#41, which is in the landing group");
+    assert_eq!(asked(&p).len(), 1);
+    // Once the member has left, the same step goes out.
+    queue(&p, None).await;
+    take(&ctx, &wants("ov-gone", 40, HEAD)).await.unwrap();
+    assert_eq!(asked(&p).len(), 2);
+    keeps_contracts(&mut p, &unit);
+}

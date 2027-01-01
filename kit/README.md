@@ -8,25 +8,29 @@ A package of its own: the root workspace does not see it, and it links no crate 
 
 | Module | |
 | --- | --- |
+| `acl` | macOS only. `has_extended` says whether an open file has an extended ACL, or gives the error of the lookup. |
 | `admission` | Tester and builder queue markers during pool handover. `snapshot_held` also asks whether a legacy PID holds its ledger itself. |
 | `adaptor::forgotten` | Unix forgotten marks. Hold the adaptor lock through recovery, import and tag publication or rollback. |
 | `hub` | The trait, the envelope, a message with its place, a revision. |
 | `hub::memory` | The hub with no process and no real time, for the unit tier; rights from `hub.toml`. |
 | `hub::nats`, `hub::cred` | The hub on NATS, as one identity of its NKey seed file; each unit an account of its own. |
 | `hub::relay` | The hub of a command in a control seat's turn: its bridge's relay. |
-| `landing` | Replay pull request visits and format individual landing exceptions for status and PR comments. |
+| `landing` | Replay pull request visits and format individual landing exceptions for status and PR comments. `cancellation` reads and checks the lander's saved stop of one build. |
 | `ready` | Match platform alternatives and check the asking seat and notification target of a Ready build. |
 | `lease` | One holder and fenced writes for a unit's JSON object document. |
 | `clock` | Every time and wait; `UtcClock`, and `ScriptedClock` for tests; the compact stamp. |
 | `session` | Linux and macOS. Keep the child unreaped until `Session::cleanup` verifies its session empty. Dropping the guard also runs bounded cleanup. On macOS use `Session::cleanup_unreaped` if the leader exited before pinning. |
 | `settings` | `[<unit>]` of `hgl-ai/host.toml`, or `HGL_AI_HOST_FILE`; `[kit]`, the kit's own in every unit. |
+| `login_file` | `logins/<account>.toml`, for the bridge and install: `Entry::decode` reads and checks it, `Entry::text` is what install writes. An error names the key and no value. |
 | `tuning` | `[bridge.tuning]` of the host file, for the bridge and install: the defaults, the rules and their constants. `Tuning::from_table` reads and checks it; an error names the key and no value. |
 | `service` | `up`, `health` with the `id` of the process's `up`, `override` with `skip` and `unskip` at each version the unit provides (`override_versions`, v1 by default), the aside documents; an override's claim and record; `alive`, the sign that it runs; `READY=1` to systemd; an orderly stop at SIGTERM. |
 | `command` | `--json`, `--request FILE`, `health`, exit codes 0, 1, 2, 3, 10; `command::hub`, the hub of a command. In a stamped build its JSON health states `running_commit`, as a service's does. |
 | `command_path` | Lexical slash paths for comparing command words with tracked or packed files. |
+| `contract_check` | Checks a value, or a part of one by its place, against the contracts that a program was built with. Yes or no: `testing::schema` gives the reasons. |
 | `way` | The override, its record, a message set aside, the reply, health, up, alive. |
 | `log` | `tracing` to standard error, filtered by `HGL_AI_LOG`. |
 | `redact` | The masking rule: credentials and home paths, in a text, a byte range or a diff; `credentials`, without the home paths; the escape and the cut of one line. |
+| `schedule` (feature `schedule`) | Decode and check `doc.rules.v2` schedule rows, cron fields and windows. Use `ScheduleDef::check_for_key` with the map key and effective minimum period. |
 | `windows` | Windows only. Pinned directories and file locks. `job` assigns a waiting worker to a private Job Object with a tree-wide commit limit and drains it before reuse. |
 | `testing` | `hub_suite`, `schema`, `player`, `command_player`, `contract`, `relay`; `hub_process` and `layout`, a real `nats-server` with the layout of the `hub.toml` files applied. |
 
@@ -40,7 +44,12 @@ the operator by the common `hub.toml`'s.
 
 `Message::accepted_at()` returns the hub's original storage time for a request
 or reply. A retained retry keeps that record's time and place. Use `place.seq`
-for stream order. The sender's clock remains in `env.time`.
+for stream order. The sender's clock supplies `env.time` by default.
+
+For a durable event, persist the id, firing time and body together. On every
+attempt publish `Draft::new(kind, body).id(id).event_time(fired)`. The hub
+still measures the duplicate window from storage. Requests, replies and notes
+use the clock at sending.
 
 `Hub::event_next(filters, &after, &through)` reads the events up to a fixed place with
 no consumer and no acknowledgement. Take `through` once from `Hub::events_tail()`, begin
@@ -73,7 +82,8 @@ copy while the tail advances, fetch checks the new suffix before reporting a mis
 Reconnecting invalidates the in-memory index.
 
 `Hub::stream_state(of)` gives a stream as the hub has it at that call, in one answer:
-its name, `of` as that stream stores it, when the hub made it and its last sequence. `of`
+its name, `of` as that stream stores it, when the hub made it, its last sequence, and the
+keys, messages and bytes that the whole stream holds. A deletion marker counts as a key. `of`
 is an event filter, a document or a filter over one unit's documents, so no unit builds a
 NATS name: `doc.owner.thread.>` gives `KV_doc_owner` and `$KV.doc_owner.thread.>`. A
 stream that was deleted and made again has another `created`, whatever its sequence. In a
@@ -81,8 +91,15 @@ test `MemoryHub::remake_stream` does that, and `cut("stream:<stream>", n)` fails
 
 Use `Hub::doc_list(prefix, reads)` for current documents with revisions and creation
 times, in the same name order as `Hub::doc_keys(prefix)`. Both omit deletions.
+On NATS, `doc_keys` uses a filtered, headers-only consumer for the last
+message of each subject. It pulls at most 256 headers at a time. If the
+server refuses the size, it halves the request on the same consumer.
+Each listing has a 256 MiB budget for retained names, counting each string's
+capacity and four string slots for the set and result. Set it in bytes with
+`NatsHub::with_key_listing_limit`. Exceeding it fails the listing.
+
 On NATS 2.11 and later (ADR-31, multi-subject requests)
-they ask once on `$JS.API.DIRECT.GET.KV_<bucket>` (imported as
+`doc_list` asks once on `$JS.API.DIRECT.GET.KV_<bucket>` (imported as
 `JS.HUB.API.DIRECT.GET.KV_<bucket>`). This needs a streaming reply and whole-bucket
 read rights. A narrower grant keeps its filtered reader.
 
@@ -97,6 +114,19 @@ When the server or the identity refuses batching, the kit warns once per
 refused subject and uses a consumer. A refusal of `STREAM.INFO` affects
 only split reads. On fallback `reads` bounds concurrent gets. A key lost
 between listing and reading fails the call.
+
+`Hub::doc_rows(prefix, reads)` gives the same documents as a stream and retains at most
+`reads` of them, and all the names. On batches it lists the subjects once and reads pages of
+`reads` names (at most 1,024) at that sequence, each with a batch and one `STREAM.INFO`.
+Where the batch or `STREAM.INFO` is refused, `reads` bounds concurrent gets.
+
+- A value that is not JSON is a `DocRow::Unread` with its name and revision. The rest comes.
+- A failed listing fails the call. A later failure is an `Err`, the last item: what came
+  before is not the whole listing.
+- The bucket keeps 5 revisions of a key. Where a slow caller lets a listed one go before its
+  page is read, the stream ends with an error. List again.
+- A hub around another passes `doc_rows` on. The default cannot tell a value that is not JSON
+  from another `Invalid` of `doc_get`, and gives each as `Unread` without a revision.
 
 `Hub::doc_watch` gives the revisions of one bucket. Where the bucket is deleted and made
 again, or put back from an older copy, its revisions start again, so the watch ends with
@@ -272,7 +302,7 @@ that limit. Expiry gives `Unreachable`. Requests keep their own deadlines.
 
 | Through the relay | |
 | --- | --- |
-| `doc_get`, `doc_get_at`, `doc_keys`, `doc_list` | As on the hub, but `Doc::created` is the Unix epoch: the relay does not give it. |
+| `doc_get`, `doc_get_at`, `doc_keys`, `doc_list`, `doc_rows` | As on the hub, but `Doc::created` is the Unix epoch: the relay does not give it. |
 | `request` | The bridge gives the id and the version and stamps the seat; the draft's own are not sent. So a draft with an earlier id asks for the first time, and a command's `--id` has no use in a turn. Of the reply only the body is the unit's. |
 | No answer to a request | `NoAnswer` with the bridge's id. Where the relay closes or the wait ends with no line, it is an error: the request may have been sent and its id is not known, so look before it is repeated. |
 | A request to one host, and any other call | Refused, with nothing sent. |
@@ -380,6 +410,26 @@ silent_after = 3      # the default; from 2 to 100 beats
 - A unit that consumes `alive.v1` reads `doc.*.alive.>`: these keys of each unit's bucket and
   no other. The harness gives it the examples under the names that their values have.
 
+## How much a unit's bucket holds
+
+The health of each service has the row `bucket`: the keys with the deletion markers, the
+messages and the GB (10^9 bytes) of `KV_doc_<unit>`. It warns above a limit and never fails.
+
+```toml
+[kit]
+bucket_keys = 150000   # the default; from 1 to 1000000000
+bucket_gb = 10         # the default; from 1 to 100000
+```
+
+- The hub is asked when health is, at most once in ten minutes, and not while an earlier
+  question waits. The row says when the figures were read.
+- No health waits for the answer. It gives the figures of the last one, and the new ones once
+  the hub has answered. A question that waits for 2 s or fails gives a warning that the hub
+  does not say, with the last figures where there are any.
+- In a test `Status::bucket_reads` counts the answers, and `MemoryHub::weigh` sets the bytes.
+- The limits are read again at each health, so a change needs no restart. A bad value keeps
+  the last good one, and the row warns of it.
+
 ## Windows services
 
 For an own-process service call `service::scm::dispatch` from main before starting
@@ -394,7 +444,10 @@ At startup the host reads `[kit]` settings `scm_start_hint` (default `90s`) and
 between progress reports for that phase. Both accept 1 to 4294967 seconds.
 These estimates do not change the worker’s deadlines.
 
-Finish cleanup before returning. Only success after a stop reports a clean exit.
+Finish cleanup before returning. Success after a stop reports a clean exit.
+Use `scm::dispatch_with_exit` to return `Exit::Retired` at startup when the pair's
+journal retires the slot. This also reports a clean exit. Use `Exit::Returned`
+for ordinary success.
 On worker error the dispatcher sends the redacted error chain to the Windows
 Application log under the service name before reporting `SERVICE_STOPPED`.
 Configure SCM restart actions and `SERVICE_CONFIG_FAILURE_ACTIONS_FLAG` so a
@@ -562,7 +615,7 @@ The kit's own documents, which no other unit reads (`units/README.md`, rule 8):
 | `doc.<unit>.request-host.<kind>.<id>` | The choice of host for a shared request, whether it was passed and whether that host has `taken` its copy, so a redelivery follows the same decision. A host writes `taken` before it acts; until then another instance may write another choice (`moves` counts them, `from` is the original that it was made for) or `refused` over it, where the host is away. Each is put-if-revision, so never both. None for a request that only reads. |
 | `doc.<unit>.request-claim.<kind>.<id>` | What was first decided of a request of the unit's own, taken in time or refused as late, with the digest of its fixed envelope and body and its place: written once, before the unit is asked or the refusal is sent, so of two deliveries the first to write decides for both. One taken goes to the unit again however late it comes, as where the unit stopped before the hub had its answer; another request under its id is refused. One refused as late and asked again, a later record, is decided anew. Kept, as the other documents of a request are: a purge would leave a marker of its size under the same key. None for a request that only reads. |
 | `doc.<unit>.override-claim.<id>` | An override's first write: a refusal (late, or no override), which is spent; or the claim to act, with the fixed envelope, the body and the event's id; then that its record is published. A unit's way that answers not yet (`Unit::way_or_later`) leaves the claim with no record and no reply, and is asked again each `Service::retry`, until it is done or refused. |
-| `doc.<unit>.override.<id>` | Its record (`override-record.v1`), written once, also of a refusal of a well-formed override; `evt.<unit>.override` is published from it. A request over a bound of `override.v2` is refused before the way runs, and its record has `cut`. A `set_aside` over the contract's bounds is cut, and its last entry says so. |
+| `doc.<unit>.override.<id>` | Its record (`override-record.v1`), written once, also of a refusal of a well-formed override; `evt.<unit>.override` is published from it. A request over a bound of `override.v2` is refused before the way runs, and its record has `cut`. A `set_aside` over the contract's bounds is cut, and its last entry says so. A done reply has the record's `set_aside` in its `value`, also when asked again, and no `value` where there is none. |
 | `doc.<unit>.override-part.<request>.<side>.<n>` | One part of a rewrite's `before` or `after` (`override-part.v1`), where the event has no room for the record with it inline. A way gives the whole value; the kit writes the parts, then the record. `Record::value` reads it back. |
 | `doc.<unit>.override-plan.<id>` | Which values of that rewrite are in parts, with their digests, and the attempt that writes them. An attempt takes it by revision before it writes a part, and writes only while it holds it; once it says `written`, no attempt writes a part. |
 | `doc.<unit>.aside.<id>` | A message set aside (`aside.v1`), and `accepted_at`, when the hub took it. An `unskip` takes it by revision once the `skip` that set it down has a published `done` record of it, under an attempt and a lease that it renews while the unit has the message. An attempt whose lease is taken over or ends unrenewed stops the unit's work, whose hub refuses the effects that start from then on; another takes over a retry after the lease ends. An effect started in the lease that the hub applies more than a retry later may land after the takeover: a unit keys a message's work by its id. The aside must hold the message that its key names. It writes `given` or `refused` before its record. |
@@ -597,6 +650,48 @@ Only a settled consumer floor permits
 trimming before `past`. Only the coordinator's evidence part keys lose their
 `PURGE` markers, through the observed sequence (hgl-ai#7489).
 
+**A unit deletes, install sweeps.** `doc_delete` leaves a marker under its key, and a
+listing reads every marker. `BucketMaintenance::sweep` takes them away, in any unit's
+bucket: each key with a `DEL` or `PURGE` marker of an age that the caller gives, by its
+exact subject and up to that marker, so a later value stays. No key for each event for
+good: a unit that makes one for each event, request or try deletes it once it is done
+with, and the sweep does the rest. What nothing deletes, no sweep takes.
+
+No unit purges. A purge names a stream, a subject and a sequence, and not which bucket of
+that name it means, so it is safe only under the lock that keeps replacement out. The right
+to it is the right to empty the stream. Both stay with the administrator.
+
+A call reads at most `records` records, without their values, and ends at the first one
+younger than the age. Pass `Swept::next` to the next call, also where `end` is true: that
+call reads only what came since. Keep `records` small and pause between calls, as the
+services wait in the same line. `families` counts what was read by the first word of the
+key, live records too.
+
+A marker stays for twelve hours at least, whatever age the caller gives; a day is usual.
+A watch that was not read to its end for six hours ends with an error, as it does after a
+reconnect, and its unit watches and reads again. So it is given each deletion or knows that
+it may lack one. A held copy that missed a marker finds the key gone by the hub's count
+(`hub/nats/held.rs`), at any age.
+
+The sweep's lock is `MAINT_doc_<unit>` too, and says that it is a sweep's. A sweep never
+takes a lock of `acquire`, which a replacement, a restore, `reclaim` and older versions
+hold: that one is recovered by hand, as above. Of a sweep that was interrupted:
+
+| It stopped | The next sweep | Replacement |
+| --- | --- | --- |
+| before its purges | takes the lock over after `recover_after`, a minute at least, and releases it | can follow |
+| in its purges, or one had no answer | takes the lock over after that time, and each later one goes on at once. None releases it (`Swept::lock_kept`) | needs the lock recovered by hand |
+| as it released the lock | the same, and it makes a second stream `MAINT_doc_<unit>=guard` first | needs the lock and the guard recovered by hand |
+
+The hub carries out a purge or the deletion of a stream whenever it comes, so nobody else
+can tell that one which was sent is over. A deletion that comes late can take the lock of a
+later sweep. The guard is for that: `acquire` refuses while it is there. Older versions do
+not know it, so stop their tools before sweeps are turned on.
+
+By hand it is as above: stop the sweeps, exclude the holder, drain what is outstanding, then
+delete the lock and last the guard. Before `recover_after`, and where another holder has the
+lock, a call gives `Busy`.
+
 The one-call harness holds the unit to what its `unit.toml` consumes: it reads the events
 and documents named there, a note, and its own unit's names, and a read beyond that is
 refused and found, whatever the unit does with the refusal. It writes the `ok` examples
@@ -611,6 +706,10 @@ one document under its own name, or a fixed key) and `Fixtures::key_of` (a key t
 value holds, such as `<repo>.<n>`) give the key of a contract's examples, and a name that
 is not a document's is a finding. A service has one value for each name: a contract's good
 fixtures in place of its examples.
+
+A document that a unit writes is checked against each major of its contract that the unit's `provides` names.
+Its contract is the one with the longest stem that its name is or falls under: with `doc.sample.run.v1`, `doc.sample.run.v2` and `doc.sample.v1` provided, `doc.sample.run.a` is checked against the two of `doc.sample.run` alone.
+It passes if it fits one of them, and the finding names them all if it fits none.
 
 A unit that names `envelope.v1` in its `consumes`, and has no static filter of notes,
 takes notes of any kind by inboxes that it opens as it runs, and reads their envelopes

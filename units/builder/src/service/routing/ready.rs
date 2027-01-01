@@ -1,6 +1,8 @@
 //! The original Ready stays in asked.request. Only the eligibility check
 //! sees a request narrowed to one candidate's actual platform and CPU.
+//! An author's own build goes the same way (`own.rs`).
 use super::*;
+use crate::service::budget::Budget;
 use hgl_ai_kit::{Answer, State, Time};
 
 pub(in crate::service) fn allows(b: &Value, os: &str, cpu: &str, placed: bool) -> bool {
@@ -52,20 +54,23 @@ pub(in crate::service) async fn pinned(h: &dyn Hub, request: &Value) -> Result<b
     Ok(!route.is_some_and(|d| d.value["passed"] == true && d.value["host"] == host))
 }
 
-async fn counts(h: &dyn Hub, unit: &str, host: &str, owner: Option<i64>) -> Result<Option<Value>> {
-    let Some(d) = h.doc_get(&format!("doc.{unit}.resources.{host}")).await? else {
-        return Ok(None);
-    };
-    let r = d.value;
+/// What `unit` of `host` says of its resources, or null.
+async fn resources(h: &dyn Hub, unit: &str, host: &str) -> Result<Value> {
+    let d = h.doc_get(&format!("doc.{unit}.resources.{host}")).await?;
+    Ok(d.map_or(Value::Null, |d| d.value))
+}
+
+/// The places and the queue in the resources `r` of `host`.
+fn counts(r: &Value, host: &str, owner: Option<i64>) -> Option<Value> {
     let slots = &r["in_force"]["figures"]["slots"];
     let valid = |v: &Value| v.as_u64().is_some_and(|n| u32::try_from(n).is_ok());
-    Ok((r["host"] == host
+    (r["host"] == host
         && owner.is_none_or(|epoch| r["owner"] == epoch)
         && valid(slots)
         && slots != 0
         && valid(&r["used"])
         && valid(&r["waiting"]))
-    .then(|| json!({"slots":slots,"used":r["used"],"waiting":r["waiting"]})))
+    .then(|| json!({"slots":slots,"used":r["used"],"waiting":r["waiting"]}))
 }
 
 /// The start of the builder of `host`, if its sign holds and lists `repo`.
@@ -83,12 +88,6 @@ async fn live_owner(h: &dyn Hub, host: &str, repo: &Value, now: Time) -> Result<
     Ok(s["owner"].as_i64().filter(|_| lives))
 }
 
-/// Whether the tester of `host` begins no run any more.
-async fn tester_drains(h: &dyn Hub, host: &str) -> Result<bool> {
-    let resources = h.doc_get(&format!("doc.tester.resources.{host}")).await?;
-    Ok(resources.is_some_and(|d| d.value["draining"] == true))
-}
-
 /// Whether the Ready `b` is for Windows alone. A tester there cannot read the files of a
 /// placed build yet, so no such pair is offered, and this Ready goes its former way.
 fn only_windows(b: &Value) -> bool {
@@ -97,33 +96,52 @@ fn only_windows(b: &Value) -> bool {
 }
 
 impl Worker {
-    /// Whether the coordinator chooses the host for the Ready that `request` asked for,
-    /// which `m` brings now or asks for again.
+    /// Whether the Ready or the author's own build that `request` asked for, which `m` brings
+    /// now or asks for again, gets the host with room.
     pub(in crate::service) async fn place_ready(
         &self,
         h: &dyn Hub,
         m: &Message,
         request: &Value,
     ) -> Result<bool> {
-        Ok(request["body"]["purpose"] == "ready"
-            && m.env.host.is_none()
-            && !only_windows(&request["body"])
-            && self.lane.cfg.waits.get().ready_placement
-            && !pinned(h, request).await?)
+        let b = &request["body"];
+        let ready = b["purpose"] == "ready";
+        if !(ready || superseded::author_asks(request))
+            || m.env.host.is_some()
+            || only_windows(b)
+            || !self.lane.cfg.waits.get().ready_placement
+            || pinned(h, request).await?
+        {
+            return Ok(false);
+        }
+        // An author can build a unit that no host has a recipe of yet, and tests that only the
+        // commit has. Such a build goes its former way.
+        Ok(ready || self.has_pair(h, request, For::Ask, None).await?)
     }
 
-    /// The builder and tester pairs that can serve the Ready `b` now.
+    /// The builder and tester pairs that can serve the Ready or the author's build of
+    /// `request` now. With a `budget` only those whose tester has room for the step that
+    /// another one refused.
     pub(in crate::service) async fn candidates(
         &self,
         h: &dyn Hub,
-        b: &Value,
+        request: &Value,
         resolved: &Value,
         wanted: For,
+        budget: Option<&Budget>,
     ) -> Result<Vec<Value>> {
+        let b = &request["body"];
+        // It decides which steps a named one brings along. The author's own host does not come
+        // first by it: each look below names a platform.
+        let sender = request["env"]["sender"].as_str();
         let (rows, _, refusing) = self.inventory(h, &Target::Request(None)).await?;
         let now = alive::hub_now(h, &self.lane.cfg.host).await?;
         let (repo, unit) = (field(b, "repo")?, field(b, "unit")?);
         let checks = repo == crate::unit::HOME;
+        let tests = match b["purpose"] == "iterate" {
+            true => Some(self.tests(h, repo).await?),
+            false => None,
+        };
         // Whether another offered pair has a plan without a reserved name, also where its
         // host is away: a build that the checkout must refuse is no way around that.
         let mut clean = false;
@@ -150,7 +168,7 @@ impl Worker {
             narrowed["arch"] = cpu.into();
             let target = Target::Pair(host, resolved, &installed);
             let plan = self
-                .select_plan(h, &narrowed, None, target, None, b["issue"].as_u64())
+                .select_plan(h, &narrowed, sender, target, None, b["issue"].as_u64())
                 .await;
             let plan = match plan {
                 Ok(plan) => plan,
@@ -179,12 +197,26 @@ impl Worker {
             {
                 continue;
             }
+            // One record of the tester answers for its pool, its places and its drain.
+            let tester = resources(h, "tester", host).await?;
+            if budget.is_some_and(|budget| !budget.fits(&tester, host)) {
+                continue;
+            }
+            let builder = resources(h, "builder", host).await?;
             if let (Some(build), Some(test)) = (
-                counts(h, "builder", host, Some(epoch)).await?,
-                counts(h, "tester", host, None).await?,
+                counts(&builder, host, Some(epoch)),
+                counts(&tester, host, None),
             ) {
+                let build = match &tests {
+                    None => build,
+                    // Without a TEST slot it would never start there.
+                    Some(tests) => match self.test_slots_of(h, host, epoch, repo).await? {
+                        0 => continue,
+                        slots => tests.tighter(host, slots, build),
+                    },
+                };
                 let pair = json!({"host":host,"platform":os,"build":build,"test":test});
-                let active = row.state == "active" && !tester_drains(h, host).await?;
+                let active = row.state == "active" && tester["draining"] != true;
                 found.push((active, reserved, pair));
             }
         }
@@ -198,28 +230,41 @@ impl Worker {
         Ok(found.into_iter().map(|(.., pair)| pair).collect())
     }
 
-    /// Whether there is a pair for the Ready `b` now.
+    /// Whether there is a pair for the build of `request` now.
     pub(in crate::service) async fn has_pair(
         &self,
         h: &dyn Hub,
-        b: &Value,
+        request: &Value,
         wanted: For,
+        budget: Option<&Budget>,
     ) -> Result<bool> {
-        let pairs = self.candidates(h, b, &Value::Null, wanted).await?;
+        let pairs = self
+            .candidates(h, request, &Value::Null, wanted, budget)
+            .await?;
         Ok(!pairs.is_empty())
     }
 
-    /// Ask the coordinator which pair gets the Ready of `request`.
+    /// Ask the coordinator which pair gets the build `of`. An author's own goes to a
+    /// host that has compiled the change before, if it starts soon there.
     pub(in crate::service) async fn choose_ready(
         &self,
         h: &dyn Hub,
-        request: &Value,
+        of: &Value,
         resolved: &Value,
         wanted: For,
+        budget: Option<&Budget>,
     ) -> Result<Value> {
+        let request = &of["asked"]["request"];
         let b = &request["body"];
-        let candidates = self.candidates(h, b, resolved, wanted).await?;
+        let candidates = self
+            .candidates(h, request, resolved, wanted, budget)
+            .await?;
         ensure!(!candidates.is_empty(), NO_PAIR);
+        if superseded::author_asks(request)
+            && let Some(choice) = self.warm(h, of, &candidates).await?
+        {
+            return Ok(choice);
+        }
         let mut body = json!({"candidates":candidates});
         if let Some(author) = request["env"]["sender"]
             .as_str()
@@ -261,12 +306,15 @@ impl Worker {
     pub(in crate::service) async fn verify_ready(
         &self,
         h: &dyn Hub,
-        b: &Value,
+        request: &Value,
         resolved: &Value,
         wanted: For,
+        budget: Option<&Budget>,
     ) -> Result<()> {
-        self.refresh_inputs(h, b).await?;
-        let pairs = self.candidates(h, b, resolved, wanted).await?;
+        self.refresh_inputs(h, &request["body"]).await?;
+        let pairs = self
+            .candidates(h, request, resolved, wanted, budget)
+            .await?;
         ensure!(
             pairs.iter().any(|r| r["host"] == *self.lane.cfg.host),
             NOT_ELIGIBLE

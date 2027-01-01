@@ -1182,7 +1182,9 @@ impl Local {
                 .launcher
                 .start(if network { "fetch" } else { "source" }, &[run], &[])
             {
-                Ok(recorded) => recorded.run_piped(cmd, fetch_cap(), log, cancel),
+                Ok(recorded) => {
+                    super::source::run_child(recorded, cmd, fetch_cap(), (log, run), phase, cancel)
+                }
                 Err(e) => StepRun {
                     error: Some(format!("Seatbelt fetch: {e}")),
                     ..StepRun::default()
@@ -1276,7 +1278,9 @@ impl Local {
             &[run],
             &[],
         ) {
-            Ok(recorded) => recorded.run_piped(cmd, fetch_cap(), log, cancel),
+            Ok(recorded) => {
+                super::source::run_child(recorded, cmd, fetch_cap(), (log, run), phase, cancel)
+            }
             Err(e) => StepRun {
                 error: Some(format!("recording a source command: {e}")),
                 ..StepRun::default()
