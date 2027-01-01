@@ -6,7 +6,7 @@ use futures::StreamExt;
 use hgl_ai_kit::{
     About, Answer, Draft, Reply, Running, ScriptedClock, Service, State as Said,
     clock::{Clock, utc_stamp},
-    hub::nats::NatsHub,
+    hub::{memory::Gate, nats::NatsHub},
 };
 use hgl_ai_lander::{
     service::{Lander, RISK_RETRY, Site},
@@ -1027,20 +1027,13 @@ enum Cut {
 }
 
 /// Once the lander is held before its write at `point` that has `after` others before it.
-async fn held_before(hub: &MemoryHub, point: &str, after: usize) {
-    let call = if point.starts_with("doc.") {
-        "put"
-    } else {
-        "publish"
-    };
-    let point = format!("{call}:{point}");
-    let mut write = hub.gate(&point);
+/// `write`: the gate of the next such write, all the time.
+async fn held_before(hub: &MemoryHub, point: &str, after: usize, write: &mut Gate) {
     for _ in 0..after {
         write.reached().await;
         // The next one is held too, before this one goes on.
-        let next = hub.gate(&point);
-        write.open();
-        write = next;
+        let next = hub.gate(point);
+        std::mem::replace(write, next).open();
     }
     write.reached().await;
 }
@@ -1074,11 +1067,21 @@ async fn cut_at(point: &str, after: usize, cut: Cut) -> Result<bool> {
     if matches!(cut, Cut::Fails) {
         hub.cut(point, after);
     }
+    let call = if point.starts_with("doc.") {
+        "put"
+    } else {
+        "publish"
+    };
+    let held = format!("{call}:{point}");
+    let mut write = match cut {
+        Cut::Gone if point != GATE => Some(hub.gate(&held)),
+        _ => None,
+    };
     let interrupted = async {
-        match cut {
-            Cut::Gone if point == GATE => hub.until(|h| !stated(h, GATE).is_empty()).await,
-            Cut::Gone => held_before(&hub, point, after).await,
-            Cut::Fails => idle.notified().await,
+        match (cut, &mut write) {
+            (Cut::Gone, Some(write)) => held_before(&hub, &held, after, write).await,
+            (Cut::Gone, None) => hub.until(|h| !stated(h, GATE).is_empty()).await,
+            (Cut::Fails, _) => idle.notified().await,
         }
     };
     let stopped = tokio::select! {
@@ -1089,11 +1092,32 @@ async fn cut_at(point: &str, after: usize, cut: Cut) -> Result<bool> {
     };
     running.stop().await?;
     drop(lander);
+    // Where no such write was left, its gate must not hold the next lander.
+    if let Some(write) = write {
+        write.open();
+    }
+    let at = format!("{point} {after} {cut:?}");
+    let taken = |hub: &MemoryHub| hub.writes().iter().filter(|w| w.name == KEY).count();
+    let before = taken(&hub);
+    // With this lease it rests as long after a quiet round as after an error.
+    fleet.figures(&format!(
+        "retry_seconds={RETRY}\nlease_seconds={}",
+        3 * RETRY
+    ))?;
     fleet.clock.advance(seconds(600));
     let (lander, running) = fleet.start(fleet.site()).await?;
     until(&lander, &hub, landed).await;
+    // It can have landed before the restart. So the next lander has a whole round after
+    // that, with the journal in its hands, before anything is counted.
+    tokio::select! {
+        biased;
+        () = idle.notified() => {}
+        ended = lander.work() => panic!("{ended:?}"),
+    }
+    assert!(taken(&hub) > before, "{at}: no round after the restart");
+    let health = attempt::health(&fleet, "landing").await?.to_string();
+    assert!(health.contains("no landing deferred"), "{at}: {health}");
     running.stop().await?;
-    let at = format!("{point} {after} {cut:?}");
     let events = stated(&hub, LANDED);
     assert_eq!(events.len(), 1, "{at}");
     assert!(stated(&hub, REFUSED).is_empty(), "{at}");

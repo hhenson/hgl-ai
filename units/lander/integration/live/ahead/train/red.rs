@@ -1131,8 +1131,8 @@ async fn a_drop_of_a_decided_refusal_keeps_its_visit_out() -> Result<()> {
         let decided = |hub: &MemoryHub| last_of(hub, KEY)["refusal"].is_object();
         held_at(&play.run.hub, look, &format!("wrote:{KEY}"), decided).await;
     }
-    let aside = last_of(&play.run.hub, KEY)["refusal"]["aside"]["key"].clone();
-    let aside = aside.as_str().unwrap();
+    let decided = last_of(&play.run.hub, KEY)["refusal"].clone();
+    let aside = decided["aside"]["key"].as_str().unwrap();
     assert!(!play.run.hub.writes().iter().any(|w| w.name == aside));
     let play = play.restarted().await?;
     stack::leaves(&play.run, 35).await?;
@@ -1152,9 +1152,10 @@ async fn a_drop_of_a_decided_refusal_keeps_its_visit_out() -> Result<()> {
     idle(&play.run).await;
     let back = play.back();
     assert_eq!(back.iter().map(|(pr, _)| *pr).collect::<Vec<_>>(), [35]);
+    // In the words of the decision, which the new ask did not replace.
+    assert_eq!(back[0].1, decided["body"]["line"]);
     let kept = play.run.fleet.hub("lander").doc_get(aside).await?.unwrap();
-    let why = kept.value["why"].as_str().unwrap();
-    assert!(back[0].1.contains(why), "{} {why}", back[0].1);
+    assert_eq!(kept.value, decided["aside"]["row"]);
     let again = stated(&play.run.hub, REFUSED).pop().unwrap().body;
     assert_eq!(again["request"], "land-35-again");
     assert_eq!(play.run.fleet.asks().await?, json!([]));
