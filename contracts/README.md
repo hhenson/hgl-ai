@@ -168,6 +168,57 @@ in tests, so the running receiver does not need to reject incoming answers. The
 typed replay drops `moved` and fails the new examples until the receiver change
 in hgl-ai#6881 adds and validates the field.
 
+## Placed Ready recovery
+
+Keep `doc.tester.run.v2` and `doc.builder.build.v2`. The optional
+`ready_budget` adds evidence to the existing `ready_rebuild: true`
+fence. With no such object, use the absence rule after peer grace
+and the ordinary recovery candidates. Never infer a budget from reason
+text or treat a malformed object as absence.
+
+Only the placed tester may report a budget refusal. Check the frozen
+release plan and its recipe revision. The step must be selected to run
+and name its own `memcap_gb`. Convert that limit to bytes with checked
+arithmetic. A default limit, a skipped step or temporary contention
+cannot trigger this fence. Record the refusing host, step, required
+bytes and total pool in force at refusal. Write the report, flag and
+`not-run` end together at the current run revision. Keep the original
+event and ask. A lost revision requires a fresh check. A result, newer
+claim, cancellation, closure or replacement defeats the write.
+
+Builder checks the run against the placed pass, including the event,
+original ask, recipient, head, test plan, task life and absence of a
+result or cancellation. For a budget report require the refusing tester
+to match the run host, builder and placed host. Require the recorded
+limit to exceed the recorded pool. Reject invalid evidence before linking
+or starting a successor. The report stays fixed across restarts and
+later pool changes.
+
+Use `replaced.ready_run` and the single winning `replaced.by` under the
+original ask for either cause. For a budget refusal, filter the ordinary
+live pairs before ranking and recheck the chosen pair before accepting
+the rebuild. Exclude the refusing tester even if its pool grows. Require
+the candidate tester's current `doc.tester.resources.v1` for that host
+to report `in_force.pool_bytes >= ready_budget.required_bytes`.
+Missing, stale, mismatched or null reports cannot qualify. Compare total
+capacity. If the pair stops qualifying, choose again. When none fits,
+keep the same obligation pending. Recheck the fence, source and task
+before starting. Rebuild locally with the same request and a backlink.
+Only the live successor can answer the ask.
+
+In `doc.tester.run.v2.examples/ok/ready-fenced-after-budget.json`,
+host-b refuses 32 GiB on 24 GiB. Another eligible host with exactly
+32 GiB qualifies. If its pool drops to 24 GiB before acceptance, wait
+for a qualifying pair. The `reader-bad` examples exercise host agreement
+and the comparison of the two figures.
+
+Deploy all readers before enabling Tester to write `ready_budget`.
+Every Builder that can select, accept or recover the work must enforce
+the filter and preserve the fence. Readers following the ask must
+recognize both causes. Keep the writer disabled while any older Builder
+can recover the run, since it would ignore the added field. Keep those
+readers in service through recovery of outstanding budget fences.
+
 ## Compiling a gate and running named programs
 
 Use `req.builder.run.v3` only once the builder and readers understand the new
