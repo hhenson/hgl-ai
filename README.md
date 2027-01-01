@@ -11,7 +11,7 @@ Start here:
 - [design/v3/](design/v3/README.md): the architecture, the contracts and the workflows.
 - [units/README.md](units/README.md): the layout, the rules of a change and its gate.
 - [contracts/README.md](contracts/README.md): a contract's id, its files and how it grows.
-- [units/install/mac/](units/install/mac/README.md): set up a macOS host.
+- [packaging/v3-macos/](packaging/v3-macos/README.md): set up a macOS host.
 - [units/install/README.md](units/install/README.md): how a host is staged and updated.
 
 ## Layout
