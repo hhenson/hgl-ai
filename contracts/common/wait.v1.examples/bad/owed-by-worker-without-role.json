@@ -1,0 +1,20 @@
+{
+  "item": {
+    "task": {
+      "repo": "demo",
+      "issue": 12
+    }
+  },
+  "on": "review",
+  "says": "demo#12 waits for the verdict of its reviewer.",
+  "owed_by": {
+    "seat": {
+      "kind": "worker",
+      "repo": "demo",
+      "issue": 12
+    }
+  },
+  "since": "20270101T090000Z",
+  "until": "20270101T110000Z",
+  "then": "alarm"
+}

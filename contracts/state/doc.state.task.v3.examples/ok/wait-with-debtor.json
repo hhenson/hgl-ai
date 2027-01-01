@@ -1,0 +1,48 @@
+{
+  "repo": "demo",
+  "issue": 691,
+  "folded": {
+    "place": 201,
+    "id": "stack-692"
+  },
+  "labels": [
+    "urgent-fix",
+    "bug"
+  ],
+  "waits": {
+    "on": "review",
+    "since": "20261229T120000Z",
+    "says": "demo#691 waits for the verdict of its reviewer.",
+    "owed_by": {
+      "seat": {
+        "kind": "worker",
+        "role": "review",
+        "repo": "demo",
+        "issue": 691
+      }
+    },
+    "until": "20261229T140000Z",
+    "way": "hgl-ai review again demo#691"
+  },
+  "open_waits": [
+    {
+      "on": "review",
+      "since": "20261229T120000Z",
+      "says": "demo#691 waits for the verdict of its reviewer.",
+      "owed_by": {
+        "seat": {
+          "kind": "worker",
+          "role": "review",
+          "repo": "demo",
+          "issue": 691
+        }
+      },
+      "until": "20261229T140000Z",
+      "way": "hgl-ai review again demo#691"
+    },
+    {
+      "on": "gate",
+      "since": "20261229T120100Z"
+    }
+  ]
+}

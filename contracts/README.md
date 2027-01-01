@@ -23,7 +23,7 @@ Its name on the hub, with its major version:
 
 A shape shared by every unit has a bare name in `common/`: `envelope.v1`, `reply.v1`,
 `override.v1`, `override.v2`, `override-record.v1`, `override-part.v1`, `aside.v1`, `health.v1`, `up.v1`, `alive.v1`, `file.unit.v1`,
-`file.hub.v1`, `binding.v1`, `key-token.v1`, `progress.v1`, `work-pass.v1`. A `unit.toml` names ids. The example names of page 5, such as
+`file.hub.v1`, `binding.v1`, `key-token.v1`, `progress.v1`, `work-pass.v1`, `wait.v1`. A `unit.toml` names ids. The example names of page 5, such as
 `bridge.seat.v1`, are read as ids: `evt.bridge.seat.v1`.
 
 ## Its files
@@ -134,6 +134,7 @@ common shapes:
 | `key-token.v1` | the value: one part of a key, a string |
 | `progress.v1` | the value: the body of an `evt.<unit>.progress` |
 | `work-pass.v1` | the value of `doc.<unit>.pass.<schedule>.<repo>.<tick>` for a daily job |
+| `wait.v1` | the value of `doc.<unit>.wait.<item>` |
 
 ## The hub
 
@@ -885,6 +886,40 @@ object with one key, its kind. One of each:
 - An issue is over when its change has landed, a pull request when it is merged. Closed
   without that, it still holds the task, and the coordinator tells the controller once.
 - An event without `waits_for` means what it meant before the field came.
+
+## One record for each wait
+
+**The rule.** Each unit that holds an open item keeps exactly one record for it, with a
+debtor and an `until` in the future. Anything else is an alarm (hgl-ai#8270).
+
+The record is `wait.v1`, the value of `doc.<unit>.wait.<item>`. An item is open until it has
+ended. The unit that holds its next step writes the record. `<item>` is the kind and its
+parts, each a token in the form of `key-token.v1`:
+
+| `item` | Key |
+| --- | --- |
+| `{"task": {"repo": "demo", "issue": 12}}` | `doc.<unit>.wait.task.demo.12` |
+| `{"pull": {"repo": "demo", "pr": 40}}` | `doc.<unit>.wait.pull.demo.40` |
+| `{"message": {"id": "evt-0022-7c1e"}}` | `doc.<unit>.wait.message.evt-0022-7c1e` |
+| `{"pass": {"repo": "demo"}}` | `doc.<unit>.wait.pass.demo` |
+
+- `item` and `owed_by` are objects with one key, the kind, and both lists of kinds are open,
+  as in `waits_for` above. A reader refuses an object with no key or with two (reader check).
+  It keeps a record of a kind that it does not know, shows it as "other" and holds it to its
+  `until` as any other.
+- `since` is when the wait began. A retry keeps it, moves `until` and adds one to `tries`.
+  A wait for something else, or owed by another, is a new one with its own `since`.
+- An `until` that has passed is an alarm, whatever `then` says. So is a wait that is too old
+  by its `since`, however often `until` has moved, and an open item without a record.
+- The record goes when the item no longer waits or has ended. That a record is missing never
+  says that the item can go on.
+- `says` and `way` are for a person. A reader shows them as they are, takes neither apart and
+  never runs `way`.
+
+`waits` and `open_waits` of `doc.state.task.v1` and `.v3` may have `says`, `owed_by`, `until`
+and `way` in the same form. Each is optional: a row without them means what it meant before.
+
+**Rollout.** No unit writes or reads `wait.v1` yet. The kit's part comes with hgl-ai#8271.
 
 ## Version drift, idle test queues, disk use and turns at the limit
 

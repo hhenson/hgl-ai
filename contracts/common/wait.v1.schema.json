@@ -1,0 +1,168 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "description": "wait.v1: the value of `doc.<unit>.wait.<item>`: that an open item which the unit holds waits, for what, who must move next and until when (hgl-ai#8270). The unit that holds the item's next step writes it, one record for each item, and deletes it when the item no longer waits. `<item>` in the key is the kind of `item` and then its parts, each a token in key-token.v1's form: `task.<repo>.<issue>`, `pull.<repo>.<pr>`, `message.<id>`, `pass.<repo>`. The rule is in contracts/README.md, \"One record for each wait\". New: v2 has no such record. Level: the task's, where `item` is a task.",
+  "properties": {
+    "item": {
+      "type": "object",
+      "properties": {
+        "task": {
+          "type": "object",
+          "properties": {
+            "repo": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+              "description": "The repository's name."
+            },
+            "issue": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "The task's number."
+            }
+          },
+          "required": [
+            "repo",
+            "issue"
+          ],
+          "description": "A task."
+        },
+        "pull": {
+          "type": "object",
+          "properties": {
+            "repo": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+              "description": "The repository's name."
+            },
+            "pr": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "The pull request's number."
+            }
+          },
+          "required": [
+            "repo",
+            "pr"
+          ],
+          "description": "A pull request."
+        },
+        "message": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,160}$",
+              "description": "The `id` of its envelope."
+            }
+          },
+          "required": [
+            "id"
+          ],
+          "description": "A message on the hub that the unit has not finished."
+        },
+        "pass": {
+          "type": "object",
+          "properties": {
+            "repo": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+              "description": "The repository's name."
+            }
+          },
+          "required": [
+            "repo"
+          ],
+          "description": "A pass over a repository."
+        }
+      },
+      "description": "What waits: an object with exactly one key, which is its kind (reader check). Known kinds: `task`, `pull`, `message` and `pass`. The list of kinds is open: a reader keeps a record with any other key and shows it as \"other\"."
+    },
+    "on": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+      "description": "What it waits for, in one word. Open list: `landing`, `review`, `state-document`, `unnamed`; a reader takes any other as \"other\". `unnamed` is the writer's word that it knows no better one."
+    },
+    "says": {
+      "type": "string",
+      "pattern": "^[^\\r\\n]+$",
+      "minLength": 1,
+      "maxLength": 400,
+      "description": "The wait in one plain sentence for a person, on one line. Shown as it is; no reader takes it apart."
+    },
+    "owed_by": {
+      "type": "object",
+      "properties": {
+        "unit": {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9-]{0,31}$",
+              "description": "The unit."
+            },
+            "host": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64,
+              "description": "The host whose service owes it, as its `up.v1` has it. Absent where any will do."
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "description": "A unit, also the writer itself."
+        },
+        "seat": {
+          "$ref": "../bridge/seat-parts.v1.schema.json",
+          "description": "A seat, by its parts."
+        },
+        "owner": {
+          "type": "object",
+          "description": "The owner. An empty object: there is one, and `says` has the rest."
+        },
+        "operator": {
+          "type": "object",
+          "description": "The operator. An empty object: there is one, and `says` and `way` have the rest."
+        }
+      },
+      "description": "Who must move next: an object with exactly one key, which is its kind (reader check). Known kinds: `unit`, `seat`, `owner` and `operator`. The list of kinds is open: a reader keeps a record with any other key and shows it as \"other\"."
+    },
+    "since": {
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+      "description": "When this wait began, UTC. A retry keeps it."
+    },
+    "until": {
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+      "description": "When the writer looks again (`then` is `retry`) or the alarm is due (`then` is `alarm`), UTC. In the future when it is written. One that has passed is an alarm, whatever `then` says."
+    },
+    "then": {
+      "enum": [
+        "retry",
+        "alarm"
+      ],
+      "description": "What comes at `until`: `retry`, the writer looks again and writes a new `until` or deletes the record; `alarm`, nobody looks before, and the wait is overdue."
+    },
+    "tries": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "How often the writer has looked again in this wait. Absent: not counted."
+    },
+    "way": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1000,
+      "description": "The command that gets past the wait, whole, as a person types it. Shown as it is and never run by a reader. Absent where there is none."
+    }
+  },
+  "required": [
+    "item",
+    "on",
+    "says",
+    "owed_by",
+    "since",
+    "until",
+    "then"
+  ]
+}

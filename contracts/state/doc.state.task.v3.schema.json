@@ -306,6 +306,22 @@
           "type": "string",
           "pattern": "^[0-9]{8}T[0-9]{6}Z$",
           "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+        },
+        "says": {
+          "$ref": "../common/wait.v1.schema.json#/properties/says",
+          "description": "Added (hgl-ai#8270): the wait in one plain sentence, as the wait's `wait.v1` has it. Absent: not said."
+        },
+        "owed_by": {
+          "$ref": "../common/wait.v1.schema.json#/properties/owed_by",
+          "description": "Added (hgl-ai#8270): who must move next, as the wait's `wait.v1` has it. Absent: not known, which does not say that nobody owes it."
+        },
+        "until": {
+          "$ref": "../common/wait.v1.schema.json#/properties/until",
+          "description": "Added (hgl-ai#8270): when the writer looks again or the alarm is due, UTC, as the wait's `wait.v1` has it. Absent: not known."
+        },
+        "way": {
+          "$ref": "../common/wait.v1.schema.json#/properties/way",
+          "description": "Added (hgl-ai#8270): the command that gets past the wait, as the wait's `wait.v1` has it. Absent: none is known."
         }
       },
       "required": [
