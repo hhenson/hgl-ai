@@ -63,9 +63,7 @@ pub(super) async fn keep_worker(fleet: &Fleet, facts: &[Message]) -> Result<()> 
 }
 
 /// A lander that ran before, missed a range of EVT and starts again.
-async fn after_a_range(
-    turn: Turn,
-) -> Result<(Fleet, MemoryHub, Arc<tokio::sync::Notify>, (u64, u64))> {
+async fn after_a_range(turn: Turn) -> Result<(Fleet, MemoryHub, Arc<Idle>, (u64, u64))> {
     let (fleet, hub, idle) = Fleet::watched(Work::Pass).await?;
     // It begins its copy before anything is lost.
     let (lander, running) = fleet.start(fleet.site()).await?;

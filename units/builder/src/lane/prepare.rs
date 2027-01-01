@@ -144,6 +144,15 @@ impl Lane {
         .map_err(anyhow::Error::msg)
     }
 
+    /// Whether `path` of `unit` is a file of the commit `rev`.
+    pub(crate) fn tracked(&self, src: &str, rev: &str, unit: &str, path: &str) -> bool {
+        let path = crate::unit::path(unit, path);
+        let list = ["--literal-pathspecs", "ls-tree", "-z", rev, "--", &path];
+        // A directory of that name is none: `tests/unit/main.rs` gives a program `tests/unit`.
+        let file = |found: String| found.starts_with("100") || found.starts_with("120000");
+        self.git(src, &list).is_ok_and(file)
+    }
+
     pub(super) fn read_recipe(
         &self,
         ws: &Workspace,
@@ -367,6 +376,30 @@ impl Lane {
             .filter(|o| landed.left_out.contains(o) && omissions.contains(o))
             .cloned()
             .collect();
+        let mut planning = compare::planning(b, purpose)?;
+        let mut added = Vec::new();
+        let sender = record["asked"]["request"]["env"]["sender"].as_str();
+        if let Some(named) = named::Named::of(b, sender) {
+            // The tester says what is wrong with a file that cannot be read.
+            let tests = match &reviewed {
+                _ if !named.has_tests() => None,
+                Some(plan) => Some(plan.tests.clone()),
+                None => {
+                    let path = crate::unit::path(unit, "tests.toml");
+                    self.git(&ws.src, &["show", &format!("HEAD:{path}")]).ok()
+                }
+            };
+            let tests = tests.and_then(|text| Recipe::test_plan(&text).ok());
+            let site = named::Site {
+                platform,
+                arch: Some(&self.arch),
+                tracked: &|path| self.tracked(&ws.src, "HEAD", unit, path),
+                omitted: &|step| omitted(&decisions, step, platform, Some(&self.arch)),
+            };
+            added = named
+                .select(&mut recipe, &mut planning.only, tests.as_ref(), &site)
+                .map_err(InvalidSteps)?;
+        }
         // Platform applicability belongs to the landing settings. An
         // approved target/package omission remains a step in the receipt.
         recipe
@@ -405,6 +438,7 @@ impl Lane {
                 compile::invalid("compile step omitted")
             );
         }
+        let mut integration_lint = None;
         if proof
             && unit != crate::unit::REPOSITORY
             && b["steps"].is_null()
@@ -416,7 +450,10 @@ impl Lane {
                 &["--literal-pathspecs", "ls-tree", "HEAD", "--", &path],
             )?;
             if !entry.is_empty() {
-                compile::add_integration_lint(&mut recipe, platform, b)?;
+                integration_lint = compile::add_integration_lint(&mut recipe, platform, b)?;
+                if let Some(lint) = &mut integration_lint {
+                    lint.cwd = crate::unit::dir(package);
+                }
             }
         }
         let without = record["without"].as_str();
@@ -441,6 +478,9 @@ impl Lane {
         let mut inputs = json!({"tree":tree,"left_out":left_out,"recipe":recipe_rev,
             "checks":judge.as_ref().map(|j| &j.identity),
             "kit":self.git(&ws.src,&["ls-tree","HEAD","--","kit"])?});
+        if let Some(lint) = &integration_lint {
+            inputs["integration_lint"] = json!(lint);
+        }
         // checks change judges the merge chain, even a member undone at the tip.
         if compiling {
             inputs["compile_only"] = json!({"planner":if kept_full {4} else {3},"base_sha":meta.base_sha,"quick_steps":b["compile_only"]["quick_steps"]});
@@ -454,9 +494,12 @@ impl Lane {
         if let Some(commit) = &stamp {
             inputs["stamp"] = commit.clone().into();
         }
+        // Other tests can need other steps of the same request.
+        if !added.is_empty() {
+            inputs["added_steps"] = json!(added);
+        }
         // A marked step's result follows its exact comparison inputs, never
         // the tree alone. The driver decides the skip from the same options.
-        let mut planning = compare::planning(b, purpose)?;
         if kept_full {
             planning.compile_only = false;
         }
@@ -607,6 +650,7 @@ impl Lane {
             only.as_deref(),
         );
         let opts = Options {
+            integration_lint,
             serial_sdk_jobs,
             left_out,
             without: without.map(str::to_owned),

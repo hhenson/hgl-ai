@@ -367,6 +367,33 @@ impl StepContext<'_> {
         let cancel = &cancel.for_worker(self.build_stop);
         let build_stopped = || self.build_stop.is_cancelled();
         let mut versions = BTreeSet::new();
+        if let Some(lint) = self
+            .opts
+            .integration_lint
+            .as_ref()
+            .filter(|s| s.name == step.name)
+        {
+            let mut check = spec.clone();
+            check.cwd.clone_from(&lint.cwd);
+            check.script = lint
+                .run_for(self.exec.platform())
+                .expect("planned lint")
+                .to_owned();
+            check.time = lint.time_limit();
+            let run = self.exec.run_step(self.ws, &check, &self.log(step), cancel);
+            let mut row = st.clone();
+            row.time_limit_secs = Some(check.time.as_secs());
+            let mut result = self.finish(lint, &check, row, cancel, &mut versions, run);
+            if result.summary.status != StepStatus::Pass {
+                let reason = result
+                    .summary
+                    .reason
+                    .take()
+                    .unwrap_or_else(|| "failed".into());
+                result.summary.reason = Some(format!("integration lint: {reason}"));
+                return result;
+            }
+        }
         let run = self.exec.run_step(self.ws, &spec, &self.log(step), cancel);
         let mut first = self.finish(step, &spec, st.clone(), cancel, &mut versions, run);
         if first.summary.status != StepStatus::Fail

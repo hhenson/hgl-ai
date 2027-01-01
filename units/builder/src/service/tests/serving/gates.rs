@@ -138,6 +138,11 @@ async fn ready_lints_integration_even_without_a_lint_in_the_recipe() {
 async fn kept_fallback_preserves_the_landers_build_rows_and_admits_the_pack() {
     let steps = r#"
 [[step]]
+name = "fmt"
+run = "cargo fmt --check"
+time = "5s"
+cwd = "src"
+[[step]]
 name = "compile"
 run = "cargo test --no-run --message-format=json"
 parser = "cargo"
@@ -145,27 +150,45 @@ parser = "cargo"
     let site = compile_site("demo", steps, "compile").await;
     integration_marker(&site, "demo");
     let produce = site.script.run.lock().unwrap().clone().unwrap();
+    let commands = Arc::new(Mutex::new(Vec::new()));
+    let seen = commands.clone();
     site.run(move |ws, step, log, cancel| {
-        assert_eq!(step.script,
-            "cargo clippy --bins --test 'integration*' --all-features --locked -- -D warnings || exit $?\n\
-             cargo test --no-run --message-format=json");
+        if step.name == "fmt" {
+            seen.lock()
+                .unwrap()
+                .push((step.script.clone(), step.cwd.clone(), step.time.as_secs()));
+        }
         produce(ws, step, log, cancel)
     });
-    let quick: Vec<_> = crate::lane::generated_checks("gate")
+    let mut quick: Vec<_> = crate::lane::generated_checks("gate")
         .map(|name| format!("checks-{name}"))
         .collect();
+    quick.push("fmt".into());
     let row = kept_compile(&site, FIRST, "demo", |body| {
         body["full"] = true.into();
         body["compile_only"]["quick_steps"] = json!(quick);
     })
     .await;
     assert_eq!(row["proof"], "compiled", "{row}");
+    assert_eq!(
+        *commands.lock().unwrap(),
+        [
+            (
+                "cargo clippy --bins --test 'integration*' --all-features --locked -- -D warnings"
+                    .into(),
+                "units/demo".into(),
+                1800
+            ),
+            ("cargo fmt --check".into(), "units/demo/src".into(), 5)
+        ]
+    );
     // The lander expects the built-ins, the recipe's compile step and the pack.
     let expected = [
         "checks-change",
         "checks-contracts",
         "checks-units",
         "checks-literals",
+        "fmt",
         "compile",
         "pack",
     ];
@@ -176,6 +199,9 @@ parser = "cargo"
         let step = matches.next().unwrap();
         assert!(matches.next().is_none());
         assert_eq!(step["status"], "pass");
+        if name == "fmt" {
+            assert_eq!(step["time_limit_secs"], 5);
+        }
         assert!(step["trigger_skip"].is_null() && step["selection"].is_null());
         assert!(step.get("left_for").is_none() && step.get("changed_paths").is_none());
     }

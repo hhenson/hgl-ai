@@ -14,7 +14,7 @@ pub(super) fn add_integration_lint(
     recipe: &mut Recipe,
     platform: Platform,
     b: &Value,
-) -> Result<()> {
+) -> Result<Option<crate::Step>> {
     if let Some(step) = recipe.steps.iter_mut().find(|s| {
         s.run_for(platform) == Some(UNIT_LINT)
             && matches!(s.compile, None | Some(CompileKind::Check))
@@ -24,39 +24,30 @@ pub(super) fn add_integration_lint(
             && s.package.is_none()
     }) {
         step.run = crate::recipe::Run::One(format!("{UNIT_LINT} && {INTEGRATION_LINT}"));
-    } else if kept_full(b) {
-        // A kept plan has at least one active producer. Run the lint before
-        // the first active command, even if that command ends with an exit.
+        return Ok(None);
+    }
+    let mut lint: crate::Step = serde_json::from_value(json!({
+        "name": "integration-clippy", "run": INTEGRATION_LINT, "parser": "cargo",
+        "needs": ["tool:cargo"], "time": "30m"
+    }))?;
+    if kept_full(b) {
+        // The lint shares the first active row, but runs from the unit root
+        // under its own cap before the recipe command starts.
         let trigger = request::trigger(b);
         let step = recipe
             .steps
-            .iter_mut()
+            .iter()
             .find(|s| !skipped(s, None, &trigger))
             .ok_or_else(|| invalid("no active build step for integration lint"))?;
-        let run = step.run_for(platform).context("missing build command")?;
-        let depth = Path::new(&step.cwd)
-            .components()
-            .filter(|c| matches!(c, std::path::Component::Normal(_)))
-            .count();
-        let lint = if depth == 0 {
-            INTEGRATION_LINT.to_owned()
-        } else {
-            format!("(cd {} && {INTEGRATION_LINT})", "../".repeat(depth))
-        };
-        step.run = crate::recipe::Run::One(format!("{lint} || exit $?\n{run}"));
-    } else {
-        let name = "integration-clippy";
-        ensure!(
-            !recipe.steps.iter().any(|s| s.name == name),
-            invalid("reserved integration-clippy step name")
-        );
-        let step = json!({
-            "name": name, "run": INTEGRATION_LINT, "parser": "cargo",
-            "needs": ["tool:cargo"], "time": "30m"
-        });
-        recipe.steps.insert(0, serde_json::from_value(step)?);
+        lint.name.clone_from(&step.name);
+        return Ok(Some(lint));
     }
-    Ok(())
+    ensure!(
+        !recipe.steps.iter().any(|s| s.name == lint.name),
+        invalid("reserved integration-clippy step name")
+    );
+    recipe.steps.insert(0, lint);
+    Ok(None)
 }
 
 // Only reviewed shell commands and literal Cargo arguments. In particular
@@ -103,7 +94,7 @@ fn classify(cmd: &str) -> Option<CompileKind> {
     }
 }
 
-fn compile_kind(step: &crate::Step, platform: Platform) -> Option<CompileKind> {
+pub(super) fn compile_kind(step: &crate::Step, platform: Platform) -> Option<CompileKind> {
     step.compile
         .or_else(|| classify(step.run_for(platform).unwrap_or_default()))
 }
