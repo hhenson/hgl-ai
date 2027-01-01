@@ -1,7 +1,7 @@
 # checks
 
 The repository's own rules, by tool (`design/v3/3-contracts.md`, **checks**). A command
-on the kit's command part: `hgl-ai checks change|contracts|units|literals|layers|skills|health`. It
+on the kit's command part: `hgl-ai checks change|contracts|units|settings|literals|layers|skills|health`. It
 builds no unit and runs in seconds. Its contracts are `contracts/checks/cmd.checks.*.v1`:
 a run reads a checkout (`--root DIR`, `--base REV`) or the trees that a request gives,
 and prints findings, each of which names the rule and the file; exit 0 passes, 3 is a
@@ -11,7 +11,7 @@ one at a time and a layer near its cap only calls for a back-test.
 
 `--rule RULE` reports only the findings of that rule, and only they count toward the exit.
 Give it more than once for more rules: `hgl-ai checks units --rule recipe --rule tests`.
-Every command below but `health` takes it. It is for work on one rule: the last line
+The inventory and health commands omit it. It is for work on one rule: the last line
 names the rules (`units (only recipe): pass`), and the exit says nothing of the others, so
 no gate and no caller that selects by the exit passes it. The name is not compared with
 the table: one that the command does not have finds nothing and passes. An empty name is
@@ -154,8 +154,10 @@ directory with a refused name whole.
 
 ## Service settings
 
-[Settings inventory](settings.tsv) (#7598). Each tab-separated row gives the
-unit, name, default, source, live status, reason and reader.
+Run `hgl-ai checks settings [--root DIR]` to print the sorted inventory
+(#7598, #7700). Each tab-separated row gives the unit, name, default,
+source, live status, reason and reader. The command also accepts a request
+tree. JSON output has a `rows` array of tab-separated lines without the header.
 
 * `yes` means a rules entry. `file` means the reader picks up a file edit on
   refresh or next invocation, but an administrator still controls the file.
@@ -177,11 +179,49 @@ unit, name, default, source, live status, reason and reader.
   `step_poll_ms`. Keep keys, hub bootstrap, receiver checks and grants of
   rights outside the rules writer's control.
 
-`checks units --rule service-setting` compares the service rows with the
-Rust declarations in the proposed tree. Missing rows, missing reasons and
-duplicates fail. Stale rows are advisory so a unit may retire a setting.
-Add new rows in the unit's own `settings.tsv` (or `kit/settings.tsv`) to
-keep the change within one area.
+`checks units --rule service-setting` uses the same reader walk and validation.
+Give each new field or key a reason (`move`, `rights`, `keys`, `hub`, `receiver`,
+`retired` or `rules` followed by a colon and an explanation). For example,
+
+```rust
+struct Settings {
+    /// setting: rights: local filesystem access
+    root: PathBuf,
+    /// setting: 8 << 30 | no | move: retained source budget #7614
+    source_cache_bytes: Option<u64>,
+    /// setting: 1024 | no | move: cache seed lookup page #7614
+    cxx_history_rows: Option<NonZeroU16>,
+}
+struct Figures {
+    /// setting: 1 | file | move: consecutive event positions saved together #7621
+    evidence_batch: usize,
+}
+```
+
+Use the same doc line on a constant, enum for its tag, or variant for its
+content key. A reason alone uses the inferred values. Serde fields start
+as `required` or `none` for options. Serde defaults use the named function,
+a known type default or `type default`. Fields start with live status `no`.
+Named descriptors and `Every` and `Count` constructors use `file` and their
+default argument where available. Supply runtime fallbacks and refresh
+behavior as `default | live | reason`. Use `-` to retain an inferred value.
+For a shared kit reader, optionally prepend `unit |`.
+
+For calls or a specific use of a shared declaration, put the reader suffix
+and full setting path in the module documentation. These take precedence
+over declaration notes. For example,
+
+```rust
+//! setting Every beat: move: heartbeat interval
+//! setting get host: required | no | rights: destination
+//! setting Limits backup.max: 9 | file | move: backup limit
+```
+
+The [shared file](settings.tsv), unit `settings.tsv` files and
+`kit/settings.tsv` supply fallback service metadata during migration.
+Each reader and name pair must be unique across files. A note supersedes
+the fallback. Deleting a field drops its row and leaves any stale file
+entry advisory. Rules, repository and constant rows pass through unchanged.
 
 The check follows typed `settings::load_from` calls with a local record and
 literal table, named wait, count and switch descriptors, and literal or constant keys in
@@ -202,10 +242,10 @@ variant suffix on the reader.
 Each use of a record contributes its full paths, including nested records
 in maps and lists. The check looks in each scope from the inside out.
 Local declarations and explicit imports take precedence over glob imports
-only on platforms where they apply. Each field or call needs rows for
+only on platforms where they apply. Each field or call needs reasons for
 the bindings it can reach on its own platforms. A bare key uses lexical bindings.
 `Self::KEY` looks up the associated constant.
-Each platform's reader needs rows, even when imports share a name.
+Each platform's reader needs reasons, even when imports share a name.
 The gate uses Cargo manifests to locate crate roots. Child files inherit
 platform conditions from module declarations and literal `include!` calls.
 If multiple parents include a file, their platforms are combined.

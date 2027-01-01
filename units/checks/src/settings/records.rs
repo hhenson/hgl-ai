@@ -1,6 +1,9 @@
 //! Resolve service records from explicit entry points. Index declarations first
 //! so that a new child in a separate file needs no inventory row to be found.
-use super::{Readers, literal};
+use super::{
+    Readers, literal,
+    metadata::{Discovered, Setting},
+};
 use crate::test_code::ALL_PRODUCTION_TARGETS;
 use std::collections::{BTreeMap, BTreeSet};
 use syn::{
@@ -10,6 +13,7 @@ use syn::{
 
 #[derive(Default)]
 struct Serde {
+    default: Option<String>,
     rename: Option<String>,
     rename_all: Option<String>,
     rename_all_fields: Option<String>,
@@ -39,6 +43,10 @@ fn serde(attrs: &[Attribute]) -> syn::Result<Serde> {
                     }),
                 _ => None,
             };
+            if key.is_ident("default") {
+                info.default = Some(value.unwrap_or_default());
+                continue;
+            }
             let Some(value) = value else { continue };
             match key.get_ident().map(ToString::to_string).as_deref() {
                 Some("alias") => info.aliases.push(value),
@@ -587,8 +595,8 @@ impl Records {
         prefix: &str,
         fields: &Fields,
         active: u64,
-        rule: Option<&str>,
-        actual: &mut Readers,
+        container: &Serde,
+        actual: &mut Discovered,
     ) -> syn::Result<()> {
         let module = reader.split_once(':').unwrap().0;
         for field in fields {
@@ -605,13 +613,16 @@ impl Records {
                 && let Some(id) = &field.ident
             {
                 paths.clear();
-                let name = info.rename.unwrap_or_else(|| spelling(id, rule, false));
+                let name = info
+                    .rename
+                    .unwrap_or_else(|| spelling(id, container.rename_all.as_deref(), false));
                 for key in std::iter::once(name).chain(info.aliases) {
                     let path = join(prefix, &key);
-                    actual
-                        .entry(reader.into())
-                        .or_default()
-                        .insert(path.clone());
+                    let default = info
+                        .default
+                        .as_deref()
+                        .or(container.default.as_ref().map(|_| "type default"));
+                    actual.add(reader, path.clone(), Setting::field(field, default));
                     paths.push(path);
                 }
             }
@@ -629,7 +640,7 @@ impl Records {
         &mut self,
         reader: &str,
         prefix: &str,
-        actual: &mut Readers,
+        actual: &mut Discovered,
         active: u64,
     ) -> syn::Result<()> {
         let id = reader.split('[').next().unwrap();
@@ -655,7 +666,7 @@ impl Records {
         &mut self,
         reader: &str,
         prefix: &str,
-        actual: &mut Readers,
+        actual: &mut Discovered,
         record: Item,
         active: u64,
     ) -> syn::Result<()> {
@@ -679,32 +690,27 @@ impl Records {
             return Ok(());
         }
         match record {
-            Item::Struct(s) => self.fields(
-                reader,
-                prefix,
-                &s.fields,
-                active,
-                info.rename_all.as_deref(),
-                actual,
-            )?,
+            Item::Struct(s) => self.fields(reader, prefix, &s.fields, active, &info, actual)?,
             Item::Enum(e) => {
                 if let Some(tag) = &info.tag {
-                    actual
-                        .entry(reader.into())
-                        .or_default()
-                        .insert(join(prefix, tag));
+                    actual.add(
+                        reader,
+                        join(prefix, tag),
+                        Setting::new(&e.attrs, "required", "no"),
+                    );
                 }
                 for v in e.variants {
                     let active = active & Targets::ALL.with(&v.attrs).possible;
                     if active == 0 {
                         continue;
                     }
-                    let attr = serde(&v.attrs)?;
+                    let mut attr = serde(&v.attrs)?;
                     if attr.skip || super::test_only(&v.attrs) {
                         continue;
                     }
                     let kind = attr
                         .rename
+                        .take()
                         .unwrap_or_else(|| spelling(&v.ident, info.rename_all.as_deref(), true));
                     let branch = match &info.tag {
                         Some(tag) => format!("{reader}[{tag}={kind}]"),
@@ -715,21 +721,16 @@ impl Records {
                         && !matches!(v.fields, Fields::Unit)
                     {
                         path = join(prefix, content);
-                        actual
-                            .entry(branch.clone())
-                            .or_default()
-                            .insert(path.clone());
+                        actual.add(
+                            &branch,
+                            path.clone(),
+                            Setting::new(&v.attrs, "required", "no"),
+                        );
                     }
-                    self.fields(
-                        &branch,
-                        &path,
-                        &v.fields,
-                        active,
-                        attr.rename_all
-                            .as_deref()
-                            .or(info.rename_all_fields.as_deref()),
-                        actual,
-                    )?;
+                    if attr.rename_all.is_none() {
+                        attr.rename_all.clone_from(&info.rename_all_fields);
+                    }
+                    self.fields(&branch, &path, &v.fields, active, &attr, actual)?;
                 }
             }
             _ => (),
