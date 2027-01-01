@@ -168,6 +168,87 @@ in tests, so the running receiver does not need to reject incoming answers. The
 typed replay drops `moved` and fails the new examples until the receiver change
 in hgl-ai#6881 adds and validates the field.
 
+## Placed Ready recovery
+
+Keep `doc.tester.run.v2` and `doc.builder.build.v2`. The optional
+`ready_budget` adds evidence to the existing `ready_rebuild: true`
+fence. With no such object, use the absence rule after peer grace
+and the ordinary recovery candidates. Never infer a budget from reason
+text or treat a malformed object as absence.
+
+Only the placed tester may report a budget refusal. Before any step
+starts, check the frozen release plan and its recipe revision. Among
+selected runnable steps with an explicit `memcap_gb`, take the largest
+limit and convert it to bytes with checked arithmetic. If it exceeds
+the total pool, report that step and limit. For ties use the first in
+plan order. A default limit, a skipped step or temporary contention
+cannot trigger this fence. Record the refusing host, step, required
+bytes and total pool in force at refusal. Write the report, flag and
+`not-run` end together at the current run revision. Keep the original
+event and ask. A lost revision requires a fresh check. A result, newer
+claim, cancellation, closure or replacement defeats the write.
+
+This refusal is an exception to the result-row rule in
+`file.tester.tests.v2`. For a planned repository Ready, copy the
+complete build `test_plan`, including runnable and skipped entries.
+The run may have empty `steps` or only the plan's skipped rows.
+The runnable entries have no results.
+
+Builder checks the run against the placed pass, including the event,
+original ask, recipient, head, test plan, task life and absence of a
+result or cancellation. For a budget report require `ready_rebuild: true`,
+`status: not-run`, `ended_at` and a reason. Reject a run with `tests`
+or a row in `steps` for any step that ran. Only skipped rows may appear.
+Reject a replacement, reused result or note owed on the run. Require
+the refusing tester to match the run host, builder and placed host.
+The recorded limit must exceed the pool. Before writing `replaced.by`
+and `ready_run`, read the placed build's `artifacts/pack/tests.toml`.
+For a remote pack, send `req.builder.artifact` to the placed host
+with the build id and that path. Hash the exact file bytes with SHA-256.
+Read the first eight digest bytes as an unsigned big-endian integer
+and shift right one bit. Compare with the run's `recipe_rev`. The
+build's revision covers its own recipe serialized as JSON.
+
+Apply the frozen plan and the same selection and tie rule as Tester.
+Require `ready_budget.step` and `required_bytes` to match the recomputed
+step and limit. Reject mismatches. Only an unlinked fence waits for
+the exact recipe. The durable link proves this check to every Builder,
+including after restart. Recheck the fence, source, task and candidate
+pair without reading the recipe again. The report stays fixed across
+restarts and later pool changes.
+
+Use `replaced.ready_run` and the single winning `replaced.by` under the
+original ask for either cause. For a budget refusal, filter the ordinary
+live pairs before ranking and recheck the chosen pair before accepting
+the rebuild. Exclude the refusing tester even if its pool grows. Require
+the candidate tester to be live by its `alive.v1`. Read the current
+`doc.tester.resources.v1` for that host. Require a matching `host` and
+`in_force.pool_bytes >= ready_budget.required_bytes`. A missing row,
+null `in_force` or null pool cannot qualify. Ignore the age of the row
+and of `in_force.since`. If the pair stops qualifying, choose again.
+When none fits, keep the same obligation pending. Recheck the fence,
+source and task before starting. Rebuild locally with the same request
+and a backlink. Only the live successor can answer the ask.
+
+In `doc.tester.run.v2.examples/ok/ready-fenced-after-budget.json`,
+host-b refuses 32 GiB on 24 GiB. Another eligible host with exactly
+32 GiB qualifies. If its pool drops to 24 GiB before acceptance, wait
+for a qualifying pair. In `ok/ready-budget-repository.json` the plan
+selects `unit` at 32 GiB and `integration` at 48 GiB. Report 48 GiB
+so the rebuild can serve both. Reject the 32 GiB report in
+`reader-bad/ready-budget-smaller-step.json` against that same recipe.
+In both examples `recipe_rev` 7 stands for the test recipe digest.
+Reader tests substitute the digest of their own packed recipe.
+
+Grant Builder the `req.builder.artifact` right before deploying the
+Builder reader. Deploy all readers before enabling Tester to write
+`ready_budget`.
+Every Builder that can select, accept or recover the work must enforce
+the filter and preserve the fence. Readers following the ask must
+recognize both causes. Keep the writer disabled while any older Builder
+can recover the run, since it would ignore the added field. Keep those
+readers in service through recovery of outstanding budget fences.
+
 ## Compiling a gate and running named programs
 
 Use `req.builder.run.v3` only once the builder and readers understand the new
@@ -657,7 +738,7 @@ readers. Enable the v5 lander writer only after those readers are live
 everywhere. Activate rows
 with a `land` step only after both deployments. Once any such row
 can apply to a repository, refuse every other mark with `by: rules` there
-(v1, v2, v4, v6, v7 and v8). Existing override and fence paths retain their
+(v1, v2, v4, v6, v7, v8 and v9). Existing override and fence paths retain their
 own checks. For rollback, remove those
 land steps through the rules first, then disable v5 writes. Retain v5
 readers while saved attempts or reachable marks can still name v5.
@@ -1001,7 +1082,8 @@ when it is empty. In order:
 
 ## Scoped landing marks
 
-These rules are part of `landing-attempt.v6`, `landing-attempt.v7` and `landing-attempt.v8`
+These rules are part of `landing-attempt.v6`, `landing-attempt.v7`,
+`landing-attempt.v8` and `landing-attempt.v9`
 (#6844). Version 5 uses the last check and refusal format below, with
 the evidence requirements under Flow landing marks above.
 Dispatch by `v` alone. Refuse unknown versions. For v1 through v4 every
@@ -1014,11 +1096,12 @@ later matching message still refuses the push, even with extra scope fields.
 | v7 `waiver` | v3 gate waiver, including the waiver document and remaining proof |
 | v7 `units` | v4 unit gate, including trains of one |
 | v8 | v7 repository or units train with Compile group gates below |
+| v9 `repository` | v7 repository checks with exactly one member (#7149) |
 
 Check eligibility against protected settings. Refuse a downgrade, a mixed
 mode or a missing proof. Keep v1 fences and individual overrides.
 Each mark binds the destination `land.repo`. For v6 take `issue` and `pr`
-from `land`, for v7 and v8 from **each** ordered member. The writer copies the
+from `land`, for v7 through v9 from **each** ordered member. The writer copies the
 task used for judgement, including the PR fallback when no task was named.
 The receiver checks the repository against the destination and the members
 against the locked PRs and merge chain. Compare repository names without
@@ -1026,6 +1109,40 @@ regard to ASCII case when checking the destination, reconciling names
 within a turn and comparing the turn with every member. Require complete,
 unambiguous scopes consistent with all available evidence. Refuse duplicate PRs.
 The Forge facts list `issues` cannot supply a missing task.
+
+### Repository group of one
+
+With `write_scoped` enabled, write v9 for a rules train of exactly one
+member with a full repository gate and no build compiled ahead. Keep v6
+for eligible individual landings and v7 `repository` for eligible groups
+of two or more. Keep the existing marks for stacks and other gates.
+
+Apply all v7 `repository` checks except the member count. The reader
+must count exactly one. Verify train eligibility, repository-only targets
+and effective `group_proof` of `full` from protected settings and bound
+rules. Refuse a flow land step, a kept compile or a missing release pass.
+
+1. Under the v2 locks verify the member's task against the exact risk
+   record for the locked PR and head. Check its review, visit and facts.
+   Require the v2 batch subject, parents `[base, head]` in that order
+   and the clean merge tree. Require `base` to be old main, `tip` to be
+   the member's merge and new main, and `tree` to be its tree.
+2. Derive all required repository platforms independently. For each,
+   prove a passing gate build and release run from the bound records.
+   Both must name `tip` as head, `base` as base_sha and the exact tree.
+   Any checkout_sha must equal `tip`. Check the build comparison against
+   `base`, the plan, results, artifact and originals behind reuse as for
+   v7. Producers alone cannot cover a platform. Refuse missing or extra
+   work. A gate on the PR head fails even with the same tree.
+3. Apply Evidence and Last check below. In v9 `ok/one-member.json`, a
+   later turn for demo issue 7 or PR 12 refuses both refs. A turn proved
+   unrelated under step 3 of Last check passes. Apply step 4 to receipts,
+   Ready and build events too.
+
+Follow Rollout and recovery below for v9 even where earlier scoped
+writes are enabled. After success publish one landed event with
+`previous_main` equal to `base` and both `merge_commit` and
+`resulting_main` equal to `tip`. Omit `train_remaining`.
 
 ### Evidence
 
@@ -1075,7 +1192,7 @@ last. Any failure refuses both refs.
    prove nothing. Pass only if every named (repository, number) differs
    from **both** the task and PR of **every** member in that repository.
    A relevant reviewer turn alone refuses, even before a withdrawal receipt.
-4. For any other bound event of a v5, v6, v7 or v8 attempt apply the rule in
+4. For any other bound event of a v5, v6, v7, v8 or v9 attempt apply the rule in
    `units/forge/README.md`, Later events (#7131). Anything uncertain refuses.
    An event that names an issue or a PR must give its repository in the
    envelope's `about`. A repository in the body alone is not enough. The body
@@ -1097,7 +1214,7 @@ The receipt at 4105 is one for a member, such as PR 12. A later receipt or
 `evt.forge.issue` that passes step 4 does not refuse the push.
 
 Use the line prefix `hgl-refused-v2 ` for refusals of recognized v5, v6,
-v7 and v8 attempts with a readable nonce. Report the first blocking EVT message
+v7, v8 and v9 attempts with a readable nonce. Report the first blocking EVT message
 in sequence order, skipping only events that pass by steps 3 and 4. Omit
 `hub` for a gap, unreadable place or lost stream. Keep `hgl-refused ` and
 `receiver-refusal.v1` for earlier marks and unreadable attempts. In v1

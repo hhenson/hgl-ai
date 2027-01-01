@@ -59,12 +59,16 @@ join rules allow it. An expired review wait still requires the review.
 Visits to unqueued pull requests can wait. A skipped visit stays unknown until
 a later look can ask about the open pull request.
 
-Within one workspace the lander keeps the fetched history and merge tree
-for an unchanged head and published base, and the staged commit for the
-same first parent. It checks the live refs again. It asks the receiver again
-before reading evidence for admission because the branch can leave and
-return to the same head, or the task or closing issues can change without
-a new commit. It reads current evidence and settings again for each decision.
+Within one workspace the lander keeps Git results by object ID, including
+conflicts, paths and the parents used to check writers. Each formation reads
+the queued refs together and shares the merge history, rules and owner
+threads. It reads each pull's risk document once. Up to `figures.train_reads`
+pulls can be read at once. Decisions still follow admission order.
+
+The lander asks the receiver again before reading evidence for admission.
+A branch can leave and return to the same head, or the task or closing
+issues can change without a new commit. The final checks before a push
+read the live refs and evidence again.
 
 The health check `landing_to_gate` shows each repository's last interval
 in milliseconds from first observing a successful landing to sending the next

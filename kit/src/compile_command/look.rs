@@ -98,17 +98,29 @@ impl Seen {
         } else if is_program(program, "cargo") {
             self.cargo = true;
         } else if !is_runner(program) {
-            self.unknown(arguments);
+            self.unknown(arguments, depth)?;
         }
         Ok(())
     }
 
     /// The program can be a wrapper that the list does not have. A listed script in its
-    /// arguments counts, and a whole Cargo or test command. Another single word is data.
-    fn unknown(&mut self, arguments: &[String]) {
+    /// arguments counts, a whole Cargo or test command, and a shell with options. Another
+    /// single word is data.
+    fn unknown(&mut self, arguments: &[String], depth: usize) -> Result<(), Unreadable> {
         for (at, word) in arguments.iter().enumerate() {
             self.script |= is_script(word);
             let rest = &arguments[at + 1..];
+            let shell = rows("shell")
+                .filter_map(|row| row.split_once(' '))
+                .find(|(sort, name)| matches!(*sort, "sh" | "pwsh") && is_program(word, name));
+            if let Some((sort, _)) = shell
+                && rest
+                    .first()
+                    .is_some_and(|word| word.starts_with(['-', '+']))
+            {
+                let depth = depth.checked_sub(1).ok_or(Unreadable)?;
+                self.shell(sort, rest, depth)?;
+            }
             if rest.is_empty() || !is_runner(word) {
                 continue;
             }
@@ -119,6 +131,7 @@ impl Seen {
                 self.cargo |= rows("cargo").any(action);
             }
         }
+        Ok(())
     }
 
     fn wrapper(
@@ -169,6 +182,14 @@ impl Seen {
     fn shell(&mut self, sort: &str, arguments: &[String], depth: usize) -> Result<(), Unreadable> {
         match sort {
             "eval" => self.text(&arguments.join(" "), depth),
+            // It runs the text later. `-` and `-p` have none.
+            "trap" => match arguments.iter().find(|word| *word != "--") {
+                Some(text) if !text.starts_with('-') => self.text(text, depth),
+                _ => Ok(()),
+            },
+            // An alias can stand for any part of a later command.
+            "alias" if arguments.iter().any(|word| word.contains('=')) => Err(Unreadable),
+            "alias" => Ok(()),
             "source" => match arguments.iter().find(|word| *word != "--") {
                 Some(file) => self.file(file),
                 None => Ok(()),

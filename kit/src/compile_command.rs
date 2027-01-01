@@ -24,7 +24,7 @@ use shell::{Call, Unreadable};
 /// | `target PROGRAM WORD` | Runs tests where any argument is WORD. |
 /// | `option-values OPTIONS` | Options before a subcommand that take the next word. |
 /// | `keywords WORDS` | Shell words before a command. |
-/// | `shell SORT PROGRAM` | Runs a file, or a text in its arguments. |
+/// | `shell SORT PROGRAM` | Runs a file, or a text in its arguments. An `alias` is refused. |
 /// | `wrapper PROGRAM OPERANDS WORDS` | Runs the command after its options and this many operands, or after `--`. |
 /// | `values PROGRAM OPTIONS` | Options that take the next word. Shells go by their sort. `xargs -I` is left out, since it rewrites the command. |
 /// | `flags PROGRAM OPTIONS` | Options that take none. |
@@ -34,7 +34,7 @@ use shell::{Call, Unreadable};
 /// A `pin` is the SHA-256 of the file's exact bytes. Add the new one before the script
 /// changes, and remove the old one once no published base has it.
 pub const LIST: &str = "\
-rules 3
+rules 4
 command check cargo fmt --check
 command check cargo fmt --all -- --check
 command check cargo fmt --check && rustfmt --edition 2024 --check src/lib.rs
@@ -89,6 +89,8 @@ shell pwsh powershell
 shell eval eval
 shell source source
 shell source .
+shell trap trap
+shell alias alias
 wrapper env 0
 wrapper timeout 1
 wrapper time 0
