@@ -745,3 +745,375 @@ async fn a_closed_run_that_never_ended_is_recovered_and_removed_by_one_retry() {
     assert_eq!(site.sent("evt.tester.not_run"), 1);
     w.shutdown().await;
 }
+
+/// The old tester of a roll with one run past its preparation, and the new one, which has
+/// the work. `cancel` is that of the run.
+struct Ends {
+    site: Site,
+    old: Worker,
+    new: Worker,
+    held: Option<live::Run>,
+    cancel: Cancel,
+    done: tokio::sync::watch::Sender<bool>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum By {
+    Cancel,
+    End,
+    Closure,
+}
+const ALL: [By; 3] = [By::Cancel, By::End, By::Closure];
+
+impl Ends {
+    /// The new tester has the work, and the old one does not watch for an end yet.
+    async fn new() -> Self {
+        let site = Site::new(json!({}));
+        let old = Worker::new(site.lane());
+        let held = Some(site.former(&old.lane).await);
+        let (cancel, (done, ended)) = (Cancel::default(), tokio::sync::watch::channel(false));
+        let job = (cancel.clone(), ended);
+        old.active.lock().unwrap().insert(RUN.into(), job);
+        old.executes(RUN);
+        *old.serving.lock().unwrap() = Some(site.h.clone());
+        let new = Worker::new(site.lane());
+        new.start(site.h.clone()).await.unwrap();
+        new.finish_discovery().await;
+        Self {
+            site,
+            old,
+            new,
+            held,
+            cancel,
+            done,
+        }
+    }
+    async fn handed_over() -> Self {
+        let ends = Self::new().await;
+        ends.old.quiesce();
+        ends.old.hand_over().await;
+        ends
+    }
+    fn h(&self) -> &dyn Hub {
+        self.site.h.as_ref()
+    }
+    async fn run(&self) -> Value {
+        get(self.h(), RUN).await.unwrap().value
+    }
+    fn task(&self) -> Value {
+        json!({"repo":"demo","issue":7})
+    }
+    fn end(&self) -> Message {
+        let mut ov = example(&self.site.p, "override.tester.v2", "end.json");
+        ov["body"]["item"]["id"] = RUN.into();
+        message(&ov)
+    }
+    /// What the kit gets for `override end`.
+    async fn way(&self) -> Option<WayOutcome> {
+        let m = self.end();
+        let ov: Override = serde_json::from_value(m.body.clone()).unwrap();
+        let tester = Tester::new(Contracts::built().unwrap(), self.new.clone());
+        let ctx = Ctx {
+            unit: "tester".into(),
+            hub: self.site.h.clone(),
+        };
+        tester.way_or_later(&ctx, &m, &ov).await
+    }
+    /// The new tester is told to end the run.
+    async fn tell(&self, by: By) {
+        match by {
+            By::Cancel => {
+                let build = self.run().await["build"].clone();
+                let name = format!("doc.lander.cancel.{}", build.as_str().unwrap());
+                let reason = format!("ended: replaced by {}", "a".repeat(40));
+                let lander = self.site.p.connect("lander");
+                let saved = json!({"id":build,"reason":reason});
+                lander.doc_create(&name, saved).await.unwrap();
+                let mut m = example(&self.site.p, "req.tester.cancel.v1", "replaced.json");
+                m["body"] = json!({"id":RUN,"reason":reason});
+                self.new.cancel_work(self.h(), &message(&m)).await.unwrap();
+            }
+            By::End => assert_eq!(self.way().await, None),
+            By::Closure => self.close().await,
+        }
+    }
+    async fn close(&self) {
+        let mut close = example(&self.site.p, "evt.coordinator.decision.v2", "assign.json");
+        close["env"]["about"] = self.task();
+        close["body"]["action"] = "closed".into();
+        self.new.handle(self.h(), &message(&close)).await.unwrap();
+    }
+    async fn asked(&self) -> bool {
+        ends::asked(self.h(), RUN).await.unwrap()
+    }
+    /// The steps end with a pass, whatever they were told.
+    async fn pass(&mut self) {
+        let result = self.summary();
+        let (h, held) = (self.site.h.clone(), self.held.take());
+        self.old.finish_job(h, RUN, Ok(result), held).await;
+        self.old.active.lock().unwrap().remove(RUN);
+        self.done.send_replace(true);
+    }
+    fn summary(&self) -> Summary {
+        let mut pass = example(&self.site.p, "doc.tester.run.v2", "ready-worker.json");
+        pass["id"] = RUN.into();
+        serde_json::from_value(pass).unwrap()
+    }
+    /// A step of the old tester is about to start. Whether it does.
+    async fn launches(&self) -> bool {
+        let run = self.run().await;
+        let permit = self.old.launch_permit(self.h(), &run, &self.cancel);
+        permit.await.is_some()
+    }
+    async fn is_over(&self, by: By) {
+        let run = self.run().await;
+        assert_eq!(run["status"], "not-run", "{by:?}: {run}");
+        assert_eq!(run["not_run_cause"], "ended");
+        assert_eq!(run["published"], true);
+        let why = run["reason"].as_str().unwrap();
+        assert_eq!(why.contains("replaced by"), by == By::Cancel, "{why}");
+        assert!(by == By::Cancel || why == "ended", "{why}");
+        assert!(!self.asked().await, "{by:?}");
+        assert_eq!(self.site.sent("evt.tester.verdict"), 0);
+        assert_eq!(self.site.sent("evt.tester.not_run"), 1);
+    }
+    async fn stop(self) {
+        drop(self.held);
+        self.old.active.lock().unwrap().remove(RUN);
+        self.done.send_replace(true);
+        self.old.shutdown().await;
+        self.new.shutdown().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn each_end_stops_a_run_of_the_old_tester() {
+    for by in ALL {
+        let mut ends = Ends::handed_over().await;
+        ends.tell(by).await;
+        cancelled(&ends.cancel).await;
+        assert_eq!(ends.run().await["status"], "running");
+        ends.pass().await;
+        ends.is_over(by).await;
+        if by == By::End {
+            let Some(WayOutcome::Done(change)) = ends.way().await else {
+                panic!("the end is done");
+            };
+            assert_eq!(change.before.unwrap()["status"], "running");
+            assert_eq!(change.after.unwrap()["status"], "not-run");
+        }
+        ends.stop().await;
+    }
+}
+
+/// The new tester can be told before the old one watches.
+#[tokio::test(start_paused = true)]
+async fn an_end_from_before_the_watch_is_seen() {
+    for by in ALL {
+        let mut ends = Ends::new().await;
+        ends.tell(by).await;
+        assert!(!ends.cancel.is_cancelled());
+        ends.old.quiesce();
+        ends.old.hand_over().await;
+        cancelled(&ends.cancel).await;
+        ends.pass().await;
+        ends.is_over(by).await;
+        ends.stop().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pass_from_before_the_end_stands() {
+    for by in ALL {
+        let mut ends = Ends::handed_over().await;
+        ends.pass().await;
+        match by {
+            By::End => {
+                let Some(WayOutcome::Refused(why)) = ends.way().await else {
+                    panic!("the run has a result");
+                };
+                assert!(why.starts_with("run already has a result"), "{why}");
+            }
+            by => ends.tell(by).await,
+        }
+        assert_eq!(ends.run().await["status"], "pass", "{by:?}");
+        assert!(!ends.asked().await);
+        assert_eq!(ends.site.sent("evt.tester.verdict"), 1);
+        ends.stop().await;
+    }
+}
+
+/// The old tester holds the fence while it saves, so the end waits, and then finds a result.
+#[tokio::test(start_paused = true)]
+async fn an_end_waits_for_a_result_that_is_being_saved() {
+    let mut ends = Ends::handed_over().await;
+    let run = ends.run().await;
+    let (new, h) = (ends.new.clone(), ends.site.h.clone());
+    let save = ends.site.p.hub.gate(&format!("get:doc.tester.end.{RUN}"));
+    let end = async {
+        save.reached().await;
+        let mut ask = std::pin::pin!(new.cancel_beside(h.as_ref(), &run));
+        assert!(futures::poll!(&mut ask).is_pending());
+        save.open();
+        ask.await.unwrap();
+    };
+    tokio::join!(ends.pass(), end);
+    assert_eq!(ends.run().await["status"], "pass");
+    assert!(!ends.asked().await);
+    ends.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_step_starts_after_an_end() {
+    for by in ALL {
+        let ends = Ends::handed_over().await;
+        assert!(ends.launches().await);
+        ends.tell(by).await;
+        // Whatever the watch has done by now: the look at the hub alone says so.
+        let run = ends.run().await;
+        let step = Cancel::default();
+        let permit = ends.old.launch_permit(ends.h(), &run, &step).await;
+        assert!(permit.is_none(), "{by:?}");
+        ends.stop().await;
+    }
+}
+
+/// A step that has its permit counts as started. The closure comes after it.
+#[tokio::test(start_paused = true)]
+async fn a_closure_waits_for_a_step_that_is_starting() {
+    let ends = Ends::handed_over().await;
+    let run = ends.run().await;
+    let permit = ends.old.launch_permit(ends.h(), &run, &ends.cancel).await;
+    assert!(permit.is_some());
+    {
+        let mut close = std::pin::pin!(ends.close());
+        assert!(futures::poll!(&mut close).is_pending());
+        let t = ends.task();
+        assert!(!closing::is_closed(ends.h(), &t).await.unwrap());
+        drop(permit);
+        close.await;
+        assert!(closing::is_closed(ends.h(), &t).await.unwrap());
+    }
+    cancelled(&ends.cancel).await;
+    ends.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_closed_run_stays_over_when_its_task_is_open_again() {
+    let mut ends = Ends::handed_over().await;
+    ends.close().await;
+    // As if the end itself were lost: the mark of the closure is enough.
+    ends::clear(ends.h(), RUN).await.unwrap();
+    let t = ends.task();
+    closing::open_again(ends.h(), &t, 1 << 40).await.unwrap();
+    assert!(!closing::is_closed(ends.h(), &t).await.unwrap());
+    let run = ends.run().await;
+    let step = Cancel::default();
+    let permit = ends.old.launch_permit(ends.h(), &run, &step).await;
+    assert!(permit.is_none());
+    ends.pass().await;
+    ends.is_over(By::Closure).await;
+    ends.stop().await;
+}
+
+/// The mark comes first, so a closure that fails after it is given again, and ends the run.
+#[tokio::test(start_paused = true)]
+async fn a_closure_that_was_cut_short_still_ends_the_run() {
+    let ends = Ends::handed_over().await;
+    let t = ends.task();
+    ends.site.p.hub.cut(&closing::closed(&t), 0);
+    let mut close = example(&ends.site.p, "evt.coordinator.decision.v2", "assign.json");
+    close["env"]["about"] = t.clone();
+    close["body"]["action"] = "closed".into();
+    let close = message(&close);
+    ends.new.handle(ends.h(), &close).await.unwrap_err();
+    assert_eq!(ends.run().await["closed"], true);
+    assert!(!closing::is_closed(ends.h(), &t).await.unwrap());
+    ends.new.handle(ends.h(), &close).await.unwrap();
+    assert!(closing::is_closed(ends.h(), &t).await.unwrap());
+    cancelled(&ends.cancel).await;
+    ends.stop().await;
+}
+
+/// The old tester had saved a pass on its disk and died before it was on the hub.
+#[tokio::test(start_paused = true)]
+async fn an_end_holds_after_the_death_of_the_old_tester() {
+    for by in ALL {
+        let mut ends = Ends::new().await;
+        let dir = ends.old.lane.attempt_dir(&ends.run().await);
+        let dir = dir.unwrap().unwrap();
+        let mut saved = ends.summary();
+        saved.recipe_rev = ends.run().await["recipe_rev"].as_u64();
+        crate::store::write_final(&dir, &saved).unwrap();
+        ends.tell(by).await;
+        let mut rows = ends.site.watch(&key(RUN)).await;
+        drop(ends.held.take());
+        until(&mut rows, |r| r["published"] == true).await;
+        ends.is_over(by).await;
+        ends.stop().await;
+    }
+}
+
+/// The old tester gave the run back to the queue and was asked to end it meanwhile.
+#[tokio::test(start_paused = true)]
+async fn a_queued_run_with_an_end_does_not_start() {
+    let mut ends = Ends::new().await;
+    ends.tell(By::End).await;
+    let back = |r: &mut Value| {
+        r["status"] = "queued".into();
+        Ok(true)
+    };
+    amend(ends.h(), RUN, back).await.unwrap();
+    let mut rows = ends.site.watch(&key(RUN)).await;
+    drop(ends.held.take());
+    until(&mut rows, |r| r["published"] == true).await;
+    ends.is_over(By::End).await;
+    ends.stop().await;
+}
+
+/// A run outside a task has a fence of its own.
+#[tokio::test(start_paused = true)]
+async fn the_fence_is_one_for_each_task_and_leaves_no_file() {
+    let site = Site::new(json!({}));
+    let (old, new) = (Worker::new(site.lane()), Worker::new(site.lane()));
+    let of = |issue: u64| json!({"id":RUN,"repo":"demo","about":{"issue":issue}});
+    let held = old.fence_run(&of(7)).await.unwrap();
+    let alone = json!({"id":RUN,"repo":"demo","about":{}});
+    drop(new.fence_run(&of(8)).await.unwrap());
+    drop(new.fence_run(&alone).await.unwrap());
+    let second = of(7);
+    let mut second = std::pin::pin!(new.fence_run(&second));
+    assert!(futures::poll!(&mut second).is_pending());
+    drop(held);
+    drop(second.await.unwrap());
+    let dir = old.lane.live.dir();
+    assert_eq!(std::fs::read_dir(dir).unwrap().count(), 0);
+
+    // What a kill leaves goes at the next start, but not a file that is in use.
+    let held = old.fence_run(&of(7)).await.unwrap();
+    std::fs::write(dir.join(".task-00"), b"").unwrap();
+    ends::sweep(dir).unwrap();
+    assert_eq!(std::fs::read_dir(dir).unwrap().count(), 1);
+    drop(held);
+}
+
+/// The permit is asked for at the launch itself, and a run that is over stops as a whole.
+#[tokio::test(start_paused = true)]
+async fn a_launch_asks_whether_the_run_goes_on() {
+    let ends = Ends::handed_over().await;
+    let run = Cancel::default();
+    let row = ends.run().await;
+    ends.old.guard_launches(&ends.site.h, &row, &run);
+    let launch = || {
+        let step = Cancel::default().for_worker(&run);
+        tokio::task::spawn_blocking(move || {
+            let started = step.launch(|| Ok::<_, ()>(((), || {}))).unwrap();
+            started.is_some()
+        })
+    };
+    assert!(launch().await.unwrap());
+    ends.new.close_beside(ends.h(), RUN).await.unwrap();
+    assert!(!launch().await.unwrap());
+    assert!(run.is_cancelled());
+    ends.stop().await;
+}

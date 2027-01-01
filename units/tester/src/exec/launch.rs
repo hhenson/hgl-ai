@@ -894,7 +894,9 @@ impl Launch {
             if let Some(before) = self.before_permit.take() {
                 before(child);
             }
-            if cancel.is_cancelled() {
+            // It can wait for the hub, so here, before the time limit of cap runs. The launch
+            // inside cap asks again.
+            if cancel.permitted().is_none() {
                 return Ok(None);
             }
             // A concurrent fork can briefly hold a dead gate's read end.

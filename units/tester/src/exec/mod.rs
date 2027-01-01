@@ -31,9 +31,14 @@ use crate::build::Platform;
 #[derive(Clone, Default)]
 pub struct Cancel(Arc<Mutex<CancelState>>, Option<Arc<Mutex<CancelState>>>);
 
+/// Asked before each launch. What it gives is held until the child can be stopped. `None`: the
+/// run is over, or this step was stopped.
+type Permit = dyn Fn(&Cancel) -> Option<Box<dyn Send>> + Send + Sync;
+
 #[derive(Default)]
 struct CancelState {
     cancelled: bool,
+    permit: Option<Arc<Permit>>,
     next: u64,
     hooks: Vec<(u64, Box<dyn Fn() + Send>)>,
 }
@@ -94,12 +99,38 @@ impl Cancel {
         }
     }
 
+    pub(crate) fn set_permit(
+        &self,
+        permit: impl Fn(&Cancel) -> Option<Box<dyn Send>> + Send + Sync + 'static,
+    ) {
+        let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        s.permit = Some(Arc::new(permit));
+    }
+
+    /// Wait for the permit of the run. `None`: nothing may start. Where the run is over, this
+    /// stops its other steps too. Call it with no lock of a `Cancel` held, as it can take long.
+    pub(crate) fn permitted(&self) -> Option<Box<dyn Send>> {
+        let run = self.1.as_ref().unwrap_or(&self.0);
+        let permit = run.lock().unwrap_or_else(|e| e.into_inner()).permit.clone();
+        let held: Option<Box<dyn Send>> = match permit {
+            None => Some(Box::new(())),
+            Some(permit) => permit(self),
+        };
+        if held.is_none() && !self.is_cancelled() {
+            Cancel(run.clone(), None).cancel();
+        }
+        held.filter(|_| !self.is_cancelled())
+    }
+
     /// Serialize the final spawn and stop-hook registration with cancellation.
     /// Do setup before this call and wait for the child only after it returns.
     pub(crate) fn launch<T, E, F: Fn() + Send + 'static>(
         &self,
         start: impl FnOnce() -> Result<(T, F), E>,
     ) -> Result<Option<(T, Hook)>, E> {
+        let Some(_permit) = self.permitted() else {
+            return Ok(None);
+        };
         // Always take the build lock first. Both decisions stay fenced until
         // the child is registered, even before the forwarding hook fires.
         let build = self

@@ -464,6 +464,16 @@ impl Unit for Tester {
         ctx.hub.answer(m, reply.body(&m.env.id)).await
     }
 
+    async fn way_or_later(&self, ctx: &Ctx, m: &Message, ov: &Override) -> Option<WayOutcome> {
+        if ov.way == "end" && self.check(m).is_ok() {
+            match self.jobs.end_waits(ctx.hub.as_ref(), m).await {
+                Ok(false) => {}
+                Ok(true) => return None,
+                Err(e) => return Some(WayOutcome::Refused(self.jobs.told(m, &e))),
+            }
+        }
+        Some(self.way(ctx, m, ov).await)
+    }
     async fn way(&self, ctx: &Ctx, m: &Message, ov: &Override) -> WayOutcome {
         if let Err(e) = self.check(m) {
             return WayOutcome::Refused(self.jobs.told(m, &e));
@@ -525,6 +535,7 @@ mod beside;
 mod beside_tests;
 mod cancel;
 mod closing;
+mod ends;
 mod gone;
 mod hosts;
 #[cfg(test)]
@@ -822,6 +833,7 @@ fn not_run(r: &mut Value, reason: &str, cause: Option<&str>) {
 }
 /// Send what is still to be said of a run that has ended.
 async fn announce(worker: &Worker, h: &dyn Hub, mut r: Value) -> Result<()> {
+    ends::clear(h, field(&r, "id")?).await?;
     if r["starting"] == true && r["sent_start"] != true {
         publish::started(h, &r).await?;
         publish::mark(h, field(&r, "id")?, "sent_start").await?;
@@ -879,6 +891,9 @@ impl Worker {
         // The work is held, so no earlier tester takes one more.
         let (beside, local) = tokio::task::spawn_blocking(move || {
             let _held = held;
+            if let Err(e) = ends::sweep(lane.live.dir()) {
+                tracing::warn!(%e, "lock files of tasks are left for the next start");
+            }
             // This also removes the files that nobody holds: what a stop left, also of a
             // run whose directory is gone.
             let beside = lane.live.others().context("runs of an earlier tester")?;
@@ -1578,6 +1593,8 @@ impl Worker {
         if let Some(reason) = cancel::reason(h.as_ref(), &d.value).await? {
             bail!(reason);
         }
+        // The tester that had it was asked to end it, and let it go before it did.
+        ensure!(!ends::asked(h.as_ref(), id).await?, "ended");
         // A peer closed it. The task can be open again, and this run stays over.
         ensure!(d.value["closed"] != true, "ended");
         in_force::check_gate(h.as_ref(), &d.value).await?;
@@ -2137,6 +2154,9 @@ impl Worker {
             _ => None,
         };
         let replaced = replaced.map(anyhow::Error::msg);
+        // Up to the write: what another tester of this host decides comes before or after it.
+        let _fence = self.fence_run(&r).await?;
+        let asked = ends::asked(h, id).await?;
         // Order a pending outcome against the coordinator's tombstone.
         // A restarted or retrying run may no longer have a cancellation hook.
         let (_guard, was_closed) = if let Some(t) = task(&r) {
@@ -2148,6 +2168,7 @@ impl Worker {
         let stop = cancel::reason(h, &r).await?;
         let cancelled = r["closed"] == true
             || stop.is_some()
+            || asked
             || was_closed
             || self
                 .active
@@ -2276,6 +2297,9 @@ impl Worker {
         let diagnostic = r["status"] != "pass";
         if r["published"] != true {
             announce(self, h, r).await?;
+        } else {
+            // One from before hgl-ai#7289 leaves it.
+            ends::clear(h, id).await?;
         }
         if prune {
             // A job can publish from inside its own active registration.
@@ -2454,7 +2478,14 @@ impl Worker {
     }
 
     async fn end(&self, h: &dyn Hub, id: &str) -> Result<Doc> {
-        self.check_not_beside(id)?;
+        if self.is_beside(id) {
+            let d = get(h, id).await?;
+            ensure!(self.owns(&d.value), "only the owner can end a run");
+            if pending(&d.value) {
+                self.check_not_beside(id)?;
+            }
+            return Ok(d);
+        }
         // A late dispatch (including a restored fetch) cannot pass the
         // start check between this lookup and the terminal write.
         let _ending = self.ending.get(id.into()).acquire_owned().await?;
@@ -2689,6 +2720,7 @@ impl Worker {
             }
             "evt.coordinator.decision" if closing::gives_work(m) => {
                 if let Some(t) = closing::decided(m) {
+                    let _fence = self.fence(&t).await?;
                     closing::open_again(h, &t, m.place.seq).await?;
                 }
             }
@@ -2697,6 +2729,7 @@ impl Worker {
                     && matches!(b["action"].as_str(), Some("landed" | "closed")) =>
             {
                 let t = closing::decided(m).context("no task")?;
+                let fence = self.fence(&t).await?;
                 let Some(mut lock) = self.intake_for_close(h, &t, m.place.seq).await? else {
                     return Ok(());
                 };
@@ -2717,25 +2750,28 @@ impl Worker {
                         .filter_map(|id| active.get(id).map(|(c, _)| c.begin_cancel()))
                         .collect()
                 };
-                let tombstone = self.close_task(h, &t, m.place.seq).await;
+                // One that an earlier tester still has is marked first, so that no result is
+                // saved and no step starts there after the closure. That tester then ends it.
+                // The rest follows once it is let go (`settle_former`), which reads the
+                // tombstone after it leaves this set.
+                let (beside, ids): (Vec<_>, Vec<_>) =
+                    ids.into_iter().partition(|id| self.is_beside(id));
+                let close = async {
+                    for id in &beside {
+                        self.close_beside(h, id).await?;
+                    }
+                    self.close_task(h, &t, m.place.seq).await
+                };
+                let tombstone = close.await;
                 if tombstone.is_ok() {
                     lock.creating.remove(&name);
                 }
                 drop(lock);
+                drop(fence);
                 for hook in hooks {
                     hook();
                 }
                 tombstone?;
-                // One that an earlier tester still runs ends as closed there: the mark makes
-                // a result that it writes now look again. The rest follows once it is let go
-                // (`settle_former`), which reads the tombstone after it leaves this set.
-                let (beside, ids): (Vec<_>, Vec<_>) =
-                    ids.into_iter().partition(|id| self.is_beside(id));
-                for id in &beside {
-                    if self.owns(&get(h, id).await?.value) {
-                        publish::mark(h, id, "closed").await?;
-                    }
-                }
                 let mut owned = Vec::new();
                 for id in &ids {
                     self.stop_local(id).await;
