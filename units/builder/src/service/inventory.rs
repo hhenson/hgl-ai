@@ -2,7 +2,7 @@
 //! routing only reads these documents and the local installation.
 use super::*;
 use crate::{
-    lane::named::Named,
+    lane::named::{Named, Site},
     placement::{BuilderRecord, sdk},
 };
 use std::fs;
@@ -143,8 +143,8 @@ impl View {
 
 impl Worker {
     /// None for any other request. The added steps need their SDKs and tools too, and a
-    /// request that cannot run is refused before a builder takes it. Without a copy of the
-    /// commit here the checkout decides both.
+    /// request that cannot run is refused before a builder takes it. Where the tests cannot
+    /// be read here, the checkout decides both, and the plan is provisional.
     pub(super) async fn named_views(
         &self,
         b: &Value,
@@ -159,9 +159,6 @@ impl Worker {
         let (repo, unit, head) = (field(b, "repo")?, field(b, "unit")?, field(b, "head")?);
         crate::check_head(head)?;
         let source = self.lane.cfg.placement_sources.get(repo).cloned();
-        if source.is_none() && !named.has_steps() {
-            return Ok(Vec::new());
-        }
         let mut views: Vec<View> = Vec::new();
         for row in rows {
             if !views.iter().any(|v| v.is_of(row)) {
@@ -193,8 +190,20 @@ impl Worker {
                 let Ok((recipe, plan)) = &mut view.chosen else {
                     continue;
                 };
-                let of = (view.platform, view.arch.as_deref());
-                let chosen = named.select(recipe, &mut plan.steps, tests.as_ref(), of, &tracked);
+                plan.provisional = named.has_tests() && tests.is_none();
+                let decisions = recipe.left_out.clone();
+                let (platform, arch) = (view.platform, view.arch.as_deref());
+                let site = Site {
+                    platform,
+                    arch,
+                    tracked: &tracked,
+                    // One that is not known to be approved stays a step of the build.
+                    omitted: &|step| {
+                        !plan.pending_omissions
+                            && crate::lane::omitted(&decisions, step, platform, arch)
+                    },
+                };
+                let chosen = named.select(recipe, &mut plan.steps, tests.as_ref(), &site);
                 if let Err(why) = chosen {
                     view.chosen = Err(why.to_string());
                 }

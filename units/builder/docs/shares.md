@@ -48,15 +48,23 @@ The unit's default build steps then run, such as format, lint, compile and pack,
 For `kit` and `contracts` they come from the builder's reviewed plan.
 
 A bridge request with the trigger `manual` names its `steps` as an author does, and one with `test.steps` names tests (#7846).
-Such a build also runs the steps that its tests need, whatever their `on`, if that has `main` or `pull-request` or is absent:
+Such a build also runs the steps that its tests need, whatever their `on`, if that has `main` or is absent:
 
-- the step that a named test's `run`, `env` or `cwd` reads `artifacts/STEP/FILE` from, by that step's `artifacts`;
-- for a program of the pack, such as `tests/unit`, the Cargo step that is left out, where no Cargo step that can make a program runs anyway. If one runs, the program is taken to come from it;
-- each step that one of these, or a named build step, `needs`.
+- the step that a named test reads `artifacts/STEP/FILE` from, by that step's `artifacts`. The test's `cwd`, its `run` in order with each `cd` and `tar -xf`, and the `env` of the file and the step tell what it reads;
+- the step that makes a program of the pack, such as `tests/unit`: the one with `--test unit`, or else the only Cargo step that can make a program. A program below a directory that `tar -xf` has filled, in this test or an earlier named one, comes from that archive. The tester runs the named tests alone, so name a test that unpacks for another one too;
+- each step that one of these, or a named build step, `needs`, also where the step itself runs anyway.
 
-It is refused before a step runs if a named or needed step has none of these triggers, or if no step is known to make a file that `run` names.
-The reason names the file and the step. Where several steps could make a program, name one in `steps` too.
-Placement asks for the SDKs and tools of the added steps where `placement_sources` has the commit. Otherwise the checkout finds the steps.
+It is refused before a step runs, and the reason names the test, the file and the step, where:
+
+- a step that `manual` names, or that has to be added, does not run on main. One that the change runs anyway can serve a test;
+- no step is known to make a file or a program, or its `artifacts` do not surely name it;
+- several steps could make a program and not all of them run. Name one in `steps` too;
+- the step is left out by a decision, or a named one is for another platform.
+
+A `needs` entry of another platform is none here, as in any build.
+A variable that names no build step's directory is not checked, and neither is an argument that the test's own `artifacts` name.
+Placement asks for the SDKs and tools of the added steps where `placement_sources` has the commit.
+Otherwise it prefers a builder with the SDKs of all steps of main, and the checkout finds the steps.
 `steps` without `manual` keep to their `on`. The operator's `manual` runs exactly the steps it names.
 The build is no Ready and answers none: its purpose and the added steps are part of its key.
 

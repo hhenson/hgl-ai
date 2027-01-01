@@ -23,6 +23,9 @@ pub struct Plan {
     /// An implicit iteration without a base: the lane skips its strict
     /// base markers, so their needs are no requirement (hgl-ai#2913).
     pub unbased: bool,
+    /// The checkout may add steps that the trigger leaves out (hgl-ai#7846): none of them
+    /// is known, so a plan without a step is no reason to refuse a builder.
+    pub provisional: bool,
 }
 
 impl Plan {
@@ -136,6 +139,10 @@ pub fn sdk_needs(recipe: &Recipe, platform: Platform, job: &Plan) -> SdkNeeds {
         maybe.extend(hard.iter().cloned());
         hard.retain(|k| both.contains(k));
     }
+    if job.provisional {
+        let main = crate::client::selection::Trigger::Full;
+        maybe.extend(keys(&main, StepSelection::Matched));
+    }
     let soft = maybe.difference(&hard).cloned().collect();
     SdkNeeds { hard, soft }
 }
@@ -156,8 +163,9 @@ pub(crate) fn runnable(recipe: &Recipe, job: &Plan, b: &BuilderRecord) -> bool {
     if job.steps.is_some() && steps.iter().any(|s| !s.on_arch(b.arch.as_deref())) {
         return false;
     }
-    // The lane requires an applicable unit step before adding checks.
-    if !job.generated_checks.is_empty()
+    // The lane requires an applicable unit step before adding checks or other steps.
+    let mut any = !job.generated_checks.is_empty() || job.provisional;
+    if any
         && !recipe
             .steps
             .iter()
@@ -165,7 +173,6 @@ pub(crate) fn runnable(recipe: &Recipe, job: &Plan, b: &BuilderRecord) -> bool {
     {
         return false;
     }
-    let mut any = !job.generated_checks.is_empty();
     let steps = steps
         .into_iter()
         .filter(|s| s.on_arch(b.arch.as_deref()))
@@ -195,7 +202,7 @@ pub(crate) fn runnable(recipe: &Recipe, job: &Plan, b: &BuilderRecord) -> bool {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum Coverage {
+pub(crate) enum Coverage {
     All,
     Hard,
     Unknown,
@@ -218,7 +225,7 @@ pub(super) fn classify(
     }
 }
 
-fn coverage(recipe: &Recipe, job: &Plan, b: &BuilderRecord) -> Option<Coverage> {
+pub(crate) fn coverage(recipe: &Recipe, job: &Plan, b: &BuilderRecord) -> Option<Coverage> {
     if !runnable(recipe, job, b) {
         return None;
     }
@@ -255,6 +262,17 @@ pub(crate) fn ranked<'a>(
     job: &Plan,
     change: Option<&ChangeSlot>,
 ) -> Option<&'a BuilderRecord> {
+    let covers =
+        |b: &BuilderRecord| recipe.map_or(Some(Coverage::Unknown), |r| coverage(r, job, b));
+    ranked_by(builders, covers, change)
+}
+
+/// [`ranked`], where the builders do not all run the same plan.
+pub(crate) fn ranked_by<'a>(
+    builders: &'a [BuilderRecord],
+    covers: impl Fn(&BuilderRecord) -> Option<Coverage>,
+    change: Option<&ChangeSlot>,
+) -> Option<&'a BuilderRecord> {
     builders
         .iter()
         .filter(|b| {
@@ -262,11 +280,7 @@ pub(crate) fn ranked<'a>(
                 && b.reachable
                 && (b.state == "active" || b.state == "draining" && b.image_digest.is_none())
         })
-        .filter_map(|b| {
-            recipe
-                .map_or(Some(Coverage::Unknown), |r| coverage(r, job, b))
-                .map(|sdk| (b, sdk))
-        })
+        .filter_map(|b| covers(b).map(|sdk| (b, sdk)))
         .min_by_key(|(b, sdk)| {
             (
                 b.state == "draining",

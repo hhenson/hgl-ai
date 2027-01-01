@@ -2487,7 +2487,8 @@ async fn a_named_test_or_step_runs_what_main_alone_runs_and_a_ready_does_not() {
         "[[step]]\nname='lint'\nrun='true'\n\
          [[step]]\nname='programs'\nrun='true'\non=['main']\nartifacts=['$HGL_AI_BUILD_DIR/t.tar']\n\
          [[step]]\nname='slow'\nrun='true'\non=['main']\nneeds=['step:programs']\n\
-         [[step]]\nname='night'\nrun='true'\non=['nightly']\n",
+         [[step]]\nname='night'\nrun='true'\non=['nightly']\n\
+         [[step]]\nname='mac'\nrun='true'\nplatforms=['macos']\n",
     )
     .await;
     let lane = &site.worker.lane;
@@ -2546,6 +2547,10 @@ async fn a_named_test_or_step_runs_what_main_alone_runs_and_a_ready_does_not() {
         (
             json!({"steps":["night"],"worktree_trigger":"manual"}),
             "step night does not run on main",
+        ),
+        (
+            json!({"steps":["mac"],"worktree_trigger":"manual"}),
+            "step mac does not run on linux",
         ),
     ] {
         let error = prepare(SECOND, more).err().unwrap();

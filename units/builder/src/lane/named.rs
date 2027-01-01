@@ -1,14 +1,18 @@
 //! The build steps that the `iterate` build of a role names, and those that make what its
-//! named tests read (hgl-ai#7846). Both run whatever their `on` where that has `main`. A
-//! Ready, a gate and the operator's own steps are never chosen here.
+//! named tests read (hgl-ai#7846). Both run although the trigger leaves them out, where
+//! main runs them. A Ready, a gate and the operator's own steps are never chosen here.
 use crate::{
     build::{Platform, Trigger},
     client::selection::Purpose,
-    recipe::{CompileKind, Need, ParserKind, Recipe, RecipeError, Step, StepTrigger, wildcard},
+    recipe::{
+        CompileKind, Need, ParserKind, Recipe, RecipeError, Step, StepTrigger, expand_vars,
+        wildcard,
+    },
     request,
 };
+use hgl_ai_kit::command_path::resolve;
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// What a request names.
 #[derive(Debug, Clone)]
@@ -20,30 +24,65 @@ pub(crate) struct Named {
     trigger: Trigger,
 }
 
-/// What a test step reads.
+/// Where the build runs, and what the commit and the recipe say of it there.
+pub(crate) struct Site<'a> {
+    pub platform: Platform,
+    pub arch: Option<&'a str>,
+    /// Whether a path of the unit is a file of the commit.
+    pub tracked: &'a dyn Fn(&str) -> bool,
+    /// Whether an approved decision leaves the step out.
+    pub omitted: &'a dyn Fn(&Step) -> bool,
+}
+
+/// How a test step names a path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum By {
+    /// The directory it starts in, or an operand of `cd` or `tar`: without it nothing runs.
+    Command,
+    /// An argument. It can be an output that the step declares.
+    Argument,
+    /// A variable, maybe of all steps and of no use to this one.
+    Variable,
+}
+
+/// What a test step reads, from the root of the unpacked tests.
 #[derive(Debug, PartialEq, Eq)]
 enum Read {
-    /// `artifacts/STEP/FILE`. The file is empty where the directory itself is named.
-    /// `run`: the command names it, so the step cannot run without it.
-    File {
-        step: String,
-        file: String,
-        run: bool,
-    },
-    /// A program of the pack, such as `tests/unit`.
-    Program(String),
+    /// `artifacts/STEP/FILE`.
+    Artifact(String, By),
+    /// A program, such as `tests/unit`. `made`: a command before it can have made it.
+    Program { path: String, made: bool },
+}
+
+/// A step that has to run, and what for.
+struct Due<'a> {
+    step: &'a Step,
+    /// The step that needs it. `None`: it was named, or makes `goal` itself.
+    by: Option<&'a str>,
+    /// The file or program, and the test step that reads it.
+    goal: Option<String>,
+}
+
+impl Due<'_> {
+    fn told(&self) -> String {
+        let name = &self.step.name;
+        match (self.by, &self.goal) {
+            (None, None) => format!("step {name}"),
+            (None, Some(goal)) => format!("step {name}, which makes {goal},"),
+            (Some(by), None) => format!("step {name}, which step {by} needs,"),
+            (Some(by), Some(goal)) => {
+                format!("step {name}, which step {by} needs to make {goal},")
+            }
+        }
+    }
 }
 
 fn invalid<T>(why: String) -> Result<T, RecipeError> {
     Err(RecipeError::Invalid(why))
 }
 
-/// Runs for a change, or for main.
-fn allowed(step: &Step) -> bool {
-    step.on.as_ref().is_none_or(|on| {
-        on.iter()
-            .any(|t| matches!(t, StepTrigger::Main | StepTrigger::PullRequest))
-    })
+fn on_main(step: &Step) -> bool {
+    (step.on.as_ref()).is_none_or(|on| on.contains(&StepTrigger::Main))
 }
 
 fn triggers(step: &Step) -> String {
@@ -52,81 +91,183 @@ fn triggers(step: &Step) -> String {
     names.collect::<Vec<_>>().join(", ")
 }
 
-/// The paths below `artifacts/` that `text` names, without that directory.
-fn artifacts(text: &str) -> impl Iterator<Item = &str> {
-    const DIR: &str = "artifacts/";
-    text.match_indices(DIR).filter_map(|(at, _)| {
-        let before = &text[..at];
-        // `../artifacts/a` is one, `my-artifacts/a` and `out/artifacts/a` are not.
-        let inside = |c: char| c.is_ascii_alphanumeric() || "_-.".contains(c);
-        let starts = match before.strip_suffix('/') {
-            Some(parent) => parent.ends_with('.'),
-            None => !before.ends_with(inside),
-        };
-        let rest = &text[at + DIR.len()..];
-        let end = rest.find(|c: char| c.is_whitespace() || "'\"`:;,|&()<>".contains(c));
-        let path = rest[..end.unwrap_or(rest.len())].trim_end_matches('/');
-        (starts && !path.is_empty()).then_some(path)
-    })
+fn artifact(path: &str) -> bool {
+    path.starts_with("artifacts/")
 }
 
-fn reads(test: &Step, platform: Platform) -> Vec<Read> {
-    let run = test.run_for(platform).unwrap_or_default();
-    let others = test.env.values().map(String::as_str).chain([&*test.cwd]);
-    let texts = [(run, true)]
-        .into_iter()
-        .chain(others.map(|text| (text, false)));
-    let mut found = Vec::new();
-    for (text, run) in texts {
-        for path in artifacts(text) {
-            let (step, file) = path.split_once('/').unwrap_or((path, ""));
-            // `@resource` is the tester's to fetch, and `STEP@first` is a former attempt.
-            if !step.contains('@') {
-                found.push(Read::File {
-                    step: step.into(),
-                    file: file.into(),
-                    run,
-                });
-            }
-        }
+/// The paths below `artifacts/` that a word names: itself, a part of a list, or the value
+/// of an option.
+fn artifacts(cwd: &str, word: &str) -> Vec<String> {
+    let path = |text: &str| {
+        let text = text.trim_start_matches('@');
+        let plain = !text.starts_with('/') && !text.contains('$');
+        plain.then(|| resolve(cwd, text)).filter(|p| artifact(p))
+    };
+    word.split([':', ',', ';'])
+        .filter_map(|part| path(part).or_else(|| path(part.split_once('=')?.1)))
+        .collect()
+}
+
+/// The variables of a step as the drivers set them, without those of the host.
+fn variables(recipe: &BTreeMap<String, String>, step: &Step) -> Vec<(String, String)> {
+    let mut env: Vec<(String, String)> = Vec::new();
+    for (name, value) in recipe.iter().chain(&step.env) {
+        let value = expand_vars(value, &env);
+        env.retain(|(known, _)| known != name);
+        env.push((name.clone(), value));
     }
-    // After `tar` or `cd` a program is one of the archive or of that directory.
-    let parts: Vec<Vec<&str>> = run
-        .split("&&")
-        .map(|part| part.split_whitespace().collect())
-        .collect();
-    if !parts
-        .iter()
-        .any(|part| matches!(part.first(), Some(&("tar" | "cd"))))
-    {
-        let programs = parts.iter().filter_map(|part| part.first());
-        let programs = programs.map(|p| p.trim_matches(['\'', '"']).trim_start_matches("./"));
-        let packed = programs.filter(|p| p.starts_with("tests/") || p.starts_with("bin/"));
-        found.extend(packed.map(|p| Read::Program(p.into())));
+    env
+}
+
+/// `unpacked`: the directories that an archive has filled, also for the tests after this one.
+/// `ran`: whether a test that this one needs has run.
+fn reads(
+    test: &Step,
+    env: &[(String, String)],
+    platform: Platform,
+    unpacked: &mut Vec<String>,
+    mut ran: bool,
+) -> Vec<Read> {
+    let mut found = Vec::new();
+    let mut cwd = resolve("", &test.cwd);
+    if artifact(&cwd) {
+        found.push(Read::Artifact(cwd.clone(), By::Command));
+    }
+    for (_, value) in env {
+        // A value can be a list with spaces. One that names a single path is that path,
+        // which can have a space in it.
+        let words = shlex::split(value).unwrap_or_default();
+        let mut paths: Vec<_> = words.iter().flat_map(|word| artifacts("", word)).collect();
+        if paths.len() == 1 {
+            paths = artifacts("", value);
+        }
+        found.extend(paths.into_iter().map(|p| Read::Artifact(p, By::Variable)));
+    }
+    let run = test.run_for(platform).unwrap_or_default();
+    let run = match platform {
+        Platform::Windows => run.replace('\\', "/"),
+        _ => run.to_owned(),
+    };
+    // The tester refuses what it cannot read, here and below, and says which forms it takes.
+    let words = shlex::split(&run).unwrap_or_default();
+    for args in words.split(|word| word == "&&") {
+        // PowerShell's call of a program.
+        let args = match args {
+            [call, rest @ ..] if call == "&" => rest,
+            _ => args,
+        };
+        match args {
+            [cd, dir] if cd == "cd" => {
+                cwd = resolve(&cwd, dir);
+                if artifact(&cwd) {
+                    found.push(Read::Artifact(cwd.clone(), By::Command));
+                }
+            }
+            [tar, flags, path] if tar == "tar" && flags == "-xf" => {
+                let path = resolve(&cwd, path);
+                if artifact(&path) {
+                    found.push(Read::Artifact(path, By::Command));
+                    unpacked.push(cwd.clone());
+                }
+            }
+            [program, rest @ ..] => {
+                let parent = program.split('/').any(|part| part == "..");
+                if program.contains('/') && !program.starts_with('/') && !parent {
+                    let path = resolve(&cwd, program);
+                    let below = |dir: &String| {
+                        dir.is_empty()
+                            || path
+                                .strip_prefix(dir.as_str())
+                                .is_some_and(|rest| rest.starts_with('/'))
+                    };
+                    if artifact(&path) {
+                        found.push(Read::Artifact(path, By::Command));
+                    } else if !unpacked.iter().any(below) {
+                        // Only the archive's own maker knows what is in it.
+                        found.push(Read::Program { path, made: ran });
+                    }
+                }
+                for path in rest.iter().flat_map(|word| artifacts(&cwd, word)) {
+                    found.push(Read::Artifact(path, By::Argument));
+                }
+                ran = true;
+            }
+            [] => {}
+        }
     }
     found
 }
 
-/// Whether `artifacts` of `step` can name `file`. A variable in the name is not known here.
-fn makes(step: &Step, file: &str) -> bool {
-    file.is_empty()
-        || step.artifacts.iter().any(|path| {
-            let name = path.rsplit(['/', '\\']).next().unwrap_or_default();
-            name.contains('$') || wildcard(name, file)
-        })
+/// The declared artifacts of `step`, with the variables that the recipe sets.
+fn declared(recipe: &BTreeMap<String, String>, step: &Step) -> Vec<String> {
+    let env = variables(recipe, step);
+    let paths = step.artifacts.iter();
+    paths
+        .map(|path| expand_vars(path, &env).replace('\\', "/"))
+        .collect()
 }
 
-/// Whether the programs of `step` can be in the pack.
+fn last(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or_default()
+}
+
+/// Whether one of `artifacts` is surely `file`, which has its bare name. None: whether there
+/// is one at all, as there is a directory then.
+fn names_file(artifacts: &[String], file: Option<&str>) -> bool {
+    let Some(file) = file else {
+        return !artifacts.is_empty();
+    };
+    let known = artifacts.iter().map(|path| last(path));
+    !file.contains('/')
+        && known
+            .into_iter()
+            .any(|n| !n.contains('$') && wildcard(n, file))
+}
+
+/// Whether the programs of `step` can be in the pack: those that Cargo reports.
 fn packs(step: &Step, platform: Platform) -> bool {
-    step.name == "pack"
-        || step.parser == ParserKind::Cargo
-            && super::compile::compile_kind(step, platform) != Some(CompileKind::Check)
+    let run = step.run_for(platform).unwrap_or_default();
+    let mut words = run.split_ascii_whitespace();
+    let one = !run.trim().contains(['\n', ';', '&', '|']) && words.next() == Some("cargo");
+    let no_program = ["check", "clippy", "deny", "doc", "fmt"];
+    step.parser == ParserKind::Cargo
+        && super::compile::compile_kind(step, platform) != Some(CompileKind::Check)
+        && !(one
+            && words
+                .next()
+                .is_some_and(|action| no_program.contains(&action)))
+}
+
+/// Whether `step` says itself that it makes `program`: as a Cargo target, or as a file of
+/// the recipe's own pack.
+fn says(recipe: &Recipe, step: &Step, program: &str, platform: Platform) -> bool {
+    if step.name == "pack" {
+        let paths = declared(&recipe.env, step);
+        let inside = |path: &String| {
+            path.strip_suffix(program)
+                .is_some_and(|dir| dir.is_empty() || dir.ends_with('/'))
+        };
+        if paths.iter().any(inside) || names_file(&paths, Some(program)) {
+            return true;
+        }
+    }
+    let Some(target) = program.strip_prefix("tests/") else {
+        return false;
+    };
+    let target = target.strip_suffix(".exe").unwrap_or(target);
+    let words = shlex::split(step.run_for(platform).unwrap_or_default()).unwrap_or_default();
+    packs(step, platform)
+        && (words.windows(2).any(|w| w[0] == "--test" && w[1] == target)
+            || words
+                .iter()
+                .any(|w| w.strip_prefix("--test=") == Some(target)))
 }
 
 impl Named {
-    /// `None`: `on` and the steps of the request alone decide.
+    /// `None`: `on` and the steps of the request alone decide. Without a sender only the
+    /// tests are known to be a role's: the operator names none.
     pub(crate) fn of(b: &Value, sender: Option<&str>) -> Option<Self> {
-        if b["purpose"] != "iterate" || !sender?.starts_with("bridge.") {
+        if b["purpose"] != "iterate" || sender.is_some_and(|s| !s.starts_with("bridge.")) {
             return None;
         }
         let names = |list: &Value| -> Vec<String> {
@@ -135,7 +276,7 @@ impl Named {
         };
         let trigger = request::trigger(b);
         let steps = match trigger {
-            Trigger::Manual => names(&b["steps"]),
+            Trigger::Manual if sender.is_some() => names(&b["steps"]),
             _ => Vec::new(),
         };
         let tests = names(&b["test"]["steps"]);
@@ -150,129 +291,240 @@ impl Named {
         !self.tests.is_empty()
     }
 
-    pub(crate) fn has_steps(&self) -> bool {
-        !self.steps.is_empty()
+    fn left_out(&self, step: &Step) -> bool {
+        self.trigger != Trigger::Manual
+            && step
+                .trigger_skip_for(&self.trigger, Purpose::Other)
+                .is_some()
+    }
+
+    /// The step of `steps`, those that run here, that makes `path` for `test`.
+    fn maker<'a>(
+        &self,
+        recipe: &Recipe,
+        steps: &[&'a Step],
+        test: &Step,
+        (path, by): (&str, By),
+        platform: Platform,
+    ) -> Result<Option<&'a Step>, RecipeError> {
+        let inside = path.trim_start_matches("artifacts/");
+        let (name, file) = match inside.split_once('/') {
+            Some((name, file)) => (name, Some(file)),
+            None => (inside, None),
+        };
+        // `@resource` is the tester's to fetch, and `STEP@first` is a former attempt.
+        if name.contains('@') {
+            return Ok(None);
+        }
+        let maker = steps.iter().copied().find(|step| step.name == name);
+        if name != "pack"
+            && let Some(maker) = maker
+            && names_file(&declared(&recipe.env, maker), file)
+        {
+            return Ok(Some(maker));
+        }
+        let output = || test.artifacts.iter().any(|own| wildcard(own, path));
+        let known = recipe.steps.iter().any(|step| step.name == name);
+        if by == By::Variable && !known || by != By::Command && output() {
+            return Ok(None);
+        }
+        let why = if name == "pack" {
+            "the files of the pack are not below artifacts/ in a test run".into()
+        } else if maker.is_some() {
+            format!("`artifacts` of step {name} in recipe.toml does not surely name that file")
+        } else {
+            format!("recipe.toml has no step {name} on {platform}")
+        };
+        invalid(format!(
+            "the test step {} reads {path}, and {why}, so no step is known to make it",
+            test.name
+        ))
+    }
+
+    /// The steps of `steps` that the program `path` of `test` can come from: one, or some
+    /// that run anyway.
+    fn packers<'a>(
+        &self,
+        recipe: &Recipe,
+        steps: &[&'a Step],
+        only: Option<&[String]>,
+        (test, path): (&str, &str),
+        platform: Platform,
+    ) -> Result<Vec<&'a Step>, RecipeError> {
+        let of = |which: &dyn Fn(&Step) -> bool| -> Vec<&'a Step> {
+            steps.iter().copied().filter(|step| which(step)).collect()
+        };
+        let mut makers = of(&|step| says(recipe, step, path, platform));
+        let compiled = ["tests/", "bin/", "variants/"];
+        if makers.is_empty() && compiled.iter().any(|dir| path.starts_with(dir)) {
+            makers = of(&|step| packs(step, platform));
+        }
+        if makers.len() > 1 {
+            let asked = |step: &&Step| {
+                only.is_some_and(|only| only.contains(&step.name)) && !self.left_out(step)
+            };
+            if makers.iter().any(asked) {
+                makers.retain(asked);
+            } else if only.is_some() || makers.iter().any(|step| self.left_out(step)) {
+                let names: Vec<_> = makers.iter().map(|step| step.name.as_str()).collect();
+                return invalid(format!(
+                    "the test {} runs {path}, and the recipe does not say which step makes \
+                     it: one of {}. Name that step too",
+                    test,
+                    names.join(", ")
+                ));
+            }
+        }
+        Ok(makers)
     }
 
     /// Take the `on` from each step that has to run although the trigger leaves it out, and
     /// add to `only` what is missing there. Returns the names of both, in the recipe's order.
-    /// `tests`: the `tests.toml` of the commit, where it can be read. `tracked`: whether a
-    /// path of the unit is a file of the commit, which the pack has without a step.
+    /// `recipe`: with the steps of every platform. `tests`: the `tests.toml` of the commit,
+    /// where it can be read.
     pub(crate) fn select(
         &self,
         recipe: &mut Recipe,
         only: &mut Option<Vec<String>>,
         tests: Option<&Recipe>,
-        (platform, arch): (Platform, Option<&str>),
-        tracked: &dyn Fn(&str) -> bool,
+        site: &Site,
     ) -> Result<Vec<String>, RecipeError> {
-        let left_out = |step: &Step| {
-            self.trigger != Trigger::Manual
-                && step
-                    .trigger_skip_for(&self.trigger, Purpose::Other)
-                    .is_some()
-        };
-        let here = |step: &&Step| step.applies(platform) && step.on_arch(arch);
+        let platform = site.platform;
+        let here = |step: &&Step| step.applies(platform) && step.on_arch(site.arch);
         let steps: Vec<&Step> = recipe.steps.iter().filter(here).collect();
         let find = |name: &str| steps.iter().copied().find(|step| step.name == name);
-        let asked = |step: &Step| only.as_ref().is_none_or(|only| only.contains(&step.name));
 
-        // Each with the words for a refusal. The recipe's own plan refuses an unknown name.
-        let mut due: Vec<(&Step, String)> = self
-            .steps
-            .iter()
-            .filter_map(|name| Some((find(name)?, format!("step {name}"))))
-            .collect();
-        let named = |step: &&Step| self.tests.contains(&step.name);
-        for test in tests.iter().flat_map(|t| &t.steps).filter(named) {
-            if !here(&test) {
-                continue;
+        let mut due = Vec::new();
+        for name in &self.steps {
+            let known = recipe.steps.iter().any(|step| step.name == *name);
+            match find(name) {
+                Some(step) => due.push(Due {
+                    step,
+                    by: None,
+                    goal: None,
+                }),
+                None if known && !name.starts_with("checks-") => {
+                    return invalid(format!("step {name} does not run on {platform} here"));
+                }
+                // The plan refuses it, or it is one of the builder's own checks.
+                None => {}
             }
-            for read in reads(test, platform) {
-                match read {
-                    Read::File { step, file, run } => {
-                        let path = format!("artifacts/{step}/{file}");
-                        let reader = format!("the test step {} reads {path}", test.name);
-                        match find(&step) {
-                            Some(maker) if makes(maker, &file) => {
-                                let why = format!(
-                                    "step {step}, which makes {path} for the test step {},",
+        }
+        let named = |step: &&Step| self.tests.contains(&step.name);
+        let mut unpacked = Vec::new();
+        if let Some(file) = tests {
+            // The tester also runs a program of the pack by its bare name.
+            for name in &self.tests {
+                if !file.steps.iter().any(|step| step.name == *name) {
+                    let path = format!("tests/{name}");
+                    let of = (name.as_str(), path.as_str());
+                    let makers = self.packers(recipe, &steps, only.as_deref(), of, platform)?;
+                    due.extend(makers.into_iter().map(|step| Due {
+                        step,
+                        by: None,
+                        goal: Some(format!("{path} for the test {name}")),
+                    }));
+                }
+            }
+            for test in file.steps.iter().filter(here).filter(named) {
+                let mut after = false;
+                let mut missing = Vec::new();
+                for need in test.needs() {
+                    if let Need::Step(need) = need {
+                        match self.tests.contains(&need) {
+                            true => after = true,
+                            false => missing.push(need),
+                        }
+                    }
+                }
+                let env = variables(&file.env, test);
+                for read in reads(test, &env, platform, &mut unpacked, after) {
+                    let (path, makers) = match &read {
+                        Read::Artifact(path, by) => {
+                            let maker = self.maker(recipe, &steps, test, (path, *by), platform)?;
+                            (path, maker.into_iter().collect())
+                        }
+                        Read::Program { path, made } => {
+                            // The pack has these files of the commit.
+                            let packed = ["tests/", "scripts/", "rehearsal/"];
+                            let packed = packed.iter().any(|dir| path.starts_with(dir));
+                            if packed && (site.tracked)(path) {
+                                continue;
+                            }
+                            let of = (test.name.as_str(), path.as_str());
+                            let only = only.as_deref();
+                            let makers = self.packers(recipe, &steps, only, of, platform)?;
+                            if makers.is_empty() && !made {
+                                let hint = match missing.is_empty() {
+                                    true => String::new(),
+                                    false => format!(
+                                        ". It needs what the test step {} does: name that too",
+                                        missing.join(", ")
+                                    ),
+                                };
+                                return invalid(format!(
+                                    "the test step {} runs {path}, and no step of recipe.toml is \
+                                     known to make it on {platform}{hint}",
                                     test.name
-                                );
-                                due.push((maker, why));
-                            }
-                            // The builder packs by itself, whatever the recipe has.
-                            _ if step == "pack" || !run => {}
-                            Some(_) => {
-                                return invalid(format!(
-                                    "{reader}, and `artifacts` of step {step} in recipe.toml \
-                                     does not name that file, so no step is known to make it"
                                 ));
                             }
-                            None => {
-                                return invalid(format!(
-                                    "{reader}, and recipe.toml has no step {step} on {platform}, \
-                                     so no step is known to make it"
-                                ));
-                            }
+                            (path, makers)
                         }
-                    }
-                    Read::Program(program) => {
-                        let all = steps.iter().copied();
-                        let makers: Vec<&Step> = all.filter(|s| packs(s, platform)).collect();
-                        // Cargo names its programs only once it has built them. Where one of
-                        // these steps runs anyway, the program is taken to be from there.
-                        let runs = |s: &&Step| {
-                            asked(s) && !left_out(s) || due.iter().any(|(d, _)| d.name == s.name)
-                        };
-                        if makers.is_empty() || makers.iter().any(runs) || tracked(&program) {
-                            continue;
-                        }
-                        let names: Vec<_> = makers.iter().map(|s| s.name.as_str()).collect();
-                        let [maker] = makers[..] else {
-                            return invalid(format!(
-                                "the test step {} runs {program}, and the recipe does not say \
-                                 which step makes it: one of {}. Name that step too",
-                                test.name,
-                                names.join(", ")
-                            ));
-                        };
-                        let why = format!(
-                            "step {}, which makes {program} for the test step {},",
-                            maker.name, test.name
-                        );
-                        due.push((maker, why));
-                    }
+                    };
+                    due.extend(makers.into_iter().map(|step| Due {
+                        step,
+                        by: None,
+                        goal: Some(format!("{path} for the test step {}", test.name)),
+                    }));
                 }
             }
         }
 
-        // A step is skipped where one that it needs is, so these run too.
+        // A step is skipped where one that it needs is, so these run too, also for a step
+        // that the trigger selects. As in any build, a need on another platform is none
+        // here, and one that is left out by a decision only passes on its own needs.
+        let mut seen = BTreeSet::new();
         let mut chosen = BTreeSet::new();
-        while let Some((step, why)) = due.pop() {
-            if !allowed(step) {
+        while let Some(next) = due.pop() {
+            let step = next.step;
+            let omitted = (site.omitted)(step);
+            if omitted && next.by.is_none() {
                 return invalid(format!(
-                    "{why} does not run on main (`on` is {}), so no author can ask for it",
+                    "{} is left out on {platform} by a decision in recipe.toml",
+                    next.told()
+                ));
+            }
+            let forced = self.trigger == Trigger::Manual || self.left_out(step);
+            if !omitted && forced && !on_main(step) {
+                return invalid(format!(
+                    "{} does not run on main (`on` is {}), so no author can ask for it",
+                    next.told(),
                     triggers(step)
                 ));
             }
-            if !chosen.insert(step.name.clone()) {
+            if !omitted {
+                chosen.insert(step.name.as_str());
+            }
+            if !seen.insert(step.name.as_str()) {
                 continue;
             }
             for need in step.needs() {
                 if let Need::Step(name) = need
                     && let Some(needed) = find(&name)
                 {
-                    let why = format!("step {name}, which step {} needs,", step.name);
-                    due.push((needed, why));
+                    due.push(Due {
+                        step: needed,
+                        by: Some(&step.name),
+                        goal: next.goal.clone(),
+                    });
                 }
             }
         }
-        let added: Vec<String> = steps
-            .iter()
-            .filter(|s| chosen.contains(&s.name) && (left_out(s) || !asked(s)))
-            .map(|s| s.name.clone())
-            .collect();
+        let asked = |step: &Step| only.as_ref().is_none_or(|only| only.contains(&step.name));
+        let added = steps.iter().filter(|step| {
+            chosen.contains(step.name.as_str()) && (self.left_out(step) || !asked(step))
+        });
+        let added: Vec<String> = added.map(|step| step.name.clone()).collect();
         for step in &mut recipe.steps {
             if added.contains(&step.name) {
                 step.on = None;
@@ -346,9 +598,15 @@ artifacts = ["mac.txt"]
         let mut recipe = Recipe::parse(build).unwrap();
         let mut only = serde_json::from_value(b["steps"].clone()).unwrap();
         let named = Named::of(b, Some("bridge.host-a")).unwrap();
-        let on = (Platform::Linux, Some("x86_64"));
-        let tracked = |path: &str| path == "tests/script";
-        let added = named.select(&mut recipe, &mut only, tests, on, &tracked);
+        let (platform, arch) = (Platform::Linux, Some("x86_64"));
+        let decisions = recipe.left_out.clone();
+        let site = Site {
+            platform,
+            arch,
+            tracked: &|path| path == "tests/script",
+            omitted: &|step| crate::lane::omitted(&decisions, step, platform, arch),
+        };
+        let added = named.select(&mut recipe, &mut only, tests, &site);
         added
             .map(|added| (added, only, recipe))
             .map_err(|e| e.to_string())
@@ -389,13 +647,10 @@ artifacts = ["mac.txt"]
         let (added, only, recipe) = choose(&b, Some(&tests)).unwrap();
         assert!(added.is_empty() && only.is_none());
         assert_eq!(recipe, Recipe::parse(BUILD).unwrap());
-        // The tester says what is wrong with a name or a file that is not there.
-        assert!(
-            choose(&tested(&["none"]), Some(&tests))
-                .unwrap()
-                .0
-                .is_empty()
-        );
+        // The tester runs the packed program of a name that is no step, and says what is
+        // wrong with one that is not there, or with a file that cannot be read.
+        let (added, ..) = choose(&tested(&["lists"]), Some(&tests)).unwrap();
+        assert_eq!(added, ["cargo-tests"]);
         assert!(choose(&b, None).unwrap().0.is_empty());
     }
 
@@ -420,7 +675,11 @@ artifacts = ["mac.txt"]
         for (run, parts) in [
             (
                 "tar -xf artifacts/test-programs/other.tar && tests/unit",
-                &["t0", "artifacts/test-programs/other.tar", "does not name"][..],
+                &[
+                    "t0",
+                    "artifacts/test-programs/other.tar",
+                    "does not surely name",
+                ][..],
             ),
             (
                 "tar -xf artifacts/gone/a.tar && tests/unit",
@@ -447,7 +706,10 @@ artifacts = ["mac.txt"]
             );
         let why = choose_in(&needs, &tested(&["t0"]), Some(&tests(&[UNPACK]))).unwrap_err();
         assert!(
-            why.contains("step late, which step test-programs needs,"),
+            why.contains(
+                "step late, which step test-programs needs to make \
+                 artifacts/test-programs/test-programs.tar.gz for the test step t0, does not run"
+            ),
             "{why}"
         );
     }
@@ -471,8 +733,16 @@ artifacts = ["mac.txt"]
         assert!(added.is_empty());
         assert_eq!(only.unwrap(), ["more"]);
 
+        // One that runs anyway says nothing of the program either.
         let runs = format!("{BUILD}{more}run = \"sh more.sh\"\n");
-        assert!(choose_in(&runs, &b, Some(&unit)).unwrap().0.is_empty());
+        let why = choose_in(&runs, &b, Some(&unit)).unwrap_err();
+        assert!(why.contains("one of cargo-tests, more"), "{why}");
+        // Where all of them run, each can make it.
+        let both = runs.replace("parser = \"cargo\"\non = [\"main\"]", "parser = \"cargo\"");
+        assert!(choose_in(&both, &b, Some(&unit)).unwrap().0.is_empty());
+        // The Cargo target tells.
+        let says = runs.replace("sh more.sh", "cargo test --test unit --test other");
+        assert!(choose_in(&says, &b, Some(&unit)).unwrap().0.is_empty());
         // Clippy makes no program.
         let clippy = "cargo clippy --all-targets --locked -- -D warnings";
         let lint = format!("{BUILD}{more}run = \"{clippy}\"\n");
@@ -481,33 +751,230 @@ artifacts = ["mac.txt"]
     }
 
     #[test]
-    fn a_path_below_artifacts_is_found_where_it_starts() {
-        let found = |text: &'static str| artifacts(text).collect::<Vec<_>>();
-        assert_eq!(found("tar -xf artifacts/a/b.tar&& x"), ["a/b.tar"]);
-        assert_eq!(
-            found("--in='../../artifacts/a/b' artifacts/c/"),
-            ["a/b", "c"]
-        );
-        assert!(found("my-artifacts/a/b out/artifacts/a/b artifacts/").is_empty());
+    fn a_step_that_only_a_pull_request_runs_is_not_for_an_author_to_ask() {
+        let pr = "[[step]]\nname = \"pr\"\nrun = \"true\"\non = [\"pull-request\"]\n\
+                  artifacts = [\"pr.txt\"]\n\
+                  [[step]]\nname = \"after\"\nrun = \"true\"\non = [\"main\"]\n\
+                  needs = [\"step:pr\"]\nartifacts = [\"after.txt\"]\n";
+        let build = format!("{BUILD}{pr}");
+        for name in ["pr", "after"] {
+            let why = choose_in(&build, &manual(&[name]), None).unwrap_err();
+            assert!(why.contains("step pr"), "{why}");
+            assert!(why.contains("does not run on main"), "{why}");
+        }
+        // The change runs it itself, so a test can read what it makes.
+        let test = tests(&["tests/script artifacts/pr/pr.txt artifacts/after/after.txt"]);
+        let (added, ..) = choose_in(&build, &tested(&["t0"]), Some(&test)).unwrap();
+        assert_eq!(added, ["after"]);
+    }
 
-        let mut plan = tests(&["tests/script"]);
-        let step = &mut plan.steps[0];
-        step.env.insert("A".into(), "artifacts/bench".into());
-        step.env
-            .insert("B".into(), "artifacts/@resource/x/y.tar".into());
-        let read = |step: &str, run| Read::File {
-            step: step.into(),
-            file: String::new(),
-            run,
-        };
-        let program = Read::Program("tests/script".into());
-        assert_eq!(
-            reads(step, Platform::Linux),
-            [read("bench", false), program]
+    #[test]
+    fn a_program_that_no_step_makes_is_refused() {
+        let none = BUILD.replace("parser = \"cargo\"\n", "");
+        for run in ["tests/unit", "./tests/unit", "helpers/unit"] {
+            let why = choose_in(&none, &tested(&["t0"]), Some(&tests(&[run]))).unwrap_err();
+            let path = run.trim_start_matches("./");
+            assert!(
+                why.contains(&format!("the test step t0 runs {path}, and no step")),
+                "{why}"
+            );
+        }
+        // A command before it can have written it, and the host has `sh`.
+        for run in ["sh -c true", "tests/script && helpers/unit"] {
+            let (added, ..) = choose_in(&none, &tested(&["t0"]), Some(&tests(&[run]))).unwrap();
+            assert!(added.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_maker_that_runs_anyway_still_brings_what_it_needs() {
+        let build = BUILD.replace(
+            "parser = \"cargo\"\non = [\"main\"]",
+            "parser = \"cargo\"\nneeds = [\"step:generate\"]",
         );
-        // A variable can name a place that the step only writes.
-        step.env.insert("A".into(), "artifacts/out/new".into());
-        assert!(choose(&tested(&["t0"]), Some(&plan)).unwrap().0.is_empty());
+        let (added, ..) =
+            choose_in(&build, &tested(&["t0"]), Some(&tests(&["tests/unit"]))).unwrap();
+        assert_eq!(added, ["generate"]);
+    }
+
+    #[test]
+    fn a_command_is_read_in_its_order_and_its_quotes() {
+        let read = |run: &str| {
+            let plan = Recipe::test_plan(&format!(
+                "repo = 'demo'\n[[step]]\nname = 't0'\nrun = '''{run}'''\n"
+            ));
+            let step = &plan.unwrap().steps[0];
+            reads(step, &[], Platform::Linux, &mut Vec::new(), false)
+        };
+        let file = |path: &str, by| Read::Artifact(path.into(), by);
+        let program = |path: &str, made| Read::Program {
+            path: path.into(),
+            made,
+        };
+        assert_eq!(
+            read("bin/prepare && tar -xf artifacts/a/b.tar && tests/unit"),
+            [
+                program("bin/prepare", false),
+                file("artifacts/a/b.tar", By::Command)
+            ]
+        );
+        assert_eq!(
+            read("cd out && tar -xf '../artifacts/a/b c.tar' && ./unit && cd .. && tests/unit"),
+            [
+                file("artifacts/a/b c.tar", By::Command),
+                program("tests/unit", true)
+            ]
+        );
+        assert_eq!(
+            read("tests/unit '--in=artifacts/a/b c' artifacts/d/e:artifacts/f /x/artifacts/g"),
+            [
+                program("tests/unit", false),
+                file("artifacts/a/b c", By::Argument),
+                file("artifacts/d/e", By::Argument),
+                file("artifacts/f", By::Argument),
+            ]
+        );
+        assert_eq!(
+            read("cd artifacts/a && ./b"),
+            [
+                file("artifacts/a", By::Command),
+                file("artifacts/a/b", By::Command)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_program_is_read_as_powershell_calls_it() {
+        let mut plan = tests(&["true"]);
+        let run = "& .\\tests\\unit.exe --in artifacts\\a\\b";
+        plan.steps[0].run = crate::recipe::Run::One(run.into());
+        let found = reads(
+            &plan.steps[0],
+            &[],
+            Platform::Windows,
+            &mut Vec::new(),
+            false,
+        );
+        let program = Read::Program {
+            path: "tests/unit.exe".into(),
+            made: false,
+        };
+        let file = Read::Artifact("artifacts/a/b".into(), By::Argument);
+        assert_eq!(found, [program, file]);
+    }
+
+    #[test]
+    fn a_variable_of_the_file_or_of_the_step_names_what_it_reads() {
+        let mut plan = tests(&["tests/script"]);
+        let b = tested(&["t0"]);
+        plan.env.insert("DIR".into(), "artifacts/programs".into());
+        plan.env.insert("OUT".into(), "artifacts/out/new".into());
+        let step = &mut plan.steps[0];
+        step.env.insert("FILE".into(), "$DIR/a b.tar".into());
+        let build = format!(
+            "{BUILD}[[step]]\nname = \"programs\"\nrun = \"true\"\non = [\"main\"]\n\
+             artifacts = [\"a b.tar\"]\n"
+        );
+        // No step is called `out`: the test can write there.
+        assert_eq!(choose_in(&build, &b, Some(&plan)).unwrap().0, ["programs"]);
+        // The step's own value counts.
+        let step = &mut plan.steps[0];
+        step.env
+            .insert("DIR".into(), "artifacts/test-programs".into());
+        let why = choose_in(&build, &b, Some(&plan)).unwrap_err();
+        assert!(why.contains("artifacts/test-programs/a b.tar"), "{why}");
+        plan.steps[0].env.clear();
+        plan.env
+            .insert("FILE".into(), "artifacts/@resource/x/y.tar".into());
+        assert_eq!(choose_in(&build, &b, Some(&plan)).unwrap().0, ["programs"]);
+    }
+
+    #[test]
+    fn a_path_that_has_to_be_there_is_refused_where_no_step_surely_makes_it() {
+        let build = format!(
+            "env = {{ KIND = \"small\" }}\n{BUILD}[[step]]\nname = \"report\"\nrun = \"true\"\n\
+             on = [\"main\"]\nartifacts = [\"$KIND.json\", \"report-$OS.json\"]\n"
+        );
+        let b = tested(&["t0"]);
+        for (run, part) in [
+            ("tests/script artifacts/report/report-x.json", "surely name"),
+            (
+                "tests/script artifacts/test-programs/a/b.json",
+                "surely name",
+            ),
+            ("tar -xf artifacts/pack/missing.tar", "files of the pack"),
+            ("tests/script artifacts/fmt", "surely name"),
+        ] {
+            let why = choose_in(&build, &b, Some(&tests(&[run]))).unwrap_err();
+            assert!(why.contains(part), "{why}");
+        }
+        for path in ["artifacts/report/small.json", "artifacts/report"] {
+            let run = format!("tests/script {path}");
+            let (added, ..) = choose_in(&build, &b, Some(&tests(&[&run]))).unwrap();
+            assert_eq!(added, ["report"]);
+        }
+        let mut plan = tests(&["true"]);
+        plan.steps[0].cwd = "artifacts/gone".into();
+        let why = choose_in(&build, &b, Some(&plan)).unwrap_err();
+        assert!(why.contains("reads artifacts/gone"), "{why}");
+        // An argument can be what the test itself writes.
+        let mut plan = tests(&["tests/script artifacts/gone/new.txt"]);
+        plan.steps[0].artifacts = vec!["artifacts/gone/*.txt".into()];
+        assert!(choose_in(&build, &b, Some(&plan)).unwrap().0.is_empty());
+    }
+
+    #[test]
+    fn a_maker_that_a_decision_leaves_out_is_refused() {
+        let build = BUILD.replace(
+            "run = \"true\"\non = [\"main\", \"nightly\"]",
+            "run = \"true\"\non = [\"main\", \"nightly\"]\ntarget = \"musl\"",
+        ) + "[[left_out]]\nwhat = \"target\"\ntarget = \"musl\"\nplatform = \"linux\"\n\
+             by = \"owner\"\nwhy = \"unavailable\"\narch = \"x86_64\"\non = \"2026-12-01\"\n";
+        let test = tests(&[UNPACK]);
+        for (b, part) in [
+            (tested(&["t0"]), "for the test step t0"),
+            (manual(&["test-programs"]), "step test-programs is left out"),
+        ] {
+            let why = choose_in(&build, &b, Some(&test)).unwrap_err();
+            assert!(why.contains("by a decision"), "{why}");
+            assert!(why.contains(part), "{why}");
+        }
+    }
+
+    /// `step:NAME` is a step "that must pass when it runs": main builds without it there.
+    #[test]
+    fn a_need_of_another_platform_is_none_here_but_a_named_step_is_refused() {
+        let build = BUILD
+            .replace("\"step:generate\", ", "\"step:mac\", ")
+            .replace(
+                "[[step]]\nname = \"test-programs\"",
+                "[[step]]\nname = \"mac\"\nrun = \"true\"\nplatforms = [\"macos\"]\n\
+             [[step]]\nname = \"test-programs\"",
+            );
+        let build = &build[..build.rfind("[[step]]").unwrap()];
+        let (added, ..) = choose_in(build, &tested(&["t0"]), Some(&tests(&[UNPACK]))).unwrap();
+        assert_eq!(added, ["test-programs"]);
+        let why = choose(&manual(&["mac"]), None).unwrap_err();
+        assert!(why.contains("step mac does not run on linux"), "{why}");
+    }
+
+    #[test]
+    fn a_test_runs_from_what_an_earlier_named_one_unpacks() {
+        let mut plan = tests(&[
+            "tar -xf artifacts/test-programs/test-programs.tar.gz && cd units/demo && tests/lib",
+            "cd units/demo && tests/contracts",
+        ]);
+        plan.steps[1].needs = vec!["step:t0".into()];
+        let (added, ..) = choose(&tested(&["t1", "t0"]), Some(&plan)).unwrap();
+        assert_eq!(added, ["generate", "test-programs"]);
+        // The tester runs the named steps alone.
+        let why = choose(&tested(&["t1"]), Some(&plan)).unwrap_err();
+        for part in [
+            "t1 runs units/demo/tests/contracts",
+            "test step t0 does: name that too",
+        ] {
+            assert!(why.contains(part), "{why}");
+        }
     }
 
     #[test]
@@ -517,13 +984,15 @@ artifacts = ["mac.txt"]
         for b in &both {
             assert!(Named::of(b, bridge).is_some());
             assert!(Named::of(b, Some("operator")).is_none());
-            assert!(Named::of(b, None).is_none());
             for purpose in ["ready", "gate", "custom", "release", "artifact"] {
                 let mut other = b.clone();
                 other["purpose"] = purpose.into();
                 assert!(Named::of(&other, bridge).is_none(), "{purpose}");
             }
         }
+        // Without a sender only the tests tell.
+        assert!(Named::of(&both[0], None).is_none());
+        assert!(Named::of(&both[1], None).is_some());
         // `run-build` without names lists each step: those keep to `on`.
         let all = json!({"purpose":"iterate","steps":["fmt","cargo-tests"]});
         assert!(Named::of(&all, bridge).is_none());

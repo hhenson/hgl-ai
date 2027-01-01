@@ -666,24 +666,47 @@ on=["nightly"]
 needs=["sdk:night"]
 "#;
 
-pub(super) async fn split_worker(site: &Site, here: &str, there: &str, comparison: bool) -> Worker {
-    let mut cfg = site.worker.lane.cfg.clone();
-    let peer = cfg.peers.values_mut().next().unwrap();
-    peer.platform = Platform::Linux;
-    peer.arch = "x86_64".into();
-    peer.sdks.insert(there.into());
-    let dir = cfg.root.join("placement").join("b".repeat(40));
-    fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("repository"), SPLIT).unwrap();
-    if comparison {
-        cfg.placement_sources.insert("demo".into(), "source".into());
+/// Two Linux builders, the one at hand on x86_64, and what placement knows of a commit.
+struct Pool<'a> {
+    unit: &'a str,
+    head: String,
+    recipe: &'static str,
+    /// Without it there is no copy of the repository here.
+    tests: Option<&'static str>,
+    /// The SDKs here, and of the peer.
+    sdks: [&'a [&'a str]; 2],
+    /// The CPU of the peer.
+    arch: &'a str,
+}
+
+impl Pool<'_> {
+    async fn worker(&self, site: &Site) -> Worker {
+        let mut cfg = site.worker.lane.cfg.clone();
+        let peer = cfg.peers.values_mut().next().unwrap();
+        peer.platform = Platform::Linux;
+        peer.arch = self.arch.into();
+        let [here, there] = self.sdks.map(|sdks| sdks.iter().map(|s| s.to_string()));
+        peer.sdks.extend(there);
+        let dir = cfg.root.join("placement").join(&self.head);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(self.unit), self.recipe).unwrap();
+        if self.tests.is_some() {
+            cfg.placement_sources.insert("demo".into(), "source".into());
+        }
+        let mut lane = Lane::for_shell(cfg).await.unwrap();
+        lane.exec = Arc::new(crate::selection::tests::FakeExec {
+            sdks: here.collect(),
+            placement: self.tests.map(|tests| (self.recipe, tests)),
+            tree: Some(vec!["releases/new"]),
+            ..Default::default()
+        });
+        lane.arch = "x86_64".into();
+        Worker::new(lane)
     }
-    let mut lane = Lane::for_shell(cfg).await.unwrap();
-    lane.exec = Arc::new(crate::selection::tests::FakeExec {
-        sdks: vec![here.into()],
-        placement: comparison.then_some((
-            SPLIT,
-            r#"repo="demo"
+}
+
+pub(super) async fn split_worker(site: &Site, here: &str, there: &str, comparison: bool) -> Worker {
+    const TESTS: &str = r#"repo="demo"
 unit="repository"
 [[step]]
 name="suite"
@@ -692,13 +715,16 @@ on=["nightly","release"]
 [release]
 paths=["releases"]
 steps=["suite"]
-"#,
-        )),
-        tree: Some(vec!["releases/new"]),
-        ..Default::default()
-    });
-    lane.arch = "x86_64".into();
-    Worker::new(lane)
+"#;
+    let pool = Pool {
+        unit: "repository",
+        head: "b".repeat(40),
+        recipe: SPLIT,
+        tests: comparison.then_some(TESTS),
+        sdks: [&[here], &[there]],
+        arch: "x86_64",
+    };
+    pool.worker(site).await
 }
 
 pub(super) fn split_ask(h: &dyn Hub) -> Message {
@@ -723,22 +749,15 @@ async fn a_named_test_is_placed_by_the_step_that_makes_its_file_or_refused() {
     let (memory, _) = fleet();
     let site = Site::new(&memory, LINUX).await;
     let _peer = Site::new(&memory, MAC).await;
-    let mut cfg = site.worker.lane.cfg.clone();
-    let peer = cfg.peers.get_mut(MAC).unwrap();
-    peer.platform = Platform::Linux;
-    peer.arch = "x86_64".into();
-    peer.sdks.insert("maker".into());
-    let dir = cfg.root.join("placement").join("a".repeat(40));
-    fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("demo"), BUILD).unwrap();
-    cfg.placement_sources.insert("demo".into(), "source".into());
-    let mut lane = Lane::for_shell(cfg).await.unwrap();
-    lane.exec = Arc::new(crate::selection::tests::FakeExec {
-        placement: Some((BUILD, TESTS)),
-        ..Default::default()
-    });
-    lane.arch = "x86_64".into();
-    let worker = Worker::new(lane);
+    let pool = Pool {
+        unit: "demo",
+        head: "a".repeat(40),
+        recipe: BUILD,
+        tests: Some(TESTS),
+        sdks: [&[], &["maker"]],
+        arch: "x86_64",
+    };
+    let worker = pool.worker(&site).await;
     let h = site.h.as_ref();
     let ask = |more: Value| {
         let mut ask = role_request(FIRST);
@@ -766,6 +785,52 @@ async fn a_named_test_is_placed_by_the_step_that_makes_its_file_or_refused() {
         why.contains("test step lost") && why.contains("artifacts/gone/u.tar"),
         "{why}"
     );
+}
+
+/// hgl-ai#7846: the checkout finds the step, which main alone runs, so a builder that can
+/// run it comes first, on each CPU.
+#[tokio::test(start_paused = true)]
+async fn a_named_test_that_cannot_be_read_here_still_gets_a_builder() {
+    const BUILD: &str = "repo='demo'\nunit='demo'\n[[step]]\nname='programs'\nrun='true'\n\
+        on=['main']\nneeds=['sdk:maker']\nartifacts=['t.tar']\n";
+    for tests in [None, Some("no plan")] {
+        for arch in ["x86_64", "aarch64"] {
+            for (sdks, best) in [([&["maker"][..], &[]], LINUX), ([&[], &["maker"][..]], MAC)] {
+                let (memory, _) = fleet();
+                let site = Site::new(&memory, LINUX).await;
+                let _peer = Site::new(&memory, MAC).await;
+                let pool = Pool {
+                    unit: "demo",
+                    head: "a".repeat(40),
+                    recipe: BUILD,
+                    tests,
+                    sdks,
+                    arch,
+                };
+                let worker = pool.worker(&site).await;
+                let mut ask = role_request(FIRST);
+                ask.body["purpose"] = "iterate".into();
+                ask.body["platform"] = "linux".into();
+                ask.body["test"] = json!({"steps":["unit"]});
+                ask.body.as_object_mut().unwrap().remove("arch");
+                let h = site.h.as_ref();
+                let host = worker.route(h, &ask).await.unwrap();
+                assert_eq!(host.as_deref(), Some(best), "{arch} {tests:?}");
+                // Later choices do not know the sender.
+                let host = worker.select(h, &ask.body, None, None).await.unwrap();
+                assert_eq!(host.as_deref(), Some(best), "{arch} {tests:?}");
+                // Without the test the change has nothing to run.
+                ask.body.as_object_mut().unwrap().remove("test");
+                assert!(
+                    worker
+                        .select(h, &ask.body, None, None)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+            }
+        }
+    }
 }
 
 fn split_steps(
