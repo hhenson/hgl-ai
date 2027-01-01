@@ -635,7 +635,7 @@ async fn lossy(
 enum Fault {
     Drop,
     Interrupt(Arc<tokio::sync::Notify>),
-    LoseAck(Arc<tokio::sync::Notify>),
+    LoseReply(Arc<tokio::sync::Notify>),
     DropEnd,
     End,
     CorruptGet,
@@ -650,7 +650,7 @@ async fn line(
 ) -> (String, Arc<AtomicBool>) {
     let to = url.strip_prefix("nats://").unwrap().to_owned();
     let mark = match fault {
-        Fault::LoseAck(_) | Fault::DropEnd | Fault::CorruptGet => mark.as_bytes().to_vec(),
+        Fault::LoseReply(_) | Fault::DropEnd | Fault::CorruptGet => mark.as_bytes().to_vec(),
         _ => format!("{mark}\r\n").into_bytes(),
     };
     let lost = Arc::new(AtomicBool::new(false));
@@ -699,7 +699,7 @@ async fn line(
                             continue;
                         }
                         if has(&mark) && !seen.swap(true, Ordering::SeqCst) {
-                            if let Fault::LoseAck(sent) = &fault {
+                            if let Fault::LoseReply(sent) = &fault {
                                 sent.notify_one();
                             } else if matches!(fault, Fault::CorruptGet) {
                                 // Leave the frame length intact so the next request can succeed.
@@ -1255,20 +1255,24 @@ async fn restore(f: &mut Nats, kept: &OwnedDir) {
 
 #[tokio::test]
 async fn an_unconfirmed_purge_cannot_delete_a_restored_revision() {
+    purge_across_restore(r#""stream":"KV_doc_watch""#, true).await;
+}
+
+#[tokio::test]
+async fn a_lost_lookup_cannot_authorize_a_purge_of_a_restored_revision() {
+    purge_across_restore("Nats-Subject: $KV.doc_watch.purge", false).await;
+}
+
+async fn purge_across_restore(mark: &str, committed: bool) {
     let mut f = Nats::start().await;
     let direct = f.connect("watch").await;
     let name = "doc.watch.purge";
     let base = direct.doc_create(name, json!(0)).await.unwrap();
     let kept = save_store(&mut f).await;
+    assert_eq!(direct.doc_get(name).await.unwrap().unwrap().revision, base);
     let old = direct.doc_update(name, json!(1), base).await.unwrap();
     let sent = Arc::new(tokio::sync::Notify::new());
-    let (url, _) = line(
-        f.hub.url(),
-        r#""stream":"KV_doc_watch""#,
-        None,
-        Fault::LoseAck(sent.clone()),
-    )
-    .await;
+    let (url, _) = line(f.hub.url(), mark, None, Fault::LoseReply(sent.clone())).await;
     let hub = NatsHub::connect_with(&url, f.hub.credential("watch"), Arc::new(f.clock.clone()))
         .await
         .unwrap();
@@ -1276,10 +1280,11 @@ async fn an_unconfirmed_purge_cannot_delete_a_restored_revision() {
     tokio::pin!(purge);
     tokio::select! {
         _ = sent.notified() => {}
-        result = &mut purge => panic!("expected a lost purge confirmation, got {result:?}"),
+        result = &mut purge => panic!("expected a lost reply matching {mark}, got {result:?}"),
     }
-    assert!(direct.doc_get(name).await.unwrap().is_none());
+    assert_eq!(direct.doc_get(name).await.unwrap().is_none(), committed);
     restore(&mut f, &kept).await;
+    assert_eq!(direct.doc_get(name).await.unwrap().unwrap().revision, base);
     let replacement = direct.doc_update(name, json!(2), base).await.unwrap();
     assert_eq!(replacement, old);
     // A read proves that the writer has reconnected before it resumes.
@@ -1299,11 +1304,13 @@ async fn a_watch_ends_when_restored_files_reuse_its_last_revision() {
     let name = "doc.watch.back";
     let base = hub.doc_create(name, json!(0)).await.unwrap();
     let kept = save_store(&mut f).await;
+    assert_eq!(hub.doc_get(name).await.unwrap().unwrap().revision, base);
     let old = hub.doc_update(name, json!(1), base).await.unwrap();
     let mut watch = hub.doc_watch(name).await.unwrap();
     assert_eq!(watch.next().await.unwrap().unwrap().revision, old);
 
     restore(&mut f, &kept).await;
+    assert_eq!(hub.doc_get(name).await.unwrap().unwrap().revision, base);
     let new = hub.doc_update(name, json!(2), base).await.unwrap();
     assert_eq!(new, old);
     // Give even a reader that skipped the replacement something to return.

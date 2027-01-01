@@ -464,8 +464,9 @@ waiting for a reply. An immediate deadline still sends once without retry.
 - Document creates compare against zero or the original deletion marker.
   Updates and purges compare against the supplied live revision. Losing
   confirmation of a committed write can therefore yield a conflict.
-  A reconnect stops the write with an unknown outcome. A restored bucket
-  can reuse a revision, so read the document again before deciding what to do.
+  A reconnect during lookup stops the write before publication. After
+  publication the outcome may be unknown. A restored bucket can reuse a
+  revision, so read the document again before deciding what to do.
 - Consumer creation repeats the same name and settings. A broken batch
   resumes on a fresh reader from verified state.
 - ACK and TERM settle the same delivery. Progress renews its wait. A NAK

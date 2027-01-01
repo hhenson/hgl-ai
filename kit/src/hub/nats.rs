@@ -1630,9 +1630,12 @@ impl NatsHub {
     async fn write(&self, name: &str, change: DocWrite) -> Result<Revision> {
         let (unit, key) = check_doc(name)?;
         let bucket = bucket(unit);
+        // Both opening the bucket and looking up the key can retry. A
+        // restored bucket may reuse the caller's revision during either.
+        let conn = &self.conn;
+        let line = connects(conn);
         let store = self.store(&bucket).await?;
         let subject = format!("{API_PREFIX}.$KV.{bucket}.{key}");
-        let conn = &self.conn;
         let expected = change.expected();
         let conflict = || HubError::Conflict {
             key: name.to_owned(),
@@ -1641,7 +1644,7 @@ impl NatsHub {
         // Freeze the compare-and-set before retrying. In particular, never
         // chase a newer purge marker after a create lost its answer.
         let current = self.entry(&bucket, key, name).await?;
-        let line = connects(conn);
+        check_write_line(name, line, connects(conn))?;
         let revision = match (expected, current) {
             (None, None) => 0,
             (None, Some(e)) if e.operation != kv::Operation::Put => e.revision,
@@ -1657,8 +1660,7 @@ impl NatsHub {
             }
             DocWrite::Delete(_) => None,
         };
-        // A restore can reuse even the same key and revision. Once a
-        // publish is possible, never queue its retry across a reconnect.
+        // Recheck after each pause, before sending the conditional write.
         conn.retry(&subject, || async {
             if !conn.connected() {
                 return Err(conn.away(format!("disconnected before writing {name}")));
@@ -1684,7 +1686,7 @@ fn check_write_line(name: &str, line: u64, current: u64) -> Result<()> {
     if current != line {
         tracing::warn!(
             name,
-            "connection changed, stopping document write with unknown outcome"
+            "connection changed, stopping document write to avoid a reused revision"
         );
         return Err(HubError::Invalid(format!(
             "writing {name}: connection changed, revision may have been reused"
