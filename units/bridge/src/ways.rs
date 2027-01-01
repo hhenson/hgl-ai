@@ -143,6 +143,7 @@ pub(super) async fn release(
         let proven = match replies::prove(bus, value, ask, msg).await {
             Ok(None) => continue,
             Ok(Some(proven)) => proven,
+            Err(error) if error.is::<replies::Pending>() => return Ok(Release::Later),
             Err(error) => {
                 tracing::warn!("a moved reply to {name} is not proven: {error:#}");
                 return Ok(Release::Later);
@@ -1950,6 +1951,7 @@ mod tests {
                 name: seat::document(self.name),
                 revision: None,
                 value: Value::Null,
+                lease: None,
                 writing: None,
             }))
         }

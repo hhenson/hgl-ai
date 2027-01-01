@@ -125,6 +125,15 @@ pub fn bsd(pid: u32) -> io::Result<libc::proc_bsdinfo> {
         .ok_or_else(|| io::Error::other("cannot verify process state"))
 }
 
+pub(super) fn child_birth(pid: u32) -> io::Result<u128> {
+    let b = bsd(pid)?;
+    if b.pbi_ppid != std::process::id() || b.pbi_status != libc::SZOMB {
+        return Err(io::Error::other("expected an unreaped child"));
+    }
+    darwin::birth(b.pbi_start_tvsec, b.pbi_start_tvusec)
+        .ok_or_else(|| io::Error::other("missing child birth time"))
+}
+
 /// Darwin process and memory statistics from one read of a live process.
 pub fn task_info(pid: u32) -> Option<libc::proc_taskallinfo> {
     pidinfo::<libc::proc_taskallinfo>(c_int::try_from(pid).ok()?, libc::PROC_PIDTASKALLINFO, 0)
@@ -166,18 +175,20 @@ fn list() -> io::Result<Vec<Entry>> {
     let mut entries: Vec<_> = pids()?
         .into_iter()
         .map(|pid| {
+            let mut zombie = false;
             let identity = generation(pid)
                 .ok()
                 .filter(|(_, id)| *id != 0)
                 .map(|(_, id)| u128::from(id))
                 .or_else(|| {
                     let b = bsd(pid).ok()?;
+                    zombie = b.pbi_status == libc::SZOMB;
                     darwin::birth(b.pbi_start_tvsec, b.pbi_start_tvusec)
                 });
             Entry {
                 pid,
                 identity,
-                zombie: false,
+                zombie,
                 before: None,
             }
         })
