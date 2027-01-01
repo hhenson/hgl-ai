@@ -612,35 +612,58 @@ pub(crate) async fn thread_closed(hub: &dyn Hub, ask: &str) -> hub::Result<bool>
     Ok(state.is_some_and(|state| state != "open"))
 }
 
-/// Whether `asked` is already resolved: either `doc.owner.thread.<ask>` is non-`open`, or
-/// `EVT` already holds an `evt.owner.answer` or matching asker `withdraw` after `after_seq`.
+/// Walk a captured suffix. Only processed steps advance the caller's position.
+/// A match stops before its place so a failed drop can rediscover the answer.
+pub(crate) async fn walk_events(
+    hub: &dyn Hub,
+    filters: &[String],
+    at: &mut u64,
+    through: u64,
+    limit: std::num::NonZeroUsize,
+    mut stop: impl FnMut(&EventStep) -> bool,
+) -> hub::Result<bool> {
+    let tail = Place::new(EVENTS, through);
+    while *at < through {
+        let batch = hub
+            .event_batch(filters, &Place::new(EVENTS, *at), &tail, limit)
+            .await?;
+        if batch.is_empty() {
+            break;
+        }
+        for step in batch {
+            let Some(place) = step.place() else {
+                return Ok(false);
+            };
+            if stop(&step) {
+                return Ok(true);
+            }
+            *at = place.seq;
+        }
+    }
+    Ok(false)
+}
+
+/// Recheck the thread on every attempt, then only events since the last check.
 pub(crate) async fn question_resolved(
     hub: &dyn Hub,
     asked: &Asked,
-    after_seq: Option<u64>,
+    at: &mut u64,
+    limit: std::num::NonZeroUsize,
 ) -> hub::Result<bool> {
     if thread_closed(hub, &asked.ask).await? {
         return Ok(true);
     }
     let tail = hub.events_tail().await?;
-    let mut at = Place::new(EVENTS, after_seq.unwrap_or(0));
-    if at.seq >= tail.seq {
-        return Ok(false);
-    }
     let filters = [ANSWER.to_owned(), QUESTION.to_owned()];
-    loop {
-        match hub.event_next(&filters, &at, &tail).await? {
-            EventStep::End => return Ok(false),
-            EventStep::Passed(place) | EventStep::Gap { last: place, .. } => at = place,
-            EventStep::Unread(m) => at = m.place,
-            EventStep::Event(m) => {
-                at = m.place.clone();
-                if resolves_question(&m, asked) {
-                    return Ok(true);
-                }
-            }
-        }
-    }
+    walk_events(
+        hub,
+        &filters,
+        at,
+        tail.seq,
+        limit,
+        |step| matches!(step, EventStep::Event(m) if resolves_question(m, asked)),
+    )
+    .await
 }
 
 /// Whether event `m` answers `asked` or withdraws it as the seat that asked.

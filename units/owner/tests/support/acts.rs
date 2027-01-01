@@ -159,6 +159,36 @@ async fn an_act_is_offered_once_its_cards_are_enough() {
     assert_eq!(row["offer"], false);
 }
 
+#[tokio::test]
+async fn changing_the_rules_recounts_cards_without_a_thread_write() {
+    let mut gate = Gate::new().await;
+    gate.forge(filed);
+    for id in ["p-1", "p-2"] {
+        gate.proposes(task(id)).await;
+        gate.accepts(&format!("t-{id}"), id).await;
+    }
+    let row = gate.row("task", [2, 2, 0, 0, 0]).await;
+    assert_eq!(row["offer"], false);
+
+    let local = gate.doc(RULES).await;
+    let mut overridden = local.clone();
+    overridden["owner"] = json!({ "acts_cards": 1 });
+    for (id, rules, cards, offer) in [
+        ("rules-override", overridden, 1, true),
+        ("rules-restore", local, 2, false),
+    ] {
+        gate.fleet.set_rules(rules).await;
+        let doc = gate.fleet.owner().doc_get(RULES).await.unwrap().unwrap();
+        let mut event = rule(&gate.thread, json!(["owner.acts_cards"]));
+        event.as_object_mut().unwrap().remove("thread");
+        event["revision"] = json!(doc.revision.0);
+        gate.fleet.rule_changed(&mut gate.up, id, event).await;
+        let row = gate.row("task", [cards, cards, 0, 0, 0]).await;
+        assert_eq!(row["offer"], offer);
+    }
+    gate.up.stop().await.unwrap();
+}
+
 /// A rule that has its earlier value again on the seventh day was undone, and on the eighth
 /// it was changed.
 #[tokio::test]
