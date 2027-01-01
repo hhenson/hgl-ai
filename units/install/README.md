@@ -865,8 +865,8 @@ keeps its own staged commands.
   rolled last. Until then the login starts the staged program. Doctor warns of that, and a stage may
   still replace it.
 - It makes the checks that are described there, of the health and of the staged cap. For cap it
-  asks the profile `seat` alone. **Cap on macOS does not use `cap.unit_places` yet, so it is
-  expected to refuse each command today.** Name none in `--units` until a cap that does is staged (#7986).
+  asks the profile `seat` alone. Cap on macOS uses `cap.unit_places` since #7986. An older staged
+  cap refuses each command: stage a newer one before you name any in `--units`.
 - The agent has the unit from root's step on, so the place can already have a newer program. Then
   the command names its release, and `--release` with that one accepts it. It never changes the
   program in the place.

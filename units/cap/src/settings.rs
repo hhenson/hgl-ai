@@ -100,7 +100,7 @@ pub(crate) struct CapSettings {
     pub census_retries: u32,
     pub author_cpu_weight: u32,
     pub author_weight_recheck: Duration,
-    /// Used on Linux only.
+    /// The directory of the units' protected places, on Linux and macOS.
     pub unit_places: Option<PathBuf>,
 }
 
