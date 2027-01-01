@@ -20,7 +20,7 @@ use serde_json::json;
 
 use super::{
     Held, Preparer,
-    outcome::{Out, TAP},
+    outcome::{FORGE_TAG, Out, TAP},
     prove::{Looked, earlier},
     question::{RECHECK, is_overridden, remove_step, valid_yes},
     rehearse::{Late, REHEARSAL},
@@ -134,6 +134,9 @@ impl Preparer {
             let Some(step) = steps.iter().find(|step| !held.run.done(step)) else {
                 return Ok(None);
             };
+            if held.run.done(FORGE_TAG) {
+                self.keep_turn(&r.repo);
+            }
             let (tag, cut) = match self.before_step(r, held, publisher, step).await {
                 Ok(target) => target,
                 Err(e) if e.is::<HubError>() => return Err(e),

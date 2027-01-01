@@ -66,7 +66,13 @@ fn describe(record: &Value, step: &Value, room: usize) -> String {
     let errors = rows(&record["errors"]).filter(of).map(|e| (e, "file"));
     let details: Vec<_> = tests.chain(errors).collect();
     if details.is_empty() {
-        return cut(step["reason"].as_str().unwrap_or_default(), room);
+        if let Some(reason) = step["reason"].as_str().filter(|s| !s.trim().is_empty()) {
+            return cut(reason, room);
+        }
+        if let Some(code) = step["exit"].as_i64() {
+            return cut(&format!("exit code {code}"), room);
+        }
+        return cut("no reason or exit code recorded", room);
     }
     share(&details, room, |(row, key), room| {
         let label = row[*key].as_str().unwrap_or_default();

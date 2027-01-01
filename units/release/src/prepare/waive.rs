@@ -127,7 +127,7 @@ impl Preparer {
         repo: &str,
         waiver: Waiver<'_>,
     ) -> Result<Result<Changed, String>> {
-        let _busy = self.busy.lock().await;
+        let _turn = self.take(repo).await;
         let hub = self.hub.as_ref();
         let key = key(id);
         let prior = hub.doc_get(&key).await?;
