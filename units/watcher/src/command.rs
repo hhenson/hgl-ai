@@ -8,7 +8,7 @@ use hgl_ai_kit::command::{self, Command, Ctx, Done, Usage, WithValue};
 use serde_json::{Value, json};
 
 use crate::disk;
-use crate::readers;
+use crate::readers::{self, Placements};
 use crate::{schema, service, stall};
 
 pub const USAGE: &str = "usage: hgl-ai watcher <serve|check|health|override>";
@@ -59,7 +59,11 @@ pub fn grouped_health(cmd: &dyn Command, ctx: &Ctx) -> Result<Done> {
 /// `hgl-ai watcher check`: run every check once and print what a tick would publish,
 /// without publishing anything or touching the ledger.
 pub async fn run_check(hub: &dyn Hub) -> Result<Done> {
-    let (stalls, picture) = service::check_once(hub).await?;
+    run_check_with_placements(hub, &Placements::new()).await
+}
+
+pub async fn run_check_with_placements(hub: &dyn Hub, fallback: &Placements) -> Result<Done> {
+    let (stalls, picture) = service::check_once_with_placements(hub, fallback).await?;
     let bodies: Vec<Value> = stalls.iter().map(|s| s.body.clone()).collect();
     for stall in &stalls {
         let (id, _) = stall::contract(&stall.body);

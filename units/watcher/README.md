@@ -42,8 +42,9 @@ This is a time-out inside a part and no timed job (hgl-ai#999, Q3, option a).
 
 `watcher.largest` caps each disk list in `watcher check` at five entries by
 default. `watcher.reopen_after` sets the heartbeat watch's delay after an error.
-The delay defaults to 30 seconds. During a rules read failure it uses the last
-validated value it saw.
+The delay defaults to 30 seconds. If rules change during a pending retry, the
+watcher uses the new delay from the original failure time. During a rules read
+failure it uses the last validated value it saw.
 `watcher.wait` sets the answer deadline of each new `watcher override` request
 and defaults to 300 seconds. The command reads rules with its operator
 connection, which already has document read access. The rules do not authorize
@@ -56,8 +57,9 @@ Deploy State (#7003) and Notifier (#7004) with v4 support before setting
 Owner notifications also require a matching Notifier urgent rule.
 
 Set `watcher.placements` in `doc.rules.v2` by host and unit. Each value is the
-service's hub identity. Move any existing host-file placements into rules when
-upgrading. The default inventory is empty.
+service's hub identity. Each live entry overrides the corresponding host and unit
+in `[watcher.placements]` in the host file. Omitted entries use the host-file
+values. The default inventory is empty.
 
 ```json
 {"watcher": {"placements": {"host-a": {"state": "state", "builder": "builder.host-a"}}}}

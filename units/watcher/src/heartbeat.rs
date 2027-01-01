@@ -35,26 +35,46 @@ impl Drop for Deadline {
 /// Keep the deadline on `hub`. `round` is held for each check, as for a tick's round.
 pub(crate) fn keep(hub: Arc<dyn Hub>, round: Arc<Mutex<()>>) -> Deadline {
     Deadline(tokio::spawn(async move {
-        let clock = hub.clock();
         let mut reopen_after = WatcherRules::default().reopen_after;
         loop {
             let Err(e) = follow(hub.as_ref(), &round, &mut reopen_after).await;
             tracing::warn!("the scheduler's heartbeat is watched again after: {e}");
-            // The watch may have failed to open, or ended before seeing a rules revision.
-            match hub.doc_get(RULES_KEY).await {
-                Ok(Some(doc)) => {
-                    if let Ok(rules) = Rules::from_value(&doc.value) {
-                        reopen_after = rules.watcher.reopen_after;
-                    }
-                }
-                Ok(None) => reopen_after = WatcherRules::default().reopen_after,
-                Err(_) => {}
-            }
-            clock
-                .until(clock.now() + TimeDelta::seconds(reopen_after.into()))
-                .await;
+            wait_to_reopen(hub.as_ref(), &mut reopen_after).await;
         }
     }))
+}
+
+/// Recompute the deadline from the original failure time when the rules change.
+async fn wait_to_reopen(hub: &dyn Hub, reopen_after: &mut u32) {
+    let clock = hub.clock();
+    let failed_at = clock.now();
+    let mut updates = hub.doc_watch(RULES_KEY).await.ok();
+    loop {
+        // Read after subscribing so changes during the read also wake the wait.
+        match hub.doc_get(RULES_KEY).await {
+            Ok(Some(doc)) => {
+                if let Ok(rules) = Rules::from_value(&doc.value) {
+                    *reopen_after = rules.watcher.reopen_after;
+                }
+            }
+            Ok(None) => *reopen_after = WatcherRules::default().reopen_after,
+            Err(_) => {}
+        }
+        let until = failed_at + TimeDelta::seconds((*reopen_after).into());
+        let Some(watch) = updates.as_mut() else {
+            clock.until(until).await;
+            return;
+        };
+        tokio::select! {
+            biased;
+            revision = watch.next() => {
+                if written(revision).is_err() {
+                    updates = None;
+                }
+            }
+            () = clock.until(until) => return,
+        }
+    }
 }
 
 /// The current heartbeat. One that does not pass its contract counts as none.
@@ -183,7 +203,7 @@ mod tests {
     /// The hub deletes a bucket and makes it again: the watch ends with an error, so it is
     /// opened anew after the wait, and the new one reports what the old one could not see.
     #[tokio::test]
-    async fn a_watch_that_ends_is_opened_again_after_the_wait_and_reports() {
+    async fn removing_the_reopen_override_shortens_a_pending_retry() {
         let clock = ScriptedClock::at_epoch();
         let start = clock.now();
         let (until, mut waited) = watch::channel(None);
@@ -196,10 +216,11 @@ mod tests {
             "schedules": 1, "armed": 1, "overdue": 0
         });
         let scheduler = mem.connect("scheduler");
-        mem.connect("rules")
+        let rules = mem.connect("rules");
+        let revision = rules
             .doc_create(
                 RULES_KEY,
-                json!({ "stall_limits": { "scheduler_stale": "2m" }, "watcher": { "reopen_after": 10 } }),
+                json!({ "stall_limits": { "scheduler_stale": "2m" }, "watcher": { "reopen_after": 86400 } }),
             )
             .await
             .unwrap();
@@ -213,7 +234,17 @@ mod tests {
         checked.reached().await;
         mem.remake_stream("KV_doc_scheduler");
         checked.open();
-        let reopened = start + TimeDelta::seconds(10);
+        let overridden = start + TimeDelta::days(1);
+        waited.wait_for(|t| *t == Some(overridden)).await.unwrap();
+        rules
+            .doc_update(
+                RULES_KEY,
+                json!({"stall_limits": {"scheduler_stale": "2m"}}),
+                revision,
+            )
+            .await
+            .unwrap();
+        let reopened = start + TimeDelta::seconds(30);
         waited.wait_for(|t| *t == Some(reopened)).await.unwrap();
 
         scheduler.doc_create(HEARTBEAT_KEY, beat).await.unwrap();

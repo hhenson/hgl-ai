@@ -2560,6 +2560,65 @@ async fn incomplete_reader_check_preserves_other_stalls() {
 }
 
 #[tokio::test]
+async fn placement_entries_override_and_fall_back_individually() {
+    let (mem, _) = MemoryHub::scripted();
+    let watcher = mem.connect("watcher");
+    let rules = mem.connect("rules");
+    let fallback = BTreeMap::from([
+        (
+            "host-a".into(),
+            BTreeMap::from([
+                ("builder".into(), "builder.old".into()),
+                ("state".into(), "state".into()),
+            ]),
+        ),
+        (
+            "host-b".into(),
+            BTreeMap::from([("builder".into(), "builder.host-b".into())]),
+        ),
+    ]);
+    let rev = rules
+        .doc_create("doc.rules.rules", json!({}))
+        .await
+        .unwrap();
+    let current = || async {
+        service::check_once_with_placements(&watcher, &fallback)
+            .await
+            .unwrap()
+            .1
+            .rules
+            .watcher
+            .placements
+    };
+    assert_eq!(current().await, fallback);
+    let rev = rules
+        .doc_update(
+            "doc.rules.rules",
+            json!({"watcher": {
+                "placements": {"host-a": {"builder": "builder.new"}}
+            }}),
+            rev,
+        )
+        .await
+        .unwrap();
+    let mut expected = fallback.clone();
+    expected
+        .get_mut("host-a")
+        .unwrap()
+        .insert("builder".into(), "builder.new".into());
+    assert_eq!(current().await, expected);
+    rules
+        .doc_update(
+            "doc.rules.rules",
+            json!({"watcher": {"placements": {}}}),
+            rev,
+        )
+        .await
+        .unwrap();
+    assert_eq!(current().await, fallback);
+}
+
+#[tokio::test]
 async fn disk_output_uses_the_current_rules_count() {
     let (mem, clock) = MemoryHub::scripted();
     let watcher = mem.connect("watcher");
