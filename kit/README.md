@@ -27,6 +27,7 @@ A package of its own: the root workspace does not see it, and it links no crate 
 | `way` | The override, its record, a message set aside, the reply, health, up, alive. |
 | `log` | `tracing` to standard error, filtered by `HGL_AI_LOG`. |
 | `redact` | The masking rule: credentials and home paths, in a text, a byte range or a diff; `credentials`, without the home paths; the escape and the cut of one line. |
+| `schedule` (feature `schedule`) | Decode and check `doc.rules.v2` schedule rows, cron fields and windows. Use `ScheduleDef::check_for_key` with the map key and effective minimum period. |
 | `windows` | Windows only. Pinned directories and file locks. `job` assigns a waiting worker to a private Job Object with a tree-wide commit limit and drains it before reuse. |
 | `testing` | `hub_suite`, `schema`, `player`, `command_player`, `contract`, `relay`; `hub_process` and `layout`, a real `nats-server` with the layout of the `hub.toml` files applied. |
 
@@ -40,7 +41,12 @@ the operator by the common `hub.toml`'s.
 
 `Message::accepted_at()` returns the hub's original storage time for a request
 or reply. A retained retry keeps that record's time and place. Use `place.seq`
-for stream order. The sender's clock remains in `env.time`.
+for stream order. The sender's clock supplies `env.time` by default.
+
+For a durable event, persist the id, firing time and body together. On every
+attempt publish `Draft::new(kind, body).id(id).event_time(fired)`. The hub
+still measures the duplicate window from storage. Requests, replies and notes
+use the clock at sending.
 
 `Hub::event_next(filters, &after, &through)` reads the events up to a fixed place with
 no consumer and no acknowledgement. Take `through` once from `Hub::events_tail()`, begin
