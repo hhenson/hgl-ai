@@ -449,11 +449,11 @@ jq -e '
     ([.usage_dispatch.guards[]|select(.profile=="codex-h-hn-mac192" and .account=="ed531c3480fa"
       and .limits==[{scope:"all",window:"week",stop_at_pct:98}])|.model]|sort == ["b","c"])' "$hub/doc" >/dev/null
 refuses linux away codex
-# Model aa sorts before b. The waiver stays with b even when b has two offers.
+# The new offer sorts first. Repeat the waived offer in a second role.
 cp "$hub/doc" "$b/previous"
 jq '.models.aa={family:"gpt"} |
     .mix[0].models += [{model:"aa",accounts:["codex-h-hn"]}] |
-    .mix[1].models += [{model:"b",accounts:["codex-h-hn"]}] |
+    .mix[1].models += [.mix[0].models[1]] |
     .usage_dispatch.guards["codex-h-hn-mac192"].waivers=[{owner_comment:1}]' "$b/previous" >"$hub/doc"
 remote codex codex-h-hn-mac192 rules >/dev/null
 remote codex codex-h-hn-mac192 set
