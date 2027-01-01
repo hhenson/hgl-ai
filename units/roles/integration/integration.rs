@@ -1149,11 +1149,7 @@ impl Fixture {
 
     /// The same for `role`, which was made after [`Fixture::groups`]: both turns have to read
     /// the same groups.
-    fn orphaned(&self, mut role: Command) {
-        assert_eq!(role.get_program(), self.role());
-        for name in ["started", "never"] {
-            self.fifo(name);
-        }
+    fn orphaned(&self, role: Command) {
         self.adaptor(
             r#"trap 'kill "$!" || :; echo last >>"$9/file"; echo ended >run-ended; exit 1' TERM
 # Its role's pipes are gone: a word on stderr would kill the shell before its trap.
@@ -1162,6 +1158,16 @@ cat never &
 echo up >started
 wait"#,
         );
+        self.killed_in_its_run(role);
+        self.adaptor("exec run/program \"$@\"");
+    }
+
+    /// Kill `role` once its run has written to `started`.
+    fn killed_in_its_run(&self, mut role: Command) {
+        assert_eq!(role.get_program(), self.role());
+        for name in ["started", "never"] {
+            self.fifo(name);
+        }
         let mut role = role
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -1172,7 +1178,6 @@ wait"#,
         role.kill().unwrap();
         role.wait().unwrap();
         assert!(!self.root.join("run-ended").exists());
-        self.adaptor("exec run/program \"$@\"");
     }
 }
 

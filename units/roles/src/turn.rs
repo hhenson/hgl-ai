@@ -47,6 +47,13 @@ pub(crate) fn claim_lock(env: &Env, key: &str) -> Result<File> {
     }
 }
 
+/// Put the turn's ID alone into the claim lock of a reader, before tree is asked. By it the
+/// bridge knows that the task's locks say nothing of this turn (units/bridge, `claims.rs`).
+fn name_turn(claim: &File, turn: &str) -> std::io::Result<()> {
+    claim.set_len(0)?;
+    std::os::unix::fs::FileExt::write_all_at(claim, turn.as_bytes(), 0)
+}
+
 pub(crate) fn state_dir(env: &Env) -> Result<PathBuf> {
     let dir = state_path(env)?;
     std::fs::create_dir_all(&dir)?;
@@ -1307,6 +1314,25 @@ fn refuse_ready(j: &Job, result: &mut Value, head: &str, why: &str) {
 
 #[cfg(test)]
 #[test]
+fn a_reader_s_claim_lock_has_the_id_of_its_last_turn_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = Env::from([("XDG_STATE_HOME".into(), dir.path().as_os_str().into())]);
+    let key = "host-a=demo=12=read-review";
+    for turn in ["20261219T100000Z-a-longer-turn", "20261219T110000Z-turn"] {
+        let claim = claim_lock(&env, key).unwrap();
+        assert_eq!(claim_lock(&env, key).unwrap_err().to_string(), "in-use");
+        // The author's turn, and another reader's.
+        for other in ["host-a=demo=12", "host-a=demo=12=read-review-final"] {
+            claim_lock(&env, other).unwrap();
+        }
+        name_turn(&claim, turn).unwrap();
+        let file = state_dir(&env).unwrap().join(format!("{key}.lock"));
+        assert_eq!(std::fs::read_to_string(file).unwrap(), turn);
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn a_refused_ready_has_its_reason_redacted_on_one_line_and_bounded() {
     let job = Job::parse(&crate::job::example("assign")).unwrap();
     let head = "a".repeat(40);
@@ -1388,13 +1414,17 @@ async fn execute(
     if j.apart() {
         return crate::escalate::turn(env, j, out, control).await;
     }
-    let key = j.key();
-    let _claim = claim_lock(env, &key)?;
+    let (key, locks) = (j.key(), j.locks());
+    let claim = claim_lock(env, &locks)?;
     // A role can be killed while its run goes on. End that run before tree
     // refreshes the checkout or a round end commits what it is still writing. Only then may
     // `make` ask for the claim of the dead writer: tree does not look for its processes.
-    let runs = RunLock::new(env, &key)?;
+    let runs = RunLock::new(env, &locks)?;
     let idle = runs.settle().await?;
+    let reads = j.review.is_some();
+    if reads {
+        name_turn(&claim, &j.turn_id)?;
+    }
     let make = j.make();
     let stop = control.stop.clone();
     let made = control
@@ -1408,8 +1438,14 @@ async fn execute(
         .await;
     let result = match made {
         // An ended make can have taken the tree: free it below.
-        _ if control.ended().is_some() => Err(anyhow::anyhow!("ended before the run")),
-        Err(e) if e.is::<launch::Interrupted>() => Err(e),
+        _ if control.ended().is_some() => {
+            drop(idle);
+            Err(anyhow::anyhow!("ended before the run"))
+        }
+        Err(e) if e.is::<launch::Interrupted>() => {
+            drop(idle);
+            Err(e)
+        }
         Ok(made) => run_held(env, j, &made, (&runs, idle), out, control).await,
         Err(e) => {
             let way = match e.downcast_ref::<launch::Refusal>().map(|r| r.code.as_str()) {
@@ -1434,22 +1470,32 @@ async fn execute(
     // Even a rejected task file or a busy local lock owes this user a free.
     // Never trust a returned key to select a different tree for release.
     let free = json!({"key":key,"user":make["user"]});
-    let released = control
-        .step(launch::request(
-            env,
-            "hgl-ai",
-            &["tree", "free"],
-            &free,
-            &stop,
-        ))
-        .await
-        .and_then(|v| {
-            ensure!(
-                v["key"] == key && v["freed"] == true,
-                "tree user was not held"
-            );
-            Ok(())
-        });
+    // The next user of the tree looks at other locks than a reader's. So a reader keeps the
+    // tree while its run may go on.
+    let over = if reads {
+        runs.settle().await.map(drop)
+    } else {
+        Ok(())
+    };
+    let released = match over {
+        Ok(()) => control
+            .step(launch::request(
+                env,
+                "hgl-ai",
+                &["tree", "free"],
+                &free,
+                &stop,
+            ))
+            .await
+            .and_then(|v| {
+                ensure!(
+                    v["key"] == key && v["freed"] == true,
+                    "tree user was not held"
+                );
+                Ok(())
+            }),
+        Err(e) => Err(anyhow::anyhow!("this turn's run may go on: {e:#}")),
+    };
     let ended = control.ended();
     if let (Err(prep), Some((why, ending))) = (&result, &ended) {
         tracing::warn!(%prep, ?released, "ended before the run");
