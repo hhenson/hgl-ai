@@ -9,7 +9,10 @@ use crate::{
     settled::{self, Outcome},
 };
 use anyhow::{Context, Result, bail, ensure};
-use hgl_ai_kit::windows::{identity, job};
+use hgl_ai_kit::windows::{
+    identity,
+    job::{self, End},
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -21,6 +24,7 @@ use std::{
     path::Path,
     process::{Child, ChildStdout, Command, Stdio},
     ptr,
+    time::{Duration, Instant},
 };
 use windows_sys::Win32::{
     Foundation::{ERROR_ALREADY_EXISTS, GetLastError},
@@ -320,8 +324,10 @@ pub fn own(
             .arg(hub::LiveStepWidth::new().reread().to_string())
             .stdout(Stdio::null());
         let name = target.to_str().context("invalid step")?;
-        let outcome = checkout.with_step(name, |held, bytes| {
-            execute(&mut worker, bytes, held, &stop, || admit(settled::ADMITTED))
+        let (_, outcome) = checkout.with_step(name, |held, step| {
+            execute(&mut worker, Limits::of(step), held, &stop, || {
+                admit(settled::ADMITTED)
+            })
         })?;
         drop(checkout);
         let bytes = serde_json::to_vec(&outcome)?;
@@ -335,39 +341,58 @@ pub fn own(
     }
 }
 
+/// What one worker and its descendants may use.
+#[derive(Clone, Copy)]
+struct Limits {
+    bytes: u64,
+    /// From the release of the worker.
+    time: Duration,
+}
+
+impl Limits {
+    fn of(step: &crate::Step) -> Self {
+        Self {
+            bytes: step.memcap_bytes(),
+            time: step.time_limit(),
+        }
+    }
+}
+
+/// Run one worker to its end, a stop or its time limit. The job is empty when this returns.
 fn execute(
     command: &mut Command,
-    bytes: u64,
+    limits: Limits,
     checkout: &mut Checkout,
     stop: &OwnedHandle,
     admit: impl FnOnce() -> Result<()>,
-) -> Result<Outcome> {
+) -> Result<(End, Outcome)> {
     let mut worker = command.stdin(Stdio::piped()).spawn()?;
-    let job = job::assign(&worker, bytes)?;
+    let job = job::assign(&worker, limits.bytes)?;
     let (ended, status) = checkout.supervise(|| {
         let ended = (|| {
             admit()?;
             // Cancellation can arrive between Git and a step, or between
             // steps. Check once before unblocking each new worker.
             if job::stopping(stop)? {
-                return Ok(true);
+                return Ok(End::Stopped);
             }
+            let deadline = Instant::now()
+                .checked_add(limits.time)
+                .context("time limit out of range")?;
             worker.stdin.take().unwrap().write_all(&[1])?;
-            job::wait_for_end(&worker, stop)
+            job::wait_for_end_until(&worker, stop, deadline)
         })();
         // Even loss of the reply pipe must not strand the checkout.
         job.finish()?;
         Ok((ended, worker.wait()?))
     })?;
-    let stopped = ended?;
-    Ok(Outcome {
-        status: if stopped {
-            BuildStatus::Stopped
-        } else if status.success() {
-            BuildStatus::Pass
-        } else {
-            BuildStatus::Fail
-        },
-        code: if stopped { None } else { status.code() },
-    })
+    let end = ended?;
+    let (status, code) = match end {
+        End::Stopped => (BuildStatus::Stopped, None),
+        // The exit code is that of the forced end, and says nothing of the step.
+        End::Deadline => (BuildStatus::Fail, None),
+        End::Worker if status.success() => (BuildStatus::Pass, status.code()),
+        End::Worker => (BuildStatus::Fail, status.code()),
+    };
+    Ok((end, Outcome { status, code }))
 }

@@ -315,6 +315,64 @@ artifacts = ["alias/secret.txt"]
     next.exit(true);
 }
 
+/// The step waits for an event that nobody sets, so only its time limit can end it.
+#[test]
+fn a_step_that_never_ends_reaches_its_time_limit_and_frees_the_checkout() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    let source = dir.path().join("source");
+    crate::revision::revisions(&source);
+    let head = crate::revision::commit(
+        &source,
+        r#"
+repo = "tiny"
+[[step]]
+name = "hang"
+time = "1s"
+run.windows = "$null = [Threading.ManualResetEvent]::new($false).WaitOne()"
+[[step]]
+name = "after"
+run.windows = "exit 0"
+"#,
+    );
+    let fetched = root.join("jobs").join(SECOND);
+    for (mode, tree, request) in [
+        (
+            "--prepared",
+            &source,
+            json!({"cmd":"run","id":FIRST,"step":"hang"}),
+        ),
+        (
+            "--fetch",
+            &fetched,
+            json!({"cmd":"run","id":SECOND,"head":head}),
+        ),
+    ] {
+        let mut service = Service::spawn(&root, &source, "hang", mode);
+        assert_eq!(service.read()["status"], "active");
+        let id = request["id"].clone();
+        service.ask(request, "running");
+        let result = service.ask(json!({"cmd":"wait","id":id}), "fail");
+        assert!(result["code"].is_null(), "{result}");
+        assert!(Checkout::try_open(tree).unwrap().is_some(), "{mode}");
+        if mode == "--prepared" {
+            // The same tree takes the next step.
+            service.ask(json!({"cmd":"run","id":THIRD,"step":"after"}), "running");
+            service.ask(json!({"cmd":"wait","id":THIRD}), "pass");
+        } else {
+            let steps = result["steps"].as_array().unwrap();
+            assert_eq!(steps.len(), 1, "{result}");
+            assert_eq!(steps[0]["status"], "fail", "{result}");
+            assert_eq!(steps[0]["reason"], "reached its 1s time limit", "{result}");
+            let log = root.join("results").join(SECOND).join("step-0.log");
+            let log = fs::read_to_string(log).unwrap();
+            assert!(log.contains("step hang reached its 1s time limit"), "{log}");
+        }
+        service.ask(json!({"cmd":"handover"}), "handover");
+        service.exit(true);
+    }
+}
+
 // Re-enter this test binary as a PowerShell child. A distinct exit code
 // proves that the harness actually ran the probe, even if a filter changes.
 #[test]

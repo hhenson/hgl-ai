@@ -7,11 +7,9 @@ use std::time::Duration;
 /// How many of a host's last builds tell how long one takes there.
 const SAMPLE: usize = 20;
 
-/// The TEST slots of one repository by host, and the builds that use them or wait for them.
-pub(super) struct Tests {
-    repo: String,
-    rows: hgl_ai_kit::HeldDocs,
-}
+/// By host, how many builds of one repository use its TEST slots and how many wait for them.
+/// One that is known to end for a newer ask takes no place.
+pub(super) struct Tests(BTreeMap<String, (u64, u64)>);
 
 /// Where the pending build `r` is or will be. One that was accepted has a host once it is chosen.
 fn host_of(r: &Value) -> Option<&str> {
@@ -67,15 +65,7 @@ impl Tests {
     /// `build`, the counts of all places of `host`, or those of its TEST `slots` where these
     /// are the fuller ones.
     pub(super) fn tighter(&self, host: &str, slots: u64, build: Value) -> Value {
-        let (mut used, mut waiting) = (0u64, 0u64);
-        for r in self.rows.values().map(|d| &d.value) {
-            if pending(r) && queue::test_repo(r) == Some(&self.repo) && host_of(r) == Some(host) {
-                match r["status"] == "running" {
-                    true => used += 1,
-                    false => waiting += 1,
-                }
-            }
-        }
+        let (used, waiting) = self.0.get(host).copied().unwrap_or_default();
         let tests = json!({"slots":slots,"used":used,"waiting":waiting});
         let ((all, before), (own, same)) = (line(&build), line(&tests));
         let fuller =
@@ -86,10 +76,26 @@ impl Tests {
 
 impl Worker {
     pub(super) async fn tests(&self, h: &dyn Hub, repo: &str) -> Result<Tests> {
-        Ok(Tests {
-            repo: repo.to_owned(),
-            rows: self.history(h).await?,
-        })
+        let history = self.history(h).await?;
+        let mut hosts = BTreeMap::<_, (u64, u64)>::new();
+        for r in history.values().map(|d| &d.value) {
+            if !pending(r) || queue::test_repo(r) != Some(repo) {
+                continue;
+            }
+            let Some(host) = host_of(r) else {
+                continue;
+            };
+            // Its host may not have stopped it yet.
+            if self.superseded(h, r).await?.is_some() {
+                continue;
+            }
+            let (used, waiting) = hosts.entry(host.to_owned()).or_default();
+            match r["status"] == "running" {
+                true => *used += 1,
+                false => *waiting += 1,
+            }
+        }
+        Ok(Tests(hosts))
     }
 
     /// The TEST slots for `repo` that are in force at `host`, by the start `owner` of its
