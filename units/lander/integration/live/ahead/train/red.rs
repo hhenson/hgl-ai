@@ -321,7 +321,7 @@ async fn the_only_member_of_a_red_unit_goes_back_once_and_the_rest_lands() -> Re
             line.contains(&format!("next linux-x86_64: {kind}")),
             "{line}"
         );
-        assert!(line.contains(", step "), "{line}");
+        assert!(line.contains(": step "), "{line}");
 
         play.is_refused_again(35, "land-35-again").await?;
         play.stop().await?;
@@ -389,7 +389,7 @@ async fn several_members_of_a_red_unit_are_halved_by_builds_of_that_unit_alone()
         };
         assert_eq!(*pr, culprit);
         let before: Vec<_> = (34..culprit).map(|pr| format!("#{pr}")).collect();
-        let said = "(it passes with only the changes before this one, ";
+        let said = "(passes with only ";
         assert_eq!(line.contains(said), !before.is_empty(), "{line}");
         assert!(line.contains(&before.join(", ")), "{line}");
         play.stop().await?;
@@ -432,11 +432,11 @@ async fn later_of_two(red: Rule, culprit: u64, probes: &[&[u64]]) -> Result<()> 
     assert_eq!(*pr, culprit);
     let before: Vec<_> = (34..culprit).map(|pr| format!("#{pr}")).collect();
     let said = format!(
-        "(it passes with only the changes before this one, {}: ",
+        "(passes with only {}; fails with this change): ",
         before.join(", ")
     );
     assert!(line.contains(&said), "{line}");
-    assert!(line.contains(", step "), "{line}");
+    assert!(line.contains(": step "), "{line}");
     play.stop().await
 }
 
@@ -516,7 +516,7 @@ async fn a_unit_that_fails_for_a_change_elsewhere_does_not_blame_its_own_member(
         let [(35, line)] = &back[..] else {
             panic!("{n}: {back:?}");
         };
-        let said = "(it passes with only the changes before this one, #34: ";
+        let said = "(passes with only #34; fails with this change): ";
         assert!(line.contains(said), "{line}");
         play.stop().await?;
     }
