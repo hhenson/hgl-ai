@@ -15,8 +15,11 @@ use async_nats::jetstream::{
     consumer::{AckPolicy, DeliverPolicy, PullConsumer, pull},
     stream::Stream,
 };
-use futures::{StreamExt, TryStreamExt};
-use hgl_ai_kit::{Clock, HubError, UtcClock, hub::is_id};
+use futures::StreamExt;
+use hgl_ai_kit::{
+    Clock, HubError, UtcClock,
+    hub::{is_id, nats::maintenance::BucketMaintenance},
+};
 
 const BUCKET: &str = "KV_doc_builder";
 /// The kit's documents of the two requests, and of no other (`kit/README.md`, "Kit
@@ -60,6 +63,16 @@ pub async fn run(js: &Context) -> Result<()> {
 /// Purge the reads' records from before `before`, in nanoseconds since the epoch. Gives
 /// how many went, and how many keys the bucket then holds, markers included.
 async fn clear(js: &Context, before: i128, page: usize) -> Result<(u64, u64)> {
+    let lock = BucketMaintenance::acquire(js, "builder").await?;
+    let mut purging = false;
+    let result = scan(js, before, page, &mut purging).await;
+    if !purging {
+        lock.finish().await?;
+    }
+    result
+}
+
+async fn scan(js: &Context, before: i128, page: usize, purging: &mut bool) -> Result<(u64, u64)> {
     let mut bucket = js.get_stream(BUCKET).await?;
     let (mut from, mut purged) = (1, 0);
     loop {
@@ -70,13 +83,21 @@ async fn clear(js: &Context, before: i128, page: usize) -> Result<(u64, u64)> {
         });
         let mut purges = futures::stream::iter(purges).buffer_unordered(AT_ONCE);
         let earlier = purged;
-        while let Some(done) = purges.try_next().await.map_err(|e| {
-            let why = format!("stopped after {purged} records, run it again to go on: {e}");
-            anyhow::Error::new(e).context(why)
-        })? {
+        // A failed request can also leave other buffered purges in flight.
+        // Only a fully drained batch makes it safe to release on a read error.
+        *purging = true;
+        while let Some(reply) = purges.next().await {
+            let recovery = || {
+                format!(
+                    "stopped after {purged} records, recover MAINT_doc_builder before retrying (Document maintenance)"
+                )
+            };
+            let done = reply.map_err(|e| anyhow::Error::new(e).context(recovery()))?;
+            anyhow::ensure!(done.success, "purge refused, {}", recovery());
             purged += done.purged;
         }
         drop(purges);
+        *purging = false;
         if found.end {
             break;
         }
@@ -97,17 +118,23 @@ struct Found {
     end: bool,
 }
 
-async fn find(bucket: &Stream, from: u64, before: i128, page: usize) -> Result<Found> {
-    let config = pull::Config {
+/// Reads the records of [`READS`] alone: the bucket keeps every older build, and a run
+/// without a filter would read them all again.
+fn reader(from: u64) -> pull::Config {
+    pull::Config {
         deliver_policy: DeliverPolicy::ByStartSequence {
             start_sequence: from,
         },
         ack_policy: AckPolicy::None,
+        filter_subjects: READS.map(|read| format!("{read}*")).into(),
         headers_only: true,
         inactive_threshold: READER_IDLE,
         ..Default::default()
-    };
-    let reader = bucket.create_consumer(config).await?;
+    }
+}
+
+async fn find(bucket: &Stream, from: u64, before: i128, page: usize) -> Result<Found> {
+    let reader = bucket.create_consumer(reader(from)).await?;
     let found = read(&reader, from, before, page).await;
     let deleted = bucket.delete_consumer(&reader.cached_info().name).await;
     // Why the read failed says more than why its reader stayed.
@@ -186,6 +213,19 @@ mod tests {
             }
         }
         assert!(!is_read("$KV.doc_builder.build.artifact.r1"));
+    }
+
+    #[test]
+    fn the_hub_gives_the_records_of_the_reads_alone() {
+        let config = reader(7);
+        let mut filters = config.filter_subjects.iter();
+        assert!(filters.all(|f| {
+            f.strip_suffix('*')
+                .is_some_and(|read| READS.contains(&read))
+        }));
+        assert_eq!(config.filter_subjects.len(), READS.len());
+        let from = DeliverPolicy::ByStartSequence { start_sequence: 7 };
+        assert_eq!(config.deliver_policy, from);
     }
 
     #[tokio::test(start_paused = true)]

@@ -544,6 +544,7 @@ mod tests {
         let doc = Arc::new(tokio::sync::Mutex::new(Record {
             name: key,
             revision: None,
+            lease: None,
             writing: None,
             value: Value::Null,
         }));
@@ -886,6 +887,7 @@ mod tests {
             ready: false,
             read: None,
             tree: None,
+            undo: Default::default(),
         }
     }
 
@@ -928,7 +930,7 @@ mod tests {
             let job = job(&handler).await;
             let out = role_service::finish_result(&job, &handler, result).await;
             let out = out.unwrap();
-            let done = work::finish(&handler.bus, &handler.doc, T2, &out, false).await;
+            let done = work::finish(&handler.bus, &handler.doc, (T2, T2), &out, false).await;
             assert!(done.unwrap());
             let halves = turns(&p);
             assert_eq!(halves.len(), 2);

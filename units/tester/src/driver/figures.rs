@@ -14,6 +14,7 @@ const LIMIT_GIB: u32 = crate::recipe::DEFAULT_MEMCAP_GB as u32;
 pub(super) const MOST_PEAK_RUNS: u32 = 1000;
 pub(crate) const SHORT_SLOTS: u32 = 1;
 pub(crate) const SHORT_MINUTES: u32 = 6;
+pub(crate) const SHORT_WAIT_SECONDS: u32 = 180;
 
 /// Each figure that the rules document can set, with its lowest and highest value there.
 pub(crate) const FIGURES: [(&str, u32, u32); 13] = [
@@ -34,9 +35,11 @@ pub(crate) const FIGURES: [(&str, u32, u32); 13] = [
     ("step_unmeasured_gib", 1, LIMIT_GIB),
 ];
 
-/// The builder's figures that `tester` of doc.rules.v2 does not have: the host file alone
-/// sets them.
-const HOST_FIGURES: [(&str, u32, u32); 1] = [("step_poll_ms", 100, 60_000)];
+/// Figures set only by the tester host file.
+const HOST_FIGURES: [(&str, u32, u32); 2] = [
+    ("short_wait_seconds", 0, 86_400),
+    ("step_poll_ms", 100, 60_000),
+];
 
 fn all() -> impl Iterator<Item = (&'static str, u32, u32)> {
     FIGURES.into_iter().chain(HOST_FIGURES)
@@ -58,6 +61,7 @@ pub(crate) struct Rules {
     /// Extra places for runs that usually take at most `short_minutes`.
     pub short_slots: u32,
     pub short_minutes: u32,
+    pub short_wait_seconds: u32,
     pub jobs_by_step: std::sync::Arc<std::collections::BTreeMap<String, u32>>,
     pub count_percent: u32,
     pub small: u64,
@@ -85,6 +89,7 @@ impl Rules {
             slots: 1,
             short_slots: SHORT_SLOTS,
             short_minutes: SHORT_MINUTES,
+            short_wait_seconds: SHORT_WAIT_SECONDS,
             jobs_by_step: Default::default(),
             count_percent: 100,
             small: 1024 << 20,
@@ -123,6 +128,7 @@ impl Rules {
             slots: cfg.slots.unwrap_or(cfg.concurrency.max(1)),
             short_slots: cfg.short_slots.unwrap_or(was.short_slots),
             short_minutes: cfg.short_minutes.unwrap_or(was.short_minutes),
+            short_wait_seconds: cfg.short_wait_seconds.unwrap_or(was.short_wait_seconds),
             jobs: cfg.step_jobs.map_or(was.jobs, |n| n as usize),
             count_percent: cfg.step_count_percent.unwrap_or(was.count_percent),
             small: cfg.step_small_mib.map_or(was.small, |n| u64::from(n) << 20),
@@ -175,6 +181,7 @@ impl Rules {
             "slots": self.slots,
             "short_slots": self.short_slots,
             "short_minutes": self.short_minutes,
+            "short_wait_seconds": self.short_wait_seconds,
             "step_jobs": self.jobs,
             "step_count_percent": self.count_percent,
             "step_small_mib": self.small >> 20,
@@ -432,7 +439,7 @@ mod tests {
                 "step_pool_gib=0 step_reserve_gib={reserve} step_backfill_seconds=120 \
                  slots=1 short_slots=1 short_minutes=6 step_jobs=8 step_count_percent=100 step_small_mib=1024 step_peak_runs=10 step_peak_margin_percent=10 \
                  step_peak_margin_mib=256 step_unmeasured_gib=32 \
-                 step_poll_ms=1000"
+                 short_wait_seconds=180 step_poll_ms=1000"
             )
         );
         // A misspelt one is refused, as in the builder's host file.
@@ -479,7 +486,14 @@ mod tests {
             assert_eq!(entry["maximum"], MAX_AFTER_FAILURE_MINUTES);
         }
         for (name, low, high) in HOST_FIGURES {
-            assert!(!rows.contains_key(name), "the document sets {name} now");
+            if let Some(prop) = rows.get(name) {
+                let row = &prop["additionalProperties"];
+                assert_eq!(row["minimum"], low, "tester.{name}");
+                assert_eq!(row["maximum"], high, "tester.{name}");
+            }
+            if name == "short_wait_seconds" {
+                continue;
+            }
             let row = &schema["properties"]["builder"]["properties"][name];
             let row = &row["additionalProperties"];
             assert_eq!(
@@ -543,7 +557,10 @@ mod tests {
                 let rules = Rules::new(&read(&format!("{name}={value}")), RAM).unwrap();
                 assert_eq!(rules.report()[name], value, "{name}");
             }
-            for bad in [low - 1, high + 1] {
+            for bad in [low.checked_sub(1), high.checked_add(1)]
+                .into_iter()
+                .flatten()
+            {
                 let why = Rules::new(&read(&format!("{name}={bad}")), RAM).unwrap_err();
                 assert!(why.starts_with(name), "{why}");
             }

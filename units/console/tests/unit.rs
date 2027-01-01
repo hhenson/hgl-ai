@@ -5,10 +5,13 @@ mod inputs;
 use std::{pin::pin, sync::Arc};
 
 use hgl_ai_console::{
-    feed::{self, Feed},
+    feed::{self, Feed, Turns},
     settings::{Live, Settings},
 };
-use hgl_ai_kit::{Hub, hub::memory::MemoryHub};
+use hgl_ai_kit::{
+    Hub,
+    hub::{Draft, memory::MemoryHub},
+};
 use inputs::CONTRACTS;
 use serde_json::{Value, json};
 
@@ -496,6 +499,101 @@ async fn a_timeline_is_read_with_all_its_parts() {
     assert_eq!(&read, rows);
 }
 
+/// The timeline's row of an event, which `bridge` publishes under `id`.
+async fn turn(bridge: &dyn Hub, id: &str, body: Value) -> Value {
+    let event = Draft::new("evt.bridge.turn", body).v(3).id(id.to_owned());
+    let place = bridge.publish(event).await.unwrap().place;
+    json!({ "kind": "evt.bridge.turn", "id": id, "place": place.seq })
+}
+
+#[tokio::test]
+async fn the_turns_that_ended_at_the_time_limit_are_counted_once_each() {
+    let hub = MemoryHub::scripted().0;
+    let bridge = hub.connect("bridge");
+    let console = hub.connect("console");
+    let of = |name: &str| {
+        let file = format!("bridge/evt.bridge.turn.v3.examples/ok/{name}.json");
+        example(&file)["body"].take()
+    };
+    let ended = |n: u32, ending: Value| {
+        let mut body = of("failed");
+        body["id"] = json!(format!("20261219T12000{n}Z-host-a-impl-demo-16-1-{n}"));
+        body["ending"] = ending;
+        body
+    };
+    let time = json!({ "kind": "limit", "limit": "time" });
+    let mut no_model = ended(5, time.clone());
+    no_model["family"] = Value::Null;
+    let mut rows = vec![
+        turn(&bridge, "e-0", of("started")).await,
+        turn(&bridge, "e-1", ended(1, time.clone())).await,
+        // The same turn again, as after a replay.
+        turn(&bridge, "e-2", ended(1, time.clone())).await,
+        turn(&bridge, "e-3", ended(2, time)).await,
+        turn(
+            &bridge,
+            "e-4",
+            ended(3, json!({ "kind": "limit", "limit": "memory" })),
+        )
+        .await,
+        turn(
+            &bridge,
+            "e-5",
+            ended(4, json!({ "kind": "crashed", "exit": 1 })),
+        )
+        .await,
+        // These ran no model.
+        turn(&bridge, "e-6", of("no-model-round-end-alone")).await,
+        turn(&bridge, "e-10", no_model).await,
+        json!({ "kind": "evt.forge.issue", "id": "e-7", "place": 1 }),
+    ];
+    let turns = Turns::default();
+    let live = Live::default();
+    let read = turns.count(&console, &rows, &live).await.unwrap();
+    assert_eq!(read, json!({ "ended": 4, "limited": 2, "unread": 0 }));
+
+    // An event that was read is not asked for again: this hub has none of them.
+    let empty = MemoryHub::scripted().0.connect("console");
+    assert_eq!(turns.count(&empty, &rows, &live).await.unwrap(), read);
+    let anew = Turns::default().count(&empty, &rows, &live).await.unwrap();
+    assert_eq!(anew, json!({ "ended": 0, "limited": 0, "unread": 8 }));
+
+    // One that the hub no longer has, and one whose place has another event now.
+    rows.push(json!({ "kind": "evt.bridge.turn", "id": "e-8", "place": 900 }));
+    rows[1]["id"] = json!("e-9");
+    rows[2]["id"] = json!("e-9");
+    let read = turns.count(&console, &rows, &live).await.unwrap();
+    assert_eq!(read, json!({ "ended": 3, "limited": 1, "unread": 3 }));
+    let none = turns.count(&console, &[], &live).await.unwrap();
+    assert_eq!(none, json!({ "ended": 0, "limited": 0, "unread": 0 }));
+}
+
+#[tokio::test(start_paused = true)]
+async fn of_a_worker_the_page_is_given_the_present_turn_alone() {
+    let page = Page::new();
+    let state = page.hub.connect("state");
+    let mut worker = example("state/doc.state.seat.v2.examples/ok/v3-worker-bound.json");
+    let turn = json!({ "started_at": "20261223T160000Z" });
+    worker["turn"] = turn.clone();
+    let name = "doc.state.seat.worker.impl.demo.12";
+    let at = state.doc_create(name, worker.clone()).await.unwrap();
+    let mut reader = page.reader();
+    page.beside(async {
+        reader.until(followed).await;
+        let whole = page.reader().until(|u| u["all"] == true).await;
+        assert_eq!(whole["docs"], json!({ name: { "turn": turn } }));
+        assert_eq!(whole["status"]["turn_minutes"], 120);
+
+        worker.as_object_mut().unwrap().remove("turn");
+        state.doc_update(name, worker, at).await.unwrap();
+        let update = reader
+            .until(|u| u["docs"][name] == Value::Null && !u["docs"].is_null())
+            .await;
+        assert_eq!(update["docs"], json!({ name: null }));
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_task_has_its_reviews_and_no_comment() {
     let hub = MemoryHub::scripted().0;
@@ -663,12 +761,13 @@ async fn the_page_is_not_given_who_answered() {
     let mut reader = page.reader();
     page.beside(async {
         let all = reader.until(|u| u["docs"].get(name).is_some()).await;
-        // All else stays: the answer, and what each side wrote.
+        // Keep the answer and message metadata. Load the words on demand.
         let mut named = 0;
         let messages = thread["messages"].as_array_mut().unwrap();
         for said in messages.iter_mut() {
             let said = said.as_object_mut().unwrap();
             named += usize::from(said.remove("user").is_some());
+            said.remove("body");
             said.remove("handle");
         }
         let answer = thread["answer"].as_object_mut().unwrap();
@@ -701,7 +800,7 @@ async fn the_page_has_usual_step_durations() {
         assert_eq!(update["docs"], json!({ name: { "rows": usual["rows"] } }));
 
         // A document that breaks its contract is refused and removed from the page.
-        let bad = example("state/doc.state.usual.v1.examples/bad/waiting-without-for.json");
+        let bad = example("state/doc.state.usual.v1.examples/bad/no-folded.json");
         let at = state.doc_update(name, bad, at).await.unwrap();
         let update = reader
             .until(|u| u["status"]["refused"] == json!([name]))
@@ -743,22 +842,23 @@ async fn usual_step_durations_enforce_reader_checks() {
             .await;
         assert_eq!(update["docs"], json!({ name: null }));
 
-        // Exactly 50 recent durations is accepted.
-        let mut fifty = valid.clone();
-        fifty["rows"][0]["recent_s"] = json!(vec![600; 50]);
-        let at = state.doc_update(name, fifty, at).await.unwrap();
+        let mut mixed = valid.clone();
+        mixed["rows"][0]["count"] = json!(51);
+        mixed["rows"][0]["recent_s"] = json!(vec![2400; 51]);
+        mixed["rows"][1]["count"] = json!(4);
+        mixed["rows"][2]["recent_s"] = json!([]);
+        mixed["rows"].as_array_mut().unwrap().push(json!({
+            "state": "WAITING", "usual_s": 600, "count": 1, "recent_s": [600]
+        }));
+        let expected = json!([mixed["rows"][0]]);
+        assert_eq!(
+            feed::read("doc.state.usual.v1", mixed.clone()).unwrap()["rows"],
+            expected
+        );
+        state.doc_update(name, mixed, at).await.unwrap();
         let update = reader.until(|u| u["docs"].get(name).is_some()).await;
-        assert!(update["docs"][name]["rows"].is_array());
+        assert_eq!(update["docs"][name]["rows"], expected);
         assert_eq!(update["status"]["refused"], json!([]));
-
-        // More than 50 recent durations is refused.
-        let mut fifty_one = valid.clone();
-        fifty_one["rows"][0]["recent_s"] = json!(vec![600; 51]);
-        state.doc_update(name, fifty_one, at).await.unwrap();
-        let update = reader
-            .until(|u| u["status"]["refused"] == json!([name]))
-            .await;
-        assert_eq!(update["docs"], json!({ name: null }));
 
         // Duplicate repo-wide rows (without unit) are refused too, also via feed::read.
         let mut dup_repo = valid;

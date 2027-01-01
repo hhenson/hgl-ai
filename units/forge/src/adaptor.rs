@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -18,7 +19,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use sha2::Sha256;
 use tokio::net::TcpListener;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, oneshot};
 use url::{Host, Url};
 
 use super::ForgejoForge;
@@ -49,13 +50,18 @@ mod receipts;
 pub use ready::{Figures as RefusedFigures, Row as ReadyRow};
 pub use receipts::Figures as ReceiptFigures;
 mod record;
+mod recovery;
 mod resend;
 mod risk;
+pub(crate) mod rules;
 pub use risk::Figures;
+#[cfg(target_os = "linux")]
 pub(crate) use risk::watched;
 
 mod normalize;
 mod review;
+mod standby;
+pub use standby::Figures as StandbyFigures;
 mod sync;
 pub(crate) use sync::Anchor;
 mod threads;
@@ -97,7 +103,7 @@ impl HttpFigures {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
     pub hub: HubSettings,
@@ -139,6 +145,8 @@ pub struct Settings {
     pub find: FindFigures,
     #[serde(default)]
     pub comparison: ComparisonFigures,
+    #[serde(default)]
+    pub standby: StandbyFigures,
 }
 
 struct Comparison {
@@ -180,6 +188,7 @@ struct Ingress {
     key: Hmac<Sha256>,
     main_branch: String,
     subscriptions: Vec<String>,
+    rules: Arc<rules::Rules>,
     rows: ready::Rows,
     refusals: ready::Refusals,
     comparison: Comparison,
@@ -192,6 +201,8 @@ struct Ingress {
     order: [Mutex<()>; 64],
     docs: risk::Documents,
     deferred: read::Deferred,
+    snapshots: read::Snapshots,
+    anchors: record::anchors::Queue,
     kept: resend::Kept,
     pulls: pulls::Pulls,
     tiers: tiers::Tiers,
@@ -201,6 +212,7 @@ struct Ingress {
     find: find::Texts,
     later: later::Later,
     writes: write::Writes,
+    standby: figures::Source<StandbyFigures>,
     stats: Arc<Stats>,
 }
 
@@ -226,26 +238,23 @@ impl Stats {
 }
 
 pub struct Receiver {
-    listener: TcpListener,
+    address: SocketAddr,
     ingress: Arc<Ingress>,
+    initial: Settings,
+    file: Option<PathBuf>,
 }
 
 impl Receiver {
     /// `file` is the host file that `cfg` came from: `[[forge.ready]]`, `[forge.refused]`,
     /// `[forge.comparison]`, `[forge.risk]`, `[forge.read]`, `[forge.tier]`, `[forge.landed]`,
-    /// `[forge.decided]`, `[forge.write]`, `[forge.receipt]` and `[forge.find]` are read again
-    /// there, and the landing settings in their own file.
-    pub async fn bind(cfg: &Settings, file: Option<PathBuf>, hub: Arc<dyn Hub>) -> Result<Self> {
+    /// `[forge.decided]`, `[forge.write]`, `[forge.receipt]`, `[forge.find]` and
+    /// `[forge.standby]` are read again there, and the landing settings in their own file.
+    /// [`Self::run`] binds the address.
+    pub fn new(cfg: &Settings, file: Option<PathBuf>, hub: Arc<dyn Hub>) -> Result<Self> {
         if hub.identity() != ROLE {
             return Err(invalid("expected the forge hub identity"));
         }
-        if !cfg
-            .events
-            .iter()
-            .any(|event| Delivery::supports_subscription(event))
-        {
-            return Err(invalid("no supported webhook subscriptions"));
-        }
+        rules::validate_events(&cfg.events)?;
         let http_figures = cfg.http.valid()?;
         cfg.overrides.valid()?;
         let rows = ready::Rows::new(ready::valid(cfg)?, file.clone())
@@ -265,7 +274,8 @@ impl Receiver {
         );
         let receipts = receipts::Receipts::new(cfg.receipt.valid()?, file.clone());
         let texts = cfg.find.clone().valid()?;
-        let (addr, path) = endpoint(&cfg.url)?;
+        let standby = standby::source(cfg, file.clone())?;
+        let (address, path) = endpoint(&cfg.url)?;
         let key = signing_key(Path::new(&cfg.secret_file))?;
         let token = private_text::read(Path::new(&cfg.token_file))
             .map(|s| s.trim_end_matches(['\r', '\n']).to_owned())
@@ -322,117 +332,243 @@ impl Receiver {
             .map(|repo| find::yielding(repo, http.clone(), &others))
             .collect();
         let find = find::Texts::new(copied, texts.place(), texts, file.clone());
+        let rules = Arc::new(rules::Rules::default());
+        let mut ingress = Ingress {
+            path,
+            key,
+            main_branch: cfg.main_branch.clone(),
+            subscriptions: cfg.events.clone(),
+            rules: rules.clone(),
+            rows,
+            refusals,
+            comparison,
+            turns: Default::default(),
+            claims: Default::default(),
+            queues: Default::default(),
+            review_bot: cfg.review_bot.clone(),
+            docs: risk::Documents::new(&repos, figures, file.clone()),
+            pulls,
+            tiers,
+            landings,
+            decisions,
+            receipts,
+            find,
+            later: Default::default(),
+            writes,
+            standby,
+            repos,
+            hub,
+            stats: Arc::default(),
+            deferred: Default::default(),
+            snapshots: Default::default(),
+            anchors: Default::default(),
+            kept: Default::default(),
+            order: std::array::from_fn(|_| Mutex::new(())),
+        };
+        ingress.comparison.figures.follow(&rules, |f| &f.comparison);
+        ingress.refusals.figures.follow(&rules, |f| &f.refused);
+        ingress.docs.risk.figures.follow(&rules, |f| &f.risk);
+        ingress.docs.review.figures.follow(&rules, |f| &f.risk);
+        ingress.pulls.figures.follow(&rules, |f| &f.read);
+        ingress.tiers.figures.follow(&rules, |f| &f.tier);
+        ingress.landings.figures.follow(&rules, |f| &f.landed);
+        ingress.decisions.figures.follow(&rules, |f| &f.decided);
+        ingress.writes.figures.follow(&rules, |f| &f.write);
+        ingress.receipts.figures.follow(&rules, |f| &f.receipt);
+        ingress.find.figures.follow(&rules, |f| &f.find);
+        ingress
+            .find
+            .figures
+            .limit_by_local(FindFigures::limit_visibility);
+        ingress.standby.follow(&rules, |f| &f.standby);
         Ok(Self {
-            listener: TcpListener::bind(addr).await?,
-            ingress: Arc::new(Ingress {
-                path,
-                key,
-                main_branch: cfg.main_branch.clone(),
-                subscriptions: cfg.events.clone(),
-                rows,
-                refusals,
-                comparison,
-                turns: Default::default(),
-                claims: Default::default(),
-                queues: Default::default(),
-                review_bot: cfg.review_bot.clone(),
-                docs: risk::Documents::new(&repos, figures, file),
-                pulls,
-                tiers,
-                landings,
-                decisions,
-                receipts,
-                find,
-                later: Default::default(),
-                writes,
-                repos,
-                hub,
-                stats: Arc::default(),
-                deferred: Default::default(),
-                kept: Default::default(),
-                order: std::array::from_fn(|_| Mutex::new(())),
-            }),
+            address,
+            ingress: Arc::new(ingress),
+            initial: cfg.clone(),
+            file,
         })
     }
 
-    pub async fn run(self) -> anyhow::Result<()> {
-        let ingress = self.ingress.clone();
-        ready::load(&ingress).await?;
-        risk::load(&ingress).await?;
-        tiers::load(&ingress).await?;
-        landings::load(&ingress).await?;
-        decisions::load(&ingress).await?;
-        receipts::load(&ingress).await?;
-        let service = async move {
-            // First what landed, so the scan does not report its issue as open.
-            landings::once(&ingress).await;
-            for (repo, number) in ingress.reconcile().await? {
-                ingress.defer(repo, number);
-            }
-            risk::start(&ingress).await?;
-            let mut workers = ready::workers(&ingress);
-            workers.spawn(risk::work(ingress.clone(), risk::Kind::Risk));
-            workers.spawn(risk::work(ingress.clone(), risk::Kind::OwnerReview));
-            workers.spawn(pulls::work(ingress.clone()));
-            workers.spawn(tiers::work(ingress.clone()));
-            workers.spawn(landings::work(ingress.clone()));
-            workers.spawn(decisions::work(ingress.clone()));
-            workers.spawn(receipts::work(ingress.clone()));
-            workers.spawn(resend::work(ingress.clone()));
-            workers.spawn(later::work(ingress.clone()));
-            workers.spawn(find_work(ingress.clone()));
-            let hub = Arc::new(later::LaterHub::new(ingress.clone()));
-            let running = Service::new(ROLE, env!("CARGO_PKG_VERSION"), hub)
-                .consume(&[
-                    ready::SUBJECT,
-                    tiers::SUBJECT,
-                    landings::SUBJECT,
-                    decisions::DECIDED,
-                    decisions::ANSWER,
-                    receipts::SUBJECT,
-                    receipts::BLOCKED,
-                    receipts::DONE,
-                ])
-                .ways(&["read"])
-                .start(read::Reader(ingress.clone()))
-                .await?;
-            let service = running.join();
-            let refreshes = ingress.refreshes();
-            tokio::pin!(service, refreshes);
-            tokio::select! {
-                result = &mut service => result?,
-                () = &mut refreshes => anyhow::bail!("forge refresh stopped"),
-                Some(result) = workers.join_next() => {
-                    result?;
-                    anyhow::bail!("forge worker stopped");
-                }
-            }
-            Ok::<_, anyhow::Error>(())
-        };
+    /// Serve until `stop`, first as a standby while another adaptor has the address.
+    pub async fn run(self, stop: impl Future<Output = ()>) -> anyhow::Result<()> {
+        let Self {
+            address,
+            ingress,
+            initial,
+            file,
+        } = self;
+        let rules = ingress.rules.clone();
+        let hub = ingress.hub.clone();
+        let timeout_s = initial.http.timeout_s;
+        let mut stop = std::pin::pin!(stop);
         tokio::select! {
-            result=self.serve(std::future::pending())=>result?,
-            result=service=>result?,
+            biased;
+            () = &mut stop => return Ok(()),
+            () = rules.refresh(hub.as_ref(), &initial, file.as_deref(), timeout_s) => (),
         }
-        Ok(())
+        tokio::select! {
+            result = Self::serve(address, ingress, stop) => result,
+            () = rules.follow(hub.as_ref(), &initial, file.as_deref(), timeout_s) => unreachable!(),
+        }
     }
 
-    pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
-        self.listener.local_addr()
+    async fn serve(
+        address: SocketAddr,
+        ingress: Arc<Ingress>,
+        stop: impl Future<Output = ()>,
+    ) -> anyhow::Result<()> {
+        let mut stop = std::pin::pin!(stop);
+        let hub = Arc::new(later::LaterHub::standby(ingress.clone()));
+        let standby = Service::new(ROLE, env!("CARGO_PKG_VERSION"), hub);
+        let bind = async || TcpListener::bind(address).await;
+        let bound = standby::bound(&ingress, standby, bind, stop.as_mut()).await?;
+        let Some(listener) = bound else {
+            return Ok(());
+        };
+        tokio::select! {
+            biased;
+            () = &mut stop => return Ok(()),
+            loaded = load(&ingress) => loaded?,
+        }
+        let listener = listener.into_std()?;
+        // The address stays this adaptor's until it ends, also once it takes no webhook.
+        let held = TcpListener::from_std(listener.try_clone()?)?;
+        let listener = TcpListener::from_std(listener)?;
+        let (close, closed) = oneshot::channel::<()>();
+        let mut served = std::pin::pin!(serve(listener, ingress.clone(), closed));
+        tokio::select! {
+            result = &mut served => return Ok(result?),
+            result = work(ingress.clone(), stop) => result?,
+        }
+        // Forgejo does not send a webhook again, so those that have begun are answered. All
+        // else goes on from the documents at the next start.
+        let _ = close.send(());
+        tracing::info!("stopping: no new webhook, and those that run are answered");
+        let (clock, drain_s) = (ingress.hub.clock(), ingress.standby.now().0.drain_s);
+        let end = clock.now() + Duration::from_secs(drain_s.into());
+        tokio::select! {
+            biased;
+            result = served => result?,
+            result = refuse(held) => result?,
+            () = clock.until(end) => {
+                tracing::warn!("a webhook is not answered in {drain_s}s: it is cut");
+            }
+        }
+        Ok(())
     }
 
     pub fn stats(&self) -> Arc<Stats> {
         self.ingress.stats.clone()
     }
+}
 
-    pub async fn serve(
-        self,
-        shutdown: impl Future<Output = ()> + Send + 'static,
-    ) -> std::io::Result<()> {
-        let router = Router::new().fallback(receive).with_state(self.ingress);
-        axum::serve(self.listener, router)
-            .with_graceful_shutdown(shutdown)
-            .await
+/// Until `closed`, and then until each webhook that has begun is answered.
+async fn serve(
+    listener: TcpListener,
+    ingress: Arc<Ingress>,
+    closed: oneshot::Receiver<()>,
+) -> std::io::Result<()> {
+    let router = Router::new().fallback(receive).with_state(ingress);
+    axum::serve(listener, router)
+        .with_graceful_shutdown(async { drop(closed.await) })
+        .await
+}
+
+/// Answer each new webhook at once, so that its sender does not wait for this one's end.
+async fn refuse(listener: TcpListener) -> std::io::Result<()> {
+    let router = Router::new().fallback(|| async { StatusCode::SERVICE_UNAVAILABLE });
+    axum::serve(listener, router).await
+}
+
+/// What a stop left, and what came since.
+async fn load(ingress: &Arc<Ingress>) -> anyhow::Result<()> {
+    resend::load(ingress).await?;
+    ready::load(ingress).await?;
+    risk::load(ingress).await?;
+    tiers::load(ingress).await?;
+    landings::load(ingress).await?;
+    decisions::load(ingress).await?;
+    receipts::load(ingress).await?;
+    Ok(())
+}
+
+async fn work(
+    ingress: Arc<Ingress>,
+    mut stop: Pin<&mut impl Future<Output = ()>>,
+) -> anyhow::Result<()> {
+    let mut histories = tokio::task::JoinSet::new();
+    histories.spawn(record::anchors::work(ingress.clone()));
+    let read = async {
+        // First what landed, so the scan does not report its issue as open.
+        landings::once(&ingress).await;
+        for (repo, number) in ingress.reconcile().await? {
+            ingress.defer(repo, number);
+        }
+        risk::start(&ingress).await?;
+        anyhow::Ok(())
+    };
+    tokio::select! {
+        biased;
+        () = &mut stop => return Ok(()),
+        read = read => read?,
     }
+    let mut workers = ready::workers(&ingress);
+    workers.spawn(risk::work(ingress.clone(), risk::Kind::Risk));
+    workers.spawn(risk::work(ingress.clone(), risk::Kind::OwnerReview));
+    workers.spawn(pulls::work(ingress.clone()));
+    workers.spawn(tiers::work(ingress.clone()));
+    workers.spawn(landings::work(ingress.clone()));
+    workers.spawn(decisions::work(ingress.clone()));
+    workers.spawn(receipts::work(ingress.clone()));
+    workers.spawn(resend::work(ingress.clone()));
+    workers.spawn(later::work(ingress.clone()));
+    workers.spawn(find_work(ingress.clone()));
+    let hub = Arc::new(later::LaterHub::new(ingress.clone()));
+    let started = Service::new(ROLE, env!("CARGO_PKG_VERSION"), hub)
+        .consume(&[
+            ready::SUBJECT,
+            tiers::SUBJECT,
+            landings::SUBJECT,
+            decisions::DECIDED,
+            decisions::ANSWER,
+            receipts::SUBJECT,
+            receipts::BLOCKED,
+            receipts::DONE,
+        ])
+        .ways(&["read"])
+        .start(read::Reader(ingress.clone()));
+    let mut running = tokio::select! {
+        biased;
+        () = &mut stop => return Ok(()),
+        started = started => started?,
+    };
+    let service = async move {
+        let stopped = tokio::select! {
+            biased;
+            // No status is waited for, so this is the service's own end.
+            _ = running.wait(|_| false) => false,
+            () = &mut stop => true,
+        };
+        match stopped {
+            true => running.stop_in_time().await,
+            false => running.join().await,
+        }
+    };
+    let refreshes = ingress.refreshes();
+    tokio::pin!(service, refreshes);
+    tokio::select! {
+        result = &mut service => result?,
+        () = &mut refreshes => anyhow::bail!("forge refresh stopped"),
+        Some(result) = histories.join_next() => {
+            result?;
+            anyhow::bail!("branch history worker stopped");
+        }
+        Some(result) = workers.join_next() => {
+            result?;
+            anyhow::bail!("forge worker stopped");
+        }
+    }
+    Ok(())
 }
 
 async fn find_work(ingress: Arc<Ingress>) {
@@ -575,7 +711,9 @@ async fn delivery(ingress: &Ingress, request: Request) -> std::result::Result<()
                 .ok_or(StatusCode::BAD_REQUEST)
         })
         .transpose()?;
-    if !delivery.in_scope(event_type, &ingress.subscriptions) {
+    let live = ingress.rules.get(|f| &f.events);
+    let subscriptions = live.as_deref().unwrap_or(&ingress.subscriptions);
+    if !delivery.in_scope(event_type, subscriptions) {
         return Ok(());
     }
     let full_name = payload["repository"]["full_name"]
@@ -590,7 +728,31 @@ async fn delivery(ingress: &Ingress, request: Request) -> std::result::Result<()
     }
     let number = delivery.number(&payload)?;
     let notice = matches!(delivery, Delivery::Sync).then(|| payload.clone());
-    let result = record_delivery(ingress, repo, number, delivery, payload).await;
+    let deletion = if let Delivery::Comment { pull } = delivery
+        && payload["action"] == "deleted"
+    {
+        let comment = normalize::id(&payload["comment"]["id"])?;
+        if pull
+            && payload["pull_request"].is_object()
+            && payload["pull_request"]["number"] != number
+        {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        Some(resend::Deletion {
+            full: repo.full(&repo.repo),
+            number,
+            comment,
+            pull,
+        })
+    } else {
+        None
+    };
+    let result = record_delivery(ingress, repo, number, delivery, payload, subscriptions).await;
+    if let Some(deletion) = deletion
+        && let Err(status) = result
+    {
+        ingress.retry_deletion(repo, deletion, status).await;
+    }
     if let Some(notice) = notice {
         ingress.tried(repo, number, notice, result);
     }
@@ -608,6 +770,7 @@ async fn record_delivery(
     number: u64,
     delivery: Delivery,
     payload: Value,
+    subscriptions: &[String],
 ) -> std::result::Result<(), StatusCode> {
     let key = record::key(&repo.repo, number);
     let _guard = ingress.lock(&key).await;
@@ -645,13 +808,7 @@ async fn record_delivery(
         ingress.landings.closed(&repo.repo, number);
     }
     let events = ingress
-        .observations(
-            repo,
-            delivery,
-            &payload,
-            Some(&ingress.subscriptions),
-            pushes,
-        )
+        .observations(repo, delivery, &payload, Some(subscriptions), pushes)
         .await?;
     record::publish(
         ingress.hub.as_ref(),

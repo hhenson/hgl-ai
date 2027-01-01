@@ -1092,6 +1092,66 @@ esac
     );
 }
 
+/// hgl-ai#7509: a link that a test had left kept the next step from starting.
+#[cfg(all(test, feature = "integration"))]
+#[test]
+fn a_link_that_a_step_leaves_stops_the_next_one_only_if_it_leads_out() {
+    let script = r#"#!/bin/sh
+set -eu
+test "$1" = leave || exit 0
+echo >file
+ln -s none nothing
+ln -s file/none through
+ln -s loop loop
+test "$2" = in || ln -s ../../.. away
+"#;
+    for (way, refused) in [("in", false), ("out", true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let mark = root.join("mark");
+        std::fs::create_dir(&mark).unwrap();
+        let (ws, exec) = packed_fixture(&root, script, &mark);
+        std::fs::create_dir(root.join("pack/artifacts")).unwrap();
+        let mut tar = std::process::Command::new("/usr/bin/tar");
+        tar.current_dir(root.join("pack"))
+            .args(["-cf", "artifacts/tests.tar", "tests"]);
+        let made = crate::exec::launch::start_child(&mut tar).and_then(|mut child| child.wait());
+        assert!(made.unwrap().success());
+        let text = format!(
+            "repo='fixture'\n[[step]]\nname='first'\nrun='tests/check leave {way}'\n\
+             [[step]]\nname='next'\nneeds=['step:first']\n\
+             run='tar -xf artifacts/tests.tar && tests/check next'\n"
+        );
+        let opts = Options {
+            release: true,
+            times: 1,
+            log_dir: root.clone(),
+            ..Default::default()
+        };
+        let done = super::drive_at_width::<2>(
+            &exec,
+            &ws,
+            &Recipe::parse(&text).unwrap(),
+            &Default::default(),
+            &opts,
+            &Cancel::default(),
+            &mut |_| {},
+        );
+        let [first, next] = &done.summary.steps[..] else {
+            panic!("{:?}", done.summary)
+        };
+        assert_eq!(first.status, StepStatus::Pass, "{first:?}");
+        if refused {
+            assert_eq!(next.status, StepStatus::NotRun, "{next:?}");
+            let why = "test command could not start: link leaves the test workspace, \
+                       left by the step first: away";
+            assert!(next.reason.as_ref().unwrap().contains(why), "{next:?}");
+        } else {
+            assert_eq!(next.status, StepStatus::Pass, "{next:?}");
+        }
+    }
+}
+
 /// hgl-ai#6124: a step reads Apple's compiler and SDK, wherever the host has them, and its
 /// recipe can name another SDK.
 #[cfg(all(test, feature = "integration"))]

@@ -15,6 +15,7 @@ const LOAD = "doc.bridge.load.";
 const OPEN = "doc.coordinator.accounts";
 const CARDS = "doc.owner.acts";
 const SEAT = "doc.usage.seat.control.";
+const WORKER = "doc.state.seat.worker.";
 export const COUNTS = "doc.notifier.wakes";
 
 /** The documents under a prefix, each with the rest of its name. */
@@ -103,11 +104,11 @@ export function step(name, reason) {
   return STEPS[name] ?? name ?? "";
 }
 
-/**
- * Whether all that state says is that a seat reported a block: not why, and not whether other
- * work or a person ends it. The coordinator's words replace this one where it could escalate.
- */
-const reported = ({ state }) => state?.name === "WAITING" && state.for === "owner" && state.detail === "blocked";
+const labelledBlocked = (t) => t.labels?.some((l) => l.toLowerCase() === "blocked");
+
+/** A label can also accompany a coordinator decision. Only the marker identifies a report. */
+const reported = (t) => t.state?.name === "WAITING" && t.state.for === "owner"
+  && t.state.detail === "blocked";
 
 /**
  * The task's state, with a reported block by a word of its own. `asked`: a question about the
@@ -261,8 +262,53 @@ function usualFor(docs, t, unit) {
   return typeof matched?.usual_s === "number" && matched.usual_s >= 0 ? matched.usual_s : null;
 }
 
-/** `title` is the issue's, from the task's thread. `asked`: a question about it is open. */
-export function row(key, t, status, title = "", asked = false, locale = [], docs = null, now = null) {
+/** The turns that run now, by the key of their task, the longest first. A seat's name is its role and its task. */
+export function turning(docs) {
+  const of = new Map();
+  for (const [seat, { turn }] of under(docs, WORKER)) {
+    const [by, key] = [seat.slice(0, seat.indexOf(".")), seat.slice(seat.indexOf(".") + 1)];
+    if (time(turn?.started_at) === null) continue;
+    of.set(key, [...(of.get(key) ?? []), { by, since: turn.started_at }].sort((a, b) => time(a.since) - time(b.since)));
+  }
+  return of;
+}
+
+/**
+ * Each turn with how long it has run. `most` is the limit of its model's run as the console's
+ * setting has it. That run begins after the turn, so the two are not one clock.
+ */
+const lasting = (turns, { turn_minutes: most }, now) => (now === null ? [] : turns).map(({ by, since: at }) => ({
+  who: role(by),
+  since: at,
+  says: ago(at, now),
+  most: most ? length(most * 60_000) : "",
+}));
+
+/**
+ * What to hold while the turns of a task are counted, or `null`: `held` still stands. The count
+ * is asked for again when `rows` names other turn events, and some time after it failed.
+ */
+export function recount(held, key, rows, now) {
+  // A timeline that was made again can differ before its last event too.
+  const events = rows.filter((r) => r.kind === "evt.bridge.turn").map((r) => `${r.place} ${r.id}`).join("\n");
+  const same = held?.key === key;
+  if (same && held.events === events && !(held.why && now > held.again)) return null;
+  return { key, events, told: same ? held.told : undefined };
+}
+
+/** How many of the task's turns ended at the time limit, from what is held of its count. */
+export function limited(key, held) {
+  if (held?.key !== key) return null;
+  if (held.why) return { says: "not known", bad: false, more: held.why };
+  if (!held.told) return null;
+  const { ended, limited: n, unread } = held.told;
+  const more = unread ? `${unread} ${unread === 1 ? "record of a turn" : "records of turns"} cannot be read` : "";
+  if (!ended) return { says: unread ? "not known" : "0, no turn has ended yet", bad: false, more };
+  return { says: `${n} of ${unread ? `the ${ended} that can be read` : ended}`, bad: n > 0, more };
+}
+
+/** `title` is the issue's, from the task's thread. `asked`: a question about it is open. `busy`: `turning`. */
+export function row(key, t, status, title = "", asked = false, locale = [], docs = null, now = null, busy = new Map()) {
   const name = `${t.repo}#${t.issue}`;
   const { area, says } = sentence(title);
   const state = stateOf(t, asked);
@@ -271,7 +317,9 @@ export function row(key, t, status, title = "", asked = false, locale = [], docs
   const landed = t.landed && stateName === "DONE";
   // The title of a fault says what was wrong, so alone it reads as if that had landed.
   const fixed = landed && PRIORITY.test(title) ? "Fixed: " : "";
-  const usualSec = docs && !t.closed_at && activeTask(stateName, state?.for) ? usualFor(docs, t, area) : null;
+  const stopped = t.state?.for === "owner" || (labelledBlocked(t) && !busy.has(key));
+  const usualSec = docs && !stopped && !t.closed_at && activeTask(stateName, state?.for)
+    ? usualFor(docs, t, area) : null;
   const usualMs = usualSec === null ? null : usualSec * 1000;
   // Eligibility can change without a change of state.
   const since = stateName === "QUEUED" ? null : state?.since ?? null;
@@ -298,6 +346,7 @@ export function row(key, t, status, title = "", asked = false, locale = [], docs
     usual: usualMs === null ? "" : length(usualMs),
     usualMs,
     late: Boolean(usualMs !== null && started !== null && now !== null && now - started > usualMs),
+    turns: stateName === "DONE" ? [] : lasting(busy.get(key) ?? [], status, now),
     workers: workers(t, locale),
     cost: figure(t.cost, locale),
     round: t.round || null,
@@ -316,11 +365,12 @@ export function tasks(docs, status, now, locale = []) {
   let unready = 0;
   const named = new Map();
   const asked = asking(docs);
+  const busy = turning(docs);
   for (const [key, t] of under(docs, TASK)) {
     const id = group(t, now, status.landed_hours, asked.has(key));
     if (id === "unready") unready += 1;
     if (!of[id]) continue;
-    named.set(t, row(key, t, status, titled(docs, key), asked.has(key), locale, docs, now));
+    named.set(t, row(key, t, status, titled(docs, key), asked.has(key), locale, docs, now, busy));
     of[id].push(t);
   }
   const [first, place] = [(t) => named.get(t).person, (t) => named.get(t).part ?? -1];
@@ -365,7 +415,7 @@ export function themes(docs, status, now, locale = []) {
     .sort(([, a], [, b]) => a.issue - b.issue)
     .map(([key, t]) => ({
       ...row(key, t, status, titled(docs, key), asked.has(key), locale, docs, now),
-      stopped: t.labels.some((l) => l.toLowerCase() === "blocked"),
+      stopped: labelledBlocked(t),
     }));
   const within = (r, most) => now - time(r.since) < most * 3_600_000;
   const told = landed.filter((r) => within(r, WEEK)).map((r) => ({ ...r, title: docs[TASK + r.key].headline ?? r.title }));
@@ -441,7 +491,7 @@ export function days(rows, now, locale = []) {
 
 export const task = (docs, key, status, locale = [], now = null) => {
   const t = docs[TASK + key];
-  return t ? row(key, t, status, titled(docs, key), asking(docs).has(key), locale, docs, now) : null;
+  return t ? row(key, t, status, titled(docs, key), asking(docs).has(key), locale, docs, now, turning(docs)) : null;
 };
 
 /** The place in the hub of the last event folded into a task: its timeline has it too. */
@@ -533,7 +583,7 @@ function became({ answer, messages = [] }) {
   else if (answer.dropped) out.push({ at: null, says: `Nobody takes it: ${answer.dropped}`, bad: true });
   else out.push({ at: null, says: "Still on its way to who asked" });
   const came = messages.findLast((m) => m.outcome);
-  if (came) out.push({ at: time(came.at), says: came.body });
+  if (came) out.push({ at: time(came.at), says: came.body ?? "See the thread for the outcome." });
   return out;
 }
 
@@ -565,7 +615,7 @@ export function questions(docs, status) {
       answer: q.answer ? answered(q) : "",
       became: q.answer ? became(q) : [],
       ended: ENDED[q.state] ?? "",
-      messages: (q.messages ?? []).map((m) => ({ who: m.sender === "owner" ? "You" : m.sender, at: time(m.at), says: m.body })),
+      messages: (q.messages ?? []).map((m) => ({ who: m.sender === "owner" ? "You" : m.sender, at: time(m.at), says: m.body ?? "" })),
       older: q.older ?? 0,
     };
   });
@@ -952,6 +1002,7 @@ export function proposals(docs, status, now) {
       since: p.at,
       at: time(p.at),
       ended: time(p.ended_at),
+      needsWords: p.act === "pass" && t.messages?.some((m) => m.id === p.message && m.body === undefined),
       facts: facts(p, t, docs, status),
       became: outcome(p, t, status),
       // It changes what the deputy may do.
@@ -1183,20 +1234,23 @@ function progress(docs) {
 
 const leftOut = (row) => row.selection === "unrelated" || Boolean(row.trigger_skip);
 
+export const FIRST_TEST_DAYS = 8;
+
 /**
  * How many first tests of a task failed: a line for each repository, with its platforms. `rows`
  * are the first tests, as the console found them; `null`: it has not read them all yet. One
  * whose record states no end is in neither span and is counted as `undated`.
  */
-export function firstTests(rows, now) {
-  const spans = [["day", now - DAY, now], ["before", now - 8 * DAY, now - DAY]];
+export function firstTests(rows, now, days = FIRST_TEST_DAYS) {
+  const start = now - days * DAY;
+  const spans = [["day", now - DAY, now], ["before", start, now - DAY]];
   const share = (of) => Object.fromEntries(spans.map(([name, from, to]) => {
     const ended = of.filter((r) => time(r.at) > from && time(r.at) <= to);
     const failed = ended.filter((r) => r.failed).length;
     return [name, { failed, ended: ended.length, share: ended.length ? `${Math.round((100 * failed) / ended.length)}%` : "" }];
   }));
   const by = (of, field) => [...new Set(of.map((r) => r[field]))].sort(text).map((name) => [name, of.filter((r) => r[field] === name)]);
-  const shown = (rows ?? []).filter((r) => !r.at || (time(r.at) > now - 8 * DAY && time(r.at) <= now));
+  const shown = (rows ?? []).filter((r) => !r.at || (time(r.at) > start && time(r.at) <= now));
   return by(shown, "repo").map(([repo, all]) => [repo, all, all.filter((r) => r.at)]).map(([repo, all, of]) => ({
     repo,
     ...share(of),

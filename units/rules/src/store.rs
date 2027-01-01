@@ -3,13 +3,14 @@
 //! a restarted service) finishes the same plan before planning its own.
 //! No host-local lock, clock lease, or assumption of consecutive revisions.
 use crate::{
-    ATTEMPTS, RULES, edit, flow,
+    RULES, edit, flow, operating,
     runbook::{key_revision, revision_key},
     schema, validate, waiver,
 };
 use anyhow::{Context, Result, bail, ensure};
 use hgl_ai_kit::{
-    Doc, Draft, Hub, HubError, Message, Reply, Revision, State, Time, clock::utc_stamp, hub,
+    Doc, Draft, EventStep, Hub, HubError, Message, Place, Reply, Revision, State, Time,
+    clock::utc_stamp, hub,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -18,7 +19,7 @@ use sha2::{Digest, Sha256};
 const JOURNAL: &str = "doc.rules.journal";
 const RECOVERY_REASON: &str = "recover missing rules";
 
-/// Every attempt lost its compare-and-set to another writer.
+/// Every attempt lost a document or event position to another writer.
 #[derive(Debug, thiserror::Error)]
 #[error("rules kept changing, retry")]
 struct Contended;
@@ -60,15 +61,17 @@ pub async fn cas(
 }
 
 // v2 runbook archive: an existing entry is success only for identical content.
-async fn once(h: &dyn Hub, key: &str, value: Value) -> Result<bool> {
+// Return the hub's write time for a previous entry, None for a fresh write.
+async fn once(h: &dyn Hub, key: &str, value: Value) -> Result<Option<Time>> {
     if cas(h, key, value.clone(), None).await?.is_none() {
-        ensure!(
-            h.doc_get(key).await?.is_some_and(|d| d.value == value),
-            "history disagrees with committed change"
-        );
-        return Ok(false);
+        let previous = h
+            .doc_get(key)
+            .await?
+            .filter(|d| d.value == value)
+            .context("history disagrees with committed change")?;
+        return Ok(Some(previous.created));
     }
-    Ok(true)
+    Ok(None)
 }
 // A bucket write can be visible before finish archives it. Never restore a
 // review policy from that write alone, or from a different revision's event.
@@ -198,9 +201,84 @@ fn decision_line(event: &Value, verb: &str, revision: Revision) -> String {
     format!("{stamp} rules {verb} {key} (revision {revision}): {reason}")
 }
 
+async fn reserve(h: &dyn Hub, claim: Revision) -> Result<Option<(Revision, u64)>> {
+    let Some(mut journal) = h.doc_get(JOURNAL).await?.filter(|j| j.revision == claim) else {
+        return Ok(None);
+    };
+    let tail = h.events_tail().await?.seq;
+    journal.value["tail"] = json!(tail);
+    match h.doc_update(JOURNAL, journal.value, claim).await {
+        Ok(next) => Ok(Some((next, tail))),
+        Err(HubError::Conflict { .. }) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+// All helpers of a claim may append only at the same next place. Even if a
+// publish reaches the hub after duplicate expiry, it cannot take that place
+// twice. Only replace a reservation when another event has occupied it.
+async fn publish_change(
+    h: &dyn Hub,
+    mut claim: Revision,
+    mut reserved: Option<u64>,
+    archived: Option<Time>,
+    id: &str,
+    event: &Value,
+    attempts: usize,
+) -> Result<Option<Revision>> {
+    let draft = Draft::new("evt.rules.changed", event.clone()).id(id);
+    // A legacy writer did not reserve a place. Also retain the lookup for
+    // old or future-dated archives. Age alone never authorizes an append.
+    let recent = archived.is_none_or(|created| {
+        (h.clock().now() - created)
+            .to_std()
+            .is_ok_and(|age| age < hgl_ai_kit::testing::layout::DUPLICATE_WINDOW)
+    });
+    if (reserved.is_none() || !recent) && h.fetch(id).await?.is_some() {
+        return Ok(Some(claim));
+    }
+    for _ in 0..attempts {
+        // Only the first attempt can use the journal's original reservation.
+        let tail = if let Some(seq) = reserved.take() {
+            seq
+        } else {
+            let Some((next, seq)) = reserve(h, claim).await? else {
+                return Ok(None);
+            };
+            claim = next;
+            seq
+        };
+        match h.publish(draft.clone().expected_events_tail(tail)).await {
+            Ok(_) => return Ok(Some(claim)),
+            Err(HubError::Conflict { .. }) => {}
+            Err(e) => return Err(e.into()),
+        }
+        let after = Place::new(hub::EVENTS, tail);
+        let through = h.events_tail().await?;
+        ensure!(through.seq > tail, "event stream moved backwards");
+        let published = match h
+            .event_next(std::slice::from_ref(&draft.kind), &after, &through)
+            .await?
+        {
+            EventStep::Event(m) => m.env.id == id,
+            EventStep::Passed(_) => false,
+            _ => h.fetch(id).await?.is_some(),
+        };
+        if published {
+            return Ok(Some(claim));
+        }
+    }
+    Err(Contended.into())
+}
+
 // After any stop the journal still names the same base and complete result.
 // Another helper can have finished the plan and advanced the journal.
-async fn finish(h: &dyn Hub, claim: Revision, plan: Plan) -> Result<Option<Value>> {
+async fn finish(
+    h: &dyn Hub,
+    claim: Revision,
+    plan: Plan,
+    tail: Option<u64>,
+) -> Result<Option<Value>> {
     let old = h.doc_get(RULES).await?;
     let current = old.as_ref().map_or(Revision(0), |d| d.revision);
     let revision = if current == plan.base {
@@ -237,13 +315,12 @@ async fn finish(h: &dyn Hub, claim: Revision, plan: Plan) -> Result<Option<Value
         // an edit whose request id was lost from the retained event.
         archive["request"] = event["request"].clone();
     }
-    let new_archive = once(h, &revision_key(revision.0), archive).await?;
+    let archived = once(h, &revision_key(revision.0), archive).await?;
     let id = format!("rules-rev-{revision}");
-    // Only recovery after the archive write may need to scan the stream.
-    if new_archive || h.fetch(&id).await?.is_none() {
-        h.publish(Draft::new("evt.rules.changed", event.clone()).id(id))
-            .await?;
-    }
+    let attempts = operating::count(&plan.document, "attempts", crate::ATTEMPTS);
+    let Some(claim) = publish_change(h, claim, tail, archived, &id, &event, attempts).await? else {
+        return Ok(None);
+    };
     let mut result = json!({"state":"changed","revision":revision});
     // An expiry or a recovery has no asker to warn.
     if let Some(id) = event["request"].as_str() {
@@ -341,38 +418,50 @@ pub(crate) async fn apply_with_waiver_readers(
         let identity = json!([m.env.sender, seat, m.env.role, m.body]);
         fingerprint = format!("{:x}", Sha256::digest(serde_json::to_vec(&identity)?));
     }
-    'attempt: for _ in 0..ATTEMPTS {
-        let journal = h.doc_get(JOURNAL).await?;
-        if let Some(j) = &journal
-            && j.value.get("plan").is_some()
-        {
-            let plan: Plan = serde_json::from_value(j.value["plan"].clone())?;
-            if !plan.review_checked {
-                // A legacy plan may already have replaced RULES. Compare
-                // with its base, not today's bucket value or the claimed by.
-                ensure!(
-                    plan.document.get("review").is_none()
-                        && (plan.base.0 == 0 || at(h, plan.base.0).await?.get("review").is_none()),
-                    "pending review change lacks authorization evidence"
-                );
+    // The first successful recovery is free. Helping later claimants costs an attempt.
+    let mut free_recovery = true;
+    'attempt: for _ in 0..operating::attempts(h).await? {
+        let journal = loop {
+            let journal = h.doc_get(JOURNAL).await?;
+            if let Input::Request(m) = input
+                && let Some(saved) = h.doc_get(&receipt(&m.env.id)).await?
+            {
+                return replay(&saved.value, &fingerprint);
             }
-            if plan.document.get("review").is_some() {
-                validate::typed(&plan.document)?;
+            if let Some(j) = &journal
+                && j.value.get("plan").is_some()
+            {
+                let plan: Plan = serde_json::from_value(j.value["plan"].clone())?;
+                if !plan.review_checked {
+                    // A legacy plan may already have replaced RULES. Compare
+                    // with its base, not today's bucket value or the claimed by.
+                    ensure!(
+                        plan.document.get("review").is_none()
+                            && (plan.base.0 == 0
+                                || at(h, plan.base.0).await?.get("review").is_none()),
+                        "pending review change lacks authorization evidence"
+                    );
+                }
+                if plan.document.get("review").is_some() {
+                    validate::typed(&plan.document)?;
+                }
+                if finish(h, j.revision, plan, j.value["tail"].as_u64())
+                    .await?
+                    .is_none()
+                {
+                    continue 'attempt;
+                }
+            } else if let Some(j) = &journal
+                && let Some(outcome) = j.value.get("outcome")
+            {
+                settle(h, j.revision, outcome).await?;
+            } else {
+                break journal;
             }
-            finish(h, j.revision, plan).await?;
-            continue;
-        }
-        if let Some(j) = &journal
-            && let Some(outcome) = j.value.get("outcome")
-        {
-            settle(h, j.revision, outcome).await?;
-            continue;
-        }
-        if let Input::Request(m) = input
-            && let Some(saved) = h.doc_get(&receipt(&m.env.id)).await?
-        {
-            return replay(&saved.value, &fingerprint);
-        }
+            if !std::mem::take(&mut free_recovery) {
+                continue 'attempt;
+            }
+        };
         let current = h.doc_get(RULES).await?;
         let base = current.as_ref().map_or(Revision(0), |d| d.revision);
         let old = current.map_or_else(|| json!({}), |d| d.value);
@@ -630,7 +719,8 @@ pub(crate) async fn apply_with_waiver_readers(
             }
             continue;
         }
-        let entry = json!({"plan":plan});
+        let tail = h.events_tail().await?.seq;
+        let entry = json!({"plan":plan,"tail":tail});
         if serde_json::to_vec(&entry)?.len() > hub::nats::MAX_MESSAGE_BYTES {
             let Input::Request(m) = input else {
                 bail!("rules document too large");
@@ -652,7 +742,7 @@ pub(crate) async fn apply_with_waiver_readers(
         let Some(claim) = cas(h, JOURNAL, entry, journal.as_ref()).await? else {
             continue;
         };
-        if let Some(result) = finish(h, claim, plan).await? {
+        if let Some(result) = finish(h, claim, plan, Some(tail)).await? {
             return Ok(Reply::value(result));
         }
     }
@@ -672,14 +762,28 @@ fn passing(e: &anyhow::Error) -> bool {
 /// can still have landed, so the request's `until` ends no attempt either: the
 /// journal and the receipt make the next one finish the same change.
 pub async fn request(h: &dyn Hub, m: &Message) -> Result<Reply> {
+    retry(h, Some(m)).await
+}
+
+/// Other publishers can take every reserved place in a burst. Resume the
+/// journal after backoff, keeping other startup failures visible to the caller.
+pub async fn initialize(h: &dyn Hub) -> Result<()> {
+    retry(h, None).await.map(|_| ())
+}
+
+async fn retry(h: &dyn Hub, request: Option<&Message>) -> Result<Reply> {
     let clock = h.clock();
     let mut delay = chrono::Duration::seconds(1);
     loop {
-        match apply(h, Input::Request(m)).await {
-            Err(e) if passing(&e) => {
+        let input = request.map_or(Input::Initialize, Input::Request);
+        match (request, apply(h, input).await) {
+            (Some(m), Err(e)) if passing(&e) => {
                 tracing::warn!(id = %m.env.id, %e, "rules change needs another attempt");
             }
-            result => return result,
+            (None, Err(e)) if e.is::<Contended>() => {
+                tracing::warn!(%e, "rules initialization needs another attempt");
+            }
+            (_, result) => return result,
         }
         clock.until(clock.now() + delay).await;
         delay = (delay * 2).min(chrono::Duration::minutes(1));

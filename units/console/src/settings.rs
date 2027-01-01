@@ -11,6 +11,7 @@ use std::{
 };
 
 use hgl_ai_kit::{Check, redact::single_line, settings};
+use serde_json::Value as RulesValue;
 use toml::{Table, Value};
 
 use crate::signin::{Unguarded, guarded, settings::SignIn};
@@ -36,6 +37,10 @@ pub struct Tuning {
     /// Seconds without a change after which the page is told that all is well. It takes
     /// the console for lost after three of them.
     pub beat_seconds: u32,
+    /// Document changes kept for readers between updates.
+    pub feed_changes: u32,
+    /// Concurrent thread reads for filtering answered questions.
+    pub question_reads: u32,
     /// Seconds for which unit owner's reply to an answer, a message or a search is awaited.
     pub answer_seconds: u32,
     /// Milliseconds for which the page gathers changes before it draws again.
@@ -50,6 +55,9 @@ pub struct Tuning {
     /// Minutes for which unit owner may still take a message of the chat, as after a stop. The
     /// page itself is told after `answer_seconds` that no reply has come.
     pub message_minutes: u32,
+    /// Minutes that the model of a turn may run, as unit roles has it. No document states that
+    /// limit, so the page has it from here, only shows it, and names it as a setting.
+    pub turn_minutes: u32,
 }
 
 impl Default for Tuning {
@@ -59,12 +67,15 @@ impl Default for Tuning {
             hub_check_seconds: 5,
             hub_answer_seconds: 5,
             beat_seconds: 10,
+            feed_changes: 4096,
+            question_reads: 4,
             answer_seconds: 15,
             draw_ms: 1000,
             glide_ms: 300,
             weekday_days: 6,
             quiet_hours: 4,
             message_minutes: 60,
+            turn_minutes: 120,
         }
     }
 }
@@ -75,7 +86,7 @@ struct Key {
     slot: fn(&mut Tuning) -> &mut u32,
 }
 
-const KEYS: [Key; 10] = [
+const KEYS: [Key; 13] = [
     Key {
         name: "landed_hours",
         range: 1..=720,
@@ -95,6 +106,16 @@ const KEYS: [Key; 10] = [
         name: "beat_seconds",
         range: 1..=300,
         slot: |t| &mut t.beat_seconds,
+    },
+    Key {
+        name: "feed_changes",
+        range: 1..=1_000_000,
+        slot: |t| &mut t.feed_changes,
+    },
+    Key {
+        name: "question_reads",
+        range: 1..=32,
+        slot: |t| &mut t.question_reads,
     },
     Key {
         name: "answer_seconds",
@@ -125,6 +146,11 @@ const KEYS: [Key; 10] = [
         name: "message_minutes",
         range: 1..=600,
         slot: |t| &mut t.message_minutes,
+    },
+    Key {
+        name: "turn_minutes",
+        range: 1..=1440,
+        slot: |t| &mut t.turn_minutes,
     },
 ];
 
@@ -216,6 +242,30 @@ pub struct Settings {
     pub sign_in: SignIn,
 }
 
+/// Limits with no host-file setting.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Limits {
+    pub first_days: u32,
+    pub reads: usize,
+    pub kept: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            first_days: 8,
+            reads: 16,
+            kept: 20_000,
+        }
+    }
+}
+
+pub(crate) const RULES: &str = "doc.rules.rules";
+
+fn number(table: &RulesValue, key: &str) -> Option<u32> {
+    table[key].as_u64().and_then(|n| n.try_into().ok())
+}
+
 fn link(name: &str, v: &Value, holds: &[&str]) -> Result<String, String> {
     v.as_str()
         .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
@@ -271,16 +321,19 @@ impl Settings {
         bad
     }
 
-    fn shown(&self) -> String {
+    fn shown(&self, limits: Limits) -> String {
         let url = |v: &Option<String>| v.clone().unwrap_or_else(|| "none".into());
         format!(
-            "port {}, url {}, issue_url {}, pr_url {}, {}, {}",
+            "port {}, url {}, issue_url {}, pr_url {}, {}, {}, first_days {} (default 8), reads {} (default 16), kept {} (default 20000)",
             self.port.map_or("none".into(), |port| port.to_string()),
             url(&self.url),
             url(&self.issue_url),
             url(&self.pr_url),
             self.tuning.shown(),
-            self.sign_in.shown()
+            self.sign_in.shown(),
+            limits.first_days,
+            limits.reads,
+            limits.kept,
         )
     }
 }
@@ -297,9 +350,43 @@ pub struct Live {
 #[derive(Default)]
 struct InForce {
     settings: Settings,
+    rules: RulesValue,
     bad: Vec<String>,
     /// Others can write the file.
     open: bool,
+}
+
+impl InForce {
+    fn effective(&self) -> Settings {
+        let mut settings = self.settings.clone();
+        let fields = &crate::schema::of("doc.rules.v2")["properties"]["console"]["properties"];
+        for key in &KEYS {
+            if fields.get(key.name).is_some()
+                && let Some(value) = number(&self.rules, key.name)
+            {
+                *(key.slot)(&mut settings.tuning) = value;
+            }
+        }
+        settings
+            .sign_in
+            .figures
+            .override_with(&self.rules["sign_in"]["figures"]);
+        settings
+    }
+
+    fn limits(&self) -> Limits {
+        let mut limits = Limits::default();
+        if let Some(value) = number(&self.rules, "first_days") {
+            limits.first_days = value;
+        }
+        if let Some(value) = number(&self.rules, "reads") {
+            limits.reads = value as usize;
+        }
+        if let Some(value) = number(&self.rules, "kept") {
+            limits.kept = value as usize;
+        }
+        limits
+    }
 }
 
 impl Live {
@@ -342,9 +429,20 @@ impl Live {
         (self.path.as_ref()).map_or(Ok(()), |path| guarded(&self.top, path))
     }
 
-    /// The values in force, as the file was last read.
+    /// Take the console section of an already checked rules revision.
+    pub(crate) fn set_rules(&self, console: RulesValue) -> (Settings, Limits) {
+        let mut state = self.state();
+        state.rules = console;
+        (state.effective(), state.limits())
+    }
+
+    pub(crate) fn limits(&self) -> Limits {
+        self.state().limits()
+    }
+
+    /// The values in force, with rules overriding the local figures.
     pub fn now(&self) -> Settings {
-        self.state().settings.clone()
+        self.state().effective()
     }
 
     /// Read the file again. One that cannot be read whole, such as one half written,
@@ -368,13 +466,14 @@ impl Live {
                 state.bad = vec!["the host file does not hold a readable [console]".into()];
             }
         }
-        state.settings.clone()
+        state.effective()
     }
 
     /// The values in force, and what the file asks for in vain.
     pub fn check(&self) -> Check {
-        let shown = self.refresh().shown();
+        self.refresh();
         let state = self.state();
+        let shown = state.effective().shown(state.limits());
         match &state.bad[..] {
             [] => Check::ok("settings", shown),
             bad => Check::warn(
@@ -400,12 +499,14 @@ mod tests {
         let bad = s.apply(
             &table(
                 "port = 9000\nissue_url = 'https://f.example/{repo}/issues/{n}'\n\
-             [tuning]\nlanded_hours = 48\nbeat_seconds = 3",
+             [tuning]\nlanded_hours = 48\nbeat_seconds = 3\nfeed_changes = 2\nquestion_reads = 3",
             ),
             None,
         );
         assert_eq!(bad, Vec::<String>::new());
         let good = s.clone();
+        assert_eq!(good.tuning.feed_changes, 2);
+        assert_eq!(good.tuning.question_reads, 3);
         assert_eq!(
             (good.tuning.landed_hours, good.tuning.beat_seconds),
             (48, 3)
@@ -414,12 +515,12 @@ mod tests {
         let bad = s.apply(
             &table(
                 "port = 90000\nissue_url = 'https://f.example/issues'\nlisten = 1\n\
-             [tuning]\nlanded_hours = 0\nbeat_seconds = 'x'",
+             [tuning]\nlanded_hours = 0\nbeat_seconds = 'x'\nfeed_changes = 0\nquestion_reads = 0",
             ),
             None,
         );
         assert_eq!(s, good);
-        assert_eq!(bad.len(), 5, "{bad:?}");
+        assert_eq!(bad.len(), 7, "{bad:?}");
         assert_eq!(bad[2], "landed_hours is 0, not an integer from 1 to 720");
 
         // A key that is gone has its default again.

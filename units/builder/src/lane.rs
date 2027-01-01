@@ -82,6 +82,8 @@ pub struct Settings {
     pub toolchain: String,
     #[serde(default)]
     pub rust_default: Option<String>,
+    pub source_cache_bytes: Option<u64>,
+    pub cxx_history_rows: Option<std::num::NonZeroU16>,
     #[serde(default)]
     pub sdk: BTreeMap<String, String>,
     #[serde(default)]
@@ -234,7 +236,9 @@ pub struct Lane {
     /// Set until the first look of a start is over: whether tree has given no list yet for a
     /// look at this. See [`Lane::await_first_look`].
     unproven: std::sync::Mutex<Option<bool>>,
+    pub(crate) resource_limit: crate::exec::ArtifactLimit,
     pub(crate) artifact_limit: crate::exec::ArtifactLimit,
+    pub(crate) operating: crate::operating::Live,
 }
 
 pub fn field<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
@@ -292,6 +296,7 @@ pub(crate) struct InvalidSteps(crate::recipe::RecipeError);
 pub(crate) struct Unsupervised(pub Box<Summary>);
 
 pub struct Prepared {
+    pub(crate) landed_resources: bool,
     /// Expected evidence from the full planner before compile-only filtering.
     pub gate_plan: Option<Value>,
     /// Compile-only plan, with the suites verified inside its archive, if any.
@@ -335,6 +340,7 @@ impl Lane {
         cfg: &Settings,
         shell: bool,
         admission: &mut Option<Arc<driver::admission::Host>>,
+        operating: crate::operating::Live,
     ) -> Result<Arc<dyn Executor>> {
         #[cfg(test)]
         if let Some(script) = &cfg.script {
@@ -348,6 +354,8 @@ impl Lane {
         }
         let local = Local::new(cfg.root.clone(), cfg.sdk.clone(), Default::default())
             .cxx_cache_gib(8)
+            .cache_limits(cfg.source_cache_bytes, cfg.cxx_history_rows)
+            .with_operating(operating)
             .with_waits(cfg.waits.clone())
             .on_host(&cfg.host)
             .rust_default(cfg.rust_default.clone())
@@ -399,6 +407,7 @@ impl Lane {
         fs::create_dir_all(&cfg.root)?;
         let mut arch = std::env::consts::ARCH.to_owned();
         let mut admission = None;
+        let operating = crate::operating::Live::default();
         let artifacts = driver::figures::artifacts(&cfg.resources).map_err(anyhow::Error::msg)?;
         let exec: Arc<dyn Executor> = if let Some(remote) = &cfg.remote {
             let dialect = Dialect::parse(&remote.dialect).context("unknown remote shell")?;
@@ -425,10 +434,10 @@ impl Lane {
                 dialect,
             )?;
             remote.lan.validate().map_err(anyhow::Error::msg)?;
-            let router = Arc::new(crate::exec::route::Router::new(
-                remote.lan.clone(),
-                remote.ssh.clone(),
-            ));
+            let router = Arc::new(
+                crate::exec::route::Router::new(remote.lan.clone(), remote.ssh.clone())
+                    .with_operating(operating.clone()),
+            );
             conn.route_via(router.clone());
             arch = remote.arch.clone();
             let lane = Ssh::new(
@@ -461,7 +470,7 @@ impl Lane {
             ssh = Some(lane.clone());
             lane
         } else {
-            Self::local(&cfg, shell, &mut admission)?
+            Self::local(&cfg, shell, &mut admission, operating.clone())?
         };
         let mut lane = Self {
             workspaces: Default::default(),
@@ -475,10 +484,14 @@ impl Lane {
             connection: std::sync::Mutex::new(connection),
             site_processors: None,
             serial_jobs: std::sync::RwLock::new(driver::figures::Rules::unpooled(&cfg.resources)),
+            resource_limit: crate::exec::ArtifactLimit::of(driver::figures::resource_store(
+                &cfg.resources,
+            )),
             cfg,
             exec,
             arch,
             admission,
+            operating,
             refuses: Default::default(),
             looking: Default::default(),
             unproven: Default::default(),

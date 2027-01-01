@@ -27,6 +27,8 @@ a search of the threads, which changes nothing.
     duration from `doc.state.usual.<repo>`, marking tasks running longer than usual as late.
     If the issue title names no single unit with a matching duration, the page uses the
     repository-wide duration for that step when available.
+    While a worker's turn runs, the row has how long that turn has run and, apart from it, the
+    limit set for its model's run (`turn_minutes`). Of several it has the one that has run longest.
     First those that wait for a person, then the nearest to landing. A hold or a question does
     not state the place, so none is marked.
   - Each build and test run that goes on: what it is for, its machine and step, its time
@@ -84,6 +86,13 @@ a search of the threads, which changes nothing.
   recorded (`doc.state.task.<repo>.<n>`); the rounds, newest first, each step with how long it
   took, what it waited for before, how it ended and what the reviews found; and where the time
   went. The lengths are between the hub's own times.
+  The facts have each worker's present turn, from `doc.state.seat`, the limit set for its
+  model's run, which begins after the turn, and how many of the task's turns ended at the time
+  limit (hgl-ai#7379). For that count (`/api/turns/<repo>.<n>`) the console reads each
+  `evt.bridge.turn` that the timeline names, once, at its place, and counts a turn once by its ID.
+  A turn in which no model ran does not count. The page names how many events cannot be read. It
+  asks again when the timeline names other events of turns, or 5 seconds after a failure, and shows
+  the timeline meanwhile.
   The raw events are one click further. The page reads the timeline again when the task
   changes and waits for its last event to match the task before showing the story.
   A saved link still shows a timeline ending in `DONE` after the task leaves the feed.
@@ -259,8 +268,12 @@ hgl-ai#3963; `design/v3/9-chat.md`, "The deputy" and "When something fails". The
 The service follows the documents with one watch for each source and holds them in memory,
 a build or a test run until it has ended. Of each Ready build and Ready test it keeps what the
 first tests need, and a page is given those of the last eight days (`first_tests`).
-`api/live` is one stream (server-sent events) for each open page: all there is, then each
-change. A slow page is given the last of several changes. A beat comes where nothing changes.
+`api/live/v2` is one stream (server-sent events) for each open page: all there is, then each
+change. The service keeps the names of the last `feed_changes` changes, including removals.
+A slow page gets the latest value of each changed name or a fresh snapshot if it fell behind.
+A beat comes where nothing changes. An owner thread carries message metadata. The page reads
+the masked words from `GET api/threads/<id>` when a view needs them. Tabs opened before the upgrade
+reconnect to `api/live`, which still carries the masked words.
 
 - **The hub is lost:** the service asks it at each `hub_check_seconds`. The page says since
   when, and keeps what it had.
@@ -271,7 +284,7 @@ change. A slow page is given the last of several changes. A beat comes where not
   is. The list under the pointer, or with what he writes or has selected, keeps its rows and
   their places until he leaves it; the header says that something waits.
 - **The console is lost:** no beat for three times `beat_seconds`, or the connection ended.
-  The page says so and connects again by itself.
+  The page replaces a silent stream even before its first message.
 
 ## Reach
 
@@ -458,7 +471,8 @@ takes one out, each with one tap.
 - **Taking a change back** is a change like any other: an earlier version is put back as it
   was. `GET api/ways` has the versions, from `doc.rules.archive.r<N>`, each with the time from
   which it held. No contract describes the archive; units/rules/README.md does. What was read
-  of it is kept in memory.
+  of it is shared. After the first read the service checks for additions every
+  `hub_check_seconds` and tells open pages when history catches up.
 - **A lost reply:** the next tap compares what is written with the line that stands. Where they
   are the same it was taken. Else nothing is sent, and what is written becomes a correction.
 - **The caps,** 60 lines of 200 characters, are those of unit rules, and said before a tap.
@@ -566,17 +580,32 @@ are `https`, or on this host.
 defaults in v2's `crates/config/src/console.rs`; Apple's issuer is the origin of its
 `token_url`, Google's that of its `authorize_url`.
 
+The running console follows `doc.rules.rules`. Set the tuning keys defined by
+`doc.rules.v2` under `console` and sign-in figures under `console.sign_in.figures`.
+Set `feed_changes` and `question_reads` in the host file.
+Rules take precedence over the host file. Removing a key restores the latest local
+value, or the default below. An invalid revision keeps the last usable overrides
+and the service's documents check reports the refusal. The service's settings check
+shows effective values and defaults. Local `console health` reads only the host file.
+
+The listen port, URLs, user grants, sign-in storage, provider configuration and
+secrets come from the host file. Timing changes apply where the service next reads
+a figure. Issued sessions keep their stored expiry.
+
 | `[console.tuning]` | Default | Range | |
 | --- | --- | --- | --- |
 | `landed_hours` | 168 | 1 to 720 | How long a task that landed is shown |
 | `hub_check_seconds` | 5 | 1 to 300 | Between two checks of the hub, and before a failed read is tried again |
 | `hub_answer_seconds` | 5 | 1 to 60 | How long such a check waits for the hub's answer |
+| `question_reads` | 4 | 1 to 32 | Concurrent thread reads when searching answered questions |
+| `feed_changes` | 4096 | 1 to 1000000 | Document changes retained for slow pages |
 | `beat_seconds` | 10 | 1 to 300 | Without a change until the page hears a beat |
 | `answer_seconds` | 15 | 1 to 120 | For unit owner's reply to an answer, a message, a tap, a change or a search |
 | `draw_ms` | 1000 | 0 to 60000 | How long the page gathers changes before it draws again; "Live" in its header names it |
 | `glide_ms` | 300 | 0 to 2000 | How long a movement on the page takes; 0: nothing moves |
 | `quiet_hours` | 4 | 1 to 168 | Without a word for so long, a message from the first screen starts a new thread |
 | `message_minutes` | 60 | 1 to 600 | For how long unit owner may still take a message, as after a stop |
+| `turn_minutes` | 120 | 1 to 1440 | The limit that the page names for the model's run of a turn. It ends none: unit roles has the limit (`HARD_SECS`), and no document states it |
 | `weekday_days` | 6 | 0 to 6 | Within how many days from now a time on another day has its weekday, not its date; 0: always the date |
 
 | `[console.sign_in]` | Default | Range | |
@@ -590,6 +619,12 @@ defaults in v2's `crates/config/src/console.rs`; Apple's issuer is the origin of
 | `keys_again_seconds` | 60 | 1 to 3600 | Between two fetches for a signing key that is not among them |
 | `clock_leeway_seconds` | 60 | 0 to 300 | By how much a provider's clock may differ |
 | `apple_secret_seconds` | 300 | 60 to 3600 | How long a client secret made for Apple is valid |
+
+| Rules-only limit under `console` | Default | What it controls |
+| --- | --- | --- |
+| `first_days` | 8 | Days of first-test results shown |
+| `reads` | 16 | Concurrent event reads per turn-history request |
+| `kept` | 20000 | Cached turn events, trimmed on the next turn-history request or cache write |
 
 ## Health of a host
 

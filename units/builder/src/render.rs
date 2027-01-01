@@ -528,6 +528,95 @@ pub fn resources(rows: &[Value]) -> String {
     format_table(&RESOURCE_COLUMNS, &cells)
 }
 
+const LEFT_COLUMNS: [(&str, bool); 5] = [
+    ("HOST", false),
+    ("PLACES", true),
+    ("SIZE", true),
+    ("OLDEST", false),
+    ("REASON", false),
+];
+
+const PLACE_COLUMNS: [(&str, bool); 5] = [
+    ("PLACE", false),
+    ("SIZE", true),
+    ("SINCE", false),
+    ("IN USE", false),
+    ("REASON", false),
+];
+
+/// The size of all left places of a host, and how many of them have none yet.
+pub(crate) fn left_size(host: &Value) -> String {
+    let known = size(host["size_bytes"].as_u64().unwrap_or(0));
+    match host["unmeasured"].as_u64().unwrap_or(0) {
+        0 => known,
+        n => format!("{known} and {n} not measured"),
+    }
+}
+
+/// `build status` alone: the places that each builder has left, one line a host.
+pub fn left_hosts(rows: &[Value]) -> String {
+    if rows.is_empty() {
+        return "no builder has told of left places\n".into();
+    }
+    let cells: Vec<_> = rows
+        .iter()
+        .map(|row| {
+            let reasons = row["reasons"].as_object().into_iter().flatten();
+            let reasons: Vec<_> = reasons
+                .map(|(why, n)| format!("{n}: {}", clean(why, 120)))
+                .collect();
+            [
+                clean(row["host"].as_str().unwrap_or("-"), 80),
+                row["count"].as_u64().unwrap_or(0).to_string(),
+                left_size(row),
+                row["oldest"].as_str().unwrap_or("-").to_owned(),
+                match reasons.is_empty() {
+                    true => "-".into(),
+                    false => reasons.join("; "),
+                },
+            ]
+        })
+        .collect();
+    let mut out = String::from("places of finished tasks that no end removes\n");
+    out.push_str(&format_table(&LEFT_COLUMNS, &cells));
+    out.push_str(&left_ways(rows));
+    out
+}
+
+/// `build left`: each left place, the oldest of a host first.
+pub fn left(rows: &[Value]) -> String {
+    let places = rows.iter().flat_map(|row| row["places"].as_array());
+    let cells: Vec<_> = places
+        .flatten()
+        .map(|place| {
+            let text = |k: &str| place[k].as_str().unwrap_or("-").to_owned();
+            [
+                clean(&text("place"), 160),
+                place["size_bytes"].as_u64().map_or("-".into(), size),
+                text("since"),
+                if place["in_use"] == true { "yes" } else { "no" }.into(),
+                clean(&text("reason"), 160),
+            ]
+        })
+        .collect();
+    if cells.is_empty() {
+        return "no left places\n".into();
+    }
+    format_table(&PLACE_COLUMNS, &cells) + &left_ways(rows)
+}
+
+fn left_ways(rows: &[Value]) -> String {
+    let left = rows.iter().filter(|row| row["count"].as_u64() > Some(0));
+    left.filter_map(|row| row["host"].as_str())
+        .map(|host| {
+            format!(
+                "remove those of {host}: {}\n",
+                crate::service::left::way_out(host)
+            )
+        })
+        .collect()
+}
+
 fn resource_status(row: &Value, has_in_force: bool) -> String {
     let mut notes = Vec::new();
     if let Some(refused) = row["refused"].as_object() {
@@ -636,9 +725,9 @@ pub fn list(rows: &[Value]) -> String {
         v => crate::redact::single_line(&v.to_string(), 100),
     };
     let head = [
-        "ID", "STATUS", "REPO", "UNIT", "PLATFORM", "HOST", "PURPOSE", "STARTED",
+        "ID", "STATUS", "REPO", "UNIT", "PLATFORM", "HOST", "PURPOSE", "STARTED", "QUEUE",
     ];
-    let lines: Vec<[String; 8]> = rows
+    let lines: Vec<[String; 9]> = rows
         .iter()
         .map(|r| {
             [
@@ -654,6 +743,13 @@ pub fn list(rows: &[Value]) -> String {
                     cell(&r["purpose"])
                 },
                 cell(&r["started_at"]),
+                match (r["status"].as_str(), r["queue_position"].as_u64()) {
+                    (Some("queued"), Some(n)) => format!(
+                        "#{n} {}",
+                        clean(r["reason"].as_str().unwrap_or_default(), 240)
+                    ),
+                    _ => String::new(),
+                },
             ]
         })
         .collect();
@@ -1967,36 +2063,39 @@ demo/tester/macos-aarch64      1  2m05s  2m05s  2m05s  -
         let want = "\
 waits on host-a (owner 1734540000000000000)
 ready_placement = false
-WAIT               VALUE
-absent_for         45m
-alive_every        30s
-alive_for          2m
-artifact_cache     16
-artifact_copy      1m
-artifact_retry     5s
-build_limit        0s
-cap_grace          25s
-claim_late         1h
-claim_look         2m
-fault_known        7d
-fetch_main         10m
-keep_limit         1d
-keep_sweep         1m
-kept_bytes         68719476736
-kept_retry         30s
-look_retry         30s
-owner_retry        30s
-ready_ask          30s
-remote_grace       10s
-reply_kept         30s
-reply_refusals     5
-reply_sweep_floor  1000
-reread             30s
-result_retry       15s
-rules_retry        30s
-standby_return     2s
-step_output        5s
-transfer_idle      5m
+WAIT                 VALUE
+absent_for           45m
+alive_every          30s
+alive_for            2m
+artifact_cache       16
+artifact_copy        1m
+artifact_retry       5s
+build_limit          0s
+cap_grace            25s
+claim_late           1h
+claim_look           2m
+fault_known          7d
+fetch_main           10m
+keep_limit           1d
+keep_sweep           1m
+kept_bytes           68719476736
+kept_retry           30s
+left_look            10m
+left_measure         6h
+look_retry           30s
+owner_retry          30s
+progress_per_minute  4
+ready_ask            30s
+remote_grace         10s
+reply_kept           30s
+reply_refusals       5
+reply_sweep_floor    1000
+reread               30s
+result_retry         15s
+rules_retry          30s
+standby_return       2s
+step_output          5s
+transfer_idle        5m
 ";
         assert_eq!(super::waits("host-a", &doc), want);
 

@@ -357,6 +357,29 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_longer_mask_still_leaves_room_for_the_footer() {
+        let mut s = sample();
+        let output = format!("{}end\n", "/r ".repeat(70)).repeat(200);
+        s.tests.failures.push(crate::build::TestFailure {
+            step: "unit".into(),
+            name: "case".into(),
+            message: format!("why\n{output}[no reason found; lines before these 0; parser 1; left out: warnings 0; output: LOG]"),
+            start: 0,
+            end: output.len() as u64,
+            source: None,
+        });
+        let b = shared(&s, &[std::path::Path::new("/r")]);
+        let message = &b.tests.failures[0].message;
+        assert!(message.len() <= 64 << 10);
+        assert!(message.starts_with("why\n[path] "));
+        let omitted = 200 - (message.lines().count() - 2);
+        assert!(omitted > 0);
+        assert!(message.ends_with(&format!(
+            "[no reason found; lines before these {omitted}; parser 1; left out: warnings 0; output: LOG]"
+        )));
+    }
+
+    #[test]
     fn bounded_text() {
         let mut s = sample();
         let mut c = Collect::default();

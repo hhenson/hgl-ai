@@ -11,6 +11,7 @@ use std::collections::VecDeque;
 const KEPT: usize = 50;
 // The bound of a document's rows, well below the hub's limit. HEAD is room for
 // the fields beside the rows.
+#[cfg(test)]
 const BYTES: usize = 512 * 1024;
 const HEAD: usize = 1024;
 
@@ -81,23 +82,23 @@ impl Usual {
 
     /// The documents that changed since the last call. A replay asks once,
     /// at its end, since each document has every row of its repository.
-    pub fn documents(&mut self, shown: Shown) -> Vec<(String, Value)> {
+    pub fn documents(&mut self, shown: Shown, budget: usize) -> Vec<(String, Value)> {
         std::mem::take(&mut self.changed)
             .iter()
-            .map(|repo| self.document(repo, shown))
+            .map(|repo| self.document(repo, shown, budget))
             .collect()
     }
 
     /// The document of every repository, changed or not.
-    pub fn all(&self, shown: Shown) -> Vec<(String, Value)> {
+    pub fn all(&self, shown: Shown, budget: usize) -> Vec<(String, Value)> {
         self.repos
             .keys()
-            .map(|repo| self.document(repo, shown))
+            .map(|repo| self.document(repo, shown, budget))
             .collect()
     }
 
-    fn document(&self, repo: &str, shown: Shown) -> (String, Value) {
-        let rows = fitting(&self.repos[repo], shown);
+    fn document(&self, repo: &str, shown: Shown, budget: usize) -> (String, Value) {
+        let rows = fitting(&self.repos[repo], shown, budget);
         (
             format!("doc.state.usual.{}", token(repo)),
             json!({"repo":repo,"folded":self.folded[repo],"rows":rows}),
@@ -106,11 +107,10 @@ impl Usual {
 }
 
 /// The rows that fit the document. A unit's row whose last duration is the
-/// oldest is left out first, and the rows over all tasks never are: there is
-/// one for each step alone. Of rows with a duration from the same event, the
+/// oldest is left out first. Rows over all tasks are left out last. Of rows with a duration from the same event, the
 /// first by key goes first. A row left out is kept, and a new duration makes it
 /// one of the newest.
-fn fitting(steps: &BTreeMap<RowKey, Recent>, shown: Shown) -> Vec<Value> {
+fn fitting(steps: &BTreeMap<RowKey, Recent>, shown: Shown, budget: usize) -> Vec<Value> {
     let rows: Vec<_> = steps
         .iter()
         .map(|(key, recent)| {
@@ -123,9 +123,10 @@ fn fitting(steps: &BTreeMap<RowKey, Recent>, shown: Shown) -> Vec<Value> {
     let mut oldest: Vec<_> = (0..rows.len()).filter(|&i| rows[i].0.2.is_some()).collect();
     // Stable, so rows of one event go in the order of their keys.
     oldest.sort_by_key(|&i| rows[i].1);
+    let overall = (0..rows.len()).filter(|&i| rows[i].0.2.is_none());
     let mut cut = BTreeSet::new();
-    for i in oldest {
-        if bytes <= BYTES {
+    for i in oldest.into_iter().chain(overall) {
+        if bytes <= budget {
             break;
         }
         bytes -= rows[i].3;
@@ -206,7 +207,7 @@ mod tests {
         usual.folded.insert("demo".into(), folded);
         usual.changed.insert("demo".into());
         let most = Shown(KEPT);
-        let docs = usual.documents(most);
+        let docs = usual.documents(most, BYTES);
         let [(key, doc)] = docs.as_slice() else {
             panic!("{} documents", docs.len())
         };
@@ -227,7 +228,7 @@ mod tests {
         assert_eq!(steps.len() as u64, UNITS + 1, "none is forgotten");
         steps.get_mut(&last).unwrap().place = UNITS + 2;
         usual.changed.insert("demo".into());
-        let (_, doc) = usual.documents(most).pop().unwrap();
+        let (_, doc) = usual.documents(most, BYTES).pop().unwrap();
         assert!(
             rows(&doc["rows"])
                 .iter()

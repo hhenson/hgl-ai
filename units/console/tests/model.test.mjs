@@ -411,6 +411,19 @@ test("first tests that failed are counted by repository, platform and time", () 
   assert.deepEqual(model.firstTests(null, NOW), []);
 });
 
+test("first test summaries use the configured window", () => {
+  const recent = { repo: "demo", platform: "linux-x86_64", at: "20261223T110000Z", failed: false };
+  const older = { ...recent, at: "20261213T120000Z", failed: true };
+  const boundary = { ...recent, at: "20261209T120000Z", failed: true };
+  const rows = [recent, older, boundary];
+  const [wide] = model.firstTests(rows, NOW, 14);
+  assert.deepEqual(wide.before, { failed: 1, ended: 1, share: "100%" });
+  assert.deepEqual(wide.platforms[0].before, wide.before);
+  const [narrow] = model.firstTests(rows, NOW, 1);
+  assert.equal(narrow.before.ended, 0);
+  assert.equal(narrow.day.ended, 1);
+});
+
 test("a service is shown as it was last stated, those that need a look first", () => {
   const unit = (more) => ({ state: "idle", installed: "a".repeat(40), reason: null, ...more });
   const daemon = (ready) => ({ status: { daemon: { running_version: "b".repeat(40), pid: 1, started_at: at, ready } } });
@@ -1428,7 +1441,7 @@ test("an active task matches its usual step duration by unit, falling back to th
       task(5, { name: "WAITING", for: "review", since: "20261223T114500Z" }),
       // WAITING fallback: builder review usual is 15 min -> 20 min is late.
       task(6, { name: "WAITING", for: "review", since: "20261223T114000Z" }),
-      // Reported block uses raw state (WAITING, owner): 40 min > 30 min -> late.
+      // Even with an owner row, a reported block has no usual duration.
       task(7, { name: "WAITING", for: "owner", detail: "blocked", since: "20261223T112000Z" }),
       // Unit row with usual_s 0 is preserved (does not fall back); hour-old task is late, 0s is on time.
       task(8, { name: "BUILDING", since: "20261223T110000Z" }),
@@ -1456,7 +1469,7 @@ test("an active task matches its usual step duration by unit, falling back to th
     "demo#4": ["40 min", 2_400_000, true],
     "demo#5": ["20 min", 1_200_000, false],
     "demo#6": ["15 min", 900_000, true],
-    "demo#7": ["30 min", 1_800_000, true],
+    "demo#7": ["", null, false],
     "demo#8": ["less than a minute", 0, true],
     "demo#11": ["less than a minute", 0, false],
   });
@@ -1468,6 +1481,110 @@ test("an active task matches its usual step duration by unit, falling back to th
   assert.deepEqual([single.usual, single.usualMs, single.late], ["30 min", 1_800_000, true]);
   const withoutNow = model.task(all, "demo.1", STATUS);
   assert.deepEqual([withoutNow.usual, withoutNow.usualMs, withoutNow.late], ["30 min", 1_800_000, false]);
+});
+
+test("owner waits and blocked tasks without a turn show the reason instead of a usual duration", () => {
+  const detail = "Waiting for access to the review queue";
+  const all = {
+    ...docs(
+      task(1, stopped(detail)),
+      task(2, stopped("blocked")),
+      task(3, { name: "WAITING", for: "review", detail, since: "20261223T100000Z" }, { labels: ["blocked"] }),
+      task(4, { name: "CODING", since: "20261223T100000Z" }, { labels: ["blocked"] }),
+      task(5, stopped("blocked"), { labels: ["blocked"] }),
+      task(6, stopped("blocked"), { labels: ["blocked"] }),
+      task(7, stopped("rules r7: merge conflict"), { labels: ["blocked"] }),
+    ),
+    ...asks("q-1", "demo#2"),
+    ...asks("q-2", "demo#6"),
+    "doc.state.seat.worker.impl.demo.4": { turn: { started_at: "20261223T100000Z" } },
+    "doc.state.usual.demo": { rows: [
+      { state: "WAITING", for: "owner", usual_s: 1800 },
+      { state: "WAITING", for: "review", usual_s: 900 },
+      { state: "CODING", usual_s: 1800 },
+    ] },
+  };
+  const rows = model.tasks(all, STATUS, NOW).active;
+  const by = (r) => [r.detail, r.usual, r.usualMs, r.late];
+  assert.deepEqual(Object.fromEntries(rows.map((r) => [r.name, by(r)])), {
+    "demo#1": [detail, "", null, false],
+    "demo#2": ["blocked", "", null, false],
+    "demo#3": [detail, "", null, false],
+    "demo#4": ["", "30 min", 1_800_000, true],
+    "demo#5": ["", "", null, false],
+    "demo#6": ["blocked", "", null, false],
+    "demo#7": ["rules r7: merge conflict", "", null, false],
+  });
+  assert.deepEqual(by(model.task(all, "demo.1", STATUS, [], NOW)), [detail, "", null, false]);
+  const status = (r) => [r.step, r.blocked, r.person, r.act, r.detail];
+  for (const [key, expected] of [
+    ["demo.5", ["Reported as blocked", true, false, "", ""]],
+    ["demo.6", ["Waits for the owner’s answer", false, true, "Answer its question", "blocked"]],
+    ["demo.7", ["Waits for a person", false, true, "Read why it stopped and decide", "rules r7: merge conflict"]],
+  ]) {
+    assert.deepEqual(status(rows.find((r) => r.key === key)), expected);
+    assert.deepEqual(status(model.task(all, key, STATUS, [], NOW)), expected);
+  }
+  assert.deepEqual(forPerson(all).tasks.map((r) => r.name), ["demo#1", "demo#7"]);
+});
+
+test("a task has the time of its present turn and the limit, not of its whole state", () => {
+  const coding = { name: "CODING", since: "20261223T080000Z" };
+  const seat = (at) => ({ turn: { started_at: at } });
+  const all = {
+    ...docs(task(1, coding), task(2, coding), task(12, coding), task(3, { name: "DONE", since: "20261223T110000Z" }, { landed: { place: 9 } })),
+    "doc.state.seat.worker.review-x.demo.1": seat("20261223T115000Z"),
+    "doc.state.seat.worker.review-y.demo.1": seat("20261223T115500Z"),
+    "doc.state.seat.worker.impl.demo.1": seat("20261223T111300Z"),
+    "doc.state.seat.worker.impl.demo.3": seat("20261223T111300Z"),
+    "doc.state.seat.worker.impl.demo.12": seat("not a time"),
+  };
+  const status = { ...STATUS, turn_minutes: 120 };
+  const { active, landed } = model.tasks(all, status, NOW);
+  const says = Object.fromEntries([...active, ...landed].map((r) => [r.name, r.turns.map((t) => [t.who, t.says, t.most])]));
+  assert.deepEqual(says, {
+    "demo#1": [["writes", "47 min", "2 h"], ["reviews (x)", "10 min", "2 h"], ["reviews (y)", "5 min", "2 h"]],
+    "demo#2": [],
+    "demo#12": [],
+    "demo#3": [],
+  });
+  assert.deepEqual(model.task(all, "demo.1", status, [], NOW).turns, active.find((r) => r.name === "demo#1").turns);
+  // A console from before the setting states no limit.
+  assert.equal(model.task(all, "demo.1", STATUS, [], NOW).turns[0].most, "");
+});
+
+test("a task says how many of its turns ended at the time limit", () => {
+  const says = (told, why) => model.limited("demo.1", { key: "demo.1", told, why });
+  assert.deepEqual(says({ ended: 5, limited: 2, unread: 0 }), { says: "2 of 5", bad: true, more: "" });
+  assert.deepEqual(says({ ended: 5, limited: 0, unread: 1 }),
+    { says: "0 of the 5 that can be read", bad: false, more: "1 record of a turn cannot be read" });
+  assert.deepEqual(says({ ended: 0, limited: 0, unread: 0 }), { says: "0, no turn has ended yet", bad: false, more: "" });
+  assert.deepEqual(says({ ended: 0, limited: 0, unread: 2 }), { says: "not known", bad: false, more: "2 records of turns cannot be read" });
+  assert.deepEqual(says(undefined, "refused"), { says: "not known", bad: false, more: "refused" });
+  assert.equal(says(undefined), null);
+  assert.equal(model.limited("demo.2", { key: "demo.1", told: { ended: 1, limited: 1, unread: 0 } }), null);
+});
+
+test("turns are counted again for other turn events or after a failure, and for nothing else", () => {
+  const turn = (place, id = `e-${place}`) => ({ kind: "evt.bridge.turn", place, id });
+  const build = { kind: "evt.builder.progress", place: 5, id: "b" };
+  const told = { ended: 1, limited: 0, unread: 0 };
+  const rows = [turn(3), turn(4)];
+  const first = model.recount(null, "demo.1", rows, NOW);
+  assert.deepEqual([first.key, first.told], ["demo.1", undefined]);
+  const held = { ...first, told, again: NOW };
+  assert.equal(model.recount(held, "demo.1", [...rows, build], NOW + 9), null);
+  // A new one, and a timeline made again with the same last event. The last count stands until the new one is there.
+  for (const other of [[...rows, turn(6)], [turn(4)], [turn(2), ...rows], [turn(3, "e-x"), turn(4)]]) {
+    const wanted = model.recount(held, "demo.1", other, NOW);
+    assert.equal(wanted.told, told);
+    assert.equal(model.recount(wanted, "demo.1", other, NOW), null);
+  }
+  assert.equal(model.recount(held, "demo.2", rows, NOW).told, undefined);
+  assert.equal(model.recount(model.recount(null, "demo.2", [], NOW), "demo.2", [build], NOW), null);
+  const failed = { ...held, why: "offline" };
+  assert.equal(model.recount(failed, "demo.1", rows, NOW), null);
+  assert.deepEqual(model.recount(failed, "demo.1", rows, NOW + 1), { ...first, told });
 });
 
 test("missing or empty doc.state.usual leaves active tasks unmarked, and repo names are tokenised", () => {

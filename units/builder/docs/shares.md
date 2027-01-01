@@ -42,13 +42,28 @@ The operator can ask for one pushed change with
 `build run --purpose iterate --repo REPO --issue N --head SHA --unit UNIT --steps A,B`.
 This runs the named recipe steps with the manual trigger. No gate or automatic
 release tests follow. A bridge request may instead name `test.steps` for the
-tester. An empty selection is refused. List, status and log show `TEST`.
+tester. An empty selection is refused.
+An implementor's bridge request may leave out both `steps` and `test`.
+The unit's default build steps then run, such as format, lint, compile and pack, without a handoff to the tester.
+For `kit` and `contracts` they come from the builder's reviewed plan.
+It waits for a TEST slot as the others do. List, status and log show `TEST`.
 Where a worker relay denies the build document, log still returns the bytes
 without a label.
 
 `rules set builder.test_slots.HOST.REPO N --reason TEXT` limits these builds
 within the host's slots. Missing or zero holds them in the queue. Raising
 the number wakes waiters and lowering it lets running builds finish.
+
+A task has at most one `iterate` build of its implementor. Taking one at another head
+ends the older one of the same task and life, queued or running, on whichever host. It ends
+as `not-run`, and its reason and `superseded_by` name the newer build. If its host is away for
+`waits.absent_for`, any peer that takes work ends it. The hub's order of the first requests
+tells which is newer (`asked_order`), not a clock or an ID, so a late delivery or a retry of
+the older ask ends too, and `again` of it is refused with the same reason. A record
+from before `asked_order` goes by the kit's record of its request. Where that is missing too,
+neither build ends the other. A build with `measurement` and the
+operator's `fresh` stay, as do a gate, a Ready and the builds of other roles.
+
 The debugger's `roles run-build` keeps its usual host slot with or without
 `--tests`. It needs no TEST slot. No iterate build can supply a gate.
 

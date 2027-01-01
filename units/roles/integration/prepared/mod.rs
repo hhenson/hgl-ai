@@ -135,14 +135,15 @@ pub fn serve(
     listener: &TcpListener,
     reply: impl FnOnce(&Value) -> Option<String>,
 ) -> Option<Value> {
-    serve_until(listener, || true, reply)
+    serve_until(listener, None, || true, reply)
 }
 
 /// The same for a connection that closes with no request: only where `ended` says so has the
 /// role ended. It can also be the [`Wake`] of another test, whose listener is gone and whose
-/// port this listener got (hgl-ai#6134).
+/// port this listener got (hgl-ai#6134). `records` has the builder's records by their names.
 fn serve_until(
     listener: &TcpListener,
+    records: Option<&Path>,
     ended: impl Fn() -> bool,
     reply: impl FnOnce(&Value) -> Option<String>,
 ) -> Option<Value> {
@@ -158,11 +159,20 @@ fn serve_until(
         }
         let request: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(request["token"], TOKEN);
-        if request["read"] != json!({"doc":"doc.rules"}) {
-            break (stream, request);
-        }
-        let rules = json!({"ok":{"revision":7,"value":{"context":{}}}});
-        writeln!(stream, "{rules}").unwrap();
+        let answer = match request["read"]["doc"].as_str() {
+            Some("doc.rules") => json!({"ok":{"revision":7,"value":{"context":{}}}}),
+            Some(name) if name.starts_with("doc.builder.build.") => {
+                match records
+                    .map(|dir| dir.join(name))
+                    .filter(|file| file.exists())
+                {
+                    Some(file) => json!({"ok":{"revision":7,"value":read(file)}}),
+                    None => json!({"ok":{"missing":true}}),
+                }
+            }
+            _ => break (stream, request),
+        };
+        writeln!(stream, "{answer}").unwrap();
     };
     let mut record = json!({"request":request,"reply":{"error":"none"}});
     let errors = check("cmd.bridge.prepared.v1", &record);
@@ -233,9 +243,13 @@ impl Fixture {
             role.output()
         });
         let ended = || ended.load(Ordering::SeqCst);
-        let prepared = serve_until(&listener, ended, |p| reply(p, &mut asking));
+        let records = self.root.join("records");
+        let records = Some(records.as_path());
+        let prepared = serve_until(&listener, records, ended, |p| reply(p, &mut asking));
         if prepared.is_some() {
-            let again = serve_until(&listener, ended, |p| panic!("a second request: {p}"));
+            let again = serve_until(&listener, records, ended, |p| {
+                panic!("a second request: {p}")
+            });
             assert_eq!(again, None);
         }
         (done.join().unwrap(), prepared)
@@ -501,7 +515,7 @@ fn an_accepted_writer_that_died_gets_its_work_and_the_next_its_own() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let cmd = f.bound_command(&turn(FIRST, None), &listener);
         thread::scope(|s| {
-            s.spawn(|| serve_until(&listener, || false, accept));
+            s.spawn(|| serve_until(&listener, None, || false, accept));
             f.orphaned(cmd);
         });
         assert_eq!(f.journal()["active"], json!([FIRST, start]));
@@ -668,7 +682,7 @@ fn a_writer_that_died_after_its_push_is_still_named() {
     };
     // Nothing wakes this listener, so what closes with no request is not the role.
     within("the first role asks the bridge", move || {
-        serve_until(&listener, || false, accept).unwrap()
+        serve_until(&listener, None, || false, accept).unwrap()
     });
     let mut started = within("the first role starts `tree free`", move || {
         let mut line = String::new();
@@ -1050,7 +1064,9 @@ fn a_ready_pass_states_what_it_reads_and_the_debt_that_it_paid() {
     f.open();
     let owed = json!({"turn":"evt-first","committed":h1});
     let handoff = json!({"role":{"turn":FIRST,"head":h1}});
-    let mut j = f.ready_pass(&handoff, &json!("20261219-085000-4c2a19"));
+    let build = json!({"id":"20261219-085000-4c2a19"});
+    f.built_as(&build, json!({}));
+    let mut j = f.ready_pass(&handoff, &build["id"]);
     j["owed"] = owed;
     let (r, _) = f.bound(&j, |_| None);
     f.held_back(&r, 1);

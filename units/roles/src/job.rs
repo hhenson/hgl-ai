@@ -94,6 +94,14 @@ pub struct Job {
     /// The rules' `roles`, as the turn read them for its base. Null where it could not.
     #[serde(skip)]
     pub figures: std::cell::OnceCell<Value>,
+    /// Whether a builder has places for an author's builds of the repository, as the same read
+    /// of the rules has it. Not set where that failed.
+    #[serde(skip)]
+    pub places: std::cell::OnceCell<bool>,
+    /// Whether the author has Cargo directories, by the first look of the turn: its prompt, its
+    /// sandbox and `run-build` have to agree.
+    #[serde(skip)]
+    cargo: std::cell::OnceCell<bool>,
     /// The groups of the installed `hgl-ai`, as the turn read them for its prompt.
     #[serde(skip)]
     pub groups: std::cell::OnceCell<crate::groups::Groups>,
@@ -168,6 +176,9 @@ pub fn check_handoff(h: &Value) -> Result<()> {
                     .iter()
                     .all(|i| i.as_str().is_some_and(|s| crate::check_head(s).is_ok()))))
             && role.get("owed").is_none_or(Value::is_boolean)
+            && ["branch", "host"].iter().all(|k| role
+                .get(*k)
+                .is_none_or(|v| v.as_str().is_some_and(|s| !s.is_empty())))
             && h["record"].get("model").is_none_or(|m| {
                 m["turn"].as_str().is_some_and(turn_id)
                     && ["done", "next", "open", "found"].iter().all(|k| {
@@ -198,6 +209,17 @@ impl Job {
     /// What the turn read of the installed `hgl-ai`. Before that nothing counts as missing.
     pub fn installed(&self) -> &crate::groups::Groups {
         self.groups.get_or_init(Default::default)
+    }
+    pub fn build_places(&self) -> Option<bool> {
+        self.places.get().copied()
+    }
+    /// The one answer of the turn, by the rules that it read at its start and then by the host
+    /// file. The first look comes after that read.
+    pub fn author_cargo(&self, limits: &crate::limits::Limits) -> bool {
+        *self.cargo.get_or_init(|| {
+            let figures = self.figures.get().unwrap_or(&Value::Null);
+            limits.author_cargo_on(figures, &self.binding.host, self.repo())
+        })
     }
     pub fn parse(v: &Value) -> Result<Self> {
         let mut j: Self = serde_json::from_value(v.clone()).context("invalid worker request")?;
@@ -815,6 +837,16 @@ impl Job {
         self.target["resume_head"].as_str()
     }
 
+    /// The task's branch, where the last round end was on another host. Tree has no record
+    /// of it here, or an older one. On the same host tree's own is newer: an operator can
+    /// have set it since.
+    fn moved_branch(&self) -> Option<&str> {
+        let role = &self.handoff.as_ref()?["record"]["role"];
+        (role["host"].as_str()? != self.binding.host)
+            .then(|| role["branch"].as_str())
+            .flatten()
+    }
+
     fn place(&self) -> Value {
         let user = json!({"kind":"turn","seat":self.seat,"turn":self.turn_id});
         if let Some(review) = &self.review {
@@ -844,6 +876,12 @@ impl Job {
         });
         if let Some(head) = self.resume_head() {
             create["head"] = json!(head);
+        }
+        if create["kind"] == "implement"
+            && create.get("branch").is_none()
+            && let Some(branch) = self.moved_branch()
+        {
+            create["branch"] = json!(branch);
         }
         json!({"kind":"task","task":self.task(),"user":user,"create":create})
     }
@@ -901,6 +939,39 @@ mod tests {
             make["create"]["delivery"],
             json!({"seq": request["notes"][0]["seq"]})
         );
+    }
+
+    #[test]
+    fn a_moved_task_asks_for_the_branch_that_its_last_round_end_was_on() {
+        let mut owing = example("round-end-alone");
+        owing["handoff"] = json!({"revision":1,"record":{"role":{
+            "turn":"20261219T083000Z-host-a-impl-demo-12-1-1","head":"a".repeat(40)}}});
+        let mut resumed = example("reassigned-implementor");
+        resumed["handoff"] = owing["handoff"].clone();
+        for mut v in [owing, resumed] {
+            let here = v["binding"]["host"].clone();
+            // A record from before this names neither.
+            let make = Job::parse(&v).unwrap().make();
+            assert!(make["create"].get("branch").is_none(), "{make}");
+            for (host, branch) in [(json!("elsewhere"), Some("topic")), (here, None)] {
+                v["handoff"]["record"]["role"]["branch"] = json!("topic");
+                v["handoff"]["record"]["role"]["host"] = host;
+                let make = Job::parse(&v).unwrap().make();
+                assert_eq!(make["create"]["branch"].as_str(), branch, "{make}");
+            }
+            // A branch that the request itself names is the one asked for.
+            let mut named = v.clone();
+            named["handoff"]["record"]["role"]["host"] = json!("elsewhere");
+            named["create"] = json!({"kind":"implement","title":"Fix","branch":"given",
+                "delivery":{"seq":1,"stream_created":1}});
+            let make = Job::parse(&named).unwrap().make();
+            assert_eq!(make["create"]["branch"], "given");
+            for field in ["branch", "host"] {
+                let mut bad = v.clone();
+                bad["handoff"]["record"]["role"][field] = json!("");
+                assert!(Job::parse(&bad).is_err(), "{field}");
+            }
+        }
     }
 
     #[test]

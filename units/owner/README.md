@@ -273,8 +273,11 @@ nothing: the page may offer a row, and the owner taps.
   unit rules says so, change by change. It says so only of a request without a tap. So with
   each tapped rule, unit rules is also asked for the same change without `tapped`, at a revision that
   is over (the id ends in `-untapped`). It looks at the rights first and then answers `stale`: no rule
-  is changed, and it keeps only its receipt of the request. The rule itself waits for none of this. A
-  card shown again with another value is asked for anew. Where the
+  is changed, and it keeps only its receipt of the request. The rule itself waits for none of this. Its
+  `doc.owner.doing` stays until that question is over, so after a stop the same request goes out again
+  and gets the reply from before the change. One that had not gone out by then stays not known.
+  A refusal names no revision, so it counts only where the rules are still at the one that was read, or
+  where the hub took it before the change; at one and the same time it does not. A card shown again with another value is asked for anew. Where the
   key had the value already the answer is `unchanged`, and that needed none.
 - The document does not say whether the row is at once already: that is in `powers`.
 
@@ -509,7 +512,7 @@ events for 14 days only, and `thread show` puts it together again.
 | `doc.owner.pending.<request>` | An input that is not finished, and for a decision what its event says and the last event's place before it |
 | `doc.owner.note.<note>` | The thread and the message that a note carries, the model chosen, the proposal that passed it on, and the last event's place before the message's own event. An answer to unit release has one too, though no note |
 | `doc.owner.proposed.<thread>.<proposal>` | A proposal whole, what the rules made of it, its tap, and the taps after which its card was shown again; what its cards are counted by; its last state once the record has dropped it |
-| `doc.owner.doing.<thread>.<proposal>` | An act on its way, as it goes out, the last event's place before a decision's event, and what its events said so far |
+| `doc.owner.doing.<thread>.<proposal>` | An act on its way, as it goes out, the last event's place before a decision's event, and what its events said so far. That of a tapped rule stays after its end until it is known whether it needed the tap, or that got no answer |
 | `doc.owner.gone.<thread>.<proposal>` | The end that a `close` gave to an act whose proposal is gone or cannot be read, so that it is not asked for anew |
 | `doc.owner.closing.<request>` | The record that a `close` writes, the revision that it writes over, and the seat waiting on an open question that it closes |
 | `doc.owner.closed-over.<request>` | The thread's record before that `close`, as the hub had it |
@@ -580,13 +583,19 @@ and `show --at` need the bridge to let the role send `req.owner.find` (hgl-ai#39
 `since` is described in "What the chat did since".
 
 `override close` closes any open thread, a question too, and states no word of the owner ("Ways out").
-`thread health` shows the settings. The service's own checks are in `req.owner.health`.
+`thread health` shows local settings offline. `req.owner.health` shows the service's effective settings.
 
 ## Settings
 
-`[owner.tuning]` of the host file is read again for each message, request and health check, so
-no change needs a restart. A bad value keeps the last good one, and the health check `settings`
-shows the values in force.
+The `owner` section of `doc.rules.v2` overrides the table below at the next operation.
+An omitted field falls back to `[owner.tuning]` in the host file, then to the listed default.
+An invalid or unreadable rules record keeps the last usable tuning, or local tuning on first
+read. The service's `settings` check reports the problem and values in force.
+
+`waiting_kib` stays local because the terminal saves words before connecting. Hub credentials
+and trusted link destinations stay local. Live tuning grants no hub rights and preserves
+independent message, record and receiver limits. The passkey age setting still requires a
+passkey session for a change of powers on the page.
 
 | Key | Default | Range | |
 | --- | --- | --- | --- |
@@ -608,7 +617,7 @@ shows the values in force.
 | `days_again_seconds` | 30 | 1 to 3600 | Until the lines of the day are followed again, where the hub ended that |
 | `act_wait_seconds` | 60 | 5 to 3600 | The wait for the reply to an act's request, and until it is asked again; the wait between two looks for what another instance left |
 | `touch_seconds` | 60 | 5 to 600 | The age that a touch of the passkey can have, for a change of `powers` |
-| `acts_cards` | 20 | 1 to 500 | The last cards of an act that `doc.owner.acts` counts, and that are enough for an offer; a change shows with the next write of a thread |
+| `acts_cards` | 20 | 1 to 500 | The last cards of an act that `doc.owner.acts` counts, and that are enough for an offer; a change shows the next time cards are counted |
 
 `[owner] console_url`, with no default, is the console's address, for the link to a thread.
 

@@ -56,6 +56,8 @@ struct Entry {
 struct Inner {
     rows: BTreeMap<String, Entry>,
     next_seq: u64,
+    verified: BTreeMap<(String, u64), u64>,
+    loaded: bool,
 }
 
 enum Conflict {
@@ -190,8 +192,35 @@ impl Claims {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    pub(super) fn index(&self, intent: &Intent) {
+        let mut inner = self.inner();
+        for pr in intent.prs() {
+            inner
+                .verified
+                .insert((intent.repository.clone(), pr), intent.issue);
+        }
+    }
+
+    pub(super) fn issue(&self, full: String, pr: u64) -> Option<Option<u64>> {
+        let inner = self.inner();
+        let found = inner.verified.get(&(full, pr)).copied();
+        (inner.loaded || found.is_some()).then_some(found)
+    }
+
+    pub(super) fn bindings(&self) -> Option<Vec<(String, u64, u64)>> {
+        let inner = self.inner();
+        inner.loaded.then(|| {
+            inner
+                .verified
+                .iter()
+                .map(|((full, pr), issue)| (full.clone(), *pr, *issue))
+                .collect()
+        })
+    }
+
     /// As it is saved.
     pub(super) fn keep(&self, key: &str, intent: &Intent) {
+        self.index(intent);
         let Some(state) = State::of(intent) else {
             return self.remove(key);
         };
@@ -431,8 +460,13 @@ pub(super) async fn saved(hub: &dyn Hub) -> crate::Result<Vec<(String, Intent)>>
 }
 
 pub(super) async fn load(ingress: &Ingress) -> crate::Result<()> {
-    for (key, intent) in saved(ingress.hub.as_ref()).await? {
-        ingress.claims.keep(&key, &intent);
+    for key in ingress.list(BINDINGS).await? {
+        if let Some(doc) = ingress.get(&key).await? {
+            let intent = serde_json::from_value(doc.value)
+                .map_err(|_| invalid(format!("invalid task binding {key}")))?;
+            ingress.claims.keep(&key, &intent);
+        }
     }
+    ingress.claims.inner().loaded = true;
     Ok(())
 }

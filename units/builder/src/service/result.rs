@@ -90,7 +90,13 @@ impl Worker {
 
     pub(super) async fn finish(&self, h: &dyn Hub, mut d: Doc, why: Option<&str>) -> Result<()> {
         deadline::clear(&mut d.value);
-        let stop = cancel::reason(h, &d.value).await?;
+        let mut stop = cancel::reason(h, &d.value).await?;
+        if stop.is_none()
+            && let Some(by) = self.superseded(h, &d.value).await?
+        {
+            stop = Some(superseded::reason(&by));
+            d.value["superseded_by"] = by.into();
+        }
         if let Some(reason) = stop.as_deref().or(why) {
             let r = &mut d.value;
             r["status"] = "not-run".into();
@@ -136,6 +142,79 @@ pub(super) fn not_run(h: &dyn Hub, r: &mut Value, reason: &str, cause: Option<&s
     r["ended_at"] = utc_stamp(h.clock().now()).into();
 }
 
+/// The final snapshot is independent of the terminal result. Keep it in the row
+/// until the hub accepts it, with the same ID on each attempt.
+async fn send_final_progress(h: &dyn Hub, r: &Value, id: &str) -> bool {
+    let Some(body) = r.get("final_progress") else {
+        return false;
+    };
+    let event = Draft::new("evt.builder.progress", body.clone())
+        .id(format!("progress-final-{id}"))
+        .about(change(r));
+    match h.publish(event).await {
+        Ok(_) => true,
+        Err(error) => {
+            tracing::warn!(%id, %error, "final progress is still owed");
+            false
+        }
+    }
+}
+
+impl Worker {
+    async fn retry_final_progress(&self, h: &dyn Hub, mut doc: Doc) -> Result<()> {
+        let id = field(&doc.value, "id")?;
+        if send_final_progress(h, &doc.value, id).await {
+            doc.value.as_object_mut().unwrap().remove("final_progress");
+            match h.doc_update(&doc.name, doc.value, doc.revision).await {
+                Ok(_) | Err(HubError::Conflict { .. }) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
+    }
+
+    /// This loop owns no task-end or startup work while waiting for progress writes.
+    pub(super) async fn follow_final_progress(&self, h: &dyn Hub) {
+        let mut after = String::new();
+        loop {
+            self.kept_pause(h).await;
+            if let Err(error) = self.retry_published_progress(h, &mut after).await {
+                tracing::warn!(%error, "cannot read pending final progress");
+            }
+        }
+    }
+
+    pub(super) async fn retry_published_progress(
+        &self,
+        h: &dyn Hub,
+        after: &mut String,
+    ) -> Result<()> {
+        const BATCH: usize = 8;
+        use std::ops::Bound::{Excluded, Unbounded};
+
+        let history = self.history(h).await?;
+        let ordered = history
+            .range::<str, _>((Excluded(after.as_str()), Unbounded))
+            .chain(history.range(..=after.clone()));
+        let batch: Vec<_> = ordered
+            .filter(|(_, doc)| {
+                doc.value["host"] == self.lane.cfg.host
+                    && doc.value["published"] == true
+                    && doc.value.get("final_progress").is_some()
+            })
+            .take(BATCH)
+            .map(|(_, doc)| doc.clone())
+            .collect();
+        for doc in batch {
+            after.clone_from(&doc.name);
+            if let Err(error) = self.retry_final_progress(h, doc.as_ref().clone()).await {
+                tracing::warn!(name = %doc.name, %error, "cannot settle final progress");
+            }
+        }
+        Ok(())
+    }
+}
+
 pub(super) async fn publish(h: &dyn Hub, r: &Value, lane: &Arc<Lane>) -> Result<()> {
     if r["published"] == true {
         return Ok(());
@@ -146,7 +225,48 @@ pub(super) async fn publish(h: &dyn Hub, r: &Value, lane: &Arc<Lane>) -> Result<
         ids::withdraw(h, r).await?;
         return Err(IdTaken.into());
     }
+    // Give progress the first attempt, but let delivery finish even if its
+    // acknowledgement stalls. The saved snapshot covers an uncertain send.
+    let delivery = send_result(h, r, lane, id);
+    tokio::pin!(delivery);
+    let sent_progress = tokio::select! {
+        biased;
+        sent = send_final_progress(h, r, id) => {
+            delivery.await?;
+            sent
+        }
+        result = &mut delivery => {
+            result?;
+            false
+        }
+    };
+    loop {
+        let mut latest = get(h, id).await?;
+        if latest.value["published"] == true {
+            return Ok(());
+        }
+        latest.value["published"] = true.into();
+        if sent_progress {
+            latest
+                .value
+                .as_object_mut()
+                .unwrap()
+                .remove("final_progress");
+        }
+        match h
+            .doc_update(&latest.name, latest.value, latest.revision)
+            .await
+        {
+            Ok(_) => return Ok(()),
+            Err(HubError::Conflict { .. }) => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+async fn send_result(h: &dyn Hub, r: &Value, lane: &Arc<Lane>, id: &str) -> Result<()> {
     let mut body = r.clone();
+    body.as_object_mut().unwrap().remove("final_progress");
     for k in [
         "gate_plan",
         "gate",
@@ -187,6 +307,7 @@ pub(super) async fn publish(h: &dyn Hub, r: &Value, lane: &Arc<Lane>) -> Result<
         "landing",
         "landing_seq",
         "superseded_by",
+        "asked_order",
         "starting_unit",
         "fingerprint",
         "replaced",
@@ -257,19 +378,5 @@ pub(super) async fn publish(h: &dyn Hub, r: &Value, lane: &Arc<Lane>) -> Result<
             _ => h.send_note_to(&seat, note).await?,
         };
     }
-    loop {
-        let mut latest = get(h, id).await?;
-        if latest.value["published"] == true {
-            return Ok(());
-        }
-        latest.value["published"] = true.into();
-        match h
-            .doc_update(&latest.name, latest.value, latest.revision)
-            .await
-        {
-            Ok(_) => return Ok(()),
-            Err(HubError::Conflict { .. }) => continue,
-            Err(e) => return Err(e.into()),
-        }
-    }
+    Ok(())
 }

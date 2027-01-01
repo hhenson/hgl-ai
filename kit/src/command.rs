@@ -374,7 +374,19 @@ pub fn run_parsed(
     match printed {
         // By the final write the command has already succeeded or failed.
         Err(e) if e.kind() == io::ErrorKind::BrokenPipe => code,
-        Err(_) => EXIT_FAIL,
+        Err(e) => {
+            let outcome = if code == EXIT_OK {
+                "succeeded"
+            } else {
+                "failed"
+            };
+            drop(writeln!(
+                err,
+                "{}: command {outcome}, writing its result failed: {e}",
+                cmd.unit()
+            ));
+            EXIT_FAIL
+        }
         Ok(()) => code,
     }
 }
@@ -570,11 +582,12 @@ mod tests {
     fn health() {
         let (code, out, _) = call(&["health", "--json"], "");
         assert_eq!(code, 0);
-        assert_eq!(
-            serde_json::from_str::<Value>(&out).unwrap(),
-            json!({ "unit": "echo", "version": "v1",
-                "checks": [{ "name": "store", "level": "ok", "detail": "here" }] })
-        );
+        let mut expected = json!({ "unit": "echo", "version": "v1",
+            "checks": [{ "name": "store", "level": "ok", "detail": "here" }] });
+        if let Some(commit) = crate::service::BUILD_COMMIT {
+            expected["running_commit"] = json!(commit);
+        }
+        assert_eq!(serde_json::from_str::<Value>(&out).unwrap(), expected);
         assert_eq!(call(&["health"], "").1, "echo v1\nok   store: here\n");
         // Without `--json`, a failed health still shows which check failed and its fix.
         let (code, out, err) = call(&["health", "broken"], "");

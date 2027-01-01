@@ -590,7 +590,7 @@ fn select(holds: &Holds, pick: &Pick) -> anyhow::Result<Vec<Hold>> {
     })
 }
 
-use crate::{ATTEMPTS, RULES, command::ask, edit};
+use crate::{RULES, command::ask, edit, operating};
 use anyhow::Context;
 use hgl_ai_kit::{
     Doc, Hub, Time,
@@ -639,7 +639,7 @@ async fn clear_one(
     said: &(String, String),
 ) -> anyhow::Result<bool> {
     let key = format!("{}.{id}", dispatch_hold::KEY);
-    for _ in 0..ATTEMPTS {
+    for _ in 0..operating::attempts(h).await? {
         let result = unset(h, &key, revision, said).await?;
         if let Some(stale) = result.get("stale") {
             *revision = stale["current"].clone();
@@ -655,7 +655,7 @@ async fn clear_one(
 /// own unset and so its own event. All of them are one unset of the section.
 async fn clear(h: &dyn Hub, pick: &Pick, said: &(String, String)) -> anyhow::Result<Vec<Hold>> {
     if *pick == Pick::All {
-        for _ in 0..ATTEMPTS {
+        for _ in 0..operating::attempts(h).await? {
             let doc = rules(h).await?;
             let held = select(&edit::holds(&doc.value)?, pick)?;
             let result = unset(h, dispatch_hold::KEY, &json!(doc.revision), said).await?;
@@ -709,7 +709,7 @@ pub async fn run(h: &dyn Hub, cmd: Cmd) -> anyhow::Result<Done> {
             let mut hold = hold_of(host, seats, all || covers.is_some(), &reason, &by)?;
             hold.covers = covers.as_deref().map(serde_json::from_str).transpose()?;
             hold.until = until;
-            for _ in 0..ATTEMPTS {
+            for _ in 0..operating::attempts(h).await? {
                 let doc = rules(h).await?;
                 let mut hs = edit::holds(&doc.value)?;
                 hold.at = utc_stamp(h.clock().now());

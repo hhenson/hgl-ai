@@ -295,11 +295,94 @@ async fn an_earlier_descendant_waits_for_its_ancestors_review() -> Result<()> {
 }
 
 fn enable_compiles(run: &Run) -> Result<()> {
+    enable_length(run, 2)
+}
+
+fn enable_length(run: &Run, length: usize) -> Result<()> {
     live::enable(run, 16, 4)?;
     let file = run.fleet.dir.path().join("host.toml");
     let mut text = std::fs::read_to_string(&file)?;
-    text.push_str("\n[lander.compile_ahead.demo]\nlength=2\nat_once=3\n");
+    text.push_str(&format!(
+        "\n[lander.compile_ahead.demo]\nlength={length}\nat_once=3\n"
+    ));
     std::fs::write(file, text)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn one_round_refuses_fifteen_train_conflicts_and_gates_ten_members() -> Result<()> {
+    // Every head fits published main. Only the first edit of a path fits the train.
+    let paths: Vec<_> = (0..10).map(|i| format!("units/demo/src/file{i}")).collect();
+    let mut files = Vec::new();
+    let mut members = Vec::new();
+    let mut conflicts = Vec::new();
+    for (i, path) in paths.iter().enumerate() {
+        let member = 34 + files.len() as u64;
+        members.push(member);
+        files.push(path.as_str());
+        for _ in 0..(1 + i % 2) {
+            conflicts.push((34 + files.len() as u64, member));
+            files.push(path.as_str());
+        }
+    }
+    let rig = rig_with(
+        &[
+            (
+                "units/demo/recipe.toml",
+                "[[step]]\nname='compile'\nrun='build'\n",
+            ),
+            (
+                "units/demo/tests.toml",
+                "[[step]]\nname='unit'\nrun='test'\n",
+            ),
+        ],
+        &[(files[0], "2\n")],
+    )
+    .await?;
+    let run = asked_of(set_up(rig, Work::Silent, 6).await?, &files, "").await?;
+    caught_up(&run).await?;
+    // The last three issue numbers overlap the first three pull numbers.
+    // Refresh their risk evidence after all issue events are in.
+    for pr in 34..=36 {
+        let head = run.fleet.on(&format!("refs/pull/{pr}/head")).await?;
+        run.fleet.adaptor.refresh(pr, &head, None).await?;
+    }
+    enable_length(&run, 10)?;
+    run.lander.exercise_round("demo").await?;
+
+    let saved = run.fleet.hub("lander").doc_get(KEY).await?.unwrap();
+    let gate = saved.value["train_gate"]["members"].as_array().unwrap();
+    let refusals = stated(&run.hub, REFUSED);
+    assert_eq!(refusals.len(), 15);
+    for (event, (pr, member)) in refusals.iter().zip(conflicts) {
+        assert_eq!(event.body["kind"], "CONFLICT");
+        assert_eq!(event.body["request"], format!("land-{pr}"));
+        assert_eq!(
+            event.body["line"],
+            format!("demo#{pr}: conflicts with #{member} in the train CONFLICT")
+        );
+        let admission = gate
+            .iter()
+            .find(|m| m["staged"]["pr"] == member)
+            .expect("missing blocking admission");
+        assert_eq!(
+            event.body["blocking_member"],
+            json!({
+                "pr": admission["staged"]["pr"],
+                "head": admission["staged"]["head"],
+                "request": admission["request"],
+            })
+        );
+    }
+    assert_eq!(gate.len(), 10);
+    for (i, pr) in members.into_iter().enumerate() {
+        assert_eq!(gate[i]["staged"]["pr"], pr);
+        assert_eq!(
+            told(&run.hub, pr).last().unwrap().body["queue"],
+            json!({"place":i+1,"of":10})
+        );
+    }
+    run.running.stop().await?;
     Ok(())
 }
 

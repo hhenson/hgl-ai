@@ -1737,3 +1737,40 @@ async fn a_series_reports_once_and_only_a_clean_turn_recovers_it() {
     assert_eq!(r.seat_notices().len(), 2);
     r.published();
 }
+
+fn ended_without_seat() -> Value {
+    example("coordinator/doc.coordinator.triage.v1.examples/ok/another-cause-and-end.json")
+}
+
+#[tokio::test]
+async fn an_ended_pass_without_a_seat_allows_another_repository_to_start() {
+    let r = Rig::with(json!({"repos":["other"],"new_issues":1})).await;
+    let ended = ended_without_seat();
+    r.ctx.hub.doc_create(DOC, ended.clone()).await.unwrap();
+    r.play(&mut r.tick("another-repo")).await;
+    assert_eq!(r.ctx.hub.doc_get(DOC).await.unwrap().unwrap().value, ended);
+    assert!(
+        r.ctx
+            .hub
+            .doc_get("doc.coordinator.triage.other")
+            .await
+            .unwrap()
+            .unwrap()
+            .value["pass"]["to"]
+            .is_string()
+    );
+}
+
+#[tokio::test]
+async fn an_unfinished_pass_without_a_seat_names_the_bad_document() {
+    let r = Rig::new().await;
+    let mut bad = ended_without_seat();
+    bad["pass"].as_object_mut().unwrap().remove("ended");
+    r.ctx.hub.doc_create(DOC, bad).await.unwrap();
+    let mut m = r.issue("demo", 42, "issue-opened");
+    inject(&r.p, &mut m);
+    let Handled::Stuck(why) = dispatch().handle(&r.ctx, &m).await else {
+        panic!("accepted an unfinished pass without a seat");
+    };
+    assert!(why.contains(DOC) && why.contains("to"), "{why}");
+}

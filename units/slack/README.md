@@ -43,6 +43,30 @@ credential = "~/example/slack.nk"
 `slack-app.token` (`xapp-...`) and `slack-bot.token` (`xoxb-...`) live in `secret_dir` as
 regular mode-0600 files owned by the service user.
 
+## Live operating settings
+
+Slack reads the `slack` section of `doc.rules.rules` as it starts new work.
+Removing a key restores its fallback. An invalid section leaves the last
+usable values in effect and appears in Slack's document health check.
+An operation already waiting keeps its deadline.
+
+| Key | Fallback | Applies to |
+| --- | --- | --- |
+| `answer_seconds` | Local value, or 15 seconds | Unit owner reply |
+| `timezone` | Local value, or UTC | Digest and terminal thread timestamps |
+| `delivery_timeout` | 45 seconds | A document delivery attempt |
+| `healthy` | 60 seconds | Session age before retry backoff resets |
+| `retry_after` | 30 seconds | Recovery of a pending post or edit |
+| `reconnect_cap` | 120 seconds | Backoff ceiling before a Slack Retry-After or recovery deadline |
+| `web_timeout` | 10 seconds | Slack Web API requests and Socket Mode handshakes |
+| `wait` | 300 seconds | Reply to the operator's `slack override` command |
+| `text_limit` | 40,000 | Incoming owner text in characters and outgoing top-level escaped text in bytes, subject to message-specific limits |
+
+Workspace identity, recipients, endpoints, trusted permalink origins, Slack
+tokens and hub credentials come from local configuration. The digest's section
+counts, Markdown and block caps, option buttons, quote cap and recovery clock
+skew have no live keys in this contract.
+
 ## Source in v2
 
 Copied, not linked, from v2 at `main` commit `96f595fd`:

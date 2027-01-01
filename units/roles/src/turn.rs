@@ -3,6 +3,7 @@ use crate::pin::Want;
 use crate::{
     Env, Git, TaskFile, TreeError, Trees, ask, base, check_head,
     distil::document,
+    elsewhere,
     job::{Item, Job},
     launch::{self, Run},
     limits::{Limits, MERGE_MAIN},
@@ -23,7 +24,10 @@ use crate::{
 };
 use anyhow::{Context as _, Result, ensure};
 use serde_json::{Value, json};
-use std::{cell::RefCell, fs::File, io::Write, os::unix::fs::OpenOptionsExt, path::PathBuf};
+use std::{
+    cell::RefCell, collections::BTreeMap, fs::File, io::Write, os::unix::fs::OpenOptionsExt,
+    path::PathBuf,
+};
 
 pub(crate) mod follow;
 pub(crate) mod probe;
@@ -43,6 +47,12 @@ pub(crate) fn claim_lock(env: &Env, key: &str) -> Result<File> {
 }
 
 pub(crate) fn state_dir(env: &Env) -> Result<PathBuf> {
+    let dir = state_path(env)?;
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+pub(crate) fn state_path(env: &Env) -> Result<PathBuf> {
     let absolute = |name: &str| {
         env.get(std::ffi::OsStr::new(name))
             .map(PathBuf::from)
@@ -52,7 +62,6 @@ pub(crate) fn state_dir(env: &Env) -> Result<PathBuf> {
         .or_else(|| absolute("HOME").map(|p| p.join(".local/state")))
         .context("missing roles state directory")?
         .join("hgl-ai/roles");
-    std::fs::create_dir_all(&dir)?;
     Ok(dir)
 }
 
@@ -414,23 +423,50 @@ impl Checkout {
             tracing::warn!("the next turn shows the task's comments again: {e}");
         }
     }
-    /// Keep the record of the pass for the author, whose session never sees this turn.
-    /// Without the build's own record its steps have no time.
-    async fn keep_pass(&self, pass: &Item, head: &str, control: &mut Control<'_>) {
-        let mut build = Value::Null;
+    /// The builder's record of the build that `item` tested, null where it cannot be read.
+    async fn build_of(&self, item: &Item, control: &mut Control<'_>) -> Value {
         if let (Some(bridge), Some(id)) =
-            (control.bridge.clone(), pass.note["body"]["build"].as_str())
+            (control.bridge.clone(), item.note["body"]["build"].as_str())
         {
             let name = format!("doc.builder.build.{id}");
             match control.step(document(&bridge, &name)).await {
-                Ok(record) => build = record,
-                Err(e) => tracing::warn!("the build's times are not kept for the author: {e}"),
+                Ok(record) => return record,
+                Err(e) => tracing::warn!("a result is shown without the build's record: {e}"),
             }
         }
-        let text = note_send::passed(pass, &build);
+        Value::Null
+    }
+    /// The line of each Ready result on the steps for another platform, by the note's place.
+    async fn elsewhere(&self, j: &Job, control: &mut Control<'_>) -> BTreeMap<u64, String> {
+        let mut lines = BTreeMap::new();
+        for item in j.items().iter().filter(|i| elsewhere::is_result(i)) {
+            if control.ended().is_some() {
+                break;
+            }
+            let build = self.build_of(item, control).await;
+            lines.extend(elsewhere::of(&self.trees, item, &build).map(|line| (item.seq, line)));
+        }
+        lines
+    }
+    /// Keep the record of the pass for the author, whose session never sees this turn.
+    /// Without the build's own record its steps have no time. Returns the line on the steps
+    /// that the run's platform left out.
+    async fn keep_pass(
+        &self,
+        pass: &Item,
+        head: &str,
+        control: &mut Control<'_>,
+    ) -> Option<String> {
+        let build = self.build_of(pass, control).await;
+        let elsewhere = elsewhere::of(&self.trees, pass, &build);
+        let mut text = note_send::passed(pass, &build);
+        if let Some(line) = &elsewhere {
+            text = format!("{text}\n{line}");
+        }
         if let Err(e) = self.journal(|rec| rec.passed = Some((head.to_owned(), text))) {
             tracing::warn!("the author is not shown the passing run: {e}");
         }
+        elsewhere
     }
     fn clear_active(&self) -> Result<()> {
         self.journal(|rec| {
@@ -492,6 +528,47 @@ impl Checkout {
             }
         }
     }
+    async fn review_limits(
+        &self,
+        env: &Env,
+        j: &Job,
+        rules: &Result<Value, String>,
+        control: &mut Control<'_>,
+    ) -> Result<crate::review::ReviewLimits> {
+        // A direct invocation has no farm rules or coordinator to send Ready to.
+        let Some(bridge) = control.bridge.clone() else {
+            return Ok(crate::review::ReviewLimits::default());
+        };
+        let rules = rules
+            .as_ref()
+            .map_err(|why| anyhow::anyhow!("Cannot check review size for Ready: {why}"))?;
+        ensure!(control.ended().is_none(), "ended before Ready");
+        let state = if crate::review::needs_review_labels(rules) {
+            let token = hgl_ai_kit::hub::key_token(j.repo()).map_err(anyhow::Error::msg)?;
+            let key = format!("doc.state.task.{token}.{}", j.issue());
+            control
+                .step(document(&bridge, &key))
+                .await
+                .context("Cannot check review size for Ready without task state")?
+        } else {
+            Value::Null
+        };
+        let labels = state["labels"].as_array().map(Vec::as_slice);
+        let class = prompt::task_class(j, &self.meta);
+        crate::review::ready_limits(
+            env,
+            rules,
+            &j.binding.host,
+            &crate::review::ReviewTask {
+                repo: j.repo(),
+                issue: j.issue(),
+                class,
+                author_family: &j.binding.family,
+                labels,
+            },
+        )
+    }
+
     async fn check_ready(
         &self,
         j: &Job,
@@ -509,6 +586,26 @@ impl Checkout {
             tracing::warn!("Merge loss check: {remark}");
         }
         ReadyAtHead::plan(j, remarks, || choice.at(&self.trees, head)).map_err(|e| e.to_string())
+    }
+
+    /// The build that the author asked for in this turn, at the pushed `head`, once the
+    /// journal has it. None: that very build has no answer yet.
+    fn trial(
+        &self,
+        j: &Job,
+        head: &str,
+        wanted: &crate::run_build::Wanted,
+    ) -> Result<Option<Value>> {
+        let kept = work::read_work(&self.dir)?.build;
+        let id = note_send::new_build_id();
+        let target =
+            |choice: &Choice, tests: &[String]| choice.trial_at(&self.trees, head, j.repo(), tests);
+        let made = crate::run_build::request(j, kept.as_ref(), wanted, head, id, target)?;
+        let Some((message, asked)) = made else {
+            return Ok(None);
+        };
+        self.journal(|rec| rec.build = Some(asked))?;
+        Ok(Some(message))
     }
 
     fn send_ready(
@@ -614,6 +711,15 @@ impl Checkout {
     fn handoff(&self, j: &Job, end: &Value, asked: Value) -> Value {
         let mut role =
             json!({"turn":j.turn_id,"head":end["head"],"commits":end["commits"],"asked":asked});
+        // For the task's next host: its tree has no record of this branch. A test writer's or
+        // a debugger's checkout is a copy, on a probe branch.
+        if !j.test_writer()
+            && !j.debugs()
+            && let Some(branch) = &self.file.branch
+        {
+            role["branch"] = json!(branch);
+            role["host"] = json!(j.binding.host);
+        }
         if end["pushed"] != true {
             role["owed"] = true.into();
             role["head"] = json!(
@@ -927,7 +1033,13 @@ pub async fn turn(
     let mut control = Control::new(j, replies);
     control.bridge = bridge;
     control.stop = crate::child::Stop::new(env);
-    match execute(env, j, out, &mut control).await {
+    let turn = execute(env, j, out, &mut control);
+    let result = if j.role == "implementor" {
+        crate::limits::live::scope(&j.binding.host, turn).await
+    } else {
+        turn.await
+    };
+    match result {
         Ok(v) => v,
         Err(e) if e.to_string() == "in-use" => {
             json!({"messages":[],"outcome":"busy","why":single_line(&format!("{e:#}"),512)})
@@ -986,6 +1098,7 @@ async fn execute(
     let result = match made {
         // An ended make can have taken the tree: free it below.
         _ if control.ended().is_some() => Err(anyhow::anyhow!("ended before the run")),
+        Err(e) if e.is::<launch::Interrupted>() => Err(e),
         Ok(made) => run_held(env, j, &made, (&runs, idle), out, control).await,
         Err(e) => {
             let way = match e.downcast_ref::<launch::Refusal>().map(|r| r.code.as_str()) {
@@ -1264,13 +1377,23 @@ async fn run_held(
     }
     let kept = ck.journal(|rec| {
         rec.pr = j.pr().or(rec.pr);
+        crate::run_build::hear(j, &mut rec.build);
         rec.clone()
     })?;
     if result.get("owed_end").is_none_or(|e| e["pushed"] == true)
         && let Some(ready) = control.step(ck.unsent(j, &start)).await
         && control.ended().is_none()
     {
-        return unsent_turn(j, &ck, (start, checkpoint), ready, (result, draft), control).await;
+        return unsent_turn(
+            env,
+            j,
+            &ck,
+            (start, checkpoint),
+            ready,
+            (result, draft),
+            control,
+        )
+        .await;
     }
     // This is a read-only turn. A stale pass must never publish edits it
     // discovered, or push a head to make its own precondition true.
@@ -1331,17 +1454,31 @@ async fn run_held(
                 Err(anyhow::anyhow!(why))
             }
         };
-        if let (Ok(()), Cause::Pass(pass)) = (&fits, &cause) {
-            ck.keep_pass(pass, &start, control).await;
-        }
-        match (fits, &ck.file.branch) {
-            (Err(e), _) => fail(j, &mut result, &e.to_string(), None),
+        let elsewhere = match (&fits, &cause) {
+            (Ok(()), Cause::Pass(pass)) => ck.keep_pass(pass, &start, control).await,
+            _ => None,
+        };
+        let review_size = if fits.is_ok() && waiting.is_empty() && ck.file.branch.is_some() {
+            let rules = crate::lines::rules(control)
+                .await
+                .map_err(|e| e.to_string());
+            let limits = ck.review_limits(env, j, &rules, control).await;
+            crate::review::check_review_size(&ck.trees, &start, limits, control).await
+        } else {
+            Ok(())
+        };
+        match (control.ended(), fits, review_size, &ck.file.branch) {
+            (Some((why, ending)), _, _, _) => {
+                fail(j, &mut result, &why, Some(ending));
+            }
+            (None, Err(e), _, _) => fail(j, &mut result, &e.to_string(), None),
+            (None, Ok(()), Err(e), _) => refuse_ready(j, &mut result, &start, &e.to_string()),
             // The answer starts a turn of the model, which can change the work or ask again.
-            (Ok(()), _) if !waiting.is_empty() => {
+            (None, Ok(()), Ok(()), _) if !waiting.is_empty() => {
                 tracing::warn!("the pass makes no Ready. {}", ask::refusal(&waiting));
             }
             // The branch that `check_ready` read on the forge.
-            (Ok(()), Some(branch)) => {
+            (None, Ok(()), Ok(()), Some(branch)) => {
                 let work = work::read_work(&ck.dir)?;
                 let here = |kept: Option<(String, String)>| {
                     kept.filter(|(head, _)| *head == start)
@@ -1360,13 +1497,17 @@ async fn run_held(
                     (Some((why, ending)), _) => fail(j, &mut result, &why, Some(ending)),
                     (None, Err(why)) => fail(j, &mut result, &why.to_string(), None),
                     (None, Ok(remarks)) => {
-                        let ready =
+                        let mut ready =
                             note_send::stamp_ready(j, &cause, branch, &start, said, headline);
+                        if let Some(line) = &elsewhere {
+                            let text = ready["body"]["text"].as_str().unwrap_or_default();
+                            ready["body"]["text"] = json!(format!("{text}\n{line}"));
+                        }
                         result["messages"] = json!([with_merge_remarks(ready, &remarks)]);
                     }
                 }
             }
-            (Ok(()), None) => fail(j, &mut result, "the task has no branch", None),
+            (None, Ok(()), Ok(()), None) => fail(j, &mut result, "the task has no branch", None),
         }
         // Pass or fail, the reply ended its wait.
         result["handoff"] = ck.handoff(j, &end, json!(j.waits()));
@@ -1375,7 +1516,10 @@ async fn run_held(
         return Ok(result);
     }
     // Only a read, so it waits for no leave, and an end meanwhile leaves no debt.
-    let base = base::start(env, j, control).await;
+    let rules = base::read_rules(env, j, control).await;
+    let limit = ck.review_limits(env, j, &rules, control).await;
+    let base = base::load(env, j, rules, &[], control).await;
+    let elsewhere = ck.elsewhere(j, control).await;
     if control.ended().is_some() {
         return Ok(ck.held_back(j, result, draft, &start, "", control));
     }
@@ -1418,11 +1562,7 @@ async fn run_held(
             record::reset_audit(&ck.dir);
             ck.forget_given(j)?;
             let main = work::read_work(&ck.dir)?.main;
-            let ready = if j.ready_on_push() {
-                Ask::Plain
-            } else {
-                Ask::of(&ck.trees, main.as_deref())?
-            };
+            let ready = Ask::of(&ck.trees, main.as_deref())?;
             let task = prompt::build(prompt::Context {
                 job: j,
                 file: &ck.meta,
@@ -1431,6 +1571,8 @@ async fn run_held(
                 formatted: kept.formatted.as_deref(),
                 format_errors: kept.format_errors(&start),
                 passed: kept.passed(&start),
+                elsewhere: &elsewhere,
+                build: kept.build.as_ref(),
                 merge: merge.as_ref(),
                 ready: &ready,
                 given: kept.given.get(&j.session_name()),
@@ -1506,7 +1648,7 @@ async fn run_held(
     // Another git held up the commit. The round end that pays it later can send nothing, so
     // only a worker that said something else, and asked for no Ready, is not left standing.
     let stands = matches!(unmade, Some(Unmade::Busy))
-        && (events.ready.is_some() || events.messages.is_empty());
+        && (events.ready.is_some() || events.build.is_some() || events.messages.is_empty());
     if let Some(proof) = run.proof.take() {
         result["run"] = proof;
     }
@@ -1532,6 +1674,13 @@ async fn run_held(
         Some((choice, said)) if end["refusal"].is_null() => {
             let check = ck.check_ready(j, head, &choice, &said.text);
             let checked = control.step(check).await;
+            let checked = match checked {
+                Ok(ready) => crate::review::check_review_size(&ck.trees, head, limit, control)
+                    .await
+                    .map(|()| ready)
+                    .map_err(|e| e.to_string()),
+                Err(why) => Err(why),
+            };
             Some(checked.and_then(|ready| {
                 ck.send_ready(j, head, ready, said)
                     .map_err(|e| e.to_string())
@@ -1539,6 +1688,12 @@ async fn run_held(
         }
         _ => None,
     };
+    // As a Ready does, and it is none: no Ready follows from its result.
+    let well = run.error.is_none() && !run.quota && control.ended().is_none();
+    let trial = events
+        .build
+        .filter(|_| well && end["refusal"].is_null())
+        .map(|wanted| ck.trial(j, head, &wanted));
     if let Some((why, ending)) = control.ended() {
         fail(j, &mut result, &why, Some(ending));
     } else if let Some(why) = &run.error {
@@ -1557,6 +1712,13 @@ async fn run_held(
             Some(Err(why)) => refuse_ready(j, &mut result, head, &why),
             Some(Ok(message)) => events.messages.push(message),
             None => {}
+        }
+        match trial.transpose() {
+            Err(why) => {
+                let why = format!("the work is pushed, and no build was asked for: {why}");
+                fail(j, &mut result, &why, None);
+            }
+            Ok(message) => events.messages.extend(message.flatten()),
         }
     }
     let mut handoff = ck.handoff(j, &end, json!(j.waits()));
@@ -1580,6 +1742,7 @@ async fn run_held(
 /// The work is on the forge by now, so it can send the message with no model. `at` is the
 /// start, with the checkpoint of an owed round end.
 async fn unsent_turn(
+    env: &Env,
     j: &Job,
     ck: &Checkout,
     (start, checkpoint): (String, Option<Value>),
@@ -1609,9 +1772,18 @@ async fn unsent_turn(
     }
     let end = json!({"head":start,"branch":"task","pushed":true,"commits":[]});
     draft.round_end(&end, true);
-    match ck.send_ready(j, &start, ready, unsent.said) {
-        Ok(message) => result["messages"] = json!([message]),
-        Err(e) => refuse_ready(j, &mut result, &start, &e.to_string()),
+    let rules = crate::lines::rules(control)
+        .await
+        .map_err(|e| e.to_string());
+    let limits = ck.review_limits(env, j, &rules, control).await;
+    let checked = crate::review::check_review_size(&ck.trees, &start, limits, control).await;
+    if let Some((why, ending)) = control.ended() {
+        fail(j, &mut result, &why, Some(ending));
+    } else {
+        match checked.and_then(|()| ck.send_ready(j, &start, ready, unsent.said)) {
+            Ok(message) => result["messages"] = json!([message]),
+            Err(e) => refuse_ready(j, &mut result, &start, &e.to_string()),
+        }
     }
     result["handoff"] = ck.handoff(j, &end, json!(j.waits()));
     result["round_end"] = end;
@@ -1748,17 +1920,6 @@ async fn review_turn(
     let base = base::start(env, j, control).await;
     ensure!(control.ended().is_none(), "ended before the run");
     let draft = record::Draft::new(j);
-    let prepared = prepared::request(
-        (&j.turn_id, j.binding.number),
-        false,
-        Some(&review.head),
-        session(j),
-    );
-    let refused = control.prepare(&prepared).await.denied();
-    if refused.is_some() || control.ended().is_some() {
-        let (result, why) = (json!({"messages":[]}), refused.unwrap_or_default());
-        return Ok(ck.held_back(j, result, draft, &review.head, &why, control));
-    }
     let handler = TurnHandler {
         env,
         job: j,
@@ -1782,7 +1943,19 @@ async fn review_turn(
         Kind::Read => prompt::read(j, review, &scope, &limits, relay),
     };
     let mut prompt = prompt::start(&base) + &task;
-    scope.append_diff(&ck.trees, review, &mut prompt)?;
+    let limit = crate::review::prompt_limit(env, &j.binding.runtime)?;
+    scope.append_diff(&ck.trees, review, &mut prompt, limit)?;
+    let prepared = prepared::request(
+        (&j.turn_id, j.binding.number),
+        false,
+        Some(&review.head),
+        session(j),
+    );
+    let refused = control.prepare(&prepared).await.denied();
+    if refused.is_some() || control.ended().is_some() {
+        let (result, why) = (json!({"messages":[]}), refused.unwrap_or_default());
+        return Ok(ck.held_back(j, result, draft, &review.head, &why, control));
+    }
     ck.forget_given(j)?;
     let mut run = Run::default();
     if let Err(e) =

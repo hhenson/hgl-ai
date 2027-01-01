@@ -55,6 +55,8 @@ const MAX_LABEL: usize = 200;
 /// The largest file whose separators are labeled, in bytes: it is held in memory. A merge
 /// with a conflict in a larger one is not kept. The files that a commit takes are far smaller.
 const MAX_LABELED: u64 = if cfg!(test) { 1 << 20 } else { 64 << 20 };
+/// Keep batches of explicit paths within the command line limit.
+pub(crate) const PATH_BATCH: usize = 200;
 /// Git settings for every write: no repository hook or file monitor runs in the bridge.
 const SAFE: [&str; 6] = [
     "-c",
@@ -151,6 +153,9 @@ pub struct WorkRecord {
     /// (hgl-ai#7200). The turn that the pass starts runs no model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passed: Option<(String, String)>,
+    /// The build that the author last asked for before its work was done (hgl-ai#7356).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<crate::run_build::Asked>,
     /// The newest assign or send-back that a writer began with ([`crate::job::Job::order`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<String>,
@@ -1405,6 +1410,20 @@ impl Trees {
         self.git.run_bytes_env(src, a, &[])
     }
 
+    /// The head, where a round end has nothing to commit on it.
+    pub(crate) fn settled_head(&self, dir: &Path) -> Result<Option<String>> {
+        let src = &self.checkout;
+        let Some(git_dir) = self.git.checkout_git_dir(src)? else {
+            return Err(TreeError::Invalid("the tree has no checkout".into()));
+        };
+        if merge_heads(&git_dir)?.is_some()
+            || !self.changed(src, &read_work(dir)?.behind)?.is_empty()
+        {
+            return Ok(None);
+        }
+        self.rev(src, "HEAD").map(Some)
+    }
+
     /// The commit that the submodule at `path` stands at; none without a checkout there.
     fn stands_at(&self, src: &Path, path: &str) -> Result<Option<String>> {
         let at = src.join(path);
@@ -1740,7 +1759,7 @@ impl Trees {
         ];
         let out = (|| -> Result<bool> {
             self.stage_all(src, &env[..1], behind)?;
-            for chunk in paths.chunks(200) {
+            for chunk in paths.chunks(PATH_BATCH) {
                 let mut a: Vec<std::ffi::OsString> = args(&[
                     "diff",
                     "--cached",
@@ -2122,7 +2141,7 @@ impl Trees {
         env: &[(&str, &OsStr)],
     ) -> Result<std::collections::HashMap<Vec<u8>, usize>> {
         let mut sizes = std::collections::HashMap::new();
-        for chunk in paths.chunks(200) {
+        for chunk in paths.chunks(PATH_BATCH) {
             let mut a: Vec<std::ffi::OsString> =
                 args(&["check-attr", "-z", "--cached", "conflict-marker-size", "--"])
                     .into_iter()
@@ -2196,7 +2215,7 @@ impl Trees {
             sizes: None,
         };
         let mut files = vec![];
-        for paths in self.unmerged(src)?.chunks(200) {
+        for paths in self.unmerged(src)?.chunks(PATH_BATCH) {
             let mut list = os_args(&["--literal-pathspecs", "ls-tree", "-z", tree, "--"]);
             list.extend(paths.iter().map(|p| os_path(p).into_os_string()));
             let listed = self.git.run_bytes_env(src, list, &[])?;
@@ -2411,7 +2430,7 @@ impl Trees {
         let mut prefix = std::ffi::OsString::from("--prefix=");
         prefix.push(dir);
         prefix.push("/");
-        for chunk in changed.chunks(200) {
+        for chunk in changed.chunks(PATH_BATCH) {
             let mut checkout = os_args(&["--literal-pathspecs", "checkout-index"]);
             checkout.push(prefix.clone());
             checkout.push("--".into());
@@ -2705,7 +2724,7 @@ impl Trees {
             }
         }
         let mut named = Named::default();
-        for chunk in there.into_iter().collect::<Vec<_>>().chunks(200) {
+        for chunk in there.into_iter().collect::<Vec<_>>().chunks(PATH_BATCH) {
             let mut a: Vec<std::ffi::OsString> =
                 args(&["--literal-pathspecs", "ls-files", "--others", "-z", "--"])
                     .into_iter()
@@ -3431,7 +3450,7 @@ impl Trees {
         let mut out: BTreeMap<Vec<u8>, Option<String>> =
             paths.iter().map(|p| (p.to_vec(), None)).collect();
         let mut present = Vec::new();
-        for chunk in paths.chunks(200) {
+        for chunk in paths.chunks(PATH_BATCH) {
             let mut list = os_args(&["--literal-pathspecs", "ls-tree", "-r", "-z", tree, "--"]);
             list.extend(chunk.iter().map(|p| os_path(p).into_os_string()));
             let listed = self.git.run_bytes_env(src, list, &[])?;

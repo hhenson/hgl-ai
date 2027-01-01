@@ -138,3 +138,17 @@ running once healthy, including standby. Check the instance ID from `up`
 against health to identify the active builder. Stop or preshutdown drains
 like Ctrl+Break. The old builder holds `builder.lock` through drain. Set
 `[kit] scm_stop_hint` to cover the longest build left to finish.
+
+### Roll back the Windows hub service
+
+Before running a release without the pending index, stop both instances.
+With the current binary and the service's host file and account, run
+`hgl-ai-builder builder prepare-rollback`. Proceed only on success. The
+command takes the intake lock and removes this host's backfill checkpoint.
+Start only the older release until the next upgrade. If a newer instance
+started in between, stop both and repeat the command.
+
+An older release can acknowledge work without indexing it. If it ran
+without this procedure, run the same command with both instances stopped
+before restarting the newer release. Its first takeover scans the build
+records again and recovers any pending work.

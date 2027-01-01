@@ -39,11 +39,17 @@ paths. The builder checks messages with the contracts that it was built with
 (#4085). It ignores a former `contracts` setting, which an older builder still
 needs. `HGL_AI_CAP` selects the cap program. Optional `sdk`, `git_urls`,
 `resources`, `rust_default` and `remote` configure the executor.
+In `[builder]`, `source_cache_bytes` bounds retained source archives or
+profiled trees (8 GiB by default). Legacy and current archives share the
+budget. Trees count file contents and one stat record per entry. Zero
+keeps only active trees. Cleanup waits its turn after readers release
+them. `cxx_history_rows` sets the number of
+first-parent commits per seed lookup page (1–65535, default 1024).
 
 ## Commands
 
 The build group accepts `run --request FILE`, `again ID`, `status ID`,
-`list [UNIT]`, `log ID`, `speed`, `resources [HOST]`, `shell ID`, `recipe FILE`, `recipe activate UNIT [--repo REPO] [--host HOST]`
+`left [HOST]`, `list [UNIT]`, `log ID`, `speed`, `resources [HOST]`, `shell ID`, `recipe FILE`, `recipe activate UNIT [--repo REPO] [--host HOST]`
 and `override WAY ITEM [STEP] --reason REASON`. The operator sends both
 override and recipe activation requests under the operator identity.
 `override fresh ID` builds again and replaces the result of `ID`. Other requests
@@ -56,7 +62,7 @@ again` for each.
 `--purpose PURPOSE` and `--limit N` (#5379, #5506). A build is shown if it fits UNIT and
 each filter given, also a landed artifact that no builder has taken yet, whose status is
 `queued` and whose host is the one that it waits for. Without `--json` it prints an aligned table (`ID`, `STATUS`, `REPO`, `UNIT`,
-`PLATFORM`, `HOST`, `PURPOSE`, `STARTED`) or `no matching builds` when none match; with
+`PLATFORM`, `HOST`, `PURPOSE`, `STARTED`, `QUEUE`) or `no matching builds` when none match; with
 `--json` it prints the JSON array of matching records. `--limit N` gives the N newest of
 these by the time in the ID, newest first; without it the order is not fixed. A bad value,
 a repeated flag or an unknown option is a usage error.
@@ -82,6 +88,7 @@ the full figures and refusal details.
 `status BUILD` prints a human-readable summary of the build (identity, commits, step
 outcomes and any `way_out` command hint) without `--json`, and the full build record
 (including `way_out` and any artifact `files`) with `--json`.
+`status` alone and `left [HOST]` show the places of finished tasks that no end removes any more, and `override tree-remove --left HOST` removes them, for the operator alone, as a turn's relay does not give them ([Left places](docs/task-end.md#left-places)).
 `build --help` lists the commands and reads no setting. In a turn, where
 `HGL_AI_RELAY` is set, the commands that ask or read go to the turn's relay and
 read no host file. An override that names a host is refused there. `serve`,
@@ -104,6 +111,40 @@ Failed worker build notes carry redacted step excerpts. Set
 `HGL_AI_FAILURE_LOG_BYTES` in the builder service environment to change the
 total excerpt budget. It defaults to 24 KiB, and 0 omits excerpts. The message
 size limit can reduce the available budget.
+
+## Queue order
+
+Among builds able to start on a host, the default order is gate, ready,
+artifact (including release), iterate, then other purposes. Within a kind
+the issue's priority wins. The builder reads `priority` from
+`doc.state.task.<repo>.<issue>` on joining the line. Landed artifacts use
+the issue saved in `landing`. A missing, failed or
+outstanding read counts as ordinary and never holds a start. Gate ties
+still favour a repository with fewer gates running, then arrival order.
+After 60 minutes from the saved `started_at`, eligible builds go first,
+oldest first, including after a restart.
+
+The running builder follows the `builder` section of the rules document.
+Use `rules set builder` with the full section, keeping its other settings.
+For example, these fields put Ready first and shorten the wait on one host.
+
+```json
+{
+  "queue_order": {"build-a": ["ready", "gate", "artifact", "iterate"]},
+  "queue_wait_minutes": {"build-a": 30}
+}
+```
+
+Give each kind once, or use `[]` for the previous gates-first order
+without label or age. Minutes are a nonnegative integer. An invalid setting
+leaves the last good settings in force. No change interrupts a running
+build or bypasses checkout, slot or memory limits.
+
+`build list` shows the position and reason in QUEUE. `build status` shows
+them in the queue and reason lines. A blocked build names what it needs.
+Builds competing for a checkout or a slot show their kind, priority if
+present, or the wait threshold that moved them ahead. Gate ties show
+the repository's running gate count.
 
 ## Past a stall
 

@@ -27,12 +27,13 @@ use anyhow::{Context, Result, ensure};
 use futures::future::LocalBoxFuture;
 use hgl_ai_kit::{
     Hub, Message,
-    hub::{Revision, StreamState},
+    hub::{Held, HeldDocs, Revision, StreamState},
 };
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
+    sync::Arc,
 };
 
 /// By target and platform.
@@ -138,7 +139,7 @@ pub(super) struct Decision {
     /// Whether it rests on the architect's sign-off.
     bar: bool,
     settings: String,
-    questions: Option<Questions>,
+    questions: Option<Arc<Questions>>,
     pub(super) flow: Flow,
     pub(super) snapshot: Option<u64>,
     pub(super) signoff: Option<u64>,
@@ -363,9 +364,10 @@ impl Decision {
         hub: &dyn Hub,
         facts: &Checked<'_>,
         settings: &Path,
+        owners: &Owners,
     ) -> Result<PolicyDoc> {
         if let Some(q) = &self.questions {
-            q.verify(hub).await?;
+            q.verify(&owners.docs(hub).await?)?;
         }
         let rules = self.verify_rules(hub, facts).await?;
         self.verify_work(hub).await?;
@@ -380,9 +382,9 @@ impl Decision {
     /// at the tail read. A write during any earlier read is seen here. The
     /// receiver refuses the push for a later one, by the places that the
     /// attempt binds (#2962).
-    pub(super) async fn unchanged(&self, hub: &dyn Hub) -> Result<()> {
+    pub(super) async fn unchanged(&self, hub: &dyn Hub, owners: &Owners) -> Result<()> {
         if let Some(q) = &self.questions {
-            q.verify(hub).await?;
+            q.verify(&owners.docs(hub).await?)?;
         }
         same_revision(hub, self.review.revision).await?;
         self.verify_work(hub).await?;
@@ -441,6 +443,7 @@ impl Gate<'_> {
         hub: &dyn Hub,
         ask: &LandAsk,
         lease: hgl_ai_kit::Time,
+        train: bool,
     ) -> Result<risk::Proof> {
         let target = Target {
             repo: &ask.repo,
@@ -460,6 +463,15 @@ impl Gate<'_> {
             }
         }
         let (seen, _) = crate::tier::bound(target, &originals)?;
+        if train {
+            let read = risk::Read {
+                events: self.events,
+                issues: self.issues,
+                seen: &seen,
+            };
+            return risk::train_proof(hub, target, self.full_repo, &read, lease, self.risk_wait)
+                .await;
+        }
         let until = lease.min(hub.clock().now() + self.risk_wait);
         let proof = risk::ask(hub, target, seen.stay, until).await;
         proof.map_err(|e| on(1, format!("{e:#}")))
@@ -475,6 +487,7 @@ impl Gate<'_> {
         mark: &str,
         proof: &risk::Proof,
         train: Option<(&str, &super::TrainWork)>,
+        owners: &Owners,
         current_evt: impl AsyncFnOnce() -> Result<u64>,
     ) -> Result<(Decision, Checked<'a>)> {
         let (standing, decision) = self
@@ -490,6 +503,7 @@ impl Gate<'_> {
                 }),
                 train.map(|(_, work)| work),
                 Some(proof),
+                owners,
                 current_evt,
             )
             .await;
@@ -521,6 +535,7 @@ impl Gate<'_> {
             stage,
             None,
             None,
+            &Owners::default(),
             async || through.context("no EVT history"),
         )
         .await
@@ -541,6 +556,7 @@ impl Gate<'_> {
         stage: Stage<'_>,
         train: Option<&super::TrainWork>,
         proof: Option<&risk::Proof>,
+        owners: &Owners,
         current_evt: impl AsyncFnOnce() -> Result<u64>,
     ) -> (Standing, Option<(Decision, Checked<'a>)>) {
         let mut st = Standing::default();
@@ -587,6 +603,7 @@ impl Gate<'_> {
         };
         let risk = risk::labels(hub, target, self.full_repo, &read, proof).await;
         let risk = st.take(1, risk);
+        st.risk_complete = risk.as_ref().is_some_and(|(at, _)| at.complete());
         let holds = (self.hold_labels)();
 
         let names = risk.as_ref().map(|(_, labels)| &labels.issue.current[..]);
@@ -631,7 +648,7 @@ impl Gate<'_> {
                 read.as_ref()
                     .ok()
                     .and_then(Option::as_ref)
-                    .map(|r| (r, present.after)),
+                    .map(|r| (r, present)),
             )
             .await;
         let facts = match facts {
@@ -846,7 +863,7 @@ impl Gate<'_> {
         {
             None
         } else {
-            st.proof(7, require_clear_questions(hub, &subjects).await)
+            st.proof(7, owners.clear(hub, &subjects).await)
         };
         if risk.is_none() {
             let unread = anyhow::anyhow!("the labels of the pull request are unknown");
@@ -933,7 +950,7 @@ impl Gate<'_> {
         file: &Value,
         policy: Result<&PolicyDoc, &str>,
         stage: Stage<'_>,
-        read: Option<(&contract_read::Read, u64)>,
+        read: Option<(&contract_read::Read, contract_read::Present)>,
     ) -> Result<Checked<'a>> {
         let broken = |at: String| anyhow::Error::new(Broken(at));
         ensure!(
@@ -1046,8 +1063,9 @@ impl Gate<'_> {
         // The exact reviews can only settle the rule if the last stage
         // was asked for after the designer's read.
         let mark_early = |facts: &mut Checked<'_>| {
-            if let Some((read, after)) = read {
-                facts.early = contract_read::early(target, originals, after, read, &facts.receipts);
+            if let Some((read, present)) = read {
+                facts.early =
+                    contract_read::early(target, originals, present, read, &facts.receipts);
             }
         };
         mark_early(&mut facts);
@@ -1252,60 +1270,105 @@ pub(crate) fn current_visit(
 // that landing it closes.
 const PREFIX: &str = "doc.owner.thread.";
 
-#[derive(Debug, PartialEq, Eq)]
-struct Questions(BTreeMap<String, Revision>);
+/// One caught-up snapshot per collect, shared by all train members.
+/// A new collect keeps the subscription but can never return the previous snapshot.
+#[derive(Default)]
+pub(super) struct Owners {
+    held: Arc<tokio::sync::OnceCell<Held>>,
+    docs: tokio::sync::OnceCell<HeldDocs>,
+    checked: tokio::sync::OnceCell<Arc<Questions>>,
+    previous: Option<Arc<Questions>>,
+}
 
-impl Questions {
-    async fn verify(&self, hub: &dyn Hub) -> Result<()> {
-        for (key, revision) in &self.0 {
-            ensure!(
-                hub.doc_get(key)
-                    .await?
-                    .is_some_and(|d| d.revision == *revision),
-                "owner thread changed during gate"
-            );
+impl Owners {
+    pub(super) fn next(&self) -> Self {
+        Self {
+            held: self.held.clone(),
+            previous: self.checked.get().cloned(),
+            ..Self::default()
         }
-        let keys: BTreeSet<_> = hub.doc_keys(PREFIX).await?.into_iter().collect();
+    }
+
+    async fn hold(&self, hub: &dyn Hub) -> Result<&Held> {
+        Ok(self.held.get_or_try_init(|| hub.doc_hold(PREFIX)).await?)
+    }
+
+    async fn docs(&self, hub: &dyn Hub) -> Result<HeldDocs> {
+        let held = self.hold(hub).await?;
+        Ok(self.docs.get_or_try_init(|| held.newest()).await?.clone())
+    }
+
+    async fn clear(&self, hub: &dyn Hub, subjects: &risk::Issues) -> Result<Arc<Questions>> {
+        let questions = self
+            .checked
+            .get_or_try_init(|| async {
+                let docs = self.docs(hub).await?;
+                if let Some(old) = &self.previous {
+                    old.verify(&docs)?;
+                }
+                let questions = Questions::read(&docs)?;
+                questions.verify(&self.hold(hub).await?.newest().await?)?;
+                Ok::<_, anyhow::Error>(Arc::new(questions))
+            })
+            .await?;
         ensure!(
-            keys.iter().eq(self.0.keys()),
-            "owner thread set changed during gate"
+            questions.open.is_disjoint(subjects),
+            "open owner question on PR, task or closing issue"
         );
-        Ok(())
+        Ok(questions.clone())
     }
 }
 
-async fn require_clear_questions(hub: &dyn Hub, subjects: &risk::Issues) -> Result<Questions> {
-    let mut questions = Questions(BTreeMap::new());
-    for key in hub.doc_keys(PREFIX).await? {
-        let doc = hub.doc_get(&key).await?.context("missing owner thread")?;
-        questions.0.insert(key.clone(), doc.revision);
-        let thread = &doc.value;
-        let id = key
-            .strip_prefix(PREFIX)
-            .context("invalid owner thread key")?;
+#[derive(Debug, PartialEq, Eq, Default)]
+struct Questions {
+    revisions: BTreeMap<String, Revision>,
+    open: risk::Issues,
+}
+
+impl Questions {
+    fn verify(&self, docs: &HeldDocs) -> Result<()> {
         ensure!(
-            crate::schema::accepts("doc.owner.thread.v1", thread)
-                && thread["id"] == id
-                && id.starts_with("q-") == (thread["kind"] == "question"),
-            "invalid owner thread"
+            docs.keys().eq(self.revisions.keys()),
+            "owner thread set changed during gate"
         );
-        if thread["kind"] != "question" || thread["state"] != "open" {
-            continue;
-        }
-        let Some((repo, number)) = thread["issue"].as_str().and_then(|s| s.rsplit_once('#')) else {
-            continue;
-        };
-        // Until we have the forge namespace, conservatively hold on a
-        // qualified reference with the same repository name and number.
-        if number
-            .parse::<u64>()
-            .is_ok_and(|n| subjects.contains(&(risk::short(repo), n)))
-        {
-            anyhow::bail!("open owner question on PR, task or closing issue");
-        }
+        ensure!(
+            docs.values()
+                .map(|doc| &doc.revision)
+                .eq(self.revisions.values()),
+            "owner thread changed during gate"
+        );
+        Ok(())
     }
-    questions.verify(hub).await?;
-    Ok(questions)
+
+    fn read(docs: &HeldDocs) -> Result<Self> {
+        let mut questions = Self::default();
+        for (key, doc) in docs.iter() {
+            questions.revisions.insert(key.clone(), doc.revision);
+            let thread = &doc.value;
+            let id = key
+                .strip_prefix(PREFIX)
+                .context("invalid owner thread key")?;
+            ensure!(
+                crate::schema::accepts("doc.owner.thread.v1", thread)
+                    && thread["id"] == id
+                    && id.starts_with("q-") == (thread["kind"] == "question"),
+                "invalid owner thread"
+            );
+            if thread["kind"] != "question" || thread["state"] != "open" {
+                continue;
+            }
+            let Some((repo, number)) = thread["issue"].as_str().and_then(|s| s.rsplit_once('#'))
+            else {
+                continue;
+            };
+            // Until we have the forge namespace, conservatively hold on a
+            // qualified reference with the same repository name and number.
+            if let Ok(n) = number.parse::<u64>() {
+                questions.open.insert((risk::short(repo), n));
+            }
+        }
+        Ok(questions)
+    }
 }
 
 // Forge applies v2's blocking_threads rules. Only the latest original
@@ -1383,13 +1446,46 @@ mod tests {
     use serde_json::json;
 
     #[tokio::test(start_paused = true)]
+    async fn members_share_one_collect_and_the_next_fences_revisions_and_keys() -> Result<()> {
+        let (hub, _) = MemoryHub::scripted();
+        let owner = hub.connect("owner");
+        let lander = hub.connect("lander");
+        let key = "doc.owner.thread.q-0123abcd";
+        let thread = json!({
+            "id":"q-0123abcd","kind":"question","title":"choice","state":"open","issue":"demo#12",
+            "seat":"seat-a","created_at":"20261127T100000Z","updated_at":"20261127T100000Z","seq":1
+        });
+        let rev = owner.doc_create(key, thread.clone()).await?;
+        let owners = Owners::default();
+        let first = owners.clear(&lander, &risk::Issues::new()).await?;
+        let next = owner.doc_update(key, thread, rev).await?;
+        let second = owners.clear(&lander, &risk::Issues::new()).await?;
+        assert!(Arc::ptr_eq(&first, &second));
+        let task = [("demo".to_owned(), 12)].into();
+        assert!(owners.clear(&lander, &task).await.is_err());
+        let changed = owners.next().docs(&lander).await?;
+        assert_eq!(
+            first.verify(&changed).unwrap_err().to_string(),
+            "owner thread changed during gate"
+        );
+        owner.doc_delete(key, next).await?;
+        let gone = owners.next().docs(&lander).await?;
+        assert_eq!(
+            first.verify(&gone).unwrap_err().to_string(),
+            "owner thread set changed during gate"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn owner_questions_cover_task_and_pr_and_reject_invalid_documents() -> Result<()> {
         let (hub, _) = MemoryHub::scripted();
         let owner = hub.connect("owner");
         let lander = hub.connect("lander");
         let subjects = [("demo", 12), ("demo", 34), ("tools", 7)];
         let subjects = subjects.map(|(repo, n)| (repo.to_owned(), n)).into();
-        let check = async || require_clear_questions(&lander, &subjects).await;
+        let owners = Owners::default();
+        let check = async || owners.next().clear(&lander, &subjects).await;
         let mut thread = json!({
             "id":"q-0123abcd","kind":"question","title":"choice","state":"open",
             "seat":"seat-a","created_at":"20261127T100000Z","updated_at":"20261127T100000Z","seq":1
@@ -1415,7 +1511,11 @@ mod tests {
         for state in ["answered", "withdrawn", "closed"] {
             thread["state"] = json!(state);
             rev = owner.doc_update(key, thread.clone(), rev).await?;
-            check().await?;
+            let read = hub.gate(&format!("get:{key}"));
+            tokio::select! {
+                result = check() => { result?; },
+                () = read.reached() => panic!("reread a closed owner thread"),
+            }
         }
         thread["kind"] = json!("conversation");
         thread["state"] = json!("open");

@@ -22,6 +22,7 @@ struct Settings {
     usual_durations: Option<Value>,
     /// The same.
     beside_reads_per_second: Option<Value>,
+    rebuild_attempts: Option<Value>,
 }
 impl Settings {
     fn load(ctx: &Ctx) -> Result<Self> {
@@ -30,11 +31,19 @@ impl Settings {
     fn shown(&self) -> Result<Shown> {
         number(&self.usual_durations, "usual_durations", Shown::new)
     }
+    fn attempts(&self) -> Result<crate::rebuild::Attempts> {
+        number(
+            &self.rebuild_attempts,
+            "rebuild_attempts",
+            crate::rebuild::Attempts::new,
+        )
+    }
     fn beside(&self) -> Result<BesideReads> {
         let name = "beside_reads_per_second";
         number(&self.beside_reads_per_second, name, BesideReads::new)
     }
 }
+
 fn number<T: Default>(
     given: &Option<Value>,
     name: &str,
@@ -61,14 +70,20 @@ impl Command for Program {
         let mut checks = Vec::with_capacity(3);
         match load_settings(ctx) {
             Ok(settings) => {
-                checks.push(match settings.shown().and_then(|_| settings.beside()) {
-                    Ok(_) => Check::ok("settings", "[state.hub] loaded"),
-                    Err(error) => Check::fail(
-                        "settings",
-                        single_line(&format!("{error:#}"), 256),
-                        "correct that key in [state] of the host file, or take it out",
-                    ),
-                });
+                checks.push(
+                    match settings
+                        .shown()
+                        .and_then(|_| settings.beside())
+                        .and_then(|_| settings.attempts())
+                    {
+                        Ok(_) => Check::ok("settings", "[state.hub] loaded"),
+                        Err(error) => Check::fail(
+                            "settings",
+                            single_line(&format!("{error:#}"), 256),
+                            "correct that key in [state] of the host file, or take it out",
+                        ),
+                    },
+                );
                 checks.push(check_credential(&settings.hub));
             }
             Err(error) => {
@@ -109,9 +124,10 @@ impl Command for Program {
                     let settings = Settings::load(ctx)?;
                     let cfg = &settings.hub;
                     let (shown, beside) = (settings.shown()?, settings.beside()?);
+                    let attempts = settings.attempts()?;
                     let clock = Arc::new(UtcClock);
                     let hub = NatsHub::connect(&cfg.url, &cfg.credential_path()?, clock).await?;
-                    let projector = Projector::configured(shown, beside);
+                    let projector = Projector::configured_with_attempts(shown, beside, attempts);
                     let running = crate::start_with(Arc::new(hub), projector).await?;
                     running.join().await?;
                     return Ok(Done::new(Value::Null, ""));
@@ -317,6 +333,12 @@ mod tests {
             Settings::shown,
             (7, Shown::new(7).unwrap()),
             &["0", "-3", "51", "1.5", "\"many\"", "[]"],
+        );
+        only_the_service_reads(
+            "rebuild_attempts",
+            Settings::attempts,
+            (3, crate::rebuild::Attempts::new(3).unwrap()),
+            &["0", "-3", "256", "1.5", "\"many\"", "[]"],
         );
         only_the_service_reads(
             "beside_reads_per_second",

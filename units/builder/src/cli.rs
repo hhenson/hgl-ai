@@ -7,8 +7,11 @@ use crate::{
     recipe::unit_ok,
     render::{self, SpeedRow},
     service::{
-        Builder, CLAIMS, PREFIX, Worker, check_identity, claim_doc, follow_waits, records,
-        resources::IN_FORCE, restore_waits, saved_host, stand_in, standby, waits_doc,
+        Builder, CLAIMS, PREFIX, Worker, check_identity, claim_doc, follow_waits,
+        left::{self, LEFT},
+        records,
+        resources::IN_FORCE,
+        restore_waits, saved_host, stand_in, standby, waits_doc,
     },
     waits::Live,
 };
@@ -157,6 +160,9 @@ run --purpose iterate --repo REPO --issue N --head SHA --unit UNIT --steps A,B
                                        TEST only the named build steps
 again BUILD                            ask again for a build that did not run
 status BUILD                           its record, and the command that gets past its state
+status                                 for the operator: the places of finished tasks that
+                                       each builder left
+left [HOST]                            each of these places, with its size and reason
 status --salvage ID                    the recorded tree answer for a tree-remove request
 show BUILD                             the same record, including any kept pack
 list [UNIT] [--repo REPO] [--status STATUS] [--platform PLATFORM]
@@ -301,6 +307,8 @@ pub(crate) async fn serve(
                     let lock = standby::lock(path).await?;
                     tracing::info!("builder.lock is free: taking work");
                     unit.starting();
+                    // The outgoing owner may have published a newer baseline while we waited.
+                    restore_waits(h.as_ref(), &host, &waits).await?;
                     clear_handover(h.as_ref(), &key).await?;
                     lock
                 }
@@ -350,7 +358,7 @@ pub(crate) async fn serve(
         resources = Some(worker.follow_resources(h.clone()).await);
         let requests = serve_requests(&worker, h.as_ref(), &mut running, start);
         tokio::pin!(requests);
-        let starting = worker.start(h.clone());
+        let starting = worker.start_with_restored_waits(h.clone());
         tokio::pin!(starting);
         let mut requests_ended = None;
         let ownership = loop {
@@ -563,6 +571,8 @@ fresh BUILD                            build it again and replace its result
 without BUILD STEP                     build a landed artifact again without one step
 recipe UNIT [--repo REPO] [--host HOST]  take the unit's recipe from main now
 tree-remove PLACE                      save what is not on the forge and remove the place
+    or tree-remove --left HOST         the same for each place in `hgl-ai build left HOST`,
+                                       one by one; that of an open task stays
 settle RECORD --host HOST              free the checkouts that a command of a former start
                                        keeps, as nothing proves that it ended. On every
                                        platform first make sure that it is gone: that no
@@ -982,21 +992,40 @@ impl SpeedFilter {
         }
         Ok(filter)
     }
-    fn apply(&self, rows: &mut Vec<Value>) {
-        rows.retain(|r| {
-            r["status"] == "pass"
-                && r["reused"].is_null()
-                && r["replaced"].is_null()
-                && r["without"].is_null()
-                && self.unit.as_deref().is_none_or(|unit| r["unit"] == unit)
-                && self.repo.as_deref().is_none_or(|repo| r["repo"] == repo)
-                && self.platform.is_none_or(|platform| platform.matches(r))
-        });
-        if let Some(limit) = self.limit {
-            // An ID starts with the time it was made.
-            rows.sort_by(|a, b| b["id"].as_str().cmp(&a["id"].as_str()));
-            rows.truncate(limit);
+    fn eligible(&self, r: &Value) -> bool {
+        r["status"] == "pass"
+            && r["reused"].is_null()
+            && r["replaced"].is_null()
+            && r["without"].is_null()
+            && self.unit.as_deref().is_none_or(|unit| r["unit"] == unit)
+            && self.repo.as_deref().is_none_or(|repo| r["repo"] == repo)
+            && self.platform.is_none_or(|platform| platform.matches(r))
+    }
+
+    async fn rows(&self, h: &dyn Hub) -> Result<Vec<Value>> {
+        let Some(limit) = self.limit else {
+            let mut rows = records(h).await?;
+            rows.retain(|r| self.eligible(r));
+            return Ok(rows);
+        };
+        // Build IDs begin with their timestamp. Keep reads in that order.
+        let mut keys = h.doc_keys(PREFIX).await?;
+        keys.sort_unstable();
+        let mut reads = stream::iter(keys.into_iter().rev())
+            .map(|key| async move { h.doc_get(&key).await })
+            .buffered(limit.min(LOOKUPS));
+        let mut rows = Vec::new();
+        while let Some(doc) = reads.next().await {
+            if let Some(doc) = doc?
+                && self.eligible(&doc.value)
+            {
+                rows.push(doc.value);
+                if rows.len() == limit {
+                    break;
+                }
+            }
         }
+        Ok(rows)
     }
 }
 /// Whether the result in `row` counts no more: its work, maybe another build's, is replaced.
@@ -1159,12 +1188,184 @@ async fn override_host(h: &dyn Hub, body: &Value) -> Result<Option<String>> {
     );
     Ok(Some(host))
 }
+/// The left places of `host`, or of each host, as their builders told them last.
+async fn left_hosts(h: &dyn Hub, host: Option<&str>) -> Result<Vec<Value>> {
+    let mut names = match host {
+        Some(host) => {
+            ensure!(hgl_ai_kit::hub::is_host(host), "invalid host");
+            vec![format!("{LEFT}{host}")]
+        }
+        None => h.doc_keys(LEFT).await?,
+    };
+    names.sort();
+    let mut rows = Vec::new();
+    for name in names {
+        let doc = h.doc_get(&name).await?;
+        let doc = doc.with_context(|| {
+            let host = name.strip_prefix(LEFT).unwrap_or(&name);
+            format!("the builder of {host} has told of no left places yet")
+        })?;
+        rows.push(doc.value);
+    }
+    Ok(rows)
+}
+/// Send `draft` and wait for its reply. `Err`: the ID of a request that nobody answered.
+async fn ask(h: &dyn Hub, draft: Draft) -> Result<std::result::Result<Reply, String>> {
+    let until = h.clock().now() + chrono::Duration::minutes(5);
+    Ok(match h.request(draft, until).await? {
+        Answer::Reply(m) => Ok(Reply::of(&m.body).context("invalid reply")?.1),
+        Answer::NoAnswer { id } => Err(id),
+    })
+}
+/// The operator's alone: a turn's relay gives only the builds.
+fn not_in_turn(h: &dyn Hub, what: &str) -> Result<()> {
+    ensure!(
+        !in_turn(h),
+        "{what} is for the operator: a turn's relay does not give the left places"
+    );
+    Ok(())
+}
+/// What came of one place of [`remove_left`].
+enum Removal {
+    /// With the path of the work that tree saved first.
+    Removed(Option<String>),
+    /// The builder does not let it be asked for by the list, or its task is open by now.
+    Stays(String),
+    Refused(String),
+    /// The builder, or the hub, does not answer: the next one would wait as long.
+    Silent(String),
+}
+/// Ask for the left place `row` of `host` under an ID that names it as listed. The builder
+/// judges under its own lock whether the place is still as listed.
+async fn remove_one(h: &dyn Hub, host: &str, row: &Value, args: &[String]) -> Result<Removal> {
+    let repo = row["repo"]
+        .as_str()
+        .context("a left place without its repository")?;
+    let issue = row["issue"]
+        .as_u64()
+        .context("a left place without its issue")?;
+    let Some(ask_for) = row["ask"].as_str() else {
+        let why = row["hold"].as_str().unwrap_or("its builder gives no ID");
+        return Ok(Removal::Stays(why.into()));
+    };
+    if left::task(h, repo, issue).await? == left::Task::Open {
+        return Ok(Removal::Stays("its task is open".into()));
+    }
+    let (body, _) = override_body(args)?;
+    let id = left::request_id(h, ask_for, &body).await?;
+    let draft = Draft::new("req.builder.override", body).v(3);
+    let failed = match ask(h, draft.host(host).id(&id)).await {
+        Ok(Ok(reply)) => Ok(reply),
+        Ok(Err(_)) => Err("no answer".to_owned()),
+        Err(error) => Err(error.to_string()),
+    };
+    let reply = match failed {
+        Ok(reply) => reply,
+        // The place can be off the list by the next look, and its request is still there. The
+        // kit binds the ID to all that was asked, so each option is told again.
+        Err(why) => {
+            let [way, place, options @ ..] = args else {
+                bail!("no place to remove")
+            };
+            let id_option = ["--id", id.as_str()];
+            let words = [way.as_str(), place.as_str()].into_iter().chain(id_option);
+            let words = words.chain(options.iter().map(String::as_str));
+            let command = shlex::try_join(words)?;
+            return Ok(Removal::Silent(format!(
+                "outcome unknown for {id}. Ask for just that again, also once the place is off \
+                 the list: hgl-ai build override {command}\n    Where work was saved: hgl-ai \
+                 build status --salvage {id}\n    {}",
+                render::cut(&why, 200)
+            )));
+        }
+    };
+    if reply.state == State::Refused {
+        return Ok(Removal::Refused(reply.reason.unwrap_or_default()));
+    }
+    let journal = h.doc_get(&format!("doc.builder.salvage.{id}")).await?;
+    let saved = journal.and_then(|d| d.value["answer"]["salvage"].as_str().map(str::to_owned));
+    Ok(Removal::Removed(saved))
+}
+/// `override tree-remove --left HOST`: [`remove_one`] for each left place of the host, one
+/// after the other, and what came of each.
+async fn remove_left(h: &dyn Hub, host: &str, rest: &[String]) -> Result<Done> {
+    not_in_turn(h, "override tree-remove --left")?;
+    ensure!(
+        !rest.iter().any(|arg| arg == "--id"),
+        "each place is a request of its own: with --id name the PLACE"
+    );
+    let args = |place: &str| {
+        let head = ["tree-remove".to_owned(), place.to_owned()];
+        head.into_iter()
+            .chain(rest.iter().cloned())
+            .collect::<Vec<_>>()
+    };
+    // Before anything is asked: the options are the same for each.
+    override_body(&args(&format!("{host}=place")))?;
+    let left = left_hosts(h, Some(host)).await?.remove(0);
+    let (mut rows, mut lines, mut failed) = (Vec::new(), String::new(), 0);
+    let mut silent = false;
+    for row in left["places"].as_array().into_iter().flatten() {
+        let place = row["place"]
+            .as_str()
+            .context("a left place without its key")?;
+        let (state, why) = if silent {
+            ("not asked", None)
+        } else {
+            let removal = remove_one(h, host, row, &args(place)).await;
+            match removal.unwrap_or_else(|error| Removal::Silent(error.to_string())) {
+                Removal::Removed(saved) => {
+                    ("removed", saved.map(|path| format!("work saved in {path}")))
+                }
+                Removal::Stays(why) => ("stays", Some(why)),
+                Removal::Refused(why) => ("refused", Some(why)),
+                Removal::Silent(why) => {
+                    silent = true;
+                    ("not known", Some(why))
+                }
+            }
+        };
+        failed += usize::from(!matches!(state, "removed" | "stays"));
+        lines.push_str(&format!("{state}  {place}"));
+        if let Some(why) = &why {
+            // A command to run again is told whole.
+            let whole = state == "not known";
+            let why = if whole {
+                why.clone()
+            } else {
+                render::cut(why, 400)
+            };
+            lines.push_str(&format!("  {why}"));
+        }
+        lines.push('\n');
+        rows.push(json!({"place":place,"state":state,"why":why}));
+    }
+    if rows.is_empty() {
+        lines = format!("no left places on {host}\n");
+    }
+    if failed > 0 {
+        let error = anyhow::anyhow!("{failed} of {} places were not removed", rows.len());
+        let failure = hgl_ai_kit::command::WithValue::new(error, rows.into());
+        return Err(failure.text(lines).into());
+    }
+    Ok(Done::new(rows.into(), lines))
+}
 pub(crate) async fn client(
     h: &dyn Hub,
     cmd: &str,
     args: &[String],
     request: Option<Value>,
 ) -> Result<Done> {
+    if cmd == "override"
+        && let [way, flag, rest @ ..] = args
+        && way == "tree-remove"
+        && flag == "--left"
+    {
+        let [host, rest @ ..] = rest else {
+            bail!("override tree-remove --left HOST --reason TEXT")
+        };
+        return remove_left(h, host, rest).await;
+    }
     let mut asked = Asked::default();
     let (cmd, request) = if cmd == "recipe" {
         const USAGE: &str = "recipe activate UNIT [--repo REPO] [--host HOST]";
@@ -1224,8 +1425,7 @@ pub(crate) async fn client(
         }
         "speed" => {
             let filter = SpeedFilter::parse(args)?;
-            let mut rows = records(h).await?;
-            filter.apply(&mut rows);
+            let rows = filter.rows(h).await?;
             let mut groups: BTreeMap<String, Vec<Summary>> = BTreeMap::new();
             for r in &rows {
                 let key = format!(
@@ -1282,6 +1482,26 @@ pub(crate) async fn client(
                 rows.push(row);
             }
             let text = render::resources(&rows);
+            Ok(Done::new(rows.into(), text))
+        }
+        "left" => {
+            not_in_turn(h, "build left")?;
+            let host = match args {
+                [] => None,
+                [host] => Some(host.as_str()),
+                _ => return Err(Usage("build left [HOST]".into()).into()),
+            };
+            let rows = left_hosts(h, host).await?;
+            let text = render::left(&rows);
+            Ok(Done::new(rows.into(), text))
+        }
+        "status" if args.is_empty() => {
+            not_in_turn(h, "build status without a BUILD")?;
+            let mut rows = left_hosts(h, None).await?;
+            let text = render::left_hosts(&rows);
+            for row in rows.iter_mut().filter_map(Value::as_object_mut) {
+                row.remove("places");
+            }
             Ok(Done::new(rows.into(), text))
         }
         "status" if args.first().is_some_and(|s| s == "--salvage") => {
@@ -1458,12 +1678,9 @@ pub(crate) async fn client(
                 }
                 return display(log.value);
             }
-            let reply = match h
-                .request(draft, h.clock().now() + chrono::Duration::minutes(5))
-                .await?
-            {
-                Answer::Reply(m) => Reply::of(&m.body).context("invalid reply")?.1,
-                Answer::NoAnswer { id } => {
+            let reply = match ask(h, draft).await? {
+                Ok(reply) => reply,
+                Err(id) => {
                     // In a turn it is not the ID of the draft.
                     let sent = matches!(&*way, "end" | "fresh" | "without");
                     let same = match &to {

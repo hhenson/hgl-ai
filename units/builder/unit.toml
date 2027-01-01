@@ -15,7 +15,7 @@ provides = [
 consumes = [
   "req.coordinator.ready-placement.v1", "ready-placement-answer.v1",
   "doc.tester.resources.v1", "doc.tester.run.v2", "alive.v1",
-  "doc.bridge.load.v1",
+  "doc.bridge.load.v1", "doc.state.task.v1",
   "doc.lander.cancel.v1",
   "file.release.release.v1", "doc.rules.v2",
   "evt.coordinator.decision.v2", "evt.lander.landed.v1",

@@ -80,6 +80,7 @@ pub struct CxxOrigin {
 
 #[derive(Debug, Clone, Default)]
 pub struct Options {
+    pub resources: BTreeMap<(String, String), String>,
     pub cxx_origin: Option<CxxOrigin>,
     pub sdk_authority: SdkAuthority,
     /// The site's step ceiling when the lane runs without a memory pool.
@@ -799,12 +800,14 @@ pub fn drive(
 /// Drive a build whose final pass depends on a following `pack` step. Returns
 /// any ready C++ cache candidate so the caller publishes it only after packing
 /// succeeds (hgl-ai#5707).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn drive_for_pack(
     exec: &dyn Executor,
     ws: &Workspace,
     recipe: &Recipe,
     meta: &Meta,
     opts: &Options,
+    resources: Option<&mut crate::exec::resource::Build<'_>>,
     cancel: &Cancel,
     progress: &mut dyn FnMut(&Summary),
 ) -> (Driven, Option<CxxCandidate>) {
@@ -818,6 +821,7 @@ pub(crate) fn drive_for_pack(
         cancel,
         progress,
         Some(&mut candidate),
+        resources,
     );
     (driven, candidate)
 }
@@ -831,7 +835,7 @@ fn drive_at_width<const WIDTH: usize>(
     cancel: &Cancel,
     progress: &mut dyn FnMut(&Summary),
 ) -> Driven {
-    drive_inner::<WIDTH>(exec, ws, recipe, meta, opts, cancel, progress, None)
+    drive_inner::<WIDTH>(exec, ws, recipe, meta, opts, cancel, progress, None, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -844,10 +848,14 @@ fn drive_inner<const WIDTH: usize>(
     cancel: &Cancel,
     progress: &mut dyn FnMut(&Summary),
     deferred: Option<&mut Option<CxxCandidate>>,
+    resources: Option<&mut crate::exec::resource::Build<'_>>,
 ) -> Driven {
     let started = Instant::now();
     let log_dir = opts.log_dir.as_path();
     let mut s = start(meta, exec, log_dir, BuildStatus::Running);
+    if resources.is_some() {
+        progress(&s);
+    }
     let checks_proof_base = match checks_proof_base(recipe, ws, opts, meta.builder_job) {
         Ok(base) => base,
         Err(why) => {
@@ -1046,6 +1054,24 @@ fn drive_inner<const WIDTH: usize>(
     // Dependencies before the first step, outside every step's profile (hgl-ai#555). A
     // fetch that fails is the builder's, not the change's: the build is not run.
     let runs_a_step = !steps.is_empty();
+    let mut staged;
+    let opts = if let Some(resources) =
+        resources.filter(|_| runs_a_step && !cancel.is_cancelled() && !recipe.resources.is_empty())
+    {
+        staged = opts.clone();
+        let result = resources.stage(&steps, &mut staged, cancel);
+        s.wall_ms = started.elapsed().as_millis() as u64;
+        if let Err(error) = result {
+            return Driven {
+                summary: not_run(s, format!("resource staging: {error}")),
+                unreachable: false,
+            };
+        }
+        progress(&s);
+        &staged
+    } else {
+        opts
+    };
     // The recipe sources a step that runs needs (hgl-ai#636).
     let sources: Vec<_> = recipe
         .sources

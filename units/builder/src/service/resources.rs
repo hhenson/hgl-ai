@@ -69,6 +69,17 @@ impl Worker {
     }
 }
 
+fn apply_resource_limit(lane: &Lane, limit: u64) {
+    let previous = lane.resource_limit.get();
+    lane.resource_limit.set(limit);
+    if limit < previous
+        && let Err(error) =
+            crate::exec::resource::store::reduce(&lane.cfg.root.join("resource-store"), limit)
+    {
+        tracing::warn!(%error, "could not fully trim resource store after limit change");
+    }
+}
+
 impl Following {
     fn new(worker: Worker) -> Self {
         Self {
@@ -251,15 +262,23 @@ impl Following {
             let applied = figures::live(&lane.cfg.resources, &section, &lane.cfg.host).and_then(
                 |(cfg, unknown)| {
                     let tests = test_slots(&section, &lane.cfg.host)?;
+                    let policy = queue::policy::Policy::read(&section, &lane.cfg.host)?;
                     let artifacts = figures::artifacts(&cfg)?;
-                    if let Some(pool) = pool {
-                        pool.adjust(&cfg)?;
-                    } else {
-                        let rules = figures::Rules::unpooled(&cfg);
-                        *lane.serial_jobs.write().unwrap() = rules;
-                    }
-                    lane.artifact_limit.set(artifacts);
-                    slots.resize(cfg.slots.unwrap_or(cfg.concurrency.max(1)), tests);
+                    let (mut operating, waits) = crate::operating::Rules::parse(&section, &lane.cfg.host)?;
+                    operating.peer_slots.retain(|peer, _| lane.cfg.peers.contains_key(peer));
+                    lane.cfg.waits.apply_rules(waits, || {
+                        if let Some(pool) = pool {
+                            pool.adjust(&cfg)?;
+                        } else {
+                            let rules = figures::Rules::unpooled(&cfg);
+                            *lane.serial_jobs.write().unwrap() = rules;
+                        }
+                        apply_resource_limit(&lane, figures::resource_store(&cfg));
+                        lane.artifact_limit.set(artifacts);
+                        slots.configure(cfg.slots.unwrap_or(cfg.concurrency.max(1)), tests, policy);
+                        lane.operating.set(operating);
+                        Ok(())
+                    })?;
                     Ok(unknown)
                 },
             );
@@ -275,11 +294,25 @@ impl Following {
                     if !rules.jobs_by_step.is_empty() {
                         active["jobs_by_step"] = json!(&*rules.jobs_by_step);
                     }
+                    active["resource_store_mib"] = json!(figures::artifacts_mib(lane.resource_limit.get()));
                     (active, None)
                 }
             };
             if let Some(n) = active["step_jobs"].as_u64() {
                 active["step_jobs"] = json!(n.min(processors as u64));
+            }
+            let operating = lane.operating.read();
+            let source = operating.source.unwrap_or(crate::exec::source::LIMITS);
+            let peer_slots: BTreeMap<_, _> = lane.cfg.peers.iter().map(|(name, peer)| {
+                (name, operating.peer_slots.get(name).copied().unwrap_or(peer.slots).max(1))
+            }).collect();
+            active["peer_slots"] = json!(peer_slots);
+            if let Some(remote) = &lane.cfg.remote {
+                active["probe_ms"] = json!(operating.probe_ms.unwrap_or(remote.lan.probe_ms));
+            } else {
+                active["source_cache_bytes"] = json!(operating.source_cache_bytes.or(lane.cfg.source_cache_bytes).unwrap_or(8 << 30));
+                active["cxx_history_rows"] = json!(operating.cxx_history_rows.or(lane.cfg.cxx_history_rows.map(std::num::NonZeroU16::get)).unwrap_or(1024));
+                active["source"] = json!({"entries": source.entries, "bytes": source.bytes, "depth": source.depth});
             }
             (applied, (active, pool_bytes))
         })
@@ -321,6 +354,62 @@ async fn missing_or_smaller_site_counts_do_not_refuse_the_rules() {
         .unwrap();
     accepted.unwrap();
     assert_eq!(active["jobs_by_step"]["test"], 5);
+}
+
+#[tokio::test(start_paused = true)]
+async fn resource_budget_changes_live_independently_of_step_artifacts() {
+    let root = tempfile::tempdir().unwrap();
+    let cfg = json!({"host":"build-a","root":root.path(),"tree":"unused","checks":"unused",
+        "toolchain":"example","resources":{"concurrency":0,"step_artifacts_mib":16}});
+    let lane = Lane::new(serde_json::from_value(cfg).unwrap())
+        .await
+        .unwrap();
+    let budget = lane.resource_limit.clone();
+    let following = Following::new(Worker::new(lane));
+    assert_eq!(budget.get(), 1024 << 20);
+    for (value, bytes) in [(4096, 4096u64 << 20), (0, u64::MAX)] {
+        let (accepted, (active, _)) = following
+            .apply(json!({"resource_store_mib":{"build-a":value}}))
+            .await
+            .unwrap();
+        assert!(accepted.unwrap().is_empty());
+        assert_eq!(active["resource_store_mib"], value);
+        assert_eq!(active["step_artifacts_mib"], 16);
+        assert_eq!(budget.get(), bytes);
+    }
+    let (refused, _) = following
+        .apply(json!({"resource_store_mib":{"build-a":1048577}}))
+        .await
+        .unwrap();
+    assert!(refused.is_err());
+    assert_eq!(budget.get(), u64::MAX);
+    let store = root.path().join("resource-store");
+    let idle = store.join("a".repeat(64));
+    let busy = store.join("b".repeat(64));
+    for entry in [&idle, &busy] {
+        std::fs::create_dir_all(entry).unwrap();
+        std::fs::File::create(entry.join("payload"))
+            .unwrap()
+            .set_len(2 << 20)
+            .unwrap();
+    }
+    let held = crate::lock::FileLock::lock(&store.join("bb")).unwrap();
+    following
+        .apply(json!({"resource_store_mib":{"build-a":2}}))
+        .await
+        .unwrap()
+        .0
+        .unwrap();
+    assert!(!idle.exists());
+    assert!(busy.exists());
+    drop(held);
+    following
+        .apply(json!({"resource_store_mib":{"build-a":1}}))
+        .await
+        .unwrap()
+        .0
+        .unwrap();
+    assert!(!busy.exists());
 }
 
 #[tokio::test(start_paused = true)]
@@ -390,4 +479,59 @@ async fn test_slots_follow_rules_by_host_and_repo_without_taking_a_place_while_w
     change(json!(1)).await.unwrap();
     drop(two.await.unwrap());
     assert_eq!(slots.counts(), (3, 0, 0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn queue_policy_changes_apply_to_the_same_waiters() {
+    let root = tempfile::tempdir().unwrap();
+    let following = Following::new(super::tests::worker(root.path()).await);
+    let slots = &following.worker.slots;
+    let change = async |order: Value| {
+        let mut section = json!({"test_slots":{"host-a":{"demo":1}}});
+        if !order.is_null() {
+            section["queue_order"] = json!({"host-a":order});
+        }
+        following.apply(section).await.unwrap().0
+    };
+    change(Value::Null).await.unwrap();
+    let busy = slots.acquire().await.unwrap();
+    let cancel = Cancel::default();
+    let jobs = ["iterate","artifact","ready","gate"].map(|kind| {
+        json!({"id":kind,"repo":"demo","unit":"unit","purpose":kind,
+            "issue":if kind == "ready" {1} else {2},
+            "asked":{"request":{"env":{"about":{"issue":if kind == "ready" {1} else if kind == "gate" {3} else {2}}}}}})
+    });
+    let mut claims: Vec<_> = jobs
+        .iter()
+        .map(|r| Box::pin(slots.for_build(r, &cancel)))
+        .collect();
+    for claim in &mut claims {
+        assert!(futures::poll!(claim).is_pending());
+    }
+    let check = |order: &[usize]| {
+        let held = slots.changes();
+        let view = held.borrow();
+        let ids: Vec<_> = view.order(None).iter().map(|(n, _)| *n).collect();
+        let first = *ids.iter().min().unwrap();
+        assert_eq!(
+            ids,
+            order.iter().map(|i| first + *i as u64).collect::<Vec<_>>()
+        );
+    };
+    check(&[3, 2, 1, 0]);
+    change(json!([])).await.unwrap();
+    check(&[3, 0, 1, 2]);
+    change(json!(["iterate", "ready", "artifact", "gate"]))
+        .await
+        .unwrap();
+    assert!(
+        change(json!(["gate", "gate", "iterate", "ready"]))
+            .await
+            .is_err()
+    );
+    check(&[0, 2, 1, 3]);
+    drop(busy);
+    for i in [0, 2, 1, 3] {
+        drop(claims[i].as_mut().await.unwrap());
+    }
 }

@@ -467,6 +467,13 @@ async fn control_turns_list_and_show_only_public_builds() {
             .unwrap_err();
         assert_eq!(why.to_string(), "unknown build");
     }
+    // The left places are the operator's (hgl-ai#7349).
+    let bulk = ["tree-remove", "--left", "host-a", "--reason", "full"];
+    for (cmd, args) in [("status", &[][..]), ("left", &[]), ("override", &bulk)] {
+        let args: Vec<_> = args.iter().map(|s| s.to_string()).collect();
+        let why = client(relay.as_ref(), cmd, &args, None).await.unwrap_err();
+        assert!(why.to_string().contains("is for the operator"), "{why}");
+    }
 }
 
 #[tokio::test]
@@ -652,6 +659,20 @@ async fn speed_filters_by_repo_unit_platform_and_limit_and_renders_table() {
     assert!(limited.text.contains("10s"));
 
     let newest = speed("--limit 1").await;
+    {
+        use crate::service::{Fault, Faulty};
+        let bus: Arc<dyn Hub> = Arc::new(hub.connect("operator"));
+        let short = Faulty::unheld(&bus, move |call, name, _| {
+            if call == "get" && name.ends_with(&id(0)) {
+                Fault::Invalid
+            } else {
+                Fault::No
+            }
+        });
+        let args = ["--limit".to_owned(), "1".to_owned()];
+        let one = client(short.as_ref(), "speed", &args, None).await.unwrap();
+        assert_eq!(one.value, newest.value);
+    }
     assert_eq!(
         newest.value,
         json!({
@@ -873,6 +894,58 @@ async fn a_standby_returns_its_first_request_after_the_last_good_wait() {
     assert_eq!(hub.events(&place), [Ev::Nak(wait)]);
     asked.abort();
 }
+#[tokio::test(start_paused = true)]
+async fn a_standby_refreshes_the_host_baseline_before_following_rules() {
+    let (hub, _) = hub();
+    let root = tempfile::tempdir().unwrap();
+    let mut cfg = host_a(root.path());
+    cfg.waits = Live::of(root.path().join("missing.toml"));
+    let lock = crate::lock::FileLock::try_lock(&root.path().join("builder.lock"))
+        .unwrap()
+        .unwrap();
+    let builder = Arc::new(hub.connect("builder.host-a"));
+    let name = waits_doc("host-a");
+    let posted = |seconds| {
+        let duration = format!("{seconds}s");
+        json!({"owner":1, "host_file":{"alive_for":duration}, "in_force":{"alive_for":duration}})
+    };
+    let previous = builder.doc_create(&name, posted(120)).await.unwrap();
+    let rules = hub.connect("rules");
+    rules
+        .doc_create(
+            "doc.rules.rules",
+            json!({"builder":{"waits":{"host-a":{"alive_every":90}}}}),
+        )
+        .await
+        .unwrap();
+
+    let mut served = std::pin::pin!(serve(
+        builder.clone(),
+        cfg,
+        stream::pending(),
+        Default::default()
+    ));
+    tokio::select! {
+        ended = &mut served => panic!("{ended:?}"),
+        () = hub.until(|h| h.stored().iter().any(|s| s.subject == "evt.builder.up")) => {}
+    }
+    let newest = builder
+        .doc_update(&name, posted(300), previous)
+        .await
+        .unwrap();
+    let mut waits = builder.doc_watch(&name).await.unwrap();
+    assert_eq!(waits.next().await.unwrap().unwrap().revision, newest);
+    drop(lock);
+
+    let applied = tokio::select! {
+        ended = &mut served => panic!("{ended:?}"),
+        applied = waits.next() => applied.unwrap().unwrap().value,
+    };
+    assert_eq!(applied["host_file"]["alive_for"], "300s");
+    assert_eq!(applied["in_force"]["alive_for"], "300s");
+    assert_eq!(applied["in_force"]["alive_every"], "90s");
+}
+
 /// hgl-ai#3027, hgl-ai#3940
 #[tokio::test(start_paused = true)]
 async fn serve_goes_on_after_a_hub_error_that_ended_its_requests() {
@@ -1739,4 +1812,151 @@ async fn an_override_that_is_asked_again_goes_where_it_went_first() {
         assert_eq!(ask(None).await.env.host.as_deref(), first);
         assert_eq!(hub.stored().len(), 1);
     }
+}
+
+/// hgl-ai#7349: the bulk form asks for each place by itself, leaves that of a task that was
+/// opened again, and tells what came of the others.
+#[tokio::test(start_paused = true)]
+async fn the_left_places_of_a_host_are_shown_and_asked_for_one_by_one() {
+    let (hub, clock) = hub();
+    hub.only("req.builder.override", &["operator"]);
+    let builder = Arc::new(hub.connect("builder.host-a"));
+    let state = hub.connect("state");
+    let op = hub.connect("operator");
+    let run = async |cmd: &str, args: &[&str]| {
+        let args: Vec<_> = args.iter().map(|s| s.to_string()).collect();
+        client(&op, cmd, &args, None).await
+    };
+    let bulk = ["tree-remove", "--left", "host-a", "--reason", "full"];
+    let none = run("override", &bulk).await.unwrap_err().to_string();
+    assert!(none.contains("host-a has told of no left places"), "{none}");
+    assert!(run("override", &bulk[..3]).await.is_err());
+    assert!(
+        run("override", &[&bulk[..], &["--id", "o-1"]].concat())
+            .await
+            .is_err()
+    );
+
+    let place = |issue: u64, size: Value| {
+        json!({"place":format!("host-a=demo={issue}"),"repo":"demo","issue":issue,
+            "reason":"nothing proves it","since":format!("202612{issue}T000000Z"),
+            "size_bytes":size,"in_use":issue == 13,"ask":format!("left-{issue}")})
+    };
+    let places = [
+        place(12, json!(5u64 << 30)),
+        place(13, json!(1u64 << 30)),
+        place(14, Value::Null),
+    ];
+    let left = json!({"host":"host-a","owner":1,"count":3,"size_bytes":6u64 << 30,"unmeasured":1,
+        "oldest":"20261212T000000Z","reasons":{"nothing proves it":3},"places":places});
+    builder
+        .doc_create(&format!("{LEFT}host-a"), left)
+        .await
+        .unwrap();
+    let shown = run("status", &[]).await.unwrap();
+    assert_eq!(shown.value[0]["count"], 3);
+    assert!(shown.value[0]["places"].is_null());
+    let line = shown.text.lines().nth(2).unwrap();
+    for part in [
+        "host-a",
+        " 3 ",
+        "6G and 1 not measured",
+        "20261212T000000Z",
+        "3: nothing",
+    ] {
+        assert!(line.contains(part), "{part}: {line}");
+    }
+    let shown = run("left", &["host-a"]).await.unwrap();
+    assert_eq!(shown.value[0]["places"], json!(places));
+    assert!(shown.text.contains("host-a=demo=12") && shown.text.contains("5G"));
+    assert!(
+        shown
+            .text
+            .contains("override tree-remove --left host-a --reason TEXT")
+    );
+    assert!(run("left", &["host-b"]).await.is_err());
+
+    // The task of 14 was opened again after the builder's look. 13 is in use.
+    let task = |issue: u64| json!({"repo":"demo","issue":issue,"folded":{"place":1,"id":"e"}});
+    state
+        .doc_create("doc.state.task.demo.14", task(14))
+        .await
+        .unwrap();
+    let mut requests = builder.requests("builder").await.unwrap();
+    let serve = async {
+        for (place, refusal) in [("host-a=demo=12", None), ("host-a=demo=13", Some("in-use"))] {
+            let ask = requests.next().await.unwrap().unwrap();
+            let m = ask.message.as_ref().unwrap();
+            assert_eq!(m.env.host.as_deref(), Some("host-a"));
+            assert_eq!(m.body["item"], json!({"id":place,"host":"host-a"}));
+            assert_eq!(m.body["reason"], "full");
+            assert!(m.env.id.starts_with("left-1"), "{}", m.env.id);
+            let journal = json!({"key":place,"answer":{"salvage":"the/patch"}});
+            let name = format!("doc.builder.salvage.{}", m.env.id);
+            builder.doc_create(&name, journal).await.unwrap();
+            let reply = refusal.map_or_else(Reply::done, Reply::refused);
+            builder.answer(m, reply.body(&m.env.id)).await.unwrap();
+            ask.ack().await.unwrap();
+        }
+    };
+    let (done, ()) = tokio::join!(run("override", &bulk), serve);
+    let error = done.unwrap_err();
+    let told = error
+        .downcast_ref::<hgl_ai_kit::command::WithValue>()
+        .unwrap();
+    let states: Vec<_> = told.value.as_array().unwrap().iter().collect();
+    assert_eq!(states[0]["why"], "work saved in the/patch");
+    assert_eq!(states[1]["why"], "in-use");
+    let states: Vec<_> = states
+        .iter()
+        .map(|r| r["state"].as_str().unwrap())
+        .collect();
+    assert_eq!(states, ["removed", "refused", "stays"]);
+    assert!(
+        told.text
+            .contains("stays  host-a=demo=14  its task is open")
+    );
+
+    // A builder that does not answer is asked once, and asked again it is the same request.
+    let hidden = json!({"place":"host-a=demo=11","repo":"demo","issue":11,"hold":"not closed"});
+    let more =
+        json!({"host":"host-a","places":[hidden, place(15, Value::Null), place(16, Value::Null)]});
+    crate::service::replace(builder.as_ref(), &format!("{LEFT}host-a"), more)
+        .await
+        .unwrap();
+    let before = hub.stored().len();
+    let options = ["--reason", "it is full", "--thread", "t-1", "--value", "v"];
+    let bulk = [&bulk[..3], &options].concat();
+    let time = async {
+        hub.until(|h| h.stored().len() > before).await;
+        clock.advance(chrono::Duration::minutes(6));
+        std::future::pending::<()>().await
+    };
+    let error = tokio::select! {
+        done = run("override", &bulk) => done.unwrap_err(),
+        () = time => unreachable!(),
+    };
+    let told = error
+        .downcast_ref::<hgl_ai_kit::command::WithValue>()
+        .unwrap();
+    assert_eq!(told.value[0]["why"], "not closed");
+    assert_eq!(told.value[1]["state"], "not known");
+    assert_eq!(told.value[2]["state"], "not asked");
+    assert_eq!(hub.stored().len(), before + 1);
+    let request = hub.stored().last().unwrap().decode().unwrap();
+    let id = request.env.id.as_str();
+    assert!(id.starts_with("left-15-") && id.ends_with("-0"), "{id}");
+    let why = told.value[1]["why"].as_str().unwrap();
+    let command = format!(
+        "override tree-remove 'host-a=demo=15' --id {id} --reason 'it is full' --thread t-1 --value v\n"
+    );
+    assert!(why.contains(&command), "{why}");
+    assert!(told.text.contains(&command), "{}", told.text);
+    // What it says asks for the same, as the kit compares it.
+    let args = shlex::split(command.strip_prefix("override ").unwrap()).unwrap();
+    let (body, asked) = override_body(&args).unwrap();
+    assert_eq!(
+        (body, asked.id.as_deref()),
+        (request.body.clone(), Some(id))
+    );
 }

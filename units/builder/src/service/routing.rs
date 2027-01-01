@@ -57,6 +57,21 @@ pub(super) enum Placement {
 }
 
 impl Placement {
+    fn invalid_steps(
+        rows: &[BuilderRecord],
+        addressed: impl Fn(&BuilderRecord) -> bool,
+        reason: impl FnOnce(usize) -> String,
+    ) -> Self {
+        let destination = rows.iter().position(|r| r.reachable && addressed(r));
+        if destination.is_none() && rows.iter().any(|r| r.reachable) {
+            return Self::Unsupported;
+        }
+        Self::InvalidSteps(
+            destination.map(|d| rows[d].label.clone()),
+            reason(destination.unwrap_or(0)),
+        )
+    }
+
     pub(super) fn host(self) -> Option<String> {
         match self {
             Self::Run(host) | Self::MissingInputs(host) | Self::AwaitingPackages(host) => {
@@ -155,6 +170,7 @@ impl Worker {
         let mut builders = Vec::new();
         let mut why = HashMap::new();
         let mut refusing = BTreeSet::new();
+        let peer_slots = lane.operating.read().peer_slots.clone();
         for (host, peer) in lane.cfg.peers.iter().chain([(&lane.cfg.host, &local)]) {
             if matches!(target, Target::Resumed(only) if only != host) {
                 continue;
@@ -198,7 +214,7 @@ impl Worker {
             builders.push(serde_json::from_value(json!({
                 "label":host, "platform":peer.platform, "arch":peer.arch, "sdks":peer.sdks,
                 "executor":"local", "state":state, "reachable":alive, "measurement_jobs":true,
-                "busy":0, "slots":peer.slots.max(1)
+                "busy":0, "slots":peer_slots.get(host).copied().unwrap_or(peer.slots).max(1)
             }))?);
         }
         Ok((builders, why, refusing))
@@ -415,7 +431,15 @@ impl Worker {
                     recipe.steps.retain(|s| s.on_arch(Some(arch)));
                 }
                 alternate =
-                    crate::lane::compile::select(recipe, b, platform.parse()?, release_cut)?;
+                    match crate::lane::compile::select(recipe, b, platform.parse()?, release_cut) {
+                        Ok(alternate) => alternate,
+                        Err(error) if error.is::<crate::lane::InvalidSteps>() => {
+                            return Ok(Placement::invalid_steps(&rows, addressed, |_| {
+                                error.to_string()
+                            }));
+                        }
+                        Err(error) => return Err(error),
+                    };
             }
             // Like Lane::prepare, the unit runs without path filtering.
             for step in &mut recipe.steps {
@@ -493,14 +517,9 @@ impl Worker {
                     })
                     .collect::<Option<Vec<_>>>();
                 if let Some(errors) = errors {
-                    let destination = rows.iter().position(|r| live(r) && addressed(r));
-                    if destination.is_none() && rows.iter().any(live) {
-                        return Ok(Placement::Unsupported);
-                    }
-                    return Ok(Placement::InvalidSteps(
-                        destination.map(|d| rows[d].label.clone()),
-                        errors[destination.unwrap_or(0)].clone(),
-                    ));
+                    return Ok(Placement::invalid_steps(&rows, addressed, |d| {
+                        errors[d].clone()
+                    }));
                 }
             }
             // A live peer that cannot run the recipe must not hide an away reason.
@@ -645,6 +664,7 @@ impl Worker {
                 }
             }
             if rows.len() > 1 {
+                let peer_slots = self.lane.operating.read().peer_slots.clone();
                 for row in &mut rows {
                     row.load = resources::load(h, &row.label).await;
                     if row.label == self.lane.cfg.host {
@@ -661,7 +681,10 @@ impl Worker {
                     {
                         let v = doc.value;
                         if let Some(slots) = v["in_force"]["figures"]["slots"].as_u64() {
-                            row.slots = slots.clamp(1, u32::MAX.into()) as u32;
+                            let reported = slots.clamp(1, u32::MAX.into()) as u32;
+                            row.slots = peer_slots
+                                .get(&row.label)
+                                .map_or(reported, |limit| reported.min((*limit).max(1)));
                         }
                         if let Some(used) = v["used"].as_u64() {
                             row.busy = used.min(u32::MAX.into()) as u32;

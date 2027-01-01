@@ -14,6 +14,8 @@ use std::{
     time::Duration,
 };
 
+pub(crate) mod live;
+
 const KEPT: &str = "settings.json";
 const LOCK: &str = "settings.lock";
 
@@ -116,7 +118,21 @@ pub const HELP_ANSWER: Wait = Wait {
     least: 1,
     most: 60,
 };
-const ALL: [&Wait; 12] = [
+/// A preparation helper can itself wait on the forge.
+pub const PREPARE_ANSWER: Wait = Wait {
+    name: "prepare_answer",
+    least: 1,
+    ..FORGE_ANSWER
+};
+pub const STATE_SWEEP: Wait = Wait {
+    name: "state_sweep",
+    default: 86400,
+    least: 60,
+    most: 604800,
+};
+const ALL: [&Wait; 14] = [
+    &PREPARE_ANSWER,
+    &STATE_SWEEP,
     &RUN_GRACE,
     &RUN_KILL_WAIT,
     &FORGE_ANSWER,
@@ -288,7 +304,19 @@ fn names_repos(value: &Value) -> bool {
     value.as_array().is_some_and(|repos| repos.iter().all(name))
 }
 
-/// Seconds of a wait, a count, a switch's boolean, the forge's address, or the repositories.
+/// Whether the authors of a repository compile on this host in their own turns, by its name
+/// (hgl-ai#7356). One that is not named does.
+const AUTHOR_CARGO: &str = "author_cargo";
+
+fn by_repo(value: &Value) -> bool {
+    let row = |(repo, on): (&String, &Value)| {
+        crate::job::matches(repo, crate::lines::REPO) && on.is_boolean()
+    };
+    value.as_object().is_some_and(|rows| rows.iter().all(row))
+}
+
+/// Seconds of a wait, a count, a switch's boolean, the forge's address, the repositories, or
+/// a boolean for each of some.
 type Set = BTreeMap<String, Value>;
 
 /// The settings in force now.
@@ -301,6 +329,12 @@ pub struct Limits {
 
 impl Limits {
     pub fn read(env: &Env) -> Self {
+        let mut limits = Self::read_host(env);
+        live::apply(&mut limits);
+        limits
+    }
+
+    fn read_host(env: &Env) -> Self {
         let kept = crate::turn::state_dir(env)
             .map_err(io::Error::other)
             .and_then(Kept::open)
@@ -380,6 +414,28 @@ impl Limits {
         repos.into_iter().flatten().filter_map(Value::as_str)
     }
 
+    /// Whether an author of `repo` has Cargo directories of its own.
+    pub fn author_cargo(&self, repo: &str) -> bool {
+        let rows = self.set.get(AUTHOR_CARGO);
+        rows.and_then(|rows| rows.get(repo)?.as_bool())
+            .unwrap_or(true)
+    }
+
+    /// The same on `host`: what `figures`, the rules' `roles`, says, else the host file.
+    pub fn author_cargo_on(&self, figures: &Value, host: &str, repo: &str) -> bool {
+        let own = self.author_cargo(repo);
+        let rule = &figures[AUTHOR_CARGO][host][repo];
+        if rule.is_null() {
+            return own;
+        }
+        rule.as_bool().unwrap_or_else(|| {
+            tracing::warn!(
+                "roles.{AUTHOR_CARGO}.{host}.{repo} of the rules is no boolean: {own} holds"
+            );
+            own
+        })
+    }
+
     /// The numbers on bundles in force, for the prompt that has them.
     pub fn counts(&self) -> String {
         self.shown_counts(&BUNDLES)
@@ -425,6 +481,12 @@ impl Limits {
             parts.push(format!("{}={}", count.name, self.count(count)));
         }
         parts.push(format!("merge_main={}", self.off(&MERGE_MAIN).is_none()));
+        let rows = self.set.get(AUTHOR_CARGO).and_then(Value::as_object);
+        let off = rows.into_iter().flatten().filter(|(_, on)| **on == false);
+        let off: Vec<_> = off.map(|(repo, _)| repo.as_str()).collect();
+        if !off.is_empty() {
+            parts.push(format!("author_cargo=off:{}", off.join(",")));
+        }
         let clone_url = if self.forge().is_some() {
             "set"
         } else {
@@ -615,6 +677,15 @@ fn of(table: &BTreeMap<String, Value>) -> Result<Set, String> {
             set.insert(key.clone(), value.clone());
             continue;
         }
+        if key == AUTHOR_CARGO {
+            if !by_repo(value) {
+                return Err(format!(
+                    "{key} is not a table with true or false for each repository"
+                ));
+            }
+            set.insert(key.clone(), value.clone());
+            continue;
+        }
         if key == RECORD_REPOS {
             if !names_repos(value) {
                 return Err(format!("{key} is not a list of names of repositories"));
@@ -679,6 +750,7 @@ impl Kept {
                 key == MERGE_MAIN.name && value.is_boolean()
                     || key == CLONE_URL && names_repo(value)
                     || key == RECORD_REPOS && names_repos(value)
+                    || key == AUTHOR_CARGO && by_repo(value)
             }
         };
         (set.iter().all(fits) && sizes(&set).is_ok()).then_some(set)
@@ -695,32 +767,58 @@ impl Kept {
     }
 }
 
+/// A host file of a test, with the state directory that keeps its last good settings.
+#[cfg(test)]
+pub(crate) struct HostFile {
+    pub file: PathBuf,
+    pub env: Env,
+    _dir: tempfile::TempDir,
+}
+
+#[cfg(test)]
+impl HostFile {
+    pub fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("host.toml");
+        let env = [
+            ("HGL_AI_HOST_FILE".into(), file.clone().into()),
+            ("XDG_STATE_HOME".into(), dir.path().into()),
+        ]
+        .into();
+        Self {
+            file,
+            env,
+            _dir: dir,
+        }
+    }
+
+    /// The settings of the next turn, where `[roles]` has `table`.
+    pub fn roles(&self, table: &str) -> Limits {
+        std::fs::write(&self.file, format!("[roles]\n{table}\n")).unwrap();
+        Limits::read(&self.env)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn a_changed_table_holds_at_the_next_read_and_a_bad_one_changes_nothing() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("host.toml");
-        let env: Env = [
-            ("HGL_AI_HOST_FILE".into(), file.clone().into()),
-            ("XDG_STATE_HOME".into(), dir.path().into()),
-        ]
-        .into();
+        let HostFile { file, env, .. } = &HostFile::new();
         let grace = |l: &Limits| l.get(&RUN_GRACE).as_secs();
         // No file and no `[roles]` are the defaults.
-        assert_eq!(grace(&Limits::read(&env)), 15);
-        std::fs::write(&file, "[bridge]\n").unwrap();
-        assert_eq!(grace(&Limits::read(&env)), 15);
+        assert_eq!(grace(&Limits::read(env)), 15);
+        std::fs::write(file, "[bridge]\n").unwrap();
+        assert_eq!(grace(&Limits::read(env)), 15);
         std::fs::write(
-            &file,
+            file,
             "[roles]\nrun_grace = \"2m\"\nformat_answer = \"7s\"\n",
         )
         .unwrap();
-        assert_eq!(Limits::read(&env).get(&FORMAT_ANSWER).as_secs(), 7);
+        assert_eq!(Limits::read(env).get(&FORMAT_ANSWER).as_secs(), 7);
         let shown = "[roles] run_grace is 120s";
-        assert_eq!(Limits::read(&env).shown(&RUN_GRACE), shown);
+        assert_eq!(Limits::read(env).shown(&RUN_GRACE), shown);
         for bad in [
             "run_grace = \"s3cret\"",
             "run_grace = 30",
@@ -729,63 +827,51 @@ mod tests {
             "run_grace = \"30s\"\ns3cret = \"1s\"",
             "run_grace = [\"s3cret",
         ] {
-            std::fs::write(&file, format!("[roles]\n{bad}\n")).unwrap();
+            std::fs::write(file, format!("[roles]\n{bad}\n")).unwrap();
             // Each read is a new turn's: the kept file alone carries the value over.
-            let text = Limits::read(&env).shown(&RUN_GRACE);
+            let text = Limits::read(env).shown(&RUN_GRACE);
             let refused = format!("{shown}, the last good value; the host file is refused: ");
             assert!(text.starts_with(&refused), "{text}");
             assert!(!text.contains('\n') && !text.contains("s3cret"), "{text}");
         }
-        std::fs::remove_file(&file).unwrap();
+        std::fs::remove_file(file).unwrap();
         assert_eq!(
-            Limits::read(&env).shown(&RUN_GRACE),
+            Limits::read(env).shown(&RUN_GRACE),
             "[roles] run_grace is 15s"
         );
-        std::fs::write(&file, "roles = 1\n").unwrap();
-        assert_eq!(grace(&Limits::read(&env)), 15);
+        std::fs::write(file, "roles = 1\n").unwrap();
+        assert_eq!(grace(&Limits::read(env)), 15);
 
         // The switch is on unless the file says no, and a bad value keeps the last answer.
-        let off = || Limits::read(&env).off(&MERGE_MAIN);
+        let off = || Limits::read(env).off(&MERGE_MAIN);
         assert_eq!(off(), None);
-        std::fs::write(&file, "[roles]\nmerge_main = false\n").unwrap();
+        std::fs::write(file, "[roles]\nmerge_main = false\n").unwrap();
         assert_eq!(off().unwrap(), "[roles] merge_main is false");
-        std::fs::write(&file, "[roles]\nmerge_main = \"s3cret\"\n").unwrap();
+        std::fs::write(file, "[roles]\nmerge_main = \"s3cret\"\n").unwrap();
         let why = off().unwrap();
         assert!(why.starts_with("[roles] merge_main is false, the last good value; "));
         assert!(why.ends_with("merge_main is not true or false"), "{why}");
-        std::fs::write(&file, "[roles]\nmerge_main = true\n").unwrap();
+        std::fs::write(file, "[roles]\nmerge_main = true\n").unwrap();
         assert_eq!(off(), None);
     }
 
     #[test]
     fn a_table_behind_a_long_comment_is_read() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("host.toml");
-        let env: Env = [
-            ("HGL_AI_HOST_FILE".into(), file.clone().into()),
-            ("XDG_STATE_HOME".into(), dir.path().into()),
-        ]
-        .into();
+        let HostFile { file, env, .. } = &HostFile::new();
         let long = format!("# {}\n[roles]\n", "x".repeat(1 << 20));
-        std::fs::write(&file, format!("{long}run_grace = \"2m\"\n")).unwrap();
-        assert_eq!(Limits::read(&env).get(&RUN_GRACE).as_secs(), 120);
-        std::fs::write(&file, format!("{long}run_grace = 1\n")).unwrap();
-        let text = Limits::read(&env).shown(&RUN_GRACE);
+        std::fs::write(file, format!("{long}run_grace = \"2m\"\n")).unwrap();
+        assert_eq!(Limits::read(env).get(&RUN_GRACE).as_secs(), 120);
+        std::fs::write(file, format!("{long}run_grace = 1\n")).unwrap();
+        let text = Limits::read(env).shown(&RUN_GRACE);
         assert!(text.starts_with("[roles] run_grace is 120s, the last good value"));
     }
 
     #[test]
     fn the_forge_s_address_has_a_place_for_the_repository() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("host.toml");
-        let env: Env = [
-            ("HGL_AI_HOST_FILE".into(), file.clone().into()),
-            ("XDG_STATE_HOME".into(), dir.path().into()),
-        ]
-        .into();
+        let HostFile { file, env, .. } = &HostFile::new();
         let now = |text: &str| {
-            std::fs::write(&file, text).unwrap();
-            Limits::read(&env).clone_url("demo")
+            std::fs::write(file, text).unwrap();
+            Limits::read(env).clone_url("demo")
         };
         let unset = "clone_url is not set in [roles] or [tree]";
         assert_eq!(now("").unwrap_err(), unset);
@@ -811,26 +897,20 @@ mod tests {
 
     #[test]
     fn an_invalid_tree_address_does_not_keep_an_old_record_allowlist() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("host.toml");
-        let env: Env = [
-            ("HGL_AI_HOST_FILE".into(), file.clone().into()),
-            ("XDG_STATE_HOME".into(), dir.path().into()),
-        ]
-        .into();
+        let HostFile { file, env, .. } = &HostFile::new();
         std::fs::write(
-            &file,
+            file,
             "[tree]\nclone_url = 'https://forge.invalid/{repo}'\n[roles]\nrecord_repos = ['private']\n",
         )
         .unwrap();
-        assert_eq!(Limits::read(&env).record_repos().next(), Some("private"));
+        assert_eq!(Limits::read(env).record_repos().next(), Some("private"));
 
         std::fs::write(
-            &file,
+            file,
             "[tree]\nclone_url = 'https://forge.invalid/fixed'\n[roles]\nrecord_repos = []\n",
         )
         .unwrap();
-        let limits = Limits::read(&env);
+        let limits = Limits::read(env);
         assert_eq!(limits.record_repos().next(), None);
         assert_eq!(
             limits.clone_url("demo").unwrap_err(),
@@ -840,16 +920,9 @@ mod tests {
 
     #[test]
     fn the_repositories_to_read_are_none_or_a_list_of_names() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("host.toml");
-        let env: Env = [
-            ("HGL_AI_HOST_FILE".into(), file.clone().into()),
-            ("XDG_STATE_HOME".into(), dir.path().into()),
-        ]
-        .into();
+        let host = HostFile::new();
         let now = |table: &str| {
-            std::fs::write(&file, format!("[roles]\n{table}\n")).unwrap();
-            let limits = Limits::read(&env);
+            let limits = host.roles(table);
             limits.record_repos().collect::<Vec<_>>().join(" ")
         };
         assert_eq!(now(""), "");
@@ -868,27 +941,55 @@ mod tests {
     }
 
     #[test]
+    fn an_author_compiles_in_its_turn_unless_its_repository_is_switched_off() {
+        let host = HostFile::new();
+        let now = |table: &str| {
+            let limits = host.roles(table);
+            (limits.author_cargo("demo"), limits.author_cargo("other"))
+        };
+        assert_eq!(now(""), (true, true));
+        assert_eq!(now("author_cargo = { demo = false }"), (false, true));
+        assert!(
+            Limits::read(&host.env)
+                .summary()
+                .contains("author_cargo=off:demo")
+        );
+        // The last good table stays in force.
+        for bad in [
+            "false",
+            "{ demo = \"no\" }",
+            "{ \"../demo\" = false }",
+            "[\"demo\"]",
+        ] {
+            assert_eq!(
+                now(&format!("author_cargo = {bad}")),
+                (false, true),
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            now("author_cargo = { demo = true, other = false }"),
+            (true, false)
+        );
+        assert_eq!(now(""), (true, true));
+    }
+
+    #[test]
     fn a_kept_file_with_the_counts_that_are_gone_keeps_the_rest() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("host.toml");
-        let env: Env = [
-            ("HGL_AI_HOST_FILE".into(), file.clone().into()),
-            ("XDG_STATE_HOME".into(), dir.path().into()),
-        ]
-        .into();
+        let HostFile { file, env, .. } = &HostFile::new();
         let good = "[roles]\nmerge_main = false\nbundle_least = 3\nbundle_most = 6\n";
-        std::fs::write(&file, good).unwrap();
-        Limits::read(&env);
+        std::fs::write(file, good).unwrap();
+        Limits::read(env);
         // As the version before kept it, whose host file still has the two.
-        let kept = crate::turn::state_dir(&env).unwrap().join(KEPT);
+        let kept = crate::turn::state_dir(env).unwrap().join(KEPT);
         let text = std::fs::read_to_string(&kept).unwrap();
         let mut set: Set = serde_json::from_str(&text).unwrap();
         for (key, n) in GONE.into_iter().zip([2, 20]) {
             set.insert(key.into(), n.into());
         }
         std::fs::write(&kept, serde_json::to_vec(&set).unwrap()).unwrap();
-        std::fs::write(&file, format!("{good}bundle_passes = 2\n")).unwrap();
-        let limits = Limits::read(&env);
+        std::fs::write(file, format!("{good}bundle_passes = 2\n")).unwrap();
+        let limits = Limits::read(env);
         let off = limits.off(&MERGE_MAIN).unwrap();
         assert!(off.starts_with("[roles] merge_main is false, the last good value"));
         assert!(
@@ -900,16 +1001,10 @@ mod tests {
 
     #[test]
     fn a_bad_count_keeps_the_last_good_ones() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("host.toml");
-        let env: Env = [
-            ("HGL_AI_HOST_FILE".into(), file.clone().into()),
-            ("XDG_STATE_HOME".into(), dir.path().into()),
-        ]
-        .into();
+        let HostFile { file, env, .. } = &HostFile::new();
         let now = |table: &str| {
-            std::fs::write(&file, format!("[roles]\n{table}\n")).unwrap();
-            Limits::read(&env).counts()
+            std::fs::write(file, format!("[roles]\n{table}\n")).unwrap();
+            Limits::read(env).counts()
         };
         let text = |least, most| format!("[roles] bundle_least is {least}, bundle_most is {most}");
         assert_eq!(now(""), text(4, 8));
@@ -954,7 +1049,7 @@ mod tests {
             ("comment_bytes = 1023", 2048),
         ] {
             now(set);
-            assert_eq!(Limits::read(&env).count(&COMMENT_BYTES), bytes, "{set}");
+            assert_eq!(Limits::read(env).count(&COMMENT_BYTES), bytes, "{set}");
         }
         for (count, default, good, bad) in [
             (&SINCE_BYTES, 32768, 2048, 1023),
@@ -973,10 +1068,10 @@ mod tests {
                 (format!("{name} = {bad}"), good),
             ] {
                 now(&set);
-                assert_eq!(Limits::read(&env).count(count), held, "{set}");
+                assert_eq!(Limits::read(env).count(count), held, "{set}");
             }
         }
         now("ask_words = 2001");
-        assert_eq!(Limits::read(&env).count(&ASK_WORDS), 80);
+        assert_eq!(Limits::read(env).count(&ASK_WORDS), 80);
     }
 }

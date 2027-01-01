@@ -13,7 +13,8 @@ seat-codex health --json
 
 In the host file, `[seat-codex]` accepts `program` (default `codex`),
 `logins` (default `.config/hgl-ai/seat-codex/logins` under the home directory), `host` (default
-host name), `max_line` (16 MiB), `usage_timeout` (`2m` for the version probe;
+host name), `max_line` (16 MiB), `max_prompt` (16 MiB), `max_prompt_chars` (1,048,576),
+`usage_timeout` (`2m` for the version probe;
 the read of the current limits has 30 s of it at most), `login_timeout` (`15m`, for device
 sign-in), `cleanup_timeout` (`5s`, for the CLI's killed process group to go), `drain_timeout`
 (`2s`, for output still open after the CLI's exit) and `keep_transcripts` (`14d`). A bad or
@@ -21,6 +22,12 @@ zero `usage_timeout`, `login_timeout`, `cleanup_timeout` or `drain_timeout` stop
 the last good value stays in force, kept in `.hgl-settings.json` in the logins root, and
 `health` warns. A command that updates that file reads the host file again under a lock, so an
 older value never replaces a newer one.
+
+Each invocation reads the host file for its effective settings. The bridge reads
+`doc.rules.v2` for its own decisions, but its adaptor calls supply no rules
+record. The `seat_codex` and `usage` entries in that document therefore have no
+effect on seat-codex. The login directories, program identity and account
+credentials are controlled by the local account and host configuration.
 
 Device sign-in uses a fresh private `CODEX_HOME` under the selected account.
 Only a successful challenge with a new valid file replaces the account's
@@ -54,9 +61,17 @@ Each run, fresh and resumed, passes `-c project_doc_max_bytes=0` (#5112) so the 
 not load `AGENTS.md` from the working directory on top of the project's layer that roles
 gives it. The stand-in refuses a run without it.
 
-A result is `refused`, with the provider's message in `error`, where the provider refused
+The prompt may have up to `max_prompt` UTF-8 bytes and `max_prompt_chars` Unicode
+scalar values. Each setting accepts 1 to 16,777,216. The character default is
+Codex's published limit. Exceeding either gives `cannot-start` with the size and
+limit in that unit. An early failure reports up to three recognized diagnostic
+lines from a CLI error block. Only the configured character limit can appear
+in a length diagnostic. Unknown text gives a generic failure.
+
+A result is `refused`, with the recognized reason in `error`, where the provider refused
 the content, also after work (#3278), or rejected the turn before any work. Another failure
-after work is a crash.
+after work is a crash. Quota messages give a fixed reason. Retry classification
+uses the masked stderr tail even after an answer.
 
 Each binding keeps its own dated rollouts, session tag and captures.
 

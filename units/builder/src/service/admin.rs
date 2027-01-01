@@ -15,6 +15,10 @@ pub trait Admin: Send + Sync + 'static {
         Ok(None)
     }
     fn remove_place(&self, key: &str, id: &str, life: Option<u64>) -> Result<Value>;
+    /// [`Self::remove_place`], if the place is still in `opening` when tree has its lock.
+    fn remove_opened(&self, key: &str, _id: &str, _opening: &str) -> Result<Value> {
+        bail!("no removal of {key} by its opening here")
+    }
     fn refresh(&self, repo: &str, unit: &str) -> Result<()>;
 }
 
@@ -39,6 +43,11 @@ impl Admin for Lane {
             // checkout may have appeared while the plan was being saved.
             ensure!(self.life(key)?.is_none(), "{key} now has a life, ask again");
         }
+        self.tree("remove", &args, None)
+    }
+    fn remove_opened(&self, key: &str, id: &str, opening: &str) -> Result<Value> {
+        self.settle_place(key)?;
+        let args = [key, "--salvage", "--id", id, "--opening", opening];
         self.tree("remove", &args, None)
     }
     fn refresh(&self, repo: &str, unit: &str) -> Result<()> {
@@ -127,6 +136,9 @@ impl Worker {
             let save = || save_outcome(h.as_ref(), &name, &outcome);
             if let Err(error) = worker.insist(h.as_ref(), &request.env.id, save).await {
                 tracing::error!(%name, %error, "could not save tree override result");
+            }
+            if action.way == "tree-remove" {
+                worker.left_changed();
             }
             outcome
         });
@@ -226,22 +238,34 @@ impl Worker {
                     }
                     plan["builds"] = json!(builds);
                     plan["target"] = self.salvage_target(h, repo, issue).await?;
-                    let admin = self.admin.clone();
-                    let place = key.to_owned();
-                    plan["life"] = self.on_checkout(move || admin.life(&place)).await?.into();
+                    // The last look before the removal. Tree judges under its own lock
+                    // whether the place is still the one that was seen here.
+                    if let Some(row) = self.check_left(h, key, id).await? {
+                        plan["life"] = row["life"].clone();
+                        plan["opening"] = row["opening"].clone();
+                    } else {
+                        let admin = self.admin.clone();
+                        let place = key.to_owned();
+                        plan["life"] = self.on_checkout(move || admin.life(&place)).await?.into();
+                    }
                 }
                 let revision = h
                     .doc_create(&name, plan.clone())
                     .await
                     .with_context(missing)?;
                 let life = plan["life"].as_u64();
+                let opening = plan["opening"].as_str().map(str::to_owned);
                 let admin = self.admin.clone();
                 let (place, request) = (key.to_owned(), id.to_owned());
                 // Even a cancelled waiter leaves both guards with the command.
                 let (answer, lock) = self
                     .on_checkout(move || {
                         let _fence = fence;
-                        Ok((admin.remove_place(&place, &request, life), lock))
+                        let answer = match opening {
+                            Some(opening) => admin.remove_opened(&place, &request, &opening),
+                            None => admin.remove_place(&place, &request, life),
+                        };
+                        Ok((answer, lock))
                     })
                     .await
                     .with_context(missing)?;

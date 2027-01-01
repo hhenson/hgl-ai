@@ -8,7 +8,7 @@ use hgl_ai_kit::{Check, Ctx, Hub, HubError, Running, Service, Unit, hub};
 use tokio::net::TcpListener;
 
 use crate::{
-    feed::{self, Feed},
+    feed::{self, Feed, Turns},
     settings::Live,
     signin::{Auth, keep},
     ways::Past,
@@ -57,6 +57,7 @@ pub async fn start(
         live,
         auth,
         past: Past::default(),
+        turns: Turns::default(),
     });
     Ok((running, Page { app }))
 }
@@ -76,6 +77,7 @@ impl Page {
         let follow = feed::run(feed.clone(), hub.clone(), live.clone());
         tokio::select! {
             done = axum::serve(listener, web::router(self.app.clone())) => done,
+            () = self.app.past.follow(&self.app) => Ok(()),
             () = follow => Ok(()),
             () = keep => Ok(()),
         }

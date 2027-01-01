@@ -37,6 +37,22 @@ host with many trees it takes minutes. `--no-size` leaves out the walk and both
 fields, for a caller that reads only keys, paths and users (hgl-ai#6569); the table
 then has `-` under `SIZE`.
 
+Tree reads its host file on each invocation and has no hub identity or rules
+reader. The host file controls the work root and authenticated clone destination.
+For hgl-ai#7630, entries in `doc.rules.v2` do not affect these settings:
+
+| Setting | Effective value |
+| --- | --- |
+| Stale age | Host file's `stale_after`, default 3 days |
+| Open directory depth during removal | 32 levels |
+| Git traversal depth for health | 32 levels |
+| Lock and workspace findings for health | 64 retained, 5 sampled |
+| Evidence file, place and names budgets | 10 MiB, 50 MiB and 4 MiB |
+| Reopen reason | 4,096 characters |
+| Restore tip batch | 1,024 tips |
+| Retirement copy details | 64 KiB |
+| Issue slug | 40 characters |
+
 Under the work root, `.tasks/<repo>-N` holds the primary tree and its
 `-test`, `-debug` and `-gate` siblings. A path of a build has no `#`: Java and the
 makefiles of GCC stop at one. A task that ever had a place as `<repo>#N` keeps
@@ -188,6 +204,11 @@ that of a main tree. Where no removal is on record, `--salvage` answers `no-plac
 plain remove says `gone` there too: at a task's end no place is what the caller wants.
 Either form still marks a task whose place was never made.
 
+Each remote Git command has a deadline of 600 seconds. Set
+`HGL_TREE_GIT_TIMEOUT_SECS` to a positive number of seconds to change it.
+On expiry tree kills the process group and reaps Git. A failed forge lookup
+at `free` warns and clears the proof before releasing the user.
+
 Files directly in the place, or directly in a task, test or debug tree beside
 `src`, are in no Git. A removal copies them to `salvage/files-<task>-*` unless
 the task's work landed, that is, `main` on the forge has both the commit that
@@ -200,6 +221,10 @@ is absent if there was no such file or the work landed. Where it takes more than
 1 MiB; the task's mark has the lists. Everything else outside
 Git is lost with the place: files that are `left`, `tmp`, `build`, other
 directories and the gate tree. The removal of a legacy tree copies none.
+
+Copies stay temporary until the place is renamed. Before deletion a retry
+checks each copy against the name and byte count in the journal. A missing
+or truncated copy stops deletion. Use `--salvage` to keep the retired place.
 
 The mark refuses `make` and `copy` for that task from then on. It keeps the
 life of the task that ended: `life` in the request, the place in EVT at which

@@ -1603,3 +1603,37 @@ async fn a_close_that_can_still_arrive_is_not_sent_again() {
         assert_eq!(rig.trouble(), QUIET, "{status}");
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_landing_with_a_verified_binding_ignores_an_unreadable_other_task() {
+    let rig = Rig::bound().await;
+    ready::load(&rig.ingress).await.unwrap();
+    let other = "doc.forge.binding.other";
+    rig.ingress.hub.doc_create(other, json!({})).await.unwrap();
+    let mut faults = FailReads::new(rig.ingress.hub.clone());
+    faults.invalid = Some(other);
+    let m = message(&rig.clock, event(None));
+    assert_eq!(
+        landings::handle(&rig.ingress, &faults, &m).await,
+        Handled::Done
+    );
+    rig.idle().await;
+    assert_eq!(rig.written(), [COMMENT, PULL, ISSUE]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_landing_waits_for_repair_of_its_indexed_binding() {
+    let rig = Rig::bound().await;
+    let hub = rig.ingress.hub.as_ref();
+    let key = format!("doc.forge.binding.{}", crate::fact::digest(&("demo", 12)));
+    let original = hub.doc_get(&key).await.unwrap().unwrap();
+    let damaged = hub
+        .doc_update(&key, json!({}), original.revision)
+        .await
+        .unwrap();
+    assert!(matches!(rig.hear(event(None)).await, Handled::Stuck(_)));
+    assert!(rig.written().is_empty());
+    hub.doc_update(&key, original.value, damaged).await.unwrap();
+    assert_eq!(rig.hear(event(None)).await, Handled::Done);
+    assert_eq!(rig.written(), [COMMENT, PULL, ISSUE]);
+}

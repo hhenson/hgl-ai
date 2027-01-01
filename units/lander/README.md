@@ -128,9 +128,11 @@ One loop for each repository of the landing settings, beside the kit's service:
      less the lander can be killed before it has released its leases.
    - It has to send the signal to the lander alone, with systemd by `KillMode=mixed`. By
      default the running `git push` gets it too and can be cut. The attempt is then settled
-     from Git, as after a restart, and the ask lands with a later one. `hgl-ai install pair`
-     sets `KillMode=mixed` for a unit with `hands_over = true`, which is not the lander's
-     default (#7337).
+     from Git, as after a restart, and the ask lands with a later one.
+
+   By default `hgl-ai install pair` sets `KillMode=mixed` and `TimeoutStopSec=3660` for
+   both lander slots. That covers the maximum `stop_for` of 3600 s and the extra 20 s.
+   The single service from before the pair uses systemd's defaults (#7337).
 
 `evt.lander.refused` ends an ask, once for each request. The refusal is saved
 before it is stated. After an interruption that same refusal is stated, even
@@ -239,6 +241,7 @@ of another way, line 8 names none. `drop` stands for
 | A message cannot be taken | the kit's health check `messages` | `skip`, then `unskip` |
 | A lease of a lander that was killed, or whose stop did not release it | none | it ends by itself. One that the running lander could not let go of is taken again at its next use |
 | [A red train](docs/trains-red.md#a-red-train) sent the change back, and it is asked for again at the same head | `evt.lander.refused`, with the step | a new Ready or push, or `merge` |
+| Two requested risk reads show the same missing history | line 9 of the member and its dependants | A complete read clears the hold. They stay queued while the rest get a new gate. |
 | A request of a shared train is itself at fault, or its evidence disagrees | line 5 of each member, and the health check `landing` | once its cause is gone, `drop` of a member: the rest gets a new gate |
 | [A red train](docs/trains-red.md#a-red-train) needs more than `figures.red_builds` | line 5 of each member, and the health check `landing` | `drop` of the member at fault, or a higher figure |
 | The builder did not take a gate request | the health check `landing` | it is sent again by itself, or `merge` |

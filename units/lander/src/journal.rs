@@ -25,7 +25,7 @@ use hgl_ai_kit::{
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 /// A green gate's clock belongs to the exact gate. Exclusions outlive
@@ -33,6 +33,9 @@ use std::sync::Arc;
 #[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ReviewWait {
     pub since: Option<Time>,
+    /// Requested reads agreed on a gap. Ordinary review success cannot clear it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub risk: BTreeMap<String, crate::risk::Persistent>,
     pub excluded: BTreeMap<String, BTreeSet<String>>,
     /// Roots held before testing. Older records contain only the exclusion
     /// map, so keep their original review requirement on replay.
@@ -810,6 +813,8 @@ struct Kept {
     ahead: crate::ahead::Book,
     queue: Queue,
     attempt: Option<Record>,
+    /// Conditional mirror deletions still owed, even after the next attempt.
+    unstage: VecDeque<(u64, String)>,
     drops: Vec<Dropped>,
     /// By the request of each override whose answer the kit has not recorded.
     ends: BTreeMap<String, Ended>,
@@ -847,6 +852,7 @@ impl Kept {
             ahead: Default::default(),
             queue: Queue::new(repo)?,
             attempt: None,
+            unstage: VecDeque::new(),
             drops: Vec::new(),
             ends: BTreeMap::new(),
             fences: Vec::new(),
@@ -979,6 +985,9 @@ impl Kept {
     fn value(&self) -> Result<Value> {
         let mut value = serde_json::to_value(&self.queue)?;
         value["attempt"] = json!(self.attempt);
+        if !self.unstage.is_empty() {
+            value["unstage"] = json!(self.unstage);
+        }
         if !self.drops.is_empty() {
             value["drops"] = json!(self.drops);
         }
@@ -1102,7 +1111,13 @@ impl std::error::Error for PushRefused {}
 
 impl Proving {
     pub async fn wait(&self, gate: &Gate<'_>) -> Result<Proof> {
-        gate.prove(self.hub.as_ref(), &self.ask, self.until).await
+        gate.prove(self.hub.as_ref(), &self.ask, self.until, false)
+            .await
+    }
+
+    pub(crate) async fn train(&self, gate: &Gate<'_>) -> Result<Proof> {
+        gate.prove(self.hub.as_ref(), &self.ask, self.until, true)
+            .await
     }
 }
 
@@ -1344,6 +1359,7 @@ impl Journal {
             ahead: part(value, "compile_ahead")?.unwrap_or_default(),
             queue,
             attempt,
+            unstage: part(value, "unstage")?.unwrap_or_default(),
             drops,
             ends: part(value, "ends")?.unwrap_or_default(),
             fences: part(value, "fences")?.unwrap_or_default(),
