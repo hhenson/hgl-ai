@@ -651,6 +651,7 @@ heartbeat no longer lists the tree. The v1 rows cannot hold a worker's parts, so
 `trees` here and in the task document leave it out. The v1
 `trees` field keeps main trees even when idle. Tasks and copies need
 a seat or builder. Missing task `review` flags default to `false`.
+The setting `host_version` has State write v2 instead: [the document of a host](docs/hosts.md).
 Legacy note fields require a string seat. Worker bindings remain structured.
 
 Run `sh ci/v3-gate.sh --hub state` on Linux. The default tests use a
