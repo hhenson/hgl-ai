@@ -81,6 +81,7 @@ impl Bridge {
             name: key.to_owned(),
             revision: Some(old.revision),
             value: Value::Null,
+            lease: None,
             writing: None,
         };
         // A retry with only events left can use this revision directly.
@@ -563,16 +564,21 @@ impl SeatRt {
             name,
             revision: old.map(|d| d.revision),
             value: Value::Null,
+            lease: None,
             writing: None,
         };
-        if !record.save_if_current(bus, claimed).await? || claimant != opts.host {
+        if claimant != opts.host {
+            record.save_if_current(bus, claimed).await?;
             return Ok(None);
         }
+        let Some(claimed_at) = record.claim(bus, claimed).await? else {
+            return Ok(None);
+        };
         let mut activity = Activity::load(
             opts.data_dir
                 .join("activity")
                 .join(format!("{}.json", cfg.name)),
-            now,
+            claimed_at,
         );
         if !completion::recover(bus, &mut record, Some(&cfg), &mut activity, prepared).await? {
             return Ok(None);
@@ -585,6 +591,9 @@ impl SeatRt {
                 opts.tuning.note_reader_idle(),
             )
             .await?;
+        let Some(confirmed) = record.revalidate(bus, claimed_at).await? else {
+            return Ok(None);
+        };
         let owed = held::Owed::open(&inbox, bus.hub.clock().now());
         let gather = gather::Gather::open(bus.hub.clock().now(), inbox.opened_through);
         let inbox = inbox.deliveries;
@@ -598,6 +607,7 @@ impl SeatRt {
             unread: BTreeMap::new(),
             ends: BTreeMap::new(),
             held: None,
+            keeper: None,
             renewed: false,
             inbox,
             replays: requests::Replays::new(),
@@ -610,17 +620,22 @@ impl SeatRt {
             done: None,
             retiring: false,
         };
+        seat.keep(bus, confirmed).await?;
         seat.open_topics(bus).await?;
         seat.resume_sends(bus).await?;
         Ok(Some(seat))
     }
 
+    pub(super) async fn renew(&mut self, bus: &Bus) -> Result<()> {
+        let mut doc = bus.record(&self.doc).await?;
+        let next = doc.value.clone();
+        doc.save(bus, next).await
+    }
+
     pub async fn refresh(&mut self, bus: &Bus) -> Result<()> {
         let held = self.held.is_some();
-        if !held {
-            let mut doc = bus.record(&self.doc).await?;
-            let next = doc.value.clone();
-            doc.save(bus, next).await?;
+        if !held && self.keeper.is_none() {
+            self.renew(bus).await?;
         }
         for d in self
             .pending
@@ -1046,6 +1061,7 @@ impl SeatRt {
         };
         job.with_account(account.as_deref());
         let thread = deputy::thread_of(msg).map(str::to_owned);
+        let wake = deputy::Wake::of(msg);
         let mut again = false;
         if deputy {
             deputy::complete(bus, &mut job, msg, &before).await?;
@@ -1129,6 +1145,7 @@ impl SeatRt {
         if doc.value != next {
             doc.save(bus, next).await?;
         }
+        doc.before_start(bus).await?;
         replies::matched(&mut job, &doc.value["turn"]);
         drop(doc);
         let (decision, rx) = mpsc::channel(4);
@@ -1141,6 +1158,7 @@ impl SeatRt {
             warning.clone(),
         );
         relay.thread = thread;
+        relay.wake = wake;
         // Its start is stated once its command runs: a turn that waits for that, and is given
         // back at a stop, says nothing.
         relay.starts = Some(bus.clone());
@@ -1306,6 +1324,7 @@ mod tests {
             name: name.clone(),
             revision: Some(revision),
             value,
+            lease: None,
             writing: None,
         };
         assert!(doc.release(&bus).await.unwrap());

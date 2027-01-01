@@ -922,7 +922,7 @@ impl Handling<'_> {
         if evidence != Evidence::Unknown {
             return Ok(evidence);
         }
-        let until = hub.clock().now() + chrono::Duration::seconds(self.bind_seconds.into());
+        let until = hub.clock().now() + chrono::Duration::seconds(self.bind_seconds().into());
         let answer = self.reading.ask(hub, bind.void(), until).await?;
         let evidence = reconcile((hub, &self.reading), &bind, "", &mut None).await?;
         if evidence == Evidence::Unknown && matches!(answer, Answer::NoAnswer { .. }) {
@@ -1013,7 +1013,23 @@ impl Handling<'_> {
                 at = 0;
             }
             let kinds = TASK_EVENTS.map(str::to_owned);
+            // Checkpoint only after every fact at a place has been handled.
+            // Passed places, gaps and unrelated messages count towards the range.
+            let range = self.tuning.get().history_reads as u64;
+            let mut saved = at;
+            let mut folded = false;
             while at < tail.seq {
+                if folded || at.saturating_sub(saved) >= range {
+                    let (mut j, rev) = load().await?;
+                    if j.row.closing.began() != started || j.row.closing.replay.is_none() {
+                        return Ok(());
+                    }
+                    j.row.closing.replay = Some(at);
+                    j.row.closing.replay_in = Some(today);
+                    j.save(hub, rev).await?;
+                    saved = at;
+                    folded = false;
+                }
                 let step = hub
                     .event_next(&kinds, &Place::new(EVENTS, at), &tail)
                     .await?;
@@ -1042,17 +1058,13 @@ impl Handling<'_> {
                     }
                     self.boxed_fold_one(hub, &m, found.fact, task.clone(), found.staged, true)
                         .await?;
-                    let (mut j, rev) = load().await?;
-                    // A later opening has read the rest again itself.
-                    if j.row.closing.began() != started {
-                        return Ok(());
-                    }
-                    j.row.closing.replay = Some(at);
-                    j.row.closing.replay_in = Some(today);
-                    j.save(hub, rev).await?;
+                    folded = true;
                 }
             }
             let (mut j, rev) = load().await?;
+            if j.row.closing.began() != started || j.row.closing.replay.is_none() {
+                return Ok(());
+            }
             j.row.closing.replay = None;
             j.row.closing.replay_in = None;
             j.row.closing.replayed = trigger;

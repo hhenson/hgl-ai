@@ -55,6 +55,7 @@ impl StepTimes {
             let scope = scope(run);
             for row in run["steps"].as_array().into_iter().flatten() {
                 if row["status"] == "pass"
+                    && row["carried_from"].is_null()
                     && row["flaky"] != true
                     && let Some(step) = row["name"].as_str()
                     && let Some(ms) = row["wall_ms"].as_u64()
@@ -78,7 +79,7 @@ impl StepTimes {
 
     /// Record a passing, non-flaky step from a single-execution run.
     pub fn record(&mut self, scope: &str, run: &str, step: &StepSummary) {
-        if step.status == StepStatus::Pass && !step.flaky {
+        if step.status == StepStatus::Pass && !step.flaky && step.carried_from.is_none() {
             self.add(scope, &step.name, run, step.wall_ms);
         }
     }
@@ -186,6 +187,9 @@ mod tests {
             base("20261226-100000-000010", 10, &|r| {
                 r["steps"][0].as_object_mut().unwrap().remove("wall_ms");
             }),
+            base("20261226-100001-000012", 0, &|r| {
+                r["steps"] = json!([{"name":"unmeasured","status":"pass","wall_ms":0,"carried_from":"first"}]);
+            }),
             // Named custom run on a gate build stays scoped to its build, even with purpose=gate.
             base("20261226-110000-000011", 10, &|r| {
                 r["kind"] = "custom".into();
@@ -234,8 +238,9 @@ mod tests {
         // A synthesized build-only packed test uses timings from the same build only, while a
         // recipe step on another gate build still sees the unit-wide timing.
         let build_only = BTreeSet::from(["probe".into()]);
+        let custom = runs.iter().find(|run| run["kind"] == "custom").unwrap();
         assert_eq!(
-            times.for_recipe(&runs[10], &recipe, &build_only, 1),
+            times.for_recipe(custom, &recipe, &build_only, 1),
             BTreeMap::from([
                 ("probe".into(), 10),
                 ("quick".into(), 60_000),

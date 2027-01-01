@@ -1160,3 +1160,55 @@ async fn a_move_that_got_no_answer_is_tried_again_at_its_time() {
     assert!(answering.findings().is_empty());
     assert_eq!(p.check_published(&unit), Vec::<String>::new());
 }
+
+#[tokio::test]
+async fn a_failed_assignment_note_on_the_timer_is_not_an_unanswered_bind() {
+    use hgl_ai_kit::Level;
+    let (p, unit, ctx) = unanswered().await;
+    let answering = p.answer_requests(&unit).await;
+    struct DeliveryFailure;
+    #[async_trait::async_trait]
+    impl Notes for DeliveryFailure {
+        async fn send(
+            &self,
+            _: &dyn Hub,
+            _: &hgl_ai_kit::Seat,
+            note: Draft,
+        ) -> anyhow::Result<u64> {
+            assert_eq!(note.kind, "note.assign");
+            let padding = "x".repeat(hgl_ai_coordinator::Tuning::default().step_reason_bytes);
+            anyhow::bail!("note delivery failed token=sekrit-0123456789\n{padding}")
+        }
+    }
+    let mut d = dispatch();
+    d.notes = Arc::new(DeliveryFailure);
+    p.clock.advance(RETRY);
+    let first = watched(&p, &ctx, 1).await.remove(0);
+    assert_eq!(d.handle(&ctx, &first).await, Handled::Done);
+    let (level, detail) = open_steps(&ctx).await;
+    let steps = ctx
+        .hub
+        .doc_get("doc.coordinator.steps")
+        .await
+        .unwrap()
+        .unwrap();
+    p.clock.advance(RETRY);
+    let second = watched(&p, &ctx, 2).await.remove(1);
+    assert_eq!(dispatch().handle(&ctx, &second).await, Handled::Done);
+    assert_eq!(assigned(&p), [2385, 66]);
+    assert_eq!(open_steps(&ctx).await.0, Level::Ok);
+    assert!(answering.findings().is_empty());
+    assert_eq!(level, Level::Warn);
+    assert_eq!(steps.value["asks"][0]["unanswered"], false, "{detail}");
+    let reason = steps.value["asks"][0]["reason"].as_str().unwrap();
+    assert!(reason.len() <= hgl_ai_coordinator::Tuning::default().step_reason_bytes);
+    assert!(!reason.contains("sekrit") && !reason.contains('\n'));
+    assert!(
+        detail.contains("hgl-ai#66") && detail.contains("note"),
+        "{detail}"
+    );
+    assert!(
+        !detail.contains("sekrit") && !detail.contains("no answer"),
+        "{detail}"
+    );
+}

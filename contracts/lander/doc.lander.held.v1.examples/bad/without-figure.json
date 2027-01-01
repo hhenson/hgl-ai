@@ -1,0 +1,12 @@
+{
+  "repo": "demo",
+  "members": [
+    34,
+    36,
+    41
+  ],
+  "since": "20270101T082300Z",
+  "spent": 20,
+  "next": 43,
+  "command": "hgl-ai rules set lander.figures.red_builds 63 --reason TEXT"
+}

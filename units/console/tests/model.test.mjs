@@ -411,6 +411,19 @@ test("first tests that failed are counted by repository, platform and time", () 
   assert.deepEqual(model.firstTests(null, NOW), []);
 });
 
+test("first test summaries use the configured window", () => {
+  const recent = { repo: "demo", platform: "linux-x86_64", at: "20261223T110000Z", failed: false };
+  const older = { ...recent, at: "20261213T120000Z", failed: true };
+  const boundary = { ...recent, at: "20261209T120000Z", failed: true };
+  const rows = [recent, older, boundary];
+  const [wide] = model.firstTests(rows, NOW, 14);
+  assert.deepEqual(wide.before, { failed: 1, ended: 1, share: "100%" });
+  assert.deepEqual(wide.platforms[0].before, wide.before);
+  const [narrow] = model.firstTests(rows, NOW, 1);
+  assert.equal(narrow.before.ended, 0);
+  assert.equal(narrow.day.ended, 1);
+});
+
 test("a service is shown as it was last stated, those that need a look first", () => {
   const unit = (more) => ({ state: "idle", installed: "a".repeat(40), reason: null, ...more });
   const daemon = (ready) => ({ status: { daemon: { running_version: "b".repeat(40), pid: 1, started_at: at, ready } } });
@@ -952,6 +965,19 @@ test("conflicting or unreferenced readings stay separate, past end times drop on
   assert.deepEqual([short["kimi-a"].main, short["kimi-a"].work.until], [null, null]);
 });
 
+test("a machine without history_every_s keeps its current figures and draws no history", () => {
+  const load = {
+    host: "a", at: "20261223T120000Z", every_s: 30, now: { cpu_pct: 37 },
+    history: [
+      { at: "20261223T100000Z", cpu_pct: 10 },
+      { at: "20261223T110000Z", cpu_pct: 80 },
+    ],
+  };
+  const [machine] = model.machines({ "doc.bridge.load.a": load }, NOW);
+  assert.equal(machine.cpu.share, 37);
+  assert.deepEqual(machine.past, []);
+});
+
 test("a machine has its last figures, and none once it is silent", () => {
   const load = (host, at, more) => [`doc.bridge.load.${host}`, { host, at, every_s: 30, ...more }];
   const GB = 1e9;
@@ -1403,6 +1429,7 @@ test("an active task matches its usual step duration by unit, falling back to th
       rows: [
         { state: "CODING", usual_s: 2400, count: 5, recent_s: [1800, 2100, 2400, 3000, 5400] },
         { state: "CODING", unit: "console", usual_s: 1800, count: 3, recent_s: [1200, 1800, 2400] },
+        { state: "CODING", unit: "state", usual_s: 1200, count: 2, recent_s: [900, 1500] },
         { state: "WAITING", for: "review", usual_s: 900, count: 2, recent_s: [600, 1200] },
         { state: "WAITING", for: "review", unit: "console", usual_s: 1200, count: 2, recent_s: [1000, 1400] },
         { state: "WAITING", for: "room", usual_s: 600, count: 1, recent_s: [600] },
@@ -1417,30 +1444,32 @@ test("an active task matches its usual step duration by unit, falling back to th
     ...usual,
     ...docs(
       // 35 min in CODING: late against console's 30 min, though within demo's 40 min.
-      task(1, { name: "CODING", since: "20261223T112500Z" }),
+      task(1, { name: "CODING", since: "20261223T112500Z" }, { labels: ["unit:console"] }),
       // Exactly 30 min in CODING: on time against console's 30 min (strictly longer is late).
-      task(2, { name: "CODING", since: "20261223T113000Z" }),
+      task(2, { name: "CODING", since: "20261223T113000Z" }, { labels: ["unit:console"] }),
       // Builder has no unit row: falls back to demo's 40 min -> 35 min is on time.
-      task(3, { name: "CODING", since: "20261223T112500Z" }),
-      // Multi-unit title has no single unit match: falls back to demo's 40 min -> 45 min is late.
-      task(4, { name: "CODING", since: "20261223T111500Z" }),
+      task(3, { name: "CODING", since: "20261223T112500Z" }, { labels: ["unit:builder", "theme:console"] }),
+      // Two matching units use the repository row. A title alone supplies no unit.
+      task(4, { name: "CODING", since: "20261223T111500Z" }, { labels: ["unit:console", "unit:state"] }),
+      task(13, { name: "CODING", since: "20261223T112500Z" }),
       // WAITING matches by (state, for, unit): console review usual is 20 min -> 15 min is on time.
-      task(5, { name: "WAITING", for: "review", since: "20261223T114500Z" }),
+      task(5, { name: "WAITING", for: "review", since: "20261223T114500Z" }, { labels: ["unit:console", "unit:state"] }),
       // WAITING fallback: builder review usual is 15 min -> 20 min is late.
-      task(6, { name: "WAITING", for: "review", since: "20261223T114000Z" }),
+      task(6, { name: "WAITING", for: "review", since: "20261223T114000Z" }, { labels: ["unit:builder", "theme:console"] }),
       // Even with an owner row, a reported block has no usual duration.
       task(7, { name: "WAITING", for: "owner", detail: "blocked", since: "20261223T112000Z" }),
       // Unit row with usual_s 0 is preserved (does not fall back); hour-old task is late, 0s is on time.
-      task(8, { name: "BUILDING", since: "20261223T110000Z" }),
-      task(11, { name: "BUILDING", since: "20261223T120000Z" }),
+      task(8, { name: "BUILDING", since: "20261223T110000Z" }, { labels: ["unit:console"] }),
+      task(11, { name: "BUILDING", since: "20261223T120000Z" }, { labels: ["unit:console"] }),
       // Non-active tasks (queue, landed) get no usual duration and are never late.
       task(9, { name: "WAITING", for: "room", since: "20261223T100000Z" }),
       task(12, { name: "WAITING", for: "hold", paused: true, since: "20261223T100000Z" }),
       task(10, { name: "DONE", since: "20261223T100000Z" }, { landed: { place: 10 } }),
     ),
-    "doc.state.thread.demo.1": { issue_text: { title: "v3 console: mark late tasks" } },
-    "doc.state.thread.demo.2": { issue_text: { title: "v3 console: show usual time" } },
-    "doc.state.thread.demo.3": { issue_text: { title: "v3 builder: keep logs" } },
+    "doc.state.thread.demo.1": { issue_text: { title: "Mark late tasks" } },
+    "doc.state.thread.demo.2": { issue_text: { title: "v3 state: show usual time" } },
+    "doc.state.thread.demo.3": { issue_text: { title: "v3 console: keep logs" } },
+    "doc.state.thread.demo.13": { issue_text: { title: "v3 console: show usual time" } },
     "doc.state.thread.demo.4": { issue_text: { title: "v3 kit, forge: share clock" } },
     "doc.state.thread.demo.5": { issue_text: { title: "v3 console: review wait" } },
     "doc.state.thread.demo.6": { issue_text: { title: "v3 builder: review wait" } },
@@ -1459,6 +1488,7 @@ test("an active task matches its usual step duration by unit, falling back to th
     "demo#7": ["", null, false],
     "demo#8": ["less than a minute", 0, true],
     "demo#11": ["less than a minute", 0, false],
+    "demo#13": ["40 min", 2_400_000, false],
   });
   assert.deepEqual(by(queue), { "demo#9": ["", null, false], "demo#12": ["", null, false] });
   assert.deepEqual(by(landed), { "demo#10": ["", null, false] });

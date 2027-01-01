@@ -166,6 +166,30 @@ impl Default for Tuning {
     }
 }
 
+macro_rules! tuning_fields {
+    ($($field:ident),+ $(,)?) => {
+        fn rows(&self) -> [(&'static str, u32); 30] {
+            [$((stringify!($field), self.$field)),+]
+        }
+
+        /// Apply the optional values returned by `value_for` and validate the result.
+        ///
+        /// The callback receives each numeric field name in display order. Return
+        /// `None` for a missing override or a field that must stay host-local.
+        pub fn with_overrides(
+            mut self,
+            mut value_for: impl FnMut(&'static str) -> Option<u32>,
+        ) -> Result<Self> {
+            $(
+                if let Some(value) = value_for(stringify!($field)) {
+                    self.$field = value;
+                }
+            )+
+            self.valid()
+        }
+    };
+}
+
 impl Tuning {
     /// The figures of `[bridge.tuning]`; `None`, where the host file has no such table,
     /// gives the defaults. An error names the key and never the file's value.
@@ -224,39 +248,37 @@ impl Tuning {
         Err(invalid(&wrong))
     }
 
-    fn rows(&self) -> [(&'static str, u32); 30] {
-        [
-            ("close_again_s", self.close_again_s),
-            ("debt_retry_s", self.debt_retry_s),
-            ("quiet_beats", self.quiet_beats),
-            ("note_reader_idle_s", self.note_reader_idle_s),
-            ("state_beats", self.state_beats),
-            ("seat_alive_s", self.seat_alive_s),
-            ("late_note_s", self.late_note_s),
-            ("hub_retry_s", self.hub_retry_s),
-            ("seat_lease_s", self.seat_lease_s),
-            ("usage_every_s", self.usage_every_s),
-            ("usage_min_s", self.usage_min_s),
-            ("usage_limit_s", self.usage_limit_s),
-            ("usage_age_s", self.usage_age_s),
-            ("return_after_s", self.return_after_s),
-            ("load_every_s", self.load_every_s),
-            ("load_history_every_s", self.load_history_every_s),
-            ("load_history_s", self.load_history_s),
-            ("load_history_rows", self.load_history_rows),
-            ("load_volumes", self.load_volumes),
-            ("load_silent_after", self.load_silent_after),
-            ("host_every_s", self.host_every_s),
-            ("hub_store_wait_s", self.hub_store_wait_s),
-            ("hub_store_answer_bytes", self.hub_store_answer_bytes),
-            ("volume_wait_s", self.volume_wait_s),
-            ("helper_report_s", self.helper_report_s),
-            ("repositories_every_s", self.repositories_every_s),
-            ("repositories_wait_s", self.repositories_wait_s),
-            ("tree_limit_s", self.tree_limit_s),
-            ("override_wait_s", self.override_wait_s),
-            ("wait_receipts", self.wait_receipts),
-        ]
+    tuning_fields! {
+        close_again_s,
+        debt_retry_s,
+        quiet_beats,
+        note_reader_idle_s,
+        state_beats,
+        seat_alive_s,
+        late_note_s,
+        hub_retry_s,
+        seat_lease_s,
+        usage_every_s,
+        usage_min_s,
+        usage_limit_s,
+        usage_age_s,
+        return_after_s,
+        load_every_s,
+        load_history_every_s,
+        load_history_s,
+        load_history_rows,
+        load_volumes,
+        load_silent_after,
+        host_every_s,
+        hub_store_wait_s,
+        hub_store_answer_bytes,
+        volume_wait_s,
+        helper_report_s,
+        repositories_every_s,
+        repositories_wait_s,
+        tree_limit_s,
+        override_wait_s,
+        wait_receipts,
     }
 
     pub fn override_wait(&self) -> TimeDelta {
@@ -349,7 +371,18 @@ mod tests {
             .filter(|key| !["other", NO_EFFECT].contains(key))
             .collect();
         assert_eq!(keys, Tuning::default().rows().map(|(key, _)| key));
-        let shown = Tuning::default().to_string();
+        let defaults = Tuning::default();
+        let mut visited = Vec::new();
+        let unchanged = defaults
+            .with_overrides(|key| {
+                visited.push(key);
+                None
+            })
+            .unwrap();
+        assert_eq!(visited, keys);
+        assert_eq!(unchanged, defaults);
+
+        let shown = defaults.to_string();
         for key in keys {
             assert!(shown.contains(&format!("{key} ")), "{key}: {shown}");
             let said = read(&format!("{key} = 0")).unwrap_err().to_string();
@@ -357,7 +390,32 @@ mod tests {
                 said,
                 format!("invalid settings: [bridge.tuning] {key} is 0")
             );
+            let overridden = defaults.with_overrides(|name| (name == key).then_some(0));
+            assert_eq!(overridden.unwrap_err().to_string(), said);
         }
+    }
+
+    #[test]
+    fn overrides_are_validated_together_on_top_of_host_values() {
+        let host = read("quiet_beats = 3\noverride_wait_s = 20").unwrap();
+        let overlaid = host
+            .with_overrides(|key| match key {
+                "load_every_s" | "load_history_every_s" => Some(900),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            overlaid,
+            Tuning {
+                load_every_s: 900,
+                load_history_every_s: 900,
+                ..host
+            }
+        );
+        let error = host
+            .with_overrides(|key| (key == "load_every_s").then_some(900))
+            .unwrap_err();
+        assert!(error.to_string().contains("load_every_s is over"));
     }
 
     #[test]

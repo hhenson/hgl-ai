@@ -121,7 +121,8 @@ answer is kept in `doc.coordinator.move.<id>`, so the same request moves the rol
 | `policy_id_bytes` | 80 | 16 to 16384 | An id quoted from review rows that are refused |
 | `policy_error_bytes` | 512 | 16 to 16384 | The decoder's error for review rows it cannot read |
 | `sendback_evidence_bytes` | 16384 | 64 to 65536 | One review's evidence, or its limitations, in a send-back's note, the author's text in a review's, and one receipt's findings in the review of a landed head |
-| `sendback_note_bytes` | 262144 | 4096 to 1000000 | The send-back evidence budget in encoded bytes. A designer’s edits can extend it within the note limit. What is cut stays named by its EVT place |
+| `contract_rounds` | 4 | 0 to 1024 | Author correction rounds per pull request for each of the designer’s read and the architect’s sign-off |
+| `sendback_note_bytes` | 262144 | 4096 to 1000000 | The send-back evidence budget in encoded bytes. Designer or architect feedback can extend it within the note limit. What is cut stays named by its EVT place |
 | `lander_text_bytes` | 1024 | 64 to 16384 | The text kept from a lander's answer, such as a failed gate's line, a line or a path of the forge's refusal of a Ready, and each text of a worker's report to the controller |
 | `land_ask_seconds` | 30 | 1 to 3600 | Seconds to wait for the lander's reply to one land request |
 | `land_valid_seconds` | 1209600 | 86401 to 31536000 | Seconds for which the lander can take one land request, from each time it is sent. Longer than the day for which the hub takes a repeat for sent already, so that a later try is a new message |
@@ -172,13 +173,30 @@ longer wait gains nothing. The setting ends only the command's own wait. With
 less than 60 the command can end with the outcome unknown and no request ID,
 while the coordinator can still take the request. Keep it above 60 there.
 
-The coordinator reads the file again for each message and health check, so
-a change needs no restart. A waiting review uses a new search limit at its
-next event. Any rules change routes every waiting review. A bad value keeps
-the last good one of its key. A file that cannot be read whole keeps them
-all. After a restart a bad value has no last good one, so its default
-applies. The health check `tuning` shows the values in force and warns of
-each bad one.
+The running coordinator reads the `coordinator` section of
+`doc.rules.rules` before dispatch and on background refreshes. Rules override
+individual tuning fields, `bind_seconds`, and each repository's
+`follow.enabled` and `follow.interval_seconds`. Removing a field restores
+the host value or the existing default. The host must supply a positive
+`bind_seconds` at startup. Follow defaults to disabled with a 600-second
+interval for repositories without local settings. Standalone command waits
+use the command's host settings. Not-run retries still use `stall_limits`
+and their local fallback.
+
+The service health checks `tuning` and `operating-rules` show effective
+values. An invalid rules section or failed read keeps the last usable
+override and warns in `operating-rules`. An invalid host tuning value keeps
+the last good host value for that key. A waiting review uses the new search
+limit at its next event. A rules change routes waiting reviews. While a
+rules read is in flight, concurrent work can use the last usable overlay.
+Seat repeats use the overlay already in memory. Handling a rules-change
+event refreshes that overlay before subsequent repeat filtering, so an
+identical statement can be skipped between publication and event handling.
+
+Review stages and independence requirements come from review policy. Search
+exhaustion leaves the review unproved. Reply and evidence limits bound the
+text. Live settings grant no hub or repository access. The bridge still
+checks follow offers against installed permissions and the current revision.
 
 Text already kept or published stays as it was cut. A new bound neither
 turns an exact copy into a conflict nor repeats an order. The lander has

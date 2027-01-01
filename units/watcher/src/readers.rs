@@ -199,26 +199,27 @@ mod tests {
                 .await
                 .unwrap();
         }
-        bus.connect("rules")
-            .doc_create(
-                "doc.rules.rules",
-                json!({"stall_limits": {"reader_stopped": "3m"}}),
-            )
+        let rules = bus.connect("rules");
+        let mut body = json!({
+            "stall_limits": {"reader_stopped": "3m"},
+            "watcher": {"placements": {
+                "host-a": {"builder": "builder.host-a"},
+                "host-b": {"builder": "builder.host-b"}
+            }}
+        });
+        let revision = rules
+            .doc_create(crate::rules::RULES_KEY, body.clone())
             .await
             .unwrap();
-        let placements = ["host-a", "host-b"]
-            .into_iter()
-            .map(|host| {
-                (
-                    host.to_owned(),
-                    BTreeMap::from([("builder".into(), format!("builder.{host}"))]),
-                )
-            })
-            .collect();
-        let mut running = service::start_with_placements(watcher.clone(), placements)
-            .await
-            .unwrap();
-        for n in 1..=4 {
+        let mut running = service::start(watcher.clone()).await.unwrap();
+        for n in 1..=5 {
+            if n == 5 {
+                body.as_object_mut().unwrap().remove("watcher");
+                rules
+                    .doc_update(crate::rules::RULES_KEY, body.clone(), revision)
+                    .await
+                    .unwrap();
+            }
             match n {
                 2 => clock.advance(TimeDelta::seconds(179)),
                 3 | 4 => clock.advance(TimeDelta::seconds(1)),
@@ -292,8 +293,8 @@ mod tests {
                 );
             }
             let (saved, _) = ledger::load(watcher.as_ref()).await.unwrap();
-            assert_eq!(saved.readers.len(), 2);
-            assert_eq!(saved.active.len(), if n < 3 { 0 } else { 2 });
+            assert_eq!(saved.readers.len(), if n == 5 { 0 } else { 2 });
+            assert_eq!(saved.active.len(), if (3..=4).contains(&n) { 2 } else { 0 });
         }
         running.stop().await.unwrap();
     }

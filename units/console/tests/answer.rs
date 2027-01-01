@@ -90,6 +90,7 @@ struct Desk {
     dir: tempfile::TempDir,
     live: Arc<Live>,
     router: Router,
+    feed: Arc<Feed>,
     hub: MemoryHub,
     owner: MemoryClient,
     asked: Deliveries,
@@ -144,9 +145,10 @@ impl Desk {
                 key: Some(auth.page_key(&session).unwrap()),
             }
         });
+        let feed = Arc::new(Feed::default());
         let router = web::router(Arc::new(App {
             address: ADDRESS.parse().unwrap(),
-            feed: Arc::new(Feed::default()),
+            feed: feed.clone(),
             hub: Arc::new(hub.connect("console")) as Arc<dyn Hub>,
             live: live.clone(),
             auth,
@@ -158,6 +160,7 @@ impl Desk {
             asked: owner.requests("owner").await.unwrap(),
             dir,
             live,
+            feed,
             router,
             hub,
             owner,
@@ -410,6 +413,67 @@ async fn the_page_is_told_when_an_answer_is_not_recorded() {
     assert_ne!(first.env.id, second.env.id);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_thread_gives_the_words_on_demand_without_login_fields() {
+    let desk = Desk::new().await;
+    let mut question: Value = serde_json::from_str(
+        &inputs::CONTRACTS["owner/doc.owner.thread.v1.examples/ok/question-answer-dropped.json"],
+    )
+    .unwrap();
+    let id = question["id"].as_str().unwrap().to_owned();
+    let name = format!("doc.owner.thread.{id}");
+    question["messages"][0]["body"] = json!("hello");
+    desk.owner.doc_create(&name, question).await.unwrap();
+    let source = feed::sources()
+        .find(|s| s.of == "doc.owner.thread.")
+        .unwrap();
+    let console = desk.hub.connect("console");
+    let mut changed = desk.feed.changes();
+    tokio::select! {
+        () = desk.feed.follow(&console, &desk.live, &source) => panic!("watch ended"),
+        result = changed.changed() => result.unwrap(),
+    }
+    // A reconnect from an old tab and a page that opted into summaries.
+    for path in ["/api/live", "/api/live/v2"] {
+        let request = Request::get(path)
+            .header("host", ADDRESS)
+            .body(Body::empty())
+            .unwrap();
+        let response = desk.router.clone().oneshot(request).await.unwrap();
+        let bytes = response
+            .into_body()
+            .into_data_stream()
+            .next()
+            .await
+            .unwrap()
+            .unwrap();
+        let data = std::str::from_utf8(&bytes)
+            .unwrap()
+            .trim()
+            .strip_prefix("data:")
+            .unwrap();
+        let update: Value = serde_json::from_str(data).unwrap();
+        let message = &update["docs"][&name]["messages"][0];
+        assert_eq!(message["sender"], "owner");
+        assert!(message.get("user").is_none());
+        if path == "/api/live" {
+            assert_eq!(message["body"], "hello");
+        } else {
+            assert!(message.get("body").is_none());
+        }
+    }
+    let request = Request::get(format!("/api/threads/{id}"))
+        .header("host", ADDRESS)
+        .body(Body::empty())
+        .unwrap();
+    let (status, body) = desk.told_whole(request).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["messages"][0]["body"], "hello");
+    for item in [&body["answer"], &body["messages"][0]] {
+        assert!(item.get("user").is_none() && item.get("handle").is_none());
+    }
+}
+
 const LINE_PATH: &str = "/api/ways/short";
 
 fn way(text: &str) -> Value {
@@ -562,8 +626,25 @@ async fn the_page_has_the_earlier_versions_of_each_line_with_their_time() {
     });
     assert_eq!(desk.past().await, all);
     // What comes later is added to what was read.
+    let mut changes = desk.feed.changes();
+    let listing = desk.hub.gate("keys:doc.rules.archive.");
     archive(13, json!({ "short": b })).await;
     all["other"] = json!([version(10, &other), version(13, &Value::Null)]);
+    tokio::select! {
+        got = desk.past() => assert_eq!(got, all),
+        () = listing.reached() => panic!("listed the archive again"),
+    }
+    assert!(changes.has_changed().unwrap());
+    changes.borrow_and_update();
+    assert_eq!(desk.past().await, all);
+    assert!(!changes.has_changed().unwrap());
+
+    // A new bucket can have the same revision names, even the same highest one.
+    let name = "doc.rules.archive.r9";
+    let old = rules.doc_get(name).await.unwrap().unwrap();
+    rules.doc_delete(name, old.revision).await.unwrap();
+    archive(9, json!({ "short": other })).await;
+    all["short"] = json!([version(9, &other), version(10, &a), version(12, &b)]);
     assert_eq!(desk.past().await, all);
 }
 

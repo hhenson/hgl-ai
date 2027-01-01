@@ -74,7 +74,7 @@ impl Deliver for Taken {
 }
 
 /// Every good example is taken and every bad one refused. Each kind is urgent here, and
-/// a release needs no row, so each good example leaves an item, checked against its contract.
+/// a release and a standing role need no row, so each good example leaves an item, checked against its contract.
 /// Only a message for its thread alone leaves none.
 #[tokio::test]
 async fn the_service() {
@@ -100,7 +100,7 @@ async fn the_service() {
     let wake = |k: &&str| json!({ "event": k, "stage": "beside", "per_day": 1000 });
     let rows: Vec<_> = kinds
         .iter()
-        .chain(&["evt.release.published"])
+        .chain(&["evt.release.published", "evt.coordinator.place"])
         .map(wake)
         .collect();
     rules["wakes"] = json!({ "rows": rows, "gather_minutes": 0 });
@@ -223,7 +223,12 @@ fn the_urgent_rows_of_the_rules_examples() {
 
 #[test]
 fn the_state_examples_are_accepted_and_bad_ones_refused() {
-    for id in ["doc.state.task.v1", "doc.state.host.v1", "doc.state.day.v1"] {
+    for id in [
+        "doc.state.task.v1",
+        "doc.state.host.v1",
+        "doc.state.host.v2",
+        "doc.state.day.v1",
+    ] {
         let prefix = format!("state/{id}.examples/");
         let (mut ok, mut bad) = (0, 0);
         for (name, text) in CONTRACTS.iter() {

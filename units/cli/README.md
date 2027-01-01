@@ -14,6 +14,14 @@ unit `cli`, with `running_commit` in a stamped build. Its check `groups` is ok
 without a command tree, since deploy starts the program where none is beside
 it. It warns of a contested group and fails on a manifest that stops dispatch.
 
+Run `hgl-ai health` with `HGL_AI_HOST_FILE` pointing to the operator settings
+to include retained EVT counts by kind for the current UTC minute and the nine
+preceding minutes. JSON carries the buckets in `events_per_minute`. The scan
+starts at the newest sequence and visits older ranges, with a limit of 4,096
+read steps and a five-second hub deadline. Gaps, unreadable records and scan limits
+warn that counts are incomplete. A hub read failure warns and leaves the
+local health result usable.
+
 ## Source
 
 Copied from v2 at `f1bda8ff330f6c1a0c6f23c702de3f5c74a38267` for #2396.

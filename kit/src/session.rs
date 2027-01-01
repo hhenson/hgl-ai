@@ -86,11 +86,19 @@ impl Process {
         self.handle.signal(sig)
     }
 
-    /// Read by numeric PID and discard the result if the handle no longer owns it.
+    /// Read by numeric PID and verify that it still belongs to this process
+    /// before returning the value. Use a read-only callback that does not
+    /// publish observations before this check. Callback errors pass through.
     pub fn read_checked<T>(&self, read: impl FnOnce(u32) -> io::Result<T>) -> io::Result<T> {
         let value = read(self.pid)?;
         self.handle.still(self.pid)?;
         Ok(value)
+    }
+
+    /// Return the Darwin unique process ID captured at open after verifying the handle.
+    #[cfg(target_os = "macos")]
+    pub fn start_token(&self) -> io::Result<u64> {
+        self.handle.start_token()
     }
 
     /// Check the identity after looking up the session by numeric PID.
@@ -99,41 +107,44 @@ impl Process {
     }
 }
 
-#[cfg(all(test, feature = "integration"))]
-#[test]
-fn reused_pid_rejects_reads_and_signals_from_the_old_handle() {
-    use std::process::{Command, Stdio};
-
-    let mut child = Command::new("sh")
-        .args(["-c", "read -r line"])
-        .stdin(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let stale = Process::open(child.id());
-    child.wait().unwrap();
-    let mut stale = stale.unwrap();
-
-    // Model reuse by pairing a reaped child's handle with a live PID.
-    let replacement = Process::open(std::process::id()).unwrap();
-    stale.pid = replacement.pid();
-    replacement.signal(0).unwrap();
-    let sid = replacement.session().unwrap();
-    let result = stale.read_checked(|pid| {
-        let sampled = session_id(pid).unwrap();
-        assert_eq!(sampled, sid);
-        Ok(sampled)
-    });
-    assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::ESRCH));
-    assert_eq!(
-        stale.signal(0).unwrap_err().raw_os_error(),
-        Some(libc::ESRCH)
-    );
-}
-
 fn session_id(pid: u32) -> io::Result<u32> {
     // SAFETY: getsid reads no memory.
     let sid = unsafe { libc::getsid(pid as libc::pid_t) };
     u32::try_from(sid).map_err(|_| io::Error::last_os_error())
+}
+
+#[cfg(all(test, feature = "integration", target_os = "linux"))]
+mod process_integration {
+    use super::*;
+    use std::process::{Command, Stdio};
+
+    #[test]
+    fn checked_read_rejects_a_live_pid_paired_with_a_reaped_handle() {
+        let mut child = Command::new("sh")
+            .args(["-c", "read -r line"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let bound = Process::open(child.id());
+        drop(child.stdin.take());
+        child.wait().unwrap();
+
+        // Model PID reuse without waiting for the allocator to wrap.
+        let mut bound = bound.unwrap();
+        bound.pid = std::process::id();
+        let mut observed_sid = None;
+        let read = bound.read_checked(|pid| {
+            let sid = session_id(pid)?;
+            observed_sid = Some(sid);
+            Ok(sid)
+        });
+        assert_eq!(observed_sid, Some(session_id(bound.pid).unwrap()));
+        assert_eq!(read.unwrap_err().raw_os_error(), Some(libc::ESRCH));
+        assert_eq!(
+            bound.signal(0).unwrap_err().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+    }
 }
 
 /// Pin a private session before waiting for the command. Keep the leader
@@ -168,41 +179,66 @@ impl Session {
         let Some(leader) = self.leader.take() else {
             return Ok(());
         };
-        let start = Instant::now();
-        let mut known = HashSet::new();
-        let mut sent = HashMap::new();
-        drain(
-            grace,
-            self.wait,
-            |sig| {
-                if sig != Some(libc::SIGTERM) {
-                    sent.clear();
-                }
-                let mut delivered = Vec::new();
-                let result = census(
-                    leader.pid,
-                    &mut known,
-                    imp::lists(),
-                    |entry, verifying| member(entry, leader.pid, &mut sent, verifying),
-                    || leader.handle.held(leader.pid),
-                    |p| {
-                        if let Some(s) = sig {
-                            p.signal(s)?;
-                            if s == libc::SIGTERM {
-                                delivered.push((p.pid, p));
-                            }
-                        }
-                        Ok(())
-                    },
-                );
-                sent.retain(|pid, _| known.contains(pid));
-                sent.extend(delivered);
-                result
-            },
-            || start.elapsed(),
-            std::thread::sleep,
-        )
+        cleanup_session(leader.pid, grace, self.wait, || {
+            leader.handle.held(leader.pid)
+        })
     }
+
+    /// Drain a private Darwin session whose leader exited before it could
+    /// be pinned. The caller must own the child, know it called setsid and
+    /// keep it unreaped throughout this blocking call, including on retries.
+    /// A zombie no longer reliably answers getsid. Its reserved PID keeps
+    /// another session from taking that SID. The caller reaps after success.
+    #[cfg(target_os = "macos")]
+    pub fn cleanup_unreaped(pid: u32, grace: Duration, wait: Duration) -> io::Result<()> {
+        if pid <= 1 || i32::try_from(pid).is_err() || session_id(0)? == pid {
+            return Err(io::Error::other("expected a separate session leader"));
+        }
+        let held = darwin::reserve(|| imp::child_birth(pid))?;
+        cleanup_session(pid, grace, wait, held)
+    }
+}
+
+fn cleanup_session(
+    sid: u32,
+    grace: Duration,
+    wait: Duration,
+    held: impl Fn() -> io::Result<()>,
+) -> io::Result<()> {
+    let start = Instant::now();
+    let mut known = HashSet::new();
+    let mut sent = HashMap::new();
+    drain(
+        grace,
+        wait,
+        |sig| {
+            if sig != Some(libc::SIGTERM) {
+                sent.clear();
+            }
+            let mut delivered = Vec::new();
+            let result = census(
+                sid,
+                &mut known,
+                imp::lists(),
+                |entry, verifying| member(entry, sid, &mut sent, verifying),
+                &held,
+                |p| {
+                    if let Some(s) = sig {
+                        p.signal(s)?;
+                        if s == libc::SIGTERM {
+                            delivered.push((p.pid, p));
+                        }
+                    }
+                    Ok(())
+                },
+            );
+            sent.retain(|pid, _| known.contains(pid));
+            sent.extend(delivered);
+            result
+        },
+        || start.elapsed(),
+        std::thread::sleep,
+    )
 }
 
 impl Drop for Session {

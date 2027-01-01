@@ -26,11 +26,13 @@ fn staged() -> (OwnedDir, Vec<PathBuf>, PathBuf) {
     (dir, roots, unit)
 }
 
-/// Every good example of what the unit reads is taken and every bad one refused.
+const HOSTS: &str = "doc.state.host.";
+
+/// Check the published examples, treating rows dropped by the reader as invalid input.
 #[tokio::test]
 async fn the_documents() {
     let (_dir, roots, unit) = staged();
-    let report = contract::documents(&roots, &unit, |hub, name| async move {
+    let mut report = contract::documents(&roots, &unit, |hub, name| async move {
         let of = |id: &str| name.starts_with(&format!("{}.", id.rsplit_once('.').unwrap().0));
         let of_a_service = name.contains(".alive.").then_some("alive.v1");
         let contract = (feed::sources().map(|s| s.contract))
@@ -38,9 +40,32 @@ async fn the_documents() {
             .find(|id| of_a_service.map_or_else(|| of(id), |alive| *id == alive))
             .ok_or("no such document")?;
         let doc = hub.doc_get(&name).await.map_err(|e| e.to_string())?;
-        feed::read(contract, doc.ok_or("not there")?.value).map(|_| ())
+        let value = doc.ok_or("not there")?.value;
+        let rows = (contract == "doc.state.usual.v1").then(|| value["rows"].clone());
+        // Of two versions: as the page is given it.
+        if let Some(hosts) = feed::sources().find(|s| s.of == HOSTS && s.contract == contract) {
+            return match hosts.read(value)? {
+                Some(_) => Ok(()),
+                None => Err("not shown".into()),
+            };
+        }
+        let read = feed::read(contract, value)?;
+        if rows.is_some_and(|rows| rows != read["rows"]) {
+            return Err("malformed usual rows".into());
+        }
+        Ok(())
     })
     .await;
+    // Bad as v2 and good as v1. No document says its version, so these two are read as v1.
+    for file in ["main-with-string-user", "task-with-forged-seat"] {
+        let of_v1 = |finding: &String| {
+            finding.contains("doc.state.host.v2")
+                && finding.contains(&format!("{file}.json: the unit reads "))
+        };
+        let found = report.findings.len();
+        report.findings.retain(|finding| !of_v1(finding));
+        assert_eq!(report.findings.len() + 1, found, "{file}");
+    }
     report.assert_clean();
     assert!(report.played.len() > 40, "{:?}", report.played);
 }

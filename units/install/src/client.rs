@@ -240,7 +240,91 @@ impl Default for Limits {
         LIMITS
     }
 }
+async fn client_rules(
+    hub: &dyn hgl_ai_kit::Hub,
+    host: &str,
+) -> Result<serde_json::Map<String, serde_json::Value>> {
+    let Some(doc) = hub.doc_get("doc.rules.rules").await? else {
+        return Ok(Default::default());
+    };
+    let mut row = doc.value;
+    for key in ["install", "client", host] {
+        let Some(value) = row
+            .as_object_mut()
+            .context("expected a rules object")?
+            .remove(key)
+        else {
+            return Ok(Default::default());
+        };
+        row = value;
+    }
+    match row {
+        serde_json::Value::Object(row) => Ok(row),
+        _ => anyhow::bail!("expected an install.client host object"),
+    }
+}
+
+fn rule_figure(
+    row: &serde_json::Map<String, serde_json::Value>,
+    host: &str,
+    key: &str,
+    fallback: u32,
+) -> Result<u32> {
+    match row.get(key) {
+        Some(value) => serde_json::from_value(value.clone())
+            .with_context(|| format!("invalid install.client.{host}.{key}")),
+        None => Ok(fallback),
+    }
+}
+
 impl Limits {
+    pub async fn connected_start_health(
+        self,
+        hub: &dyn hgl_ai_kit::Hub,
+        host: &str,
+    ) -> Result<u32> {
+        let row = client_rules(hub, host).await?;
+        let seconds = rule_figure(
+            &row,
+            host,
+            "start_health_seconds",
+            self.start_health_seconds,
+        )?;
+        ensure!(
+            START_HEALTH_SECONDS.contains(&seconds),
+            "install.client.{host}.start_health_seconds must be 1 to 3600"
+        );
+        Ok(seconds)
+    }
+
+    pub async fn connected_health(self, hub: &dyn hgl_ai_kit::Hub, host: &str) -> Result<u32> {
+        let row = client_rules(hub, host).await?;
+        let seconds = rule_figure(&row, host, "health_seconds", self.health_seconds)?;
+        ensure!(
+            seconds > 0,
+            "install.client.{host}.health_seconds must be at least 1"
+        );
+        Ok(seconds)
+    }
+
+    /// Effective figures for doctor, with the host file as the fallback.
+    pub async fn connected(self, hub: &dyn hgl_ai_kit::Hub, host: &str) -> Result<Self> {
+        let row = client_rules(hub, host).await?;
+        let figure = |key, fallback| rule_figure(&row, host, key, fallback);
+        let limits = Self {
+            adaptor_seconds: figure("adaptor_seconds", self.adaptor_seconds)?,
+            command_seconds: figure("command_seconds", self.command_seconds)?,
+            health_seconds: figure("health_seconds", self.health_seconds)?,
+            start_health_seconds: figure("start_health_seconds", self.start_health_seconds)?,
+            usage_age_seconds: figure("usage_age_seconds", self.usage_age_seconds)?,
+            store_warn_percent: figure("store_warn_percent", self.store_warn_percent)?,
+            store_fail_percent: figure("store_fail_percent", self.store_fail_percent)?,
+            ..self
+        };
+        limits.validate()?;
+        Ok(limits)
+    }
+
     fn is_default(&self) -> bool {
         *self == Self::default()
     }
@@ -616,28 +700,70 @@ pub fn own_manifest(name: &str, text: &str) -> Result<()> {
     Ok(())
 }
 
-/// Its CLI keeps one login for each user, so its host settings name the account.
+/// Its manifests from before they declared settings say nothing of its account.
 const AGY: &str = "seat-agy";
 
-/// The one account of this user that a stage selects for AGY, before its sign-in. It
-/// registers nothing. What an earlier stage selected stays.
-fn native_account(given: &toml::Table, now: Option<&toml::Value>) -> Result<Option<String>> {
-    let Some(value) = given.get("account") else {
-        ensure!(given.is_empty(), "{AGY} takes the setting account alone");
-        return Ok(None);
-    };
-    ensure!(given.len() == 1, "{AGY} takes the setting account alone");
-    let account = value
-        .as_str()
-        .filter(|name| hgl_ai_kit::adaptor::binding::account_ok(name))
-        .with_context(|| format!("{AGY}: account is no name of an account"))?;
-    let old = now.and_then(|t| t.get("account")).and_then(|v| v.as_str());
-    ensure!(
-        old.is_none_or(|old| old == account),
-        "{AGY} has the account {}, and this user can have no second one",
-        old.unwrap_or_default()
-    );
-    Ok(Some(account.into()))
+/// Whether a unit is the adaptor of a runtime, `seat-<runtime>`. It has no identity on the
+/// hub, so no layout names it: a new one needs no change here.
+fn is_seat(name: &str) -> bool {
+    name.strip_prefix("seat-")
+        .is_some_and(hgl_ai_kit::adaptor::binding::account_ok)
+}
+
+/// The settings of its own table of the host file that the manifest of a seat declares:
+/// `settings = ["account", "usage"]`.
+fn declared(name: &str, manifest: &str) -> Result<Vec<String>> {
+    #[derive(Deserialize)]
+    struct Declared {
+        settings: Option<Vec<String>>,
+    }
+    let given: Declared =
+        toml::from_str(manifest).map_err(|_| anyhow::anyhow!("invalid settings in manifest"))?;
+    Ok(given.settings.unwrap_or_else(|| {
+        let before = (name == AGY).then(|| "account".to_owned());
+        before.into_iter().collect()
+    }))
+}
+
+/// What a stage puts into the table of a seat: each setting that its manifest declares. An
+/// `account` is the one of this user that the seat serves, for a CLI that keeps one login
+/// for each user. It is selected before its sign-in, registers nothing and stays.
+fn seat_settings(
+    name: &str,
+    manifest: &str,
+    given: &toml::Table,
+    now: Option<&toml::Value>,
+) -> Result<toml::Table> {
+    if given.is_empty() {
+        return Ok(toml::Table::new());
+    }
+    let declared = declared(name, manifest)?;
+    ensure!(!declared.is_empty(), "unexpected program settings");
+    for key in given.keys() {
+        ensure!(
+            declared.contains(key),
+            "{name} declares no setting {key:?}. Its manifest has: {}",
+            declared.join(", ")
+        );
+        // Also where a manifest declares them: a stage writes both itself.
+        ensure!(
+            !matches!(key.as_str(), "logins" | "host"),
+            "{name}: stage sets {key} itself"
+        );
+    }
+    if let Some(value) = given.get("account") {
+        let account = value
+            .as_str()
+            .filter(|name| hgl_ai_kit::adaptor::binding::account_ok(name))
+            .with_context(|| format!("{name}: account is no name of an account"))?;
+        let old = now.and_then(|t| t.get("account")).and_then(|v| v.as_str());
+        ensure!(
+            old.is_none_or(|old| old == account),
+            "{name} has the account {}, and this user can have no second one",
+            old.unwrap_or_default()
+        );
+    }
+    Ok(given.clone())
 }
 
 fn local_service<'a>(unit: &'a str, role: &'a str) -> &'a str {
@@ -830,9 +956,13 @@ impl Host {
 
     /// Runs the commands of this host, each within the limit in force.
     pub fn system(&self) -> Within<'_> {
+        self.system_with(self.limits())
+    }
+
+    pub fn system_with(&self, limits: Limits) -> Within<'_> {
         Within {
             system: RealSystem,
-            limit: Duration::from_secs(self.limits().command_seconds.into()),
+            limit: Duration::from_secs(limits.command_seconds.into()),
             setting: "limits.command_seconds",
             expired: Some(&self.expired),
         }
@@ -973,8 +1103,9 @@ impl Host {
             self.managed.write(&journal, &intent, before.as_deref())?;
             self.managed
                 .write(&self.file, &text, self.previous.as_deref())?;
-            self.managed.write(&journal, &next, Some(&intent))?;
+            // Before the journal, as the caller can save again after an error.
             self.previous = Some(text);
+            self.managed.write(&journal, &next, Some(&intent))?;
         } else if before.as_ref().is_some_and(|v| v.contains('\n')) {
             self.managed
                 .write(&journal, &host_digest(Some(&text)), before.as_deref())?;
@@ -1412,19 +1543,14 @@ impl Host {
             );
             let account = layout.units.iter().find(|u| u.unit == name);
             ensure!(
-                account.is_some()
-                    || name == "install"
-                    || matches!(
-                        name,
-                        "seat-claude" | "seat-agy" | "seat-codex" | "seat-kimi"
-                    ),
+                account.is_some() || name == "install" || is_seat(name),
                 "unknown unit"
             );
             ensure!(
                 !unit.job.is_empty() && unit.platforms.iter().any(|p| p == platform()),
                 "unsupported program"
             );
-            if self.role == Role::Hub {
+            if matches!(self.role, Role::Hub | Role::Seat) {
                 program::keeps_place(self, &settings, name, &input.sha256)?;
             }
             if input.seat_command(self.role, role, name)? {
@@ -1552,16 +1678,8 @@ impl Host {
                     bridge.insert("hub".into(), hub.into());
                 }
             }
-            let account = if name == AGY {
-                native_account(&input.settings, self.tables.get(name))?
-            } else {
-                ensure!(
-                    service && name != "bridge" || input.settings.is_empty(),
-                    "unexpected program settings"
-                );
-                None
-            };
-            if name.starts_with("seat-") {
+            if is_seat(name) {
+                let own = seat_settings(name, &manifest, &input.settings, self.tables.get(name))?;
                 bundle.program(self.commands().join("bin").join(name), input)?;
                 let t = self
                     .tables
@@ -1574,9 +1692,12 @@ impl Host {
                     self.base.join("logins").display().to_string().into(),
                 );
                 t.insert("host".into(), s.host.clone().into());
-                if let Some(account) = account {
-                    t.insert("account".into(), account.into());
-                }
+                t.extend(own);
+            } else {
+                ensure!(
+                    service && name != "bridge" || input.settings.is_empty(),
+                    "unexpected program settings"
+                );
             }
             if matches!(name, "tree" | "cap" | "checks") {
                 ensure!(
@@ -1651,6 +1772,10 @@ impl Host {
         let ready = bundle.check(self, &mut settings)?;
         // A restart half way would join the old program to the new settings.
         let [programs, tables] = ready.replaced(self);
+        // Before the looks below, so that no start comes between them and the end.
+        let mut hold = mac::Hold::take(self, |app| {
+            programs.contains(&app) || ready.launches(self, app)
+        })?;
         for app in &programs {
             ensure!(
                 matches!(self.role, Role::Hub | Role::Single) || !mac::handed_over(self, app)?,
@@ -1680,8 +1805,12 @@ impl Host {
         // program than its journal has: the unit is `broken` then, and holds every roll.
         for (unit, binary) in &rolled {
             // A Mac's agent is staged with its units before root makes their places. Until then
-            // it can roll none of them.
-            if self.role == Role::Seat && !mac::handed_over(self, unit)? {
+            // it can roll none of them. A command is the login's own until its launchers are
+            // there, and `keeps_place` has looked at those.
+            if self.role == Role::Seat
+                && (!mac::handed_over(self, unit)?
+                    || crate::pair::COMMANDS.contains(&unit.as_str()))
+            {
                 continue;
             }
             ensure!(
@@ -1719,28 +1848,26 @@ impl Host {
             }
         }
         // launchd starts a job that was asked for once its program is there.
-        let jobs: &[&str] = match self.role {
-            // A person's own Mac has no queue: apply alone starts a service there.
-            Role::Hub | Role::Single => &[],
-            Role::Seat => &["bridge", crate::hub::DEPLOY, crate::hub::SCHEDULER],
-            Role::Build => &crate::requests::WORKERS,
-        };
-        for app in jobs {
+        for app in self.role.queues() {
             ensure!(
                 !ready.launches(self, app) || !mac::waits(self, app)?,
                 "queue-{app} holds a request, so staging {app} would start it. Empty the queue first"
             );
         }
+        // Before anything is written, the redirects of Git too.
+        hold.complete()?;
         self.preflight(&settings)?;
         if self.role != Role::Hub {
             crate::worker::stage_redirects(&self.system(), self)?;
         }
+        hold.keep();
         self.announce(prior, &ready)?;
         if let Some(contracts) = contracts {
             contracts.publish(self)?;
         }
         ready.publish(self)?;
         self.save(&settings)?;
+        hold.release()?;
         drop(adaptors);
         for app in programs {
             report!("{app}: program replaced, start it again");
@@ -1776,6 +1903,111 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn connected_limits_follow_the_current_host_row() {
+        use hgl_ai_kit::{Hub, hub::memory::MemoryHub};
+        use serde_json::json;
+
+        let (memory, _) = MemoryHub::scripted();
+        memory.unit("rules", "rules", false);
+        let writer = memory.connect("rules");
+        let operator = memory.connect("operator");
+        let key = "doc.rules.rules";
+        let staged = Limits {
+            health_seconds: 25,
+            store_fail_percent: 90,
+            ..Limits::default()
+        };
+        assert_eq!(staged.connected(&operator, "here").await.unwrap(), staged);
+
+        let rule =
+            |row| json!({"install": {"client": {"here": row, "elsewhere": {"health_seconds": 1}}}});
+        let mut rev = writer
+            .doc_create(
+                key,
+                rule(json!({
+                    "adaptor_seconds": 400, "command_seconds": 80, "usage_age_seconds": 600,
+                    "health_seconds": 40, "start_health_seconds": 120, "store_warn_percent": 70
+                })),
+            )
+            .await
+            .unwrap();
+        let effective = staged.connected(&operator, "here").await.unwrap();
+        assert_eq!(effective.adaptor_seconds, 400);
+        assert_eq!(effective.command_seconds, 80);
+        assert_eq!(effective.usage_age_seconds, 600);
+        assert_eq!(effective.health_seconds, 40);
+        assert_eq!(effective.start_health_seconds, 120);
+        assert_eq!(effective.store_warn_percent, 70);
+        assert_eq!(effective.store_fail_percent, 90);
+        assert_eq!(staged.connected(&operator, "other").await.unwrap(), staged);
+        assert_eq!(
+            staged
+                .connected_start_health(&operator, "here")
+                .await
+                .unwrap(),
+            120
+        );
+        assert_eq!(
+            staged.connected_health(&operator, "here").await.unwrap(),
+            40
+        );
+
+        rev = writer
+            .doc_update(key, rule(json!({"store_fail_percent": 95})), rev)
+            .await
+            .unwrap();
+        let effective = staged.connected(&operator, "here").await.unwrap();
+        assert_eq!(
+            effective,
+            Limits {
+                store_fail_percent: 95,
+                ..staged
+            }
+        );
+        for bad in [
+            json!({"adaptor_seconds": 253}),
+            json!({"command_seconds": 9}),
+            json!({"usage_age_seconds": -1}),
+            json!({"health_seconds": 0}),
+            json!({"start_health_seconds": 3601}),
+            json!({"store_fail_percent": null}),
+            json!({"store_warn_percent": 90}),
+        ] {
+            rev = writer.doc_update(key, rule(bad), rev).await.unwrap();
+            assert!(staged.connected(&operator, "here").await.is_err());
+        }
+        // A sparse store override can conflict with the staged threshold.
+        assert_eq!(
+            staged
+                .connected_start_health(&operator, "here")
+                .await
+                .unwrap(),
+            90
+        );
+        assert_eq!(
+            staged.connected_health(&operator, "here").await.unwrap(),
+            25
+        );
+        rev = writer
+            .doc_update(
+                key,
+                rule(json!({"start_health_seconds": 3601, "health_seconds": 0})),
+                rev,
+            )
+            .await
+            .unwrap();
+        assert!(
+            staged
+                .connected_start_health(&operator, "here")
+                .await
+                .is_err()
+        );
+        assert!(staged.connected_health(&operator, "here").await.is_err());
+        writer.doc_update(key, json!({}), rev).await.unwrap();
+        assert_eq!(staged.connected(&operator, "here").await.unwrap(), staged);
+    }
 
     #[test]
     fn a_stage_changes_the_limits_that_it_names_and_no_others() {
@@ -1893,27 +2125,72 @@ mod tests {
     }
 
     #[test]
-    fn a_stage_selects_one_agy_account_and_keeps_it() {
+    fn a_stage_selects_one_account_of_a_seat_and_keeps_it() {
         let table = |text: &str| -> toml::Table { toml::from_str(text).unwrap() };
         let now: toml::Value = table("account='agy-a'\nhost='one'").into();
-        let ask = |given: &str, now| native_account(&table(given), now);
-        assert_eq!(ask("", None).unwrap(), None);
-        assert_eq!(ask("", Some(&now)).unwrap(), None);
-        for before in [None, Some(&now)] {
-            let selected = ask("account='agy-a'", before).unwrap();
-            assert_eq!(selected.as_deref(), Some("agy-a"));
+        // A manifest of seat-agy from before the declaration, and one with it.
+        for manifest in ["name='seat-agy'", "settings=['account']"] {
+            let ask = |given: &str, now| seat_settings("seat-agy", manifest, &table(given), now);
+            assert!(ask("", None).unwrap().is_empty());
+            assert!(ask("", Some(&now)).unwrap().is_empty());
+            for before in [None, Some(&now)] {
+                let selected = ask("account='agy-a'", before).unwrap();
+                assert_eq!(selected, table("account='agy-a'"));
+            }
+            let why = ask("account='agy-b'", Some(&now)).unwrap_err().to_string();
+            assert!(why.contains("agy-a"), "{why}");
+            for bad in [
+                "account='../a'",
+                "account=''",
+                "account=1",
+                "program='/bin/sh'",
+                "account='agy-a'\nprogram='/bin/sh'",
+            ] {
+                assert!(ask(bad, None).is_err(), "{bad}");
+            }
         }
-        let why = ask("account='agy-b'", Some(&now)).unwrap_err().to_string();
-        assert!(why.contains("agy-a"), "{why}");
-        for bad in [
-            "account='../a'",
-            "account=''",
-            "account=1",
-            "program='/bin/sh'",
-            "account='agy-a'\nprogram='/bin/sh'",
+    }
+
+    #[test]
+    fn a_seat_is_known_by_the_form_of_its_name() {
+        for name in ["seat-agy", "seat-kimi", "seat-next"] {
+            assert!(is_seat(name), "{name}");
+        }
+        for name in [
+            "seat",
+            "seat-",
+            "seats-next",
+            "next",
+            "my-seat-next",
+            "seat-../x",
         ] {
-            assert!(ask(bad, None).is_err(), "{bad}");
+            assert!(!is_seat(name), "{name}");
         }
+    }
+
+    #[test]
+    fn a_seat_takes_the_settings_that_its_manifest_declares() {
+        let table = |text: &str| -> toml::Table { toml::from_str(text).unwrap() };
+        let ask = |manifest: &str, given: &str| {
+            seat_settings("seat-next", manifest, &table(given), None).map_err(|e| e.to_string())
+        };
+        let both = "name='seat-next'\nsettings=['account','usage']";
+        let given = "account='next-1'\n[usage]\nregions=[{name='one'}]";
+        assert_eq!(ask(both, given).unwrap(), table(given));
+        let why = ask(both, "account='next-1'\nprogram='/bin/sh'").unwrap_err();
+        assert!(
+            why.contains("\"program\"") && !why.contains("/bin/sh"),
+            "{why}"
+        );
+        for none in ["name='seat-next'", "settings=[]"] {
+            assert!(ask(none, "").unwrap().is_empty());
+            assert_eq!(ask(none, given).unwrap_err(), "unexpected program settings");
+        }
+        for own in ["logins", "host"] {
+            let manifest = format!("settings=['{own}']");
+            assert!(ask(&manifest, &format!("{own}='x'")).is_err(), "{own}");
+        }
+        assert!(ask("settings='account'", given).is_err());
     }
 
     #[test]

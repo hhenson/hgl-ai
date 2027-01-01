@@ -95,7 +95,14 @@ impl Process {
     /// share: its start time in clock ticks since boot (Linux), its unique id (macOS).
     /// `ESRCH` when it exited or its pid moved to another process while it was read.
     pub fn start_token(&self) -> io::Result<u64> {
-        self.read_checked(imp::start_token)
+        #[cfg(target_os = "macos")]
+        {
+            self.handle.start_token()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.read_checked(imp::start_token)
+        }
     }
 
     /// The value of `key` in this process's environment, as it was at its exec, where that
@@ -314,13 +321,6 @@ mod imp {
         Ok(procargs(p)?.1)
     }
 
-    pub fn start_token(pid: u32) -> io::Result<u64> {
-        let p = c_int::try_from(pid).map_err(|_| io::Error::from_raw_os_error(libc::ESRCH))?;
-        let info: UniqIdentifierInfo = pidinfo(p, PROC_PIDUNIQIDENTIFIERINFO, 0)
-            .ok_or_else(|| io::Error::from_raw_os_error(libc::ESRCH))?;
-        Ok(info.uniqueid)
-    }
-
     /// `KERN_PROCARGS2`: `argc`, the exec path, NUL padding, then `argc` NUL-terminated
     /// arguments, then the environment's strings up to an empty one.
     fn procargs(pid: c_int) -> io::Result<(Vec<OsString>, Vec<OsString>)> {
@@ -387,23 +387,6 @@ mod imp {
             .map(|e| OsStr::from_bytes(e).to_os_string())
             .collect();
         Ok((args, env))
-    }
-
-    /// `PROC_PIDUNIQIDENTIFIERINFO` and its `struct proc_uniqidentifierinfo`, from xnu's
-    /// `bsd/sys/proc_info.h` (not in the SDK headers). It answers inside a Seatbelt profile
-    /// for the caller's own children, where `task_name_for_pid` is refused.
-    const PROC_PIDUNIQIDENTIFIERINFO: c_int = 17;
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct UniqIdentifierInfo {
-        uuid: [u8; 16],
-        uniqueid: u64,
-        puniqueid: u64,
-        idversion: i32,
-        orig_ppidversion: i32,
-        reserve2: u64,
-        reserve3: u64,
     }
 }
 
