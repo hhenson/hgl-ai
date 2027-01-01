@@ -41,15 +41,10 @@ async fn close_with(m: &Message) -> (Handled, bool) {
         .await
         .unwrap();
     assert_eq!(main.is_none(), matches!(outcome, Handled::Refused(_)));
-    let pool = ctx
-        .hub
-        .doc_get("doc.coordinator.pool")
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(pool.value["row"]["task"], task);
+    let row = row::saved(&ctx).await;
+    assert_eq!(row["task"], task);
     assert!(answering.findings().is_empty());
-    (outcome, pool.value["row"]["work"]["ended"] == true)
+    (outcome, row["work"]["ended"] == true)
 }
 
 #[tokio::test]

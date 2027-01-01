@@ -289,6 +289,128 @@ fn a_scoped_repository_train_matches_only_a_gate_of_the_repository() -> Result<(
     Ok(())
 }
 
+/// A landed repository train of one, with its v9 mark and its gate on the merge.
+fn repository_of_one() -> Result<Kept> {
+    let mut kept = from_mark(include_str!(
+        "../../../../../contracts/lander/landing-attempt.v9.examples/ok/one-member.json"
+    ))?;
+    let platforms = vec!["linux-x86_64".to_owned()];
+    kept.train[0].targets.clear();
+    let gate = kept.train_gate.as_mut().unwrap();
+    gate.members[0].targets.clear();
+    gate.platforms.clone_from(&platforms);
+    let record = kept.attempt.as_mut().unwrap();
+    record.unit = GateUnit {
+        unit: crate::plan::REPOSITORY.into(),
+        platforms: platforms.clone(),
+    };
+    record.proofs = vec![Proved {
+        unit: crate::plan::REPOSITORY.into(),
+        platform: platforms[0].clone(),
+        build: 4001,
+        verdict: 4002,
+        main: None,
+        records: BTreeMap::from([
+            ("doc.builder.build.20261231-120000-ab0009".into(), 870),
+            ("doc.tester.run.20261231-120000-cd0009".into(), 513),
+        ]),
+    }];
+    Ok(kept)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_repository_train_of_one_restarts_with_its_exact_mark_and_lands_once() -> Result<()> {
+    let raw = repository_of_one()?.value()?;
+    let mut kept = Journal::restore("demo", &raw)?;
+    assert_eq!(kept.value()?, raw);
+    let record = kept.attempt.clone().unwrap();
+    // Its merge never was on the mirror.
+    kept.remember_refs(&record);
+    assert!(kept.unstage.is_empty());
+    let events = record.events()?;
+    let [event] = &events[..] else {
+        panic!("not one event: {events:?}");
+    };
+    let land = &record.train.as_ref().unwrap().attempt.land;
+    assert_eq!(event.about.as_ref().unwrap().issue, Some(7));
+    assert!(event.body.get("train_remaining").is_none());
+    assert_eq!(event.body["units"], json!([]));
+    assert_eq!(
+        event.body["merge"],
+        json!({"previous_main":land.base,"merge_commit":land.tip,"resulting_main":land.tip})
+    );
+    let (memory, _) = MemoryHub::scripted();
+    let hub = memory.connect("lander");
+    for _ in 0..2 {
+        for event in Journal::restore("demo", &raw)?.attempt.unwrap().events()? {
+            state_once(&hub, event).await?;
+        }
+    }
+    assert_eq!(memory.stored().len(), 1);
+
+    let mark = "/attempt/train/attempt";
+    for (path, value) in [
+        ("/v", json!(7)),
+        ("/v", json!(2)),
+        ("/nonce", json!("another-attempt")),
+        ("/land/mode", json!("units")),
+        ("/land/repo", json!("other")),
+        ("/land/tree", json!("7".repeat(40))),
+        ("/land/members/0/issue", json!(99)),
+        ("/land/members/0/head", json!("7".repeat(40))),
+        ("/land/evidence/hub", json!([])),
+    ] {
+        let mut bad = raw.clone();
+        *bad.pointer_mut(&format!("{mark}{path}")).unwrap() = value;
+        assert!(Journal::restore("demo", &bad).is_err(), "{path}");
+    }
+    for (path, value) in [
+        ("/attempt/train/remaining", json!(false)),
+        ("/attempt/unit/unit", json!("alpha")),
+        ("/train_gate/platforms", json!(["macos-arm64"])),
+    ] {
+        let mut bad = raw.clone();
+        *bad.pointer_mut(path).unwrap() = value;
+        assert!(Journal::restore("demo", &bad).is_err(), "{path}");
+    }
+    Ok(())
+}
+
+const CONFIRMED: &str = "confirm-train";
+
+/// Take the attempt as the operator confirmed it on a replacement primary.
+async fn confirmed_elsewhere(kept: &mut Kept, hub: &dyn Hub) -> Result<Record> {
+    let mut record = kept.attempt.take().unwrap();
+    let by = CONFIRMED;
+    record.primary = "1".repeat(32);
+    record.train.as_mut().unwrap().aside = Some(by.into());
+    kept.drops.push(Dropped {
+        by: by.into(),
+        ask: record.ask.clone(),
+        aside: Some(json!({"attempt":record.nonce,"receiver":record.primary,
+            "outcome":Said::Landed.word(),"merge":record.staged.merge,
+            "decision":record.decision_digest()?})),
+        confirmed: Some(json!(record)),
+    });
+    record.validate("demo")?;
+    record.verify_aside(by, kept, hub).await?;
+    Ok(record)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_set_aside_binds_the_exact_mark_of_a_repository_train_of_one() -> Result<()> {
+    let (memory, _) = MemoryHub::scripted();
+    let hub = memory.connect("lander");
+    let mut kept = repository_of_one()?;
+    let mut record = confirmed_elsewhere(&mut kept, &hub).await?;
+    // Only a bound of the evidence differs.
+    let land = &mut record.train.as_mut().unwrap().attempt.land;
+    land.evidence.hub[0].after += 1;
+    record.validate("demo")?;
+    assert!(record.verify_aside(CONFIRMED, &kept, &hub).await.is_err());
+    Ok(())
+}
+
 #[test]
 fn a_scoped_single_restarts_only_with_the_mark_of_its_own_landing() -> Result<()> {
     let mut kept = dispatch(true)?;
@@ -335,25 +457,12 @@ async fn a_flow_set_aside_binds_the_original_waiver_on_the_replacement() -> Resu
     let mut kept = from_mark(include_str!(
         "../../../../../contracts/lander/landing-attempt.v5.examples/ok/train-tested-waiver.json"
     ))?;
-    let mut record = kept.attempt.take().unwrap();
-    let by = "confirm-train";
-    record.primary = "1".repeat(32);
-    record.train.as_mut().unwrap().aside = Some(by.into());
-    kept.drops.push(Dropped {
-        by: by.into(),
-        ask: record.ask.clone(),
-        aside: Some(json!({"attempt":record.nonce,"receiver":record.primary,
-            "outcome":Said::Landed.word(),"merge":record.staged.merge,
-            "decision":record.decision_digest()?})),
-        confirmed: Some(json!(record)),
-    });
-    record.validate("demo")?;
-    record.verify_aside(by, &kept, &hub).await?;
+    let mut record = confirmed_elsewhere(&mut kept, &hub).await?;
     let member = &mut record.train.as_mut().unwrap().attempt.land.members[1];
     // Changing only the waiver ID leaves the public exceptions identical.
     member.judged.as_mut().unwrap()["tested_waiver"]["id"] = json!("another-waiver");
     record.validate("demo")?;
-    assert!(record.verify_aside(by, &kept, &hub).await.is_err());
+    assert!(record.verify_aside(CONFIRMED, &kept, &hub).await.is_err());
     Ok(())
 }
 
@@ -660,8 +769,14 @@ fn each_member_takes_its_own_share_of_one_proof_and_the_mark_takes_it_all() -> R
     ]);
     assert_eq!(work.scope(), None);
     work.stack = None;
+    assert_eq!(attempt::Mode::Repository.version(2), 7);
     let last = work.gate.members.pop().unwrap();
+    assert_eq!(work.scope(), Some(attempt::Mode::Repository));
+    assert_eq!(attempt::Mode::Repository.version(1), 9);
+    assert_eq!(attempt::Mode::Units.version(1), 7);
+    work.passes[0].kept = true;
     assert_eq!(work.scope(), None);
+    work.passes[0].kept = false;
     work.gate.members.push(last);
     work.gate.platforms.clear();
     work.gate.members[0].targets = targets;

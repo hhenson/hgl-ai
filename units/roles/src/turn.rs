@@ -15,6 +15,7 @@ use crate::{
     review::Kind,
     run_lock::{Idle, RunLock},
     soft_limit::Control,
+    standing,
     target::{Ask, Choice, Named},
     way,
     work::{
@@ -470,6 +471,9 @@ impl Checkout {
     async fn keep_pass(&self, item: &Item, head: &str, control: &mut Control<'_>) -> Result<Pass> {
         let mut pass = Pass::of(item, head)?;
         let build = self.build_of(item, control).await;
+        if pass.unit.is_none() && build["id"] == pass.build.as_str() {
+            pass.unit = build["unit"].as_str().map(str::to_owned);
+        }
         let mut text = note_send::passed(item, &build);
         if let Some(line) = elsewhere::of(&self.trees, item, &build) {
             for shown in [&mut text, &mut pass.result] {
@@ -502,26 +506,70 @@ impl Checkout {
             }
         }
     }
-    /// Check the review's size for a Ready with `pass`, by the rules as they are now. Some:
-    /// why it could not be checked, which the journal keeps with the pass and the words that
-    /// are new. Once it is checked the pass waits no more, so no later turn sends a Ready that
-    /// was stated as refused.
+    /// Why the kept `pass` counts no more, if so, by the records as they are now. A direct
+    /// invocation has no records to read.
+    async fn replaced(&self, pass: &Pass, control: &mut Control<'_>) -> Result<Option<String>> {
+        let Some(bridge) = control.bridge.clone() else {
+            return Ok(None);
+        };
+        let read = async |name: String| document(&bridge, &name).await;
+        let asked = standing::replaced(read, pass);
+        control.step(asked).await
+    }
+    /// Drop the kept pass of `head` where it counts no more, so that a Ready there asks for a
+    /// build. One whose records cannot be read stays: [`Self::pass_waits`] asks again.
+    async fn drop_replaced(&self, head: &str, control: &mut Control<'_>) {
+        let kept = work::read_work(&self.dir).ok();
+        let Some(pass) = kept.and_then(|kept| kept.pass(head)) else {
+            return;
+        };
+        let dropped = match self.replaced(&pass, control).await {
+            Ok(None) => return,
+            Ok(Some(why)) => {
+                tracing::warn!("the kept pass of {head} is dropped: {why}");
+                self.journal(|rec| rec.pass = None)
+            }
+            Err(e) => Err(e),
+        };
+        if let Err(e) = dropped {
+            tracing::warn!("the kept pass of {head} is not settled: {e}");
+        }
+    }
+    /// Check the review's size for a Ready with `pass`, by the rules as they are now, and that
+    /// the run of one that the journal `kept` still counts. Some: why that could not be
+    /// checked, which the journal keeps with the pass and the words that are new. Once it is
+    /// checked the pass waits no more, so no later turn sends a Ready that was stated as
+    /// refused.
     async fn pass_waits(
         &self,
         env: &Env,
         j: &Job,
-        pass: &Pass,
+        (pass, kept): (&Pass, bool),
         said: Option<&note_send::Said>,
         control: &mut Control<'_>,
     ) -> Result<Option<String>> {
         let limits = self.limits_now(env, j, true, control).await;
         let checked =
             crate::review::check_review_size(&self.trees, &pass.head, limits, control).await;
-        ensure!(control.ended().is_none(), "ended before Ready");
-        let why = match &checked {
+        let mut why = match &checked {
             Err(e) if e.is::<crate::review::Unchecked>() => Some(single_line(&e.to_string(), 4096)),
             _ => None,
         };
+        // The bridge has just proved a pass that this turn brought.
+        if kept && checked.is_ok() {
+            match self.replaced(pass, control).await {
+                Ok(None) => {}
+                Ok(Some(gone)) => {
+                    self.journal(|rec| rec.pass = None)?;
+                    anyhow::bail!("{gone}, so its pass counts no more: ask for Ready again");
+                }
+                Err(e) => {
+                    let e = format!("Cannot check whether run {} still counts: {e}", pass.run);
+                    why = Some(single_line(&e, 4096));
+                }
+            }
+        }
+        ensure!(control.ended().is_none(), "ended before Ready");
         // One that no later turn can send is refused, and the journal stays as it is.
         if let (Some(why), Some(_)) = (&why, said) {
             sole_order(j).map_err(|e| not_kept(why, &e))?;
@@ -677,6 +725,7 @@ impl Checkout {
         control: &mut Control<'_>,
     ) -> Result<Option<String>> {
         if let ReadyAtHead::Passed(pass, _) = ready {
+            let pass = (&**pass, true);
             return self.pass_waits(env, j, pass, Some(said), control).await;
         }
         let limits = match limits {
@@ -893,7 +942,7 @@ enum ReadyAtHead {
     Build(Value),
     Pushed(Vec<String>),
     /// The release tests passed at this head already: only the words are new.
-    Passed(Pass, Vec<String>),
+    Passed(Box<Pass>, Vec<String>),
 }
 
 impl ReadyAtHead {
@@ -907,7 +956,7 @@ impl ReadyAtHead {
         let build = (!j.ready_on_push()).then(build).transpose()?;
         Ok(match (pass, build) {
             (Some(pass), build) if build.as_ref().is_none_or(|b| pass.covers(b)) => {
-                Self::Passed(pass, remarks)
+                Self::Passed(Box::new(pass), remarks)
             }
             (_, Some(build)) => Self::Build(build),
             (_, None) => Self::Pushed(remarks),
@@ -922,14 +971,14 @@ const BUILD: &str = "20261229-194527-000001";
 
 #[cfg(test)]
 #[test]
-fn a_ready_at_a_passed_head_needs_a_build_only_for_another_platform() {
+fn a_ready_at_a_passed_head_needs_a_build_only_for_another_target() {
     let job = Job::parse(&crate::job::example("assign")).unwrap();
     let head = "a".repeat(40);
     let item = |id: &str| Item {
         seq: 1,
         delivery: 1,
         note: json!({"env":{"kind":"note.test"},"body":{"id":id,"build":BUILD,
-            "platform":"macos","arch":"aarch64","kind":"release","status":"pass"}}),
+            "unit":"demo","platform":"macos","arch":"aarch64","kind":"release","status":"pass"}}),
         matched: None,
     };
     let pass = Pass::of(&item(RUN), &head).unwrap();
@@ -938,8 +987,14 @@ fn a_ready_at_a_passed_head_needs_a_build_only_for_another_platform() {
     let mut either = linux.clone();
     either["ready_alternatives"] = json!([{"platform":"macos","arch":"aarch64"}]);
     for (wanted, passed) in [
-        (json!({"unit":"repository"}), true),
-        (json!({"unit":"repository","platform":"macos"}), true),
+        (json!({"unit":"demo"}), true),
+        (json!({"unit":"demo","platform":"macos"}), true),
+        // The builder refuses a wrong unit, which no old pass may hide.
+        (json!({"unit":"repository"}), false),
+        (
+            json!({"unit":"other","platform":"macos","arch":"aarch64"}),
+            false,
+        ),
         (either, true),
         (linux, false),
         (
@@ -952,6 +1007,9 @@ fn a_ready_at_a_passed_head_needs_a_build_only_for_another_platform() {
         let sends = matches!(planned, ReadyAtHead::Passed(..));
         assert_eq!(sends, passed, "{wanted}");
     }
+    let mut unknown = pass.clone();
+    unknown.unit = None;
+    assert!(!unknown.covers(&json!({"unit":"demo"})));
 
     // The journal gives it at its own head alone, and none by the text of an older one.
     let text = format!("Test run {RUN} (pass)");
@@ -1628,6 +1686,10 @@ async fn run_held(
     if !j.pins.is_empty() {
         return pin_turn(j, &ck, (start, checkpoint), (result, draft), control).await;
     }
+    // A pass that this turn brings takes the place of the kept one, and an override needs none.
+    if j.pass().is_none() && j.ready.is_none() {
+        ck.drop_replaced(&start, control).await;
+    }
     let kept = ck.journal(|rec| {
         rec.pr = j.pr().or(rec.pr);
         crate::run_build::hear(j, &mut rec.build);
@@ -1729,7 +1791,9 @@ async fn run_held(
         let review_size = if fits.is_err() || !waiting.is_empty() || ck.file.branch.is_none() {
             Ok(())
         } else if let Some(pass) = &pass {
-            let waits = ck.pass_waits(env, j, pass, None, control).await;
+            let waits = ck
+                .pass_waits(env, j, (pass, j.pass().is_none()), None, control)
+                .await;
             waits.map(|why| unsent = why)
         } else {
             let limits = ck.limits_now(env, j, false, control).await;
@@ -1897,7 +1961,11 @@ async fn run_held(
             };
             match (settled, asked.filter(|_| well)) {
                 // Without a build to come, a head that moved again serves nobody.
-                (Ok(()), Some(choice)) => control.step(ck.ready_end(env, j, &start, &choice)).await,
+                (Ok(()), Some(choice)) => {
+                    // The run can have been replaced while the model worked.
+                    ck.drop_replaced(&start, control).await;
+                    control.step(ck.ready_end(env, j, &start, &choice)).await
+                }
                 (Ok(()), None) => control.step(ck.round_end(&start, Until::Push)).await,
                 (Err(e), _) => unpaid(&start, &format!("no commit: {e}")),
             }

@@ -177,6 +177,33 @@ async fn a_review_park_leads_with_allowance_when_the_same_account_is_full() {
     assert!(answering.findings().is_empty());
 }
 
+/// One account is spent and the other is held. The wait says the first, and the end of the
+/// hold gives the review to the second.
+#[tokio::test]
+async fn a_review_that_waits_for_an_allowance_goes_out_when_a_hold_beside_it_ends() {
+    let (mut p, unit, ctx, m) = asking_two_codex(9, |r| {
+        also_codex_c(r);
+        r["dispatch_hold"]["holds"] =
+            json!([{"id":1,"covers":{"kind":"account","account":"codex-c"},
+                "reason":"night","by":"operator","at":"20261218T120000Z"}]);
+    })
+    .await;
+    exhaust(&p, &ctx, "codex-b", "all", 1).await;
+    let answering = p.answer_requests(&unit).await;
+    waits(&p, &ctx, &m, "allowance").await;
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["dispatch_hold"]["holds"] = json!([]);
+    })
+    .await;
+    let mut cleared = placed(&p, "rules-1", changed(0));
+    cleared.body["keys"] = json!(["dispatch_hold.1"]);
+    cleared.env.id = "rules-2".into();
+    inject(&p, &mut cleared);
+    asks_once(&p, &ctx, [&m, &cleared], "codex-c").await;
+    assert!(answering.findings().is_empty());
+    keeps_contracts(&mut p, &unit);
+}
+
 /// The spent account is the only one, or stands beside a full one.
 #[tokio::test]
 async fn a_reading_that_shows_room_asks_for_the_review_that_waits() {
@@ -472,12 +499,12 @@ async fn a_takeover_of_an_unconfirmed_head_starts_once_when_its_account_is_back(
 #[tokio::test]
 async fn a_restart_at_any_write_loses_no_wait_and_asks_once() {
     for (at_end, point, after) in [
-        (false, "doc.coordinator.pool", 0),
-        (false, "doc.coordinator.pool", 1),
+        (false, POOL, 0),
+        (false, POOL, 1),
         (false, "evt.coordinator.decision", 0),
         (false, "evt.coordinator.decision", 1),
-        (true, "doc.coordinator.pool", 0),
-        (true, "doc.coordinator.pool", 1),
+        (true, POOL, 0),
+        (true, POOL, 1),
         (true, "evt.coordinator.decision", 0),
         (true, "review-inbox", 0),
         (true, "review-inbox-ack", 0),
@@ -873,9 +900,9 @@ async fn a_competing_repository_can_narrow_its_claim_during_a_pick() {
         let old = doc.revision;
         let point: altered::Call = if saved {
             |name, value| {
-                name == "doc.coordinator.pool"
-                    && value["row"]["task"]["repo"] == "other"
-                    && value["row"]["routing"]["review"]["bind"] == true
+                name == POOL
+                    && row::within(value)["task"]["repo"] == "other"
+                    && row::within(value)["routing"]["review"]["bind"] == true
             }
         } else {
             |name, revision| name == "doc.rules.rules" && revision.is_number()

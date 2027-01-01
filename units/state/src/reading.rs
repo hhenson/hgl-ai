@@ -21,6 +21,7 @@ struct Now {
     /// No event and no way is taken now.
     busy: bool,
     starting: bool,
+    standby: bool,
     /// Why the whole history is folded again, and for which event.
     whole: Option<String>,
     step: String,
@@ -58,6 +59,9 @@ impl BesideReads {
                 Self::MOST
             )
         })
+    }
+    pub(super) fn per_second(self) -> u64 {
+        self.0.into()
     }
     fn gap(self) -> Duration {
         Duration::nanoseconds(1_000_000_000 / i64::from(self.0))
@@ -134,8 +138,9 @@ impl Reading {
     fn now(&self) -> MutexGuard<'_, Now> {
         self.now.lock().unwrap_or_else(PoisonError::into_inner)
     }
-    pub fn begin(&self) {
+    pub fn begin(&self, standby: bool) {
         let mut now = self.now();
+        now.standby = standby;
         now.busy = true;
         now.starting = true;
         now.step = "the index is listed".into();
@@ -144,6 +149,7 @@ impl Reading {
         let mut now = self.now();
         now.busy = false;
         now.starting = false;
+        now.standby = false;
         now.whole = None;
     }
     /// An event is handled while the service still answers. It holds the
@@ -201,7 +207,9 @@ impl Reading {
             now.step,
             why.unwrap_or_default()
         );
-        let mut checks = vec![if now.starting {
+        let mut checks = vec![if now.standby {
+            Check::ok(CHECK, "standby: reading")
+        } else if now.starting {
             // Deploy asks once it has the `up`, which comes after this.
             Check::fail(CHECK, far, wait)
         } else if whole.is_some() {
@@ -228,7 +236,8 @@ impl Reading {
             checks.push(Check::warn(
                 "saved picture",
                 format!("not saved, so the next start reads more: {why}"),
-                "mend what the hub refuses; it is tried again as events come",
+                "do what the message asks, or mend what the hub refuses; it is tried again as \
+                 events come",
             ));
         }
         if let Some(place) = now.unsettled {
@@ -271,7 +280,7 @@ pub(super) struct Gate {
 }
 impl Gate {
     /// Publish the `up` that was kept back, and let the events begin.
-    pub async fn open(self, hub: &dyn Hub) -> Result<()> {
+    pub async fn open(&self, hub: &dyn Hub) -> Result<()> {
         let up = self
             .up
             .lock()
@@ -285,12 +294,11 @@ impl Gate {
     }
 }
 
-/// `hub` for the service, whose events and `up` wait for the gate. Deploy takes
-/// an `up` as the proof that this version could restore its picture.
+/// Events wait for the gate. Only a cold start holds back its `up` too.
 ///
 /// An event that needs more than one fold is handled by `projector` as it comes, so
 /// that the service answers its health meanwhile.
-pub(super) fn gate(hub: Arc<dyn Hub>, projector: Projector) -> (Arc<dyn Hub>, Gate) {
+pub(super) fn gate(hub: Arc<dyn Hub>, projector: Projector, standby: bool) -> (Arc<dyn Hub>, Gate) {
     let (open, live) = watch::channel(false);
     let up = Arc::default();
     let gate = Gate {
@@ -302,6 +310,7 @@ pub(super) fn gate(hub: Arc<dyn Hub>, projector: Projector) -> (Arc<dyn Hub>, Ga
         live,
         up,
         projector,
+        standby,
     };
     (Arc::new(gated), gate)
 }
@@ -311,15 +320,22 @@ struct Gated {
     live: watch::Receiver<bool>,
     up: Arc<Mutex<Option<Draft>>>,
     projector: Projector,
+    standby: bool,
 }
 
 #[async_trait]
 impl Hub for Gated {
-    /// Opened now, so that a start whose consumer does not open fails before its
+    /// On a cold start, open now so that a consumer failure comes before
     /// `up`. Its deliveries are first polled once the gate is open: the hub gives
     /// one only to a reader that asks, so none waits past the hub's own limit.
     async fn consume(&self, durable: &str, filters: &[String]) -> Result<Deliveries> {
-        let deliveries = self.hub.consume(durable, filters).await?;
+        // Opening the durable can change the running writer's filters.
+        let early = if self.standby {
+            None
+        } else {
+            Some(self.hub.consume(durable, filters).await?)
+        };
+        let (hub, durable, filters) = (self.hub.clone(), durable.to_owned(), filters.to_vec());
         let mut live = self.live.clone();
         let (ahead, projector) = (self.hub.clone(), self.projector.clone());
         let opened = async move {
@@ -327,7 +343,13 @@ impl Hub for Gated {
                 // The start failed, and the service is being stopped.
                 std::future::pending::<()>().await;
             }
-            deliveries
+            match early {
+                Some(events) => events,
+                None => hub
+                    .consume(&durable, &filters)
+                    .await
+                    .unwrap_or_else(|e| stream::iter([Err(e)]).boxed()),
+            }
         };
         let events = stream::once(opened).flatten().then(move |event| {
             let (hub, projector) = (ahead.clone(), projector.clone());
@@ -351,7 +373,7 @@ impl Hub for Gated {
         self.hub.clock()
     }
     async fn publish(&self, event: Draft) -> Result<SendReceipt> {
-        if event.kind == UP && !*self.live.borrow() {
+        if !self.standby && event.kind == UP && !*self.live.borrow() {
             // The kit does not read the receipt of its `up`.
             let receipt = SendReceipt {
                 id: event.id.clone().unwrap_or_default(),
@@ -373,7 +395,33 @@ impl Hub for Gated {
         self.hub.request(request, until).await
     }
     async fn requests(&self, unit: &str) -> Result<Deliveries> {
-        self.hub.requests(unit).await
+        let requests = self.hub.requests(unit).await?;
+        if !self.standby {
+            return Ok(requests);
+        }
+        let live = self.live.clone();
+        let delay = hgl_ai_kit::tuning::Tuning::default().return_after();
+        Ok(requests
+            .filter_map(move |request| {
+                let open = *live.borrow();
+                async move {
+                    let Ok(d) = &request else {
+                        return Some(request);
+                    };
+                    if open
+                        || d.message
+                            .as_ref()
+                            .is_ok_and(|m| m.env.kind == "req.state.health")
+                    {
+                        return Some(request);
+                    }
+                    if let Err(error) = d.nak(delay).await {
+                        tracing::warn!(%error, "cannot return a request from standby");
+                    }
+                    None
+                }
+            })
+            .boxed())
     }
     async fn pass(&self, request: &Message, host: &str) -> Result<SendReceipt> {
         self.hub.pass(request, host).await
@@ -468,7 +516,7 @@ mod tests {
         let sent = hub.publish(Draft::new(kind, json!({}))).await.unwrap();
         let name = format!("doc.state.stuck.{}", sent.id);
         let ack = bus.gate(&format!("ack:{}", sent.place));
-        let (gated, gate) = gate(hub.clone(), Projector::default());
+        let (gated, gate) = gate(hub.clone(), Projector::default(), false);
         let retry = Duration::seconds(30);
         let mut running = Service::new("state", "v1", gated)
             .boot(clock.now(), None)

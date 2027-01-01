@@ -2,7 +2,6 @@
 bridge/lib:Options	-
 bridge/load/store:Set	hub_store
 bridge/load/volumes:Table	load
-bridge/logins:Entry	login
 bridge/tuning:@	-
 builder/lane:Settings	-
 builder/waits:Waits	waits
@@ -48,6 +47,7 @@ install/owner/release:Plan	release
 install/owner/window:File	window
 install/owner:Plan	owner
 install/pair:Limits	client.limits.pair
+kit/login_file:Keys	login
 kit/service/scm:@	-
 kit/settings:HubSettings	hub
 kit/tuning:Tuning	tuning

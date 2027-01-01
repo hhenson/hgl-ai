@@ -13,9 +13,9 @@ one at a time and a layer near its cap only calls for a back-test.
 Give it more than once for more rules: `hgl-ai checks units --rule recipe --rule tests`.
 The inventory and health commands omit it. It is for work on one rule: the last line
 names the rules (`units (only recipe): pass`), and the exit says nothing of the others, so
-no gate and no caller that selects by the exit passes it. The name is not compared with
-the table: one that the command does not have finds nothing and passes. An empty name is
-exit 2, and with `--request` the option is refused, as `--root` and `--base` are.
+no gate and no caller that selects by the exit passes it. A name that the command does not
+have is exit 2, with the list of its rules; an empty one is exit 2 too. With `--request` the
+option is refused, as `--root` and `--base` are.
 
 | Command | Rules |
 | --- | --- |
@@ -31,8 +31,9 @@ exit 2, and with `--request` the option is refused, as `--root` and `--base` are
 readiness without reading a checkout: `git` runs `git --version` for `change`/`contracts`
 diffing, `one-area` validates the embedded `one-area.tsv` exception table, and `schemas`
 verifies the built-in contract schemas, embedded `protocol.tsv`, and schema comparator
-initialize cleanly. Exit 0 passes, 1 reports a failing check (with its `fix`), and 2
-(`Usage`) refuses extra arguments or `--request`.
+initialize cleanly. `version` is `0.1.0 (<12 digits of the commit>)` where the build was
+stamped (`HGL_AI_BUILD_COMMIT`), else the package version alone. Exit 0 passes, 1 reports a
+failing check (with its `fix`), and 2 (`Usage`) refuses extra arguments or `--request`.
 
 `closed-list` refuses, inside a major version, a new value in an `enum`, a new branch in a
 `oneOf`, and an `enum` or a `const` that goes: a reader with the old schema refuses the new
@@ -54,6 +55,9 @@ Against `--base`, dropping an existing `Level:` declaration is refused, and ever
 added task- or worker-state contract (across contract kinds, including schemas that carry
 task/worker state fields or `$ref` state targets, or a new major version of a contract that
 declared `Level:`) must carry a valid one.
+
+`unit-toml` holds each `unit.toml` to the schema of `file.unit.v1` that the program was built
+with, and its `name` to its directory. A new field of the schema needs no code here.
 
 `recipe` also enforces the page 5 platform and release-list rules when `recipe.toml` is
 valid (`design/v3/5-build-and-change.md`):
@@ -358,6 +362,12 @@ are not active under the package's default features in `Cargo.toml`, and `[[test
 whose `required-features` are not enabled by default — is excluded. Paused Tokio time
 (`tokio::time::Instant::now()`) is allowed. An approved exception is marked
 `// test-time: exception: <why>` on its line or above it, and is not counted.
+
+Clippy's `disallowed_methods` does not replace these rules (hgl-ai#8284). It has no setting for
+test code alone: in `fn run() { sleep(d) }` beside `#[test] fn t() { sleep(d) }` it reports both
+or, with an `allow` on the crate, neither. With a level on each test module, a new module without
+one passes unnamed, as does a test under an `allow`. Nor does it see code of another platform, a
+`sleep` in a shell script, a loop that polls a path or a flag, or whether Tokio's time is paused.
 
 ## New copies
 

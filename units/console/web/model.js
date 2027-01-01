@@ -1260,7 +1260,8 @@ export function firstTests(rows, now, days = FIRST_TEST_DAYS) {
   }));
 }
 
-const MAINS = { failed: "failed", "not-run": "gave no whole result", running: "is being tested", "no-tests": "had no test to run" };
+const MAINS = { failed: "failed", "not-run": "gave no whole result", running: "is being tested", "no-tests": "had no test to run", incomplete: "is not complete", unknown: "does not say what it should hold", passed: "passed" };
+const MAIN_MARKS = { failed: "bad", running: "work", passed: "good" };
 
 /** The values of each key, of `rows` of a key and a value. */
 const byKey = (rows) => {
@@ -1309,12 +1310,15 @@ export function mainTests(rows) {
       brief: list(ranOn(ran, 3)),
       unordered: Boolean(unordered),
     })),
-    newest: newest ? {
-      mark: newest.state === "failed" ? "bad" : newest.state === "running" ? "work" : "warn",
-      head: newest.head,
-      says: `${newest.head ? newest.head.slice(0, 12) : "A run of several commits"} ${MAINS[newest.state] ?? newest.state}`,
-      of: ranOn(newest.of),
-    } : null,
+    // More than one where they are of the same second.
+    newest: (newest ?? []).map(({ head, state, of, missing }) => ({
+      mark: MAIN_MARKS[state] ?? "warn",
+      head,
+      says: `${head ? head.slice(0, 12) : "A run of several commits"} ${MAINS[state] ?? state}`,
+      of: ranOn(of),
+      missing: ranOn(missing),
+      lacks: missing.length ? `no record of ${list(ranOn(missing, 3))}` : "",
+    })),
   }));
 }
 
