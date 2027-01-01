@@ -4,14 +4,11 @@
 //! no ref.
 use super::*;
 use crate::{
-    compile_plan::{self, Fault, Faults},
+    compile_plan::{self, Fault, Faults, Plans},
     flow::landing_row,
     journal::platforms,
     settings::GroupProof,
 };
-
-/// By target and platform.
-type Plans = BTreeMap<(String, String), Faults>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Mode {
@@ -31,8 +28,8 @@ enum Need {
 
 enum Finding {
     Fault(String),
-    /// It is not known. The mode, in words.
-    Unread(String),
+    /// It is not known: the mode in words, and why.
+    Unread(String, String),
 }
 
 /// One repository under one of the two documents, with the service's defaults below it.
@@ -103,15 +100,16 @@ impl Side {
             if !planned {
                 continue;
             }
+            let what = match mode {
+                Mode::Ahead => "compile_ahead entry",
+                Mode::Proof => name,
+            };
+            let what = format!("{}{what}", inherited(by_service, false));
             let plans = match plans {
                 Ok(plans) => plans,
-                Err(_) => {
-                    let what = match mode {
-                        Mode::Ahead => "compile_ahead entry",
-                        Mode::Proof => name,
-                    };
-                    let what = format!("{}{what}", inherited(by_service, false));
-                    found.insert((mode, Need::Plans), Finding::Unread(what));
+                Err(why) => {
+                    let unread = Finding::Unread(what, why.clone());
+                    found.insert((mode, Need::Plans), unread);
                     continue;
                 }
             };
@@ -120,8 +118,20 @@ impl Side {
                     Mode::Ahead => (&faults.kept, "with full proof "),
                     Mode::Proof => (&faults.group, ""),
                 };
+                // The only one needs no name.
+                let named = match (plans.len(), platform.as_str()) {
+                    (1, _) => String::new(),
+                    (_, "") => format!(" ({unit})"),
+                    _ => format!(" ({unit} on {platform})"),
+                };
+                let need = Need::Plan(unit.clone(), platform.clone());
                 let why = match why {
                     None => continue,
+                    Some(Fault::Unread(why)) => {
+                        let unread = Finding::Unread(format!("{what}{named}"), why.clone());
+                        found.insert((mode, need), unread);
+                        continue;
+                    }
                     Some(Fault::NoSuites) => {
                         format!("{of}needs a test executable producer in the landed plan")
                     }
@@ -129,12 +139,8 @@ impl Side {
                         format!("{of}needs a valid compile plan in the landed recipe: {why}")
                     }
                 };
-                // The only one needs no name.
-                let why = match plans.len() {
-                    1 => why,
-                    _ => format!("{why} ({unit} on {platform})"),
-                };
-                fault(Need::Plan(unit.clone(), platform.clone()), why);
+                let why = format!("{start} {why}{named}");
+                found.insert((mode, need), Finding::Fault(why));
             }
         }
         found
@@ -192,13 +198,13 @@ impl Edit<'_> {
         let [current, proposed] = self.sides(repo).map(|side| side.findings(plans));
         let (mut existing, mut introduced) = (Vec::new(), Vec::new());
         let (mut resolved, mut unavailable) = (Vec::new(), Vec::new());
-        let why = plans.as_ref().err().map_or("", String::as_str);
-        let unread = |what: String| format!("Cannot read the landed plan for {what}: {why}");
+        let unread =
+            |what: String, why: &str| format!("Cannot read the landed plan for {what}: {why}");
         for (key, finding) in &proposed {
             match finding {
-                Finding::Unread(what) => {
+                Finding::Unread(what, why) => {
                     let the = if key.0 == Mode::Ahead { "the " } else { "" };
-                    unavailable.push(unread(format!("{the}{what}")));
+                    unavailable.push(unread(format!("{the}{what}"), why));
                 }
                 Finding::Fault(why) if current.contains_key(key) => existing.push(why),
                 Finding::Fault(why) => introduced.push(why),
@@ -207,7 +213,9 @@ impl Edit<'_> {
         for (key, finding) in &current {
             match finding {
                 _ if proposed.contains_key(key) => {}
-                Finding::Unread(what) => unavailable.push(unread(format!("the current {what}"))),
+                Finding::Unread(what, why) => {
+                    unavailable.push(unread(format!("the current {what}"), why));
+                }
                 Finding::Fault(why) => resolved.push(why),
             }
         }
@@ -242,8 +250,8 @@ impl Lander {
             !self.stopping.load(Ordering::Relaxed),
             "this lander is stopping"
         );
-        // Read once, so both sides of each repository stand on the same defaults.
-        let host = self.settings.host();
+        // Read once, so that the whole answer stands on the same settings.
+        let (host, settings) = self.settings.captured();
         let file = landing_file(&host)?;
         let edit = Edit {
             current: &msg.body["current"],
@@ -255,11 +263,11 @@ impl Lander {
         let now = self.now();
         let by = msg.env.until.map(|until| now + (until - now) * 3 / 4);
         let rows = scope.iter().map(|repo| {
-            let (edit, file) = (&edit, &file);
+            let (edit, file, settings) = (&edit, &file, &settings);
             async move {
                 let needed = edit.sides(repo).iter().any(Side::reads_plans);
                 let plans = if needed {
-                    let plans = self.landed_plans(file, repo, by).await;
+                    let plans = self.landed_plans(settings, file, repo, by).await;
                     plans.map_err(|e| redact(&format!("{e:#}")))
                 } else {
                     Ok(Plans::new())
@@ -272,19 +280,20 @@ impl Lander {
     }
 
     /// The plans of one main, by the targets of the landing settings.
-    async fn landed_plans(&self, file: &Value, repo: &str, by: Option<Time>) -> Result<Plans> {
-        let rows = plan::rows(file, repo).as_object();
-        let rows = rows
-            .filter(|rows| !rows.is_empty())
-            .context("the landing settings name no gate target")?;
-        let targets = rows
-            .keys()
-            .map(|unit| Ok((unit.clone(), platforms(file, repo, unit)?)))
-            .collect::<Result<Vec<_>>>()?;
+    async fn landed_plans(
+        &self,
+        settings: &Settings,
+        file: &Value,
+        repo: &str,
+        by: Option<Time>,
+    ) -> Result<Plans> {
+        let (targets, unknown) = targets(file, repo)?;
+        if targets.is_empty() {
+            return Ok(unknown);
+        }
         let read = async {
-            let s = self.settings.current();
             // A workspace of its own: the loop's goes on meanwhile.
-            let remotes = self.own_remotes(repo, &s, None).await?;
+            let remotes = self.own_remotes(repo, settings, None).await?;
             let main = remotes
                 .ws
                 .fetch_ref_files(&remotes.forge, MAIN, "refs/hgl/main")
@@ -300,10 +309,33 @@ impl Lander {
         };
         tokio::select! {
             biased;
-            plans = read => plans,
+            plans = read => plans.map(|plans| unknown.into_iter().chain(plans).collect()),
             () = late => anyhow::bail!("main was not read in time"),
         }
     }
+}
+
+type Targets = Vec<(String, Vec<String>)>;
+
+/// The targets of the landing settings with their platforms, and apart from them each one
+/// whose platforms are not known, so that it hides no fault of another.
+fn targets(file: &Value, repo: &str) -> Result<(Targets, Plans)> {
+    let rows = plan::rows(file, repo).as_object();
+    let rows = rows
+        .filter(|rows| !rows.is_empty())
+        .context("the landing settings name no gate target")?;
+    let (mut targets, mut unknown) = (Targets::new(), Plans::new());
+    for unit in rows.keys() {
+        match platforms(file, repo, unit) {
+            Ok(platforms) => targets.push((unit.clone(), platforms)),
+            Err(e) => {
+                let why = redact(&format!("{e:#}"));
+                let faults = Faults::default().unread(&why);
+                unknown.insert((unit.clone(), String::new()), faults);
+            }
+        }
+    }
+    Ok((targets, unknown))
 }
 
 #[cfg(test)]

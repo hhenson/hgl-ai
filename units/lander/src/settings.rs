@@ -773,17 +773,19 @@ impl Live {
         self.snapshot(None)
     }
 
-    /// The service's own settings in force, without the rules: its defaults.
-    pub(crate) fn host(&self) -> Settings {
-        let _ = self.snapshot(None);
-        self.state.lock().expect("settings").host.clone()
+    /// The service's own settings in force without the rules, which are its defaults, and
+    /// those with the rules. Both are of one reading of the file.
+    pub(crate) fn captured(&self) -> (Settings, Settings) {
+        let state = self.refreshed();
+        (state.host.clone(), state.effective.clone())
     }
 
     pub(crate) fn for_repo(&self, repo: &str) -> Settings {
         self.snapshot(Some(repo))
     }
 
-    fn snapshot(&self, repo: Option<&str>) -> Settings {
+    /// The state after another look at the file.
+    fn refreshed(&self) -> std::sync::MutexGuard<'_, State> {
         let mut state = self.state.lock().expect("settings");
         match Settings::read(&self.path).and_then(|host| {
             if host != state.host {
@@ -801,6 +803,11 @@ impl Live {
                 state.file_error = Some(why);
             }
         }
+        state
+    }
+
+    fn snapshot(&self, repo: Option<&str>) -> Settings {
+        let state = self.refreshed();
         let mut settings = state.effective.clone();
         if let Some(repo) = repo {
             state.rules.apply_repo(&mut settings, repo);

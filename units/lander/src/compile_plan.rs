@@ -3,9 +3,9 @@
 //! Here it only says whether a landing rule can work. Nothing is built by it.
 use crate::{
     git::GitWorkspace,
-    plan::{self, REPOSITORY},
+    plan::{self, CONTRACTS, KIT, REPOSITORY},
 };
-use anyhow::{Context, Result};
+use anyhow::Result;
 use hgl_ai_kit::kept_gate::trigger_skip;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -125,13 +125,53 @@ fn classify(command: &str) -> Option<Role> {
     }
 }
 
+/// Whether a command runs tests with Cargo, whatever role its step claims.
+fn runs_tests(command: &str) -> bool {
+    let command = command.replace("\\\n", " ");
+    command.split(['\n', '\r', ';', '&', '|']).any(|part| {
+        let words: Vec<_> = part
+            .split(|c: char| c.is_whitespace() || "'\"(){}`$".contains(c))
+            .filter(|word| !word.is_empty())
+            .take_while(|word| !word.starts_with('#') && *word != "--")
+            .collect();
+        let cargo = |word: &&str| word.rsplit('/').next() == Some("cargo");
+        let Some(at) = words.iter().position(cargo) else {
+            return false;
+        };
+        let mut args = words[at + 1..].iter().copied();
+        let action = loop {
+            match args.next() {
+                Some("--config" | "--color" | "-Z" | "-C") => _ = args.next(),
+                Some(word) if word.starts_with(['-', '+']) => {}
+                action => break action,
+            }
+        };
+        let quiet: &[&str] = match action {
+            Some("test" | "t" | "bench") => &["--no-run"],
+            Some("nextest") => &["--no-run", "list", "archive"],
+            _ => return false,
+        };
+        !args.any(|arg| quiet.contains(&arg))
+    })
+}
+
 /// Why one target cannot be compiled on one platform. `None`: it can.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Faults {
-    /// Ahead of a full gate, whose test programs are kept.
+    /// Ahead of a full gate, whose test programs are kept, with its quick steps.
     pub kept: Option<Fault>,
     /// As the whole proof of a group.
     pub group: Option<Fault>,
+}
+
+impl Faults {
+    /// Each use without a known fault is unknown.
+    pub fn unread(mut self, why: &str) -> Self {
+        for fault in [&mut self.kept, &mut self.group] {
+            fault.get_or_insert_with(|| Fault::Unread(why.into()));
+        }
+        self
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -139,128 +179,222 @@ pub(crate) enum Fault {
     /// Steps were selected, and none makes test programs.
     NoSuites,
     Invalid(String),
+    /// It is not known.
+    Unread(String),
 }
 
+/// By target and platform. The platform is empty where the target's are not known.
+pub(crate) type Plans = BTreeMap<(String, String), Faults>;
+
 /// The files on `main` that the plan of one target follows from.
-#[derive(Default)]
 struct Files<'a> {
     recipe: Option<&'a str>,
     pack: Option<&'a str>,
-    /// Of [REPOSITORY]: a release cut of it goes by the nightly's steps.
-    release: bool,
+    /// Of [REPOSITORY]: a release cut of it goes by the nightly's steps. An error says
+    /// why that is not known.
+    release: Result<bool, &'static str>,
 }
 
-/// Each step that runs here for the trigger, by its name.
+/// One target of one repository on one platform.
+#[derive(Clone, Copy)]
+struct Target<'a> {
+    repo: &'a str,
+    unit: &'a str,
+    platform: &'a str,
+}
+
+/// A step that runs here for the trigger.
 struct Step<'a> {
     value: &'a Value,
+    name: &'a str,
     command: &'a str,
     role: Option<Role>,
 }
 
-/// The producers of a recipe with all they need. Whether one makes test programs, or why
-/// the builder refuses the recipe.
-fn select(
-    recipe: &Value,
-    pack: Option<&str>,
-    unit: &str,
-    platform: &str,
-    trigger: &str,
-) -> Result<(BTreeSet<String>, bool), String> {
-    let (os, cpu) = plan::host(platform).map_err(|e| e.to_string())?;
-    let resources = recipe["resource"].as_array().into_iter().flatten();
-    for resource in resources {
-        let platforms = resource["platforms"].as_array();
-        if platforms.is_some_and(|all| all.iter().any(|name| name == os)) {
-            return Err("a resource command is not reviewed".into());
+fn list<'a>(value: &'a Value, key: &str) -> impl Iterator<Item = &'a Value> {
+    value[key].as_array().into_iter().flatten()
+}
+
+/// The kind and the name of a need. A bare name is a step.
+fn need(text: &str) -> Option<(&str, &str)> {
+    let (kind, name) = text.split_once(':').unwrap_or(("step", text));
+    let known = ["sdk", "tool", "step", "source", "git", "resource"].contains(&kind);
+    let plain = |c: char| c.is_ascii_alphanumeric() || "_.+-".contains(c);
+    let fits = |c: char| plain(c) || (kind == "resource" && c == '/');
+    (known && !name.is_empty() && name.chars().all(fits)).then_some((kind, name))
+}
+
+fn needs(step: &Value) -> impl Iterator<Item = (&str, &str)> {
+    list(step, "needs").filter_map(|text| need(text.as_str()?))
+}
+
+/// What the builder asks of a whole recipe before it selects from it, whatever the
+/// platform of a step: known roles, and needs that are declared or stand before it.
+fn validate(recipe: &Value) -> Result<(), String> {
+    let declared = |key: &str, name: &str| list(recipe, key).any(|row| row["name"] == name);
+    let mut seen = BTreeSet::new();
+    for step in recipe["step"].as_array().ok_or("the recipe has no steps")? {
+        let name = step["name"].as_str().ok_or("a step has no name")?;
+        let role = step.get("compile").map(|role| role.as_str());
+        if !matches!(role, None | Some(Some("check" | "build" | "suites"))) {
+            return Err(format!("step {name} has an unknown compile role"));
         }
-    }
-    let mut steps = BTreeMap::new();
-    for value in recipe["step"].as_array().ok_or("the recipe has no steps")? {
-        let name = value["name"].as_str().ok_or("a step has no name")?;
-        let Some(command) = plan::command(value, os, cpu) else {
-            continue;
-        };
-        let on: Option<Vec<String>> = match value.get("on") {
-            None => None,
-            Some(on) => Some(
-                serde_json::from_value(on.clone())
-                    .map_err(|_| format!("step {name} has unreadable triggers"))?,
-            ),
-        };
-        if trigger_skip(on.as_deref(), trigger).is_some() {
-            continue;
+        if step.get("needs").is_some_and(|needs| !needs.is_array()) {
+            return Err(format!("step {name} has unreadable needs"));
         }
-        let role = match value.get("compile").map(|role| role.as_str()) {
-            None => classify(command),
-            Some(Some("check")) => Some(Role::Check),
-            Some(Some("build")) => Some(Role::Build),
-            Some(Some("suites")) => Some(Role::Suites),
-            Some(_) => return Err(format!("step {name} has an unknown compile role")),
-        };
-        let step = Step {
-            value,
-            command,
-            role,
-        };
-        if steps.insert(name, step).is_some() {
+        let mut resources = BTreeSet::new();
+        for text in list(step, "needs") {
+            let (kind, of) = text
+                .as_str()
+                .and_then(need)
+                .ok_or_else(|| format!("step {name} has an invalid need {text}"))?;
+            let why = match kind {
+                "step" if !seen.contains(of) => "which is not before it",
+                "source" | "git" if !declared(kind, of) => "which is not declared",
+                "resource" => {
+                    let (of, mode) = of.split_once('/').unwrap_or((of, "plain"));
+                    let known = |row: &Value| row["name"] == of && row["mode"] == mode;
+                    if list(recipe, "resource").any(known) && resources.insert(of) {
+                        continue;
+                    }
+                    "which is not declared or repeated"
+                }
+                _ => continue,
+            };
+            return Err(format!("step {name} needs {kind} {of}, {why}"));
+        }
+        if !seen.insert(name) {
             return Err(format!("two steps have the name {name}"));
         }
     }
-    let (mut left, mut suites) = (Vec::new(), false);
-    for (name, step) in &steps {
+    Ok(())
+}
+
+/// The steps of a recipe that run here for the trigger, in its order.
+fn running<'a>(recipe: &'a Value, platform: &str, trigger: &str) -> Result<Vec<Step<'a>>, String> {
+    let (os, cpu) = plan::host(platform).map_err(|e| e.to_string())?;
+    if list(recipe, "resource").any(|row| list(row, "platforms").any(|name| name == os)) {
+        return Err("a resource command is not reviewed".into());
+    }
+    let mut steps = Vec::new();
+    for value in list(recipe, "step") {
+        let name = value["name"].as_str().unwrap_or_default();
+        let Some(command) = plan::command(value, os, cpu) else {
+            continue;
+        };
+        let on = value.get("on").cloned().map(serde_json::from_value);
+        let on: Option<Vec<String>> = on
+            .transpose()
+            .map_err(|_| format!("step {name} has unreadable triggers"))?;
+        if trigger_skip(on.as_deref(), trigger).is_some() {
+            continue;
+        }
+        let role = match value["compile"].as_str() {
+            None => classify(command),
+            Some("check") => Some(Role::Check),
+            Some("build") => Some(Role::Build),
+            Some(_) => Some(Role::Suites),
+        };
+        steps.push(Step {
+            value,
+            name,
+            command,
+            role,
+        });
+    }
+    Ok(steps)
+}
+
+/// The steps that compile, and whether one makes test programs.
+fn producers<'a>(steps: &[Step<'a>]) -> Result<(Vec<&'a str>, bool), String> {
+    let (mut names, mut suites) = (Vec::new(), false);
+    for step in steps {
         let cargo = step.value["parser"] == "cargo";
         match step.role {
             Some(Role::Suites | Role::Build) => {
                 let marked = step.value.get("compile").is_some();
                 suites |= step.role == Some(Role::Suites) && (marked || cargo);
-                left.push(*name);
+                names.push(step.name);
             }
-            None if cargo || matches!(*name, "compile" | "build" | "pack") => {
-                return Err(format!("step {name} lacks compile"));
+            None if cargo || matches!(step.name, "compile" | "build" | "pack") => {
+                return Err(format!("step {} lacks compile", step.name));
             }
             _ => {}
-        }
-    }
-    let mut names = BTreeSet::new();
-    while let Some(name) = left.pop() {
-        if !names.insert(name.to_owned()) {
-            continue;
-        }
-        let step = steps
-            .get(name)
-            .ok_or_else(|| format!("step {name} is needed and does not run"))?;
-        if step.role.is_none() {
-            return Err(format!("step {name} lacks compile"));
-        }
-        let needs = step.value["needs"].as_array().into_iter().flatten();
-        for need in needs.filter_map(Value::as_str) {
-            // A bare name is a step too.
-            match need.split_once(':') {
-                None => left.push(need),
-                Some(("step", need)) => left.push(need),
-                Some(_) => {}
-            }
-        }
-    }
-    let mut packers = names.iter().filter(|name| {
-        let step = steps.get(name.as_str());
-        step.is_some_and(|step| step.command == PACK)
-    });
-    if packers.next().is_some() {
-        if packers.next().is_some() {
-            return Err("two steps run pack.sh".into());
-        }
-        let script = pack.ok_or("pack.sh is missing")?;
-        let digest = format!("{:x}", Sha256::digest(script.trim_end().as_bytes()));
-        let reviewed = |(of, known): &(&str, &str)| (*of == "*" || *of == unit) && *known == digest;
-        if !PACKERS.iter().any(reviewed) {
-            return Err("pack.sh is not reviewed for compilation alone".into());
         }
     }
     Ok((names, suites))
 }
 
-fn faults(files: &Files<'_>, unit: &str, platform: &str) -> Faults {
+/// A guard of this repository itself, which the builder takes as a quick step only with
+/// the whole command that it was built with.
+fn is_guard(step: &Step<'_>, target: Target<'_>) -> bool {
+    let named = matches!(
+        step.name,
+        "test-plans" | "layers" | "literals" | "structure"
+    );
+    if !named || (target.repo, target.unit) != ("hgl-ai", REPOSITORY) {
+        return false;
+    }
+    let own = toml::from_str::<Value>(include_str!("../../../recipe.toml")).unwrap_or_default();
+    let host = plan::host(target.platform).ok();
+    host.is_some_and(|(os, cpu)| {
+        list(&own, "step").any(|guard| {
+            guard["name"] == step.name && plan::command(guard, os, cpu) == Some(step.command)
+        })
+    })
+}
+
+/// Why the builder refuses these steps with all they need. `quick`: the quick steps of a
+/// kept compilation are among them.
+fn check<'a>(
+    steps: &[Step<'a>],
+    mut left: Vec<&'a str>,
+    quick: bool,
+    pack: Option<&str>,
+    target: Target<'_>,
+) -> Result<(), String> {
+    let (mut names, mut packer) = (BTreeSet::new(), None);
+    while let Some(name) = left.pop() {
+        if !names.insert(name) {
+            continue;
+        }
+        let step = steps.iter().find(|step| step.name == name);
+        let step = step.ok_or_else(|| format!("step {name} is needed and does not run"))?;
+        if step.role.is_none() && !(quick && is_guard(step, target)) {
+            return Err(format!("step {name} lacks compile"));
+        }
+        if runs_tests(step.command) {
+            return Err(format!("step {name} runs tests"));
+        }
+        if step.command == PACK && packer.replace(step).is_some() {
+            return Err("two steps run pack.sh".into());
+        }
+        let steps = needs(step.value).filter(|(kind, _)| *kind == "step");
+        left.extend(steps.map(|(_, name)| name));
+    }
+    let Some(step) = packer else { return Ok(()) };
+    let script = pack.ok_or("pack.sh is missing")?;
+    let digest = format!("{:x}", Sha256::digest(script.trim_end().as_bytes()));
+    check_packer(step, &digest, target.unit)
+}
+
+fn check_packer(step: &Step<'_>, digest: &str, unit: &str) -> Result<(), String> {
+    if !matches!(step.value["cwd"].as_str(), None | Some("" | ".")) {
+        return Err("pack.sh runs in another directory".into());
+    }
+    let reviewed = |(of, known): &&(&str, &str)| (*of == "*" || *of == unit) && *known == digest;
+    let (of, _) = PACKERS
+        .iter()
+        .find(reviewed)
+        .ok_or("pack.sh is not reviewed for compilation alone")?;
+    // The others leave an archive where the release looks for that of this step.
+    if !matches!(*of, "*" | "checks") && step.name != "compile" {
+        return Err("the step of an archiving pack.sh is not named compile".into());
+    }
+    Ok(())
+}
+
+fn faults(files: &Files<'_>, target: Target<'_>) -> Faults {
     let both = |why: &str| Faults {
         kept: Some(Fault::Invalid(why.into())),
         group: Some(Fault::Invalid(why.into())),
@@ -271,27 +405,52 @@ fn faults(files: &Files<'_>, unit: &str, platform: &str) -> Faults {
     let Ok(recipe) = toml::from_str::<Value>(recipe) else {
         return both("recipe.toml cannot be read");
     };
-    let triggers: &[&str] = if files.release {
-        &["pull-request", "nightly"]
-    } else {
-        &["pull-request"]
+    if let Err(why) = validate(&recipe) {
+        return both(&why);
+    }
+    let triggers: &[&str] = match files.release {
+        Ok(true) => &["pull-request", "nightly"],
+        _ => &["pull-request"],
     };
     let mut found = Faults::default();
     for trigger in triggers {
-        match select(&recipe, files.pack, unit, platform, trigger) {
+        let steps = running(&recipe, target.platform, trigger);
+        let chosen = steps.and_then(|steps| Ok((producers(&steps)?, steps)));
+        let ((names, suites), steps) = match chosen {
+            Ok(chosen) => chosen,
             Err(why) => return both(&why),
-            Ok((names, suites)) => {
-                if names.is_empty() {
-                    let why = Fault::Invalid("no step compiles".into());
-                    found.group.get_or_insert(why);
-                }
-                if !suites {
-                    found.kept.get_or_insert(Fault::NoSuites);
-                }
-            }
-        }
+        };
+        // The train asks for each of these beside the programs (`RecipePlan::read`).
+        let quick = steps.iter().map(|step| step.name);
+        let quick = quick.filter(|name| !matches!(*name, "compile" | "pack"));
+        let kept = names.iter().copied().chain(quick).collect();
+        let kept = match check(&steps, kept, true, files.pack, target) {
+            Err(why) => Some(Fault::Invalid(why)),
+            Ok(()) if !suites => Some(Fault::NoSuites),
+            Ok(()) => None,
+        };
+        let group = if names.is_empty() {
+            Err("no step compiles".into())
+        } else {
+            check(&steps, names, false, files.pack, target)
+        };
+        found.kept = found.kept.or(kept);
+        found.group = found.group.or(group.err().map(Fault::Invalid));
     }
-    found
+    match files.release {
+        Ok(_) => found,
+        Err(why) => found.unread(why),
+    }
+}
+
+/// Where the builder takes a target's `pack.sh` from, also where its recipe is a reviewed
+/// one. The kit's package is that of the contracts.
+fn pack_path(unit: &str) -> String {
+    match unit {
+        REPOSITORY => "pack.sh".into(),
+        KIT | CONTRACTS => format!("{KIT}/pack.sh"),
+        unit => format!("units/{unit}/pack.sh"),
+    }
 }
 
 /// What stands in the way of each target on each of its platforms, by the recipes of
@@ -301,36 +460,50 @@ pub(crate) async fn read(
     main: &str,
     repo: &str,
     targets: &[(String, Vec<String>)],
-) -> Result<BTreeMap<(String, String), Faults>> {
+) -> Result<Plans> {
     let units = ws.unit_manifests(main, "units/ on main", &[]).await?;
     let mut names = Vec::new();
     for (unit, _) in targets {
         let dir = plan::recipe_dir(repo, unit, units.contains_key(unit));
-        names.extend(["recipe.toml", "pack.sh"].map(|file| format!("{main}:{dir}{file}")));
+        names.push(format!("{main}:{dir}recipe.toml"));
+        names.push(format!("{main}:{}", pack_path(unit)));
     }
-    names.push(format!("{main}:tests.toml"));
-    let mut texts = ws.texts(&names).await?;
-    let release = match texts.pop().flatten() {
-        Some(text) => toml::from_str::<Value>(&text)
-            .ok()
-            .context("tests.toml cannot be read")?
-            .get("release")
-            .is_some(),
-        None => false,
-    };
-    let mut found = BTreeMap::new();
+    let texts = ws.texts(&names).await?;
+    let mut found = Plans::new();
     for ((unit, platforms), [recipe, pack]) in targets.iter().zip(texts.as_chunks::<2>().0) {
+        let release = if unit == REPOSITORY {
+            let tests = ws.texts(&[format!("{main}:tests.toml")]).await;
+            tests.map_or(Err("tests.toml cannot be read"), |texts| {
+                has_release(texts.first().and_then(Option::as_deref))
+            })
+        } else {
+            Ok(false)
+        };
         let files = Files {
             recipe: recipe.as_deref(),
             pack: pack.as_deref(),
-            release: unit == REPOSITORY && release,
+            release,
         };
         for platform in platforms {
+            let target = Target {
+                repo,
+                unit,
+                platform,
+            };
             let key = (unit.clone(), platform.clone());
-            found.insert(key, faults(&files, unit, platform));
+            found.insert(key, faults(&files, target));
         }
     }
     Ok(found)
+}
+
+/// Whether the root `tests.toml` plans release cuts.
+fn has_release(tests: Option<&str>) -> Result<bool, &'static str> {
+    let Some(tests) = tests else {
+        return Ok(false);
+    };
+    let tests: Value = toml::from_str(tests).map_err(|_| "tests.toml cannot be read")?;
+    Ok(tests.get("release").is_some())
 }
 
 #[cfg(test)]
@@ -339,12 +512,24 @@ mod tests {
 
     const LINUX: &str = "linux-x86_64";
 
-    fn of(recipe: &str) -> Faults {
-        let files = Files {
+    fn target(unit: &str) -> Target<'_> {
+        Target {
+            repo: "demo",
+            unit,
+            platform: LINUX,
+        }
+    }
+
+    fn files<'a>(recipe: &'a str, pack: Option<&'a str>) -> Files<'a> {
+        Files {
             recipe: Some(recipe),
-            ..Files::default()
-        };
-        faults(&files, REPOSITORY, LINUX)
+            pack,
+            release: Ok(false),
+        }
+    }
+
+    fn of(recipe: &str) -> Faults {
+        faults(&files(recipe, None), target(REPOSITORY))
     }
 
     fn invalid(why: &str) -> Option<Fault> {
@@ -409,12 +594,39 @@ mod tests {
             ),
             (
                 &format!("{good}needs=['step:make']\n"),
+                "step build needs step make, which is not before it",
+            ),
+            (
+                &format!("[[step]]\nname='make'\nrun='sh make.sh'\n{good}needs=['make']\n"),
+                "step make lacks compile",
+            ),
+            (
+                &format!(
+                    "[[step]]\nname='make'\nrun='make'\nplatforms=['macos']\n{good}needs=['make']\n"
+                ),
                 "step make is needed and does not run",
             ),
             (
-                &format!("{good}needs=['make']\n[[step]]\nname='make'\nrun='sh make.sh'\n"),
-                "step make lacks compile",
+                &format!("{good}needs=['build']\n"),
+                "step build needs step build, which is not before it",
             ),
+            (
+                &format!("{good}needs=['source:zlib']\n"),
+                "step build needs source zlib, which is not declared",
+            ),
+            (
+                &format!("{good}needs=['git:kit']\n[[source]]\nname='kit'\n"),
+                "step build needs git kit, which is not declared",
+            ),
+            (
+                &format!("{good}needs=['resource:sdk/fast']\n"),
+                "step build needs resource sdk/fast, which is not declared or repeated",
+            ),
+            (
+                &format!("{good}needs=['lib:zlib']\n"),
+                "step build has an invalid need \"lib:zlib\"",
+            ),
+            (&format!("{good}{good}"), "two steps have the name build"),
             (
                 &format!("{good}compile='later'\n"),
                 "step build has an unknown compile role",
@@ -447,39 +659,137 @@ mod tests {
             assert_eq!(found == Faults::default(), runs, "{more}");
         }
         // A release cut goes by the nightly's steps, so those have to do as well.
-        let files = Files {
-            recipe: Some(&format!("{suites}on=['pull-request']\n")),
-            release: true,
-            ..Files::default()
-        };
-        let found = faults(&files, REPOSITORY, LINUX);
+        let recipe = format!("{suites}on=['pull-request']\n");
+        let mut files = files(&recipe, None);
+        files.release = Ok(true);
+        let found = faults(&files, target(REPOSITORY));
         assert_eq!(found.kept, Some(Fault::NoSuites));
+    }
+
+    #[test]
+    fn a_step_that_runs_tests_serves_neither_whatever_its_role() {
+        for (command, runs) in [
+            ("cargo test", true),
+            ("cargo +nightly --config a=1 test --locked", true),
+            ("cargo build && cargo t", true),
+            ("sh -c 'cargo test'", true),
+            ("cargo test -- --no-run", true),
+            ("cargo nextest run", true),
+            ("cargo test \\\n  --no-run", false),
+            ("cargo build --test contracts", false),
+            ("cargo build -p test", false),
+            ("cargo build # cargo test", false),
+            ("cargo nextest archive", false),
+            ("sh test.sh", false),
+        ] {
+            assert_eq!(runs_tests(command), runs, "{command}");
+        }
+        let tests = "[[step]]\nname='all'\nrun='cargo test'\n";
+        let why = invalid("step all runs tests");
+        for recipe in [
+            format!("{tests}compile='build'\n"),
+            format!("{tests}compile='suites'\n"),
+            format!(
+                "{tests}compile='check'\n\
+                 [[step]]\nname='x'\nrun='sh x.sh'\ncompile='suites'\nneeds=['all']\n"
+            ),
+        ] {
+            let found = of(&recipe);
+            assert_eq!((&found.kept, &found.group), (&why, &why), "{recipe}");
+        }
+    }
+
+    #[test]
+    fn quick_steps_count_only_where_the_programs_are_kept() {
+        let suites = "[[step]]\nname='x'\nrun='sh x.sh'\ncompile='suites'\n";
+        let lint = format!("{suites}[[step]]\nname='lint'\nrun='sh lint.sh'\n");
+        let found = of(&lint);
+        assert_eq!(found.kept, invalid("step lint lacks compile"));
+        assert_eq!(found.group, None);
+        assert_eq!(of(&format!("{lint}compile='check'\n")), Faults::default());
+        assert_eq!(of(&format!("{lint}on=['nightly']\n")), Faults::default());
+        let needs = format!(
+            "[[step]]\nname='set-up'\nrun='sh a.sh'\non=['nightly']\n\
+             {lint}compile='check'\nneeds=['set-up']\n"
+        );
+        let why = invalid("step set-up is needed and does not run");
+        assert_eq!(of(&needs).kept, why);
+    }
+
+    #[test]
+    fn the_guards_of_this_repository_are_quick_steps_by_their_whole_command() {
+        let own = include_str!("../../../recipe.toml");
+        let here = |recipe: &str, repo| {
+            let target = Target {
+                repo,
+                ..target(REPOSITORY)
+            };
+            faults(&files(recipe, None), target)
+        };
+        assert_eq!(here(own, "hgl-ai"), Faults::default());
+        let why = |found: Faults| matches!(found.kept, Some(Fault::Invalid(_)));
+        assert!(why(here(own, "demo")));
+        let changed = own.replacen("-- literals", "-- literals --all", 1);
+        assert_ne!(changed, own);
+        assert!(why(here(&changed, "hgl-ai")));
+    }
+
+    #[test]
+    fn an_unreadable_release_plan_hides_no_fault_of_the_recipe() {
+        assert_eq!(has_release(None), Ok(false));
+        assert_eq!(has_release(Some("[release]\n")), Ok(true));
+        let recipe = "[[step]]\nname='build'\nrun='cargo build'\n";
+        let mut files = files(recipe, None);
+        files.release = has_release(Some("["));
+        let found = faults(&files, target(REPOSITORY));
+        assert_eq!(found.kept, Some(Fault::NoSuites));
+        let why = Fault::Unread("tests.toml cannot be read".into());
+        assert_eq!(found.group, Some(why));
     }
 
     #[test]
     fn a_pack_script_counts_only_as_it_was_reviewed() {
         let recipe = "[[step]]\nname='compile'\nrun='sh pack.sh'\nparser='cargo'\n";
-        let of = |pack| {
-            let files = Files {
-                recipe: Some(recipe),
-                pack,
-                ..Files::default()
-            };
-            faults(&files, "lander", LINUX)
-        };
-        assert_eq!(of(Some(include_str!("../pack.sh"))), Faults::default());
+        let of = |recipe: &str, pack, unit| faults(&files(recipe, pack), target(unit)).group;
+        let own = Some(include_str!("../pack.sh"));
+        assert_eq!(of(recipe, own, "lander"), None);
+        assert_eq!(of(&format!("{recipe}cwd='.'\n"), own, "lander"), None);
+        let why = invalid("pack.sh runs in another directory");
+        assert_eq!(of(&format!("{recipe}cwd='sub'\n"), own, "lander"), why);
         let why = invalid("pack.sh is not reviewed for compilation alone");
-        assert_eq!(of(Some("cargo test")).group, why);
-        assert_eq!(of(None).kept, invalid("pack.sh is missing"));
+        assert_eq!(of(recipe, Some("cargo test"), "lander"), why);
+        let why = invalid("pack.sh is missing");
+        assert_eq!(of(recipe, None, "lander"), why);
+        // An archive goes where the release looks for it only from this step.
+        let why = "the step of an archiving pack.sh is not named compile";
+        for (name, unit, answer) in [
+            ("compile", "deploy", Ok(())),
+            ("build", "deploy", Err(why.to_owned())),
+            ("build", "checks", Ok(())),
+        ] {
+            let step = Step {
+                value: &Value::Null,
+                name,
+                command: PACK,
+                role: Some(Role::Suites),
+            };
+            let (_, digest) = PACKERS.iter().find(|(of, _)| *of == unit).unwrap();
+            assert_eq!(check_packer(&step, digest, unit), answer, "{name} {unit}");
+        }
+        for (unit, path) in [
+            (REPOSITORY, "pack.sh"),
+            (KIT, "kit/pack.sh"),
+            (CONTRACTS, "kit/pack.sh"),
+            ("slack", "units/slack/pack.sh"),
+        ] {
+            assert_eq!(pack_path(unit), path);
+        }
     }
 
     #[test]
     fn the_landed_recipe_of_this_unit_can_compile_ahead() {
-        let files = Files {
-            recipe: Some(include_str!("../recipe.toml")),
-            pack: Some(include_str!("../pack.sh")),
-            release: false,
-        };
-        assert_eq!(faults(&files, "lander", LINUX), Faults::default());
+        let recipe = include_str!("../recipe.toml");
+        let files = files(recipe, Some(include_str!("../pack.sh")));
+        assert_eq!(faults(&files, target("lander")), Faults::default());
     }
 }

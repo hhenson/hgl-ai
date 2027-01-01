@@ -37,7 +37,7 @@ fn answer(
     plans: impl Fn(&str) -> Result<Plans, String>,
 ) -> Result<Value> {
     let (_dir, live) = live(defaults)?;
-    let host = live.host();
+    let (host, _) = live.captured();
     let edit = Edit {
         current: &request["body"]["current"],
         proposed: &request["body"]["proposed"],
@@ -180,6 +180,51 @@ fn every_fault_of_a_mode_is_told_beside_the_others() -> Result<()> {
     assert_eq!(
         row["unavailable"],
         json!(["Cannot read the landed plan for group_proof compile"])
+    );
+    Ok(())
+}
+
+#[test]
+fn a_target_with_unknown_platforms_hides_no_fault_of_another() -> Result<()> {
+    let file = json!({"github":{"gate":{"demo":{"units":{
+        "one":{"verdicts":["linux-x86_64"]},
+        "two":{"verdicts":["linux-x86_64"],"left_out":["macos-arm64"]},
+    }}}}});
+    let (targets, unknown) = targets(&file, "demo")?;
+    assert_eq!(
+        targets,
+        [("one".to_owned(), vec!["linux-x86_64".to_owned()])]
+    );
+    let kept = Some(Fault::NoSuites);
+    let one = ("one".to_owned(), "linux-x86_64".to_owned());
+    let all = |_: &str| {
+        let mut all = unknown.clone();
+        let kept = kept.clone();
+        all.insert(one.clone(), Faults { kept, group: None });
+        Ok(all)
+    };
+    let request = edit(
+        json!({"lander":{"group_proof":{"demo":"compile"}}}),
+        json!({"lander":{"group_proof":{"demo":"full"}}}),
+    );
+    let value = answer(AHEAD, &request, all)?;
+    let row = &value["repositories"][0];
+    assert_eq!(
+        row["introduced"],
+        json!([
+            "Inherited compile_ahead with full proof needs a test executable producer \
+             in the landed plan (one on linux-x86_64)"
+        ])
+    );
+    let why = "unproved platform omission for macos-arm64";
+    assert_eq!(
+        row["unavailable"],
+        json!([
+            format!(
+                "Cannot read the landed plan for the inherited compile_ahead entry (two): {why}"
+            ),
+            format!("Cannot read the landed plan for the current group_proof compile (two): {why}"),
+        ])
     );
     Ok(())
 }
