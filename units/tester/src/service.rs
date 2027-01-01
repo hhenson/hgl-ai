@@ -1494,6 +1494,16 @@ impl Worker {
             r["kind"] != "release" || r["full"].is_null() || r["full"] == plan::full(r, &b),
             "build leaves out other steps than its event says"
         );
+        let empty = tokio::select! {
+            biased;
+            () = cancelled(cancel) => bail!("ended"),
+            result = self.lane.release_recipe(h.as_ref(), r, &b, false) => result?,
+        };
+        if let lane::ReleaseRecipe::Empty(steps, revision) = empty {
+            self.finish_empty(h, r, &b, cancel, begun, (steps, revision))
+                .await?;
+            return Ok(());
+        }
         if r["kind"] == "release" && r["purpose"] != "nightly" {
             let name = crate::admit::identity(r, &b)?;
             d = advance(h.as_ref(), id, self.claim(), |r| {
@@ -1517,11 +1527,42 @@ impl Worker {
         }
         let r = &d.value;
         let repo = r["repo"].as_str().unwrap_or_default();
-        let mut turn = self.enter_run(id, repo, crate::lane::landing(r));
+        let check_ready = Lane::needs_ready_recipe(r, &b);
+        let mut turn = self.enter_run_checking(id, repo, crate::lane::landing(r), check_ready);
+        let checked = if check_ready {
+            // A queued Ready needs this artifact for execution anyway. Keep its
+            // entry ineligible until the recipe establishes that it has work.
+            let empty = line::beside(
+                async {
+                    tokio::select! {
+                        biased;
+                        () = cancelled(cancel) => bail!("ended"),
+                        result = self.lane.release_recipe(h.as_ref(), r, &b, true) => result,
+                    }
+                },
+                self.keep_stated(h.as_ref(), id),
+            )
+            .await?;
+            match empty {
+                lane::ReleaseRecipe::Empty(steps, revision) => {
+                    drop(turn);
+                    self.finish_empty(h, r, &b, cancel, begun, (steps, revision))
+                        .await?;
+                    return Ok(());
+                }
+                lane::ReleaseRecipe::Runnable(recipe) => {
+                    turn.recipe_checked();
+                    Some(*recipe)
+                }
+                lane::ReleaseRecipe::Unchecked => bail!("Ready recipe was not checked"),
+            }
+        } else {
+            None
+        };
         let follow = admission::follow_gate(self, h.as_ref(), id, r);
         line::beside(
             async {
-                self.wait_for_place(h.as_ref(), r, &b, &turn, cancel)
+                self.wait_for_place(h.as_ref(), r, &b, &turn, cancel, checked.as_ref())
                     .await?;
                 // The newer build can be known before its event has ended this run.
                 replaced::check(h.as_ref(), r, &b).await?;
@@ -1552,7 +1593,7 @@ impl Worker {
                     biased;
                     _ = self.quieted() => None,
                     result = line::beside(
-                        self.lane.prepare(h.as_ref(), r, dir.clone(), &fetch, send),
+                        self.lane.prepare(h.as_ref(), r, dir.clone(), &fetch, send, checked.map(|recipe| (&b, recipe))),
                         progress::fetching(h.as_ref(), id, self.claim(), updates.clone()),
                     ) => Some(result),
                 };
@@ -1715,7 +1756,7 @@ impl Worker {
             && self.return_marker(id).try_exists()?
         {
             d.value["status"] = "queued".into();
-            line::clear(&mut d.value);
+            line::clear_for_requeue(&mut d.value);
             d.value.as_object_mut().unwrap().remove("taking");
             d.revision = h.doc_update(&d.name, d.value.clone(), d.revision).await?;
         }
@@ -1788,6 +1829,30 @@ impl Worker {
             self.count_return(id);
         } else if !pending(&saved.value) {
             self.retire_return(id)?;
+        }
+        Ok(())
+    }
+
+    async fn finish_empty(
+        &self,
+        h: Bus,
+        r: &Value,
+        b: &Value,
+        cancel: &Cancel,
+        begun: &AtomicBool,
+        (steps, revision): (Vec<crate::build::StepSummary>, u64),
+    ) -> Result<()> {
+        let id = field(r, "id")?;
+        replaced::check(h.as_ref(), r, b).await?;
+        self.check_open(h.as_ref(), r, cancel).await?;
+        begun.store(true, Ordering::Relaxed);
+        if let Some(d) = self.begin(h.as_ref(), id, None).await? {
+            let mut summary: Summary = serde_json::from_value(d.value)?;
+            summary.status = BuildStatus::Pass;
+            summary.recipe_rev = Some(revision);
+            summary.total_steps = Some(steps.len() as u32);
+            summary.steps = steps;
+            self.finish_job(h, id, Ok(summary)).await;
         }
         Ok(())
     }
@@ -1933,7 +1998,7 @@ impl Worker {
                 .get(id)
                 .is_some_and(|(c, _)| c.is_cancelled());
         // What it waited for is no reason of its end.
-        line::clear(&mut r);
+        line::clear_finished(&mut r);
         let ended = anyhow::anyhow!("ended");
         let void = match cancelled {
             true => Some(&ended),

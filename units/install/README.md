@@ -100,6 +100,44 @@ the command line.
    before this has the table from its next stage on: `[limits]` with one
    figure is enough.
 
+   On the hub host, these commands use the existing operator connection to
+   read `install.client.<host>` from `doc.rules.rules`. An explicit wait for
+   `install start` bypasses the rules read. With the default wait, start
+   reads `start_health_seconds` alone. A read or validation error stops the
+   command before it starts any services. The landing-window health check
+   reads `health_seconds` alone and reports a read or validation error as
+   unknown lander health. Doctor uses `adaptor_seconds`,
+   `command_seconds`, `usage_age_seconds`, `health_seconds`,
+   `store_warn_percent` and `store_fail_percent` and reports the effective
+   figures. Removing a field restores its staged value or the default above.
+   Both store thresholds must be ordered after applying the overrides. Doctor
+   reports a failed rules read or invalid value and uses the staged limits.
+
+   The remaining installer settings stay local for these reasons.
+
+   - Stage can run before the hub is reachable. It uses local command and
+     program size limits and saves fallbacks for connected commands.
+     Build-home setup uses its local read deadline and default to prepare
+     the host. The single-user bridge exit deadline is written into the
+     launch configuration during setup. The bridge reads its thresholds from
+     `[hub_store]`.
+   - Pair limits govern a local transition and the service files it writes.
+     The clock margin checks local file timestamps, the lander stop
+     limit goes into the service file, and the command answer ceiling bounds
+     what the local helper returns. These paths have no rules reader.
+   - Owner, console, release and pair-manager plan waits, reload intervals,
+     shared command and forge call budgets, forge feed rows, sudo answer size
+     and root window rounds belong to root-owned deployment operations.
+     Hub reply retention and worker name length are bootstrap inputs.
+   - Forge backup and restore can run offline. Both sides use the same
+     manifest size ceiling. Restore takes its age limit from the command line
+     or its fixed default.
+   - Read cleanup uses the hub administrator's stream context. Its page,
+     fetch, concurrency, age, idle and answer limits have no rules reader.
+     The login redaction length, login and weight file ceilings, generic
+     command timeout and window history length are local safeguards without
+     corresponding installer rules fields.
+
    `[load]` names the volumes that this host's bridge reports (units/bridge,
    `now.volumes`), on the hub's host and in a seat home:
 
@@ -846,7 +884,8 @@ For each component, one at a time:
 `install start [--wait DUR] NAMES...` starts staged services on the hub's host in
 order and waits for each one's health report before moving to the next. Without
 `--wait DUR` (or a leading positional `WAIT` duration, kept for existing scripts),
-it waits `[limits] start_health_seconds` (default 90 s). Any non-`ok` check other
+it uses the host's live `start_health_seconds` when set, then the staged
+`[limits] start_health_seconds` or the 90 s default. Any non-`ok` check other
 than a failed `release list` check — including a `"starting: ..."` warning such as
 the builder's `"starting: reads the working copies"` — is reported as not ready yet
 and treated as alive so `install start` continues with subsequent services.

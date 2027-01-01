@@ -268,8 +268,20 @@ enum Wait {
     Sum(Vec<Entry>),
     /// Too little memory is available: this much.
     Memory(u64),
-    /// This waiting cap goes first.
-    Behind(Entry),
+    /// The oldest waiting cap and the number that go before this one.
+    Behind { first: Entry, ahead: u32 },
+}
+
+impl Wait {
+    /// The next cap in line checks soon enough to follow a short command.
+    /// Those further back check less often.
+    fn pause(&self, recheck: Duration) -> Duration {
+        match self {
+            Self::Busy => crate::POLL,
+            Self::Sum(_) | Self::Memory(_) => recheck,
+            Self::Behind { ahead, .. } => crate::POLL.saturating_mul(*ahead).min(recheck),
+        }
+    }
 }
 
 fn sum(running: &[Entry]) -> u64 {
@@ -560,15 +572,14 @@ impl Host {
             if waiting.due(now, busy, settings.report_every) {
                 waiting.say(now, &self.explain(&entry, &why, now), &settings);
             }
-            let pause = if busy {
-                crate::POLL
-            } else {
+            let mut pause = why.pause(settings.recheck);
+            if !busy {
                 // A line that is due before the next check brings the check forward, so
                 // that it says what holds then. The clock is read again, as whoever reads
                 // the last line may have been slow.
                 let left = waiting.left((self.now)(), settings.report_every);
-                settings.recheck.min(left.max(crate::POLL))
-            };
+                pause = pause.min(left.max(crate::POLL));
+            }
             self.rest(pause)?;
         }
     }
@@ -582,19 +593,19 @@ impl Host {
         let now = (self.now)();
         let (running, waiting): (Vec<_>, Vec<_>) =
             self.entries()?.into_iter().partition(|e| e.running);
-        if let Some(first) = waiting
-            .iter()
-            .filter(|w| w.before(&me) && w.age(now) < settings.block_for)
-            .min_by_key(|w| (w.since, w.pid, w.n))
-        {
-            return Ok(Err(Wait::Behind(*first)));
-        }
         if settings.counted(sum(&running).saturating_add(me.bytes)) > settings.total {
             return Ok(Err(Wait::Sum(running)));
         }
         let available = (self.available)()?;
         if available < settings.needs(me.bytes) {
             return Ok(Err(Wait::Memory(available)));
+        }
+        let blockers = waiting
+            .into_iter()
+            .filter(|w| w.before(&me) && w.age(now) < settings.block_for);
+        if let Some(first) = blockers.clone().min_by_key(|w| (w.since, w.pid, w.n)) {
+            let ahead = u32::try_from(blockers.count()).unwrap_or(u32::MAX);
+            return Ok(Err(Wait::Behind { first, ahead }));
         }
         self.hold(Entry {
             running: true,
@@ -609,7 +620,7 @@ impl Host {
         let size = format_size(me.bytes);
         match why {
             Wait::Busy => format!("this cap needs {size}; {BUSY}"),
-            Wait::Behind(w) => format!(
+            Wait::Behind { first: w, .. } => format!(
                 "this cap needs {size}; the {} cap of pid {} has waited {} and goes first until {} (cap.block_for)",
                 format_size(w.bytes),
                 w.pid,
@@ -1044,6 +1055,25 @@ mod tests {
     }
 
     #[test]
+    fn a_cap_looks_again_by_its_place_in_the_line() {
+        let recheck = Duration::from_secs(2);
+        let first = Entry {
+            running: false,
+            bytes: G,
+            pid: 1,
+            n: 0,
+            since: 0,
+        };
+        let behind = |ahead| Wait::Behind { first, ahead }.pause(recheck);
+        assert_eq!(behind(1), crate::POLL);
+        assert_eq!(behind(10), crate::POLL * 10);
+        assert_eq!(behind(1000), recheck);
+        assert_eq!(behind(u32::MAX), recheck);
+        assert_eq!(Wait::Memory(0).pause(recheck), recheck);
+        assert_eq!(Wait::Sum(Vec::new()).pause(recheck), recheck);
+    }
+
+    #[test]
     fn a_slow_reader_does_not_put_off_the_next_report() {
         let lab = Lab::new();
         let first = lab.never().admit(70 * G, silent).unwrap();
@@ -1375,7 +1405,7 @@ mod tests {
             });
             match host.check(small).unwrap() {
                 Ok(_) => false,
-                Err(Wait::Behind(w)) => w.bytes == 60 * G,
+                Err(Wait::Behind { first, ahead }) => first.bytes == 60 * G && ahead == 1,
                 Err(why) => panic!("{why:?}"),
             }
         };
@@ -1386,8 +1416,38 @@ mod tests {
     }
 
     #[test]
+    fn a_cap_with_room_checks_again_after_50_ms_per_cap_ahead_up_to_recheck() {
+        for (ahead, report_ms, expected_ms) in [
+            (1, 60_000, 50),
+            (3, 60_000, 150),
+            (19, 60_000, 950),
+            (41, 60_000, 2000),
+            (19, 100, 100),
+            (19, 10, 50),
+        ] {
+            let lab = Lab::new();
+            let start = lab.now.get();
+            let older = (1..=ahead)
+                .map(|age| lab.waiter(1, Duration::from_millis(age)))
+                .collect::<Vec<_>>();
+            let older = RefCell::new(older);
+            let host = lab.host(move |n| {
+                assert_eq!(n, 1);
+                older.borrow_mut().clear();
+            });
+            host.settings.set(Settings {
+                report_every: Duration::from_millis(report_ms),
+                ..SETTINGS
+            });
+            host.admit(G, |_| ()).unwrap();
+            assert_eq!(lab.now.get() - start, expected_ms);
+        }
+    }
+
+    #[test]
     fn waiting_caps_start_oldest_first() {
         let lab = Lab::new();
+        let start = lab.now.get();
         let running = lab.never().admit(70 * G, silent).unwrap();
         let older = lab.waiter(60, Duration::from_secs(10));
         let held = RefCell::new((Some(running), Some(older)));
@@ -1399,7 +1459,24 @@ mod tests {
         });
         let mut said = Vec::new();
         let _later = host.admit(G, |line| said.push(line)).unwrap();
-        assert!(said[1].contains("waited 10s"), "{said:?}");
+        assert_eq!(lab.now.get() - start, 2000 + 4 * 50);
+        assert!(said[1].starts_with("the host has room"), "{said:?}");
+    }
+
+    #[test]
+    fn a_cap_behind_another_waits_for_recheck_when_free_memory_is_short() {
+        let lab = Lab::new();
+        let start = lab.now.get();
+        let older = RefCell::new(Some(lab.waiter(1, Duration::from_secs(1))));
+        lab.available.set(20 * G);
+        let available = lab.available.clone();
+        let host = lab.host(move |n| {
+            assert_eq!(n, 1);
+            older.borrow_mut().take();
+            available.set(90 * G);
+        });
+        host.admit(G, |_| ()).unwrap();
+        assert_eq!(lab.now.get() - start, 2000);
     }
 
     #[test]

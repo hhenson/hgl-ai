@@ -8,7 +8,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use futures::StreamExt;
 use hgl_ai_kit::{
-    Check, Ctx, Hub, HubError, Message, Reply, Revisions, Running, Service, Time, Unit, hub, way,
+    Check, Ctx, Hub, HubError, Message, Reply, Revisions, Running, Service, Time, Unit, hub,
+    redact, way,
 };
 use serde_json::Value;
 use tokio::sync::{Mutex, Notify, watch};
@@ -19,7 +20,10 @@ use crate::rules::{
 use crate::runner::{HubSchedulerBackend, SchedulerBackend, SchedulerEngine};
 use crate::schedule::Secs;
 use crate::schema;
-use crate::store::{QueuedTrigger, TimerStore, put_trigger, schedule_get, trigger_accepted};
+use crate::store::{
+    QueuedTrigger, StoppedLease, StoreError, TimerStore, put_trigger, schedule_get,
+    trigger_accepted,
+};
 use crate::wire::{
     LEASE_DOC, RULES_DOC, TRIGGER_DOC_PREFIX, TRIGGER_KIND, TriggerBody, TriggerRequest,
     normalize_instance, secs_to_stamp,
@@ -29,36 +33,6 @@ struct Active {
     backend: HubSchedulerBackend,
     engine: SchedulerEngine,
     last_wakeup: Option<Secs>,
-}
-
-impl Active {
-    async fn acquire(
-        hub: Arc<dyn Hub>,
-        instance: &str,
-        settings: SchedulerSettings,
-    ) -> crate::store::Result<Self> {
-        let ttl = Duration::seconds(i64::from(settings.lease_ttl));
-        let store = TimerStore::try_acquire_with_ttl(hub.clone(), instance, ttl).await?;
-        let mut engine = SchedulerEngine::new(instance);
-        engine.settings = settings;
-        Ok(Self {
-            backend: HubSchedulerBackend::new(hub, store),
-            engine,
-            last_wakeup: None,
-        })
-    }
-
-    async fn release_for_ttl_change(active: &mut Option<Self>, settings: SchedulerSettings) {
-        // The kit captures TTL at acquisition. A competing scheduler may win the next lease.
-        if active
-            .as_ref()
-            .is_some_and(|active| active.engine.settings.lease_ttl != settings.lease_ttl)
-            && let Some(active) = active.take()
-            && let Err(e) = active.backend.into_store().release().await
-        {
-            tracing::warn!(error = %e, "could not release scheduler lease for TTL change");
-        }
-    }
 }
 
 #[derive(Default)]
@@ -110,21 +84,91 @@ fn schedules_from_doc(doc: Option<&Value>) -> hub::Result<ScheduleDefsSnapshot> 
         .map_err(HubError::Invalid)
 }
 
+#[derive(Default)]
+struct Generator {
+    active: Option<Active>,
+    stopped: Option<StoppedLease>,
+    last_error: Option<String>,
+    settings: LiveSettings,
+    lease_expiry: Option<Time>,
+}
+
+impl Generator {
+    async fn acquire(&mut self, hub: &Arc<dyn Hub>, instance: &str) -> Result<(), StoreError> {
+        let ttl = Duration::seconds(i64::from(self.settings.effective.lease_ttl));
+        let store = TimerStore::acquire(hub.clone(), instance, ttl, &mut self.stopped).await?;
+        let mut engine = SchedulerEngine::new(instance);
+        engine.settings = self.settings.effective;
+        self.active = Some(Active {
+            backend: HubSchedulerBackend::new(hub.clone(), store),
+            engine,
+            last_wakeup: None,
+        });
+        Ok(())
+    }
+
+    async fn release_for_ttl_change(&mut self, settings: SchedulerSettings) {
+        // The kit captures TTL at acquisition. A competing scheduler may win the next lease.
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.engine.settings.lease_ttl != settings.lease_ttl)
+            && let Some(active) = self.active.take()
+            && let Err(e) = active.backend.into_store().release().await
+        {
+            tracing::warn!(error = %e, "could not release scheduler lease for TTL change");
+        }
+    }
+    fn step_failed(&mut self, error: &StoreError) {
+        self.last_error = Some(redact::escape(&redact::redact(&error.to_string())));
+        if let Some(active) = &self.active {
+            let store = active.backend.store();
+            if store.is_stopped() || error.is_lease_lost() {
+                self.stopped = Some(StoppedLease::new(store.lease_record()));
+                self.active = None;
+            }
+        }
+    }
+
+    async fn step(
+        &mut self,
+        now: Secs,
+        schedules: Result<ScheduleDefsSnapshot, StoreError>,
+    ) -> Result<(), StoreError> {
+        let Some(active) = self.active.as_mut() else {
+            return Ok(());
+        };
+        match active
+            .engine
+            .step_with_schedules(&mut active.backend, now, schedules)
+            .await
+        {
+            Ok(summary) => {
+                active.last_wakeup = summary.next_wakeup;
+                self.last_error = None;
+                Ok(())
+            }
+            Err(e) => {
+                self.step_failed(&e);
+                Err(e)
+            }
+        }
+    }
+}
+
 struct Shared {
     instance: String,
-    state: Mutex<Option<Active>>,
-    settings: Mutex<LiveSettings>,
+    state: Mutex<Generator>,
     wake: Notify,
     stop: watch::Sender<bool>,
 }
 
 impl Shared {
-    fn new(instance: String, active: Option<Active>) -> Arc<Self> {
+    fn new(instance: String, state: Generator) -> Arc<Self> {
         let (stop, _) = watch::channel(false);
         Arc::new(Self {
             instance,
-            state: Mutex::new(active),
-            settings: Mutex::new(LiveSettings::default()),
+            state: Mutex::new(state),
             wake: Notify::new(),
             stop,
         })
@@ -145,7 +189,7 @@ impl Drop for SchedulerUnit {
 impl Unit for SchedulerUnit {
     async fn checks(&self, _ctx: &Ctx) -> Vec<Check> {
         let guard = self.shared.state.lock().await;
-        let mut checks = match guard.as_ref() {
+        let mut checks = match guard.active.as_ref() {
             Some(active) => vec![
                 Check::ok(
                     "lease",
@@ -158,7 +202,10 @@ impl Unit for SchedulerUnit {
             ],
             None => vec![Check::ok("lease", "standby: waiting for generator lease")],
         };
-        checks.push(self.shared.settings.lock().await.check());
+        if let Some(error) = &guard.last_error {
+            checks.push(Check::warn("step", error, "check the scheduler log"));
+        }
+        checks.push(guard.settings.check());
         checks
     }
 
@@ -203,11 +250,8 @@ impl Unit for SchedulerUnit {
             Err(e) => return Reply::refused(format!("reading schedules failed: {e}")),
         };
         let value = doc.as_ref().map(|doc| &doc.value);
-        let settings = {
-            let mut live = self.shared.settings.lock().await;
-            live.apply(value);
-            live.effective
-        };
+        guard.settings.apply(value);
+        let settings = guard.settings.effective;
         let max_age = i64::from(settings.trigger_max_age);
         if now.saturating_sub(req_at) >= max_age {
             return Reply::refused("stale: trigger exceeds scheduler.trigger_max_age");
@@ -226,21 +270,22 @@ impl Unit for SchedulerUnit {
             return Reply::refused("stale: trigger predates schedule registration");
         }
         let settings_changed = guard
+            .active
             .as_ref()
             .is_some_and(|active| active.engine.settings != settings);
         if settings_changed {
             self.shared.wake.notify_one();
-            Active::release_for_ttl_change(&mut guard, settings).await;
-            if guard.is_none() {
-                match Active::acquire(ctx.hub.clone(), &self.shared.instance, settings).await {
-                    Ok(active) => *guard = Some(active),
+            guard.release_for_ttl_change(settings).await;
+            if guard.active.is_none() {
+                match guard.acquire(&ctx.hub, &self.shared.instance).await {
+                    Ok(()) => {}
                     Err(e) if e.is_held() => {}
                     Err(e) => {
                         return Reply::refused(format!("renewing scheduler ownership failed: {e}"));
                     }
                 }
             }
-            if let Some(active) = guard.as_mut() {
+            if let Some(active) = guard.active.as_mut() {
                 active.engine.settings = settings;
             }
         }
@@ -248,22 +293,10 @@ impl Unit for SchedulerUnit {
             Ok(state) => state,
             Err(e) => return Reply::refused(format!("reading schedule generation failed: {e}")),
         };
-        if state.as_ref().is_none_or(|state| state.generation == 0)
-            && let Some(active) = guard.as_mut()
-        {
-            match active
-                .engine
-                .step_with_schedules(&mut active.backend, now, Ok(snapshot.clone()))
-                .await
-            {
-                Ok(summary) => active.last_wakeup = summary.next_wakeup,
-                Err(e) => {
-                    if e.is_lease_lost() {
-                        *guard = None;
-                        self.shared.wake.notify_one();
-                    }
-                    return Reply::refused(format!("registering schedule failed: {e}"));
-                }
+        if state.as_ref().is_none_or(|state| state.generation == 0) && guard.active.is_some() {
+            if let Err(e) = guard.step(now, Ok(snapshot.clone())).await {
+                self.shared.wake.notify_one();
+                return Reply::refused(format!("registering schedule failed: {e}"));
             }
             state = match schedule_get(hub, &body.schedule).await {
                 Ok(state) => state,
@@ -299,22 +332,10 @@ impl Unit for SchedulerUnit {
             }
             Err(e) => return Reply::refused(format!("queueing trigger failed: {e}")),
         }
-        if let Some(active) = guard.as_mut() {
-            match active
-                .engine
-                .step_with_schedules(&mut active.backend, now, Ok(snapshot))
-                .await
-            {
-                Ok(summary) => active.last_wakeup = summary.next_wakeup,
-                Err(e) => {
-                    tracing::warn!(error = %e, "processing queued trigger failed");
-                    if e.is_lease_lost() {
-                        *guard = None;
-                    }
-                    self.shared.wake.notify_one();
-                }
-            }
-        } else {
+        if guard.active.is_none() {
+            self.shared.wake.notify_one();
+        } else if let Err(e) = guard.step(now, Ok(snapshot)).await {
+            tracing::warn!(error = %e, "processing queued trigger failed");
             self.shared.wake.notify_one();
         }
         Reply::accepted()
@@ -355,36 +376,23 @@ pub async fn start(hub: Arc<dyn Hub>) -> hub::Result<Running> {
 /// the kit [`Running`] handle and the background [`Driver`].
 pub async fn start_with(hub: Arc<dyn Hub>, instance: String) -> hub::Result<(Running, Driver)> {
     let instance = normalize_instance(&instance);
-    let mut live = LiveSettings::default();
-    let doc = live.reload(hub.as_ref()).await?;
+    let mut generator = Generator::default();
+    let doc = generator.settings.reload(hub.as_ref()).await?;
     let schedules = schedules_from_doc(doc.as_ref())?;
-    let initial_active = match Active::acquire(hub.clone(), &instance, live.effective).await {
-        Ok(mut active) => {
-            let now = hub.clock().now().timestamp();
-            match active
-                .engine
-                .step_with_schedules(&mut active.backend, now, Ok(schedules))
+    match generator.acquire(&hub, &instance).await {
+        Ok(()) => {
+            if let Err(e) = generator
+                .step(hub.clock().now().timestamp(), Ok(schedules))
                 .await
             {
-                Ok(summary) => {
-                    active.last_wakeup = summary.next_wakeup;
-                    Some(active)
-                }
-                Err(e) if e.is_lease_lost() => None,
-                Err(e) => {
-                    if let Err(error) = active.backend.into_store().release().await {
-                        tracing::warn!(%error, "could not release lease after startup failure");
-                    }
-                    return Err(HubError::Invalid(e.to_string()));
-                }
+                tracing::warn!(error = %e, "initial scheduler step failed");
             }
         }
-        Err(e) if e.is_held() => None,
+        Err(e) if e.is_held() => {}
         Err(e) => return Err(HubError::Invalid(e.to_string())),
-    };
+    }
 
-    let shared = Shared::new(instance, initial_active);
-    *shared.settings.lock().await = live;
+    let shared = Shared::new(instance, generator);
     let unit = SchedulerUnit {
         shared: shared.clone(),
     };
@@ -447,7 +455,6 @@ async fn drive(hub: Arc<dyn Hub>, shared: Arc<Shared>) {
 
     // Recheck after opening the watches in case a deadline passed during startup.
     let mut skip_initial_wait = true;
-    let mut lease_expiry = None;
     let mut watch_retry_at = None;
 
     loop {
@@ -459,18 +466,20 @@ async fn drive(hub: Arc<dyn Hub>, shared: Arc<Shared>) {
                 let guard = shared.state.lock().await;
                 let clock_now = hub.clock().now();
                 let now = clock_now.timestamp();
-                match guard.as_ref() {
+                match guard.active.as_ref() {
                     Some(active) => {
                         let maint = active.engine.next_maintenance_at(now);
                         let next = active.last_wakeup.map_or(maint, |w| w.min(maint));
                         (false, secs_to_time(next.max(now + 1)))
                     }
                     None => {
-                        let poll = shared.settings.lock().await.effective.generator_poll;
+                        let poll = guard.settings.effective.generator_poll;
                         let retry_at = clock_now + Duration::seconds(i64::from(poll));
                         (
                             true,
-                            lease_expiry.map_or(retry_at, |expiry: Time| expiry.min(retry_at)),
+                            guard
+                                .lease_expiry
+                                .map_or(retry_at, |expiry: Time| expiry.min(retry_at)),
                         )
                     }
                 }
@@ -525,99 +534,74 @@ async fn drive(hub: Arc<dyn Hub>, shared: Arc<Shared>) {
                 }
             }
         }
-        skip_initial_wait = false;
-
         if *stop_rx.borrow() {
             break;
         }
 
-        let mut guard = shared.state.lock().await;
-        if let Some(active) = guard.as_mut()
-            && let Err(e) = active
-                .engine
-                .refresh_if_due(&mut active.backend, hub.clock().now().timestamp())
-                .await
-        {
-            tracing::warn!(error = %e, "scheduler lease refresh failed");
-            if e.is_lease_lost() {
-                *guard = None;
-                skip_initial_wait = true;
-            }
-            continue;
-        }
-        let (settings, doc) = {
-            let mut live = shared.settings.lock().await;
-            let doc = live.reload(hub.as_ref()).await;
-            (live.effective, doc)
-        };
-        Active::release_for_ttl_change(&mut guard, settings).await;
-        if guard.is_none() {
-            lease_expiry = None;
-            match Active::acquire(hub.clone(), &shared.instance, settings).await {
-                Ok(active) => {
-                    tracing::info!(
-                        instance = %shared.instance,
-                        generation = active.backend.lease_generation(),
-                        "scheduler acquired generator lease"
-                    );
-                    *guard = Some(active);
-                }
-                Err(e) if e.is_held() => {
-                    match hgl_ai_kit::lock_get(hub.as_ref(), LEASE_DOC).await {
-                        Ok(Some(lease)) => lease_expiry = Some(lease.until),
-                        Ok(None) => {
-                            // The lease expired or was released during acquisition.
-                            skip_initial_wait = true;
-                        }
-                        Err(error) => {
-                            tracing::warn!(%error, "could not read scheduler lease expiry");
-                            lease_expiry = Some(hub.clock().now() + Duration::seconds(1));
-                        }
-                    }
-                    tracing::debug!(instance = %shared.instance, "scheduler lease held: {e}");
-                    continue;
-                }
-                Err(e) => {
-                    tracing::warn!(instance = %shared.instance, "lease acquire failed: {e}");
-                    continue;
-                }
-            }
-        }
-
-        if let Some(active) = guard.as_mut() {
-            active.engine.settings = settings;
-            let now = hub.clock().now().timestamp();
-            let schedules = doc
-                .and_then(|doc| schedules_from_doc(doc.as_ref()))
-                .map_err(crate::store::StoreError::from);
-            match active
-                .engine
-                .step_with_schedules(&mut active.backend, now, schedules)
-                .await
-            {
-                Ok(summary) => {
-                    active.last_wakeup = summary.next_wakeup;
-                }
-                Err(e) if e.is_lease_lost() => {
-                    tracing::warn!(instance = %shared.instance, "scheduler lost lease: {e}");
-                    *guard = None;
-                    // Re-attempt acquisition immediately (handles clock jumps / expired leases).
-                    skip_initial_wait = true;
-                }
-                Err(e) => {
-                    tracing::warn!(instance = %shared.instance, "scheduler step failed: {e}");
-                }
-            }
-        }
+        skip_initial_wait = drive_once(&hub, &shared).await;
     }
 
-    let active = shared.state.lock().await.take();
+    let active = shared.state.lock().await.active.take();
     if let Some(active) = active {
         let store = active.backend.into_store();
         if !store.is_stopped() {
             let _ = store.release().await;
         }
     }
+}
+
+async fn drive_once(hub: &Arc<dyn Hub>, shared: &Shared) -> bool {
+    let mut guard = shared.state.lock().await;
+    if let Some(active) = guard.active.as_mut()
+        && let Err(e) = active
+            .engine
+            .refresh_if_due(&mut active.backend, hub.clock().now().timestamp())
+            .await
+    {
+        tracing::warn!(error = %e, "scheduler lease refresh failed");
+        guard.step_failed(&e);
+        return guard.active.is_none();
+    }
+
+    let doc = guard.settings.reload(hub.as_ref()).await;
+    let settings = guard.settings.effective;
+    guard.release_for_ttl_change(settings).await;
+    if guard.active.is_none() {
+        guard.lease_expiry = None;
+        match guard.acquire(hub, &shared.instance).await {
+            Ok(()) => {
+                tracing::info!(instance = %shared.instance, "scheduler acquired generator lease")
+            }
+            Err(e) if e.is_held() => {
+                tracing::debug!(instance = %shared.instance, "scheduler lease held: {e}");
+                match hgl_ai_kit::lock_get(hub.as_ref(), LEASE_DOC).await {
+                    Ok(Some(lease)) => guard.lease_expiry = Some(lease.until),
+                    Ok(None) => return true,
+                    Err(error) => {
+                        tracing::warn!(%error, "could not read scheduler lease expiry");
+                        guard.lease_expiry = Some(hub.clock().now() + Duration::seconds(1));
+                    }
+                }
+                return false;
+            }
+            Err(e) => {
+                tracing::warn!(instance = %shared.instance, "lease acquire failed: {e}");
+                return false;
+            }
+        }
+    }
+
+    if let Some(active) = guard.active.as_mut() {
+        active.engine.settings = settings;
+    }
+    let schedules = doc
+        .and_then(|doc| schedules_from_doc(doc.as_ref()))
+        .map_err(StoreError::from);
+    if let Err(e) = guard.step(hub.clock().now().timestamp(), schedules).await {
+        tracing::warn!(instance = %shared.instance, "scheduler step failed: {e}");
+        return guard.active.is_none();
+    }
+    false
 }
 
 #[cfg(test)]
@@ -627,7 +611,7 @@ mod tests {
     use futures::StreamExt;
     use hgl_ai_kit::hub::Deliveries;
     use hgl_ai_kit::hub::memory::{MemoryClient, MemoryHub};
-    use hgl_ai_kit::{Answer, Clock, Draft, Reply, ScriptedClock, State};
+    use hgl_ai_kit::{Answer, Clock, Draft, Level, Reply, ScriptedClock, State};
     use serde::Deserialize;
     use serde_json::{Value, json};
 
@@ -697,6 +681,121 @@ mod tests {
                 .await
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    async fn stopped_generator() -> (MemoryHub, ScriptedClock, Ctx, SchedulerUnit) {
+        let (memory, clock, _, _) = seeded_hub().await;
+        let ctx = Ctx {
+            unit: "scheduler".into(),
+            hub: Arc::new(memory.connect("scheduler")),
+        };
+        let unit = SchedulerUnit {
+            shared: Shared::new("primary".into(), Generator::default()),
+        };
+        // Allow acquisition, then lose the first schedule write.
+        memory.cut(LEASE_DOC, 1);
+        drive_once(&ctx.hub, &unit.shared).await;
+        (memory, clock, ctx, unit)
+    }
+
+    #[tokio::test]
+    async fn generator_recovers_after_unanswered_write_before_expiry() {
+        let (memory, _, ctx, unit) = stopped_generator().await;
+        let reader = memory.connect("watcher");
+        let failed = reader.doc_get(LEASE_DOC).await.unwrap().unwrap();
+        let warning = unit.checks(&ctx).await;
+        assert!(
+            warning
+                .iter()
+                .any(|c| c.level == Level::Warn && c.detail.contains(LEASE_DOC))
+        );
+        memory.cut(LEASE_DOC, 0);
+        drive_once(&ctx.hub, &unit.shared).await;
+        assert_eq!(unit.checks(&ctx).await, warning);
+        drive_once(&ctx.hub, &unit.shared).await;
+        let hb = scheduler_hb(&reader).await.unwrap().unwrap();
+        assert!(hb.lease > failed.revision.0);
+        assert_eq!(hb.schedules, 2);
+        assert!(unit.checks(&ctx).await.iter().all(|c| c.level == Level::Ok));
+    }
+
+    #[tokio::test]
+    async fn generator_recovers_when_takeover_commits_without_a_reply() {
+        let (memory, _, ctx, unit) = stopped_generator().await;
+        let gate = memory.gate(&format!("wrote:{LEASE_DOC}"));
+        tokio::select! {
+            _ = drive_once(&ctx.hub, &unit.shared) => panic!("unexpected takeover reply"),
+            () = gate.reached() => {}
+        }
+        let committed = ctx.hub.doc_get(LEASE_DOC).await.unwrap().unwrap();
+        drive_once(&ctx.hub, &unit.shared).await;
+        let hb = scheduler_hb(ctx.hub.as_ref()).await.unwrap().unwrap();
+        assert!(hb.lease > committed.revision.0);
+        assert!(unit.checks(&ctx).await.iter().all(|c| c.level == Level::Ok));
+    }
+
+    #[tokio::test]
+    async fn startup_survives_a_failed_first_heartbeat() {
+        let (memory, _, _, _) = seeded_hub().await;
+        let hub: Arc<dyn Hub> = Arc::new(memory.connect("scheduler"));
+        memory.cut(HB_DOC, 0);
+        let (running, driver) = start_with(hub, "primary".into()).await.unwrap();
+        running.stop().await.unwrap();
+        driver.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn health_reports_last_failed_step_until_success() {
+        let (memory, _, _, _) = seeded_hub().await;
+        let ctx = Ctx {
+            unit: "scheduler".into(),
+            hub: Arc::new(memory.connect("scheduler")),
+        };
+        let unit = SchedulerUnit {
+            shared: Shared::new("primary".into(), Generator::default()),
+        };
+        memory.cut(HB_DOC, 0);
+        drive_once(&ctx.hub, &unit.shared).await;
+        assert!(
+            unit.checks(&ctx)
+                .await
+                .iter()
+                .any(|c| { c.level == Level::Warn && c.detail.contains(HB_DOC) })
+        );
+        drive_once(&ctx.hub, &unit.shared).await;
+        assert!(unit.checks(&ctx).await.iter().all(|c| c.level == Level::Ok));
+    }
+
+    #[tokio::test]
+    async fn standby_is_healthy_and_respects_another_acquisition() {
+        let (memory, clock, ctx, unit) = stopped_generator().await;
+        // Leave a pending attempt whose write never reached the hub.
+        memory.cut(LEASE_DOC, 0);
+        drive_once(&ctx.hub, &unit.shared).await;
+        clock.advance(Duration::seconds(LEASE_TTL));
+        // A restarted instance can have the same name but a different record.
+        let successor = TimerStore::try_acquire(ctx.hub.clone(), "primary")
+            .await
+            .unwrap();
+        drive_once(&ctx.hub, &unit.shared).await;
+        assert_eq!(
+            hgl_ai_kit::lock_get(ctx.hub.as_ref(), LEASE_DOC)
+                .await
+                .unwrap()
+                .as_ref(),
+            Some(successor.lease_record())
+        );
+        let standby = SchedulerUnit {
+            shared: Shared::new("standby".into(), Generator::default()),
+        };
+        drive_once(&ctx.hub, &standby.shared).await;
+        assert_eq!(
+            standby.checks(&ctx).await,
+            vec![
+                Check::ok("lease", "standby: waiting for generator lease"),
+                LiveSettings::default().check()
+            ]
         );
     }
 
@@ -860,14 +959,12 @@ mod tests {
         driver.stop().await.unwrap();
     }
 
-    async fn step_active(unit: &SchedulerUnit, clock: &ScriptedClock) {
-        let mut state = unit.shared.state.lock().await;
-        let active = state.as_mut().unwrap();
-        active
-            .engine
-            .step(&mut active.backend, clock.now().timestamp())
-            .await
-            .unwrap();
+    async fn step_active(unit: &SchedulerUnit, _clock: &ScriptedClock) {
+        let hub = {
+            let guard = unit.shared.state.lock().await;
+            guard.active.as_ref().unwrap().backend.hub().clone()
+        };
+        assert!(!drive_once(&hub, &unit.shared).await);
     }
 
     struct TriggerFixture {
@@ -885,11 +982,10 @@ mod tests {
                 unit: "scheduler".into(),
                 hub: Arc::new(memory.connect("scheduler")),
             };
-            let active = Active::acquire(ctx.hub.clone(), "primary", SchedulerSettings::default())
-                .await
-                .unwrap();
+            let mut generator = Generator::default();
+            generator.acquire(&ctx.hub, "primary").await.unwrap();
             let unit = SchedulerUnit {
-                shared: Shared::new("primary".into(), Some(active)),
+                shared: Shared::new("primary".into(), generator),
             };
             step_active(&unit, &clock).await;
             Self {
@@ -982,21 +1078,13 @@ mod tests {
             unit: "scheduler".into(),
             hub: Arc::new(memory.connect("scheduler")),
         };
-        let store = TimerStore::try_acquire(ctx.hub.clone(), "primary")
-            .await
-            .unwrap();
+        let mut generator = Generator::default();
+        generator.acquire(&ctx.hub, "primary").await.unwrap();
         let active = SchedulerUnit {
-            shared: Shared::new(
-                "primary".into(),
-                Some(Active {
-                    backend: HubSchedulerBackend::new(ctx.hub.clone(), store),
-                    engine: SchedulerEngine::new("primary"),
-                    last_wakeup: None,
-                }),
-            ),
+            shared: Shared::new("primary".into(), generator),
         };
         let standby = SchedulerUnit {
-            shared: Shared::new("standby".into(), None),
+            shared: Shared::new("standby".into(), Generator::default()),
         };
         let request = |id: &str, seq| {
             let (env, body) =
@@ -1077,7 +1165,7 @@ mod tests {
             hub: Arc::new(memory.connect("scheduler")),
         };
         let standby = SchedulerUnit {
-            shared: Shared::new("standby".into(), None),
+            shared: Shared::new("standby".into(), Generator::default()),
         };
         let (env, body) = Draft::new(TRIGGER_KIND, json!({"schedule": "watch", "by": "operator"}))
             .id("before-replacement")

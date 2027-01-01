@@ -107,9 +107,11 @@ async fn refresh(ingress: &Ingress, repo: &ForgejoForge, pr: u64) -> Result<bool
         return Ok(false);
     };
     drop(guard);
-    let Some(head) = crate::sha_at(&doc.value, "/open_head") else {
+    // Ready can be waiting for this read before its first publication.
+    let head = crate::sha_at(&doc.value, "/open_head");
+    if head.is_none() && doc.value["unpublished"] != true {
         return Ok(false);
-    };
+    }
     let mut seen = order::progress(&doc.value)?;
     let pull = repo
         .pr_value(&repo.repo, pr, crate::MAX_JSON)
@@ -118,7 +120,7 @@ async fn refresh(ingress: &Ingress, repo: &ForgejoForge, pr: u64) -> Result<bool
     if pull["number"] != pr || pull["state"] != "open" || !sync::local_head(repo, &pull) {
         return Ok(false);
     }
-    let moved = pull["head"]["sha"] != head;
+    let moved = head.is_some_and(|head| pull["head"]["sha"] != head);
     // A first exact observation lives outside Progress until the next
     // move. Even a return to the published head must leave it replayable.
     let observed = doc.value.get("observed_head").is_some();
