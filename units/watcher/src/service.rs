@@ -59,17 +59,21 @@ impl Picture {
     }
 
     /// The trees of each host whose document is a whole `doc.state.host.v2`, for the
-    /// largest and the over-budget ones, and the keys left out as they name another row.
+    /// largest and the over-budget ones, and a fault for each row that those lists leave out.
     pub fn tree_sizes(&self) -> (Vec<HostTree>, Vec<String>) {
-        let (mut trees, mut misnamed) = (Vec::new(), Vec::new());
+        let (mut trees, mut faults) = (Vec::new(), Vec::new());
         for host in &self.hosts {
             if disk::lists_every_tree(host) && schema::accepts(HOST_V2, host) {
                 let (rows, bad) = disk::trees_from_host(host);
                 trees.extend(rows);
-                misnamed.extend(bad);
+                let doc = format!("{HOST_PREFIX}{}", host["host"].as_str().unwrap_or(""));
+                faults.extend(
+                    bad.iter()
+                        .map(|key| format!("{doc}: tree key {key} names another tree")),
+                );
             }
         }
-        (trees, misnamed)
+        (trees, faults)
     }
 }
 

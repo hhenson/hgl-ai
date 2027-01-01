@@ -134,6 +134,15 @@ pub fn lists_every_tree(doc: &Value) -> bool {
     rows("tree_inventory").is_none_or(|all| rows("trees") == Some(all))
 }
 
+/// A count or a number of a document, by its value: the schema's `integer` takes `12.0` too.
+/// A float without a fraction below 2^64 is that integer exactly.
+fn whole(value: &Value) -> Option<u64> {
+    value.as_u64().or_else(|| {
+        let n = value.as_f64()?;
+        (n.fract() == 0.0 && (0.0..18_446_744_073_709_551_616.0).contains(&n)).then_some(n as u64)
+    })
+}
+
 /// Whether the key of a `doc.state.host.v2` row names that row: the reader check of
 /// `cmd.tree.list.v1`. Only v2's own row has no key.
 fn key_names_row(host: &str, row: &Value) -> bool {
@@ -147,7 +156,7 @@ fn key_names_row(host: &str, row: &Value) -> bool {
             .is_some_and(|repo| key == format!("{host}={repo}"));
     }
     let task = &row["task"];
-    let (Some(repo), Some(issue)) = (task["repo"].as_str(), task["issue"].as_u64()) else {
+    let (Some(repo), Some(issue)) = (task["repo"].as_str(), whole(&task["issue"])) else {
         return false;
     };
     if let Some(seat) = row["seat"].as_str() {
@@ -174,14 +183,14 @@ pub fn trees_from_host(doc: &Value) -> (Vec<HostTree>, Vec<String>) {
             misnamed.extend(key.map(str::to_owned));
             continue;
         }
-        let Some(size_bytes) = t["size_bytes"].as_u64() else {
+        let Some(size_bytes) = whole(&t["size_bytes"]) else {
             continue;
         };
         let label = if let Some(key) = key {
             key.to_owned()
         } else if let (Some(repo), Some(issue), Some(seat)) = (
             t["task"]["repo"].as_str(),
-            t["task"]["issue"].as_u64(),
+            whole(&t["task"]["issue"]),
             t["seat"].as_str(),
         ) {
             let review = if t["review"] == true { ", review" } else { "" };
@@ -193,7 +202,7 @@ pub fn trees_from_host(doc: &Value) -> (Vec<HostTree>, Vec<String>) {
             host: host.to_owned(),
             label,
             size_bytes,
-            build_bytes: t["build_bytes"].as_u64(),
+            build_bytes: whole(&t["build_bytes"]),
         });
     }
     (trees, misnamed)

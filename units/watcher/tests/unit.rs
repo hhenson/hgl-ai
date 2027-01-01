@@ -2660,8 +2660,8 @@ async fn disk_output_uses_the_current_rules_count() {
     assert!(with_default.contains("host-a=small"));
 }
 
-/// The lists of `watcher check` for one host with `trees` and State's `inventory` beside it.
-async fn disk_lists(trees: Value, inventory: Option<Value>) -> String {
+/// `watcher check` of one host with `trees`, `free` GB and State's `inventory` beside it.
+async fn disk_check(trees: Value, free: u64, inventory: Option<Value>) -> command::WithValue {
     let (mem, clock) = MemoryHub::scripted();
     mem.connect("rules")
         .doc_create(
@@ -2672,7 +2672,7 @@ async fn disk_lists(trees: Value, inventory: Option<Value>) -> String {
         .unwrap();
     let mut host = json!({
         "host": "host-a", "updated_at": utc_stamp(clock.now()), "free_measured": true,
-        "work_root_free_gb": 1, "min_free_gb": 10,
+        "work_root_free_gb": free, "min_free_gb": 10,
         "folded": {"place": 1, "id": "h1"}, "trees": trees
     });
     if let Some(rows) = inventory {
@@ -2682,12 +2682,16 @@ async fn disk_lists(trees: Value, inventory: Option<Value>) -> String {
         .doc_create("doc.state.host.host-a", host)
         .await
         .unwrap();
-    let err = cmd::run_check(&mem.connect("watcher")).await.unwrap_err();
-    let text = err
-        .downcast_ref::<command::WithValue>()
+    cmd::run_check(&mem.connect("watcher"))
+        .await
+        .unwrap_err()
+        .downcast()
         .unwrap()
-        .text
-        .clone();
+}
+
+/// The text of that check on a full disk.
+async fn disk_lists(trees: Value, inventory: Option<Value>) -> String {
+    let text = disk_check(trees, 1, inventory).await.text;
     assert!(text.contains("disk critical on host-a"), "{text}");
     text
 }
@@ -2764,12 +2768,51 @@ async fn a_tree_whose_key_names_another_row_is_left_out_and_named() {
     assert_eq!(labels, good.iter().map(key).collect::<Vec<_>>());
     assert_eq!(misnamed, bad.iter().map(key).collect::<Vec<_>>());
 
-    let text = disk_lists(json!([good[0], bad[2]]), None).await;
-    for line in text.lines() {
-        let left_out = line.starts_with("trees left out");
-        assert_eq!(line.contains("host-a=demo=13"), left_out, "{text}");
+    // The check is incomplete, also where nothing else is wrong, and its disk check goes on.
+    for (free, stalls) in [(1, 1), (100, 0)] {
+        let err = disk_check(json!([good[0], bad[2]]), free, None).await;
+        let fault = "doc.state.host.host-a: tree key host-a=demo=13 names another tree";
+        assert_eq!(err.value["state_errors"], json!([fault]));
+        assert_eq!(err.value["stalls"].as_array().unwrap().len(), stalls);
+        assert!(!err.text.contains("fleet healthy"), "{}", err.text);
+        assert!(!err.text.contains("host-a=demo=13"), "{}", err.text);
+        assert!(err.text.contains("host-a=demo=12"), "{}", err.text);
     }
-    assert!(text.contains("trees left out"), "{text}");
+}
+
+#[test]
+fn a_tree_row_is_read_by_the_value_of_its_numbers() {
+    let read = |key: &str, issue: Value| {
+        let doc = json!({"host": "host-a", "folded": {"place": 1, "id": "h1"}, "trees": [
+            {"key": key, "task": {"repo": "demo", "issue": issue}, "review": false,
+             "size_bytes": 4e9, "build_bytes": 3e9}]});
+        assert!(schema::accepts("doc.state.host.v2", &doc), "{doc}");
+        disk::trees_from_host(&doc)
+    };
+    let (trees, misnamed) = read("host-a=demo=12", json!(12.0));
+    assert!(misnamed.is_empty(), "{misnamed:?}");
+    assert_eq!(
+        (trees[0].size_bytes, trees[0].build_bytes),
+        (4_000_000_000, Some(3_000_000_000))
+    );
+    // 2^53 and the next integer, which no float holds.
+    let (even, odd) = (
+        "host-a=demo=9007199254740992",
+        "host-a=demo=9007199254740993",
+    );
+    for (key, issue, same) in [
+        (even, json!(9_007_199_254_740_992.0), true),
+        (odd, json!(9_007_199_254_740_992.0), false),
+        (odd, json!(9_007_199_254_740_993_u64), true),
+        (even, json!(9_007_199_254_740_993_u64), false),
+    ] {
+        let (trees, misnamed) = read(key, issue.clone());
+        assert_eq!(
+            (trees.len(), misnamed.len()),
+            (usize::from(same), usize::from(!same)),
+            "{key} {issue}"
+        );
+    }
 }
 
 #[tokio::test]
