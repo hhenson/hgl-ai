@@ -504,24 +504,23 @@ Before step 1 the script runs `hgl-ai install login` again for each login that w
    `main`, use the proposed admission of step 7 before clearing the hold. For an
    unmarked task with no work left beyond `main`, record the check and let the rule
    start it. A marked task without a provable chain stays held.
-4. **The owner's words are read now,** after the last turn has ended and not before the
-   hold: a turn that still ran could ask a question. A question is on v2's list only when
-   v2's console has folded its event into the thread's record: `hgl-ai ask` returns when
-   the event is published, and the list reads the records (`crates/owner/src/lib.rs`). So
-   a console that is stopped too soon leaves the last question on no list. v2's faces are
-   stopped, so the owner answers nothing more there. Then the owner stream's end and the
-   console's place on it are read from v2's hub, since v2 has no command for that. Where
-   the console stopped short of the end, it is started, left until its place is the end,
-   and stopped again, and both are read again. The lists are made only after a stop that
-   left nothing to fold. One has each question that is open, with its change. The other
-   has each answer that still waits for its seat. Such an answer must be on its task's
-   issue, and it is written there where it is not: the worker that takes the task up in v3
-   is given the issue with its thread, and is not the seat that asked.
+4. **Settle the owner's questions in v2.** After the last turn, keep the holds and
+   leave v2's faces running. An ask can still be waiting to fold into the console's
+   records (`crates/owner/src/lib.rs`). Compare the console's place with the owner
+   stream's end on v2's hub. Once caught up, list the open questions and their changes.
+   The owner answers each in v2. Keep the switch here while any question is open.
+
+   Stop the faces and check the stream and records again. If the console stopped
+   short or a question remains, restart the faces and repeat the check. Export the
+   settled threads and decisions for step 7. List each answer still waiting for a
+   seat and verify it on the task issue, writing it there if missing. The v3 worker
+   gets the issue with its thread.
 5. **One set.** Deploy's set is the one that the pilot ended on, and each unit
    in it passed its release tests. Step 2 left deploy with nothing to do, and nothing lands under the hold,
    so the set does not move. The install unit brings every stopped host to it. So every
    host starts one set.
-6. **Stop.** v2's services stop on every host, subject to the exception in [When v2 goes](#when-v2-goes).
+6. **Stop.** Only after step 4 confirms no open question, stop v2's services on
+   every host, subject to the exception in [When v2 goes](#when-v2-goes).
 7. **Start.** In this order:
    - The rules document takes what changed in v2 since it was filled: the command of
      "What must be true first", run again. It writes the rows that v2 changed. A row that
@@ -550,8 +549,11 @@ Before step 1 the script runs `hgl-ai install login` again for each login that w
      builds its picture from that.
    - The operator checks the v2 export with `hgl-ai thread import FILE --dry-run`,
      then runs `hgl-ai thread import FILE`. [Import](../../units/owner/README.md#what-is-old-comes-in-once)
-     brings in threads and decisions once with no note or event. Verify questions
-     and answers against step 4 before clearing the fleet hold.
+     brings in threads and decisions once with no note or event. An imported open
+     question stays v2's. v3 takes no answer for it and the lander can hold the change.
+     Check each imported answer against step 4. On a gap, keep the fleet and affected
+     tasks held. Restore v2's answer path, settle the question there and import the
+     updated record before release.
    - **Every carried task is put under a hold of its own.** A hold of v3 can cover one
      task, and by rule the coordinator binds no worker and gives out no task that a hold
      covers. So a task of step 3's list gets no step here. It has no decision and no
@@ -685,7 +687,9 @@ Before step 1 the script runs `hgl-ai install login` again for each login that w
    of this: N is at one, and the rule starts the next. The same is done for every task
    that closes before the first landing and leaves none in hand.
 
-   **Release check.** Read back the rules document for each task on the list.
+   **Release check.** Verify the step 4 answers in v3 and on the issues. Keep the
+   holds if an imported question is still open. Read back the rules document for
+   each task on the list.
    Each exception or deferred task must still be held. For each admission check
    the recorded step and the writer evidence in step 7. Only verified unmarked
    tasks with no work beyond `main` need neither. Keep the fleet hold on any gap.
@@ -696,7 +700,7 @@ What v3 does not have after step 7, and what is done about each:
 | --- | --- |
 | A note that was not delivered | The coordinator decides again from the forge. An answer of the owner among them is on its task's issue (step 4), which the worker that takes the task up is given. |
 | A Ready, a receipt, a sign-off, a build result or a verdict | v3 reads none of them from the forge. A pull request is not a role's Ready, and a review there is not a receipt ([page 4](4-workflows.md), workflow 3). So each open task starts in v3 at its `assign`, whatever it had in v2: to the coordinator a task that v2 claimed and that v3 has no decision for is a ready one. A task that had a tree of its own in v2 is not left to that rule, but an unmarked one that v2 wrote nothing of (step 7). Step 7 holds each other one that step 3 does not keep, and step 8 gives it to an account of the family that had it, or to the control seat that had it. One that step 3 keeps from every worker, for a tip that is not on the forge, for writers that are not known or for a mark with no commit beyond `main`, goes to none until that is mended. The role makes the tree from the pushed branch. The agent finds the work as it stands, with v2's findings on the pull request, and says when it is done. Then come the `ready` build, Ready, a full review, the architect's sign-off where the owner's bar asks for it, and the gate. For a change in flight that is one more turn, build, round of review and gate. So step 1 lets the changes that are Ready land first. |
-| An open question to the owner | Read after the last turn, with v2's faces stopped (step 4), and opened in v3 before the fleet's hold is cleared (step 7), so v3's lander finds it on its own hub. Before the release nothing can land: v3 has no evidence for any change. |
+| An open question to the owner | Settle it in v2 before stopping its services. Import the answered thread and verify it before release. |
 | What each account has left | The seat adaptors read the vendors again. |
 | What v2 resolved on a review thread | No resolution carries. Inventory the existing threads as open. Automated listing is pending. |
 | A task's tree | v3 makes its own from the pushed branch, which step 3 read back. Work that step 3 pushed to a ref of its own is named on the task's issue. v2's tree stays on disk until v2 is removed. |
@@ -737,7 +741,9 @@ checked in this order.
    twice, under one thread's name, and that changes nothing.
 
 Then the questions are read. An answer that v3 gave needs no list: it is on its issue.
-Then v3's services stop.
+Before stopping v3, run the lander's writer check below for every open task with
+a v3 decision. Keep the holds and v3 running if the check is unavailable or
+inconclusive. Save each result with its forge head, then stop v3's services.
 
 v2's hub is then as it was at its stop, and that is not yet what must run. Its list lacks
 the pilot repository. Its pool lacks the builder of the pilot's host, which stays with v3:
@@ -873,23 +879,15 @@ The webhooks and the protection are the forge's configuration, and install's.
   rule goes by the families that its own bridges recorded for a task's trees (ROLE-11,
   `docs/roles.md`; `author_families`, `crates/gh/src/state.rs`), and its land check adds
   a ledger for each pull request (`crates/gh/src/authors.rs`). Neither has a turn of
-  v3's. So the script reads the families when v3's last turn has ended and before its
-  services stop, for every open task that has a decision of v3's coordinator, whether it
-  has a tree of its own in v2 or none. They are the families of the turns of v3 that could
-  write the task's branch, which each turn's event says (`evt.bridge.turn`): the
-  implementor's, under each of its bindings, and a control seat's on a task that it works
-  itself. A reviewer's turn runs in the same tree and is not one. With them go the
-  families that a carried task's step named. They are set against v2's writers of the
-  task, the whole set of the switch's step 3. Such a turn whose event names no family
-  counts as a family that is not known, and so does a task whose turns do not make a whole
-  chain (the next paragraph). A pin updater's turn names none and adds no writer. A task
-  that crossed both ways is among these. v3 binds a task's implementor again when an
+  v3's. Use the lander's results saved before stopping v3, with or without a tree
+  in v2. Compare the families with v2's full set from switch step 3. A task that crossed
+  both ways is among these. v3 binds a task's implementor again when an
   allowance is spent
   ([page 4](4-workflows.md#12-a-worker-is-bound-again)), which can be on an account of
   another family, and v2's tree still names the first family alone. Where v3's turns
   have a family that v2's writers lack, or the task was marked, keep its row and
-  record the full set from both stacks on the task issue and switch issue. Check
-  the chain through the returned head. Keep the task held where its head or writers
+  record the full set from both stacks on the task issue and switch issue. Match
+  the returned head to the lander's result. Keep the task held where its head or writers
   are unproved. Its pull request gets `hold`. Where the task's branch has a commit
   beyond `main` and no pull request, opening one needs the pending operator write.
   Where a pull request comes later, from work that was pushed late or to a ref of its own, the
@@ -915,26 +913,17 @@ The webhooks and the protection are the forge's configuration, and install's.
   reason recorded (`--over-cap`), as its runbook has it for an item in flight that cannot
   land otherwise.
 
-  **The events that the hub has are not taken for all the turns.** A turn whose event was
-  lost names nothing, an unknown family as little as a known one, and the task's other
-  turns would then pass for the whole of its change: v2 could give the review to the
-  family of the lost turn. So the script makes the lander's own test
-  ([page 3](3-contracts.md#lander); [page 4](4-workflows.md), workflow 3) on the head that
-  it hands back, which is the one that the forge has for the task's branch. First each
-  bridge gives the task's turns again from its documents of the task's workers and topics,
-  which keep every turn's end as it was published, and the statement that an owed round
-  end was done (`hgl-ai bridge override turns TASK`). A turn's event that a unit set aside
-  is given again (`unskip`). Then the ends that could write must make an unbroken chain to
-  that head: from a commit of `main`, or for a carried task from the head that its step
-  named. Where they do, the task's families are those of the chain's links and of the
-  step. Where the chain still breaks, who wrote the head is not known, whatever families
-  the task's other turns name: a bridge does not answer, a document is gone, or another
-  hand pushed. The task then has a family that is not known. It gets its row and its
-  `hold` so, the row names the head at which the chain breaks, and v2's rule leaves no
-  seat for its review, as above. It counts as known again only when the missing end is
-  found and the chain is read whole. Work that is pushed after this read, from a tree of
-  v3's that failed the tip check, moves the head past the chain: the writers of that head
-  are not known either, and its row says so.
+  **Return prerequisite.** The [lander's operator commands](../../units/lander/README.md#operator-commands)
+  still lack a command to check a task's writers at the exact forge head. The command
+  must use the [lander's own check](../../units/lander/docs/sources.md#sources) and
+  report the full set including carried families (hgl-ai#2420, comment 89853,
+  review 11206 line C). The script records the result while v3 is running.
+  It never rebuilds a chain from events.
+
+  Keep the task and pull request held if the command is unavailable, its result is
+  inconclusive or the head moves. Record the head and unknown writers on the switch
+  issue. Recover missing ends where possible with `hgl-ai bridge override turns TASK --reason TEXT`
+  or `unskip` for a message set aside, then repeat the lander check before release.
 - **A thread that v3 resolved is open again in v2.** v2 reads a thread that has no record
   on its own hub as open (`crates/forge/src/forge/forgejo/findings.rs`), and v3's records
   are v3's. So after the return a review thread that was opened or resolved under v3
@@ -1126,7 +1115,8 @@ Each is filed against hgl-ai#2379.
 | The two files in each served repository, from the revision in force on v2's hub | Each repository, through v2 | The converter |
 | The pilot repository's five steps placed, and the two that a tester cannot run from the artifacts (`gradle`, `documentation-fixture`) settled and proven | The pilot repository | The builder and the tester |
 | The rules document filled from v2, and again at the switch: the accounts, the model mix, the control seats, N and the limits from v2's seats and caps | The rules unit | The rules unit |
-| The owner's open questions and undelivered answers carried from v2 | The owner unit | The owner unit |
+| Answers settled in v2, imported threads and undelivered answers checked on the issues | The owner unit | The owner unit |
+| Pending writer check for the return, using the lander's own code at the forge head | The lander | The lander |
 | Pending carried step: an admission, which sets aside the count, the mix, the order and the repository's cap, and keeps the limit and the check of the reviews; its form for a control seat's task (`--seat`), with the head and the families in the decision, from which the bridge stamps the topic's first turn; and `--wrote` with one family at least | `contracts/`, the coordinator, the bridge | The coordinator's and the bridge's contracts |
 | A repository that v3 follows and does not serve | The forge adaptor, the coordinator and the lander, one task for each | Those units |
 | The role chooses an OS and processor from `unit.toml` | roles | The unit’s declared platforms |

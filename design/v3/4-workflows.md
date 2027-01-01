@@ -174,12 +174,10 @@ sequenceDiagram
   summary. A live waiver for this head can end the wait. A flow omitting that need
   allows Ready on push. [Pin updates](../../units/roles/README.md#pins) use their own
   push check and no Ready build.
-- To ask the builder for a build before the work is done, an agent types `hgl-ai build run`
-  and ends its turn. That build is `iterate`, of the head that the round end pushed, so a
-  debug or a test can later be given exactly what was built. `hgl-ai test run` asks
-  for tests: named tests of the unit's recipe, or tests of its own (workflow 9). The
-  summary goes to the model, to that seat only, and a pass never publishes Ready. Neither
-  counts for the change.
+- An implementor ends a turn with `hgl-ai roles run-build` to ask for an `iterate`
+  build of the pushed head. With `--tests A,B` the request names steps of the unit's
+  test recipe. The tester takes that selection from `evt.builder.built` on success.
+  The summary goes to that seat and a pass never publishes Ready.
 - A build or a test run that cannot run gives no note and no result. It ends in
   `evt.builder.not_run` or `evt.tester.not_run`, with its reason. So nothing goes to the
   author (builder 8), and the seat keeps waiting. The coordinator requeues it by rule.
@@ -843,11 +841,11 @@ sequenceDiagram
 
 ```mermaid
 sequenceDiagram
-    participant Ro as roles (implementor or reviewer)
+    participant Ro as roles (test writer)
     participant B as bridge
     participant Bu as builder (the one of that build)
     participant Te as tester
-    Ro->>Ro: the agent writes tests of its own and types hgl-ai test run
+    Ro->>Ro: the test writer runs hgl-ai roles run-tests --steps A,B
     Ro-->>B: turn result (the tests, the build they are for, how many times)
     B->>Bu: req.builder.run (custom, the tests, against the artifacts of that build)
     B->>B: publishes evt.bridge.turn (ended), the seat waits
@@ -860,8 +858,8 @@ sequenceDiagram
 - Crosses: roles, bridge, builder, tester, cap.
 - The tester runs two kinds of tests (the owner, 2026-12-18). Release testing follows the
   required recipes and gives the verdicts (workflow 4). An implementor or reviewer asks
-  for custom tests while developing a feature. The testing skill teaches the model how,
-  and `hgl-ai test run` with the tester is the tooling.
+  for custom tests while developing a feature. The test writer requests the custom
+  build with `hgl-ai roles run-tests`.
 - A custom test is a script, or code compiled against the unit's standard artifacts. The
   builder compiles and packs it, and does not build the unit again. The tester runs it on
   the artifacts, and does not need the source.
@@ -869,8 +867,9 @@ sequenceDiagram
   on another host. So it starts warm, from that build's artifacts and output (builder
   13). Where that builder no longer holds them, the custom build is cold and its summary
   says so.
-- Named tests of the unit's own recipe need no build. The role asks the tester for them
-  directly (`req.tester.run`), on the build it names, as many times as it asks.
+- The role sends the test selection through the bridge in `req.builder.run`. The
+  tester takes it from `evt.builder.built`. The bridge's separate `req.tester.run`
+  support is a [sender right](3-contracts.md#who-may-ask-what), outside this turn path.
 - The summary goes to the seat that asked and to no other. A custom test gives no verdict
   and counts for no change. The run still states its start and its end as events
   (`evt.tester.run`), as every run does, so the task's row shows it while it runs. It is
