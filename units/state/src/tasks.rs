@@ -174,18 +174,19 @@ struct Hold {
 }
 
 // What a blocked note says, its place, and what of its `waits_for` is not over
-// as far as the owner's questions tell.
+// as far as the owner's questions tell. `awaited` is None without a list that
+// counts, and empty once every entry is over.
 #[derive(Clone, Serialize, Deserialize)]
 struct BlockedNote {
     place: u64,
     text: String,
-    awaited: Vec<Awaited>,
+    awaited: Option<Vec<Awaited>>,
     named: Option<NamedWait>,
 }
 
 impl BlockedNote {
-    fn new(place: u64, text: String, awaited: Vec<Awaited>) -> Self {
-        let named = named_wait(&awaited);
+    fn new(place: u64, text: String, awaited: Option<Vec<Awaited>>) -> Self {
+        let named = awaited.as_deref().and_then(named_wait);
         Self {
             place,
             text,
@@ -195,13 +196,18 @@ impl BlockedNote {
     }
     fn awaits(&self, ask: &str) -> bool {
         let thread = |entry: &Awaited| matches!(entry, Awaited::Thread(id) if id == ask);
-        self.awaited.iter().any(thread)
+        self.awaited.iter().flatten().any(thread)
+    }
+    /// Whether it named what it waits for, and all of that is over.
+    fn is_over(&self) -> bool {
+        self.awaited.as_ref().is_some_and(Vec::is_empty)
     }
     /// Takes a question that is over off the list.
     fn resolve(&mut self, ask: &str) {
-        self.awaited
-            .retain(|entry| !matches!(entry, Awaited::Thread(id) if id == ask));
-        self.named = named_wait(&self.awaited);
+        if let Some(awaited) = &mut self.awaited {
+            awaited.retain(|entry| !matches!(entry, Awaited::Thread(id) if id == ask));
+            self.named = named_wait(awaited);
+        }
     }
     /// What the task waits for by this note, and the detail.
     fn wait(&self) -> (String, String) {
@@ -237,7 +243,8 @@ struct Stopped {
 
 #[derive(Clone, Serialize, Deserialize)]
 struct ReportedBlock {
-    ask: Option<String>,
+    // Of its envelope and of its `waits_for`.
+    asks: Vec<String>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -695,11 +702,12 @@ impl Work {
     fn block(&mut self, e: &Event, on: &str, detail: &str, fleet: &Fleet) {
         let place = e.msg.place.seq;
         let mut ask = e.about["ask"].as_str().map(str::to_owned);
-        if ask.is_none() && e.kind == "evt.coordinator.decision" && e.b["action"] == "escalate" {
+        let escalates = e.kind == "evt.coordinator.decision" && e.b["action"] == "escalate";
+        let escalated = e.b["trigger"].as_u64().filter(|_| escalates);
+        if ask.is_none() {
             // An escalated block names only its event. It waits on the same
             // question, so what ends that wait ends this one.
-            let trigger = e.b["trigger"].as_u64();
-            ask = trigger.and_then(|at| self.blocked_asks.get(&at).cloned());
+            ask = escalated.and_then(|at| self.blocked_asks.get(&at).cloned());
         }
         if e.kind == "evt.roles.blocked" {
             if let Some(ask) = &ask {
@@ -715,7 +723,25 @@ impl Work {
             if let Some(turn) = turns.next()
                 && turns.next().is_none()
             {
-                turn.reported = Some(ReportedBlock { ask: ask.clone() });
+                let listed = awaited(e).unwrap_or_default();
+                let listed = listed.into_iter().filter_map(|entry| match entry {
+                    Awaited::Thread(id) => Some(id),
+                    _ => None,
+                });
+                turn.reported = Some(ReportedBlock {
+                    asks: ask.iter().cloned().chain(listed).collect(),
+                });
+            }
+        }
+        // A report whose every entry is over starts no wait, and neither does
+        // its escalation, nor one that comes after the end of its question.
+        if let Some(note) = &self.blocked_note {
+            let late = escalated == Some(note.place);
+            let asked = ask.as_ref().filter(|_| late && note.awaited.is_some());
+            if (note.is_over() && (late || note.place == place))
+                || asked.is_some_and(|ask| !note.awaits(ask))
+            {
+                return;
             }
         }
         // Nothing will answer a closed question, whichever event came first.
@@ -724,7 +750,7 @@ impl Work {
         let closed = |id: &String| fleet.closed_asks.contains(id);
         if ask.as_ref().is_some_and(closed) {
             let note = self.blocked_note.as_ref();
-            if !note.is_some_and(|note| note.place == place && !note.awaited.is_empty()) {
+            if !note.is_some_and(|note| note.place == place && note.awaited.is_some()) {
                 return;
             }
             ask = None;
@@ -831,7 +857,7 @@ impl Work {
                     .keys()
                     .find(|key| matches!(key, Wait::Owner { place, .. } if *place == stopped.wait))
                 && let Some(wait) = self.waiting.remove(&key.clone())
-                && !note.awaited.is_empty()
+                && !note.is_over()
             {
                 stopped.wait = note.place;
                 rest = Some((note.place, note.wait(), wait));
@@ -1280,7 +1306,9 @@ impl Work {
                     // The end confirms a block already projected during this
                     // turn, even if an answer or unblock has since cleared it.
                     let ask = e.about["ask"].as_str();
-                    if reported.is_some_and(|block| ask.is_none() || ask == block.ask.as_deref()) {
+                    if reported.is_some_and(|block| {
+                        ask.is_none_or(|ask| block.asks.iter().any(|id| id == ask))
+                    }) {
                         return;
                     }
                     // A park for another cause does not say that the seat
@@ -1446,10 +1474,12 @@ impl Work {
             "evt.roles.blocked" => {
                 let said: Vec<_> = text(&b["text"]).split_whitespace().collect();
                 let text = single_line(&said.join(" "), 200);
-                let mut awaited = awaited(e).unwrap_or_default();
+                let mut awaited = awaited(e);
                 // A question can close before the report that names it comes.
                 let closed = |id: &String| fleet.closed_asks.contains(id);
-                awaited.retain(|entry| !matches!(entry, Awaited::Thread(id) if closed(id)));
+                if let Some(awaited) = &mut awaited {
+                    awaited.retain(|entry| !matches!(entry, Awaited::Thread(id) if closed(id)));
+                }
                 let note = BlockedNote::new(e.msg.place.seq, text, awaited);
                 let (on, detail) = note.wait();
                 self.blocked_note = Some(note);
@@ -1723,8 +1753,9 @@ impl Work {
                 matches!(key, Wait::Admission { paused: true, .. }),
             );
         }
-        // The label outlasts the wait that the note began.
-        if let Some(note) = self.block_named() {
+        // The label outlasts the wait that the note began, unless the note
+        // named what it waited for and all of that is over.
+        if let Some(note) = self.block_named().filter(|note| !note.is_over()) {
             return match &note.named {
                 Some(named) => ("WAITING", &named.on, &named.detail, false),
                 None => ("WAITING", "owner", &note.text, false),

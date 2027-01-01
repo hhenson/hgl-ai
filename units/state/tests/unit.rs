@@ -9640,11 +9640,19 @@ async fn a_question_that_ends_leaves_what_else_the_block_waits_for() {
             let mut orders = vec![
                 vec![said.clone(), end.clone()],
                 vec![said.clone(), escalate.clone(), end.clone()],
+                vec![said.clone(), label(), end.clone()],
+                vec![said.clone(), escalate.clone(), label(), end.clone()],
             ];
-            // The label outlasts a wait, so it is for one that goes on.
-            if left.is_some() {
-                orders.push(vec![said.clone(), label(), end.clone()]);
-                orders.push(vec![said.clone(), escalate.clone(), label(), end.clone()]);
+            let late = [said.clone(), end.clone(), escalate.clone()];
+            // An escalation stands for the question of the envelope alone. Without
+            // one, a late escalation is about what is left.
+            if left.is_some() && said["env"]["about"]["ask"].is_null() {
+                let state = last_state(&late).await;
+                assert_eq!(state["for"], "owner", "{state}");
+                assert_eq!(state["detail"], "waiting for a dependency", "{state}");
+            } else {
+                orders.push([&late[..], &[label()]].concat());
+                orders.push(late.into());
             }
             for events in orders {
                 let state = last_state(&events).await;
@@ -9662,16 +9670,31 @@ async fn a_question_that_ends_leaves_what_else_the_block_waits_for() {
     assert_eq!(state["for"], "owner", "{state}");
     assert_eq!(state["detail"], "blocked", "{state}");
     // The question closed before the report came.
-    let state = last_state(&[label(), close, asked(json!([issue, later]))]).await;
+    let state = last_state(&[label(), close.clone(), asked(json!([issue, later]))]).await;
     assert_eq!(state["for"], "change", "{state}");
     assert_eq!(state["detail"], "demo#41, other", "{state}");
+    let mut escalate_late = escalate.clone();
+    escalate_late["body"]["trigger"] = json!(3);
+    for said in [blocked_on(json!([thread])), asked(json!([thread]))] {
+        let events = [label(), close.clone(), said, escalate_late.clone()];
+        for state in [
+            last_state(&events[1..3]).await,
+            last_state(&events[..3]).await,
+            last_state(&events).await,
+        ] {
+            assert_eq!(state["name"], "QUEUED", "{state}");
+        }
+    }
     // The end of the turn that said it brings the question back no more.
     let [taken, start, mut end] = worker_turn("assign", "coordinator");
     end["body"]["outcome"] = json!("blocked");
     end["env"]["about"]["ask"] = json!(ask);
-    let state = last_state(&[taken, start, asked(json!([issue])), answer, end]).await;
-    assert_eq!(state["for"], "change", "{state}");
-    assert_eq!(state["detail"], "demo#41", "{state}");
+    for said in [asked(json!([issue])), blocked_on(json!([thread, issue]))] {
+        let events = [&taken, &start, &said, &answer, &end].map(Value::clone);
+        let state = last_state(&events).await;
+        assert_eq!(state["for"], "change", "{state}");
+        assert_eq!(state["detail"], "demo#41", "{state}");
+    }
 }
 
 #[tokio::test]

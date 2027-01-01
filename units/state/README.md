@@ -177,8 +177,9 @@ ones as do, the shortest first, and then `and N more`. A list that fails a reade
 or from a seat that is no worker, does not count. An `escalate` of the event makes it a
 wait for the owner, with the escalation's reason or, under the label, the note's text.
 The answer or the close of a question takes that question off the list. The task then
-waits for what is left, so for `change` where that is issues, and no longer where nothing
-is left.
+waits for what is left, so for `change` where that is issues. Where nothing is left it
+waits no longer for that event, also under the label `blocked`, and where the event or
+its `escalate` comes after the question ended.
 
 `evt.roles.blocked` with `commit_refused` makes the task wait for `change`, with
 the rule, file and line in `state.detail` (hgl-ai#4243). Of several it gives the
