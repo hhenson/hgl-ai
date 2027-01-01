@@ -26,6 +26,21 @@ fn staged() -> (OwnedDir, Vec<PathBuf>, PathBuf) {
     (dir, roots, unit)
 }
 
+/// "When a version goes" in `contracts/README.md`.
+#[test]
+fn the_unit_names_at_most_two_versions_of_a_contract() {
+    let unit: toml::Table = toml::from_str(include_str!("../unit.toml")).unwrap();
+    for list in ["provides", "consumes"] {
+        let mut versions = std::collections::BTreeMap::<_, Vec<_>>::new();
+        for id in unit[list].as_array().unwrap() {
+            let (name, version) = id.as_str().unwrap().rsplit_once('.').unwrap();
+            versions.entry(name).or_default().push(version);
+        }
+        versions.retain(|_, v| v.len() > 2);
+        assert!(versions.is_empty(), "{list}: {versions:?}");
+    }
+}
+
 const HOSTS: &str = "doc.state.host.";
 
 /// Check the published examples, treating rows dropped by the reader as invalid input.

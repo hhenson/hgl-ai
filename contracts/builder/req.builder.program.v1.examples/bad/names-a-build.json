@@ -1,0 +1,22 @@
+{
+  "env": {
+    "id": "program-3",
+    "kind": "req.builder.program",
+    "v": 1,
+    "time": "20270101T093100Z",
+    "sender": "bridge.host-a",
+    "host": "lab1",
+    "until": "20270101T093600Z",
+    "reply": "_INBOX.bridge.host-a.program-3"
+  },
+  "body": {
+    "repo": "demo",
+    "platform": "linux-x86_64",
+    "name": "demo-check",
+    "main_sha": "4f1d2c3b4a5968778695a4b3c2d1e0f901234567",
+    "digest": "9c1185a5c5e9fc54612808977ee8f548b2258d31ddadef707ba62c166051b9e3",
+    "bytes": "0-524288",
+    "large": true,
+    "id": "20261218-181000-77ab10"
+  }
+}

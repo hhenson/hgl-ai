@@ -25,7 +25,6 @@ pub struct HealthLimits {
     pub queue_limit: Option<TimeDelta>,
     pub turn_timeout: Option<Duration>,
     pub priority_idle: Option<TimeDelta>,
-    pub nightly: Option<TimeDelta>,
 }
 
 impl From<&Limits> for HealthLimits {
@@ -37,64 +36,7 @@ impl From<&Limits> for HealthLimits {
             queue_limit: limits.queued_build,
             turn_timeout: limits.turn_timeout.and_then(|d| d.to_std().ok()),
             priority_idle: limits.priority_idle,
-            nightly: limits.nightly,
         }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum NightlyProblem {
-    Failed,
-    NotRun,
-    MissingStart,
-    MissingResult,
-}
-
-impl NightlyProblem {
-    fn class(self) -> &'static str {
-        match self {
-            Self::Failed => "failed",
-            Self::NotRun => "not-run",
-            Self::MissingStart | Self::MissingResult => "missing",
-        }
-    }
-
-    fn wire(self) -> &'static str {
-        match self {
-            Self::Failed => "failed",
-            Self::NotRun => "not-run",
-            Self::MissingStart => "missing-start",
-            Self::MissingResult => "missing-result",
-        }
-    }
-}
-
-impl fmt::Display for NightlyProblem {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::MissingStart => "missing start after 24 hours",
-            Self::MissingResult => "missing result after 24 hours",
-            _ => self.class(),
-        })
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Platform {
-    Linux,
-    Macos,
-    Windows,
-}
-
-impl fmt::Display for Platform {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Linux => "linux",
-            Self::Macos => "macos",
-            Self::Windows => "windows",
-        })
     }
 }
 
@@ -322,7 +264,6 @@ pub struct Snapshot {
     pub runs: Vec<Summary>,
     pub local_run_timeouts: BTreeMap<String, Duration>,
     pub awaiting_intake: BTreeMap<String, (String, String)>,
-    pub truncated_waits: BTreeSet<String>,
     pub shutdown_requeues: Vec<ShutdownRequeue>,
     pub priority: Vec<PriorityAssignment>,
     pub priority_gaps: Vec<EvidenceGap>,
@@ -331,15 +272,6 @@ pub struct Snapshot {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Finding {
-    Nightly {
-        repo: String,
-        due: i64,
-        platform: Platform,
-        head: Option<String>,
-        build_id: Option<String>,
-        problem: NightlyProblem,
-        refusal: Option<String>,
-    },
     MissingBridge {
         host: String,
         unserved_seats: Vec<String>,
@@ -433,17 +365,6 @@ impl Finding {
     pub fn incident_key(&self) -> String {
         let clean = |s: &str| single_line(s, 100);
         match self {
-            Self::Nightly {
-                repo,
-                due,
-                platform,
-                problem,
-                ..
-            } => format!(
-                "nightly:{}:{due}:{platform}:{}",
-                clean(repo),
-                problem.class()
-            ),
             Self::MissingBridge { host, .. } => format!("missing-bridge:{}", clean(host)),
             Self::StaleBridge { host, .. } => format!("stale-bridge:{}", clean(host)),
             Self::StuckBridge { host, instance, .. } => {
@@ -478,39 +399,6 @@ impl Finding {
         let key = self.incident_key();
         let summary = self.to_string();
         let (about, body) = match self {
-            Self::Nightly {
-                repo,
-                due,
-                platform,
-                head,
-                build_id,
-                problem,
-                refusal,
-            } => {
-                let since = DateTime::from_timestamp(*due, 0).unwrap_or(now);
-                let lim = limits
-                    .nightly
-                    .map_or_else(|| json!({"name": "nightly"}), |d| limit_secs("nightly", d));
-                (
-                    Some(About {
-                        repo: Some(repo.clone()),
-                        head: head.clone(),
-                        ..About::default()
-                    }),
-                    json!({
-                        "kind": "nightly",
-                        "repo": repo,
-                        "due": due,
-                        "platform": platform.to_string(),
-                        "head": head,
-                        "build_id": build_id,
-                        "problem": problem.wire(),
-                        "refusal": refusal,
-                        "since": utc_stamp(since),
-                        "limit": lim,
-                    }),
-                )
-            }
             Self::MissingBridge {
                 host,
                 unserved_seats,
@@ -1369,33 +1257,6 @@ impl fmt::Display for Finding {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let clean = |s: &str| single_line(s, 100);
         match self {
-            Self::Nightly {
-                repo,
-                due,
-                platform,
-                head,
-                build_id,
-                problem,
-                refusal,
-            } => {
-                let due_stamp =
-                    DateTime::from_timestamp(*due, 0).map_or_else(|| due.to_string(), utc_stamp);
-                write!(
-                    f,
-                    "nightly {} {due_stamp} {platform}: {problem}",
-                    clean(repo)
-                )?;
-                if let Some(head) = head {
-                    write!(f, ", commit {}", clean(head))?;
-                }
-                if let Some(id) = build_id {
-                    write!(f, ", build {}", clean(id))?;
-                }
-                if let Some(reason) = refusal {
-                    write!(f, ", {}", clean(reason))?;
-                }
-                Ok(())
-            }
             Self::MissingBridge {
                 host,
                 unserved_seats,

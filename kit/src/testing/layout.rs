@@ -41,13 +41,13 @@ use async_nats::jetstream::{
 use serde::Deserialize;
 
 use crate::clock::Clock;
+use crate::contract::built;
 use crate::hub::cred::{Credential, inbox_of};
 use crate::hub::nats::{
     API_PREFIX, HISTORY, HOST_MARK, IDENTITY_MARK, MAX_DOC_BYTES, MAX_MESSAGE_BYTES, NatsHub,
     READ_MARK, REPLIES, REPLY_PREFIX, REQUESTS, USER_INFO, bucket, host_consumer, request_consumer,
 };
 use crate::hub::{HOST_PREFIX, HubError, covers, host_subject, is_host, is_sender};
-use crate::testing::built;
 use crate::testing::hub_process::{HubOptions, OwnedDir, TestHub};
 use crate::testing::player::{UnitToml, reads_of, split_version};
 

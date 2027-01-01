@@ -1,0 +1,30 @@
+{
+  "env": {
+    "id": "ov-20270101-8003",
+    "kind": "req.coordinator.override",
+    "v": 5,
+    "time": "20270101T140000Z",
+    "sender": "operator",
+    "until": "20270101T140500Z",
+    "reply": "_INBOX.operator.ov-20270101-8003"
+  },
+  "body": {
+    "way": "unwait",
+    "item": {
+      "repo": "demo",
+      "issue": 12,
+      "at": 7
+    },
+    "value": {
+      "waits_for": [
+        {
+          "issue": {
+            "repo": "demo",
+            "issue": 41
+          }
+        }
+      ]
+    },
+    "reason": "The build account has to be signed in first"
+  }
+}

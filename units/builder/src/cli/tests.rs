@@ -806,10 +806,20 @@ async fn a_change_tells_what_its_builds_and_runs_waited_compiled_and_ran() {
 
     // `speed` splits its builds the same way, and a reused one is none of them.
     let speed = client(&op, "speed", &["--limit=9".to_owned()], None).await;
-    let group = &speed.unwrap().value["demo/kit/linux-x86_64"];
+    let speed = speed.unwrap();
+    let group = &speed.value["demo/kit/linux-x86_64"];
     assert_eq!(group["count"], 3);
     let compiled = json!({"count": 2, "median_ms": 10_000.0, "p90_ms": 20_000});
     assert_eq!(group["compiled"], compiled);
+
+    // hgl-ai#8446: the split is of the time from the ask, and the row says that time too,
+    // beside the time of the builds alone.
+    assert_eq!(group["median_ms"], 30_000.0);
+    let total = json!({"count": 3, "median_ms": 58_000.0, "p90_ms": 60_000});
+    assert_eq!(group["total"], total);
+    for name in ["BUILD P50", "BUILD P90", "BUILD MAX", "TOTAL P50/P90"] {
+        assert!(speed.text.contains(name), "{name}: {}", speed.text);
+    }
 }
 
 /// hgl-ai#5451
@@ -2079,4 +2089,75 @@ async fn the_left_places_of_a_host_are_shown_and_asked_for_one_by_one() {
         (body, asked.id.as_deref()),
         (request.body.clone(), Some(id))
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn fixed_main_cli_asks_each_pair_once_and_keeps_the_batch() {
+    let (hub, _) = hub();
+    let op = hub.connect("operator");
+    let builder = hub.connect("builder.host-a");
+    let mut requests = builder.requests("builder").await.unwrap();
+    let cfg: Settings = serde_json::from_value(json!({
+        "host":"host-a","root":"unused","tree":"unused","checks":"unused","toolchain":"fixture",
+        "main_platforms":{"demo":{"platforms":["linux","macos","linux-x86_64"]}}
+    }))
+    .unwrap();
+    let head = "a".repeat(40);
+    let args = [
+        "--purpose",
+        "main",
+        "--head",
+        &head,
+        "--repo",
+        "demo",
+        "--unit",
+        "repository",
+    ]
+    .map(String::from);
+    for full in [false, true] {
+        let send = async {
+            if full {
+                let targets = ["cli", "repository"]
+                    .map(|name| (name.into(), "linux".into(), "x86_64".into()))
+                    .into();
+                send_main(&op, "demo", &head, targets, true).await
+            } else {
+                fixed_main(&op, cfg.clone(), &args).await
+            }
+        };
+        let answer = async {
+            let mut rows = Vec::new();
+            for i in 0..2 {
+                let d = requests.next().await.unwrap().unwrap();
+                let m = d.message.clone().unwrap();
+                assert_eq!(m.env.v, 4);
+                crate::request::check(&m).unwrap();
+                let reply = if full && i == 1 {
+                    json!({"id":m.env.id,"state":"refused","reason":"pair unavailable"})
+                } else {
+                    json!({"id":m.env.id,"state":"accepted","value":{"id":m.body["id"]}})
+                };
+                builder.answer(&m, reply).await.unwrap();
+                d.ack().await.unwrap();
+                rows.push(m.body);
+            }
+            rows
+        };
+        let (result, rows) = tokio::join!(send, answer);
+        assert_eq!(rows[0]["batch"], rows[1]["batch"]);
+        assert_ne!(rows[0]["id"], rows[1]["id"]);
+        if full {
+            assert!(result.unwrap_err().to_string().contains("pair unavailable"));
+            assert_eq!(rows[0]["matrix"], rows[1]["matrix"]);
+            assert_eq!(rows[0]["matrix"].as_array().unwrap().len(), 2);
+            assert_eq!(rows[0]["matrix"][1]["id"], rows[1]["id"]);
+            assert_eq!(rows[0]["unit"], "cli");
+            assert_eq!(rows[1]["unit"], "repository");
+        } else {
+            assert!(rows.iter().all(|r| r.get("matrix").is_none()));
+            assert_eq!(rows[0]["unit"], "repository");
+            assert_eq!(rows[1]["arch"], "aarch64");
+            assert_eq!(result.unwrap().value["builds"], json!(rows));
+        }
+    }
 }

@@ -1854,22 +1854,23 @@ async fn the_newest_of_doubled_fences_counts() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A member of a saved train gate.
+fn member(pr: u64, main: &str, tip: &str) -> Value {
+    json!({
+        "request": format!("land-{pr}"), "visit": "first", "after": 1, "overlaps": [],
+        "staged": {"pr": pr, "main": main.repeat(40), "merge": tip.repeat(40),
+                   "head": "d".repeat(40), "tree": "e".repeat(40)}
+    })
+}
+
 #[tokio::test]
 async fn status_matches_the_saved_gates_in_landing_order() -> anyhow::Result<()> {
     let (hub, _) = MemoryHub::scripted();
     let h = hub.connect("lander");
-    let member = |pr: u64, main: &str, tip: &str| {
-        json!({
-            "request": format!("land-{pr}"), "visit": "first", "after": 1, "overlaps": [],
-            "staged": {"pr": pr, "main": main.repeat(40), "merge": tip.repeat(40),
-                       "head": "d".repeat(40), "tree": "e".repeat(40)}
-        })
-    };
     let mut alpha = json!({
         "train_gate": {"members": [member(42, "a", "b"), member(17, "b", "c")],
                        "platforms": ["linux-x86_64"]},
-        "train_refusals": 2,
-        "train_held": {"spent": 24, "next": 1, "figure": 24, "command": "go on"}
+        "train_refusals": 2
     });
     let beta = json!({
         "train_gate": {"members": [member(31, "a", "b")], "platforms": ["linux-x86_64"]}
@@ -1893,13 +1894,44 @@ async fn status_matches_the_saved_gates_in_landing_order() -> anyhow::Result<()>
         let run: Value = serde_json::from_str(example)?;
         let rows = Journal::train_status(&h, run["args"][1].as_str()).await?;
         assert_eq!(json!(rows), run["result"]);
-        // Only the text has it, until the contract describes it.
-        for row in rows.iter().filter(|row| row.repo == "alpha") {
-            assert!(row.to_string().ends_with("To go on: go on"), "{row}");
-        }
     }
     alpha["train_gate"]["members"][1]["staged"]["pr"] = json!(42);
     h.doc_update(key, alpha, rev).await?;
     assert!(Journal::train_status(&h, Some("alpha")).await.is_err());
+    Ok(())
+}
+
+/// hgl-ai#8292: the JSON says why a train is held, as the text does, and has no `held` once the
+/// train goes on.
+#[tokio::test]
+async fn status_says_why_a_train_is_held_until_it_goes_on() -> anyhow::Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let h = hub.connect("lander");
+    let members = [
+        member(34, "a", "b"),
+        member(36, "b", "c"),
+        member(41, "c", "f"),
+    ];
+    let goes_on = json!({"train_gate": {"members": members, "platforms": ["linux-x86_64"]}});
+    let command = "hgl-ai rules set lander.figures.red_builds 63 --reason TEXT";
+    let mut held = goes_on.clone();
+    held["train_held"] = json!({"spent": 20, "next": 43, "figure": 24, "command": command});
+    let key = "doc.lander.dispatch.demo";
+    let rev = h.doc_create(key, held).await?;
+    let run: Value = serde_json::from_str(include_str!(
+        "../../../contracts/lander/cmd.lander.status.v1.examples/ok/train-held-without-since.json"
+    ))?;
+    let rows = Journal::train_status(&h, Some("demo")).await?;
+    assert_eq!(json!(rows), run["result"]);
+    let text = rows[0].to_string();
+    assert!(text.ends_with(&format!("To go on: {command}")), "{text}");
+    h.doc_update(key, goes_on, rev).await?;
+    let run: Value = serde_json::from_str(include_str!(
+        "../../../contracts/lander/cmd.lander.status.v1.examples/ok/train-goes-on.json"
+    ))?;
+    let rows = Journal::train_status(&h, Some("demo")).await?;
+    assert_eq!(json!(rows), run["result"]);
+    let text = rows[0].to_string();
+    assert!(!text.contains("waits for a person"), "{text}");
     Ok(())
 }
