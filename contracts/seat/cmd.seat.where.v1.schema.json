@@ -65,6 +65,14 @@
               "type": "string",
               "minLength": 1,
               "description": "The directory; for this host's use only."
+            },
+            "login_files": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              },
+              "description": "Added (hgl-ai#8208): the files of the login, outside `dir`, that the run has to read and may not write, such as the target of a link in `dir`. Who starts the run names each to cap (`--grant-read` of cmd.cap.run). For this host's use only. Empty: the run needs none. Absent: the adaptor does not say, as before."
             }
           },
           "required": [

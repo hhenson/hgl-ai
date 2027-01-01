@@ -34,6 +34,7 @@ contracts/<unit>/<id>.examples/ok/*.json     every reader accepts each
 contracts/<unit>/<id>.examples/bad/*.json    every reader refuses each
 contracts/<unit>/<id>.examples/reader-bad/*.json   the schema accepts each, and a reader that uses the field refuses it
 contracts/<unit>/hub.toml                    the unit's rights on the hub
+contracts/seat/vendors.toml                  the seats and their vendors (`file.seat.vendors.v1`)
 ```
 
 Every contract has at least one `ok` and one `bad` example. A `bad` example breaks one
