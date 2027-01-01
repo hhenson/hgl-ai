@@ -82,6 +82,10 @@ impl Seen {
         let [program, arguments @ ..] = words else {
             return Ok(());
         };
+        // A file that `find` found, or one below a directory that it found.
+        if program.contains(FOUND) {
+            return Err(Unreadable);
+        }
         self.script |= is_script(program);
         if is_data(program, arguments) {
             return Ok(());
@@ -155,24 +159,14 @@ impl Seen {
     /// The commands of `find`: each from a word of its `exec` row to `;`, or to a `+`
     /// after `{}`. Its other words are data.
     fn find(&mut self, starts: &str, arguments: &[String], depth: usize) -> Result<(), Unreadable> {
-        // An expansion can be a start or an end. A text for a shell has spaces. The last
-        // path before the first option can be neither.
-        let can_split = |word: &String| {
-            let word = word.replace("{}", "");
-            word.starts_with('$') || word.contains(['$', '{']) && !word.contains([' ', '\n'])
-        };
         let is_option = |word: &String| unescaped(word).starts_with('-');
-        let option = arguments.iter().position(is_option);
-        let mut others = arguments.iter().enumerate();
-        if others.any(|(at, word)| Some(at + 1) != option && can_split(word)) {
-            self.unknown(arguments, depth)?;
-        }
         let (values, pairs, flags) = (
             options_of("values", "find"),
             options_of("pairs", "find"),
             options_of("flags", "find"),
         );
         let (mut script, mut words) = (false, arguments);
+        let mut scan = Vec::with_capacity(arguments.len());
         let found_before = std::mem::take(&mut self.found);
         while let [word, rest @ ..] = words {
             let option = unescaped(word);
@@ -191,6 +185,8 @@ impl Seen {
                 };
                 let (operands, rest) = rest.split_at(operands.min(rest.len()));
                 script |= is_script(word) || operands.iter().any(|word| is_script(word));
+                scan.push(word.clone());
+                scan.extend(operands.iter().filter(|word| !is_script(word)).cloned());
                 words = rest;
                 continue;
             }
@@ -203,11 +199,31 @@ impl Seen {
                 .map(|word| word.replace("{}", FOUND))
                 .collect();
             self.command(&command, depth)?;
+            scan.push(word.clone());
+            scan.extend_from_slice(&rest[..=end]);
             words = &rest[end + 1..];
         }
         // A program that the list does not have can run a listed script that it gets.
         self.script |= script && self.found;
         self.found |= found_before;
+        // An expansion can be a start or an end. A text for a shell has spaces. The last
+        // path before the first option after it can be neither.
+        let can_split = |word: &String| {
+            let word = word.replace("{}", "");
+            word.starts_with('$') || word.contains(['$', '{']) && !word.contains([' ', '\n'])
+        };
+        // Options such as `-L` precede the paths.
+        let leads = |word: &&String| {
+            let word = unescaped(word);
+            word == "--" || word.starts_with("-O") || word.len() == 2 && flags.contains(&&word[..])
+        };
+        let first = arguments.iter().take_while(leads).count();
+        let option = arguments[first..].iter().position(is_option);
+        let option = option.map(|at| first + at);
+        let mut others = arguments.iter().enumerate();
+        if others.any(|(at, word)| Some(at + 1) != option && can_split(word)) {
+            self.unknown(&scan, depth)?;
+        }
         Ok(())
     }
 
@@ -255,7 +271,9 @@ impl Seen {
             };
         }
         while let [word, rest @ ..] = command
-            && word.contains('=')
+            && word
+                .split_once('=')
+                .is_some_and(|(name, _)| !name.contains(FOUND))
         {
             command = rest;
         }
@@ -325,7 +343,11 @@ impl Seen {
         // A descriptor gives commands that the text does not show. A name that the shell
         // expands can be that of a listed script.
         let name = file.rsplit('/').next().unwrap_or(file);
-        if is_expanded(name) || file.starts_with("/dev/") || file.starts_with("/proc/") {
+        if is_expanded(name)
+            || file.contains(FOUND)
+            || file.starts_with("/dev/")
+            || file.starts_with("/proc/")
+        {
             return Err(Unreadable);
         }
         self.script |= is_script(file);
