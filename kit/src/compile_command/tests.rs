@@ -184,8 +184,6 @@ const TEST_RUNS: &[&str] = &[
     "time -p cargo test",
     "cmake -E env --unset=A sh -c 'cargo test'",
     "sh -oc pipefail 'cargo test'",
-    "sh -c '\"$@\"' _ cargo test",
-    "sh -c 'exec cargo $1' _ test",
     "powershell -File x.ps1; pwsh -c 'cargo test'",
     "make -- test",
     "make -C dir -- test",
@@ -256,6 +254,14 @@ fn a_mark_classifies_what_the_list_does_not() {
         "sh -c 'echo \"$1\"' _ 'cargo test'",
         "sh build.sh cargo test",
         "find . -name '*.o' | xargs rm -f",
+        "find . -name '*.o' | xargs",
+        "echo cargo | xargs -n 1 echo test",
+        "awk '{ print $1 }' versions && cargo build",
+        "env -S 'A=b cargo build' --locked",
+        "cargo build $FLAGS",
+        "cargo --config \"$config\" build",
+        "make -C \"$dir\" all",
+        "sh \"$dir/build.sh\"",
         "chmod +x pack.sh",
         // The mark goes before the list.
         "cargo build",
@@ -286,6 +292,35 @@ fn a_text_that_cannot_be_read_is_refused() {
         "echo cargo test | pwsh -Command -",
         "echo test | xargs cargo",
         "echo pack.sh | xargs sh",
+        "printf 'cargo test' | xargs sh -c '\"$@\"' _",
+        "echo cargo test | xargs env",
+        "echo cargo test | xargs timeout 5",
+        "echo cargo test | xargs -I{} sh -c '{}'",
+        "echo cargo test | xargs other-wrapper",
+        // Arguments of a shell or function.
+        "sh -c '\"$@\"' _ cargo test",
+        "sh -c 'exec cargo $1' _ test",
+        "sh -c 'cargo $1' _ 'test --locked'",
+        "sh -c 'cargo \"${1}\"' _ test",
+        "sh -c 'cargo te$1' _ st",
+        "sh -c 'x=$1; $x' _ 'cargo test'",
+        "sh -c 'for x in \"$@\"; do $x; done' _ 'cargo test'",
+        "sh -c 'sh \"./$1\"' _ pack.sh",
+        "sh -c '. \"$0\"' ./pack.sh",
+        "run() { cargo \"$1\"; }; run test",
+        "set -- test; cargo $1",
+        // Another expansion, where a subcommand or a script is.
+        "for x in test; do cargo $x; done",
+        "cargo $(echo test)",
+        "for x in pack.sh; do sh $x; done",
+        "sh pack.s? # pack.sh",
+        // `env -S` has its own escapes, quotes, variables and comments.
+        "env -S 'cargo\\_test'",
+        "env -S'cargo\\_test'",
+        "env --split-string='cargo\\_test'",
+        "env -S 'sh\\_pack.sh'",
+        "env -S 'cargo \"test\"'",
+        "env -S 'cargo ${x}'",
         "env --unknown test cargo test",
         "pwsh -EncodedCommand cargo",
         "hgl-ai cap 4G cargo test",
@@ -293,6 +328,19 @@ fn a_text_that_cannot_be_read_is_refused() {
         assert_eq!(kind(step(run)), Err(refused()), "{run}");
         for mark in MARKS {
             assert_eq!(kind(marked(run, mark)), Err(refused()), "{run}");
+            assert_eq!(marked(run, mark).prerequisite(), Err(refused()), "{run}");
+        }
+    }
+    // These name neither Cargo nor a listed script, so without a mark they are left out.
+    for run in [
+        "echo test | xargs make",
+        "make $target",
+        "sh -c 'make $1' _ test",
+        "sh -c 'sh \"$1.sh\"' _ pack",
+    ] {
+        assert_eq!(kind(step(run)), Ok(None), "{run}");
+        for mark in MARKS {
+            assert_eq!(marked(run, mark).prerequisite(), Err(refused()), "{run}");
         }
     }
     let report = "cat <<EOF\nit's done\nEOF";
@@ -301,7 +349,7 @@ fn a_text_that_cannot_be_read_is_refused() {
 }
 
 #[test]
-fn nested_commands_have_a_limit() {
+fn a_command_has_limits() {
     let refused = Err(Refused::Unreadable("step".into()));
     let wrapped = |depth: usize| "env ".repeat(depth) + "cargo build";
     assert_eq!(
@@ -309,9 +357,15 @@ fn nested_commands_have_a_limit() {
         Ok(Some(Kind::Build))
     );
     assert_eq!(kind(marked(&wrapped(17), Kind::Build)), refused);
-    // Each shell runs the rest many times.
-    let repeated = "sh -c '\"$@\"; \"$@\"; \"$@\"; \"$@\"' _ ".repeat(15) + "true";
-    assert_eq!(kind(marked(&repeated, Kind::Build)), refused);
+    let words = |count: usize| "a ".repeat(count);
+    let long = |bytes: usize| "a".repeat(bytes);
+    for (most, over) in [(words(4096), words(4097)), (long(65536), long(65537))] {
+        assert_eq!(kind(marked(&most, Kind::Build)), Ok(Some(Kind::Build)));
+        assert_eq!(kind(marked(&over, Kind::Build)), refused);
+    }
+    // A long argument that the shell would copy many times.
+    let copied = format!("sh -c 'true {}' _ {}", "$1 ".repeat(4000), long(40000));
+    assert_eq!(kind(marked(&copied, Kind::Build)), refused);
 }
 
 #[test]
@@ -362,7 +416,6 @@ fn a_listed_script_in_another_form_is_refused() {
         "cmake -E env sh pack.sh",
         "other-wrapper sh pack.sh",
         "other-wrapper sh < pack.sh",
-        "sh -c '. \"$0\"' ./pack.sh",
         "pwsh -File pack.sh",
         "x=$(sh pack.sh)",
         "sh pack.sh; sh pack.sh",

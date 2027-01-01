@@ -354,8 +354,10 @@ impl Step<'_> {
     /// candidate, and that the build leaves out.
     ///
     /// A mark decides the kind of a command and vouches for what its text does not show,
-    /// such as a script of its own. It permits no command that visibly runs tests, none
-    /// whose text cannot be read, and replaces no pin of a listed script.
+    /// such as a script of its own or a variable that names a program. It permits no
+    /// command that visibly runs tests, none whose text cannot be read, and replaces no
+    /// pin of a listed script. Shell arguments (`$1`), what `xargs` adds and the escapes of
+    /// `env -S` are not followed: where they can matter, the text cannot be read.
     pub fn classify(&self) -> Result<Option<Command>, Refused> {
         let name = || self.name.to_owned();
         let named = self.cargo_parser || matches!(self.name, "compile" | "build" | "pack");

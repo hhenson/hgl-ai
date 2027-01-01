@@ -16,10 +16,15 @@ pub(super) struct Seen {
 
 /// How many shells and wrappers can hold one another, as in `env sh -c 'timeout 5 …'`.
 const DEPTH: usize = 16;
-/// A command can repeat its words at each depth, as with `sh -c '"$@"; "$@"'`.
+/// Words are counted again at each depth.
 const WORDS: usize = 4096;
+/// Nothing that is read here makes the text longer, so this bounds each depth too.
+const BYTES: usize = 64 * 1024;
 
 pub(super) fn look(run: &str) -> Result<(Vec<Call>, Seen), Unreadable> {
+    if run.len() > BYTES {
+        return Err(Unreadable);
+    }
     let calls = shell::read(run)?;
     let mut seen = Seen::default();
     for call in &calls {
@@ -30,6 +35,13 @@ pub(super) fn look(run: &str) -> Result<(Vec<Call>, Seen), Unreadable> {
 
 impl Seen {
     fn call(&mut self, call: &Call, depth: usize) -> Result<(), Unreadable> {
+        // The arguments of a shell, a function or `set` are not followed. They can be any
+        // part of a command, unless it only takes data. `for` hands them on.
+        let only_data = matches!(&call.words[..], [name, rest @ ..]
+            if name != "for" && is_data(name, rest));
+        if call.positional && !only_data {
+            return Err(Unreadable);
+        }
         self.command(&call.words, depth)?;
         let data = |words: &[String]| matches!(words, [name, rest @ ..] if is_data(name, rest));
         // The program can run what it reads.
@@ -76,8 +88,10 @@ impl Seen {
             let depth = depth.checked_sub(1).ok_or(Unreadable)?;
             return self.wrapper(&wrapper, &arguments[wrapper.action..], depth);
         }
-        if runs_tests(program, arguments) {
+        if runs_tests(program, arguments, false) {
             self.tests = true;
+        } else if runs_tests(program, arguments, true) {
+            return Err(Unreadable);
         } else if is_program(program, "cargo") {
             self.cargo = true;
         } else if !is_runner(program) {
@@ -95,7 +109,7 @@ impl Seen {
             if rest.is_empty() || !is_runner(word) {
                 continue;
             }
-            if runs_tests(word, rest) {
+            if runs_tests(word, rest, false) {
                 self.tests |= !is_lone(word);
             } else if is_program(word, "cargo") {
                 let action = |row: &str| row.split(' ').next() == Some(&rest[0]);
@@ -123,11 +137,13 @@ impl Seen {
                 (None, []) => return Err(Unreadable),
             };
             let mut words = vec![wrapper.name.to_owned()];
-            match &mut shell::read(&text)?[..] {
-                [] => {}
-                [call] if !call.redirected => words.append(&mut call.words),
-                _ => return Err(Unreadable),
+            // It has quotes, escapes, variables and comments of its own, which differ
+            // from those of a shell. Only a text without any is split.
+            let plain = |c: char| c.is_ascii_alphanumeric() || " \t\n-_./=+:,@%".contains(c);
+            if !text.chars().all(plain) {
+                return Err(Unreadable);
             }
+            words.extend(text.split_ascii_whitespace().map(str::to_owned));
             words.extend_from_slice(rest);
             return self.command(&words, depth);
         }
@@ -138,21 +154,13 @@ impl Seen {
         {
             command = rest;
         }
-        if wrapper.name != "xargs" {
-            return self.command(command, depth);
+        // `xargs` adds arguments that the text does not show. They can name a subcommand, a
+        // target or a whole command, unless the program only takes data.
+        let data = || matches!(command, [name, rest @ ..] if is_data(name, rest));
+        if wrapper.name == "xargs" && !command.is_empty() && !data() {
+            return Err(Unreadable);
         }
-        // It adds arguments that the text does not show.
-        let mut inner = Self {
-            words: self.words,
-            ..Self::default()
-        };
-        inner.command(command, depth)?;
-        self.words = inner.words;
-        if inner.tests || inner.cargo || inner.script {
-            Err(Unreadable)
-        } else {
-            Ok(())
-        }
+        self.command(command, depth)
     }
 
     fn shell(&mut self, sort: &str, arguments: &[String], depth: usize) -> Result<(), Unreadable> {
@@ -182,11 +190,7 @@ impl Seen {
                 // With `-s` or nothing it reads its commands from standard input.
                 let first = options.rest.first().ok_or(Unreadable)?;
                 if has("-c") {
-                    for mut call in shell::read(first)? {
-                        call.words = bind(&call.words, &options.rest[1..])?;
-                        self.call(&call, depth)?;
-                    }
-                    Ok(())
+                    self.text(first, depth)
                 } else if has("-s") {
                     Err(Unreadable)
                 } else {
@@ -198,40 +202,18 @@ impl Seen {
 
     /// A file that a shell runs.
     fn file(&mut self, file: &str) -> Result<(), Unreadable> {
-        // A substitution or a descriptor gives commands that the text does not show.
-        if file == "$()" || file.starts_with("/dev/") || file.starts_with("/proc/") {
+        // A descriptor gives commands that the text does not show. A name that the shell
+        // expands can be that of a listed script.
+        let name = file.rsplit('/').next().unwrap_or(file);
+        if name.contains(['$', '*', '?', '[', '{', '}'])
+            || file.starts_with("/dev/")
+            || file.starts_with("/proc/")
+        {
             return Err(Unreadable);
         }
         self.script |= is_script(file);
         Ok(())
     }
-}
-
-/// Put in the parameters of `sh -c TEXT NAME WORDS`, each where it is a whole word.
-fn bind(words: &[String], parameters: &[String]) -> Result<Vec<String>, Unreadable> {
-    let mut bound = Vec::new();
-    for word in words {
-        let name = word.strip_prefix('$').map(|name| {
-            let inner = name.strip_prefix('{').and_then(|n| n.strip_suffix('}'));
-            inner.unwrap_or(name)
-        });
-        match name {
-            Some("@" | "*") => bound.extend(parameters.iter().skip(1).cloned()),
-            Some(name) if name.parse::<usize>().is_ok() => {
-                bound.extend(
-                    name.parse()
-                        .ok()
-                        .and_then(|at: usize| parameters.get(at))
-                        .cloned(),
-                );
-            }
-            _ => bound.push(word.clone()),
-        }
-        if bound.len() > WORDS {
-            return Err(Unreadable);
-        }
-    }
-    Ok(bound)
 }
 
 /// A row `wrapper PROGRAM OPERANDS WORDS` that has the command.
@@ -282,11 +264,16 @@ impl<'a> Options<'a> {
         let (posix, powershell) = (program == "sh", program == "pwsh");
         let mut seen = Vec::new();
         let mut stop = None;
-        'words: while let [word, rest @ ..] = words {
+        'words: while let [raw, rest @ ..] = words {
             let word = if powershell {
-                word.to_ascii_lowercase()
+                raw.to_ascii_lowercase()
             } else {
-                unescaped(word)
+                unescaped(raw)
+            };
+            // `env -S` gives a backslash in its text a meaning of its own.
+            let attached_text = |text: &str| {
+                let readable = !raw.contains('\\');
+                readable.then(|| text.to_owned()).ok_or(Unreadable)
             };
             if word == "--" {
                 words = rest;
@@ -312,7 +299,7 @@ impl<'a> Options<'a> {
             if word.starts_with("--") {
                 let (name, value) = word.split_once('=').ok_or(Unreadable)?;
                 if stops.contains(&name) {
-                    stop = Some((name.to_owned(), Some(value.to_owned())));
+                    stop = Some((name.to_owned(), Some(attached_text(value)?)));
                     break;
                 }
                 if !values.contains(&name) {
@@ -339,8 +326,11 @@ impl<'a> Options<'a> {
                     break;
                 }
                 if stops.contains(&&option[..]) {
-                    let attached = (!attached.is_empty()).then(|| attached.to_owned());
-                    stop = Some((option, attached));
+                    let text = match attached {
+                        "" => None,
+                        text => Some(attached_text(text)?),
+                    };
+                    stop = Some((option, text));
                     break 'words;
                 }
                 if !(flags.contains(&&option[..]) || posix && c.is_ascii_alphabetic()) {
@@ -421,15 +411,19 @@ fn is_data(program: &str, arguments: &[String]) -> bool {
     rows("data").any(|row| {
         let mut row = row.split(' ');
         let named = row.next().is_some_and(|name| is_program(program, name));
-        named && has_action(&arguments, &row.collect::<Vec<_>>())
+        named && has_action(&arguments, &row.collect::<Vec<_>>(), false)
     })
 }
 
-fn runs_tests(program: &str, arguments: &[String]) -> bool {
+/// Whether the command runs tests. With `expanded`, whether it does for some value of the
+/// words that the shell expands.
+fn runs_tests(program: &str, arguments: &[String], expanded: bool) -> bool {
     let arguments: Vec<_> = arguments.iter().map(|word| unescaped(word)).collect();
     let target = rows("target").any(|row| {
         row.split_once(' ').is_some_and(|(name, target)| {
-            is_program(program, name) && targets(name, &arguments).any(|word| word == target)
+            is_program(program, name)
+                && targets(name, &arguments)
+                    .any(|word| word == target || expanded && word.starts_with('$'))
         })
     });
     target
@@ -440,7 +434,7 @@ fn runs_tests(program: &str, arguments: &[String]) -> bool {
             };
             let mut options = arguments.iter().take_while(|word| *word != "--");
             is_program(program, name)
-                && has_action(&arguments, &row.collect::<Vec<_>>())
+                && has_action(&arguments, &row.collect::<Vec<_>>(), expanded)
                 && !options.any(|word| word == flag)
         })
 }
@@ -458,12 +452,15 @@ fn targets<'a>(program: &str, arguments: &'a [String]) -> impl Iterator<Item = &
 }
 
 /// Whether `action` is the program's subcommand. Options can precede it, and a word that
-/// the shell expands.
-fn has_action(arguments: &[String], action: &[&str]) -> bool {
+/// the shell expands. With `expanded`, such a word can be a part of the action.
+fn has_action(arguments: &[String], action: &[&str], expanded: bool) -> bool {
     let mut value = false;
     for (at, word) in arguments.iter().enumerate() {
         let rest = &arguments[at..];
-        if rest.len() >= action.len() && rest.iter().zip(action).all(|(word, want)| word == want) {
+        let same = |(word, want): (&String, &&str)| {
+            word == want || expanded && !value && word.starts_with('$')
+        };
+        if rest.len() >= action.len() && rest.iter().zip(action).all(same) {
             return true;
         }
         if !(value || word.starts_with(['-', '+', '$'])) {

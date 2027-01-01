@@ -12,6 +12,8 @@ pub(super) struct Call {
     pub redirected: bool,
     /// The files that it reads.
     pub inputs: Vec<String>,
+    /// It expands an argument of the shell or function, such as `$1` or `"$@"`.
+    pub positional: bool,
 }
 
 /// The text has an open quote or block, or a form that this reader does not follow, such
@@ -230,6 +232,8 @@ impl Reader<'_> {
             if inner.contains('`') || inner.contains("$(") {
                 return Err(Unreadable);
             }
+            // Also inside, as in `${a:-$1}`.
+            open.call.positional |= inner.split('$').any(is_positional);
             open.add(&format!("${{{inner}}}"));
         } else if self.text.next_if_eq(&'\'').is_some() {
             open.add("");
@@ -247,6 +251,8 @@ impl Reader<'_> {
                 }
             }
         } else {
+            let next = self.text.peek().copied().unwrap_or_default();
+            open.call.positional |= is_positional(next.encode_utf8(&mut [0; 4]));
             open.push('$');
         }
         Ok(())
@@ -282,6 +288,12 @@ impl Reader<'_> {
         }
         Ok(())
     }
+}
+
+/// Whether a parameter, as written after `$` or `${`, is an argument.
+fn is_positional(name: &str) -> bool {
+    name.trim_start_matches(['{', '!'])
+        .starts_with(|c: char| c.is_ascii_digit() || matches!(c, '@' | '*'))
 }
 
 #[cfg(test)]
@@ -327,6 +339,37 @@ mod tests {
         assert!(read("a >b").unwrap()[0].redirected);
         assert!(!read("a '>b'").unwrap()[0].redirected);
         assert_eq!(read("a <b >c").unwrap()[0].inputs, ["b"]);
+    }
+
+    #[test]
+    fn expanded_arguments_are_noted() {
+        for text in [
+            "a $1",
+            "a x$1",
+            "a \"b $@\"",
+            "a $*",
+            "a ${1}",
+            "a ${10:-b}",
+            "a ${@:2}",
+            "a ${!1}",
+            "a ${b:-$1}",
+            "a ${b:-${1}}",
+            "a >$1",
+            "$1 a",
+            "b=$1",
+        ] {
+            assert!(read(text).unwrap()[0].positional, "{text}");
+        }
+        for text in [
+            "a '$1'",
+            "a \\$1",
+            "a $b1",
+            "a ${b1}",
+            "a $# $? $$ $",
+            "a ${b:-$c}",
+        ] {
+            assert!(!read(text).unwrap()[0].positional, "{text}");
+        }
     }
 
     #[test]
