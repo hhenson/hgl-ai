@@ -230,7 +230,9 @@ pub fn read(file: &Path) -> io::Result<Good> {
     Ok(serde_json::from_slice(&read_checked(file)?)?)
 }
 
-fn read_checked(path: &Path) -> io::Result<Vec<u8>> {
+/// Read a file of the kept settings: a regular one of this user, with no group or other
+/// write bits. It follows no link and waits for no FIFO.
+pub(super) fn read_checked(path: &Path) -> io::Result<Vec<u8>> {
     let file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)

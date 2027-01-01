@@ -1822,10 +1822,10 @@ mod tests {
         ] {
             let d = tempfile::tempdir().unwrap();
             let logins = d.path().join("logins");
-            std::fs::create_dir(&logins).unwrap();
+            hgl_ai_kit::adaptor::login::private_dir(&logins).unwrap();
             let last_good = logins.join(".keep_transcripts");
             match kind {
-                "malformed file" => std::fs::write(&last_good, "invalid").unwrap(),
+                "malformed file" => write_private(&last_good, "invalid", 0o600),
                 "directory" => std::fs::create_dir(&last_good).unwrap(),
                 "dangling symlink" => {
                     std::os::unix::fs::symlink("missing-retention", &last_good).unwrap();
@@ -1869,10 +1869,10 @@ mod tests {
             .join("sessions/.ended")
             .join(format!("worker.impl.demo.12.2.{ended}"))
             .join("projects/transcript.jsonl");
-        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        hgl_ai_kit::adaptor::login::private_dir(transcript.parent().unwrap()).unwrap();
         std::fs::write(&transcript, "{}\n").unwrap();
         if let Some(text) = saved {
-            std::fs::write(logins.join(".keep_transcripts"), text).unwrap();
+            write_private(&logins.join(".keep_transcripts"), text, 0o600);
         }
         let cfg = Config::resolve(
             &crate::claude::Settings {

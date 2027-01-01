@@ -643,10 +643,13 @@ pub fn expire(login: &Path, keep: Duration, now: DateTime<Utc>) -> std::io::Resu
 /// are kept until [`expire`] deletes them. `false`: there was nothing to forget. The caller
 /// holds the login's lock ([`renewal::settle`]), as an [`import`] does.
 pub fn forget(login: &Path, b: &Binding, now: DateTime<Utc>) -> std::io::Result<bool> {
+    // Which step failed, and why: no error of these names a path.
+    let failed =
+        |what: &'static str| move |e: io::Error| io::Error::new(e.kind(), format!("{what}: {e}"));
     let marks = match open_mark_dir(login, false) {
         Ok(dir) => Some(dir),
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e),
+        Err(e) => return Err(failed("the forgotten mark")(e)),
     };
     let dir = binding_dir(login, b);
     if std::fs::symlink_metadata(&dir).is_err() {
@@ -655,11 +658,8 @@ pub fn forget(login: &Path, b: &Binding, now: DateTime<Utc>) -> std::io::Result<
     let tag = read_tag(&dir);
     let marks = match marks {
         Some(dir) => dir,
-        None => open_mark_dir(login, true)?,
+        None => open_mark_dir(login, true).map_err(failed("the forgotten mark"))?,
     };
-    // Which step failed, and why: no error of these names a path.
-    let failed =
-        |what: &'static str| move |e: io::Error| io::Error::new(e.kind(), format!("{what}: {e}"));
     if let Some(tag) = &tag {
         add_mark(&marks, &b.key(), tag).map_err(failed("the forgotten mark"))?;
     }
@@ -874,6 +874,18 @@ mod tests {
         for session in ["first", "id-0", &name, "id-1"] {
             assert!(forgotten(login, &one, session).unwrap(), "{session}");
         }
+
+        // So does one that cannot open or make the mark's directory, and it changes nothing.
+        let dir = prepare(login, &one).unwrap();
+        session(&dir, "/w/src", "id-1", "m");
+        let (marks, aside) = (mark.parent().unwrap(), login.join("aside"));
+        std::fs::rename(marks, &aside).unwrap();
+        std::fs::write(marks, "no directory").unwrap();
+        let e = forget(login, &one, at(4)).unwrap_err().to_string();
+        assert!(e.starts_with("the forgotten mark: "), "{e}");
+        assert!(find(&dir, "id-1").is_some());
+        std::fs::remove_file(marks).unwrap();
+        std::fs::rename(&aside, marks).unwrap();
 
         // The next session has the same name: its id alone is new.
         let dir = prepare(login, &one).unwrap();
