@@ -749,7 +749,8 @@ fn is_data(program: &str, arguments: &[String]) -> bool {
     })
 }
 
-/// The arguments but for the versions of packages, where a `packages` row has the command.
+/// The arguments with a plain word for each version of a package, where a `packages` row has
+/// the command. Each word keeps its place, so no two others become neighbours.
 /// Another program can give `pytest>7` to a shell.
 fn without_versions(program: &str, arguments: &[String]) -> Vec<String> {
     let plain: Vec<_> = arguments.iter().map(|word| unescaped(word)).collect();
@@ -766,10 +767,11 @@ fn without_versions(program: &str, arguments: &[String]) -> Vec<String> {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || "._-+*[],<>=!~".contains(c))
     };
-    let kept = arguments
-        .iter()
-        .filter(|word| !(packages && is_version(word)));
-    kept.cloned().collect()
+    let plain = |word: &String| match packages && is_version(word) {
+        true => "package".to_owned(),
+        false => word.clone(),
+    };
+    arguments.iter().map(plain).collect()
 }
 
 /// Whether a `launch` row has the command, or can have it.
