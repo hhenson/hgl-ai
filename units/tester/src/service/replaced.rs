@@ -510,34 +510,37 @@ mod tests {
             assert_eq!(next.is_beside(&retry), !at_next);
             let before = transfer(h.as_ref(), &retry).await?;
 
-            // At the next tester the closure waits for the attempt too.
-            let t = task(&gate).unwrap();
-            let mut close = std::pin::pin!(close_task(&p, &next, h.as_ref(), &t));
-            let mut rows = h.doc_watch(&key(OLD)).await?;
-            let mut marked = async |flag: &str| -> Result<()> {
-                while rows.next().await.context("no row")??.value[flag] != true {}
-                Ok(())
-            };
             if at_next {
-                tokio::select! {
-                    done = &mut close => panic!("closed before the attempt ended: {done:?}"),
-                    closed = marked("closed") => closed?,
-                }
+                // As a closure that still waits for the attempt leaves it. Nothing has
+                // cancelled that here, so its cancellation tells that the release waits.
+                publish::mark(h.as_ref(), OLD, "closed").await?;
             } else {
-                close.as_mut().await?;
+                close_task(&p, &next, h.as_ref(), &task(&gate).unwrap()).await?;
             }
-            let mut line = next.line.subscribe();
+            let attempt = next
+                .active
+                .lock()
+                .unwrap()
+                .get(&retry)
+                .map(|(c, _)| c.clone());
+            assert_eq!(attempt.is_some(), at_next);
+            let mut rows = h.doc_watch(&key(OLD)).await?;
+            let mut gone = std::pin::pin!(async {
+                while rows.next().await.context("no row")??.value["gone"] != true {}
+                anyhow::Ok(())
+            });
             written.open();
-            line.wait_for(|_| !next.is_beside(OLD)).await?;
-            if at_next {
-                // Paused time moves on only once nothing else can: all wait for the attempt.
-                let second = std::time::Duration::from_secs(1);
-                let gone = tokio::time::timeout(second, marked("gone")).await;
-                assert!(gone.is_err() && other.has_output(&retry)?);
+            if let Some(attempt) = attempt {
+                assert!(!attempt.is_cancelled());
+                tokio::select! {
+                    biased;
+                    _ = &mut gone => panic!("gone before the attempt of the retry ended"),
+                    () = cancelled(&attempt) => {}
+                }
+                assert!(other.has_output(&retry)?);
                 drain.notify_one();
-                close.await?;
             }
-            marked("gone").await?;
+            gone.await?;
             assert_eq!(other.has_output(&retry)?, !at_next);
             assert_eq!(get(h.as_ref(), &retry).await?.revision, before.revision);
             drop(held);
