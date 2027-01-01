@@ -602,6 +602,65 @@ async fn a_stored_bad_builder_host_can_be_removed_and_blocks_no_other_edit() {
     assert_eq!(current(&ctx).await["builder"], good);
 }
 
+/// hgl-ai#8511: the figures come from the schema, so that the next one is covered too.
+#[tokio::test]
+async fn a_figure_by_host_and_name_takes_no_name_that_cannot_exist() {
+    let (_, ctx) = fixture();
+    let mut seen = Vec::new();
+    for section in ["builder", "roles"] {
+        for (figure, shape) in validate::map(&schema::sections()[section]["properties"]) {
+            let Some(of_name) = shape["additionalProperties"].get("additionalProperties") else {
+                continue;
+            };
+            let value = match of_name["type"].as_str() {
+                Some("boolean") => json!(true),
+                Some("integer") => json!(1),
+                Some("array") => json!([]),
+                kind => panic!("{section}.{figure}: give {kind:?} a value here"),
+            };
+            let good = json!({figure:{"host-1":{"demo.lib":value}}});
+            ok(&ctx, &set(&format!("good-{figure}"), section, good.clone())).await;
+            let bad = json!({figure:{"host-1":{"demo.lib":value,"bad/repo":value}}});
+            let edit = set(&format!("bad-{figure}"), section, bad);
+            let refused = Rules.request(&ctx, &edit).await;
+            assert_eq!(refused.state, State::Refused, "{section}.{figure}");
+            let why = format!("invalid name below a host in {section}.{figure}");
+            assert!(format!("{refused:?}").contains(&why), "{refused:?}");
+            assert_eq!(current(&ctx).await[section], good);
+            seen.push(figure.as_str());
+        }
+    }
+    for figure in [
+        "test_slots",
+        "author_steps",
+        "author_step_slots",
+        "cargo_incremental",
+        "rust_seed_gib",
+        "author_cargo",
+    ] {
+        assert!(seen.contains(&figure), "{figure}");
+    }
+}
+
+/// Earlier versions stored such names.
+#[tokio::test]
+async fn a_stored_bad_repository_can_be_removed_and_blocks_no_other_edit() {
+    let (_, ctx) = fixture();
+    let stored = json!({"builder":{"cargo_incremental":{"host-1":{"bad/repo":true}}}});
+    ctx.hub.doc_create(RULES, stored).await.unwrap();
+    let host = "builder.cargo_incremental.host-1";
+    ok(&ctx, &set("other", "tasks_in_hand", json!(2))).await;
+    let beside = json!({"bad/repo":true,"demo":true});
+    ok(&ctx, &set("beside", host, beside)).await;
+    refuse(&ctx, &set("change", host, json!({"bad/repo":false}))).await;
+    ok(&ctx, &set("remove", host, json!({"demo":true}))).await;
+    refuse(&ctx, &set("again", host, json!({"bad/repo":true}))).await;
+    assert_eq!(
+        current(&ctx).await["builder"],
+        json!({"cargo_incremental":{"host-1":{"demo":true}}})
+    );
+}
+
 #[tokio::test]
 async fn a_controller_revert_keeps_the_owner_fields_or_is_refused() {
     let (_, ctx) = fixture();

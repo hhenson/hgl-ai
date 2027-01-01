@@ -306,18 +306,27 @@ pub fn warnings(doc: &Value, keys: &Value) -> Vec<String> {
     lines
 }
 
-/// Per-host figures are read by host name. A stored invalid host key can be left
-/// in place or removed. Figures this version does not know are left alone.
+/// Per-host figures are read by host name. Where the schema has a map below the host, its
+/// keys are repositories, steps or peers, and each of these is a valid repository name.
+/// A stored invalid key can be left in place or removed. Figures this version does not
+/// know are left alone.
 fn figure_hosts(section: &str, doc: &Value, old: &Value) -> Result<()> {
-    for (figure, _) in map(&schema::sections()[section]["properties"]) {
+    for (figure, shape) in map(&schema::sections()[section]["properties"]) {
+        let by_name = shape["additionalProperties"]
+            .get("additionalProperties")
+            .is_some();
         for (host, v) in map(&doc[section][figure]) {
+            let stored = &old[section][figure][host];
             ensure!(
                 hub::is_host(host) || old[section][figure].get(host) == Some(v),
                 "{section}.{figure} needs a host name: 1 to 32 of a-z, 0-9 and -, not - first"
             );
-            if section == "builder" && figure == "test_slots" {
-                for (repo, _) in map(v) {
-                    ensure!(hub::is_repo(repo), "invalid test_slots repository");
+            if by_name {
+                for (name, v) in map(v) {
+                    ensure!(
+                        hub::is_repo(name) || stored.get(name) == Some(v),
+                        "invalid name below a host in {section}.{figure}"
+                    );
                 }
             }
         }
