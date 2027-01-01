@@ -269,7 +269,7 @@ pub(super) struct Gate {
 }
 impl Gate {
     /// Publish the `up` that was kept back, and let the events begin.
-    pub async fn open(self, hub: &dyn Hub) -> Result<()> {
+    pub async fn open(&self, hub: &dyn Hub) -> Result<()> {
         let up = self
             .up
             .lock()

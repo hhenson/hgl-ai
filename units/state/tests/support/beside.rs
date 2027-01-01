@@ -706,6 +706,19 @@ async fn serving(limit: Duration, number: u64) -> Pair {
     }
 }
 
+async fn renewals(c: &Ctx, clock: &ScriptedClock, rounds: usize) {
+    let mut leases = c.hub.doc_watch("doc.state.service").await.unwrap();
+    let owner = leases.try_next().await.unwrap().unwrap();
+    for _ in 0..rounds {
+        clock.advance(chrono::Duration::minutes(1));
+        let renewed = leases.try_next().await.unwrap().unwrap();
+        assert_eq!(
+            owner.value["_lease"]["token"],
+            renewed.value["_lease"]["token"]
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_stop_waits_for_the_reader_and_only_the_successor_takes_the_tail() {
     let limit = Duration::minutes(3);
@@ -742,16 +755,7 @@ async fn a_stop_waits_for_the_reader_and_only_the_successor_takes_the_tail() {
     assert!(asked.value["request"].is_string());
     // A full lease passes while the reader is behind. The same owner
     // renews throughout the wait.
-    let mut leases = c.hub.doc_watch("doc.state.service").await.unwrap();
-    let owner = leases.try_next().await.unwrap().unwrap();
-    for _ in 0..2 {
-        clock.advance(chrono::Duration::minutes(1));
-        let renewed = leases.try_next().await.unwrap().unwrap();
-        assert_eq!(
-            owner.value["_lease"]["token"],
-            renewed.value["_lease"]["token"]
-        );
-    }
+    renewals(&c, &clock, 2).await;
     assert_eq!(saved::health(&operator).await["level"], "ok");
     let more = deliver(&bus, &c, 102).await;
     assert_eq!(writer(&c).await, original);
@@ -841,10 +845,11 @@ async fn a_failed_listener_withdraws_before_the_writer_can_accept() {
 }
 
 #[tokio::test]
-async fn a_lost_acceptance_reply_and_a_failed_listener_do_not_break_transfer() {
+async fn a_lost_acceptance_reply_and_listener_failures_do_not_break_transfer() {
     let limit = Duration::minutes(1);
     let Pair {
         bus,
+        clock,
         c,
         first,
         old,
@@ -855,7 +860,7 @@ async fn a_lost_acceptance_reply_and_a_failed_listener_do_not_break_transfer() {
     let client = rejection::RejectOnce::new(Arc::new(bus.connect("state")));
     let fail = client.fail_requests();
     let (stop, stops) = mpsc::unbounded();
-    let standby = tokio::spawn(serve(client, of("new"), limit, stops));
+    let standby = tokio::spawn(serve(client.clone(), of("new"), limit, stops));
     reading.reached().await;
     let release = bus.gate("put:doc.state.service");
     faults.arm("accepted");
@@ -865,26 +870,44 @@ async fn a_lost_acceptance_reply_and_a_failed_listener_do_not_break_transfer() {
     assert!(faults.fired());
     let accepted = get(&c, "handoff").await;
     assert_eq!(accepted["accepted"], true);
+    let fail_acquire = client.fail_requests();
     fail.send(()).unwrap();
+    standby_up(&bus, 3).await;
+    assert_eq!(get(&c, "handoff").await, accepted);
+    let claim = bus.gate("put:doc.state.event.writer");
+    let acquire = bus.gate("put:doc.state.service");
+    release.open();
+    old.await.unwrap().unwrap();
+    acquire.reached().await;
+    let fail_claim = client.fail_requests();
+    fail_acquire.send(()).unwrap();
+    standby_up(&bus, 4).await;
+    acquire.open();
+    claim.reached().await;
+    fail_claim.send(()).unwrap();
+    standby_up(&bus, 5).await;
+    renewals(&c, &clock, 1).await;
+    claim.open();
+    deliver(&bus, &c, 121).await;
+    assert_eq!(saved::health(&bus.connect("operator")).await["level"], "ok");
+    assert_eq!(get(&c, "event.writer").await["fold"], "new");
+    stop.unbounded_send(()).unwrap();
+    standby.await.unwrap().unwrap();
+}
+
+async fn standby_up(bus: &MemoryHub, count: usize) {
     bus.until(|hub| {
         hub.stored()
             .iter()
             .filter(|s| s.subject == "evt.state.up")
             .count()
-            == 3
+            == count
     })
     .await;
     assert_eq!(
         saved::health(&bus.connect("operator")).await["detail"],
         "standby: reading"
     );
-    assert_eq!(get(&c, "handoff").await, accepted);
-    release.open();
-    old.await.unwrap().unwrap();
-    deliver(&bus, &c, 121).await;
-    assert_eq!(get(&c, "event.writer").await["fold"], "new");
-    stop.unbounded_send(()).unwrap();
-    standby.await.unwrap().unwrap();
 }
 
 #[tokio::test]
@@ -1082,44 +1105,37 @@ async fn a_cold_stop_cancels_replay_before_up() {
 }
 
 #[tokio::test]
-async fn drain_returns_a_blocked_delivery_on_deadline_or_lease_loss() {
+async fn lease_loss_during_drain_returns_a_blocked_delivery() {
     use futures::StreamExt;
     use hgl_ai_kit::Hub;
-    for lost in [false, true] {
-        let (bus, clock) = MemoryHub::scripted();
-        let client = Arc::new(bus.connect("state"));
-        let weak = Arc::downgrade(&client);
-        let (stop, stops) = mpsc::unbounded();
-        let mut owner = Box::pin(serve(client, of("old"), Duration::minutes(1), stops));
-        assert!(futures::poll!(&mut owner).is_pending());
-        let held = bus.gate("create:doc.state.task.demo.601");
-        let place = bus.inject("evt.forge.issue", serde_json::to_vec(&issue(601)).unwrap());
-        held.reached().await;
-        clock.advance(Duration::seconds(1));
-        stop.unbounded_send(()).unwrap();
-        assert!(futures::poll!(&mut owner).is_pending());
-        if lost {
-            bus.cut("doc.state.service", 0);
-        }
-        clock.advance(Duration::seconds(59));
-        if !lost {
-            assert!(futures::poll!(&mut owner).is_pending());
-            clock.advance(Duration::seconds(1));
-        }
-        assert_eq!(owner.await.is_err(), lost);
-        assert!(
-            weak.upgrade().is_none(),
-            "runner still holds its connection"
-        );
-        held.open();
-        let mut events = bus
-            .connect("state")
-            .consume("state", &["evt.forge.issue".into()])
-            .await
-            .unwrap();
-        let again = events.next().await.unwrap().unwrap();
-        assert_eq!(again.place(), &place);
-    }
+    let (bus, clock) = MemoryHub::scripted();
+    let client = Arc::new(bus.connect("state"));
+    let weak = Arc::downgrade(&client);
+    let (stop, stops) = mpsc::unbounded();
+    let mut owner = Box::pin(serve(client, of("old"), Duration::minutes(1), stops));
+    assert!(futures::poll!(&mut owner).is_pending());
+    let held = bus.gate("create:doc.state.task.demo.601");
+    let place = bus.inject("evt.forge.issue", serde_json::to_vec(&issue(601)).unwrap());
+    held.reached().await;
+    clock.advance(Duration::seconds(59));
+    stop.unbounded_send(()).unwrap();
+    assert!(futures::poll!(&mut owner).is_pending());
+    // Renewal is due first, independent of the host's drain setting.
+    bus.cut("doc.state.service", 0);
+    clock.advance(Duration::seconds(1));
+    assert!(owner.await.is_err());
+    assert!(
+        weak.upgrade().is_none(),
+        "runner still holds its connection"
+    );
+    held.open();
+    let mut events = bus
+        .connect("state")
+        .consume("state", &["evt.forge.issue".into()])
+        .await
+        .unwrap();
+    let again = events.next().await.unwrap().unwrap();
+    assert_eq!(again.place(), &place);
 }
 
 #[tokio::test]

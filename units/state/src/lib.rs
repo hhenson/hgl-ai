@@ -2450,7 +2450,11 @@ pub async fn start_with(
     projector: Projector,
 ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Running> {
     let (running, gate) = listen(hub.clone(), &projector, false).await?;
-    if let Err(e) = activate(hub.as_ref(), &projector, gate).await {
+    let start = async {
+        projector.load(hub.as_ref()).await.map_err(start_error)?;
+        open_listener(hub.as_ref(), &projector, &gate).await
+    };
+    if let Err(e) = start.await {
         let _ = running.stop().await;
         return Err(e);
     }
@@ -2473,12 +2477,11 @@ async fn listen(
     Ok((running, gate))
 }
 
-async fn activate(
+async fn open_listener(
     hub: &dyn Hub,
     projector: &Projector,
-    gate: reading::Gate,
+    gate: &reading::Gate,
 ) -> hgl_ai_kit::hub::Result<()> {
-    projector.load(hub).await.map_err(start_error)?;
     projector.0.reading.end();
     gate.open(hub).await
 }

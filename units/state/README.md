@@ -458,8 +458,9 @@ and repeats if more than a second's allowance arrived. The writer accepts
 the reply before it drains and releases its service lease. If the acknowledgement
 is lost, the writer checks the stored acceptance. A standby whose request
 stream fails withdraws before acceptance and reopens its listener after
-acceptance. The standby claims the writer, folds the remaining entries onto its copy, repairs documents
-and opens the event consumer. An invalidated copy goes through normal recovery.
+acceptance, including while acquiring the lease and loading the picture.
+The standby claims the writer, folds the remaining entries onto its copy,
+repairs documents and opens the event consumer. An invalidated copy goes through normal recovery.
 The service lease lasts two minutes and renews every minute. If the writer dies,
 the standby can take over at expiry.
 

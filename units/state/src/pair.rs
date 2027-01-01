@@ -23,14 +23,22 @@ pub async fn serve(
         Ok(lease) => (lease, None),
         Err(LeaseError::Held { .. }) => {
             register(hub.as_ref(), &id).await?;
-            let Some((running, gate)) = wait_turn(&hub, &id, &projector, &mut stops).await? else {
+            let Some(mut listener) = wait_turn(&hub, &id, &projector, &mut stops).await? else {
                 return Ok(());
             };
-            match lock_acquire(hub.clone(), OWNER, &id, TTL).await {
-                Ok(lease) => (lease, Some((running, gate))),
-                Err(e) => {
-                    let _ = running.stop_in_time().await;
-                    return Err(e.into());
+            let acquire = lock_acquire(hub.clone(), OWNER, &id, TTL);
+            tokio::pin!(acquire);
+            loop {
+                tokio::select! {
+                    biased;
+                    result = &mut acquire => match result {
+                        Ok(lease) => break (lease, Some(listener)),
+                        Err(e) => {
+                            let _ = listener.0.stop_in_time().await;
+                            return Err(e.into());
+                        }
+                    },
+                    () = recover(&hub, &projector, &mut listener) => {}
                 }
             }
         }
@@ -58,7 +66,7 @@ async fn own(
     let renew = renew(lease, clock.as_ref());
     tokio::pin!(renew);
     let cold = listener.is_none();
-    let (mut running, gate) = match listener {
+    let mut listener = match listener {
         Some(pair) => pair,
         None => tokio::select! {
             biased;
@@ -73,37 +81,54 @@ async fn own(
             current.is_some_and(|l| l.token == token),
             "lost lease before activation"
         );
-        activate(hub.as_ref(), &projector, gate).await?;
-        Ok::<_, anyhow::Error>(())
+        projector.load(hub.as_ref()).await
     };
     let work = async {
+        // Keep the in-memory picture and the same writer claim in flight
+        // while replacing a failed standby listener. Only its new gate opens.
+        tokio::pin!(start);
+        loop {
+            tokio::select! {
+                biased;
+                _ = stops.next(), if cold => return Ok(()),
+                _ = listener.0.wait(|_| false) => {
+                    if cold {
+                        return Ok(());
+                    }
+                    replace_listener(&hub, &projector, &mut listener).await;
+                }
+                r = &mut start => { r?; break; }
+            }
+        }
+        open_listener(hub.as_ref(), &projector, &listener.1).await?;
+        let shutdown = async {
+            while stops.next().await.is_some() {
+                match handoff(hub.as_ref(), &token, limit).await {
+                    Ok(()) => break,
+                    Err(e) => tracing::warn!(%e, "handoff failed; continuing to serve"),
+                }
+            }
+        };
         tokio::select! {
             biased;
-            _ = stops.next(), if cold => return Ok(()),
-            r = start => r?,
-        }
-        while stops.next().await.is_some() {
-            match handoff(hub.as_ref(), &token, limit).await {
-                Ok(()) => break,
-                Err(e) => tracing::warn!(%e, "handoff failed; continuing to serve"),
-            }
+            _ = listener.0.wait(|_| false) => (),
+            () = shutdown => (),
         }
         Ok(())
     };
     let result: Result<()> = tokio::select! {
         biased;
         r = &mut renew => {
-            running.stop_unless(std::future::ready(())).await;
+            listener.0.stop_unless(std::future::ready(())).await;
             return r;
         },
-        _ = running.wait(|_| false) => Ok(()),
         r = work => r,
     };
     // The kit cuts work at its configured deadline and waits for returns.
     // Only lease loss aborts and joins the entire runner, including cleanup.
     let mut renewal = Ok(());
     let lost = async { renewal = renew.await };
-    if let Some(ended) = running.stop_in_time_unless(lost).await {
+    if let Some(ended) = listener.0.stop_in_time_unless(lost).await {
         ended?;
     }
     renewal?;
@@ -223,7 +248,7 @@ async fn wait_turn(
     projector: &Projector,
     stops: &mut (impl Stream<Item = ()> + Unpin),
 ) -> Result<Option<(Running, reading::Gate)>> {
-    let (mut running, mut gate) = listen(hub.clone(), projector, true).await?;
+    let mut listener = listen(hub.clone(), projector, true).await?;
     let released = released(hub.as_ref());
     tokio::pin!(released);
     let clock = hub.clock();
@@ -233,15 +258,15 @@ async fn wait_turn(
         // After acceptance only the listener can be replaced, not the standby.
         let reason = tokio::select! {
             biased;
-            _ = running.wait(|_| false) => None,
+            _ = listener.0.wait(|_| false) => None,
             _ = stops.next(), if !committed => Some(Ok(())),
-            () = &mut released => return Ok(Some((running,gate))),
+            () = &mut released => return Ok(Some(listener)),
             r = answer(hub.as_ref(),id,projector), if !committed => Some(r),
         };
         while !committed {
             match withdraw(hub.as_ref(), id).await {
                 Ok(true) => {
-                    running.stop_in_time().await?;
+                    listener.0.stop_in_time().await?;
                     return reason.unwrap_or(Ok(())).map(|_| None);
                 }
                 Ok(false) => committed = true,
@@ -252,17 +277,38 @@ async fn wait_turn(
             }
         }
         if reason.is_none() {
-            if let Err(e) = running.join().await {
-                tracing::warn!(%e,"committed standby lost its listener");
-            }
-            (running, gate) = loop {
-                match listen(hub.clone(), projector, true).await {
-                    Ok(pair) => break pair,
-                    Err(e) => tracing::warn!(%e,"cannot restore standby listener"),
-                }
-                clock.until(clock.now() + Duration::seconds(1)).await;
-            };
+            replace_listener(hub, projector, &mut listener).await;
         }
+    }
+}
+
+async fn recover(
+    hub: &Arc<dyn Hub>,
+    projector: &Projector,
+    listener: &mut (Running, reading::Gate),
+) {
+    listener.0.wait(|_| false).await;
+    replace_listener(hub, projector, listener).await;
+}
+
+async fn replace_listener(
+    hub: &Arc<dyn Hub>,
+    projector: &Projector,
+    listener: &mut (Running, reading::Gate),
+) {
+    let clock = hub.clock();
+    loop {
+        match listen(hub.clone(), projector, true).await {
+            Ok(pair) => {
+                let (ended, _) = std::mem::replace(listener, pair);
+                if let Err(e) = ended.join().await {
+                    tracing::warn!(%e,"committed standby lost its listener");
+                }
+                return;
+            }
+            Err(e) => tracing::warn!(%e,"cannot restore standby listener"),
+        }
+        clock.until(clock.now() + Duration::seconds(1)).await;
     }
 }
 
