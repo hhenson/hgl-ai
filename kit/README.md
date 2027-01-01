@@ -27,6 +27,7 @@ A package of its own: the root workspace does not see it, and it links no crate 
 | `login_file` | `logins/<account>.toml`, for the bridge and install: `Entry::decode` reads and checks it, `Entry::text` is what install writes. An error names the key and no value. |
 | `tuning` | `[bridge.tuning]` of the host file, for the bridge and install: the defaults, the rules and their constants. `Tuning::from_table` reads and checks it; an error names the key and no value. |
 | `service` | `up`, `health` with the `id` of the process's `up`, `override` with `skip` and `unskip` at each version the unit provides (`override_versions`, v1 by default), the aside documents; an override's claim and record; `alive`, the sign that it runs; `READY=1` to systemd; an orderly stop at SIGTERM; the limit on open files. |
+| `standby` | The post of a unit on a host: `post(dir, name)` takes `<name>.lock` in `dir`, or waits as a standby for the process that has it. `FileLock`, an exclusive file lock on each platform. |
 | `command` | `--json`, `--request FILE`, `health`, exit codes 0, 1, 2, 3, 10; `command::hub`, the hub of a command. In a stamped build its JSON health states `running_commit`, as a service's does. |
 | `command_path` | Lexical slash paths for comparing command words with tracked or packed files. |
 | `contract_check` | Checks a value, or a part of one by its place, against the contracts that a program was built with. Yes or no: `testing::schema` gives the reasons. |
@@ -561,6 +562,27 @@ pull_for = "2s"   # how long the hub keeps one pull: the default; from 1s to 30s
   around the kit's too. A reader in another task, as a bridge's inboxes, gives back in the
   background: keep the runtime for it.
 - A process that is killed gives nothing back.
+
+## A service that starts beside the one it replaces
+
+`Service::standby(open)` starts a standby. Until `open` is true it publishes `up`, answers
+health with the check `standby` and the unit's own, gives every other request back to the
+hub, and opens no consumer of events. Then it takes work as any service, and stays open
+whatever `open` says later. Open it once `standby::post` says that this process has the post.
+Where `open` is true already as it starts, it is no standby but an ordinary service.
+
+```toml
+[kit]
+return_after_s = 2   # when the hub gives a returned request again: the default; from 1 to 300
+```
+
+- The table is read again at each return, so a change needs no restart. A bad value keeps the
+  last good one, and health has the warning `return_after_s`.
+- The running service of a standby opens the events' consumer, once `open` is true. Where that
+  fails, the service ends with the error: `Running::join` and the stops return it. Where
+  `open` was true as it started, `start` opens the consumer and returns the error.
+- The unit is asked for its checks meanwhile, and for nothing else. A request that the kit
+  cannot read is acknowledged, as by any service.
 
 ## Stopped by SIGTERM
 
