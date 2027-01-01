@@ -3,7 +3,7 @@
 //! clock's, and nothing here sleeps or starts a program.
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     fs,
     sync::{Arc, Mutex},
 };
@@ -13,7 +13,7 @@ use chrono::Duration;
 use futures::StreamExt as _;
 use hgl_ai_kit::{
     Draft, Hub, Message, Running, Time,
-    hub::{About, new_id},
+    hub::{About, memory::Gate, new_id},
     way::Level,
 };
 use hgl_ai_release::{
@@ -756,110 +756,163 @@ async fn a_p1_bug_between_proof_and_recheck_holds_the_release() {
     assert!(case.questions().is_empty());
 }
 
-/// The recheck before the tag takes its time. A blocker that appears and is closed by hand in it
-/// is in no list any more, and still moves the cut to the landing that came meanwhile.
-#[tokio::test]
-async fn a_blocker_that_came_and_went_during_the_last_recheck_keeps_the_tag_back() {
+const HEARD: &str = "doc.release.heard.hgraph";
+
+/// A run that the next look of a publisher rechecks and tags.
+async fn before_the_tag() -> Case {
     let case = Case::new(Some("none")).await;
     case.prepare().await;
     assert_eq!(case.all_pass().await["state"], "publishing");
-    let unit = case.bench.publisher();
-    // The recheck reads it after what the run waits for.
-    let gate = case.bench.bus.gate("get:doc.release.issues.hgraph");
-    let meanwhile = async {
-        gate.reached().await;
-        let newer = case.fix(4, Some(5)).await;
-        case.issue_event("issue-labelled", 700, None, &["release-blocker"])
+    case
+}
+
+impl Case {
+    /// A look of a publisher, with `meanwhile` once its recheck has read what the run waits for.
+    /// When to look again.
+    async fn recheck<T>(&self, meanwhile: impl AsyncFnOnce(Gate) -> T) -> (Time, T) {
+        let unit = self.bench.publisher();
+        let gate = self.bench.bus.gate("get:doc.release.issues.hgraph");
+        let meanwhile = async {
+            gate.reached().await;
+            meanwhile(gate.clone()).await
+        };
+        tokio::join!(unit.advance_all(), meanwhile)
+    }
+
+    /// Something lands, and a blocker appears and is closed by hand: no list has it any more.
+    async fn late_blocker(&self) -> String {
+        let newer = self.fix(4, Some(5)).await;
+        self.issue_event("issue-labelled", 700, None, &["release-blocker"])
             .await;
-        case.issue_event("issue-closed", 700, None, &[]).await;
+        self.issue_event("issue-closed", 700, None, &[]).await;
+        newer
+    }
+
+    fn calls(&self) -> Vec<String> {
+        self.bench.world.out("hgraph", |out| out.calls.clone())
+    }
+
+    /// The cut moved to what landed, and nothing was tagged.
+    async fn held_back(&self, newer: &str, what: &str) {
+        self.bench.publisher().advance_all().await;
+        let run = self.bench.run("hgraph").await;
+        assert_eq!(
+            (&run["state"], &run["commit"]),
+            (&json!("preparing"), &json!(newer)),
+            "{what}"
+        );
+        assert!(self.calls().is_empty(), "{what}: {:?}", self.calls());
+    }
+}
+
+/// The recheck before the tag takes its time. A blocker that comes and goes in it still moves the
+/// cut to the landing that came meanwhile.
+#[tokio::test]
+async fn a_blocker_that_came_and_went_during_the_last_recheck_keeps_the_tag_back() {
+    let case = before_the_tag().await;
+    let meanwhile = async |gate: Gate| {
+        let newer = case.late_blocker().await;
         gate.open();
         newer
     };
-    let (_, newer) = tokio::join!(unit.advance_all(), meanwhile);
-    unit.advance_all().await;
-    let run = case.bench.run("hgraph").await;
-    assert_eq!(
-        (&run["state"], &run["commit"]),
-        (&json!("preparing"), &json!(newer))
-    );
-    let calls = case.bench.world.out("hgraph", |out| out.calls.clone());
-    assert!(calls.is_empty(), "{calls:?}");
+    let (_, newer) = case.recheck(meanwhile).await;
+    case.held_back(&newer, "recheck").await;
 }
 
 /// The same where another process, as while the unit is replaced, takes what the forge said during
 /// the recheck. Nothing of it is left for the one that is about to tag.
 #[tokio::test]
 async fn a_blocker_that_another_process_took_during_the_last_recheck_keeps_the_tag_back() {
-    let case = Case::new(Some("none")).await;
-    case.prepare().await;
-    assert_eq!(case.all_pass().await["state"], "publishing");
-    let unit = case.bench.publisher();
-    let gate = case.bench.bus.gate("get:doc.release.issues.hgraph");
-    let meanwhile = async {
-        gate.reached().await;
-        let newer = case.fix(4, Some(5)).await;
-        case.issue_event("issue-labelled", 700, None, &["release-blocker"])
-            .await;
-        case.issue_event("issue-closed", 700, None, &[]).await;
+    let case = before_the_tag().await;
+    let meanwhile = async |gate: Gate| {
+        let newer = case.late_blocker().await;
         // It takes them, and goes no further with the run.
         let before = case.bench.run("hgraph").await;
         let named = fs::read_to_string(case.bench.file()).unwrap();
         fs::write(case.bench.file(), "[release.prepare]\nserves = []\n").unwrap();
         case.bench.preparer().advance_all().await;
         fs::write(case.bench.file(), named).unwrap();
-        let heard = case.bench.unit().doc_get("doc.release.heard.hgraph").await;
-        assert!(heard.unwrap().is_none());
+        let heard = case.bench.unit().doc_get(HEARD).await.unwrap().unwrap();
+        assert_eq!(heard.value["said"], json!([]));
         assert_eq!(case.bench.run("hgraph").await, before);
         gate.open();
         newer
     };
-    let (_, newer) = tokio::join!(unit.advance_all(), meanwhile);
-    unit.advance_all().await;
-    let run = case.bench.run("hgraph").await;
-    assert_eq!(
-        (&run["state"], &run["commit"]),
-        (&json!("preparing"), &json!(newer))
-    );
-    let calls = case.bench.world.out("hgraph", |out| out.calls.clone());
-    assert!(calls.is_empty(), "{calls:?}");
+    let (_, newer) = case.recheck(meanwhile).await;
+    case.held_back(&newer, "another process").await;
 }
 
 /// What is taken before the tag takes its time too, also where it is of an issue that matters to
 /// no run. A blocker that comes and goes meanwhile is still there, and is not passed over.
 #[tokio::test]
 async fn a_blocker_that_came_while_another_issue_was_taken_keeps_the_tag_back() {
-    let case = Case::new(Some("none")).await;
-    case.prepare().await;
-    assert_eq!(case.all_pass().await["state"], "publishing");
-    let unit = case.bench.publisher();
-    let gate = case.bench.bus.gate("get:doc.release.issues.hgraph");
-    let meanwhile = async {
-        gate.reached().await;
+    let case = before_the_tag().await;
+    let meanwhile = async |gate: Gate| {
         case.open_issue(701, "A small thing", &["bug"]);
         case.issue_event("issue-labelled", 701, None, &["bug"])
             .await;
         // It is read twice, and once more to take it off.
-        let reads = [(); 3].map(|()| case.bench.bus.gate("get:doc.release.heard.hgraph"));
+        let reads = [(); 3].map(|()| case.bench.bus.gate(&format!("get:{HEARD}")));
         reads[0].open();
         reads[1].open();
         gate.open();
         reads[2].reached().await;
-        let newer = case.fix(4, Some(5)).await;
-        case.issue_event("issue-labelled", 700, None, &["release-blocker"])
-            .await;
-        case.issue_event("issue-closed", 700, None, &[]).await;
+        let newer = case.late_blocker().await;
         reads[2].open();
         newer
     };
-    let (_, newer) = tokio::join!(unit.advance_all(), meanwhile);
+    let (_, newer) = case.recheck(meanwhile).await;
+    case.held_back(&newer, "another issue").await;
+}
+
+/// The queue was empty, and the tag is not let out yet. What is said then is before the tag.
+#[tokio::test]
+async fn a_blocker_that_came_after_the_last_read_keeps_the_tag_back() {
+    for point in [
+        "get:doc.release.waits.hgraph".to_owned(),
+        format!("create:{HEARD}"),
+    ] {
+        let case = before_the_tag().await;
+        let meanwhile = async |gate: Gate| {
+            let last = case.bench.bus.gate(&point);
+            gate.open();
+            last.reached().await;
+            let newer = case.late_blocker().await;
+            last.open();
+            newer
+        };
+        let (_, newer) = case.recheck(meanwhile).await;
+        case.held_back(&newer, &point).await;
+    }
+}
+
+/// Somebody edits other issues without an end. The look ends all the same, so that others have
+/// their turn, and the tag waits for the next one.
+#[tokio::test]
+async fn issues_that_are_edited_without_an_end_do_not_hold_the_look() {
+    let case = before_the_tag().await;
+    let unit = case.bench.publisher();
+    // The one that nothing has reached yet.
+    let last = RefCell::new(Gate::default());
+    let edits = async {
+        loop {
+            let gate = case.bench.bus.gate("get:doc.release.waits.hgraph");
+            last.replace(gate.clone());
+            gate.reached().await;
+            case.issue_event("issue-labelled", 701, None, &["chore"])
+                .await;
+            gate.open();
+        }
+    };
+    let next = tokio::select! {
+        next = unit.advance_all() => next,
+        () = edits => unreachable!(),
+    };
+    assert_eq!(next, case.bench.now() + Duration::minutes(1));
+    assert!(case.calls().is_empty(), "{:?}", case.calls());
+    last.borrow().open();
     unit.advance_all().await;
-    let run = case.bench.run("hgraph").await;
-    assert_eq!(
-        (&run["state"], &run["commit"]),
-        (&json!("preparing"), &json!(newer))
-    );
-    let calls = case.bench.world.out("hgraph", |out| out.calls.clone());
-    assert!(calls.is_empty(), "{calls:?}");
+    assert!(case.calls()[0].starts_with("tag "), "{:?}", case.calls());
 }
 
 /// Architect #157826 / #4524 point A: a `release-blocker` appears while `asked` (or while

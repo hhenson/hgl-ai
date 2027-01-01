@@ -3938,7 +3938,7 @@ async fn what_the_forge_said_is_taken_once_the_hub_is_back() {
         let run = case.look().await;
         assert_eq!(run["commit"], json!(newest), "{key}");
         let heard = case.bench.unit().doc_get(HEARD).await.unwrap();
-        assert!(heard.is_none(), "{key}");
+        assert_eq!(heard.unwrap().value["said"], json!([]), "{key}");
     }
 }
 
@@ -4164,6 +4164,51 @@ async fn what_was_said_is_taken_by_the_run_that_started_meanwhile() {
     let waits = waits.unwrap().unwrap().value;
     let mut causes = waits["causes"].as_array().unwrap().iter();
     assert!(causes.any(|cause| cause["issue"] == 700), "{waits}");
+}
+
+/// A slow process read a run, and by the time it reads the waits they are those of the next run. It
+/// does not write the earlier run's over them.
+#[tokio::test]
+async fn the_waits_of_a_later_run_are_not_written_over_for_an_earlier_one() {
+    let waits = "doc.release.waits.hgraph";
+    let case = Case::new().await;
+    case.prepare().await;
+    case.issue("issue-labelled", 701, &["chore"]).await;
+    let (slow, other) = (case.bench.preparer(), case.bench.preparer());
+    let done = tokio::sync::Notify::new();
+    // After the run, and before the waits.
+    let gate = case.bench.bus.gate("get:doc.release.issues.hgraph");
+    let meanwhile = async {
+        gate.reached().await;
+        end(&case, "ask-1").await;
+        let started = other.start("hgraph", "ask-2", None).await.unwrap();
+        assert_eq!(started, Started::Yes);
+        let newer = case.fix(4, Some(5)).await;
+        case.issue("issue-labelled", 700, &["release-blocker"])
+            .await;
+        case.issue("issue-closed", 700, &[]).await;
+        // The other has written the waits, and has taken nothing off yet.
+        let wrote = case.bench.bus.gate(&format!("wrote:{waits}"));
+        let release = async {
+            wrote.reached().await;
+            gate.open();
+            done.notified().await;
+            wrote.open();
+        };
+        tokio::join!(other.advance_all(), release);
+        newer
+    };
+    let slow = async {
+        slow.advance_all().await;
+        done.notify_one();
+    };
+    let ((), newer) = tokio::join!(slow, meanwhile);
+    let writes = case.bench.bus.writes();
+    let of = writes.iter().filter(|w| w.name == waits);
+    let mut runs: Vec<_> = of.map(|w| w.value["run"].clone()).collect();
+    runs.dedup();
+    assert_eq!(runs, ["ask-1", "ask-2"]);
+    assert_eq!(case.look().await["commit"], json!(newer));
 }
 
 /// A repository that the settings do not name, and a hub that holds its looks up, are one check

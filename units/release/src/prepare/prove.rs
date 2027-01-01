@@ -71,17 +71,6 @@ pub(super) struct Landed {
     head: Option<String>,
 }
 
-/// What became of what the forge said of issues.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Took {
-    /// Nothing was there.
-    Nothing,
-    /// It was taken, and no run is to be looked at for it.
-    Some,
-    /// What a run waits for has changed, or can have.
-    Told,
-}
-
 /// What the events of issues are folded into, as it was before they were read.
 struct Before {
     history: waits::HeldIssues,
@@ -1139,8 +1128,8 @@ impl Preparer {
         let mut again = None;
         for r in &self.list.releases {
             match self.take_issues(r, &figures).await {
-                Ok(Took::Told) => self.wake(),
-                Ok(_) => {}
+                Ok(true) => self.wake(),
+                Ok(false) => {}
                 // The look says it.
                 Err(e) if !e.is::<HubError>() => self.wake(),
                 Err(e) => again = Some(self.held_up(&r.repo, &e, &figures)),
@@ -1149,17 +1138,17 @@ impl Preparer {
         again
     }
 
-    /// Take what [`Self::issue`] kept of the repository's issues, in its order. More can be there
-    /// again after it. After an error of the hub it is all taken again. A run, its waits or a
+    /// Take what [`Self::issue`] kept of the repository's issues, in its order. Whether what
+    /// a run waits for has changed, or can have. More can be there again after it. After an error of the hub it is all taken again. A run, its waits or a
     /// history that cannot be read is not mended by that, so what was said is passed by. Any other
     /// error is that what was said cannot be read.
-    pub(super) async fn take_issues(&self, r: &Entry, figures: &Figures) -> Result<Took> {
+    pub(super) async fn take_issues(&self, r: &Entry, figures: &Figures) -> Result<bool> {
         let (hub, repo) = (self.hub.as_ref(), r.repo.as_str());
         let mut told = false;
         loop {
             let first = heard::all(hub, repo).await?;
             if first.is_empty() {
-                return Ok(if told { Took::Told } else { Took::Nothing });
+                return Ok(told);
             }
             // Two processes can be here at once while the unit is replaced, and the slower one
             // must not put an old closing over a later opening. So what is written over is read
@@ -1172,11 +1161,17 @@ impl Preparer {
                 Err(e) if e.is::<HubError>() => return Err(e),
                 before => before,
             };
+            // The waits are one document for each repository. Read after another run had started,
+            // they would be that one's, and be written over with those of the run above.
+            let now = async || anyhow::Ok(run::of(hub, repo).await?.map(|doc| doc.revision));
+            if now().await? != revision {
+                continue;
+            }
             let mut said = heard::all(hub, repo).await?;
             said.retain(|said| first.contains(said));
             if said.is_empty() {
                 // The other one has taken them, and what it wrote is to be looked at.
-                return Ok(Took::Told);
+                return Ok(true);
             }
             let folded = match before {
                 Ok(before) => self.fold(figures, &said, before).await,
@@ -1191,10 +1186,9 @@ impl Preparer {
                 told => told?,
             };
             // It is not off the list before the run that is there now has it.
-            let now = run::of(hub, repo).await?.map(|doc| doc.revision);
-            if now == revision {
+            if now().await? == revision {
                 heard::taken(hub, repo, &said).await?;
-                return Ok(if told { Took::Told } else { Took::Some });
+                return Ok(told);
             }
         }
     }

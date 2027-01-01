@@ -106,7 +106,31 @@ pub async fn clear(hub: &dyn Hub, repo: &str) -> Result<()> {
     doc::clear_unread::<Heard>(hub, &key(repo)?).await
 }
 
-/// Take away what a look has taken. What came meanwhile stays.
+/// Where the document is, if nothing is there to be taken: for [`let_out`]. `Some(None)`: nothing was
+/// ever said.
+pub async fn quiet(hub: &dyn Hub, repo: &str) -> Result<Option<Option<Revision>>> {
+    let (heard, at) = read(hub, &key(repo)?).await?;
+    Ok(heard.said.is_empty().then_some(at))
+}
+
+/// Let a tag out, if nothing was said since [`quiet`] gave `at`. What an event says and the tag are
+/// both written here, over the revision that was read, so one of them is first. An event that
+/// comes second is too late for this release.
+pub async fn let_out(hub: &dyn Hub, repo: &str, at: Option<Revision>) -> Result<bool> {
+    let (key, none) = (key(repo)?, json!(Heard::default()));
+    let written = match at {
+        None => hub.doc_create(&key, none).await,
+        Some(at) => hub.doc_update(&key, none, at).await,
+    };
+    match written {
+        Ok(_) => Ok(true),
+        Err(HubError::Conflict { .. }) => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Take away what a look has taken. What came meanwhile stays, and so does the document: one that
+/// was deleted would look to [`let_out`] as if nothing had been said since.
 pub async fn taken(hub: &dyn Hub, repo: &str, taken: &[Said]) -> Result<()> {
     let key = key(repo)?;
     loop {
@@ -115,12 +139,8 @@ pub async fn taken(hub: &dyn Hub, repo: &str, taken: &[Said]) -> Result<()> {
             return Ok(());
         };
         heard.said.retain(|said| !taken.contains(said));
-        let written = match heard.said.is_empty() {
-            true => hub.doc_delete(&key, revision).await,
-            false => hub.doc_update(&key, json!(heard), revision).await.map(drop),
-        };
-        match written {
-            Ok(()) => return Ok(()),
+        match hub.doc_update(&key, json!(heard), revision).await {
+            Ok(_) => return Ok(()),
             Err(HubError::Conflict { .. }) => {}
             Err(e) => return Err(e.into()),
         }

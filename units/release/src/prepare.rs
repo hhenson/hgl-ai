@@ -57,7 +57,7 @@ mod renew;
 pub use base::{Stands, Word};
 pub use past::{Act, Asked};
 pub use prove::waits_of;
-use prove::{Looked, STEPS, Took};
+use prove::{Looked, STEPS};
 use publish::TAG;
 use question::{Decided, RECHECK, remove_step, withdraw_in_doc};
 pub use rehearse::steps as on_github;
@@ -698,7 +698,8 @@ impl Preparer {
                 .failed(&mut held, step.unwrap_or("reviews"), &e, figures)
                 .await;
         }
-        let mut again = false;
+        // `late`: something came between the recheck and the tag.
+        let (mut again, mut late) = (false, false);
         loop {
             let figures = &self.figures();
             if held.run.state.over() || held.run.stop.is_some() {
@@ -802,9 +803,16 @@ impl Preparer {
                                 // The recheck took its time, and a blocker that was closed by
                                 // hand since is in no list any more. So it is decided again
                                 // where anything came meanwhile, whoever took it.
-                                match self.is_quiet(r, figures, seen).await {
+                                match self.lets_out(r, figures, seen).await {
                                     Ok(true) => {}
-                                    Ok(false) => continue,
+                                    // Other repositories and the operator have their turn.
+                                    Ok(false) if late => {
+                                        return Ok(Some(self.now() + figures.retry_every));
+                                    }
+                                    Ok(false) => {
+                                        late = true;
+                                        continue;
+                                    }
                                     Err(e) if e.is::<HubError>() => return Err(e),
                                     Err(e) => {
                                         let step = "blockers";
@@ -840,14 +848,27 @@ impl Preparer {
         }
     }
 
-    /// Whether nothing was said of an issue, and nothing that the run waits for has changed, since
-    /// its waits were at `seen`.
-    async fn is_quiet(&self, r: &Entry, figures: &Figures, seen: Option<Revision>) -> Result<bool> {
-        // In this order: another process writes the waits before it takes what it read.
-        if self.take_issues(r, figures).await? != Took::Nothing {
-            return Ok(false);
+    /// Let the run go on to its tag, if nothing that it waits for has changed since its waits were
+    /// at `seen`, whoever changed it. `false`: it is to be decided on again. What was said of other
+    /// issues is taken without that, a few times.
+    async fn lets_out(&self, r: &Entry, figures: &Figures, seen: Option<Revision>) -> Result<bool> {
+        let (hub, repo) = (self.hub.as_ref(), r.repo.as_str());
+        for _ in 0..3 {
+            if self.take_issues(r, figures).await? {
+                return Ok(false);
+            }
+            let quiet = heard::quiet(hub, repo).await?;
+            // After that: another process writes the waits before it takes off what it read.
+            if waits::revision(hub, repo).await? != seen {
+                return Ok(false);
+            }
+            if let Some(at) = quiet
+                && heard::let_out(hub, repo, at).await?
+            {
+                return Ok(true);
+            }
         }
-        Ok(waits::revision(self.hub.as_ref(), &r.repo).await? == seen)
+        Ok(false)
     }
 
     /// Tell the operator of each stop of the run, once. `began`: when this look at it did.
