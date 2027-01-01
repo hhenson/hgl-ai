@@ -296,6 +296,8 @@ run integration gate --integration
 run hub gate --integration --hub
 run landing gate --integration --hub landing
 run controller rehearsal integration/controller sh integration/controller/run.sh
+# hgl-ai#3870: run the ignored real:: tests against the installed CLI and their local API.
+# The tests require claude on PATH and fail if it is missing. No account is needed.
 run claude rehearsal units/seat-claude cargo test --locked --manifest-path units/seat-claude/Cargo.toml \
   --features integration --test integration_seat -- --ignored real::
 run pack gate --pack
