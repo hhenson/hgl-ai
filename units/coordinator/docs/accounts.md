@@ -186,7 +186,11 @@ The service health checks `tuning` and `operating-rules` show effective
 values. An invalid rules section or failed read keeps the last usable
 override and warns in `operating-rules`. An invalid host tuning value keeps
 the last good host value for that key. A waiting review uses the new search
-limit at its next event. A rules change routes waiting reviews.
+limit at its next event. A rules change routes waiting reviews. While a
+rules read is in flight, concurrent work can use the last usable overlay.
+Seat repeats use the overlay already in memory. Handling a rules-change
+event refreshes that overlay before subsequent repeat filtering, so an
+identical statement can be skipped between publication and event handling.
 
 Review stages and independence requirements come from review policy. Search
 exhaustion leaves the review unproved. Reply and evidence limits bound the

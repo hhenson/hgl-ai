@@ -600,9 +600,23 @@ impl Live {
 
     /// Refresh file defaults and the overlay from the rules document. A failed
     /// read or invalid section leaves the last usable overlay in force.
+    /// Other callers use that overlay while a lookup is in flight.
     pub(crate) async fn refresh_from(&self, hub: &dyn Hub) {
-        let _read = self.rules_read.lock().await;
         self.refresh();
+        let Ok(_read) = self.rules_read.try_lock() else {
+            return;
+        };
+        self.read_rules(hub).await;
+    }
+
+    /// A rules notification must read after any lookup already in flight.
+    pub(crate) async fn rules_changed(&self, hub: &dyn Hub) {
+        self.refresh();
+        let _read = self.rules_read.lock().await;
+        self.read_rules(hub).await;
+    }
+
+    async fn read_rules(&self, hub: &dyn Hub) {
         let read = match hub.doc_get(crate::dispatch::RULES).await {
             Ok(Some(doc)) if !doc.value.is_object() => Err("invalid rules document"),
             Ok(doc) => Overrides::read(doc.as_ref().and_then(|doc| doc.value.get("coordinator"))),
@@ -665,6 +679,41 @@ impl Live {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn concurrent_refresh_uses_the_overlay_until_the_read_finishes() {
+        use futures::FutureExt;
+        use hgl_ai_kit::hub::memory::MemoryHub;
+        use serde_json::json;
+
+        let (bus, _) = MemoryHub::scripted();
+        let key = crate::dispatch::RULES;
+        let writer = bus.connect("rules");
+        writer
+            .doc_create(key, json!({"coordinator": {"document_reads": 8}}))
+            .await
+            .unwrap();
+        let reader = bus.connect("coordinator");
+        let live = Live::default();
+        live.refresh_from(&reader).await;
+
+        let pending = live.rules_read.lock().await;
+        assert_eq!(live.refresh_from(&reader).now_or_never(), Some(()));
+        assert_eq!(live.get().document_reads, 8);
+        drop(pending);
+
+        let old = writer.doc_get(key).await.unwrap().unwrap();
+        writer
+            .doc_update(
+                key,
+                json!({"coordinator": {"document_reads": 4}}),
+                old.revision,
+            )
+            .await
+            .unwrap();
+        live.rules_changed(&reader).await;
+        assert_eq!(live.get().document_reads, 4);
+    }
 
     fn table(text: &str) -> toml::Value {
         toml::Value::Table(toml::from_str(text).unwrap())

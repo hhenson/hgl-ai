@@ -58,6 +58,29 @@ async fn a_statement_that_a_bridge_repeats_costs_two_reads() {
     assert!(answering.findings().is_empty());
 }
 
+#[tokio::test]
+async fn seat_repeats_use_the_new_limit_after_the_rules_event() {
+    let (p, unit, ctx, m) = setup_route(14, false, false).await;
+    let answering = p.answer_requests(&unit).await;
+    let d = service();
+    let route = async |m: &Message| {
+        let (counting, calls) = counted(&ctx);
+        assert_eq!(d.handle(&counting, m).await, Handled::Done);
+        calls.lock().unwrap().iter().any(|call| call == POOL)
+    };
+    assert!(route(&m).await);
+    bound_astra(&p).await;
+    assert!(route(&now(40, "idle")).await);
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["coordinator"] = json!({"seat_repeat_s": 0});
+    })
+    .await;
+    assert!(!route(&now(41, "idle")).await);
+    route(&changed(42)).await;
+    assert!(route(&now(43, "idle")).await);
+    assert!(answering.findings().is_empty());
+}
+
 /// The bridge said at 60 of an EVT that has gone since that it released the binding.
 /// Its document does not have that.
 #[tokio::test]

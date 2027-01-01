@@ -1130,6 +1130,8 @@ impl Unit for Dispatch {
             // Use the overlay from rules changes for the repeat filter. A
             // duplicate or irrelevant statement needs no extra document read.
             self.tuning.refresh();
+        } else if m.env.kind == "evt.rules.changed" {
+            self.tuning.rules_changed(hub).await;
         } else {
             self.tuning.refresh_from(hub).await;
         }
