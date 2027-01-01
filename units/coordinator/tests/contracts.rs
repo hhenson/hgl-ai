@@ -8,6 +8,7 @@ use hgl_ai_kit::{
         player::{Fixtures, Player, UnitToml},
     },
 };
+use row::POOL;
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
@@ -273,11 +274,7 @@ async fn issue_opened_checks_the_optional_title_in_utf8_bytes() {
 
 #[tokio::test]
 async fn replay_after_exact_write_keeps_the_last_slot_without_a_tree() {
-    for (point, after) in [
-        ("evt.coordinator.decision", 0),
-        (IMPL_INBOX, 0),
-        ("doc.coordinator.pool", 1),
-    ] {
+    for (point, after) in [("evt.coordinator.decision", 0), (IMPL_INBOX, 0), (POOL, 1)] {
         let (mut p, unit, ctx, m) = setup().await;
         let answering = p.answer_requests(&unit).await;
         let mut d = dispatch();
@@ -762,14 +759,9 @@ async fn an_unskipped_label_is_ordered_only_against_labels_for_its_task() {
     ambiguous.body["names"] = json!(["complexity:complex", "complexity:simple", "risk:ordinary"]);
     assert_eq!(d.handle(&ctx, &ambiguous).await, Handled::Done);
     assert_eq!(d.handle(&ctx, &m).await, Handled::Done);
-    let journal = ctx
-        .hub
-        .doc_get("doc.coordinator.pool")
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(journal.value["row"]["task"]["issue"], m.body["number"]);
-    assert_eq!(journal.value["row"]["work"]["class"], "complex");
+    let row = row::saved(&ctx).await;
+    assert_eq!(row["task"]["issue"], m.body["number"]);
+    assert_eq!(row["work"]["class"], "complex");
     assert!(answering.findings().is_empty());
 }
 
@@ -835,13 +827,8 @@ async fn an_unstarted_task_drops_its_incomplete_class() {
     m.env.id.push('s');
     m.body["names"] = json!(["ready"]);
     assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
-    let doc = ctx
-        .hub
-        .doc_get("doc.coordinator.pool")
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(doc.value["row"]["work"]["class"].is_null());
+    let row = row::saved(&ctx).await;
+    assert!(row["work"]["class"].is_null());
     assert!(p.hub.stored().is_empty());
 }
 
@@ -1079,15 +1066,10 @@ async fn a_fenced_binding_ends_the_retry_without_another_void() {
         );
         assert_eq!(d.handle(&ctx, &m).await, Handled::Done);
         assert_eq!(p.hub.stored().len(), 2 + usize::from(rules_refusal));
-        let journal = ctx
-            .hub
-            .doc_get("doc.coordinator.pool")
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(journal.value["row"]["pending"].is_null());
+        let journal = row::pool(&ctx).await;
+        assert!(row::within(&journal.value)["pending"].is_null());
         assert_eq!(
-            journal.value["row"]["refused_offers"].is_array(),
+            row::within(&journal.value)["refused_offers"].is_array(),
             rules_refusal
         );
         assert_eq!(journal.value["reservations"], json!([]));
@@ -1154,7 +1136,7 @@ async fn cut_after_void_request(p: &Player, index: usize, finish: Option<&Messag
         if written {
             "evt.coordinator.decision"
         } else {
-            "doc.coordinator.pool"
+            POOL
         },
         0,
     );
@@ -1284,7 +1266,7 @@ async fn a_turn_completed_during_skip_retries_only_a_voided_bind() {
         p.hub.until(|h| h.stored().len() > next + 2).await;
         if p.hub.stored()[next + 2].subject == "req.bridge.bind" {
             if cut_after_assignment {
-                p.hub.cut("doc.coordinator.pool", 0);
+                p.hub.cut(POOL, 0);
             }
             answer_bind(&p, next + 2, Reply::done()).await;
         }
@@ -1306,14 +1288,9 @@ async fn a_turn_completed_during_skip_retries_only_a_voided_bind() {
             Reply::done()
         );
         running.stop().await.unwrap();
-        let pool = ctx
-            .hub
-            .doc_get("doc.coordinator.pool")
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(pool.value["row"]["pending"].is_null());
-        assert!(pool.value["row"]["deferred"].is_null());
+        let row = row::saved(&ctx).await;
+        assert!(row["pending"].is_null());
+        assert!(row["deferred"].is_null());
         assert_eq!(dispatch().handle(&ctx, latest).await, Handled::Done);
         assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
         let log = p.hub.stored();
@@ -1405,13 +1382,7 @@ async fn a_removed_class_during_skip_survives_only_a_proven_write() {
         })
         .await;
         replay_consumed_number(&p, &ctx, &m).await;
-        let pool = ctx
-            .hub
-            .doc_get("doc.coordinator.pool")
-            .await
-            .unwrap()
-            .unwrap();
-        let row = &pool.value["row"];
+        let row = row::saved(&ctx).await;
         assert!(row["pending"].is_null() && row["deferred"].is_null());
         assert_eq!(
             row["work"]["class"],
@@ -1459,13 +1430,8 @@ async fn a_second_wait_during_skip_recovers_a_label_between_turn_ends() {
     .await;
     assert_eq!(dispatch().handle(&ctx, &second).await, Handled::Done);
     replay_consumed_number(&p, &ctx, &m).await;
-    let pool = ctx
-        .hub
-        .doc_get("doc.coordinator.pool")
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(pool.value["row"]["work"]["labels_at"], skipped.place.seq);
+    let row = row::saved(&ctx).await;
+    assert_eq!(row["work"]["labels_at"], skipped.place.seq);
     let log = p.hub.stored();
     let note = log.last().unwrap().decode().unwrap();
     let id = format!("assign-{}-", second.place.seq);
@@ -1559,7 +1525,7 @@ async fn a_turn_end_recovers_the_class_of_a_skipped_relabel() {
     drop(answering);
     inject(&p, &mut label);
     fold(&p, &label).await;
-    p.hub.cut("doc.coordinator.pool", 0);
+    p.hub.cut(POOL, 0);
     assert!(matches!(d.handle(&ctx, &label).await, Handled::Stuck(_)));
     let mut end = example("bridge/evt.bridge.turn.v2.examples/ok/ended.json");
     end["body"]["seat"] = p.hub.stored()[1].decode().unwrap().body["worker"].clone();
@@ -1636,16 +1602,11 @@ async fn frees_the_last_place(kind: &str, body: &Value) {
     } else {
         other.env.about.as_mut().unwrap().issue = Some(4567);
     }
-    let key = format!("doc.coordinator.task.hgl-ai.{}", m.body["number"]);
+    let key = row::archive("hgl-ai", m.body["number"].as_u64().unwrap());
     p.hub.cut(&key, 0);
     assert!(matches!(d.handle(&ctx, &other).await, Handled::Stuck(_)));
     assert_eq!(d.handle(&ctx, &other).await, Handled::Done);
-    let pool = ctx
-        .hub
-        .doc_get("doc.coordinator.pool")
-        .await
-        .unwrap()
-        .unwrap();
+    let pool = row::pool(&ctx).await;
     assert!(
         !pool
             .value
@@ -1793,7 +1754,7 @@ async fn later_helper_ask_holds_one_slot_across_rereads_until_done_or_cancelled(
         let binding = dispatch().reserve_ask(hub, &helper, ask).await.unwrap();
         assert_eq!(binding.number, 1);
         // The visible author bind reconciled normally.
-        let pool = hub.doc_get("doc.coordinator.pool").await.unwrap().unwrap();
+        let pool = row::pool(&ctx).await;
         assert_eq!(pool.value["reservations"], json!([]));
         let mut next = next_task(&p, &m).await;
         try_start(&p, &ctx, &mut next, Some("account limit")).await;
@@ -1860,7 +1821,7 @@ async fn an_ask_for_a_role_that_the_mix_lacks_is_refused_and_does_not_wait() {
         let full = reserve().await.unwrap_err();
         assert!(full.downcast_ref::<NotInMix>().is_none(), "{full}");
 
-        let pool = async || hub.doc_get("doc.coordinator.pool").await.unwrap().unwrap();
+        let pool = async || row::pool(&ctx).await;
         let (before, stored) = (pool().await, p.hub.stored().len());
         let text = format!("the mix has no row with an account for the role {role}");
         let place = |r: &Value| {
@@ -2012,6 +1973,8 @@ mod remade;
 mod review;
 #[path = "contracts/room.rs"]
 mod room;
+#[path = "contracts/row.rs"]
+mod row;
 #[path = "contracts/start_labels.rs"]
 mod start_labels;
 #[path = "contracts/step.rs"]

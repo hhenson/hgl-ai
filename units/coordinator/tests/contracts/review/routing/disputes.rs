@@ -177,10 +177,10 @@ async fn a_ready_after_a_conflict_or_beside_findings_asks_nothing() {
 #[tokio::test]
 async fn a_restart_at_any_write_of_a_dispute_asks_once() {
     for (point, after) in [
-        ("doc.coordinator.pool", 0),
-        ("doc.coordinator.pool", 1),
-        ("doc.coordinator.pool", 2),
-        ("doc.coordinator.pool", 3),
+        (POOL, 0),
+        (POOL, 1),
+        (POOL, 2),
+        (POOL, 3),
         ("evt.coordinator.decision", 1),
         ("review-inbox", 0),
         ("review-inbox-ack", 0),
@@ -385,8 +385,8 @@ async fn a_note_of_one_finding_tells_no_other_at_its_place() {
         let last = answer(&p, &asks(&p)[1], "last", CARBON, "findings");
         give(&ctx, &last).await;
         assert_eq!(all(&p, "note.sendback").len(), 1);
-        revise(&p, "coordinator", "doc.coordinator.pool", |v| {
-            let seen = &mut v["row"]["proofs"]["seen"];
+        row::edit(&p, |row| {
+            let seen = &mut row["proofs"]["seen"];
             assert_eq!(seen["first"]["verdict"], "clean");
             seen["first"]["verdict"] = json!("findings");
             seen["first"]["seq"] = json!(last.place.seq);
