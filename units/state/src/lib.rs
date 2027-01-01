@@ -6,6 +6,7 @@ pub mod command;
 mod days;
 mod delivery;
 mod fleet;
+mod hosts;
 mod late;
 mod pipeline;
 mod policy;
@@ -27,6 +28,7 @@ use hgl_ai_kit::{
     Changed, Check, Ctx, Delivery, Doc, Handled, Hub, HubError, Message, Override, Place, Service,
     Unit, WayOutcome, clock::utc_stamp, hub::EVENTS,
 };
+pub use hosts::HostVersion;
 use policy::Policy;
 pub use reading::BesideReads;
 use reading::Reading;
@@ -740,9 +742,6 @@ struct Picture {
     // or found right.
     #[serde(skip)]
     stored: BTreeMap<String, String>,
-    // The saved pictures in the hub, once this writer has saved.
-    #[serde(skip)]
-    listed: Option<saved::Listed>,
     // Another fold can have written documents since the picture was saved.
     #[serde(skip)]
     compare: bool,
@@ -788,6 +787,9 @@ struct Picture {
     usual: usual::Usual,
     #[serde(skip)]
     usual_limits: Option<(Shown, usize)>,
+    // Whether the hub has each host in the version of the setting.
+    #[serde(skip)]
+    hosts_compared: bool,
     #[serde(skip)]
     days: days::Days,
 }
@@ -1267,7 +1269,7 @@ impl Picture {
         if !e.admitted.is_empty() && self.fleet.current(e) {
             self.reserve_notes(e);
         }
-        self.publish_changes(changes)?;
+        self.publish_changes(changes, reading.hosts)?;
         Ok(true)
     }
     // A full read folds the events that are far from its end with no document of a
@@ -1281,17 +1283,24 @@ impl Picture {
             if let Some(work) = self.work.get_mut(t) {
                 Arc::make_mut(work).render(t, &mut changes);
             }
-            self.publish_changes(changes)?;
+            self.publish_changes(changes, reading.hosts)?;
         }
         Ok(())
     }
-    fn publish_changes(&mut self, changes: BTreeMap<String, Value>) -> Result<()> {
-        for (key, doc) in changes {
+    fn publish_changes(
+        &mut self,
+        changes: BTreeMap<String, Value>,
+        hosts: HostVersion,
+    ) -> Result<()> {
+        for (key, mut doc) in changes {
             let kind = key.split('.').nth(2).context("invalid projection key")?;
-            let version = if matches!(kind, "seat" | "thread") {
-                2
-            } else {
-                1
+            let version = match kind {
+                "seat" | "thread" => 2,
+                "host" => {
+                    doc = hosts.document(doc);
+                    hosts.number()
+                }
+                _ => 1,
             };
             ensure!(
                 schema::accepts(&format!("doc.state.{kind}.v{version}"), &doc),
@@ -1330,19 +1339,33 @@ impl Picture {
             }
         }
     }
-    // Have the next `publish` compare every usual document with the stored one,
-    // which can be of another `usual_durations`. Gives the keys that `docs` had
-    // not, for the caller to take out again.
-    fn compare_usual(&mut self, policy: Policy) -> Vec<String> {
-        self.usual_limits = Some((policy.shown, policy.usual_bytes));
+    // Have the next `publish` compare `docs` with the stored ones. Gives the keys
+    // that `self.docs` had not, for the caller to take out again.
+    fn stage(&mut self, docs: Vec<(String, Value)>) -> Vec<String> {
         let mut added = Vec::new();
-        for (key, doc) in self.usual.all(policy.shown, policy.usual_bytes) {
+        for (key, doc) in docs {
             self.dirty.insert(key.clone());
             if self.docs.insert(key.clone(), Arc::new(doc)).is_none() {
                 added.push(key);
             }
         }
         added
+    }
+    // The stored ones can be of another `usual_durations`.
+    fn compare_usual(&mut self, policy: Policy) -> Vec<String> {
+        self.usual_limits = Some((policy.shown, policy.usual_bytes));
+        let docs = self.usual.all(policy.shown, policy.usual_bytes);
+        self.stage(docs.into_iter().collect())
+    }
+    // The stored ones can be of another `host_version`. `stored` does not tell: it
+    // is as old as the saved picture. So a host that sends no more heartbeats is
+    // written again too.
+    fn compare_hosts(&mut self, version: HostVersion) -> Vec<String> {
+        self.hosts_compared = true;
+        let hosts = self.fleet.hosts();
+        let docs = hosts.map(|(key, host)| (key, version.document(host.clone())));
+        let docs = docs.collect();
+        self.stage(docs)
     }
 }
 
@@ -2118,6 +2141,17 @@ impl Projector {
         }))
     }
 
+    /// State the hosts as `version` of `doc.state.host` has them, in place of v1.
+    pub fn stating_hosts(version: HostVersion) -> Self {
+        Self::default().with_hosts(version)
+    }
+
+    fn with_hosts(mut self, version: HostVersion) -> Self {
+        let inner = Arc::get_mut(&mut self.0).expect("a new projector is not shared");
+        inner.reading.hosts = version;
+        self
+    }
+
     // One snapshot for the operation, including its replay, publication and save.
     // Call with the picture lock held so an older read cannot replace a newer one.
     async fn limits(&self, hub: &dyn Hub, refresh: bool) -> Reading {
@@ -2165,12 +2199,15 @@ impl Projector {
     ) -> Result<()> {
         picture.days.refresh(reading.policy, hub.clock().now());
         picture.publish_summaries(reading.policy)?;
-        let added =
+        let mut added =
             if picture.usual_limits != Some((reading.policy.shown, reading.policy.usual_bytes)) {
                 picture.compare_usual(reading.policy)
             } else {
                 Vec::new()
             };
+        if !picture.hosts_compared {
+            added.extend(picture.compare_hosts(reading.hosts));
+        }
         publish(hub, picture, reading, delivering, cause).await?;
         for key in added {
             picture.docs.remove(&key);
@@ -2449,7 +2486,7 @@ impl Projector {
         let mut guard = self.0.slot.lock().await;
         *guard = None;
         let reading = self.limits(hub, true).await;
-        rebuild::run(hub, req, ov, reading.policy).await
+        rebuild::run(hub, req, ov, &reading).await
     }
 }
 #[async_trait::async_trait]

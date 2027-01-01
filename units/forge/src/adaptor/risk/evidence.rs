@@ -98,40 +98,57 @@ fn last_of(rows: &[Value]) -> Option<u64> {
         .try_fold(0, |last, row| Some(row["id"].as_u64()?.max(last)))
 }
 
-/// A timeline, and why it is not whole. None: the forge has no such timeline.
+struct Timeline {
+    rows: Vec<Value>,
+    /// Why it is not whole.
+    doubt: Doubt,
+    /// A `null` row was passed over. Nothing proves when its record was made.
+    gaps: bool,
+}
+
+/// None: the forge has no such timeline. `seen` gets each id that any
+/// answer showed, also where this fails.
 ///
 /// Forgejo answers `null` in the place of a reference whose comment was
 /// deleted, for good. It does so too for a record that it fails to load, and
 /// that one can be of a label or a closing reference. So a `null` is passed
-/// over only where a second read has it in the same places. If not, the rows of
-/// both reads come back.
-async fn timeline_opt(repo: &ForgejoForge, api: &str) -> Result<Option<(Vec<Value>, Doubt)>> {
-    let list = async || repo.timeline_opt(api).await;
+/// over only where a second read has it in the same places. The rows of both reads
+/// come back.
+async fn timeline_opt(
+    repo: &ForgejoForge,
+    api: &str,
+    seen: &mut BTreeSet<u64>,
+) -> Result<Option<Timeline>> {
     let nulls = |rows: &[Value]| {
         let rows = rows.iter().enumerate();
         rows.filter(|(_, row)| row.is_null())
             .map(|(i, _)| i)
             .collect::<Vec<_>>()
     };
-    let Some(mut rows) = list().await? else {
+    let Some(mut rows) = repo.timeline_seen(api, seen).await? else {
         return Ok(None);
     };
     let gone = nulls(&rows);
     let mut doubt = None;
     if !gone.is_empty() {
-        let again = list().await.ok().flatten().unwrap_or_default();
+        let again = repo.timeline_seen(api, seen).await;
+        let again = again.ok().flatten().unwrap_or_default();
         if nulls(&again) != gone {
             doubt = Some("a record of the history could not be read");
-            rows.extend(again);
         }
+        rows.extend(again);
         rows.retain(|row| !row.is_null());
     }
-    Ok(Some((rows, doubt)))
+    Ok(Some(Timeline {
+        rows,
+        doubt,
+        gaps: !gone.is_empty(),
+    }))
 }
 
 /// As [`timeline_opt`], where one that is not there is an error.
-async fn timeline(repo: &ForgejoForge, api: &str) -> Result<(Vec<Value>, Doubt)> {
-    let read = timeline_opt(repo, api).await?;
+async fn timeline(repo: &ForgejoForge, api: &str, seen: &mut BTreeSet<u64>) -> Result<Timeline> {
+    let read = timeline_opt(repo, api, seen).await?;
     read.ok_or_else(|| not_found("issue timeline"))
 }
 
@@ -139,31 +156,36 @@ async fn timeline(repo: &ForgejoForge, api: &str) -> Result<(Vec<Value>, Doubt)>
 /// gone when the history itself is read.
 #[derive(Default, Clone)]
 struct Glimpse {
+    /// Every id that an answer showed, also where the read then failed.
     ids: BTreeSet<u64>,
     /// The records of labels.
     labels: Vec<Value>,
+    /// The closing lookup read all of it, with no doubt.
+    whole: bool,
 }
 
 impl Glimpse {
-    fn of(rows: &[Value]) -> Self {
+    /// The read ended well, with these rows.
+    fn read(&mut self, rows: &[Value]) {
         let labels = rows.iter().filter(|row| row["type"] == "label");
-        Self {
-            ids: rows.iter().filter_map(|row| row["id"].as_u64()).collect(),
-            labels: labels.cloned().collect(),
-        }
+        self.labels = labels.cloned().collect();
     }
 
     fn tell(&self, owner: &Owner<'_>, who: &IssueRef, memory: &mut Memory) {
         remember(&latest(&self.labels, owner).0, who, memory);
-        if let Some(last) = self.ids.last() {
-            memory.reach(who, *last);
-        }
+        self.reach(who, memory);
+    }
+
+    fn reach(&self, who: &IssueRef, memory: &mut Memory) {
+        memory.reach(who, self.ids.last().copied().unwrap_or(0));
     }
 
     /// Whether it has a record of a label that the earlier one did not have.
     fn adds_to(&self, earlier: &Self) -> bool {
-        let mut ids = self.labels.iter().filter_map(|row| row["id"].as_u64());
-        ids.any(|id| !earlier.ids.contains(&id))
+        // Not `earlier.ids`: the read that proves the visit adds to those.
+        let id = |row: &Value| row["id"].as_u64();
+        let had = earlier.labels.iter().map(id).collect::<BTreeSet<_>>();
+        !self.labels.iter().all(|row| had.contains(&id(row)))
     }
 }
 
@@ -177,11 +199,9 @@ fn remember(history: &BTreeMap<String, Transition>, who: &IssueRef, memory: &mut
 }
 
 // Only a whole timeline says how far it goes.
-fn reach(read: &Result<(Vec<Value>, Doubt)>) -> Option<u64> {
-    match read {
-        Ok((rows, None)) => last_of(rows),
-        _ => None,
-    }
+fn reach(read: &Result<Timeline>) -> Option<u64> {
+    let whole = read.as_ref().ok().filter(|read| read.doubt.is_none())?;
+    last_of(&whole.rows)
 }
 
 // One more look at a timeline, after all that was seen on its subject.
@@ -192,12 +212,14 @@ async fn order(
     api: &str,
     memory: &mut Memory,
 ) {
-    let read = timeline(repo, api).await;
-    if let Ok((rows, _)) = &read {
-        Glimpse::of(rows).tell(owner, who, memory);
+    let mut glimpse = Glimpse::default();
+    let read = timeline(repo, api, &mut glimpse.ids).await;
+    if let Ok(read) = &read {
+        glimpse.read(&read.rows);
     }
+    glimpse.tell(owner, who, memory);
     if let Some(last) = reach(&read) {
-        memory.place(who, last);
+        memory.place(who, last, 0);
     }
 }
 
@@ -218,6 +240,8 @@ impl Look {
         if !self.records.labels.is_empty() {
             let owner = Owner::read(repo).await;
             self.records.tell(&owner, own, memory);
+        } else {
+            self.records.reach(own, memory);
         }
     }
 }
@@ -252,9 +276,11 @@ pub(super) async fn stand(
         _ => return Err(PULL),
     }
     // After the pull request: a push between the two reads shows here.
-    let records = sync::records(repo, number).await.map_err(|_| PULL)?;
-    look.records = Glimpse::of(records.as_array().map_or(&[][..], Vec::as_slice));
-    let push = sync::latest_push(&records).map_err(|_| PULL)?;
+    let issue = format!("{api}/issues/{number}");
+    let records = repo.timeline_seen(&issue, &mut look.records.ids).await;
+    let records = records.ok().flatten().ok_or(PULL)?;
+    look.records.read(&records);
+    let push = sync::latest_push(&Value::Array(records)).map_err(|_| PULL)?;
     let stand = Stand {
         head: sha_at(&pull, "/head/sha").ok_or(PULL)?.to_owned(),
         base: [
@@ -291,7 +317,8 @@ pub(super) async fn read(
             return Seen::Unreadable(why);
         }
     };
-    let Ok(visit) = visit(hub, repo, number, &pull, &first).await else {
+    let seen = &mut look.records.ids;
+    let Ok(visit) = visit(hub, repo, number, &pull, &first, seen).await else {
         look.tell(repo, &own, memory).await;
         return Seen::Unreadable(super::HUB);
     };
@@ -412,6 +439,7 @@ pub(super) async fn read(
             Err(why) => Seen::Unreadable(why),
         };
     }
+    look.records.reach(&own, memory);
     Seen::Read(Box::new(Evidence {
         value: json!({"complete":complete,"full_repo":full,"head":first.head,
             "visit":visit.value(),"revision":first.revision,"task":task,
@@ -423,13 +451,15 @@ pub(super) async fn read(
 }
 
 // The visit has the number that evt.forge.pr gave it, so it needs both the
-// published cursor and the forge's own record. Never a guess.
+// published cursor and the forge's own record. Never a guess. `seen` gets each
+// id that the timeline showed.
 pub(super) async fn visit(
     hub: &dyn Hub,
     repo: &ForgejoForge,
     number: u64,
     pull: &Value,
     now: &Stand,
+    seen: &mut BTreeSet<u64>,
 ) -> std::result::Result<Visit, axum::http::StatusCode> {
     let Some(published) = record::published(hub, repo, number).await? else {
         return Ok(Visit::Unknown);
@@ -450,11 +480,11 @@ pub(super) async fn visit(
             Some(id) => return Ok(Visit::Push(id)),
             None => sync::Progress::default(),
         },
-        Some(seen) if seen.has_gap() || seen.needs_sync => return Ok(Visit::Unknown),
-        Some(seen) => {
-            if let Some((id, updates)) = seen.verified_position
+        Some(was) if was.has_gap() || was.needs_sync => return Ok(Visit::Unknown),
+        Some(was) => {
+            if let Some((id, updates)) = was.verified_position
                 && published_push == Some(id)
-                && updates == seen.updates
+                && updates == was.updates
             {
                 return Ok(if updates == 0 {
                     Visit::Opened
@@ -462,16 +492,16 @@ pub(super) async fn visit(
                     Visit::Push(id)
                 });
             }
-            seen
+            was
         }
     };
-    Ok(
-        match sync::current_position(repo, number, pull, &progress, false, None).await {
-            Ok(sync::Position { updates: 0, .. }) => Visit::Opened,
-            Ok(sync::Position { push: Some(id), .. }) if latest == Some(id) => Visit::Push(id),
-            _ => Visit::Unknown,
-        },
-    )
+    let position =
+        sync::current_position_seen(repo, number, pull, &progress, false, None, seen).await;
+    Ok(match position {
+        Ok(sync::Position { updates: 0, .. }) => Visit::Opened,
+        Ok(sync::Position { push: Some(id), .. }) if latest == Some(id) => Visit::Push(id),
+        _ => Visit::Unknown,
+    })
 }
 
 pub(super) fn unknown(reason: &str) -> Value {
@@ -669,7 +699,9 @@ async fn subject(
     for name in before.iter().flatten() {
         memory.see(who, name);
     }
-    let read = timeline(repo, &api).await;
+    let mut ids = BTreeSet::new();
+    let read = timeline(repo, &api, &mut ids).await;
+    let mut bound = 0;
     for (named, glimpse) in showed {
         // A reference that leads here can have led elsewhere a moment before.
         // Then the two timelines have no record in common.
@@ -679,33 +711,65 @@ async fn subject(
                 .is_some_and(|id| glimpse.ids.contains(&id))
         };
         let other = |rows: &[Value]| named != who && !rows.iter().any(has);
-        if !read.as_ref().is_ok_and(|(rows, _)| other(rows)) {
+        if read.as_ref().is_ok_and(|read| other(&read.rows)) {
+            // Or this read does not show what they have in common. Ids only rise over
+            // all timelines, so as a bound they hide no later record of this one. A
+            // whole read of another timeline gives no order to what only came along
+            // with the reference.
+            if glimpse.whole {
+                bound = bound.max(glimpse.ids.last().copied().unwrap_or(0));
+            } else {
+                glimpse.reach(who, memory);
+            }
+        } else {
             glimpse.tell(owner, who, memory);
         }
     }
-    let last = reach(&read).map(|last| memory.place(who, last));
     let (history, wrong) = match &read {
-        Ok((rows, doubt)) => {
-            let (history, wrong) = latest(rows, owner);
-            (history, doubt.or(wrong))
+        Ok(read) => {
+            let (history, wrong) = latest(&read.rows, owner);
+            (history, read.doubt.or(wrong))
         }
         Err(_) => (
             BTreeMap::new(),
             Some("a page of the label history could not be read"),
         ),
     };
-    remember(&history, who, memory);
     let now = names(repo, &api).await;
+    let present = now
+        .iter()
+        .flatten()
+        .map(|name| name.to_ascii_lowercase())
+        .collect::<BTreeSet<_>>();
+    // A passed-over `null` can be a later addition of the label.
+    let gaps = read.as_ref().is_ok_and(|read| read.gaps);
+    // Every answer of this read came after the first names.
+    let most = ids.last().copied().unwrap_or(0);
+    let last = reach(&read).map(|last| {
+        let last = last.max(most);
+        if let (Ok(before), Ok(_), None, false) = (&before, &now, wrong, gaps) {
+            for label in before {
+                let lower = label.to_ascii_lowercase();
+                if let Some(t) = history.get(&lower)
+                    && !t.added
+                    && !present.contains(&lower)
+                {
+                    memory.removed_between(who, label, t.order.1, last, bound);
+                }
+            }
+        }
+        memory.place(who, last, bound)
+    });
+    // Even a doubtful or partial read proves an ID was already visible. It cannot
+    // place sightings, but the next read must not treat that ID as new.
+    memory.reach(who, most.max(bound));
+    remember(&history, who, memory);
     for name in now.iter().flatten() {
         memory.see(who, name);
     }
     let Ok(now) = now else {
         return unread(row);
     };
-    let present = now
-        .iter()
-        .map(|name| name.to_ascii_lowercase())
-        .collect::<BTreeSet<_>>();
     let disagree = history
         .iter()
         .any(|(name, last)| last.added != present.contains(name));
@@ -719,9 +783,10 @@ async fn subject(
             "latest":history.into_values().map(|t| t.row).collect::<Vec<_>>()}),
         (why, _) => unknown(why.unwrap_or("a record of the history has no id")),
     };
-    if row["transitions"]["state"] == "known" && !memory.accounted(who, &row) {
-        row["transitions"] =
-            unknown("a label was seen here, and the history does not account for it");
+    if row["transitions"]["state"] == "known"
+        && let Err(reason) = memory.accounted(who, &row)
+    {
+        row["transitions"] = unknown(reason);
     }
     let whole = row["transitions"]["state"] == "known";
     // The labels that stay outstanding were read again after the history, so
@@ -809,14 +874,16 @@ async fn recorded(
     issue: &IssueRef,
     glimpse: &mut Glimpse,
 ) -> Result<bool> {
-    let Some((events, doubt)) = timeline_opt(repo, &issue.api()?).await? else {
+    let read = timeline_opt(repo, &issue.api()?, &mut glimpse.ids).await?;
+    let Some(read) = read else {
         return Ok(false);
     };
-    *glimpse = Glimpse::of(&events);
-    if let Some(why) = doubt {
+    glimpse.read(&read.rows);
+    if let Some(why) = read.doubt {
         return Err(resp("issue timeline", why));
     }
-    let last = recorded_action(&events, &repo.full(&repo.repo), number)?;
+    glimpse.whole = true;
+    let last = recorded_action(&read.rows, &repo.full(&repo.repo), number)?;
     Ok(last == Some(true))
 }
 

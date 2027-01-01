@@ -283,20 +283,6 @@ impl Lander {
         Ok((asked, view, judged))
     }
 
-    /// A look that forms a train, from what its survey read. It is large, so it is boxed here
-    /// and takes no room on the stack of the formation.
-    pub(super) async fn look_ahead(
-        &self,
-        lane: &mut Lane,
-        s: &Settings,
-        ask: &LandAsk,
-        path_failure: Option<(String, anyhow::Error)>,
-        survey: &crate::journal::Survey,
-    ) -> Result<(Result<Asked, String>, View, Judged)> {
-        let look = Box::pin(self.look(lane, s, ask, path_failure, Some(survey)));
-        crate::git::preview(look).await
-    }
-
     pub(super) async fn read_change(
         &self,
         lane: &mut Lane,

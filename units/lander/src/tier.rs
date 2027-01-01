@@ -39,31 +39,31 @@ pub struct Assessment {
     pub bar: Option<Bar>,
 }
 
-/// The pull request has no tier label, or one below the minimum.
+/// A PR label can close this gap. Other errors may prevent the comparison itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct BelowMinimum {
-    pub tier: Option<u8>,
+pub(crate) struct Shortfall {
     pub minimum: u8,
-    /// Each fact that raised the minimum to 3, and what ends it.
+    pub actual: Option<u8>,
+    /// What raised the minimum, from [tier3_causes].
     pub causes: Vec<String>,
 }
 
-impl std::fmt::Display for BelowMinimum {
+impl std::fmt::Display for Shortfall {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let minimum = self.minimum;
-        let said = match self.tier {
+        let said = match self.actual {
             Some(tier) => format!("PR tier {tier} below minimum {minimum}"),
             None => format!("missing PR tier (minimum {minimum})"),
         };
         // The coordinator's own tier is enough then, and is still to come.
-        if self.tier.is_none() && self.causes.is_empty() {
+        if self.actual.is_none() && self.causes.is_empty() {
             return f.write_str(&said);
         }
         f.write_str(&below(said, minimum, &self.causes))
     }
 }
 
-impl std::error::Error for BelowMinimum {}
+impl std::error::Error for Shortfall {}
 
 #[derive(Deserialize)]
 struct Tier {
@@ -226,17 +226,12 @@ impl Gate {
         // Git can count lines but coordinator cannot. Even a small bug stays at 2.
         let causes = tier3_causes(files, tier3_paths, labels);
         let minimum = if causes.is_empty() { 2 } else { 3 };
-        let tier = match highest_tier(pr) {
-            Some(tier) if tier >= minimum => tier,
-            tier => {
-                let below = BelowMinimum {
-                    tier,
-                    minimum,
-                    causes,
-                };
-                return Err(below.into());
-            }
-        };
+        let actual = highest_tier(pr);
+        let tier = actual.filter(|tier| *tier >= minimum).ok_or(Shortfall {
+            minimum,
+            actual,
+            causes,
+        })?;
         let bar = (self.owner_bar
             && (self.bar == Bar::Owner
                 || self.signoff_paths.is_empty()

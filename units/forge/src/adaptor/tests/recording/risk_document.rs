@@ -459,7 +459,7 @@ impl Rig {
         loop {
             let doc = watch.next().await.unwrap().unwrap();
             if !doc.is_deleted() {
-                valid("doc.forge.risk.v1", &doc.value);
+                valid("doc.forge.risk.v2", &doc.value);
             }
             if f(&doc.value) {
                 return doc;

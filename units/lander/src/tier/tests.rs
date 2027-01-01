@@ -98,18 +98,13 @@ fn shared_landing_examples_and_invalid_settings() {
             paths(["tests/Cargo.toml"]),
         ] {
             let check = |pr: &[String]| gate.assess(&files, &labels(&task, pr));
-            assert!(
-                check(&[])
-                    .unwrap_err()
-                    .to_string()
-                    .contains("missing PR tier")
-            );
-            assert!(
-                check(&["tier-1".into()])
-                    .unwrap_err()
-                    .to_string()
-                    .contains("minimum 2")
-            );
+            let missing = check(&[]).unwrap_err();
+            assert_eq!(missing.to_string(), "missing PR tier (minimum 2)");
+            assert_eq!(missing.downcast_ref::<Shortfall>().unwrap().minimum, 2);
+            let low = check(&["tier-1".into()]).unwrap_err();
+            let said = "PR tier 1 below minimum 2: add tier-2 to the PR. No change needs less";
+            assert_eq!(low.to_string(), said);
+            assert_eq!(low.downcast_ref::<Shortfall>().unwrap().actual, Some(1));
             assert_eq!(
                 check(&["TIER-2".into()]).unwrap(),
                 Assessment {
@@ -357,7 +352,7 @@ fn the_review_requirement_follows_the_table() {
         let found = gate.assess(&files, &labels(&names("issue"), &names("pr")));
         if case["below"] == true {
             let found = found.unwrap_err();
-            let below = found.downcast_ref::<BelowMinimum>().unwrap();
+            let below = found.downcast_ref::<Shortfall>().unwrap();
             assert_eq!(json!(below.minimum), case["tier"], "{case}");
             let why = found.to_string();
             assert!(
@@ -391,17 +386,16 @@ fn a_closing_issue_once_sensitive_sets_tier_three() {
         }];
         gate.assess(&paths(["src/a"]), &labels)
     };
-    let below =
-        |found: Result<Assessment>| -> BelowMinimum { found.unwrap_err().downcast().unwrap() };
-    for (sensitive, pr, tier, minimum) in [
+    let below = |found: Result<Assessment>| -> Shortfall { found.unwrap_err().downcast().unwrap() };
+    for (sensitive, pr, actual, minimum) in [
         (false, &[][..], None, 2),
         (false, &["tier-1"], Some(1), 2),
         (true, &[], None, 3),
         (true, &["tier-2"], Some(2), 3),
     ] {
         let causes = sensitive.then(|| once.to_owned()).into_iter().collect();
-        let expected = BelowMinimum {
-            tier,
+        let expected = Shortfall {
+            actual,
             minimum,
             causes,
         };
@@ -411,7 +405,7 @@ fn a_closing_issue_once_sensitive_sets_tier_three() {
     assert_eq!(assess(true, &["tier-3"]).unwrap().tier, 3);
     // Without the task's risk there is no minimum to state.
     let none = gate.assess(&paths(["src/a"]), &labels(&[], &[]));
-    assert!(!none.unwrap_err().is::<BelowMinimum>());
+    assert!(!none.unwrap_err().is::<Shortfall>());
 }
 
 /// An event that showed `risk:sensitive` counts after a later one without it.

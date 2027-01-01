@@ -34,7 +34,10 @@ holds, line 1 is `missing` and no gate is asked for. Each check asks all of this
   in this visit. The push itself can be that trigger.
 - With an older receiver that gives no time, the designer's request can predate
   the first observation. On a later visit its trigger must follow the observation.
-  A repeated Ready does not renew the read (see #7703).
+- To renew a read, the coordinator must issue a fresh `contract-read` request
+  for the PR and head, triggered in this visit. The designer must answer that
+  note. Ask for the final review after the designer's clean turn ends.
+  A repeated Ready does not renew the read. The operator command is tracked in #7703.
 - The designer is the only one that `doc.rules` names now.
 - That designer's topic of the task sent `evt.roles.done` with the PR, the head, the
   decision's ID as `about.step` and the note's ID as `about.ask`. A helper's completion
@@ -44,8 +47,9 @@ holds, line 1 is `missing` and no gate is asked for. Each check asks all of this
 - That bridge is not revoked, or only through a place before the `trigger`.
 
 After `figures.not_ready_seconds`, `landing` names each PR still blocked by
-the same rejected read, stale review or stale sign-off, even when needed only
-to join a train. A designer who wrote the change or whose turn ended without
+the same rejected read, stale review, stale sign-off or missing or low PR tier,
+even when needed only to join a train. Raise the PR tier to at least the
+minimum shown. A designer who wrote the change or whose turn ended without
 a passing read needs attention. Waiting for a turn to finish or a replacement
 build to pass starts no timer. Following another lander clears
 the local warnings and timers.
