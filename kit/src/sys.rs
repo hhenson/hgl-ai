@@ -114,6 +114,7 @@ impl Cmd {
         (own, self.output_limit)
     }
 
+    // new-copy: exception: hgl-ai#8214 deletes install's copy. Its `limits` above is test code.
     /// Read this process's terminal (see [`Input::Terminal`]).
     pub fn terminal(mut self) -> Self {
         self.input = Input::Terminal;
