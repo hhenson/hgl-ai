@@ -135,7 +135,7 @@ impl Worker {
             }
             self.acts_for(h, &d.value, "end").await?;
             let mut r = d.value;
-            line::clear(&mut r);
+            line::clear_finished(&mut r);
             let host = r["host"].as_str().unwrap_or("unknown");
             let why = format!("ended: tester {host} will not come back");
             not_run(&mut r, &why, Some("ended"));

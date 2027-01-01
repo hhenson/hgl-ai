@@ -178,6 +178,22 @@ async fn what_a_later_place_names_stays() {
     }
 }
 
+#[tokio::test]
+async fn a_row_added_elsewhere_clears_a_stored_fault() {
+    let mut stored = three();
+    let models = stored["models"].as_object_mut().unwrap();
+    let model = models.remove("model-b").unwrap();
+    let ctx = holding(&stored).await;
+    let why = "then names an unknown model: model-b";
+    let mut seats = stored["seat"].clone();
+    seats[0]["effort"] = json!("low");
+    refused(&ctx, &set("early", "seat", seats.clone()), why).await;
+    ok(&ctx, &set("model", "models.model-b", model)).await;
+    assert_eq!(current(&ctx).await["seat"], stored["seat"]);
+    ok(&ctx, &set("seat", "seat", seats)).await;
+    refused(&ctx, &set("gone", "models.model-b", Value::Null), why).await;
+}
+
 /// Earlier versions stored both sections unchecked.
 #[tokio::test]
 async fn a_stored_fault_blocks_nothing_else() {

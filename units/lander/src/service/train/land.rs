@@ -55,7 +55,7 @@ impl Lander {
         let repo = &candidates.first().context("empty train")?.ask.repo;
         let full = s.full(repo);
         let empty = Works::new();
-        let holds = || self.settings.current().hold_labels;
+        let holds = || self.settings.for_repo(repo).hold_labels;
         let news = || {
             r.heard
                 .lock()
@@ -134,6 +134,7 @@ impl Lander {
         let journal = self.journal(&mut slot, repo, &s.figures).await?;
         let through = Cell::new(last);
         let tail = async || {
+            let _ = self.settings.refresh_rules(self.hub.as_ref()).await;
             let (place, turns) = self.train_tail(candidates, through.get()).await?;
             through.set(place);
             Ok((place, turns))
@@ -142,15 +143,15 @@ impl Lander {
         let stack = work.stack;
         let allowed = || {
             ensure!(
-                s.write_v5 == self.settings.current().write_v5,
+                s.write_v5 == self.settings.for_repo(repo).write_v5,
                 "v5 writer setting changed"
             );
             ensure!(
-                s.write_scoped == self.settings.current().write_scoped,
+                s.write_scoped == self.settings.for_repo(repo).write_scoped,
                 "scoped writer setting changed"
             );
             if stack {
-                let now = self.settings.current();
+                let now = self.settings.for_repo(repo);
                 ensure!(
                     now.figures.stack_ahead > 0 && !now.train_repositories.contains(repo),
                     "stack landing disabled"
