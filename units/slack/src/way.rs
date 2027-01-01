@@ -99,7 +99,11 @@ impl Order {
         if let Some(id) = &self.id {
             draft = draft.id(id);
         }
-        let until = hub.clock().now() + WAIT;
+        let rules = crate::rules::Reader::default().read(hub, None).await;
+        let wait = rules
+            .wait
+            .map_or(WAIT, |seconds| Duration::seconds(i64::from(seconds.get())));
+        let until = hub.clock().now() + wait;
         let (id, reply) = match hub.request(draft, until).await? {
             Answer::Reply(m) => Reply::of(&m.body).context("invalid reply")?,
             Answer::NoAnswer { id } => {

@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, ensure};
+use hgl_ai_kit::Hub;
 use reqwest::{Client, RequestBuilder, StatusCode, header::RETRY_AFTER};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -15,6 +16,8 @@ use tokio_websockets::{ClientBuilder, Limits, MaybeTlsStream, WebSocketStream};
 use url::{Host, Url};
 
 use crate::retry::RetryAfter;
+use crate::rules::{Operating, Reader, duration};
+use crate::service::HealthState;
 use crate::settings::valid_permalink;
 use crate::slack_timestamp;
 
@@ -24,6 +27,7 @@ const METADATA_TYPE: &str = "hgl_ai_question_event";
 #[derive(Clone)]
 pub struct Web {
     client: Client,
+    rules: Option<Arc<LiveRules>>,
     base: String,
     /// Trusted workspace permalink origins from `[slack] permalink_origins`.
     origins: Vec<String>,
@@ -31,6 +35,12 @@ pub struct Web {
     bot: String,
     limited: Arc<Mutex<HashMap<&'static str, Instant>>>,
     next_post: Arc<tokio::sync::Mutex<Instant>>,
+}
+
+struct LiveRules {
+    hub: Arc<dyn Hub>,
+    health: Arc<HealthState>,
+    reader: Reader,
 }
 
 #[derive(Clone, Deserialize)]
@@ -193,8 +203,8 @@ impl Web {
         Ok(Self {
             client: Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
-                .timeout(TIMEOUT)
                 .build()?,
+            rules: None,
             base,
             origins,
             app,
@@ -202,6 +212,31 @@ impl Web {
             limited: Arc::default(),
             next_post: Arc::new(tokio::sync::Mutex::new(Instant::now())),
         })
+    }
+
+    pub(crate) fn with_rules(mut self, hub: Arc<dyn Hub>, health: Arc<HealthState>) -> Self {
+        self.rules = Some(Arc::new(LiveRules {
+            hub,
+            health,
+            reader: Reader::default(),
+        }));
+        self
+    }
+
+    pub(crate) async fn operating(&self) -> Operating {
+        match &self.rules {
+            Some(rules) => {
+                rules
+                    .reader
+                    .read(rules.hub.as_ref(), Some(&rules.health))
+                    .await
+            }
+            None => Operating::default(),
+        }
+    }
+
+    async fn request_timeout(&self) -> Duration {
+        duration(self.operating().await.web_timeout, TIMEOUT)
     }
 
     async fn call<T: DeserializeOwned>(
@@ -217,6 +252,7 @@ impl Web {
         }
         // URLs from Slack and errors from the HTTP client can contain credentials.
         let response = request
+            .timeout(self.request_timeout().await)
             .send()
             .await
             .map_err(|_| ApiError::transient(method, "request failed"))?;
@@ -335,7 +371,7 @@ impl Web {
             .uri(&open.url)
             .map_err(|_| anyhow::anyhow!("Slack returned an invalid Socket Mode URL"))?
             .limits(Limits::default().max_payload_len(Some(1 << 20)));
-        let (socket, _) = tokio::time::timeout(TIMEOUT, builder.connect())
+        let (socket, _) = tokio::time::timeout(self.request_timeout().await, builder.connect())
             .await
             .context("Slack Socket Mode connection timed out")?
             .map_err(|_| anyhow::anyhow!("could not connect to Slack Socket Mode"))?;

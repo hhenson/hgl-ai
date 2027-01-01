@@ -3,6 +3,7 @@ pub mod interaction;
 pub mod model;
 pub mod program;
 pub mod retry;
+mod rules;
 pub mod schema;
 pub mod service;
 pub mod settings;
@@ -33,6 +34,7 @@ use crate::model::{
     Message as ThreadMessage, OPERATOR, OWNER, Thread, ThreadKind, ThreadState, check_id,
 };
 use crate::retry::{Backoff, RetryAfter};
+use crate::rules::duration;
 use crate::service::HealthState;
 use crate::settings::{OwnerTimeZone, Slack};
 use crate::web::{ApiError, Bot, Marker, Web};
@@ -111,7 +113,12 @@ pub(crate) struct ReplyMsg {
     pub text: String,
 }
 
-pub(crate) fn owner_reply(env: &Envelope, cfg: &Slack, bot: &Bot) -> Option<ReplyMsg> {
+pub(crate) fn owner_reply(
+    env: &Envelope,
+    cfg: &Slack,
+    bot: &Bot,
+    text_limit: usize,
+) -> Option<ReplyMsg> {
     let msg = owner_message(env, cfg, bot)?;
     if msg.kind != "message" || msg.channel_type.as_deref() != Some("group") {
         return None;
@@ -121,7 +128,7 @@ pub(crate) fn owner_reply(env: &Envelope, cfg: &Slack, bot: &Bot) -> Option<Repl
     let ts = msg.ts?;
     let at = slack_timestamp(&ts)?;
     let text = msg.text?;
-    (at > root && valid_text(&text)).then_some(ReplyMsg {
+    (at > root && valid_text(&text, text_limit)).then_some(ReplyMsg {
         channel: msg.channel?,
         parent,
         ts,
@@ -137,7 +144,12 @@ pub(crate) struct Topic {
     pub seat: Option<String>,
 }
 
-pub(crate) fn owner_topic(envelope: &Envelope, cfg: &Slack, bot: &Bot) -> Option<Topic> {
+pub(crate) fn owner_topic(
+    envelope: &Envelope,
+    cfg: &Slack,
+    bot: &Bot,
+    text_limit: usize,
+) -> Option<Topic> {
     let msg = owner_message(envelope, cfg, bot).filter(|msg| {
         msg.kind == "app_mention"
             && msg.thread_ts.is_none()
@@ -154,7 +166,7 @@ pub(crate) fn owner_topic(envelope: &Envelope, cfg: &Slack, bot: &Bot) -> Option
         .as_deref()
         .and_then(|text| text.trim().strip_prefix(&mention))
         .map(str::trim)
-        .filter(|text| valid_text(text))?;
+        .filter(|text| valid_text(text, text_limit))?;
     let (title, body) = text.split_once('\n').unwrap_or((text, text));
     if title.trim().is_empty() || title.trim().len() > 200 || body.trim().is_empty() {
         return None;
@@ -174,8 +186,8 @@ pub(crate) fn owner_topic(envelope: &Envelope, cfg: &Slack, bot: &Bot) -> Option
     })
 }
 
-fn valid_text(text: &str) -> bool {
-    !text.trim().is_empty() && text.chars().count() <= SLACK_TEXT_LIMIT
+fn valid_text(text: &str, text_limit: usize) -> bool {
+    !text.trim().is_empty() && text.chars().count() <= text_limit
 }
 
 fn owner_message(env: &Envelope, cfg: &Slack, bot: &Bot) -> Option<Incoming> {
@@ -261,8 +273,9 @@ pub(crate) async fn startup_failure(
     health: &HealthState,
     retries: &mut Backoff,
     error: &anyhow::Error,
+    cap: Option<std::num::NonZeroU32>,
 ) -> Duration {
-    let delay = retries.delay(Some(error));
+    let delay = retries.delay(Some(error), cap);
     let message = format!("{error:#}");
     tracing::warn!(?delay, "Slack adapter startup: {message}");
     health.set_startup_error(Some(message.clone()));
@@ -303,20 +316,31 @@ pub(crate) async fn record_startup(hub: &dyn Hub, error: Option<String>) -> bool
 pub(crate) async fn clear_startup(hub: &dyn Hub) {
     let mut retry = Backoff::default();
     while !record_startup(hub, None).await {
-        sleep(retry.delay(None)).await;
+        sleep(retry.delay(None, None)).await;
     }
 }
 
-fn retry_delay(retries: &mut Backoff, error: Option<anyhow::Error>, operation: &str) -> Duration {
-    let delay = retries.delay(error.as_ref());
+fn retry_delay(
+    retries: &mut Backoff,
+    error: Option<anyhow::Error>,
+    operation: &str,
+    cap: Option<std::num::NonZeroU32>,
+) -> Duration {
+    let delay = retries.delay(error.as_ref(), cap);
     if let Some(error) = error {
         tracing::warn!(?delay, "{operation}: {error}");
     }
     delay
 }
 
-pub(crate) async fn pause(retries: &mut Backoff, error: Option<anyhow::Error>, operation: &str) {
-    sleep(retry_delay(retries, error, operation)).await;
+pub(crate) async fn pause(
+    web: &Web,
+    retries: &mut Backoff,
+    error: Option<anyhow::Error>,
+    operation: &str,
+) {
+    let cap = web.operating().await.reconnect_cap;
+    sleep(retry_delay(retries, error, operation, cap)).await;
 }
 
 pub(crate) enum ActionOutcome {
@@ -384,8 +408,8 @@ impl Delivery {
         self.parent.as_deref().or(self.ts.as_deref())
     }
 
-    fn wait_for_recovery(&self, now: i64) -> Result<()> {
-        let seconds = (self.attempted + RETRY_AFTER - now).clamp(0, RETRY_AFTER);
+    fn wait_for_recovery(&self, now: i64, retry_after: i64) -> Result<()> {
+        let seconds = (self.attempted + retry_after - now).clamp(0, retry_after);
         if seconds > 0 {
             return Err(RetryAfter(Duration::from_secs(seconds as u64)).into());
         }
@@ -401,6 +425,7 @@ impl Adapter {
         health: Arc<HealthState>,
     ) -> Result<Self> {
         cfg.validate().map_err(anyhow::Error::msg)?;
+        let web = web.with_rules(hub.clone(), health.clone());
         let bot = web.identify().await?;
         ensure!(
             bot.team_id == cfg.team,
@@ -531,8 +556,9 @@ impl Adapter {
     }
 
     pub(crate) async fn ingest_event(&self, envelope: &Envelope) -> Result<()> {
-        let Some(reply) = owner_reply(envelope, &self.cfg, &self.bot) else {
-            return self.ingest_start(envelope).await;
+        let text_limit = self.web.operating().await.text_limit();
+        let Some(reply) = owner_reply(envelope, &self.cfg, &self.bot, text_limit) else {
+            return self.ingest_start(envelope, text_limit).await;
         };
         let Some(id) = self.thread_for(&reply.channel, &reply.parent).await? else {
             return Ok(());
@@ -550,14 +576,14 @@ impl Adapter {
         Ok(())
     }
 
-    async fn ingest_start(&self, envelope: &Envelope) -> Result<()> {
+    async fn ingest_start(&self, envelope: &Envelope, text_limit: usize) -> Result<()> {
         let Some(Topic {
             channel,
             ts,
             title,
             body,
             seat,
-        }) = owner_topic(envelope, &self.cfg, &self.bot)
+        }) = owner_topic(envelope, &self.cfg, &self.bot, text_limit)
         else {
             return Ok(());
         };
@@ -645,9 +671,9 @@ impl Adapter {
         }
         let req_id = format!("slack-{}-{channel}-{key}", self.cfg.team);
         let draft = Draft::new("req.owner.answer", body).v(2).id(req_id);
-        let until = self.hub.clock().now()
-            + chrono::Duration::from_std(self.cfg.answer_timeout())
-                .unwrap_or_else(|_| chrono::Duration::seconds(15));
+        let rules = self.web.operating().await;
+        let wait = duration(rules.answer_seconds, self.cfg.answer_timeout());
+        let until = self.hub.clock().now() + chrono::Duration::seconds(wait.as_secs() as i64);
         match self.hub.request(draft, until).await? {
             Answer::Reply(reply) => {
                 let (_, parsed) =
@@ -688,16 +714,29 @@ impl Adapter {
             loop {
                 let started = Instant::now();
                 let result = self.socket_session(&mut connected).await;
-                if started.elapsed() >= HEALTHY {
+                let rules = self.web.operating().await;
+                if started.elapsed() >= duration(rules.healthy, HEALTHY) {
                     retries = Backoff::default();
                 }
                 self.health
                     .set_startup_error(Some("reconnecting to Slack".into()));
                 let delay = match result {
                     Err(error) if connected.is_some() => {
-                        startup_failure(self.hub.as_ref(), &self.health, &mut retries, &error).await
+                        startup_failure(
+                            self.hub.as_ref(),
+                            &self.health,
+                            &mut retries,
+                            &error,
+                            rules.reconnect_cap,
+                        )
+                        .await
                     }
-                    result => retry_delay(&mut retries, result.err(), "Slack Socket Mode"),
+                    result => retry_delay(
+                        &mut retries,
+                        result.err(),
+                        "Slack Socket Mode",
+                        rules.reconnect_cap,
+                    ),
                 };
                 wait(delay).await;
             }
@@ -845,10 +884,12 @@ impl Adapter {
                     bucket = None;
                     last = 0;
                 }
-                if started.elapsed() >= HEALTHY {
+                let rules = self.web.operating().await;
+                if started.elapsed() >= duration(rules.healthy, HEALTHY) {
                     retries = Backoff::default();
                 }
                 pause(
+                    &self.web,
                     &mut retries,
                     result.err().map(Into::into),
                     "Slack document watch",
@@ -915,16 +956,20 @@ impl Adapter {
     ) -> String {
         let mut retries = Backoff::default();
         loop {
+            let rules = self.web.operating().await;
             let result = {
                 let _unit = self.quiesce.unit().await;
                 // Finish any attempt already in progress before switching buckets.
                 if *epoch.borrow_and_update() != generation {
                     break;
                 }
-                timeout(DELIVERY_TIMEOUT, deliver(&doc))
-                    .await
-                    .context("Slack delivery timed out")
-                    .and_then(|result| result)
+                timeout(
+                    duration(rules.delivery_timeout, DELIVERY_TIMEOUT),
+                    deliver(&doc),
+                )
+                .await
+                .context("Slack delivery timed out")
+                .and_then(|result| result)
             };
             match result {
                 Ok(()) => break,
@@ -936,7 +981,7 @@ impl Adapter {
                     break;
                 }
                 Err(error) => tokio::select! {
-                    () = pause(&mut retries, Some(error), &doc.name) => {}
+                    () = pause(&self.web, &mut retries, Some(error), &doc.name) => {}
                     _ = epoch.changed() => break,
                 },
             }
@@ -1109,8 +1154,12 @@ impl Adapter {
             .as_deref()
             .context("the Slack thread is still pending")?;
         let now = self.hub.clock().now().timestamp();
+        let rules = self.web.operating().await;
+        let retry_after = rules
+            .retry_after
+            .map_or(RETRY_AFTER, |secs| i64::from(secs.get()));
         let (mut edit, revision) = if let Some((edit, revision)) = prior {
-            edit.wait_for_recovery(now)?;
+            edit.wait_for_recovery(now, retry_after)?;
             let posted = self
                 .web
                 .message_at(channel, root.parent.as_deref(), ts)
@@ -1137,13 +1186,19 @@ impl Adapter {
             state_event: Some(event_id),
         };
         let source = terminal_source(thread);
-        let text = terminal_text(thread, root.parent.is_none(), source, self.timezone);
-        let fallback = escaped_text(&with_link(&text, link), 4_000);
+        let text = terminal_text(
+            thread,
+            root.parent.is_none(),
+            source,
+            rules.timezone.unwrap_or(self.timezone),
+        );
+        let text_limit = rules.text_limit().min(4_000);
+        let fallback = escaped_text(&with_link(&text, link), text_limit);
         let mut blocks = interaction::text_blocks(&text);
         if !link.is_empty() {
             blocks.push(interaction::console_link(link));
         }
-        let text = escaped_text(&text, 4_000);
+        let text = escaped_text(&text, text_limit);
         if let Err(error) = self
             .web
             .update(channel, ts, marker.clone(), &text, &blocks)
@@ -1189,13 +1244,14 @@ impl Adapter {
         blocks: &[Value],
         fallback: &str,
     ) -> Result<String> {
+        let text_limit = self.web.operating().await.text_limit();
         let result = self
             .web
             .post(
                 channel,
                 parent,
                 marker.clone(),
-                &escaped_text(text, SLACK_TEXT_LIMIT),
+                &escaped_text(text, text_limit),
                 blocks,
             )
             .await;
@@ -1209,7 +1265,7 @@ impl Adapter {
                         channel,
                         parent,
                         marker.clone(),
-                        &escaped_text(fallback, SLACK_TEXT_LIMIT),
+                        &escaped_text(fallback, text_limit),
                         &[],
                     )
                     .await
@@ -1234,7 +1290,11 @@ impl Adapter {
                     delivery.event == marker.event,
                     "the original Slack post is still pending"
                 );
-                delivery.wait_for_recovery(now)?;
+                let rules = self.web.operating().await;
+                let retry_after = rules
+                    .retry_after
+                    .map_or(RETRY_AFTER, |secs| i64::from(secs.get()));
+                delivery.wait_for_recovery(now, retry_after)?;
                 let oldest = (delivery.started - CLOCK_SKEW).to_string();
                 if let Some(ts) = self
                     .web
@@ -1412,6 +1472,7 @@ pub(crate) fn terminal_text(
 
 pub(crate) fn escaped_text(text: &str, limit: usize) -> String {
     const CLIPPED: &str = "\n… (full text in hgl-ai)";
+    let suffix = if limit >= CLIPPED.len() { CLIPPED } else { "" };
     let mut escaped = String::new();
     for ch in text.chars() {
         let extra = match ch {
@@ -1420,8 +1481,11 @@ pub(crate) fn escaped_text(text: &str, limit: usize) -> String {
             '>' => "&gt;",
             _ => "",
         };
-        if escaped.len() + ch.len_utf8().max(extra.len()) > limit - CLIPPED.len() {
-            escaped.push_str(CLIPPED);
+        if escaped.len() + ch.len_utf8().max(extra.len()) > limit - suffix.len() {
+            escaped.push_str(suffix);
+            if escaped.is_empty() && limit > 0 {
+                escaped.push('.');
+            }
             break;
         }
         if extra.is_empty() {

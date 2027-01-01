@@ -1,0 +1,10 @@
+# unit	name	default	source	live	reason	reader
+slack	slack.answer_seconds	15	rules	yes	rules: doc.rules.v2	doc.rules.v2#slack.answer_seconds
+slack	slack.delivery_timeout	45	rules	yes	rules: doc.rules.v2	doc.rules.v2#slack.delivery_timeout
+slack	slack.healthy	60	rules	yes	rules: doc.rules.v2	doc.rules.v2#slack.healthy
+slack	slack.reconnect_cap	120	rules	yes	rules: doc.rules.v2	doc.rules.v2#slack.reconnect_cap
+slack	slack.retry_after	30	rules	yes	rules: doc.rules.v2	doc.rules.v2#slack.retry_after
+slack	slack.text_limit	40000	rules	yes	rules: doc.rules.v2	doc.rules.v2#slack.text_limit
+slack	slack.timezone	UTC	rules	yes	rules: doc.rules.v2	doc.rules.v2#slack.timezone
+slack	slack.wait	300	rules	yes	rules: doc.rules.v2	doc.rules.v2#slack.wait
+slack	slack.web_timeout	10	rules	yes	rules: doc.rules.v2	doc.rules.v2#slack.web_timeout
