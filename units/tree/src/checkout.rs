@@ -387,9 +387,8 @@ impl Trees {
         if own.check_user(Some(user))? {
             return Ok(Some(own));
         }
-        let same_seat = |owner: &User| p.reader(owner).is_some_and(|its| its.dir == own.dir);
         let apart = match p.owner() {
-            Ok(Some(owner)) if owner != *user && same_seat(&owner) => {
+            Ok(Some(owner)) if owner != *user && owner.same_seat(user) => {
                 return Err(owner.busy(&p.key));
             }
             Ok(Some(owner)) => owner != *user,

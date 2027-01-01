@@ -17,9 +17,6 @@ use std::collections::BTreeSet;
 
 const FEED: [&str; 3] = ["evt.bridge.note", "evt.bridge.seat", "evt.bridge.up"];
 
-/// How many documents are read at once.
-const AHEAD: usize = 32;
-
 /// The states of a row that the bridge alone can tell.
 const STATED: [&str; 4] = ["held", "limited", "stopped", "off"];
 
@@ -100,18 +97,6 @@ impl Filter {
 
 /// What ends the wait for a turn's end that its topic's document keeps out.
 const UNENDED: &str = "the check `seat-documents` of `hgl-ai doctor` names the way past its topic";
-
-async fn documents(hub: &dyn Hub, prefix: &str, ahead: usize) -> Result<Vec<Doc>> {
-    let names = hub.doc_keys(prefix).await?;
-    let mut read = futures::stream::iter(names)
-        .map(|name| async move { hub.doc_get(&name).await })
-        .buffered(ahead);
-    let mut found = Vec::new();
-    while let Some(doc) = read.next().await {
-        found.extend(doc?);
-    }
-    Ok(found)
-}
 
 /// The documents under `prefix` by the host that each names.
 async fn by_host(hub: &dyn Hub, prefix: &str, ahead: usize) -> Result<BTreeMap<String, Value>> {
@@ -1377,7 +1362,7 @@ pub(super) async fn look(
             .ok()
             .flatten()
         })
-        .map_or(AHEAD, |count| count as usize);
+        .map_or(DOC_READS, |count| count as usize);
     let mut reads = futures::stream::iter(notes.into_values())
         .map(|note| Open::read(&bus, note))
         .buffered(ahead);
@@ -2614,7 +2599,7 @@ mod tests {
             &mut history,
             std::slice::from_ref(&open),
             Value::Null,
-            AHEAD,
+            DOC_READS,
         )
         .await
         .unwrap();
