@@ -25,6 +25,7 @@ struct Status {
     connected: bool,
     startup_error: Option<String>,
     refused: BTreeSet<String>,
+    rules_unavailable: bool,
 }
 
 impl HealthState {
@@ -45,6 +46,10 @@ impl HealthState {
         } else {
             status.refused.remove(doc);
         }
+    }
+
+    pub(crate) fn set_rules_unavailable(&self, unavailable: bool) {
+        self.lock().rules_unavailable = unavailable;
     }
 
     fn check_connection(&self) -> Check {
@@ -71,6 +76,13 @@ impl HealthState {
                 "documents",
                 format!("{n} documents not as their contract, first {first}"),
                 "the unit that writes the document corrects it",
+            );
+        }
+        if status.rules_unavailable {
+            return Check::warn(
+                "documents",
+                "could not refresh Slack operating rules",
+                "check access to doc.rules.rules and hub connectivity",
             );
         }
         Check::ok("documents", "all read documents match their contracts")

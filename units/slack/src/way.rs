@@ -99,7 +99,7 @@ impl Order {
         if let Some(id) = &self.id {
             draft = draft.id(id);
         }
-        let rules = crate::rules::Reader::default().read(hub, None).await;
+        let rules = crate::rules::read_once(hub).await;
         let wait = rules
             .wait
             .map_or(WAIT, |seconds| Duration::seconds(i64::from(seconds.get())));

@@ -27,7 +27,7 @@ const METADATA_TYPE: &str = "hgl_ai_question_event";
 #[derive(Clone)]
 pub struct Web {
     client: Client,
-    rules: Option<Arc<LiveRules>>,
+    rules: Option<Arc<Reader>>,
     base: String,
     /// Trusted workspace permalink origins from `[slack] permalink_origins`.
     origins: Vec<String>,
@@ -35,12 +35,6 @@ pub struct Web {
     bot: String,
     limited: Arc<Mutex<HashMap<&'static str, Instant>>>,
     next_post: Arc<tokio::sync::Mutex<Instant>>,
-}
-
-struct LiveRules {
-    hub: Arc<dyn Hub>,
-    health: Arc<HealthState>,
-    reader: Reader,
 }
 
 #[derive(Clone, Deserialize)]
@@ -215,24 +209,14 @@ impl Web {
     }
 
     pub(crate) fn with_rules(mut self, hub: Arc<dyn Hub>, health: Arc<HealthState>) -> Self {
-        self.rules.get_or_insert_with(|| {
-            Arc::new(LiveRules {
-                hub,
-                health,
-                reader: Reader::default(),
-            })
-        });
+        self.rules
+            .get_or_insert_with(|| Arc::new(Reader::new(hub, health)));
         self
     }
 
     pub(crate) async fn operating(&self) -> Operating {
         match &self.rules {
-            Some(rules) => {
-                rules
-                    .reader
-                    .read(rules.hub.as_ref(), Some(&rules.health))
-                    .await
-            }
+            Some(rules) => rules.read().await,
             None => Operating::default(),
         }
     }

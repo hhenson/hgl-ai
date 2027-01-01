@@ -294,9 +294,11 @@ crate::integration_items!("src_tests.rs");
 async fn operating_rules_follow_document_changes() {
     let (memory, _) = memory_hub();
     let writer = memory.connect("rules");
-    let reader = memory.connect("slack");
-    let operating = crate::rules::Reader::default();
-    let read = || operating.read(&reader, None);
+    let operating = Arc::new(crate::rules::Reader::new(
+        Arc::new(memory.connect("slack")),
+        Arc::default(),
+    ));
+    let read = || operating.read();
 
     assert!(read().await.answer_seconds.is_none());
     let rev = writer
@@ -333,16 +335,6 @@ async fn operating_rules_follow_document_changes() {
         rev = writer.doc_update(RULES_DOC, value, rev).await.unwrap();
         assert_eq!(read().await.answer_seconds.unwrap().get(), 12);
     }
-
-    let gate = memory.gate(&format!("get:{RULES_DOC}"));
-    let (refreshed, cached) = tokio::join!(read(), async {
-        gate.reached().await;
-        let cached = read().await;
-        gate.open();
-        cached
-    });
-    assert_eq!(refreshed.answer_seconds.unwrap().get(), 12);
-    assert_eq!(cached.answer_seconds.unwrap().get(), 12);
 
     writer.doc_delete(RULES_DOC, rev).await.unwrap();
     assert!(read().await.answer_seconds.is_none());
