@@ -85,6 +85,8 @@ pub struct Figures {
     pub retry_seconds: u32,
     /// The longest wait between two looks at an open ask.
     pub recheck_seconds: u32,
+    /// Independent pull reads in flight during train formation.
+    pub train_reads: u32,
     /// How long stale evidence or a tier shortfall may block a landing before health warns.
     pub not_ready_seconds: u32,
     /// How long a builder has to answer a gate request.
@@ -181,6 +183,7 @@ impl Default for Figures {
             retry_seconds: 30,
             refusal_retry_seconds: 3,
             recheck_seconds: 60,
+            train_reads: 4,
             not_ready_seconds: 900,
             ask_seconds: 30,
             gates_ahead: 6,
@@ -276,6 +279,7 @@ impl Figures {
             ("retry_seconds", self.retry_seconds),
             ("refusal_retry_seconds", self.refusal_retry_seconds),
             ("recheck_seconds", self.recheck_seconds),
+            ("train_reads", self.train_reads),
             ("not_ready_seconds", self.not_ready_seconds),
             ("ask_seconds", self.ask_seconds),
             ("gates_ahead", self.gates_ahead),
@@ -381,7 +385,7 @@ impl Figures {
         format!(
             "lease_seconds {}, lease_refreshes {}, lease_retries {}, retry_seconds {}, \
              refusal_retry_seconds {}, \
-             recheck_seconds {}, not_ready_seconds {}, ask_seconds {}, gates_ahead {}, batch {}, trains {}, red_builds {}, \
+             recheck_seconds {}, train_reads {}, not_ready_seconds {}, ask_seconds {}, gates_ahead {}, batch {}, trains {}, red_builds {}, \
              recipe_min_others {}, recipe_max_trains {}, train_recheck_seconds {}, stack_ahead {}, \
              risk_seconds {}, \
              git_seconds {}, override_wait_seconds {}, override_judge_seconds {}, \
@@ -399,6 +403,7 @@ impl Figures {
             self.retry_seconds,
             self.refusal_retry_seconds,
             self.recheck_seconds,
+            self.train_reads,
             self.not_ready_seconds,
             self.ask_seconds,
             self.gates_ahead,
@@ -1019,6 +1024,7 @@ mod tests {
         assert_eq!(live.current().figures.refusal_retry_seconds, 3);
         assert_eq!(live.current().figures.batch, 16);
         assert_eq!(live.current().figures.trains, 4);
+        assert_eq!(live.current().figures.train_reads, 4);
         assert_eq!(live.current().figures.red_builds, 24);
         assert_eq!(live.current().figures.train_recheck_seconds, 180);
         assert!(live.current().train_repositories.is_empty());
@@ -1037,6 +1043,7 @@ mod tests {
             "page_bytes=0",
             "risk_seconds=0",
             "gates_ahead=0",
+            "train_reads=0",
             "batch=-1",
             "trains=-1",
             "red_builds=-1",

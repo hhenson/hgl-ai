@@ -22,7 +22,7 @@ pub(super) async fn astray(fleet: &Fleet) -> Result<()> {
 }
 
 /// The health, once it says so. Each look that fails wakes this.
-pub(super) async fn shown(fleet: &Fleet, idle: &tokio::sync::Notify, what: &str) -> Result<String> {
+pub(super) async fn shown(fleet: &Fleet, idle: &Idle, what: &str) -> Result<String> {
     loop {
         // The first can be from before the restart.
         idle.notified().await;

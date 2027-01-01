@@ -13,9 +13,9 @@ use hgl_ai_kit::{Hub, SendReceipt};
 
 use crate::engine::{
     DesiredSchedule, DueOutcome, PendingTick, ScheduleState, TickSource, allocate_tick, build_hb,
-    next_wakeup, reconcile_schedule, step_accepted_trigger, step_due, step_manual_trigger,
+    next_wakeup, reconcile_schedule, step_accepted_trigger, step_due_with_cap, step_manual_trigger,
 };
-use crate::rules::{ScheduleDefsSnapshot, desired_from_def};
+use crate::rules::{ScheduleDefsSnapshot, SchedulerSettings, desired_from_def};
 use crate::schedule::Secs;
 use crate::schema;
 use crate::store::{
@@ -23,9 +23,7 @@ use crate::store::{
     manual_outcome, read_rules_schedules, record_manual_outcome, record_trigger_group,
     trigger_group_taken,
 };
-use crate::wire::{
-    Attribution, Created, HB_EVERY, Hb, LEASE_REFRESH_EVERY, TimerName, TriggerRequest,
-};
+use crate::wire::{Attribution, Created, Hb, TimerName, TriggerRequest};
 
 /// Summary of one deterministic [`SchedulerEngine::step`] invocation.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -266,6 +264,7 @@ pub struct SchedulerEngine {
     last_hb_at: Option<Secs>,
     last_hb_schedules: Option<u64>,
     last_refresh_at: Option<Secs>,
+    pub(crate) settings: SchedulerSettings,
 }
 
 impl SchedulerEngine {
@@ -275,6 +274,7 @@ impl SchedulerEngine {
             last_hb_at: None,
             last_hb_schedules: None,
             last_refresh_at: None,
+            settings: SchedulerSettings::default(),
         }
     }
 
@@ -282,8 +282,14 @@ impl SchedulerEngine {
     pub fn next_maintenance_at(&self, now: Secs) -> Secs {
         let refresh_at = self
             .last_refresh_at
-            .map_or(now + LEASE_REFRESH_EVERY, |t| t + LEASE_REFRESH_EVERY);
-        let hb_at = self.last_hb_at.map_or(now + HB_EVERY, |t| t + HB_EVERY);
+            .map_or(now + i64::from(self.settings.lease_refresh_every), |t| {
+                t + i64::from(self.settings.lease_refresh_every)
+            });
+        let hb_at = self
+            .last_hb_at
+            .map_or(now + i64::from(self.settings.hb_every), |t| {
+                t + i64::from(self.settings.hb_every)
+            });
         refresh_at.min(hb_at)
     }
 
@@ -299,10 +305,17 @@ impl SchedulerEngine {
         backend: &mut B,
         now: Secs,
     ) -> Result<StepSummary> {
-        let mut summary = StepSummary::default();
+        self.step_inner(backend, now, None).await
+    }
+
+    pub(crate) async fn refresh_if_due<B: SchedulerBackend>(
+        &mut self,
+        backend: &mut B,
+        now: Secs,
+    ) -> Result<()> {
         if self
             .last_refresh_at
-            .is_some_and(|t| now - t >= LEASE_REFRESH_EVERY)
+            .is_some_and(|t| now - t >= i64::from(self.settings.lease_refresh_every))
         {
             backend.refresh_lease().await?;
             self.last_refresh_at = Some(now);
@@ -310,6 +323,26 @@ impl SchedulerEngine {
             self.last_refresh_at = Some(now);
         }
 
+        Ok(())
+    }
+
+    pub(crate) async fn step_with_schedules<B: SchedulerBackend>(
+        &mut self,
+        backend: &mut B,
+        now: Secs,
+        schedules: Result<ScheduleDefsSnapshot>,
+    ) -> Result<StepSummary> {
+        self.step_inner(backend, now, Some(schedules)).await
+    }
+
+    async fn step_inner<B: SchedulerBackend>(
+        &mut self,
+        backend: &mut B,
+        now: Secs,
+        schedules: Option<Result<ScheduleDefsSnapshot>>,
+    ) -> Result<StepSummary> {
+        self.refresh_if_due(backend, now).await?;
+        let mut summary = StepSummary::default();
         let created = backend.timers_identity();
         let existing_list = backend.list_states().await?;
         let mut states: BTreeMap<TimerName, ScheduleState> = existing_list
@@ -339,7 +372,10 @@ impl SchedulerEngine {
         }
 
         // 2. Reconcile schedules from `doc.rules.rules`.
-        let rules_defs = backend.list_schedules().await?;
+        let rules_defs = match schedules {
+            Some(schedules) => schedules?,
+            None => backend.list_schedules().await?,
+        };
         let mut desired: BTreeMap<TimerName, DesiredSchedule> = BTreeMap::new();
         for def in rules_defs.valid {
             let d = desired_from_def(&def);
@@ -374,7 +410,7 @@ impl SchedulerEngine {
         let names: Vec<TimerName> = states.keys().cloned().collect();
         for name in &names {
             let st = states.get_mut(name).unwrap();
-            match step_due(st, created, now) {
+            match step_due_with_cap(st, created, now, self.settings.slot_cap) {
                 DueOutcome::Idle => {}
                 DueOutcome::Skipped { missed } => {
                     backend.put_state(st).await?;
@@ -426,10 +462,12 @@ impl SchedulerEngine {
             backend.clear_trigger(&name, &req.id).await?;
         }
 
-        // 5. Heartbeat every HB_EVERY, on first step, or whenever schedule count changes.
+        // 5. Heartbeat when due, on first step, or whenever schedule count changes.
         let state_slice: Vec<ScheduleState> = states.values().cloned().collect();
         let count = state_slice.len() as u64;
-        if self.last_hb_at.is_none_or(|t| now - t >= HB_EVERY)
+        if self
+            .last_hb_at
+            .is_none_or(|t| now - t >= i64::from(self.settings.hb_every))
             || self.last_hb_schedules != Some(count)
         {
             let hb = build_hb(
@@ -780,7 +818,15 @@ mod tests {
         {
             let mut b4 = hub.backend();
             let mut e4 = SchedulerEngine::new("host-1:4");
-            e4.step(&mut b4, 310).await.unwrap();
+            let error = e4
+                .step_with_schedules(
+                    &mut b4,
+                    310,
+                    Err(StoreError::Invalid("rules unavailable".into())),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(error.to_string(), "rules unavailable");
             assert_eq!(hub.events().len(), 1, "no duplicate tick after restart");
             assert_eq!(hub.state("watch").unwrap().pending_tick, None);
             assert_eq!(hub.state("watch").unwrap().next, Some(600));

@@ -8,6 +8,11 @@ pub(super) struct Report {
 }
 
 impl Report {
+    #[cfg(all(test, unix))]
+    pub(super) fn body(&self) -> &Value {
+        &self.body
+    }
+
     pub(super) fn new(body: Value, standing: &Standing) -> Self {
         let stale = if body["outcome"] == "not_ready" {
             standing.stale_evidence().map(str::to_owned)
