@@ -88,6 +88,7 @@ up no later event.
 A Ready merged onto main comes as `evt.builder.built.v4`. The run and
 `evt.tester.verdict.v2` keep its `head`, `base_sha` and `tree`. A Ready of the
 head alone, and every other purpose, keeps verdict v1.
+A passing build of a fixed main comes as `evt.builder.built.v5` and reserves its one run ([Fixed main](docs/main.md)).
 Keep the builder's `waits.ready_mode` at `head` until the readers that
 contracts/README.md names under "Ready on current main" are deployed: this
 tester, state (hgl-ai#7392), release and deploy (hgl-ai#7506).
@@ -399,7 +400,8 @@ Ready from being built again. A start removes the documents of runs that are ove
 - A step that finds such an end when its cap has started gives the cap back. It asks for a new
   one once the matter is settled, so none of this counts as time of the step.
 - `override end` is refused only where nothing of it is on the hub or can still get there. Until
-  that is known the kit gives the request again.
+  that is known the kit gives the request again. `cancel`, which comes once, is accepted then
+  and tried again in the background, also by the next start, while other requests go on.
 - Where the file cannot be written, the end of this run is not written to the hub, and the
   caller is told. A close decision can have ended other runs of its task by then. It is given
   again.

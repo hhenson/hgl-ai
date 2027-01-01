@@ -315,7 +315,10 @@ impl Worker {
             } else {
                 line::clear_for_requeue(&mut next);
                 next["status"] = "queued".into();
-                next["steps"] = json!([]);
+                // A fixed main is not run again, so its end tells how far it came.
+                if !plan::fixed::is(&next) {
+                    next["steps"] = json!([]);
+                }
                 next["started_at"] = utc_stamp(now).into();
                 let fields = ["taking", "recipe_rev", "flakes", "total_steps", "usual_ms"];
                 for k in fields {

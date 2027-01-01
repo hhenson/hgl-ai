@@ -826,19 +826,24 @@ impl Ends {
     async fn tell(&self, by: By) {
         match by {
             By::Cancel => {
-                let build = self.run().await["build"].clone();
-                let name = format!("doc.lander.cancel.{}", build.as_str().unwrap());
-                let reason = format!("ended: replaced by {}", "a".repeat(40));
-                let lander = self.site.p.connect("lander");
-                let saved = json!({"id":build,"reason":reason});
-                lander.doc_create(&name, saved).await.unwrap();
-                let mut m = example(&self.site.p, "req.tester.cancel.v1", "replaced.json");
-                m["body"] = json!({"id":RUN,"reason":reason});
-                self.new.cancel_work(self.h(), &message(&m)).await.unwrap();
+                let m = self.cancel().await;
+                self.new.cancel_work(self.h(), &m).await.unwrap();
             }
             By::End => assert_eq!(self.way().await, None),
             By::Closure => self.close().await,
         }
+    }
+    /// The lander saves its reason, and then asks.
+    async fn cancel(&self) -> Message {
+        let build = self.run().await["build"].clone();
+        let name = format!("doc.lander.cancel.{}", build.as_str().unwrap());
+        let reason = format!("ended: replaced by {}", "a".repeat(40));
+        let lander = self.site.p.connect("lander");
+        let saved = json!({"id":build,"reason":reason});
+        lander.doc_create(&name, saved).await.unwrap();
+        let mut m = example(&self.site.p, "req.tester.cancel.v1", "replaced.json");
+        m["body"] = json!({"id":RUN,"reason":reason});
+        message(&m)
     }
     fn closure(&self) -> Message {
         let mut close = example(&self.site.p, "evt.coordinator.decision.v2", "assign.json");
@@ -1403,10 +1408,14 @@ async fn a_second_delivery_of_an_end_that_stands_is_not_refused() {
     std::fs::remove_file(ends.mark()).unwrap();
     std::os::unix::fs::symlink("missing/file", ends.mark()).unwrap();
     let hub = ends.site.p.connect("lander");
-    assert_eq!(ends.way_by(hub).await, None);
+    assert_eq!(ends.way_by(hub.clone()).await, None);
     ends.pass().await;
     ends.is_over(By::End).await;
-    assert!(matches!(ends.way().await, Some(WayOutcome::Done(_))));
+    let Some(WayOutcome::Done(change)) = ends.way_by(hub).await else {
+        panic!("the end is done");
+    };
+    assert_eq!(change.before.unwrap()["status"], "running");
+    assert_eq!(change.after.unwrap(), ends.run().await);
     ends.stop().await;
 }
 
@@ -1494,20 +1503,40 @@ async fn a_late_wake_leaves_no_document_of_a_run_that_is_over() {
     ends.stop().await;
 }
 
-/// The lander sends a cancel once, so a mark that the hub did not take is tried again.
+/// The lander sends a cancel once. Its first write gets no answer, and the hub refuses the
+/// next one. It is answered all the same, so that other requests go on, and tried again.
 #[tokio::test(start_paused = true)]
-async fn a_cancel_whose_mark_fails_is_tried_again() {
-    let mut ends = Ends::handed_over().await;
-    ends.site.p.hub.cut(&key(RUN), 0);
-    let clock = ends.site.p.clock.clone();
-    let mut tell = Box::pin(ends.tell(By::Cancel));
-    assert!(futures::poll!(&mut tell).is_pending());
-    clock.advance(chrono::Duration::seconds(1));
-    tell.await;
-    cancelled(&ends.cancel).await;
-    ends.pass().await;
-    ends.is_over(By::Cancel).await;
-    ends.stop().await;
+async fn a_cancel_that_may_stand_holds_up_no_other_request_and_is_tried_again() {
+    for restart in [false, true] {
+        let mut ends = Ends::handed_over().await;
+        let hub = ends.site.p.connect("lander");
+        *ends.new.serving.lock().unwrap() = Some(hub.clone());
+        let cancel = ends.cancel().await;
+        ends.site.p.hub.cut(&key(RUN), 0);
+        for _ in 0..2 {
+            ends.new.cancel_work(hub.as_ref(), &cancel).await.unwrap();
+            assert!(ends.run().await["ending"].is_null() && ends.mark().exists());
+        }
+        let other = json!({"repo":"demo","issue":8});
+        let mut close = ends.closure();
+        close.env.about = serde_json::from_value(other.clone()).unwrap();
+        ends.new.handle(ends.h(), &close).await.unwrap();
+        assert!(closing::is_closed(ends.h(), &other).await.unwrap());
+        assert!(!ends.cancel.is_cancelled());
+
+        if restart {
+            ends.new.shutdown().await;
+            ends.new = Worker::new(ends.site.lane());
+            ends.new.start(ends.site.h.clone()).await.unwrap();
+        } else {
+            ends.site.p.hub.grant("lander", "doc.tester.>");
+        }
+        ends.site.p.clock.advance(chrono::Duration::seconds(1));
+        cancelled(&ends.cancel).await;
+        ends.pass().await;
+        ends.is_over(By::Cancel).await;
+        ends.stop().await;
+    }
 }
 
 /// An old tester from before hgl-ai#7289 leaves the document, and the one that wrote it can

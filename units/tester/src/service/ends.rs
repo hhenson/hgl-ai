@@ -284,25 +284,18 @@ impl Worker {
         clear(h, id).await
     }
 
-    /// The same for the lander's `cancel`, which is sent once. So one that may or may not be
-    /// on the hub is tried again here, and the fence is free meanwhile.
+    /// The same for the lander's `cancel`.
     pub(super) async fn cancel_beside(&self, h: &dyn Hub, r: &Value) -> Result<()> {
-        let id = field(r, "id")?;
-        let attempt = || async {
-            let ask = async {
-                let _fence = self.fence_run(r).await?;
-                self.ask_end(h, id, "cancel", false).await.map(drop)
-            };
-            match ask.await {
-                Err(e) if unreachable(&e) || self.may_end(id).unwrap_or(true) => Err(e),
-                known => Ok(Some(known)),
-            }
-        };
-        let start = h.clock().now();
-        match attempt().await {
-            Ok(Some(known)) => known,
-            _ => retry_on_clock(h.clock(), start, id, std::future::pending(), attempt).await,
-        }
+        let _fence = self.fence_run(r).await?;
+        self.ask_end(h, field(r, "id")?, "cancel", false)
+            .await
+            .map(drop)
+    }
+
+    /// Whether the end of the run `id` may be on the hub, or get there, although it failed
+    /// with `e`.
+    pub(super) fn may_stand(&self, id: &str, e: &anyhow::Error) -> bool {
+        unreachable(e) || self.may_end(id).unwrap_or(true)
     }
 
     /// The task of the run `id`, which an earlier tester has, is over. The caller holds
@@ -337,7 +330,7 @@ impl Worker {
         .await;
         match waits {
             // An end can be on the hub, this one or another, so this is no refusal yet.
-            Err(e) if self.may_end(id).unwrap_or(true) => {
+            Err(e) if self.may_stand(id, &e) => {
                 tracing::warn!(%id, %e, "it is not known yet whether this run ends");
                 Ok(true)
             }
