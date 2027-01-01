@@ -41,6 +41,90 @@ tokio::task_local! {
     static LOOK: Look;
 }
 
+tokio::task_local! {
+    static READS: std::cell::RefCell<Reads>;
+}
+
+#[derive(Default)]
+pub(super) struct Reads {
+    docs: BTreeMap<String, Option<Revision>>,
+    groups: BTreeMap<(String, String), Vec<String>>,
+}
+
+impl Reads {
+    pub(super) fn remember(&mut self, name: String, at: Revision) {
+        self.docs.entry(name).or_insert(Some(at));
+    }
+
+    async fn unchanged(&self, bus: &Bus) -> bool {
+        futures::stream::iter(self.docs.clone())
+            .map(|(key, at)| async move {
+                matches!(bus.hub.doc_get(&key).await,Ok(doc) if doc.as_ref().map(|d|d.revision)==at)
+            })
+            .buffer_unordered(feed::AHEAD)
+            .all(futures::future::ready)
+            .await
+    }
+
+    pub(super) async fn current(self, bus: &Bus) -> bool {
+        // Reads can span beats. Check membership after the reads and
+        // compare every watched group and revision without yielding.
+        if !self.unchanged(bus).await {
+            return false;
+        }
+        let index = &bus.bound.kin;
+        let followed = index.known.lock().unwrap().followed;
+        let mut buckets = BTreeMap::new();
+        for (of, key) in self.groups.keys() {
+            if followed {
+                if let std::collections::btree_map::Entry::Vacant(slot) = buckets.entry(of.clone())
+                {
+                    let Ok(created) = index.catch_up(bus, of).await else {
+                        return false;
+                    };
+                    slot.insert(created);
+                }
+            } else if index.listed(bus, of, key).await.is_err() {
+                return false;
+            }
+        }
+        // A list proves which names exist. The watch may still be behind
+        // on a replacement of an existing name, including a rebuild fence.
+        if !buckets.is_empty() && !self.unchanged(bus).await {
+            return false;
+        }
+        let known = index.known.lock().unwrap();
+        self.groups.iter().all(|((of, key), names)| {
+            let Some(group) = known.of.get(of) else {
+                return !followed && names.is_empty();
+            };
+            if followed && group.created.as_ref() != buckets.get(of) {
+                return false;
+            }
+            group.of(key) == *names
+                && (!followed
+                    || names.iter().all(|name| {
+                        group.names.get(name).map(|(_, at)| Some(*at))
+                            == self.docs.get(name).copied()
+                    }))
+        })
+    }
+}
+
+fn remember(doc: &Doc) {
+    let _ = READS.try_with(|reads| reads.borrow_mut().remember(doc.name.clone(), doc.revision));
+}
+
+/// Remember the first revision read, even if origin reads a record again.
+pub(super) async fn tracked<T>(look: impl Future<Output = T>) -> (T, Reads) {
+    READS
+        .scope(Default::default(), async {
+            let result = look.await;
+            (result, READS.with(|reads| reads.take()))
+        })
+        .await
+}
+
 /// Run `look` for the admission of `msg`. One within another is part of that. Once a last
 /// look has all that it needs, the next one asks anew.
 async fn looking<T>(bus: &Bus, msg: &Message, last: bool, look: impl Future<Output = T>) -> T {
@@ -129,7 +213,9 @@ fn needs_of(note: &str) -> Need {
 #[derive(Default)]
 struct Index {
     /// What each record is of, by its name, and the names by that.
-    names: BTreeMap<String, String>,
+    names: BTreeMap<String, (String, Revision)>,
+    /// Latest list by the request count at its start.
+    validation: watch::Sender<u64>,
     kin: BTreeMap<String, BTreeSet<String>>,
     /// When the hub made the bucket that these are of, once they are known to be all. One
     /// made again counts anew.
@@ -148,18 +234,21 @@ struct Index {
 }
 
 impl Index {
-    fn take(&mut self, name: &str, kin: Option<String>) {
-        if self.names.get(name) == kin.as_ref() {
+    fn take(&mut self, name: &str, kin: Option<String>, at: Revision) {
+        if let Some((old, revision)) = self.names.get_mut(name)
+            && Some(&*old) == kin.as_ref()
+        {
+            *revision = at;
             return;
         }
-        if let Some(old) = self.names.remove(name)
+        if let Some((old, _)) = self.names.remove(name)
             && let Some(names) = self.kin.get_mut(&old)
         {
             names.remove(name);
         }
         if let Some(kin) = kin {
             self.kin.entry(kin.clone()).or_default().insert(name.into());
-            self.names.insert(name.into(), kin);
+            self.names.insert(name.into(), (kin, at));
         }
     }
 
@@ -212,6 +301,7 @@ impl Kin {
         let index = known.of.entry(of.into()).or_default();
         index.created = Some(created);
         index.through = through;
+        index.validation.send_replace(asked);
         // One that asked since has a list of its own next.
         let awaited = std::mem::take(&mut index.awaited).into_iter();
         let (had, later): (BTreeMap<_, _>, _) = awaited.partition(|(_, n)| *n <= asked);
@@ -230,6 +320,24 @@ impl Kin {
             });
         }
         !notes.is_empty()
+    }
+
+    /// A resumed check needs its own grant. Later writes outside
+    /// the watched prefix do not invalidate the requested list.
+    async fn catch_up(&self, bus: &Bus, of: &str) -> Result<Time> {
+        let state = bus.hub.stream_state(&format!("{of}>")).await?;
+        let request = self.change(of, |index| {
+            if index.created == Some(state.created) && index.through >= state.last {
+                return None;
+            }
+            index.asks += 1;
+            Some((index.asks, index.validation.subscribe()))
+        });
+        if let Some((asked, mut grants)) = request {
+            self.looks.send_modify(|n| *n += 1);
+            drop(grants.wait_for(|given| *given >= asked).await?);
+        }
+        Ok(state.created)
     }
 
     /// The admission of `note` is decided: another one needs its own proof.
@@ -301,7 +409,7 @@ impl Kin {
             }
             if let Some(doc) = bus.hub.doc_get(&name).await? {
                 let own = kin_of(&doc.value);
-                self.change(of, |index| index.take(&name, Some(own)));
+                self.change(of, |index| index.take(&name, Some(own), doc.revision));
             }
         }
         let known = self.known.lock().unwrap();
@@ -448,7 +556,7 @@ async fn learn(
                 given.through = given.through.map(|through| through.max(given.newest));
                 let own = (!doc.is_deleted()).then(|| kin_of(&doc.value));
                 kin.change(of, |index| {
-                    index.take(&doc.name, own);
+                    index.take(&doc.name, own,doc.revision);
                     index.through = given.through.unwrap_or_default();
                 });
                 if doc.is_deleted() {
@@ -460,7 +568,7 @@ async fn learn(
             changed = looks.changed(), if given.list.is_none() => {
                 changed?;
                 // The look can have been at the other records.
-                if kin.change(of, |index| !index.awaited.is_empty()) {
+                if kin.change(of, |index| !index.awaited.is_empty() || index.validation.receiver_count()>0) {
                     given.list = Some(list_of(bus, of, created, given).await?);
                 }
             }
@@ -960,6 +1068,7 @@ async fn record(bus: &Bus, of: &str, id: &str) -> Result<Option<Value>> {
     let Some(doc) = bus.hub.doc_get(&format!("{of}{id}")).await? else {
         return Ok(None);
     };
+    remember(&doc);
     let value = doc.value;
     let taken = if of == BUILDS {
         bus.check("doc.builder.build.v2", &value).is_ok()
@@ -1192,9 +1301,23 @@ async fn kindred(bus: &Bus, of: &str, work: &Value) -> Result<Vec<Value>> {
     } else {
         index.listed(bus, of, &key).await?
     };
+    let _ = READS.try_with(|reads| {
+        reads
+            .borrow_mut()
+            .groups
+            .entry((of.to_owned(), key.clone()))
+            .or_insert_with(|| names.clone());
+    });
     let mut found = Vec::new();
     for name in names {
         let doc = bus.hub.doc_get(&name).await?;
+        let _ = READS.try_with(|reads| {
+            reads
+                .borrow_mut()
+                .docs
+                .entry(name)
+                .or_insert_with(|| doc.as_ref().map(|d| d.revision));
+        });
         found.extend(doc.map(|doc| doc.value).filter(|r| kin_of(r) == key));
     }
     Ok(found)
@@ -2846,7 +2969,45 @@ mod tests {
                 .is_none()
         );
 
-        let (begun, job) = begin(&current).await;
+        // Keep the control record locked through both admission proofs.
+        // The refresh must still advance its lease before the note claim.
+        let (begun, job) = if prefix == RUNS {
+            use kit::Clock;
+            let control = seat::document("desk");
+            let value = desk();
+            let at = bus.hub.doc_create(&control, value.clone()).await.unwrap();
+            let doc = bus.bound.open("desk");
+            {
+                let mut r = doc.lock().await;
+                r.revision = Some(at);
+                r.value = value;
+            }
+            let guard = bound::Admission::with_control(doc.clone());
+            let leases = bound::Leases::new(
+                rig.clock.now() + tuning::beat(),
+                rig.clock.now() + tuning::beat() + tuning::beat(),
+            );
+            let renew = [("desk".to_string(), doc)];
+            let gates: Vec<_> = (0..4)
+                .map(|_| rig.memory.gate(&format!("get:{RUNS}{LATER}")))
+                .collect();
+            let held = guard.hold(&bus).await.unwrap();
+            let pass = guard.during(&bus, &leases, &renew, begin(&current));
+            tokio::pin!(pass);
+            for gate in gates {
+                tokio::select! {
+                    ()=gate.reached()=>{rig.clock.advance(tuning::beat());gate.open();}
+                    _=&mut pass=>panic!("missed proof read"),
+                }
+            }
+            let result = pass.await.unwrap();
+            assert!(leases.expiry() > rig.clock.now());
+            drop(held);
+            assert!(bus.hub.doc_get(&control).await.unwrap().unwrap().revision > at);
+            result
+        } else {
+            begin(&current).await
+        };
         assert!(matches!(begun, work::Begun::Started));
         let admitted = bus.hub.doc_get(&key).await.unwrap().unwrap();
         assert!(outstanding(&admitted.value).as_array().unwrap().is_empty());
@@ -4087,6 +4248,154 @@ mod tests {
         });
         rig.put(RUNS, &answer).await;
         assert!(rig.proves(&ask, &of(&answer)).await.is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_paused_validation_sees_a_new_fence() {
+        let rig = Rig::new();
+        let run = direct(LATER, LATER);
+        rig.put(RUNS, &run).await;
+        let (clear, reads) = tracked(sole(&rig.bus, RUNS, &run)).await;
+        assert!(clear.unwrap());
+        let gate = rig.memory.gate(&format!("get:{RUNS}{LATER}"));
+        let check = reads.current(&rig.bus);
+        tokio::pin!(check);
+        tokio::select! {
+            ()=gate.reached()=>{},
+            _=&mut check=>panic!("missed the validation read"),
+        }
+        let other = changed(&run, |r| {
+            r["id"] = json!(STRAY);
+            r["ready_rebuild"] = json!(true);
+        });
+        rig.put(RUNS, &other).await;
+        gate.open();
+        assert!(!check.await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_list_grant_does_not_certify_an_old_competitor_revision() {
+        use kit::Clock;
+        let rig = Rig::new();
+        let run = direct(LATER, LATER);
+        let mut old = changed(&run, |r| {
+            r["id"] = json!(FIRST);
+            r["status"] = json!("stopped");
+        });
+        rig.put(RUNS, &old).await;
+        rig.put(RUNS, &run).await;
+        let (clear, reads) = tracked(sole(&rig.bus, RUNS, &run)).await;
+        assert!(clear.unwrap());
+        // Keep the original index while the update waits on the watch.
+        let kin = &rig.bus.bound.kin;
+        kin.known.lock().unwrap().followed = true;
+        let mut looks = kin.looks.subscribe();
+        let gate = rig.memory.gate(&format!("get:{RUNS}{LATER}"));
+        let check = reads.current(&rig.bus);
+        tokio::pin!(check);
+        tokio::select! {
+            ()=gate.reached()=>{},
+            _=&mut check=>panic!("missed the validation read"),
+        }
+        old["ready_rebuild"] = json!(true);
+        rig.put(RUNS, &old).await;
+        gate.open();
+        tokio::select! {
+            changed=looks.changed()=>changed.unwrap(),
+            _=&mut check=>panic!("missed the catch-up request"),
+        }
+        let state = rig.bus.hub.stream_state(&format!("{RUNS}>")).await.unwrap();
+        let asked = kin.change(RUNS, |index| index.asks);
+        kin.grant(RUNS, state.created, state.last, asked, rig.clock.now());
+        assert!(!check.await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn validation_gets_its_own_list_after_an_unwatched_write() {
+        let rig = Rig::new();
+        let run = direct(LATER, LATER);
+        rig.put(RUNS, &run).await;
+        let (clear, reads) = tracked(sole(&rig.bus, RUNS, &run)).await;
+        assert!(clear.unwrap());
+        let _index = follow(&rig.bus);
+        assert!(
+            rig.bus
+                .bound
+                .kin
+                .followed(&rig.bus, RUNS, &kin_of(&run))
+                .await
+                .is_err()
+        );
+        rig.bus.bound.kin.moved().await;
+        rig.tester
+            .doc_create("doc.tester.control.other", json!({}))
+            .await
+            .unwrap();
+        assert!(reads.current(&rig.bus).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_resumed_proof_rejects_a_new_or_changed_competing_attempt() {
+        for existing in [true, false] {
+            let rig = Rig::new();
+            let run = direct(LATER, LATER);
+            rig.put(RUNS, &run).await;
+            let mut other = changed(&run, |r| {
+                r["id"] = json!(STRAY);
+                r["status"] = json!("stopped");
+            });
+            if existing {
+                rig.put(RUNS, &other).await;
+            }
+            let (clear, reads) = tracked(sole(&rig.bus, RUNS, &run)).await;
+            assert!(clear.unwrap());
+            other["ready_rebuild"] = json!(true);
+            rig.put(RUNS, &other).await;
+            assert!(!reads.current(&rig.bus).await);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_interrupted_direct_proof_finishes_and_checks_its_inputs() {
+        use kit::Clock;
+        for replaced in [false, true] {
+            let rig = Rig::new();
+            let build = build(FIRST, "iterate");
+            let run = direct(LATER, LATER);
+            rig.put(BUILDS, &build).await;
+            rig.put(RUNS, &run).await;
+            let value =
+                json!({"seat":desk()["seat"],"asks":[{"id":"ask-a","kind":"test","ref":LATER}]});
+            let key = seat::document("desk");
+            let at = rig.bus.hub.doc_create(&key, value.clone()).await.unwrap();
+            let notes = [of(&run)];
+            let mut proof = bound::Judgment::new(&rig.bus, "desk", at, &value, notes.iter());
+            let gate = rig.memory.gate(&format!("get:{BUILDS}{FIRST}"));
+            let until = rig.clock.now() + tuning::beat();
+            {
+                let pass = proof.finish(&rig.bus, Some(until));
+                tokio::pin!(pass);
+                tokio::select! { ()=gate.reached()=>{}, _=&mut pass=>panic!("missed build read") }
+                rig.clock.set(until);
+                assert!(pass.await.is_none());
+            }
+            if replaced {
+                rig.put(RUNS, &changed(&run, |r| r["status"] = json!("stopped")))
+                    .await;
+            }
+            gate.open();
+            // The build read was already in flight. A restarted proof would
+            // read it again before it could return to the origin.
+            let repeated = rig.memory.gate(&format!("get:{BUILDS}{FIRST}"));
+            let origin = rig.memory.gate(&format!("get:{RUNS}{LATER}"));
+            let pass = proof.finish(&rig.bus, Some(until + tuning::beat()));
+            tokio::pin!(pass);
+            tokio::select! { ()=origin.reached()=>{}, ()=repeated.reached()=>panic!("proof restarted"), _=&mut pass=>panic!("missed origin") }
+            origin.open();
+            repeated.open();
+            let (ended, _) = pass.await.unwrap();
+            assert_eq!(ended.is_empty(), replaced);
+        }
     }
 
     /// A gate build is of its pull request, and the test of it is of the seat's task.

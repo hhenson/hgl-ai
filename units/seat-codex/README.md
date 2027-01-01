@@ -23,6 +23,12 @@ the last good value stays in force, kept in `.hgl-settings.json` in the logins r
 `health` warns. A command that updates that file reads the host file again under a lock, so an
 older value never replaces a newer one.
 
+Each invocation reads the host file for its effective settings. The bridge reads
+`doc.rules.v2` for its own decisions, but its adaptor calls supply no rules
+record. The `seat_codex` and `usage` entries in that document therefore have no
+effect on seat-codex. The login directories, program identity and account
+credentials are controlled by the local account and host configuration.
+
 Device sign-in uses a fresh private `CODEX_HOME` under the selected account.
 Only a successful challenge with a new valid file replaces the account's
 `auth.json`, under a per-login lock (`.auth.lock`), and updates every existing

@@ -1,0 +1,21 @@
+{
+  "env": {
+    "id": "check-proposed-group-proof-unknown",
+    "kind": "req.lander.check-rules",
+    "v": 1,
+    "time": "20261231T202000Z",
+    "sender": "rules",
+    "until": "20261231T202100Z",
+    "reply": "_INBOX.rules.check-proposed-group-proof-unknown"
+  },
+  "body": {
+    "current": {},
+    "proposed": {
+      "lander": {
+        "group_proof": {
+          "demo": "typo"
+        }
+      }
+    }
+  }
+}

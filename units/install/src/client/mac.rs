@@ -10,6 +10,7 @@ use rustix::{
     fs::{Dir, statat},
     io::Errno,
 };
+use std::cell::Cell;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Role {
@@ -878,14 +879,165 @@ pub(super) fn handed_over(host: &Host, app: &str) -> Result<bool> {
     }
 }
 
+/// How many seconds the two looks of [`only_tried`] are apart. launchd waits 10 s from one start
+/// of a job to the next, so a start between them is likely. Nothing rests on there being one.
+const BETWEEN_LOOKS: u32 = 11;
+
+/// Doctor's word, and that of `install stopped`, for a job of [`only_tried`].
+const TRIED: &str = "stopped; launchd still tries";
+
+/// What installs the start scripts, and so has their text.
+const BOOTSTRAP: &str = include_str!("../../../../packaging/v3-macos/bootstrap.sh");
+
+/// The start script after its settings (`launcher` of the bootstrap), up to the start of the
+/// program.
+fn start_text() -> Option<&'static str> {
+    let (_, body) = BOOTSTRAP.split_once(r#""service_path=$path" '"#)?;
+    let start = r#"exec "$home/$exe" ;;"#;
+    body.get(..body.find(start)? + start.len())
+}
+
+/// Whether this is the bootstrap's start script of `app` in this home. It ends without the
+/// request `queue-<app>/ready`, before it starts the program. This alone makes [`only_tried`]
+/// safe: launchd goes on with its starts while the program is exchanged.
+fn refuses(script: &str, home: &Path, app: &str) -> bool {
+    let uid = unsafe { libc::geteuid() };
+    let settings = format!(
+        "#!/bin/sh -p\nset -efu\numask 077\nexport PATH={SYSTEM_PATH} LC_ALL=C\nuid={uid}\nhome={}\njob={app}\nservice_path=",
+        home.display()
+    );
+    let Some(start) = start_text() else {
+        return false;
+    };
+    let rest = script.strip_prefix(&settings);
+    rest.and_then(|rest| rest.split_once('\n'))
+        .is_some_and(|(path, body)| {
+            let plain = |b: u8| b.is_ascii_alphanumeric() || b"_./@+:-".contains(&b);
+            path.bytes().all(plain) && body.starts_with(start)
+        })
+}
+
+/// Whether root alone can change the start script: `protected_file` and `protected_dir` of the
+/// bootstrap, which also refuse an access list, and each directory above it.
+fn protected(sys: &dyn System, script: &Path) -> bool {
+    let paths: Option<Vec<_>> = script
+        .ancestors()
+        .filter(|path| path.parent().is_some())
+        .map(Path::to_str)
+        .collect();
+    let Some(paths) = paths else {
+        return false;
+    };
+    let ask = |program: &str, options: &[&str]| {
+        let cmd = Cmd::new(program)
+            .args(options.iter().chain(&paths).copied())
+            .bounded_output(1 << 16);
+        let out = sys.run(&cmd).ok().filter(|o| o.ok() && !o.stdout_invalid)?;
+        let lines: Vec<_> = out.stdout.lines().map(str::to_owned).collect();
+        // An access list has lines of its own.
+        (lines.len() == paths.len()).then_some(lines)
+    };
+    let Some(modes) = ask("/usr/bin/stat", &["-f", "%u %Lp %l %HT"]) else {
+        return false;
+    };
+    let dir = |line: &String| {
+        let words: Vec<_> = line.split_whitespace().collect();
+        matches!(words[..], ["0", mode, _, "Directory"]
+            if u32::from_str_radix(mode, 8).is_ok_and(|mode| mode & 0o022 == 0))
+    };
+    modes[0] == "0 755 1 Regular File"
+        && modes[1..].iter().all(dir)
+        && ask("/bin/ls", &["-lde"]).is_some()
+}
+
+/// Whether this login has no process of `app`: of its program, or of the launcher that a stage
+/// wrote, which a shell runs. A failed look is no sign of that.
+fn no_process(sys: &dyn System, host: &Host, app: &str) -> bool {
+    let program = host.base.join("services/bin").join(app);
+    let launcher = host.home.join("bin").join(app);
+    let uid = unsafe { libc::geteuid() }.to_string();
+    let runs = |line: &str| {
+        let mut words = line.split_whitespace();
+        if words.next() != Some(&uid) {
+            return false;
+        }
+        let first = words.next().map(Path::new);
+        let shell = first.is_some_and(|first| first.ends_with("sh"));
+        let script = words.find(|word| !word.starts_with('-')).map(Path::new);
+        first == Some(&program) || first == Some(&launcher) || shell && script == Some(&launcher)
+    };
+    let cmd = Cmd::new("/bin/ps")
+        .args(["-axww", "-o", "uid=,command="])
+        .bounded_output(16 << 20);
+    // The list has this `ps` at least. An empty one says nothing.
+    sys.run(&cmd).is_ok_and(|out| {
+        out.ok()
+            && !out.stdout_invalid
+            && !out.stdout.trim().is_empty()
+            && !out.stdout.lines().any(runs)
+    })
+}
+
+/// What changes in the queue of `app` with each request that comes or goes, also with one that
+/// does both between two looks.
+fn queue_stamp(host: &Host, app: &str) -> Result<[i64; 5]> {
+    let m = private(&host.managed.dir(&host.base)?, &format!("queue-{app}"))?.metadata()?;
+    let inode = i64::try_from(m.ino())?;
+    Ok([inode, m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()])
+}
+
+/// Whether launchd only tries to start `app`, which nobody asked for (hgl-ai#7837), and what it
+/// says of the job at the end: `Active` while it still tries. It can miss that the queue is
+/// empty, and then starts the job every 10 s for as long as the Mac is up. Each start ends at
+/// once. This takes [`BETWEEN_LOOKS`] seconds.
+///
+/// A process of `app` needs a request. None was there at the first look, and none came since, or
+/// the queue had changed. So none can have started in between, seen or not.
+fn only_tried(sys: &dyn System, host: &Host, user: &str, app: &str) -> Option<Job> {
+    let parent = host.home.parent()?;
+    let script = parent.join(format!("launch-{app}"));
+    if !refuses(&fs::read_to_string(&script).ok()?, &host.home, app) || !protected(sys, &script) {
+        return None;
+    }
+    let idle = || {
+        let tries = Cell::new(false);
+        let job = asked(sys, app, |text| {
+            let pid = field(text, "pid").is_some_and(|pid| pid != "0");
+            tries.set(field(text, "state") == Some("spawn scheduled") && !pid);
+            printed(text, &script, user)
+        });
+        let idle = (job == Job::Dormant || job == Job::Active && tries.get())
+            && no_process(sys, host, app)
+            && waits(host, app).is_ok_and(|asked| !asked);
+        idle.then_some(job)
+    };
+    let second = Cmd::new("/bin/sleep")
+        .arg("1")
+        .time_limit(Some(Duration::from_secs(60)));
+    let before = queue_stamp(host, app).ok()?;
+    idle()?;
+    for _ in 0..BETWEEN_LOOKS {
+        if !sys.run(&second).is_ok_and(|out| out.ok()) || !no_process(sys, host, app) {
+            return None;
+        }
+    }
+    let job = idle()?;
+    (queue_stamp(host, app).ok()? == before).then_some(job)
+}
+
 /// Whether `app` runs on this Mac. A job that runs on after its request was
-/// removed is not stopped, nor is one whose request is still there.
+/// removed is not stopped, nor is one whose request is still there. One that launchd only
+/// tries to start is stopped. It is `Active` here if launchd still does so at the end.
 fn local(sys: &dyn System, host: &Host, user: &str, app: &str) -> (Job, Option<bool>, Local) {
     let job = job(sys, host, user, app);
     let asked = waits(host, app).ok();
     let state = match (job, asked) {
         (Job::Active, Some(true)) => Local::Running,
         (Job::Dormant | Job::Unregistered, Some(false)) => Local::Stopped,
+        (Job::Active, Some(false)) => match only_tried(sys, host, user, app) {
+            Some(last) => return (last, asked, Local::Stopped),
+            None => Local::Unsure,
+        },
         _ => Local::Unsure,
     };
     (job, asked, state)
@@ -896,6 +1048,38 @@ pub(super) fn stopped(sys: &dyn System, host: &Host, app: &str) -> bool {
         return single_user::stopped(sys, host, app);
     }
     identity("id", "-un").is_ok_and(|user| local(sys, host, &user, app).2 == Local::Stopped)
+}
+
+/// `install stopped APP`: the rule by which a stage exchanges a program, for the scripts that
+/// wait for a stop.
+pub(crate) fn say_stopped(sys: &dyn System, host: &Host, user: &str, app: &str) -> Result<()> {
+    let apps: &[&str] = match host.role {
+        Role::Seat => &["bridge", crate::hub::DEPLOY, SCHEDULER],
+        Role::Build => &WORKERS,
+        Role::Hub | Role::Single => &[],
+    };
+    ensure!(
+        apps.contains(&app),
+        "{app} has no launchd job of the Mac bootstrap in this home"
+    );
+    ensure!(
+        !handed_over(host, app)?,
+        "{app} runs from its protected directory, and deploy rolls its program"
+    );
+    let (job, _, state) = local(sys, host, user, app);
+    ensure!(state == Local::Stopped, "{app} is not seen stopped");
+    let word = if job == Job::Active { TRIED } else { "stopped" };
+    report!("{app} {word}");
+    Ok(())
+}
+
+/// Doctor's row of a job that launchd only tries to start.
+fn tried(name: String) -> Check {
+    Check::warn(
+        name,
+        TRIED,
+        "nothing has to be done: each start ends at once without a request in its queue, and its program can be replaced",
+    )
 }
 
 /// Doctor's rows of the bootstrap's services. The hub's own checks need the operator's
@@ -926,6 +1110,7 @@ pub(crate) fn rows(sys: &dyn System, host: &Host, s: &Settings) -> Vec<Check> {
         let (job, asked, state) = local(sys, host, &s.user, app);
         let staged = s.program.contains_key(app);
         out.push(match (state, staged) {
+            (Local::Stopped, _) if job == Job::Active => tried(name),
             (Local::Stopped, _) if job == Job::Unregistered => Check::fail(
                 name,
                 "inactive, its launchd job is not registered",
@@ -972,12 +1157,17 @@ pub(crate) fn rows(sys: &dyn System, host: &Host, s: &Settings) -> Vec<Check> {
 }
 
 /// Doctor's rows of what root's step moved to its own directory from a seat home
-/// (`install mac-pairs`).
+/// (`install mac-pairs`). Before that there is a row only for a job that launchd keeps trying
+/// to start.
 pub(crate) fn seat_rows(sys: &dyn System, host: &Host, s: &Settings) -> Vec<Check> {
     ["bridge", crate::hub::DEPLOY]
         .into_iter()
         .filter_map(|app| match handed_over(host, app) {
-            Ok(false) => None,
+            Ok(false) => {
+                let (job, _, state) = local(sys, host, &s.user, app);
+                (job == Job::Active && state == Local::Stopped)
+                    .then(|| tried(format!("{app} service")))
+            }
             there => Some(rolled(sys, host, &s.user, app, there).0),
         })
         .collect()
@@ -1374,6 +1564,292 @@ mod tests {
         Ok(())
     }
 
+    /// A Mac whose launchd answers with the next of `says` at each look, and with the last one
+    /// from then on. It counts the seconds that it was told to wait.
+    struct Tries<'a> {
+        says: Vec<Output>,
+        looks: Cell<usize>,
+        waited: Cell<u32>,
+        /// What `ps` prints once that many seconds have gone.
+        ps: &'a dyn Fn(u32) -> Output,
+        /// What `stat` prints of the start script and the directories above it. Those that it
+        /// leaves out are root's.
+        script: &'a str,
+        /// The lines of an access list on one of them.
+        acl: &'a str,
+    }
+    impl System for Tries<'_> {
+        fn run(&self, cmd: &Cmd) -> std::io::Result<Output> {
+            match cmd.program.as_str() {
+                "/bin/launchctl" => {
+                    let look = self.looks.replace(self.looks.get() + 1);
+                    Ok(self.says[look.min(self.says.len() - 1)].clone())
+                }
+                "/bin/sleep" => {
+                    assert_eq!(cmd.args, ["1"]);
+                    self.waited.set(self.waited.get() + 1);
+                    Ok(Output::success(""))
+                }
+                "/bin/ps" => Ok((self.ps)(self.waited.get())),
+                "/usr/bin/stat" => {
+                    assert_eq!(cmd.args[..2], ["-f", "%u %Lp %l %HT"]);
+                    let paths = above(&cmd.args[2..]);
+                    let left = paths.saturating_sub(self.script.lines().count());
+                    let rest = "0 755 9 Directory\n".repeat(left);
+                    Ok(Output::success(format!("{}{rest}", self.script)))
+                }
+                "/bin/ls" => {
+                    assert_eq!(cmd.args[0], "-lde");
+                    let lines = "drwxr-xr-x  9 root  wheel\n".repeat(above(&cmd.args[1..]));
+                    Ok(Output::success(format!("{lines}{}", self.acl)))
+                }
+                other => panic!("{other}"),
+            }
+        }
+    }
+
+    /// How many paths these are: the start script and each directory above it but `/`.
+    fn above(paths: &[String]) -> usize {
+        let all = Path::new(&paths[0]).ancestors();
+        assert!(all.eq(paths.iter().map(Path::new).chain([Path::new("/")])));
+        paths.len()
+    }
+
+    /// What `stat` prints of a start script that root alone can change.
+    const ROOTS: &str = "0 755 1 Regular File\n";
+
+    /// The start script that the bootstrap of this tree installs for `app` of this home.
+    fn start_script(home: &Path, app: &str) -> String {
+        let (_, rest) = BOOTSTRAP.split_once("\"service_path=$path\" '").unwrap();
+        let (body, _) = rest.split_once("'\n}\n").unwrap();
+        let uid = unsafe { libc::geteuid() };
+        format!(
+            "#!/bin/sh -p\nset -efu\numask 077\nexport PATH={SYSTEM_PATH} LC_ALL=C\nuid={uid}\nhome={}\njob={app}\nservice_path=/opt/git/bin:{SYSTEM_PATH}\n{body}\n",
+            home.display()
+        )
+    }
+
+    #[test]
+    fn a_start_script_that_refuses_without_a_request_makes_an_exchange_safe() {
+        let home = Path::new("/srv/role");
+        let script = start_script(home, "bridge");
+        assert!(refuses(&script, home, "bridge"));
+        // That of another job or home looks for another request.
+        assert!(!refuses(&script, home, "deploy"));
+        assert!(!refuses(&script, Path::new("/srv/other"), "bridge"));
+        // The bootstrap's own text is what is compared, so it has to have the refusal.
+        let guard = r#"[ -f "$marker" ] || exit 1"#;
+        let start = start_text().unwrap();
+        assert!(start.contains(&format!("\n    run:*)\n        {guard}\n")));
+        assert!(start.contains("\nqueue=queue-$job\n"));
+        assert!(start.contains("\nmarker=$queue/ready\n"));
+        for (from, to) in [
+            (guard, ""),
+            (guard, r#"if false; then [ -f "$marker" ] || exit 1; fi"#),
+            ("marker=$queue/ready", "marker=$queue/other"),
+            ("queue=queue-$job", "queue=queue-other"),
+            ("umask 077", "umask 077; exec program"),
+            ("service_path=", "service_path=$(program)"),
+        ] {
+            let other = script.replacen(from, to, 1);
+            assert_ne!(other, script, "{from}");
+            assert!(!refuses(&other, home, "bridge"), "{to}");
+        }
+        assert!(!refuses("", home, "bridge"));
+    }
+
+    #[test]
+    fn a_job_that_launchd_only_tries_to_start_is_stopped() -> Result<()> {
+        for (dirs, app) in [
+            (SEAT_DIRS, "bridge"),
+            (BUILD_DIRS, "builder"),
+            (BUILD_DIRS, "tester"),
+        ] {
+            let home = Home::new(dirs)?;
+            let host = home.open()?;
+            let parent = home.path.parent().context("parent")?;
+            let script = parent.join(format!("launch-{app}"));
+            put(&script, &start_script(&home.path, app), 0o755)?;
+            let said = |state: &str| {
+                Output::success(format!(
+                    "x = {{\n\tstate = {state}\n\tprogram = {}\n\tusername = me\n}}\n",
+                    script.display()
+                ))
+            };
+            let tries = || said("spawn scheduled");
+            let program = home.path.join("services/bin").join(app);
+            let uid = unsafe { libc::geteuid() };
+            let line = |uid: u32| format!("0 /sbin/launchd\n{uid} {} serve\n", program.display());
+            let others = |_: u32| Output::success(line(uid + 1));
+            let acl = Cell::new("");
+            let seen = |says: Vec<Output>, ps: &dyn Fn(u32) -> Output, script: &str| {
+                let (looks, waited) = (Cell::new(0), Cell::new(0));
+                let mac = Tries {
+                    says,
+                    looks,
+                    waited,
+                    ps,
+                    script,
+                    acl: acl.get(),
+                };
+                let (job, _, state) = local(&mac, &host, "me", app);
+                (job, state, mac.waited.get())
+            };
+            let look = |says: Vec<Output>, ps: &dyn Fn(u32) -> Output| {
+                let (_, state, waited) = seen(says, ps, ROOTS);
+                (state, waited)
+            };
+
+            assert_eq!(look(vec![tries()], &others), (Local::Stopped, 11), "{app}");
+            // launchd can let go of it in that time.
+            let let_go = vec![tries(), tries(), said("not running")];
+            let last = seen(let_go, &others, ROOTS);
+            assert_eq!(last, (Job::Dormant, Local::Stopped, 11));
+            assert_eq!(seen(vec![tries()], &others, ROOTS).0, Job::Active);
+
+            // The launcher that a stage wrote is the service too. Who only names a file is not.
+            let launcher = home.path.join("bin").join(app).display().to_string();
+            for (command, state) in [
+                (format!("/bin/sh {launcher}"), Local::Unsure),
+                (format!("/bin/sh -p {launcher} serve"), Local::Unsure),
+                (launcher.clone(), Local::Unsure),
+                (format!("vi {launcher}"), Local::Stopped),
+                (format!("vi {}", program.display()), Local::Stopped),
+                (format!("/bin/sh -c x {launcher}"), Local::Stopped),
+                (format!("{}-other", program.display()), Local::Stopped),
+            ] {
+                let ps = |_| Output::success(format!("{uid} {command}\n"));
+                assert_eq!(look(vec![tries()], &ps).0, state, "{command}");
+            }
+
+            // A process at the first look, between the two, or at the second.
+            for from in [0, 5, 11] {
+                let ps = |waited: u32| match waited >= from {
+                    true => Output::success(line(uid)),
+                    false => others(waited),
+                };
+                assert_eq!(look(vec![tries()], &ps), (Local::Unsure, from), "{from}");
+            }
+            // One that came and went.
+            let ps = |waited: u32| match waited {
+                5 => Output::success(line(uid)),
+                _ => others(waited),
+            };
+            assert_eq!(look(vec![tries()], &ps).0, Local::Unsure);
+            let mut garbled = others(0);
+            garbled.stdout_invalid = true;
+            for none in [Output::failure(1, ""), Output::success(""), garbled] {
+                assert_eq!(look(vec![tries()], &|_| none.clone()).0, Local::Unsure);
+            }
+            for last in [
+                said("running\n\tpid = 41"),
+                said("spawn scheduled\n\tpid = 41"),
+                Output::failure(1, ""),
+            ] {
+                let says = vec![tries(), tries(), last];
+                assert_eq!(look(says, &others), (Local::Unsure, 11));
+            }
+            let runs = said("running\n\tpid = 41");
+            assert_eq!(look(vec![runs], &others), (Local::Unsure, 0));
+
+            // A start that is asked for is none of this, also one that comes in between.
+            let ready = home.path.join(format!("queue-{app}/ready"));
+            let asks = |waited: u32| {
+                if waited == 5 {
+                    put(&ready, "", 0o600).unwrap();
+                }
+                others(waited)
+            };
+            assert_eq!(look(vec![tries()], &asks), (Local::Unsure, 11));
+            assert_eq!(look(vec![tries()], &others), (Local::Running, 0));
+            fs::remove_file(&ready)?;
+
+            // Nor is one that comes and goes between two looks, with a process that no look sees.
+            let queue = File::open(ready.parent().context("queue")?)?;
+            queue.set_modified(std::time::SystemTime::UNIX_EPOCH)?;
+            let brief = |waited: u32| {
+                if waited == 5 {
+                    put(&ready, "", 0o600).unwrap();
+                    fs::remove_file(&ready).unwrap();
+                }
+                others(waited)
+            };
+            assert_eq!(look(vec![tries()], &brief), (Local::Unsure, 11));
+
+            // Without the script's refusal launchd's next start could run the program.
+            for stat in [
+                "",
+                "501 755 1 Regular File\n",
+                "0 775 1 Regular File\n",
+                "0 755 2 Regular File\n",
+                "0 755 1 Symbolic Link\n",
+                "0 755 1 Regular File\n0 775 9 Directory\n",
+                "0 755 1 Regular File\n501 755 9 Directory\n",
+                // Further up.
+                "0 755 1 Regular File\n0 755 9 Directory\n0 757 9 Directory\n",
+                "0 755 1 Regular File\n0 755 9 Directory\n0 755 1 Symbolic Link\n",
+            ] {
+                let out = seen(vec![tries()], &others, stat);
+                assert_eq!(out, (Job::Active, Local::Unsure, 0), "{stat}");
+            }
+            // An access list can let the service's user write what the mode does not.
+            acl.set(" 0: user:me allow write\n");
+            assert_eq!(look(vec![tries()], &others), (Local::Unsure, 0));
+            acl.set("");
+            put(&script, "#!/bin/sh\nexec program\n", 0o755)?;
+            assert_eq!(look(vec![tries()], &others), (Local::Unsure, 0));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn doctor_and_the_command_name_a_job_that_launchd_only_tries_to_start() -> Result<()> {
+        for (dirs, app) in [(SEAT_DIRS, "bridge"), (BUILD_DIRS, "tester")] {
+            let home = Home::new(dirs)?;
+            let host = home.open()?;
+            let parent = home.path.parent().context("parent")?.display();
+            for app in ["bridge", "deploy", "builder", "tester"] {
+                let script = home.path.with_file_name(format!("launch-{app}"));
+                put(&script, &start_script(&home.path, app), 0o755)?;
+            }
+            let said = |state: &str| {
+                Output::success(format!(
+                    "x = {{\n\tstate = {state}\n\tprogram = {parent}/launch-{app}\n\tusername = me\n}}\n"
+                ))
+            };
+            let mac = |state: &str| Tries {
+                says: vec![said(state)],
+                looks: Cell::new(0),
+                waited: Cell::new(0),
+                ps: &|_| Output::success("0 /sbin/launchd\n"),
+                script: ROOTS,
+                acl: "",
+            };
+            // The other job of the home has another program in this answer, so it is unsure.
+            let s = Settings::bootstrap("one", "me", "nats://127.0.0.1:0");
+            let mut out = rows(&mac("spawn scheduled"), &host, &s);
+            if host.role == Role::Seat {
+                out.extend(seat_rows(&mac("spawn scheduled"), &host, &s));
+            }
+            let name = format!("{app} service");
+            let row = out.iter().find(|row| row.name == name).context("row")?;
+            assert_eq!(row.detail, "stopped; launchd still tries");
+            assert_eq!(row.level, Level::Warn);
+
+            let say = |state: &str, app: &str| say_stopped(&mac(state), &host, "me", app);
+            say("spawn scheduled", app)?;
+            say("not running", app)?;
+            let e = say("running\n\tpid = 41", app).unwrap_err().to_string();
+            assert!(e.contains("not seen stopped"), "{e}");
+            assert!(say("not running", "lander").is_err());
+            // Once it is a pair, its old job says nothing of it.
+            fs::create_dir_all(units(&home.path)?.join(app))?;
+            let e = say("not running", app).unwrap_err().to_string();
+            assert!(e.contains("protected directory"), "{e}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn doctor_reads_the_slots_of_what_deploy_rolls_here() -> Result<()> {
         let home = Home::new(BUILD_DIRS)?;
@@ -1498,7 +1974,9 @@ mod tests {
         let host = home.open()?;
         let units = units(&home.path)?;
         let s = Settings::bootstrap("one", "_v3s", "nats://127.0.0.1:0");
-        let none = Mac(BTreeMap::new(), PathBuf::new());
+        let gone = || Output::failure(113, "");
+        let jobs = [("bridge", gone()), ("deploy", gone())];
+        let none = Mac(jobs.into(), PathBuf::new());
         assert!(seat_rows(&none, &host, &s).is_empty());
         for app in ["bridge", "deploy"] {
             fs::create_dir_all(units.join(app))?;

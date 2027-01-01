@@ -106,7 +106,7 @@ fn wanted(msg: &Message) -> Result<Option<Wanted>, Handled> {
 
 /// What is not settled, by document. A start finds it in the documents again.
 pub(super) struct Tiers {
-    figures: Source<Figures>,
+    pub(in crate::adaptor) figures: Source<Figures>,
     due: Due,
     missed: Missed,
 }

@@ -108,16 +108,16 @@ impl TimerStore {
     /// Try once to acquire `doc.scheduler.lease`. Fails with `StoreError::Lease(LeaseError::Held)`
     /// when another scheduler currently holds it.
     pub async fn try_acquire(hub: Arc<dyn Hub>, holder: &str) -> Result<Self> {
-        Self::acquire(hub, holder, &mut None).await
+        Self::acquire(hub, holder, Duration::seconds(LEASE_TTL), &mut None).await
     }
 
     /// Only a record saved by this generator can authorize a takeover.
     pub(crate) async fn acquire(
         hub: Arc<dyn Hub>,
         holder: &str,
+        ttl: Duration,
         stopped: &mut Option<StoppedLease>,
     ) -> Result<Self> {
-        let ttl = Duration::seconds(LEASE_TTL);
         let lease = match stopped.as_mut() {
             Some(stopped) => {
                 if let Some(attempt) = &stopped.attempt
@@ -817,7 +817,8 @@ mod tests {
         memory.cut(LEASE_DOC, 1);
         let mut stopped = None;
 
-        let error = TimerStore::acquire(hub.clone(), "first", &mut stopped)
+        let ttl = Duration::seconds(LEASE_TTL);
+        let error = TimerStore::acquire(hub.clone(), "first", ttl, &mut stopped)
             .await
             .unwrap_err();
         assert!(matches!(
@@ -826,7 +827,7 @@ mod tests {
                 if reason == "cut at stream:KV_doc_scheduler"
         ));
 
-        let recovered = TimerStore::acquire(hub, "first", &mut stopped)
+        let recovered = TimerStore::acquire(hub, "first", ttl, &mut stopped)
             .await
             .unwrap();
         assert!(stopped.is_none());
@@ -854,7 +855,9 @@ mod tests {
         );
 
         let mut stopped = Some(StoppedLease::new(store.lease_record()));
-        let recovered = TimerStore::acquire(hub, "old", &mut stopped).await.unwrap();
+        let recovered = TimerStore::acquire(hub, "old", Duration::seconds(LEASE_TTL), &mut stopped)
+            .await
+            .unwrap();
         assert!(stopped.is_none());
         assert!(recovered.generation() > store.generation());
         assert_eq!(recovered.states(), vec![state]);

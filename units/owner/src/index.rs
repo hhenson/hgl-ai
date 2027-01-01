@@ -290,7 +290,8 @@ impl Index {
             tracing::warn!(%why, "the lines of the day are not followed");
             self.held().lost = Some(why);
             let clock = hub.clock();
-            clock.until(clock.now() + live.refresh().days_again()).await;
+            let wait = live.effective(hub).await.days_again();
+            clock.until(clock.now() + wait).await;
         }
     }
 
@@ -322,7 +323,7 @@ impl Index {
                     false => Check::warn(
                         "search",
                         said,
-                        "report a search that stays slow, or raise find_slow_ms in [owner.tuning]",
+                        "report a search that stays slow, or raise owner.find_slow_ms in the rules",
                     ),
                 }
             }

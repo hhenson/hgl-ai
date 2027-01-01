@@ -90,6 +90,14 @@ impl Drop for States {
 }
 
 impl States {
+    /// Only a successfully recorded empty change set lets a retry skip
+    /// this prerequisite. A missing or unreadable workspace proves nothing.
+    pub fn unchanged(&self, step: &str) -> bool {
+        let finished = self.finished.lock().unwrap();
+        matches!(finished.get(step).map(Arc::as_ref), Some(Ok(c))
+            if c.written.is_empty() && c.removed.is_empty())
+    }
+
     pub fn attempt(&self, ws: &Workspace, step: &StepSpec, cancel: &Cancel) -> Result<Workspace> {
         let scratch = Path::new(step.scratch.as_ref().ok_or(ErrorKind::InvalidInput)?);
         let root = scratch.with_extension("run");
@@ -708,6 +716,53 @@ mod tests {
 
     fn read(ws: &Workspace, name: &str) -> Option<String> {
         fs::read_to_string(Path::new(&ws.src).join(name)).ok()
+    }
+
+    #[test]
+    fn retry_recreates_a_written_input_through_a_read_only_prerequisite() {
+        use crate::{Recipe, build::Platform, driver, plan::resume::Resume};
+        let recipe = Recipe::parse(
+            "repo='fixture'\n[[step]]\nname='generate'\nrun='generate'\n\
+             [[step]]\nname='check'\nrun='check'\nneeds=['generate']\n\
+             [[step]]\nname='consume'\nrun='consume'\nneeds=['check']",
+        )
+        .unwrap();
+        let generate = |run: &Run| {
+            let ws = run.attempt(0, "generate", &[]);
+            fs::write(Path::new(&ws.src).join("data/one"), "generated").unwrap();
+            run.states.settle("generate", true);
+        };
+        let first = Run::new();
+        assert!(!first.states.unchanged("generate"));
+        generate(&first);
+        let check = first.attempt(1, "check", &["generate"]);
+        assert_eq!(read(&check, "data/one").as_deref(), Some("generated"));
+        first.states.settle("check", true);
+        assert!(!first.states.unchanged("generate"));
+        assert!(first.states.unchanged("check"));
+        let prior = Resume::from_run(&serde_json::json!({"id":"first","steps":[
+            {"name":"generate","status":"pass","unchanged":first.states.unchanged("generate")},
+            {"name":"check","status":"pass","unchanged":first.states.unchanged("check")},
+            {"name":"consume","status":"not-run"}
+        ]}))
+        .unwrap();
+        drop(first);
+        let opts = driver::Options {
+            resume: Some(prior),
+            ..Default::default()
+        };
+        let plan = driver::plan(&recipe, Platform::Linux, &opts).unwrap();
+        let retry = Run::new();
+        assert!(!plan.rows[1].1.carried);
+        if !plan.rows[0].1.carried {
+            generate(&retry);
+        }
+        let recheck = retry.attempt(1, "check", &["generate"]);
+        assert_eq!(read(&recheck, "data/one").as_deref(), Some("generated"));
+        retry.states.settle("check", true);
+        assert!(retry.states.unchanged("check"));
+        let consumer = retry.attempt(2, "consume", &["generate", "check"]);
+        assert_eq!(read(&consumer, "data/one").as_deref(), Some("generated"));
     }
 
     #[test]
