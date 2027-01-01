@@ -1948,17 +1948,10 @@ impl Trees {
         let place = Place::parse(self, key)?;
         let user = User::read(&request["user"])?;
         let _held = self.inspect_lock(&place.root)?;
-        // A reader's tree that another turn of the seat has, or whose claim cannot be read,
-        // answers too: the caller learns who is there.
-        let place = match place.reader(&user) {
-            Some(own)
-                if !matches!(own.owner(), Ok(None))
-                    && !matches!(place.owner(), Ok(Some(owner)) if owner == user) =>
-            {
-                own
-            }
-            _ => place,
-        };
+        // A turn that has neither tree learns who is there, as `make` tells it.
+        let own = place.reader(&user);
+        let claimed = own.as_ref().and_then(|own| place.claim_for(own, &user));
+        let place = claimed.unwrap_or(&place);
         let freed = place.check_user(Some(&user))?;
         if freed {
             place.remember_head(self);
@@ -2361,6 +2354,32 @@ mod tests {
         assert_eq!(locked["code"], "in-use");
         assert!(locked.get("holder").is_none(), "{locked}");
         drop(lock_file);
+    }
+
+    /// The reviewers of two tasks read in one place: each new turn learns of its own seat.
+    #[test]
+    fn free_names_the_turn_of_the_callers_own_seat() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let host = host_file(&root);
+        let place = root.join("work/.tasks/demo#12");
+        let turn = |issue: u64, at: &str| {
+            json!({"kind": "turn", "turn": format!("20261219T{at}Z-review"),
+                "seat": {"kind": "worker", "role": "review", "repo": "demo", "issue": issue}})
+        };
+        let trees = [(12, "demo#12"), (13, "demo#12-read-review")];
+        for (issue, name) in trees {
+            let dir = place.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            let user = turn(issue, "090000").to_string();
+            std::fs::write(dir.join("user.json"), user).unwrap();
+        }
+        for (issue, _) in trees {
+            let ask = json!({"key": "host-a=demo=12", "user": turn(issue, "100000")});
+            let refused = run_err(&host, &["tree", "free"], Some(ask));
+            assert_eq!(refused["code"], "in-use", "{refused}");
+            assert_eq!(refused["holder"], turn(issue, "090000"));
+        }
     }
 
     fn run_list(host: &Path, now: chrono::DateTime<chrono::Utc>, args: &[&str]) -> Value {

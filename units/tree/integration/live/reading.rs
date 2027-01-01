@@ -191,13 +191,19 @@ fn a_reader_asks_again_while_another_tasks_reviewer_has_the_second_tree() {
         assert_eq!((&dir(&again), &again["reused"]), (held, &json!(true)));
     }
 
-    // Another turn of the first seat is refused, and learns which turn of its seat reads.
-    let mut second = review("review", &f.head);
-    second["user"]["turn"] = "20261219T104500Z-review".into();
-    let (code, said) = f.call(&["make"], second);
-    assert_eq!((code, &said["code"]), (1, &json!("in-use")));
-    let text = said["error"].as_str().unwrap().replace('\\', "");
-    assert!(text.starts_with(&turn("review").to_string()), "{text}");
+    // Another turn of either seat is refused, and both commands name the turn of its seat.
+    for holder in [turn("review"), ask["user"].clone()] {
+        let mut second = review("review", &f.head);
+        second["user"] = holder.clone();
+        second["user"]["turn"] = "20261219T104500Z-review".into();
+        let (code, said) = f.call(&["make"], second.clone());
+        assert_eq!((code, &said["code"]), (1, &json!("in-use")));
+        let text = said["error"].as_str().unwrap().replace('\\', "");
+        assert!(text.starts_with(&holder.to_string()), "{text}");
+        let (code, said) = f.call(&["free"], json!({"key":KEY,"user":second["user"]}));
+        assert_eq!((code, &said["code"]), (1, &json!("in-use")));
+        assert_eq!(said["holder"], holder);
+    }
     assert_eq!(f.free(KEY, turn("review")), true);
     assert_eq!(f.free(KEY, ask["user"].clone()), true);
     assert!(!first.join("user.json").exists() && !other.join("user.json").exists());
