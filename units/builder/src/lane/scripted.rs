@@ -95,6 +95,10 @@ pub(crate) struct Script {
     pub members: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Before a Rust seed would change the times of the sources.
     pub seeding: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// The commits that the clone does not have.
+    pub gone: Mutex<Vec<String>>,
+    /// The output directories whose builds share no download.
+    pub apart: Mutex<Vec<String>>,
     /// Each process that the lane asked for: a Git command, or `checks`.
     pub asked: Mutex<Vec<String>>,
 }
@@ -419,6 +423,15 @@ impl Script {
                 "HEAD",
                 "--",
             ] => &format!("{tip} {TREE}"),
+            ["cat-file", "-e", commit] => {
+                let gone = self.gone.lock().unwrap().iter().any(|c| c == commit);
+                return Ok(Out {
+                    ok: !gone,
+                    code: Some(gone.into()),
+                    ..Default::default()
+                });
+            }
+            ["rev-list", "--count", _] => "1",
             ["log", .., "--format=%H %ct", "-1", HEAD, "--", "kit"] => {
                 &format!("{MAIN} 1797413412")
             }
@@ -702,6 +715,10 @@ impl Executor for Script {
         .collect(ws, cwd, patterns, env, target, cancel)
     }
     fn cleanup(&self, _: &Workspace) -> Result<(), HostError> {
+        Ok(())
+    }
+    fn keep_apart(&self, ws: &Workspace) -> Result<(), HostError> {
+        self.apart.lock().unwrap().push(ws.build.clone());
         Ok(())
     }
     fn unsettled(&self) -> bool {

@@ -1105,6 +1105,12 @@ pub trait Executor: Send + Sync {
     fn unsettled(&self) -> bool {
         false
     }
+    /// From now until the cleanup of `ws`, its dependencies and sources are downloaded into
+    /// its own output directory: it reads none that another build's fetch has stored.
+    /// Nothing to do for an executor that shares none.
+    fn keep_apart(&self, _ws: &Workspace) -> Result<(), HostError> {
+        Ok(())
+    }
     /// Its `changed` returns when `unsettled` may have changed, where that is told.
     fn kept_changes(&self) -> Option<tokio::sync::watch::Receiver<()>> {
         None

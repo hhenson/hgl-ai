@@ -1,0 +1,426 @@
+//! Programs of landed main for the turns of authors (docs/programs.md): what main has now,
+//! and the build of one of its steps, which shares nothing that a change's build can write.
+use super::*;
+use crate::{
+    build::{StepStatus, StepSummary},
+    exec::resource,
+    recipe::Need,
+};
+use std::collections::BTreeSet;
+
+/// A row of `turn_programs` (`doc.rules.v2`), without what only the prompt needs.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct Row {
+    pub name: String,
+    pub unit: String,
+    pub step: String,
+    pub file: String,
+    #[serde(default)]
+    pub with: Vec<String>,
+    #[serde(default = "max_age")]
+    pub max_age_hours: u32,
+}
+
+fn max_age() -> u32 {
+    72
+}
+
+/// What a look at landed main found.
+#[derive(Clone, Debug, Default)]
+pub struct Seen {
+    pub tip: String,
+    /// Of the commits asked about those that are in main, each with how many commits of main
+    /// it does not have. So the newer of two has the smaller number.
+    pub landed: BTreeMap<String, u64>,
+    /// The `(unit, step)` asked about that main's recipe has for other platforms alone.
+    pub elsewhere: BTreeSet<(String, String)>,
+}
+
+/// One program to build.
+#[derive(Clone, Debug)]
+pub struct Ask {
+    pub id: String,
+    pub repo: String,
+    /// The tip of landed main.
+    pub main_sha: String,
+    pub row: Row,
+}
+
+/// A program that was built: its tar lies in `dir` until it is kept.
+pub struct Built {
+    dir: tempfile::TempDir,
+    pub tree: String,
+    pub recipe_rev: u64,
+    pub size: u64,
+    pub digest: String,
+}
+
+#[cfg(test)]
+impl Built {
+    /// The program `bytes` of the builder with `root`, as if it had been built.
+    pub(crate) fn of(root: &Path, bytes: &[u8]) -> Self {
+        let dir = Store::new(root).stage().unwrap();
+        fs::write(dir.path().join(TAR), bytes).unwrap();
+        Self {
+            tree: "b".repeat(40),
+            recipe_rev: 7,
+            size: bytes.len() as u64,
+            digest: resource::sha256(&dir.path().join(TAR)).unwrap(),
+            dir,
+        }
+    }
+}
+
+/// Both parts that need the lane.
+pub trait Maker: Send + Sync + 'static {
+    /// Fetch main of `repo`, and look at it.
+    fn look(&self, repo: &str, commits: &[String], rows: &[Row]) -> Result<Seen>;
+    /// Build it. Whatever happens, the checkout is given back.
+    fn build(&self, ask: &Ask, cancel: &Cancel) -> Result<Built>;
+}
+
+const TAR: &str = "tar";
+const STAGING: &str = ".new-";
+const LOG: &str = "failed-log";
+
+/// The tars of the programs, outside `artifacts/` and its pruning. Each program has a
+/// directory, and each tar its digest as its name.
+pub(crate) struct Store(PathBuf);
+
+impl Store {
+    pub(crate) fn new(root: &Path) -> Self {
+        Self(root.join("programs"))
+    }
+
+    /// `of` names the program, as the end of its document's name.
+    fn dir(&self, of: &str) -> Result<PathBuf> {
+        let safe = |c: u8| c.is_ascii_alphanumeric() || b"_-.".contains(&c);
+        ensure!(
+            of.bytes().all(safe) && !of.starts_with('.') && !of.is_empty(),
+            "invalid program key"
+        );
+        Ok(self.0.join(of))
+    }
+
+    pub(crate) fn path(&self, of: &str, digest: &str) -> Result<PathBuf> {
+        ensure!(
+            digest.len() == 64 && digest.bytes().all(|c| c.is_ascii_hexdigit()),
+            "invalid program digest"
+        );
+        Ok(self.dir(of)?.join(digest))
+    }
+
+    fn stage(&self) -> Result<tempfile::TempDir> {
+        fs::create_dir_all(&self.0)?;
+        Ok(tempfile::Builder::new()
+            .prefix(STAGING)
+            .tempdir_in(&self.0)?)
+    }
+
+    pub(crate) fn keep(&self, of: &str, built: &Built) -> Result<()> {
+        let to = self.path(of, &built.digest)?;
+        fs::create_dir_all(to.parent().context("no program directory")?)?;
+        let from = built.dir.path().join(TAR);
+        if from.exists() {
+            fs::File::open(&from)?.sync_all()?;
+            fs::rename(from, to)?;
+        }
+        Ok(())
+    }
+
+    /// Whether the tar is here with these bytes.
+    pub(crate) fn has(&self, of: &str, digest: &str) -> bool {
+        let found = self.path(of, digest).and_then(|p| resource::sha256(&p));
+        found.is_ok_and(|found| found == digest)
+    }
+
+    /// Remove what no document names. `named` has each program with a document, and the
+    /// digest that it names here. No build may be between its tar and its document now, and
+    /// while one is `building` the staging directories stay.
+    pub(crate) fn sweep(
+        &self,
+        named: &BTreeMap<String, Option<String>>,
+        building: bool,
+    ) -> Result<()> {
+        let entries = match fs::read_dir(&self.0) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            entries => entries?,
+        };
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with(STAGING) {
+                if !building {
+                    fs::remove_dir_all(entry.path())?;
+                }
+                continue;
+            }
+            let Some(digest) = named.get(&name) else {
+                fs::remove_dir_all(entry.path())?;
+                continue;
+            };
+            for file in fs::read_dir(entry.path())? {
+                let file = file?;
+                let tar = file.file_name().to_string_lossy().into_owned();
+                if tar != LOG && digest.as_ref() != Some(&tar) {
+                    fs::remove_file(file.path())?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Keep the logs `from` of the program's last failure, or with `None` no more.
+    fn log(&self, of: &str, from: Option<&Path>) -> Result<()> {
+        let to = self.dir(of)?.join(LOG);
+        if to.exists() {
+            fs::remove_dir_all(&to)?;
+        }
+        if let Some(from) = from {
+            fs::create_dir_all(self.dir(of)?)?;
+            fs::rename(from, to)?;
+        }
+        Ok(())
+    }
+}
+
+/// The end of the name of the program's document, and its directory here.
+pub(crate) fn key(repo: &str, platform: &str, name: &str) -> Result<String> {
+    let token = |part| hgl_ai_kit::hub::key_token(part).map_err(anyhow::Error::msg);
+    Ok(format!(
+        "{}.{}.{}",
+        token(repo)?,
+        token(platform)?,
+        token(name)?
+    ))
+}
+
+/// The step `name` and all that it needs, by the steps of `recipe` for this platform.
+fn needed(recipe: &Recipe, name: &str) -> Result<BTreeSet<String>> {
+    let mut wanted = BTreeSet::new();
+    let mut next = vec![name.to_owned()];
+    while let Some(name) = next.pop() {
+        let step = recipe.steps.iter().find(|s| s.name == name);
+        let step = step.with_context(|| format!("no step {name} for this platform"))?;
+        if wanted.insert(name) {
+            next.extend(step.needs().into_iter().filter_map(|need| match need {
+                Need::Step(name) => Some(name),
+                _ => None,
+            }));
+        }
+    }
+    Ok(wanted)
+}
+
+/// The artifacts of the step that the row takes, by their paths below the step's directory.
+fn taken<'a>(row: &Row, step: &'a StepSummary) -> Result<Vec<&'a str>> {
+    let prefix = format!("artifacts/{}/", step.name);
+    let all: Vec<_> = step
+        .artifacts
+        .iter()
+        .filter_map(|path| path.strip_prefix(&prefix))
+        .collect();
+    let missing = |path: &str| {
+        let made = all.join(", ");
+        anyhow::anyhow!("step {} made no artifact {path}, only: {made}", row.step)
+    };
+    let mut taken = BTreeSet::new();
+    ensure!(all.contains(&row.file.as_str()), missing(&row.file));
+    taken.insert(row.file.as_str());
+    for with in &row.with {
+        let below = format!("{with}/");
+        let of = |path: &&&str| **path == with.as_str() || path.starts_with(&below);
+        let found: Vec<_> = all.iter().filter(of).copied().collect();
+        ensure!(!found.is_empty(), missing(with));
+        taken.extend(found);
+    }
+    // By the step's list, which has each name once.
+    Ok(all.into_iter().filter(|p| taken.contains(p)).collect())
+}
+
+/// Why the build gave no program, for one line of the prompt.
+fn failure(s: &Summary) -> String {
+    let bad = |step: &&StepSummary| matches!(step.status, StepStatus::Fail | StepStatus::NotRun);
+    let why = |text: &str, reason: Option<&str>| match reason {
+        Some(reason) => format!("{text}: {reason}"),
+        None => text.to_owned(),
+    };
+    match s.steps.iter().find(bad) {
+        Some(step) if step.status == StepStatus::Fail => why(
+            &format!("step {} failed", step.name),
+            step.reason.as_deref(),
+        ),
+        Some(step) => why(
+            &format!("step {} did not run", step.name),
+            step.reason.as_deref(),
+        ),
+        None => why("the build did not pass", s.reason.as_deref()),
+    }
+}
+
+impl Maker for Lane {
+    fn look(&self, repo: &str, commits: &[String], rows: &[Row]) -> Result<Seen> {
+        self.with_main(repo, |src, tip| {
+            let mut seen = Seen {
+                tip: tip.into(),
+                ..Default::default()
+            };
+            for commit in commits {
+                if let Some(behind) = self.behind(src, commit, tip)? {
+                    seen.landed.insert(commit.clone(), behind);
+                }
+            }
+            for row in rows {
+                // What is wrong with the recipe is for the build to say.
+                let recipe = self.landed_recipe(src, repo, &row.unit, tip, false);
+                let here = |s: &crate::recipe::Step| {
+                    s.applies(self.exec.platform()) && s.on_arch(Some(&self.arch))
+                };
+                let other = recipe.is_ok_and(|recipe| {
+                    let step = recipe.steps.iter().find(|s| s.name == row.step);
+                    step.is_some_and(|step| !here(step))
+                });
+                if other {
+                    seen.elsewhere.insert((row.unit.clone(), row.step.clone()));
+                }
+            }
+            Ok(seen)
+        })
+    }
+
+    fn build(&self, ask: &Ask, cancel: &Cancel) -> Result<Built> {
+        // No record has this build. The marker keeps its checkout findable over a restart.
+        let (marker, _held) = self.hold_shell_marker(&ask.id)?;
+        let built = self.build_program(ask, cancel);
+        let freed = self.free_owned(&ask.id);
+        let logs = self.cfg.root.join("logs").join(&ask.id);
+        let store = Store::new(&self.cfg.root);
+        let kept = key(&ask.repo, &self.platform(), &ask.row.name).and_then(|of| {
+            let failed = built.is_err() && !cancel.is_cancelled() && logs.is_dir();
+            store.log(&of, failed.then_some(&logs))
+        });
+        if let Err(error) = kept {
+            tracing::warn!(id = %ask.id, %error, "the log of a program's build is not kept");
+        }
+        if logs.exists() {
+            fs::remove_dir_all(&logs)?;
+        }
+        match freed {
+            Ok(true) => fs::remove_file(marker)?,
+            // The next sweep of the shells frees it.
+            Ok(false) => tracing::warn!(id = %ask.id, "a program's checkout is not free yet"),
+            Err(error) => {
+                tracing::warn!(id = %ask.id, %error, "cannot free a program's checkout yet")
+            }
+        }
+        built
+    }
+}
+
+impl Lane {
+    /// How many commits of main, which is at `tip`, `commit` does not have. `None`: it is not
+    /// in main. Anything but a clear answer of Git is an error.
+    fn behind(&self, src: &str, commit: &str, tip: &str) -> Result<Option<u64>> {
+        crate::check_head(commit)?;
+        for args in [
+            &["cat-file", "-e", commit][..],
+            &["merge-base", "--is-ancestor", commit, tip],
+        ] {
+            let out = self
+                .exec
+                .git(src, args)
+                .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            if out.code == Some(1) {
+                return Ok(None);
+            }
+            ensure!(out.ok, "cannot look for a commit in main ({})", args[0]);
+        }
+        let range = format!("{commit}..{tip}");
+        Ok(Some(
+            self.git(src, &["rev-list", "--count", &range])?.parse()?,
+        ))
+    }
+
+    fn build_program(&self, ask: &Ask, cancel: &Cancel) -> Result<Built> {
+        let Ask {
+            id,
+            repo,
+            main_sha,
+            row,
+        } = ask;
+        // As the operator's build of a fixed main: a checkout from the pool of landed
+        // commits, main's own recipe, no shared C++ cache and no right to fill any store.
+        let body = json!({"id":id,"repo":repo,"unit":row.unit,"head":main_sha,
+            "purpose":"main","cold":true});
+        let mut record = body.clone();
+        record["asked"] = json!({"request":{"body":body}});
+        let mut job = self.prepare_as(&record, &[], cancel, false, &|_| ())?;
+        ensure!(
+            job.checkout == *main_sha
+                && job.meta.slot == Some(SlotUse::Cold)
+                && job.opts.cxx_bypass().is_some(),
+            "a program needs a build directory of its own"
+        );
+        self.exec
+            .keep_apart(&job.ws)
+            .map_err(|e| anyhow::anyhow!(e.into_reason()))?;
+        if self.exec.platform() == Platform::Macos && self.ssh.is_none() {
+            // Else the steps have the lane's Cargo home, which those of a change write.
+            let home = format!("{}/cargo-home", job.ws.build);
+            self.prepare_tree(&home, &job.ws.tmp)?;
+            job.opts.cargo = Some(CargoPaths::Task { home: home.into() });
+        }
+        // Made for this build alone, and never taken from the store.
+        job.landed_resources = false;
+        let wanted = needed(&job.recipe, &row.step)?;
+        job.recipe.steps.retain(|s| wanted.contains(&s.name));
+        let mut resources = resource::Build {
+            lane: self,
+            job: &job,
+            staged: None,
+        };
+        // What it could save for later builds is dropped here.
+        let (driven, _) = driver::drive_for_pack(
+            self.exec.as_ref(),
+            &job.ws,
+            &job.recipe,
+            &job.meta,
+            &job.opts,
+            Some(&mut resources),
+            cancel,
+            &mut |_| (),
+        );
+        ensure!(!cancel.is_cancelled(), "ended");
+        ensure!(!driven.unreachable, "the executor was lost");
+        let summary = driven.summary;
+        ensure!(summary.status == BuildStatus::Pass, "{}", failure(&summary));
+        let step = summary.steps.iter().find(|s| s.name == row.step);
+        let step = step.filter(|s| s.status == StepStatus::Pass);
+        let step = step.with_context(|| format!("step {} did not run", row.step))?;
+        let dir = Store::new(&self.cfg.root).stage()?;
+        let from = job.opts.log_dir.join("artifacts").join(&step.name);
+        let files = dir.path().join("files");
+        for path in taken(row, step)? {
+            ensure!(
+                path.split('/').all(|p| !matches!(p, "" | "." | "..")),
+                "unsafe artifact"
+            );
+            let to = files.join(path);
+            fs::create_dir_all(to.parent().context("no directory")?)?;
+            fs::copy(from.join(path), to)?;
+        }
+        let tar = dir.path().join(TAR);
+        resource::tar(dir.path(), "files", &tar, job.opts.artifact_limit.get())?;
+        fs::remove_dir_all(files)?;
+        Ok(Built {
+            size: tar.metadata()?.len(),
+            digest: resource::sha256(&tar)?,
+            tree: job.tree.clone(),
+            recipe_rev: job.meta.recipe_rev.context("no recipe revision")?,
+            dir,
+        })
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests;

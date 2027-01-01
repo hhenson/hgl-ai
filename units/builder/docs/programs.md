@@ -1,0 +1,49 @@
+# Programs of landed main
+
+The turns of a repository's authors and reviewers can run its own programs, built from landed main (hgl-ai#7881).
+`turn_programs` in the rules names them. Who writes and reads what is in `contracts/README.md`, "Programs of landed main in a turn".
+
+## When it looks
+
+One task of the owner looks at main of each repository with rows, and another one builds, one program at a time.
+It looks at its start, at each landing of such a repository, when the section changes, and for each row after a quarter of its `max_age_hours`.
+A look that fails is tried again after `waits.rules_retry`, and after each further failure the pause doubles, up to 32 times that.
+A landing only says when to look. The commit comes from the fetched main and from no message.
+
+- A section that fails the reader checks (at most 8 rows, each name once, the name as the last part of `file`) changes nothing of that repository. The log says why.
+- A failed tip is tried again at the row's periodic look or after a change of the row, and at no start or landing.
+- A builder for another platform than Linux or macOS does nothing here. A step that main's recipe has for other platforms alone is skipped.
+
+## The build
+
+It waits in the line of the host as the operator's build of main does: after every other build, without aging.
+It reads the tip once it has its place, and claims `trying` only then.
+The claim ends after `waits.build_limit`, or 4 hours where that is 0. So does the build.
+A stop of the builder ends the build, and writes no failure.
+
+It runs the step and what that needs, by main's own recipe, and shares nothing that a change's build can write:
+
+| Input | Here |
+| --- | --- |
+| Checkout | one of the pool, which only landed commits use |
+| Build directory, compiler caches | new for this build, as of a `cold` one |
+| Cargo home | in the build directory, on macOS too |
+| Dependency downloads on macOS, source archives | in the build directory (`keep_apart`) |
+| Repository-built resources | made for this build, neither taken from the store nor put there |
+| Results of other builds | none: it has no build record, no fingerprint and no admission |
+
+Two things are shared, and no step can write either: an installed SDK, whose installer has main's pins ([Grants](grants.md)), and the Rust toolchains.
+A missing SDK is not installed for a program: the build fails and says so.
+
+## The tar and its document
+
+`file` and `with` are names below `artifacts/<step>/`. The builder collects a step's files there by their last name, without directories, so a row names `democ` and not `bin/democ`.
+A failure names what the step made.
+
+The tar is `programs/<repo>.<platform>.<name>/<digest>` below the builder's root, outside `artifacts/` and its pruning.
+It is there before the document names it. Each look removes what no document names.
+Before `kept` is written the builder fetches main again: the commit must still be in it, and not older than the last `kept`.
+`failed-log` beside the tar has the logs of the last failed build, until the next build. It is on the host alone.
+
+`req.builder.program` is served by the document as it is now, so a replaced program is refused at once.
+Its pieces make room as those of an [artifact](artifacts.md) do.
