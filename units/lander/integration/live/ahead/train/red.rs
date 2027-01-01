@@ -287,6 +287,11 @@ fn row_of(units: &[&str], prs: &[u64]) -> (Vec<String>, Vec<u64>) {
     (units.iter().map(|u| u.to_string()).collect(), prs.to_vec())
 }
 
+/// What the author at fault is told of the earlier changes, up to the failed work.
+fn passes_with_only(before: &str) -> String {
+    format!(" (passes with only {before}; fails with this change): ")
+}
+
 const UNITS: [&str; 3] = [
     "units/demo/src/a",
     "units/next/src/a",
@@ -389,9 +394,9 @@ async fn several_members_of_a_red_unit_are_halved_by_builds_of_that_unit_alone()
         };
         assert_eq!(*pr, culprit);
         let before: Vec<_> = (34..culprit).map(|pr| format!("#{pr}")).collect();
-        let said = "(passes with only ";
-        assert_eq!(line.contains(said), !before.is_empty(), "{line}");
-        assert!(line.contains(&before.join(", ")), "{line}");
+        let said = passes_with_only(&before.join(", "));
+        assert_eq!(line.contains(&said), !before.is_empty(), "{line}");
+        assert_eq!(line.contains("passes with"), !before.is_empty(), "{line}");
         play.stop().await?;
     }
     Ok(())
@@ -431,10 +436,7 @@ async fn later_of_two(red: Rule, culprit: u64, probes: &[&[u64]]) -> Result<()> 
     };
     assert_eq!(*pr, culprit);
     let before: Vec<_> = (34..culprit).map(|pr| format!("#{pr}")).collect();
-    let said = format!(
-        "(passes with only {}; fails with this change): ",
-        before.join(", ")
-    );
+    let said = passes_with_only(&before.join(", "));
     assert!(line.contains(&said), "{line}");
     assert!(line.contains(": step "), "{line}");
     play.stop().await
@@ -516,8 +518,7 @@ async fn a_unit_that_fails_for_a_change_elsewhere_does_not_blame_its_own_member(
         let [(35, line)] = &back[..] else {
             panic!("{n}: {back:?}");
         };
-        let said = "(passes with only #34; fails with this change): ";
-        assert!(line.contains(said), "{line}");
+        assert!(line.contains(&passes_with_only("#34")), "{line}");
         play.stop().await?;
     }
     Ok(())
