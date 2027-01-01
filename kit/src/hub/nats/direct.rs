@@ -445,44 +445,58 @@ mod tests {
         assert_eq!(result, Err(incomplete()));
     }
 
+    async fn state(denied: &[&str]) -> (LaidOut, NatsHub, kv::Store) {
+        let layout = Layout::read(&crate::testing::data::contracts()).unwrap();
+        let server = LaidOut::start_denying(&layout, &["state"], denied).await;
+        let clock = Arc::new(crate::ScriptedClock::at_epoch());
+        let hub = server.connect("state", clock).await.unwrap();
+        let store = server.admin().get_key_value(bucket("state")).await.unwrap();
+        (server, hub, store)
+    }
+
+    /// `rows` past the limit of subjects and `big` past that of bytes: the newest revision
+    /// of the first row, and the value of each `big`.
+    async fn fill(store: &kv::Store) -> (u64, Value) {
+        for i in (0..=LIMIT).rev() {
+            let put = store.put(format!("rows.{i:04}"), i.to_string().into());
+            put.await.unwrap();
+        }
+        let newest = store.put("rows.0000", "null".into()).await.unwrap();
+        store.delete("rows.0001").await.unwrap();
+        store.purge("rows.0002").await.unwrap();
+        let large = json!("x".repeat(BYTES / 8));
+        for i in 0..9 {
+            let put = store.put(format!("big.{i}"), large.to_string().into());
+            put.await.unwrap();
+        }
+        (newest, large)
+    }
+
+    /// The prefixes that [`fill`] puts past a limit, and how many documents each has.
+    const LARGE: [(&str, usize); 3] = [
+        ("doc.state.rows.", LIMIT - 1),
+        ("doc.state.rows.102", 5),
+        ("doc.state.big.", 9),
+    ];
+
     /// Both ways name the same documents in the same order, whichever bound sends a listing
     /// on to the reader (hgl-ai#8090).
     #[tokio::test]
-    async fn a_listing_past_its_bound_names_the_same_without_values() {
-        let layout = Layout::read(&crate::testing::data::contracts()).unwrap();
-        let server = LaidOut::start(&layout, &["state"]).await;
-        let hub = server
-            .connect("state", Arc::new(crate::ScriptedClock::at_epoch()))
-            .await
-            .unwrap();
-        let store = server.admin().get_key_value(bucket("state")).await.unwrap();
-        for i in (0..=LIMIT).rev() {
-            store.put(format!("many.{i:04}"), "1".into()).await.unwrap();
-        }
-        let large = json!("x".repeat(NAMES_BYTES as usize / 8)).to_string();
-        for i in (0..10).rev() {
-            let put = store.put(format!("big.{i}"), large.clone().into());
-            put.await.unwrap();
-        }
+    async fn a_listing_past_its_bound_names_the_same_from_a_reader() {
+        let (_server, hub, store) = state(&[]).await;
+        fill(&store).await;
         for key in ["few.b", "few.a", "few.c"] {
             store.put(key, "1".into()).await.unwrap();
         }
-        for place in ["many.0003", "big.3", "few.a"] {
-            store.delete(place).await.unwrap();
-        }
-        store.purge("many.0004").await.unwrap();
+        store.delete("few.a").await.unwrap();
 
-        let bound = Beyond::Leave(NAMES_BYTES as usize);
-        for (prefix, count, one_batch) in [
-            ("doc.state.few.", 2, true),
-            ("doc.state.none.", 0, true),
-            ("doc.state.big.", 9, false),
-            ("doc.state.many.", LIMIT - 1, false),
-            ("doc.state.many.102", 5, false),
-        ] {
+        let small = [("doc.state.few.", 2), ("doc.state.none.", 0)];
+        for (prefix, count) in LARGE.into_iter().chain(small) {
             let q = Prefix::new(prefix).unwrap();
             let name = |name, _| Ok(name);
+            let bound = Beyond::Leave(NAMES_BYTES as usize);
             let batch = hub.direct(&q, bound, name).await.unwrap();
+            let one_batch = small.contains(&(prefix, count));
             assert_eq!(batch.is_some(), one_batch, "{prefix}");
             let keys = hub.doc_keys(prefix).await.unwrap();
             assert_eq!(keys.len(), count, "{prefix}");
@@ -496,18 +510,44 @@ mod tests {
         assert!(hub.fallback.lock().unwrap().is_empty());
     }
 
+    /// An identity with the direct reads alone lists a large place as before, and one
+    /// without `STREAM.INFO` too is told what it lacks (hgl-ai#8090).
+    #[tokio::test]
+    async fn a_large_listing_without_a_reader_stays_on_direct_reads() {
+        let create = "JS.HUB.API.CONSUMER.CREATE.KV_doc_state.>";
+        let pull = "JS.HUB.API.CONSUMER.MSG.NEXT.KV_doc_state.*";
+        for denied in [create, pull] {
+            let (_server, hub, store) = state(&[denied]).await;
+            fill(&store).await;
+            let refused = format!("{API_PREFIX}.CONSUMER.CREATE.KV_doc_state");
+            // The second time no reader is asked for.
+            for _ in 0..2 {
+                for (prefix, count) in LARGE {
+                    let keys = hub.doc_keys(prefix).await.unwrap();
+                    assert_eq!(keys.len(), count, "{prefix} without {denied}");
+                    assert!(keys.is_sorted(), "{prefix} without {denied}");
+                }
+                let fallback = hub.fallback.lock().unwrap().clone();
+                assert_eq!(fallback, BTreeSet::from([refused.clone()]));
+            }
+        }
+
+        let info = "JS.HUB.API.STREAM.INFO.KV_doc_state";
+        let (_server, hub, store) = state(&[create, info]).await;
+        fill(&store).await;
+        for _ in 0..2 {
+            let keys = hub.doc_keys("doc.state.rows.").await;
+            let Err(HubError::Denied { subject, .. }) = keys else {
+                panic!("{keys:?}");
+            };
+            assert!(subject.contains(".CONSUMER.CREATE."), "{subject}");
+        }
+    }
+
     #[tokio::test]
     async fn an_info_denial_only_disables_split_reads() {
-        let layout = Layout::read(&crate::testing::data::contracts()).unwrap();
-        let server = LaidOut::start(&layout, &["state"]).await;
-        let hub = server
-            .connect("state", Arc::new(crate::ScriptedClock::at_epoch()))
-            .await
-            .unwrap();
-        let store = server.admin().get_key_value(bucket("state")).await.unwrap();
-        for i in 0..=LIMIT {
-            store.put(format!("row.{i}"), "1".into()).await.unwrap();
-        }
+        let (_server, hub, store) = state(&[]).await;
+        fill(&store).await;
         let info = format!("{API_PREFIX}.STREAM.INFO.KV_doc_state");
         // Inject the permission event that the connection callback records.
         let deny = || {
@@ -517,15 +557,15 @@ mod tests {
         };
         deny();
         assert_eq!(
-            hub.doc_list("doc.state.row.", 64).await.unwrap().len(),
-            LIMIT + 1
+            hub.doc_list("doc.state.rows.", 64).await.unwrap().len(),
+            LIMIT - 1
         );
         assert!(!hub.conn.denials.take(&info));
         assert!(hub.fallback.lock().unwrap().contains(&info));
         deny();
         assert_eq!(
-            hub.doc_list("doc.state.row.", 64).await.unwrap().len(),
-            LIMIT + 1
+            hub.doc_list("doc.state.rows.", 64).await.unwrap().len(),
+            LIMIT - 1
         );
         // A second listing must never have attempted INFO.
         assert!(hub.conn.denials.take(&info));
@@ -540,26 +580,12 @@ mod tests {
 
     #[tokio::test]
     async fn direct_prefixes_cross_both_limits_without_a_consumer() {
-        let layout = Layout::read(&crate::testing::data::contracts()).unwrap();
-        let server = LaidOut::start(&layout, &["state"]).await;
-        let hub = server
-            .connect("state", Arc::new(crate::ScriptedClock::at_epoch()))
-            .await
-            .unwrap();
-        let store = server.admin().get_key_value(bucket("state")).await.unwrap();
+        let (server, hub, store) = state(&[]).await;
         let mut stream = server.admin().get_stream("KV_doc_state").await.unwrap();
         let before = stream.info().await.unwrap().state.consumer_count;
 
         assert!(hub.doc_list("doc.state.none.", 4).await.unwrap().is_empty());
-        for i in (0..=LIMIT).rev() {
-            store
-                .put(format!("rows.{i:04}"), i.to_string().into())
-                .await
-                .unwrap();
-        }
-        let newest = store.put("rows.0000", "null".into()).await.unwrap();
-        store.delete("rows.0001").await.unwrap();
-        store.purge("rows.0002").await.unwrap();
+        let (newest, large) = fill(&store).await;
         let rows = hub.doc_list("doc.state.rows.", 4).await.unwrap();
         assert_eq!(rows.len(), LIMIT - 1);
         assert_eq!(rows[0].revision, Revision(newest));
@@ -569,13 +595,6 @@ mod tests {
         let some = hub.doc_list("doc.state.rows.102", 4).await.unwrap();
         assert_eq!(some.len(), 5);
 
-        let large = json!("x".repeat(BYTES / 8));
-        for i in 0..9 {
-            store
-                .put(format!("big.{i}"), large.to_string().into())
-                .await
-                .unwrap();
-        }
         let big = hub.doc_list("doc.state.big.", 4).await.unwrap();
         assert_eq!(big.len(), 9);
         assert!(big.iter().all(|d| d.value == large));

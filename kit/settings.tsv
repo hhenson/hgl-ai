@@ -1,3 +1,3 @@
 # unit	name	default	source	live	reason	reader
 kit	create_for	60s	service	file	hub: reader creation deadline	kit/hub/nats:Every
-kit	names_bytes	4 * 1024 * 1024	service	file	hub: bytes of documents a listing of names reads before it asks a reader	kit/hub/nats/direct:Count
+kit	names_bytes	4 * 1024 * 1024	service	file	hub: byte limit of the direct batch a listing of names tries before a reader	kit/hub/nats/direct:Count

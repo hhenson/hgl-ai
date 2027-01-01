@@ -1267,7 +1267,6 @@ impl NatsHub {
         what: &str,
         mut visit: impl FnMut(&jetstream::Message) -> bool,
     ) -> Result<bool> {
-        use tokio::time::timeout;
         let info = reader.cached_info();
         let mut batches = Batches::new(info.num_pending);
         let subject = format!("{API_PREFIX}.CONSUMER.MSG.NEXT.{stream}.{}", info.name);
@@ -1276,24 +1275,18 @@ impl NatsHub {
         let read = async {
             while let Some(count) = batches.next() {
                 let batch = async {
-                    let batch = reader.fetch().max_messages(count).messages();
-                    let batch = timeout(CONNECT_TIMEOUT, batch).await.map_err(late)?;
-                    let mut batch = batch.map_err(|e| conn.failed(what, e))?;
-                    while let Some(m) =
-                        timeout(CONNECT_TIMEOUT, batch.next()).await.map_err(late)?
-                    {
-                        let m = m.map_err(|e| conn.failed(what, e))?;
-                        let info = m.info().map_err(|e| HubError::Invalid(e.to_string()))?;
-                        if !batches.given(info.consumer_sequence, info.pending) {
-                            return Err(conn.away(format!("{what}: a message was lost")));
-                        }
-                        if visit(&m) {
-                            return Ok(true);
-                        }
-                    }
-                    Ok(false)
+                    let batch = reader.fetch().max_messages(count).messages().await;
+                    let batch = batch.map_err(|e| conn.failed(what, e))?;
+                    Ok(batch.map_err(|e| conn.failed(what, e)))
                 };
-                if batch.await? {
+                let given = |m: jetstream::Message| {
+                    let info = m.info().map_err(|e| HubError::Invalid(e.to_string()))?;
+                    match batches.given(info.consumer_sequence, info.pending) {
+                        true => Ok(visit(&m)),
+                        false => Err(conn.away(format!("{what}: a message was lost"))),
+                    }
+                };
+                if visit_batch(batch, given, late).await? {
                     return Ok(true);
                 }
                 batches.pulled();
@@ -2422,6 +2415,28 @@ fn msg_id(headers: &async_nats::HeaderMap) -> Option<&str> {
     Some(id.as_str())
 }
 
+/// Give each message of the pull `batch` to `visit`, until it ends or `visit` says that it
+/// has what it wants: whether it said so. `late` is the error where the pull does not begin,
+/// or its next message does not come, in [`CONNECT_TIMEOUT`].
+async fn visit_batch<M, S: futures::Stream<Item = Result<M>>>(
+    batch: impl Future<Output = Result<S>>,
+    mut visit: impl FnMut(M) -> Result<bool>,
+    late: impl Fn(tokio::time::error::Elapsed) -> HubError,
+) -> Result<bool> {
+    use tokio::time::timeout;
+    let batch = timeout(CONNECT_TIMEOUT, batch).await.map_err(&late)??;
+    tokio::pin!(batch);
+    while let Some(m) = timeout(CONNECT_TIMEOUT, batch.next())
+        .await
+        .map_err(&late)?
+    {
+        if visit(m?)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// How far a read of a reader is. The hub ends a pull before it is full where a message
 /// that it was to give is gone, as when a key is written again, or where the connection is
 /// made again. So neither a short pull nor the count is the end: only a message that says
@@ -3148,11 +3163,27 @@ impl Hub for NatsHub {
         // A batch brings each value too. A reader brings none, but the hub looks through
         // the bucket to make it, so a small place is asked for in one batch (hgl-ai#8090).
         let bytes = direct::names_bytes(&mut self.names_bytes.lock().unwrap());
-        let beyond = direct::Beyond::Leave(bytes);
-        match self.direct(&query, beyond, |name, _| Ok(name)).await? {
-            Some(keys) => Ok(keys),
-            None => self.consumer_keys(prefix, &query).await,
+        let readers = format!("{API_PREFIX}.CONSUMER.CREATE.{}", query.stream);
+        let refused = self.fallback.lock().unwrap().contains(&readers);
+        let beyond = match refused {
+            true => direct::Beyond::Split,
+            false => direct::Beyond::Leave(bytes),
+        };
+        let name = |name, _| Ok(name);
+        if let Some(keys) = self.direct(&query, beyond, name).await? {
+            return Ok(keys);
         }
+        let denied = match self.consumer_keys(prefix, &query).await {
+            Err(e @ HubError::Denied { .. }) => e,
+            keys => return keys,
+        };
+        // An identity may have the direct reads of a bucket and no reader of it.
+        let split = self.direct(&query, direct::Beyond::Split, name).await?;
+        let keys = split.ok_or(denied)?;
+        if self.fallback.lock().unwrap().insert(readers.clone()) {
+            tracing::warn!(subject = %readers, "listing documents with their values: no reader");
+        }
+        Ok(keys)
     }
 
     async fn doc_list(&self, prefix: &str, reads: usize) -> Result<Vec<Doc>> {
@@ -3556,6 +3587,42 @@ mod tests {
             assert!((12000 + base..12000 + 2 * base).contains(&elapsed));
         }
         assert_eq!(starts[3].elapsed(), Duration::from_secs(12));
+    }
+
+    /// A pull that gives on may take longer than the wait for one message (hgl-ai#8090).
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_pull_is_read_on_and_a_stalled_one_is_late() {
+        let error = || HubError::Invalid("late".into());
+        let late = |_| error();
+        let pause = CONNECT_TIMEOUT - Duration::from_secs(1);
+        let slow = || {
+            futures::stream::iter(0..4).then(move |n| async move {
+                tokio::time::advance(pause).await;
+                Ok(n)
+            })
+        };
+        let started = tokio::time::Instant::now();
+        let mut seen = Vec::new();
+        let mut visit = |n| {
+            seen.push(n);
+            Ok(n == 9)
+        };
+        let whole = visit_batch(async { Ok(slow()) }, &mut visit, late).await;
+        assert_eq!(whole, Ok(false));
+        assert_eq!(started.elapsed(), pause * 4);
+
+        let started = tokio::time::Instant::now();
+        let stalled = slow().chain(futures::stream::pending());
+        let result = visit_batch(async { Ok(stalled) }, &mut visit, late).await;
+        assert_eq!(result, Err(error()));
+        assert_eq!(started.elapsed(), pause * 4 + CONNECT_TIMEOUT);
+        assert_eq!(seen, [0, 1, 2, 3, 0, 1, 2, 3]);
+
+        // Nor does a pull that never begins hold the read.
+        let started = tokio::time::Instant::now();
+        let never = std::future::pending::<Result<BoxStream<Result<u32>>>>();
+        assert_eq!(visit_batch(never, |_| Ok(false), late).await, Err(error()));
+        assert_eq!(started.elapsed(), CONNECT_TIMEOUT);
     }
 
     #[test]

@@ -25,7 +25,11 @@ exit "$status"
 STUB
 # Two locked packages, and a Cargo that only says what it is to fetch or to check. The units a
 # and b are for x86_64 Linux, and mac is not.
-mkdir -p units/a units/b units/mac kit "$work/bin"
+mkdir -p units/a units/b units/mac kit "$work/bin" integration/controller
+cat >integration/controller/run.sh <<'STUB'
+echo "controller debug=$CARGO_PROFILE_TEST_DEBUG target=${CARGO_TARGET_DIR##*/} id=${HGL_AI_BUILD_ID:-none}" >>"$GATE_LOG"
+[ -z "${NO_CONTROLLER:-}" ] || { echo 'test roll ... FAILED'; exit 1; }
+STUB
 touch units/a/Cargo.lock kit/Cargo.lock
 cp "$root/ci/unit-platforms.sh" ci/
 echo 'platforms = ["linux-x86_64", "macos-arm64"]' >units/a/unit.toml
@@ -33,6 +37,11 @@ echo 'platforms = ["linux-x86_64"]' >units/b/unit.toml
 echo 'platforms = ["macos-arm64"] # not "linux-x86_64"' >units/mac/unit.toml
 cat >"$work/bin/cargo" <<'STUB'
 #!/bin/sh
+if [ "$1" = test ]; then
+  echo "$* debug=$CARGO_PROFILE_TEST_DEBUG target=${CARGO_TARGET_DIR##*/} id=${HGL_AI_BUILD_ID:-none}" >>"$GATE_LOG"
+  PATH="$work/bin" command -v claude >/dev/null || { echo 'test real::cli ... FAILED'; exit 1; }
+  exit 0
+fi
 if [ "$1" = check ]; then
   echo "$* cc=$CC_x86_64_unknown_linux_musl target=${CARGO_TARGET_DIR#"$work/dir/"}" >>"$MUSL_LOG"
   # It starts a compiler, and both stay.
@@ -49,6 +58,8 @@ echo "rustup $*" >>"$MUSL_LOG"
 [ -z "${NO_TARGET:-}" ]
 STUB
 printf '#!/bin/sh\n' >"$work/bin/musl-gcc"
+printf '#!/bin/sh\n' >"$work/bin/claude"
+chmod +x "$work/bin/claude"
 chmod +x "$work/bin/cargo" "$work/bin/rustup" "$work/bin/musl-gcc"
 export PATH="$work/bin:$PATH" FETCH_LOG="$work/fetched" MUSL_LOG="$work/checked" work
 git add -A
@@ -57,10 +68,10 @@ commit=$(git rev-parse HEAD)
 export HGL_AI_NIGHTLY_REPO="$work/repo" HGL_AI_BUILD_ID=another
 
 passes() {
-  printf 'v3-gate: gates: units/a units/b\nv3-gate: pass: units/a units/b\n0\n' >"$GATE/--integration"
+  printf 'v3-gate: gates: units/a units/b units/seat-claude\nv3-gate: pass: units/a units/b units/seat-claude\n0\n' >"$GATE/--integration"
   printf 'v3-gate: gates: units/hub\nv3-gate: pass: units/hub\n0\n' >"$GATE/--integration--hub"
   printf 'v3-gate: gates: landing\nv3-gate: pass: landing\n0\n' >"$GATE/--integration--hublanding"
-  printf 'v3-gate: gates: units/a units/b units/hub\nv3-gate: pass: units/a units/b units/hub\n0\n' >"$GATE/--pack"
+  printf 'v3-gate: gates: units/a units/b units/hub units/seat-claude\nv3-gate: pass: units/a units/b units/hub units/seat-claude\n0\n' >"$GATE/--pack"
 }
 # `night STATUS`: one run, which must end so.
 night() {
@@ -76,17 +87,28 @@ passes
 night 0
 has 'v3 nightly: passed'
 has "commit:  $commit (main)"
-grep -Ex 'minutes: [0-9]+, musl [0-9]+, integration [0-9]+, hub [0-9]+, landing [0-9]+, pack [0-9]+' "$work/dir/result"
+grep -Ex 'minutes: [0-9]+, musl [0-9]+, integration [0-9]+, hub [0-9]+, landing [0-9]+, controller [0-9]+, claude [0-9]+, pack [0-9]+' "$work/dir/result"
 printf 'kit/Cargo.toml\nunits/a/Cargo.toml\n' | cmp - "$FETCH_LOG"
-for target in units/a units/b units/hub landing; do has "pass  $target"; done
+for target in units/a units/b units/hub landing integration/controller units/seat-claude; do has "pass  $target"; done
 if grep Failures "$work/dir/result"; then exit 1; fi
 # One target directory for all steps, no debug information, and nothing of another build.
 sed 's/^\(.*\)$/\1 debug=false target=target id=none/' >"$work/wanted" <<'CALLS'
 --integration
 --integration --hub
 --integration --hub landing
+controller
+test --locked --manifest-path units/seat-claude/Cargo.toml --features integration --test integration_seat -- --ignored real::
 --pack
 CALLS
+cmp "$work/wanted" "$GATE_LOG"
+# The two rehearsals fail independently, and the pack still runs. Hide even a host's CLI.
+mv "$work/bin/claude" "$work/cli"
+(NO_CONTROLLER=1 && export NO_CONTROLLER && night 1)
+mv "$work/cli" "$work/bin/claude"
+has 'FAIL  integration/controller  (controller)'
+has 'controller: integration/controller: test roll'
+has 'FAIL  units/seat-claude  (claude)'
+has 'claude: units/seat-claude: test real::cli'
 cmp "$work/wanted" "$GATE_LOG"
 # The musl step adds the target, then checks each unit for x86_64 Linux and no other.
 cat >"$work/wanted" <<'CALLS'
@@ -103,7 +125,7 @@ has 'FAIL  units/b  (musl)'
 has 'pass  units/hub'
 has 'musl: units/a: does not compile for x86_64-unknown-linux-musl'
 has 'musl: units/b: does not compile for x86_64-unknown-linux-musl'
-test "$(wc -l <"$GATE_LOG")" -eq 4
+test "$(wc -l <"$GATE_LOG")" -eq 6
 (NO_MUSL=units/a && export NO_MUSL && night 1)
 has 'FAIL  units/a  (musl)'
 has 'pass  units/b'
@@ -158,7 +180,7 @@ cmp "$work/wanted" "$TOLD"
 # A command that fails is no success.
 if HGL_AI_NIGHTLY_TELL='cat >/dev/null; exit 3' sh "$root/ci/v3-nightly.sh" --tell "$work/dir"; then exit 1; fi
 if grep -e printed_by_a_test -e v3-recipe "$work/dir/result"; then exit 1; fi
-test "$(wc -l <"$GATE_LOG")" -eq 4
+test "$(wc -l <"$GATE_LOG")" -eq 6
 test ! -e "$work/dir/src/left"
 
 # A gate that breaks off, says no end, or fails before its targets proves none of them.
