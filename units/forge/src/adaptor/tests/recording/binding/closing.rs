@@ -312,3 +312,40 @@ async fn a_description_without_the_marker_takes_no_words_and_holds_no_ready() {
     assert_eq!(description(&state), "All new.");
     assert!(state.lock().unwrap().written.is_empty());
 }
+
+#[tokio::test(start_paused = true)]
+async fn what_somebody_wrote_beside_a_broken_part_stays() {
+    for broken in ["<!-- forge-ready -->\n", "<!-- /forge-ready -->\n"] {
+        let (bus, _) = MemoryHub::scripted();
+        let state = Arc::new(StdMutex::new(Forge::default()));
+        let ingress = start(&bus, &state);
+        let first = says(&ingress, "first", "One.");
+        assert_eq!(apply(&ingress, &first).await, Handled::Done);
+        let body = description(&state);
+        let (above, marker) = body.split_once("\n\n<!-- forge-task-").unwrap();
+        let above = format!("{above}\n").replace(broken, "") + "\nBy hand.\n\n";
+        state.lock().unwrap().pulls.last_mut().unwrap()["body"] =
+            json!(format!("{above}<!-- forge-task-{marker}"));
+        for (id, words) in [("second", "Two."), ("third", "Three."), ("last", "Four.")] {
+            let ready = says(&ingress, id, words);
+            assert_eq!(apply(&ingress, &ready).await, Handled::Done);
+            let expected = format!("{above}{}{marker}", part(words));
+            assert_eq!(description(&state), expected, "{broken}{id}");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pin_updaters_ready_leaves_the_authors_words() {
+    let (bus, _) = MemoryHub::scripted();
+    let state = Arc::new(StdMutex::new(Forge::default()));
+    let ingress = start(&bus, &state);
+    let mut ready = says(&ingress, "pins", "Merge loss check\nOne remark.");
+    let seat = json!(ready.env.seat_parts).to_string();
+    let seat = seat.replace("\"impl\"", "\"pin\"");
+    ready.env.seat_parts = serde_json::from_str(&seat).unwrap();
+    ready.env.role = Some("pin-updater".into());
+    let work = ready::slot_for_test(&ingress, &ready).await;
+    assert_eq!(work["worker"], "pin");
+    assert!(work.get("said").is_none(), "{work}");
+}

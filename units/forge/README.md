@@ -205,13 +205,13 @@ between the read just before that write and the write itself is lost.
 
 **The author's words** stand in the description too, above the adaptor's marker, between `<!-- forge-ready -->` and `<!-- /forge-ready -->`.
 They are the Ready's headline and the body that its author sent.
-What roles adds is left out: the first line, the paragraph on the model and the test result. So are the closing lines.
+What roles adds is left out: the first line, the paragraph on the model, formatter diagnostics, the test result and merge remarks. So are the closing lines.
 A later Ready replaces that part alone, also at the same head. The adaptor then reports no push.
-All else in the description stays, and a Ready without such words changes nothing there.
-If somebody took out the two lines, the words are put above the marker again. Without the marker the description is left alone.
+All else in the description stays. A Ready without such words changes nothing there, and neither does a pin updater's.
+If somebody took out one of the two lines, what stood there is theirs, and the words are put above the marker again. Without the marker the description is left alone.
 Credentials and home paths are masked.
-A space of no width after a closing word before a reference, and after the `@` of a login, keeps the words from closing an issue or notifying anybody.
-After 60000 characters they are cut at a paragraph, and a line says so.
+A space of no width parts each word from the reference after it, whatever closing words the forge is set to, and the `@` from a login. So the words close no issue and notify nobody, and the references stay links.
+The description has at most 60000 characters with them, what others wrote included. The words are cut at a paragraph for that, and a line says so.
 
 **A refusal** says its cause and what to do, in the log and in the health check
 `ready`, which shows the newest ones, one for each task. A task's refusal goes once a

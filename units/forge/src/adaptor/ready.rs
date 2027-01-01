@@ -287,8 +287,11 @@ impl Intent {
         let generated = self.text("Closes", self.starts.len());
         let (block, marker) = generated.split_once("\n\n").unwrap_or_default();
         let block = closing.map_or_else(|| format!("{block}\n\n"), str::to_owned);
-        let said = said.map(|said| said::part(said) + "\n\n");
-        format!("{block}{}{marker}", said.unwrap_or_default())
+        let Some(said) = said else {
+            return format!("{block}{marker}");
+        };
+        let after = format!("\n\n{marker}");
+        format!("{block}{}{after}", said::part(said, &block, &after))
     }
 
     fn text(&self, verb: &str, again: usize) -> String {
@@ -583,7 +586,7 @@ struct Work {
     pr: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     closing: Option<Vec<String>>,
-    /// What its author wrote, as the pull request shall have it ([`said::of`]).
+    /// What its author wrote ([`said::of`]), whole.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     said: Option<String>,
     /// Its place in EVT. One queued before this was saved has none.
@@ -748,7 +751,10 @@ async fn checked(
         head: head.to_owned(),
         pr: about.pr,
         closing: closing::lines(text, issue),
-        said: said::of(text, issue),
+        // A pin updater writes nothing.
+        said: (sender == IMPL)
+            .then(|| said::of(&msg.body, head, issue))
+            .flatten(),
         place: (msg.place.stream == EVENTS).then_some(msg.place.seq),
     };
     work.assignment = assignment_id(ingress, &work, row.writer_id);

@@ -4,49 +4,90 @@
 use super::{Intent, closing, closing::Scan};
 use hgl_ai_kit::redact::redact;
 use regex::Regex;
+use serde_json::Value;
 use std::{ops::Range, sync::LazyLock};
 
 const BEGIN: &str = "<!-- forge-ready -->";
 const END: &str = "<!-- /forge-ready -->";
-/// The most characters of it, as in a review receipt.
+/// The most characters of a whole description, as of a review receipt's text. Forgejo states
+/// no limit of its own.
 const MOST: usize = 60_000;
 const CUT: &str = "The rest is left out: it is too long.";
 
-/// What `units/roles/src/note_send.rs` (`stamp_ready`) puts around the author's words. Where
-/// roles words it otherwise it only stands in the description too.
-const RESULT: &str = "\n\nThe bridge added this result";
+// What roles puts around the author's words (`stamp_ready` of `units/roles/src/note_send.rs`,
+// `send_ready` and `with_merge_remarks` of its `turn.rs`). The event has no field for the
+// words alone. Where roles words these otherwise they only stand in the description too.
 const ABSENT: &str = "The author's text for this head is not at hand.";
+const RESULTS: [&str; 2] = [
+    "\n\nThe bridge added this result after the author's text above.\n\n",
+    "\n\nThe bridge added this result.\n\n",
+];
+const REMARKS: &str = "\n\nMerge loss check\n";
+const MOST_REMARKS: usize = 5;
+const FORMATTER: &str = "\n\nTurn-end formatter diagnostics\n";
 
-/// A word that closes or reopens the issue named after it.
-static CLOSING: LazyLock<Regex> = LazyLock::new(|| {
+/// A word right before the name of an issue. The forge's settings say which of them close
+/// or reopen it, so each counts.
+static ACTION: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
-        r"(?i)\b(close[sd]?|fix(?:e[sd])?|resolve[sd]?|reopen(?:s|ed)?)",
-        r"([*_~`]*:?[*_~`]*\s+\S*?(?:[#!][0-9]|://))"
+        r"(\p{L})([*_~`]*:?[*_~`]*\s+",
+        r"\S*?(?:[#!][0-9]|/(?:issues|pulls)/[0-9]))"
     ))
-    .expect("closing pattern")
+    .expect("action pattern")
 });
 static MENTION: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(^|[^A-Za-z0-9])@([A-Za-z0-9_-])").expect("mention pattern"));
 
-/// The author's words of a Ready's text. None: it has none, as that of a pin updater.
-pub(super) fn of(text: &str, issue: u64) -> Option<String> {
-    let text = closing::undirected(text, issue);
-    let text = match text.rfind(RESULT) {
-        Some(end) => &text[..end],
-        None => &text,
+/// The author's words of an implementor's Ready. None: it has none at this head.
+pub(super) fn of(body: &Value, head: &str, issue: u64) -> Option<String> {
+    let text = closing::undirected(body["text"].as_str()?, issue);
+    let text = text.trim_start_matches('\n');
+    let headline = body["headline"].as_str().unwrap_or_default();
+    let below = text.strip_prefix(headline);
+    let (headline, rest) = match below.filter(|s| s.is_empty() || s.starts_with("\n\n")) {
+        Some(rest) => (headline, rest.trim_start_matches('\n')),
+        None => ("", text),
     };
-    if text.trim_end().ends_with(ABSENT) {
+    let rest = authored(rest, head);
+    if rest == ABSENT {
         return None;
     }
-    // The headline can stand before the line on the model.
-    let model = |part: &&str| !(part.starts_with("Family ") && part.contains(", model "));
-    let mut parts = text.trim_start_matches('\n').splitn(3, "\n\n");
-    let opening = parts.by_ref().take(2).filter(model).collect::<Vec<_>>();
-    let text = opening.into_iter().chain(parts).collect::<Vec<_>>();
+    let parts = [headline, rest].into_iter().filter(|s| !s.is_empty());
     // Masked before it is cut: a part of a secret has no shape.
-    let text = inert(&redact(&text.join("\n\n")));
+    let text = inert(&redact(&parts.collect::<Vec<_>>().join("\n\n")));
     let text = text.trim_matches('\n').trim_end();
-    (!text.trim().is_empty()).then(|| fitted(text, MOST))
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+/// `text`, which follows the headline, without what roles puts around the author's words.
+fn authored<'a>(text: &'a str, head: &str) -> &'a str {
+    let (first, below) = text.split_once("\n\n").unwrap_or((text, ""));
+    let mut text = match first.starts_with("Family ") && first.contains(", model ") {
+        true => below,
+        false => text,
+    };
+    let passed = format!("Release tests passed at this head ({head}).");
+    let result = RESULTS
+        .iter()
+        .find_map(|line| text.rfind(&format!("{line}{passed}")));
+    if let Some(end) = result {
+        text = &text[..end];
+    }
+    // The first line of the Ready stood above a heading that has nothing else before it.
+    let heading = |text: &str, line: &str| match text.rfind(line) {
+        Some(at) => Some((at, at + line.len())),
+        None => text.starts_with(&line[2..]).then_some((0, line.len() - 2)),
+    };
+    if let Some((end, from)) = heading(text, REMARKS) {
+        let remarks = text[from..].trim_end();
+        if !remarks.contains("\n\n") && remarks.lines().count() <= MOST_REMARKS {
+            text = &text[..end];
+        }
+    }
+    if let Some((end, _)) = heading(text, FORMATTER) {
+        text = &text[..end];
+    }
+    text.trim_matches('\n').trim_end()
 }
 
 /// It closes nothing, mentions nobody and hides nothing. A space of no width parts the
@@ -55,34 +96,49 @@ fn inert(text: &str) -> String {
     let keep = |c: &char| !c.is_control() || matches!(c, '\n' | '\t');
     let text: String = text.chars().filter(keep).collect();
     let text = text.replace("<!--", "<\u{200b}!--");
-    let text = CLOSING.replace_all(&text, "${1}\u{200b}${2}");
+    let text = ACTION.replace_all(&text, "${1}\u{200b}${2}");
     MENTION.replace_all(&text, "${1}@\u{200b}${2}").into_owned()
 }
 
-/// At most `most` characters of it, in whole paragraphs where it has any. A code block that
-/// is open at the end is closed, or it would hold what follows.
+/// At most `most` characters of it, in whole paragraphs, with the line that says that it is
+/// cut. That line alone stands there if no paragraph fits.
 fn fitted(text: &str, most: usize) -> String {
-    let end = text.char_indices().nth(most).map(|(end, _)| end);
-    let shown = end.map_or(text, |end| {
-        let head = &text[..end];
-        head.rfind("\n\n").map_or(head, |at| &head[..at]).trim_end()
-    });
-    let mut scan = Scan::default();
-    for line in shown.lines() {
-        scan.plain(line);
+    let whole = closed(text);
+    if whole.chars().count() <= most {
+        return whole;
     }
-    let mut fitted = shown.to_owned();
-    if let Some(close) = scan.close() {
-        fitted += &format!("\n{close}");
+    let room = most.saturating_sub(CUT.chars().count() + 2);
+    let end = text
+        .char_indices()
+        .nth(room)
+        .map_or(text.len(), |(at, _)| at);
+    // A paragraph can end right there.
+    let reach = text.get(..end + 2).unwrap_or(&text[..end]);
+    let ends = reach.rmatch_indices("\n\n");
+    let mut shown = ends.map(|(at, _)| closed(text[..at].trim_end()));
+    match shown.find(|shown| shown.chars().count() <= room) {
+        Some(shown) => format!("{shown}\n\n{CUT}"),
+        None => CUT.to_owned(),
     }
-    if end.is_some() {
-        fitted += &format!("\n\n{CUT}");
-    }
-    fitted
 }
 
-/// As it stands in the description.
-pub(super) fn part(said: &str) -> String {
+/// A code block that is open at the end is closed, or it would hold what follows.
+fn closed(text: &str) -> String {
+    let mut scan = Scan::default();
+    for line in text.lines() {
+        scan.plain(line);
+    }
+    match scan.close() {
+        Some(close) => format!("{text}\n{close}"),
+        None => text.to_owned(),
+    }
+}
+
+/// As it stands in a description between `before` and `after`, which count too.
+pub(super) fn part(said: &str, before: &str, after: &str) -> String {
+    let count = |s: &str| s.chars().count();
+    let around = count(before) + count(after) + count(BEGIN) + count(END) + 2;
+    let said = fitted(said, MOST.saturating_sub(around));
     format!("{BEGIN}\n{said}\n{END}")
 }
 
@@ -114,63 +170,120 @@ impl Intent {
     /// them, or somebody took the marker out.
     pub(super) fn place(&self, body: &str, said: &str) -> Option<String> {
         let marker = self.marked(body)?;
-        let part = part(said);
-        let mut lines = lines(&body[..marker]);
-        let begin = lines.find(|(_, line)| *line == BEGIN);
-        let end = lines.find(|(_, line)| *line == END);
-        let Some(((begin, _), (end, _))) = begin.zip(end) else {
-            return Some(format!("{}{part}\n\n{}", &body[..marker], &body[marker..]));
+        let Some(earlier) = earlier(&body[..marker]) else {
+            let (before, after) = (&body[..marker], format!("\n\n{}", &body[marker..]));
+            return Some(format!("{before}{}{after}", part(said, before, &after)));
         };
-        let earlier = begin.start..end.end;
+        let (before, after) = (&body[..earlier.start], &body[earlier.end..]);
+        let part = part(said, before, after);
         // An edit on the forge's page can have changed the line ends.
-        if body[earlier.clone()].replace("\r\n", "\n") == part {
+        if body[earlier].replace("\r\n", "\n") == part {
             return None;
         }
-        Some(format!(
-            "{}{part}{}",
-            &body[..earlier.start],
-            &body[earlier.end..]
-        ))
+        Some(format!("{before}{part}{after}"))
     }
+}
+
+/// The part of an earlier Ready: the last one that has both its lines, with neither of them
+/// between. Where a person took out one line, what is there is theirs from then on.
+fn earlier(body: &str) -> Option<Range<usize>> {
+    let (mut begin, mut found) = (None, None);
+    for (place, line) in lines(body) {
+        if line == BEGIN {
+            begin = Some(place.start);
+        } else if line == END
+            && let Some(start) = begin.take()
+        {
+            found = Some(start..place.end);
+        }
+    }
+    found
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
-    const FIRST: &str = "[claude] Ready for task demo#12 at abc";
+    const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const MODEL: &str = "Family claude, model claude-opus-5-6. ";
+
+    fn said(headline: Option<&str>, text: &str) -> Option<String> {
+        let text = format!("[claude] Ready for task demo#12 at {HEAD}\n\n{text}");
+        let mut body = json!({"text":text});
+        if let Some(headline) = headline {
+            body["headline"] = json!(headline);
+        }
+        of(&body, HEAD, 12)
+    }
 
     #[test]
     fn only_the_authors_words_are_kept() {
-        let model = "Family claude, model claude-opus-5-6. ";
-        let result =
-            "The bridge added this result after the author's text above.\n\nRelease tests passed.";
-        for (text, said) in [
+        let after = format!("{}Release tests passed at this head ({HEAD}).", RESULTS[0]);
+        let alone = format!("{}Release tests passed at this head ({HEAD}).", RESULTS[1]);
+        let remarks = format!("{REMARKS}check incomplete: a\nb skipped: c");
+        let errors = format!("{FORMATTER}Diff in a.rs\n\nDiff in b.rs");
+        let list = "- #41 done.\n\n- #43 too.";
+        for (text, kept) in [
+            (format!("{MODEL}\n\n{list}"), Some(list)),
             (
-                format!(
-                    "{FIRST}\n\nIt is faster.\n\n{model}\n\n- #41 done.\n\n- #43 too.\n\n{result}"
-                ),
-                Some("It is faster.\n\n- #41 done.\n\n- #43 too."),
+                format!("{MODEL}\n\n{list}{after}\n\nTree b.{remarks}"),
+                Some(list),
             ),
-            (format!("{FIRST}\n\n{model}\n\nDone."), Some("Done.")),
+            (format!("{MODEL}\n\n{list}{errors}{after}"), Some(list)),
+            (format!("{MODEL}\n\n{list}{errors}{remarks}"), Some(list)),
             (
-                format!("{FIRST}\n\nOne.\n\nTwo.\n\nThree."),
-                Some("One.\n\nTwo.\n\nThree."),
+                format!("{MODEL}\n\n{list}\n\nCloses #41\nPart of #12\n"),
+                Some(list),
             ),
-            (
-                format!("{FIRST}\n\nDone.\n\nCloses #41\nPart of #12\n"),
-                Some("Done."),
-            ),
-            (
-                format!(
-                    "{FIRST}\n\n{model}\n\n{ABSENT}\n\nThe bridge added this result.\n\nPassed."
-                ),
-                None,
-            ),
-            (format!("{FIRST}\n\n{model}"), None),
-            (format!("{FIRST}."), None),
+            (format!("{MODEL}\n\n{ABSENT}{alone}"), None),
+            (format!("{MODEL}\n\n{ABSENT}{remarks}"), None),
+            (MODEL.to_owned(), None),
+            (String::new(), None),
+            (remarks[2..].to_owned(), None),
+            (errors[2..].to_owned(), None),
         ] {
-            assert_eq!(of(&text, 12).as_deref(), said, "{text}");
+            assert_eq!(said(None, &text).as_deref(), kept, "{text}");
+        }
+    }
+
+    #[test]
+    fn words_like_those_of_roles_stay_the_authors() {
+        let headline = "Family plans, model cars and more.";
+        for words in [
+            "The bridge added this result to the page.\n\nMore.".to_owned(),
+            format!("One.{}By hand.\n\nMore.", RESULTS[0]),
+            format!("It no longer says so: {ABSENT}"),
+            format!("One.{REMARKS}None.\n\nMore."),
+            "Family names, model numbers.\n\nMore.".to_owned(),
+        ] {
+            let text = format!("{headline}\n\n{MODEL}\n\n{words}");
+            let kept = format!("{headline}\n\n{words}");
+            assert_eq!(said(Some(headline), &text), Some(kept));
+        }
+        let text = format!("{headline}\n\n{MODEL}\n\n{ABSENT}");
+        assert_eq!(said(Some(headline), &text), None);
+    }
+
+    #[test]
+    fn no_word_of_the_forges_settings_acts_on_an_issue() {
+        for (text, apart) in [
+            ("Erledigt #3", "Erledigt| #3"),
+            (
+                "schlie\u{df}t: owner/words#3",
+                "schlie\u{df}t|: owner/words#3",
+            ),
+            (
+                "Done https://forge.example/o/r/issues/3",
+                "Done| https://forge.example/o/r/issues/3",
+            ),
+            ("Done !3, (#4) and **#5**", "Done| !3, (#4) and| **#5**"),
+            (
+                "#3 is done. See https://forge.example/",
+                "#3 is done. See https://forge.example/",
+            ),
+        ] {
+            assert_eq!(inert(text), apart.replace('|', "\u{200b}"));
         }
     }
 
@@ -180,24 +293,47 @@ mod tests {
         let text = "Yes, @writer. Fixes #3\n\n(@writer) **Closes**: #3, resolves owner/words#3\n\n\
                     Closes the gap in #3, for a@writer.example.\n\n<!-- fixes #3 -->\n\n\
                     ```text\n@writer closes #3";
-        let said = of(&format!("{FIRST}\n\n{text}"), 12).unwrap();
+        let said = closed(&said(None, text).unwrap());
         let shown = include_str!("../../../tests/fixtures/ready.md");
         assert_eq!(format!("{said}\n"), shown);
         // Only what nobody sees was added, and the end of the open block.
         assert_eq!(said.replace('\u{200b}', ""), format!("{text}\n```"));
-        assert!(said.contains("Closes the gap in #3, for a@writer.example."));
+        assert!(said.contains("Closes the gap in\u{200b} #3, for a@writer.example."));
     }
 
     #[test]
     fn a_long_text_is_cut_at_a_paragraph() {
+        let cut = CUT.len() + 2;
         assert_eq!(fitted("One.\n\nTwo.", 10), "One.\n\nTwo.");
-        assert_eq!(fitted("One.\n\nTwo.", 9), format!("One.\n\n{CUT}"));
-        assert_eq!(fitted("éééé", 2), format!("éé\n\n{CUT}"));
+        let long = "Two. ".repeat(20);
+        let text = format!("\u{e9}ne.\n\n{long}\n\nThree.");
+        assert_eq!(fitted(&text, 4 + cut), format!("\u{e9}ne.\n\n{CUT}"));
+        assert_eq!(fitted(&text, 3 + cut), CUT);
+        assert_eq!(fitted(&long, 60), CUT);
+        // The end of the code block counts too.
+        let text = format!("- One:\n\n  ~~~~sh\n  a\n\n  b{long}\n  ~~~~");
+        let shown = "- One:\n\n  ~~~~sh\n  a\n  ~~~~";
         assert_eq!(
-            fitted("- One:\n\n  ~~~~sh\n  a\n\n  b\n  ~~~~", 24),
-            format!("- One:\n\n  ~~~~sh\n  a\n  ~~~~\n\n{CUT}")
+            fitted(&text, shown.len() + cut),
+            format!("{shown}\n\n{CUT}")
+        );
+        assert_eq!(
+            fitted(&text, shown.len() + cut - 1),
+            format!("- One:\n\n{CUT}")
         );
         // A code span is no open block.
         assert_eq!(fitted("```a``` is one.", 99), "```a``` is one.");
+    }
+
+    #[test]
+    fn what_stands_around_the_words_counts_for_the_limit() {
+        let said = vec!["A line of it."; 6000].join("\n\n");
+        for around in [0, 30_000] {
+            let before = "b".repeat(around);
+            let whole = format!("{before}{}after", part(&said, &before, "after"));
+            let count = whole.chars().count();
+            assert!((MOST - 20..=MOST).contains(&count), "{count}");
+            assert!(whole.contains(&format!("of it.\n\n{CUT}\n{END}")));
+        }
     }
 }
