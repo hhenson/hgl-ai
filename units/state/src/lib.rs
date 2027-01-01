@@ -151,6 +151,8 @@ struct Event<'a> {
     request: Result<Option<requests::Request>, ()>,
     confirmed_ready: Option<PendingReady>,
     moved_comments: Vec<(u64, Task, Task)>,
+    // The review of a comment whose edit names neither it nor the pull request.
+    parent: Option<u64>,
     // Progress of a build that is in `Picture::ended_builds`.
     over: bool,
     // `Picture::far`: the task that it changes is rendered later.
@@ -171,6 +173,7 @@ impl<'a> Event<'a> {
             request: Ok(None),
             confirmed_ready: None,
             moved_comments: Vec::new(),
+            parent: None,
             over: false,
             far: false,
         };
@@ -246,6 +249,15 @@ impl<'a> Event<'a> {
             .or_else(|| self.gate_pr())
             .or_else(|| self.field("pr").as_u64())?;
         Some((repo.into(), pr))
+    }
+    // The comment of a forge event, by the number that it is on.
+    fn comment(&self) -> Option<Comment> {
+        if self.kind != "evt.forge.comment" {
+            return None;
+        }
+        let repo = self.about["repo"].as_str()?;
+        let number = self.b["number"].as_u64()?;
+        Some(((repo.into(), number), self.b["comment"].as_u64()?))
     }
     fn head(&self) -> Option<&str> {
         self.about["head"]
@@ -697,6 +709,8 @@ impl Recipient {
 }
 
 type TurnKey = (String, String);
+// The repository, the number of the issue or pull request, and the comment.
+type Comment = ((String, u64), u64);
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Picture {
@@ -770,6 +784,9 @@ struct Picture {
     // The seats whose last admission was their task's closure.
     closes: BTreeSet<String>,
     table: pipeline::Table,
+    // The comments of which the first event named no pull request and was no
+    // creation. A later one can show that the number is a pull request's.
+    guesses: BTreeSet<Comment>,
     fleet: fleet::Fleet,
     #[serde(skip)]
     threads: BTreeMap<Task, Arc<thread::Thread>>,
@@ -980,34 +997,51 @@ impl Picture {
         if e.kind != "evt.forge.comment" || !e.about["pr"].is_null() {
             return;
         }
-        if let (Some(repo), Some(number), Some(id)) = (
-            e.about["repo"].as_str(),
-            e.b["number"].as_u64(),
-            e.b["comment"].as_u64(),
-        ) && self.table.has_comment(&(repo.into(), number), id)
+        if let Some((key, id)) = e.comment()
+            && self.table.has_comment(&key, id)
         {
+            let number = key.1;
             if e.about["issue"] == number {
                 remove(&mut e.about, &["issue"]);
             }
             e.about["pr"] = json!(number);
+            e.parent = self.table.comment_review(&key, id);
         }
     }
     // An edit without the pull request can also come before the event that names
-    // it. Its piece is then in the thread of an issue with that number.
-    fn take_comment(&self, task: &Task, e: &mut Event) {
-        if e.kind == "evt.forge.comment"
-            && let (Some((repo, issue)), Some(id)) = (e.pr(), e.b["comment"].as_u64())
-        {
-            let from = Task { repo, issue };
-            if from != *task
-                && self
-                    .threads
-                    .get(&from)
-                    .is_some_and(|thread| thread.comments.contains_key(&id))
-            {
-                e.moved_comments.push((id, from, task.clone()));
-            }
+    // it. It was then folded as an issue's with that number, and has to be folded
+    // again. An event of this comment that `table` knows cannot have been.
+    fn finds_comment(&self, e: &Event) -> Option<Comment> {
+        let (key, id) = e.comment().filter(|_| !e.about["pr"].is_null())?;
+        (!self.table.has_comment(&key, id) && self.has_guess(&key, id)).then_some((key, id))
+    }
+    fn has_guess(&self, key: &(String, u64), id: u64) -> bool {
+        let task = Task {
+            repo: key.0.clone(),
+            issue: key.1,
+        };
+        self.guesses.contains(&(key.clone(), id))
+            || self
+                .threads
+                .get(&task)
+                .is_some_and(|thread| thread.has_known(id))
+    }
+    // A creation without the pull request settles that it is an issue's comment.
+    // The thread then tells so.
+    fn settle_guess(&mut self, e: &Event) {
+        let Some((key, id)) = e.comment().filter(|_| e.about["pr"].is_null()) else {
+            return;
+        };
+        if e.b["kind"] == "comment-created" && self.guesses.remove(&(key.clone(), id)) {
+            let link = late::Link::Comment(key.0, key.1, id);
+            self.points.retain(|point| point.link != link);
         }
+    }
+    // The comment of an edit or a deletion that is the first event of it, and
+    // names no pull request.
+    fn guess(&self, e: &Event) -> Option<Comment> {
+        let (key, id) = e.comment().filter(|_| e.about["pr"].is_null())?;
+        (e.b["kind"] != "comment-created" && !self.has_guess(&key, id)).then_some((key, id))
     }
     // False means earlier evidence invalidated an indexed NOTE event.
     async fn fold(&mut self, hub: &dyn Hub, e: &mut Event<'_>, reading: &Reading) -> Result<bool> {
@@ -1017,6 +1051,8 @@ impl Picture {
         }
         self.find_comment_pr(e);
         self.keep_point(e, reading.policy.points);
+        self.guesses.extend(self.guess(e));
+        self.settle_guess(e);
         self.through = e.msg.place.seq;
         self.ids.insert(e.msg.env.id.clone(), self.through);
         let mut changes = BTreeMap::new();
@@ -1092,7 +1128,6 @@ impl Picture {
                 "evt.coordinator.decision" | "evt.bridge.note" | "evt.bridge.turn"
             )
         {
-            self.take_comment(&t, e);
             tasks.insert(t);
         }
         // Progress can identify a waiting task even if the result did
@@ -1962,10 +1997,11 @@ impl Picture {
     }
 
     // A more precise PR link can move a review and its comments even
-    // when no event was skipped. Retire obsolete parts in the same pass.
+    // when no event was skipped. Retire obsolete parts in the same pass, and the
+    // task that an edit without the pull request had made.
     // A late event can likewise leave a repository with no duration.
     fn retires(&self, kind: &str) -> bool {
-        self.last_excluded.is_some() || matches!(kind, "thread" | "timeline" | "usual")
+        self.last_excluded.is_some() || matches!(kind, "task" | "thread" | "timeline" | "usual")
     }
     fn withdraw(&mut self, key: String, kind: &str, old: &Value, excluded: Option<&Value>) {
         let folded = excluded
@@ -2254,6 +2290,7 @@ impl Projector {
             && disposition(msg).is_none()
             && p.fleet.requests.late_source(&event).is_none()
             && !p.table.needs_discovery(&event)
+            && p.finds_comment(&event).is_none()
     }
 
     /// Handle an event that needs more than one fold before the service takes
@@ -2624,4 +2661,56 @@ async fn a_full_read_renders_a_task_once() {
     let whole = Projector::saving_as("another", 1_000);
     whole.load(hub.as_ref()).await.unwrap();
     assert_eq!(renders(&whole).await, 1);
+}
+
+// A comment whose creation state has seen is no guess, also once it is deleted.
+#[tokio::test]
+async fn a_late_edit_of_a_deleted_issue_comment_keeps_no_guess() {
+    let (bus, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+    let ctx = Ctx {
+        unit: "state".into(),
+        hub: Arc::new(bus.connect("state")),
+    };
+    let event = |seq: u64, kind: &str, id: u64| {
+        macro_rules! example {
+            ($name:literal) => {
+                include_str!(concat!(
+                    "../../../contracts/forge/evt.forge.comment.v1.examples/ok/",
+                    $name
+                ))
+            };
+        }
+        let text = match kind {
+            "comment-created" => example!("created-with-text.json"),
+            "comment-edited" => example!("edited-reply.json"),
+            _ => example!("deleted.json"),
+        };
+        let mut v: Value = serde_json::from_str(text).unwrap();
+        v["env"]["id"] = json!(format!("event-{seq}"));
+        v["env"]["about"] = json!({"repo":"demo","issue":17});
+        v["body"]["number"] = json!(17);
+        v["body"]["comment"] = json!(id);
+        let wire = serde_json::to_vec(&v).unwrap();
+        Message::decode(&wire, Place::new(EVENTS, seq)).unwrap()
+    };
+    let (created, edited, deleted) = ("comment-created", "comment-edited", "comment-deleted");
+    let p = Projector::default();
+    let mut seq = 0;
+    for (id, kinds, guesses) in [
+        (501, vec![created, deleted, edited, deleted, edited], 0),
+        // The creation comes last, and settles the guess.
+        (502, vec![edited, created, deleted, edited], 0),
+        (503, vec![deleted, created, deleted, edited], 0),
+        (504, vec![edited, edited], 1),
+    ] {
+        for kind in kinds {
+            seq += 1;
+            let handled = p.handle(&ctx, &event(seq, kind, id)).await;
+            assert_eq!(handled, Handled::Done, "{kind} {id}");
+        }
+        let slot = p.0.slot.lock().await;
+        let picture = slot.as_ref().unwrap();
+        assert_eq!(picture.guesses.len(), guesses, "{id}");
+        assert_eq!(picture.points.len(), guesses, "{id}");
+    }
 }

@@ -237,9 +237,11 @@ edit. The next whole body removes both.
 A comment made on a pull request has its number as `pr` in the thread
 (hgl-ai#7217), from `about.pr` of its event. One without `pr` is not proved to be
 on the issue: an older fold did not keep it. A full read fills it in. An edit
-without `about.pr` follows the comment's other events, in either order. A deletion
-without it does so once an earlier event placed the comment in a task by its pull
-request. A deletion that comes before its comment leaves no mark.
+without `about.pr` follows the comment's other events, in either order. So does a
+deletion without it. Until an event names the pull request, such an edit counts as one
+of an issue with that number. That event then folds again from before the edit, as a
+late link does ("Start", below), with the review that it names, and a task that only such edits had made is withdrawn
+(hgl-ai#8180). A deletion that comes before its comment leaves no mark in the thread.
 
 The task's `headline` is from its newest Ready that states one (hgl-ai#3881).
 
@@ -379,7 +381,8 @@ document. The comparison is due until a picture is saved after it.
 A new pull request can have events before the one that names its task: the forge
 states its reviews before its opening. That late link decides who owned those
 events (hgl-ai#4445). Before the first event of a pull request without a task,
-state keeps a copy of the picture in memory, for the last 8 of them. It shares
+and before an edit or deletion that is the first event of its comment and names no pull
+request, state keeps a copy of the picture in memory, for the last 8 of them. It shares
 the tasks and documents that do not change. The link then folds again from there:
 the events of that pull request, and whatever came between. The result is that of
 a full fold, and the saved picture stays. If the picture was saved in between, it
@@ -421,6 +424,8 @@ A full read of the index takes minutes. State does one when
 - a late link names the task of a pull request whose first events are before
   every copy: more than 8 others without a task came since, or state started or
   read everything since, and the saved picture has them already;
+- an event shows that a comment is on a pull request, and no copy is left from before
+  the comment's first edit;
 - a late link of one head moves an event from one task to another, and state
   has not read everything since its start: the old task can have documents
   that only a full read finds;
