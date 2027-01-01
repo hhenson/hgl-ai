@@ -1783,6 +1783,7 @@ impl Lane {
         let after_failure = Some(self.after_failure(r));
         let step_usual_ms = self.step_usual_ms(r, &recipe, &build_only, scope.times);
         let opts = driver::Options {
+            resume: crate::plan::resume::load(h, r, digest(text.as_bytes())).await?,
             program_ids: diagnostic.then_some(program_ids),
             admission: self
                 .admission

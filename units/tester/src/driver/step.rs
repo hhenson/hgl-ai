@@ -511,7 +511,7 @@ impl StepContext<'_> {
                     .steps
                     .iter()
                     .any(|s| s.needs().contains(&needed));
-            self.exec.settle(&spec, keep);
+            done.summary.unchanged = self.exec.settle(&spec, keep);
         }
         done
     }

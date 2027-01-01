@@ -120,6 +120,32 @@ the reasons of the step's failed tests, in at most the lines that one test
 has for them, and ends with the end of its log. A test of an XML report has
 its reasons from there, as text without the tags. If the reports give none, the step's log is searched.
 
+On a coordinator retry of a partly completed run, the tester saves the
+remaining names in `retry_steps` when it binds `req.tester.again`. The
+request identifies the original run. Its frozen selectors stay unchanged.
+The tester checks the source record, build, head, platform, packed recipe
+revision and plan before counting earlier passes. It follows direct retry
+links through fetch and scratch failures before scheduling. A blocked dependent
+waits again. A dependency excluded by the plan keeps its consumers blocked
+without making their other inputs run again.
+The tester reruns prerequisites that changed files or whose
+file changes are unknown. It rechecks all consumers of regenerated inputs,
+including read-only checks.
+A failure survives compaction of oversized results and ends
+automatic retries.
+
+A carried row names its original execution in `carried_from` and retains
+its flakiness and reported case counts. Older passes with only a combined
+count carry together. If one must run again or unfinished output cannot
+be separated from that count, the group runs again. Only executed steps contribute
+timing and flake samples. Retry durations are compared within the same
+remaining step list.
+
+The verdict covers the whole plan in recipe order. Follow `retry_of` for
+the original passes and logs, including across successive retries. Landing
+and release still require their usual complete proof from that verdict.
+A kept gate still permits only one run. Manual `again` repeats the plan.
+
 The result event of an `again` names the run that it retries in `retry_of`. If
 that run came from `fresh`, or retries one that did, `replaces` names the
 verdict that `fresh` put out of force. `note.test` has no `retry_of`, and has
