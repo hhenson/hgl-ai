@@ -260,6 +260,7 @@ impl Lander {
         for platform in &planned.platforms {
             waits.push(match gate.state(self.hub.as_ref(), platform).await {
                 Ok(State::Pass(work)) => {
+                    j.begun = true;
                     if work.base.is_none()
                         && own.iter().any(|row| {
                             row.is_of(&gate.ask.request, gate.unit, platform)

@@ -910,7 +910,7 @@ impl Lander {
         );
         judge.started = match lane.train {
             Some(_) => lane.started.contains(&ask.request),
-            None => j.running || !j.work.is_empty() || j.passed_stack.is_some(),
+            None => j.running || j.begun || !j.work.is_empty(),
         };
         j.standing = judge
             .standing(

@@ -212,8 +212,6 @@ struct Lane {
     train: Option<train::Train>,
     /// The members of the gate that is saved: a label that only delays a start is late.
     started: BTreeSet<String>,
-    /// The next look forms another group, so such a label counts for each of them.
-    afresh: bool,
     /// The tip of a finished gate that stays while the forge reads labels again, and until when.
     rereads: Option<(String, Time)>,
     batch: Batch,
@@ -269,7 +267,6 @@ impl Lane {
             stack: Stack::default(),
             train: None,
             started: BTreeSet::new(),
-            afresh: false,
             rereads: None,
             batch: Batch::Unavailable,
             flow_destination: false,
@@ -376,6 +373,8 @@ struct Judged {
     gating: bool,
     /// The builder or the tester has work of it now.
     running: bool,
+    /// A platform has passed on top of asks ahead. That alone lets nothing land.
+    begun: bool,
     /// At least one platform failed, even if other platforms still need a result.
     gate_failed: bool,
     /// Its gate stands on asks ahead, or waits for one of them. A gate that cannot be

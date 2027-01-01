@@ -181,6 +181,37 @@ async fn a_passed_stack_lands_under_a_label_that_only_delays_a_start() -> Result
     Ok(())
 }
 
+/// The gate of the second has passed on one platform, and the build on the other counts no more.
+#[tokio::test]
+async fn a_stacked_gate_with_one_pass_goes_on_under_a_label_that_only_delays_a_start() -> Result<()>
+{
+    let rig = rig_with(&CHECKS, &[(SAME[0], "2\n")]).await?;
+    let set = set_up(rig, Work::Slow("demo"), 6).await?;
+    figures(&set.0, 6, 3)?;
+    let rows = units().replacen(
+        "units.demo]\nverdicts=['linux-x86_64']",
+        "units.demo]\nverdicts=['linux-x86_64','macos-arm64']",
+        1,
+    );
+    Fleet::rows(set.0.dir.path(), &rows)?;
+    let run = asked_of(set, &SAME[..2], "").await?;
+    run.until(|hub| gates(hub).len() == 4).await?;
+    let (builder, tester) = (run.fleet.hub("builder"), run.fleet.hub("tester"));
+    let all = stated(&run.hub, GATE);
+    for m in all.iter().filter(|m| m.body["issue"] == 35) {
+        let [id, base, head] = ["id", "base", "head"].map(|k| m.body[k].as_str().unwrap());
+        let tree = run.fleet.rig.primary.merge_tree(base, head).await?;
+        let (tree, work) = (tree.unwrap(), Work::Pass);
+        answer_gate(builder.as_ref(), tester.as_ref(), work, m, id, &tree).await?;
+    }
+    replace(&run, 35).await?;
+    starts_later(&run, 35).await?;
+    run.until_or_refused(|hub| gates(hub).len() == 5).await?;
+    assert_eq!(asked_for(&run.hub)[4], 35);
+    run.running.stop().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_hold_below_the_passing_tip_prevents_the_whole_landing() -> Result<()> {
     let run = begun(&SAME[..2], (6, 3), "").await?;

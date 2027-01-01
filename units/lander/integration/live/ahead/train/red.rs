@@ -1451,6 +1451,12 @@ async fn a_wait_label_counts_again_once_the_group_needs_another_gate() -> Result
     play.stop().await
 }
 
+/// Line 5 says that the finished gate waits for the forge.
+fn stays(hub: &MemoryHub, pr: u64) -> bool {
+    let last = told(hub, pr).pop();
+    last.is_some_and(|m| row(&m, 5).1.contains("stays while the forge reads"))
+}
+
 /// The event comes first, and the forge reads the labels later. The finished gate stays until
 /// then. A hold that is read ends it, and so does a forge that reads nothing in time.
 async fn stays_for_the_forge(label: &str, flow: bool, reads: bool) -> Result<()> {
@@ -1473,11 +1479,10 @@ async fn stays_for_the_forge(label: &str, flow: bool, reads: bool) -> Result<()>
     let before = requests(&play.run).len();
     play.answer().await?;
     is_told(&play, 35, label).await?;
-    let stays = |hub: &MemoryHub| {
-        let last = told(hub, 34).pop().unwrap();
-        row(&last, 5).1.contains("stays while the forge reads")
-    };
-    play.run.until(stays).await?;
+    // The one that is unread says so too.
+    play.run
+        .until(|hub| stays(hub, 34) && stays(hub, 35))
+        .await?;
     assert_eq!(saved(&play.run.hub), [34, 35]);
     assert!(pushes(&play.run).is_empty());
     if reads {
@@ -1510,6 +1515,107 @@ async fn a_passed_group_ends_by_a_hold_once_read_or_when_nothing_is_read_in_time
     stays_for_the_forge("later", false, false).await
 }
 
+/// The label of the first is read, and that of the second between two looks.
+#[tokio::test]
+async fn a_passed_group_stays_whole_when_two_labels_come_and_one_is_read_later() -> Result<()> {
+    let mut play = pair_with_a_wait_label().await?;
+    let before = requests(&play.run).len();
+    play.answer().await?;
+    is_labelled(&play, 34, &["tier-2", "later"]).await?;
+    is_told(&play, 35, "later").await?;
+    caught_up(&play.run).await?;
+    play.run.lander.exercise_round("demo").await?;
+    assert_eq!(saved(&play.run.hub), [34, 35]);
+    is_read(&play, 35).await?;
+    play.run
+        .until(|hub| landings(hub) == [34, 35] || saved(hub).len() < 2)
+        .await?;
+    assert_eq!(landings(&play.run.hub), [34, 35]);
+    assert_eq!(requests(&play.run).len(), before);
+    play.stop().await
+}
+
+#[tokio::test]
+async fn the_only_member_of_a_gate_says_that_it_waits_for_the_forge() -> Result<()> {
+    let mut play = stack_of(&UNITS[..1], Work::Pass, 24, |_, _| false).await?;
+    delays_a_start(&play.run)?;
+    play.answer().await?;
+    is_told(&play, 34, "later").await?;
+    play.run.until(|hub| stays(hub, 34)).await?;
+    assert_eq!(saved(&play.run.hub), [34]);
+    is_read(&play, 34).await?;
+    play.run.until(|hub| landings(hub) == [34]).await?;
+    play.stop().await
+}
+
+/// The label comes once the look has read #35, and before the gate of the same members on
+/// another platform is saved.
+#[tokio::test]
+async fn a_wait_label_since_the_look_counts_for_a_gate_on_other_platforms() -> Result<()> {
+    let mut play = whole_stack_of(&FOUR[..3], Work::Pass, 24, |_, _| false).await?;
+    delays_a_start(&play.run)?;
+    play.run.fleet.figures(&format!(
+        "train_reads=1\nretry_seconds={RETRY}\nlease_seconds={}",
+        3 * RETRY
+    ))?;
+    let before = requests(&play.run).len();
+    one_platform(&play)?;
+    play.answer().await?;
+    caught_up(&play.run).await?;
+    let lander = play.run.lander.clone();
+    let hub = play.run.hub.clone();
+    let mut round = Box::pin(async move { lander.exercise_round("demo").await });
+    let last = held_at(&hub, round.as_mut(), "get:doc.forge.risk.demo.36", |_| true).await;
+    is_labelled(&play, 35, &["tier-2", "later"]).await?;
+    last.open();
+    round.await?;
+    play.run.until(|hub| gates(hub).len() > before).await?;
+    assert_eq!(saved(&hub), [34, 36]);
+    for job in &requests(&play.run)[before..] {
+        assert_eq!(play.members(job).await?, BTreeSet::from([34, 36]));
+    }
+    play.stop().await
+}
+
+/// A probe that passed counts no more, so the group starts again from its whole gate.
+#[tokio::test]
+async fn a_wait_label_counts_again_once_the_search_is_stale() -> Result<()> {
+    let red: Rule = |prs, _| prs.contains(&37);
+    let mut play = whole_stack_of(&FOUR, Work::BuildFails, 24, red).await?;
+    delays_a_start(&play.run)?;
+    let passed = |hub: &MemoryHub| {
+        let gate = last_of(hub, KEY)["train_gate"].clone();
+        gate["search"]["passed"]
+            .as_object()
+            .map(|all| all.keys().cloned().collect::<Vec<_>>())
+            .unwrap_or_default()
+    };
+    while passed(&play.run.hub).is_empty() {
+        assert!(!play.step(|_| false).await?);
+    }
+    let before = requests(&play.run).len();
+    for key in passed(&play.run.hub) {
+        let hub = play.run.fleet.hub(key.split('.').nth(1).unwrap());
+        let mut doc = hub.doc_get(&key).await?.unwrap();
+        doc.value["replaced"] = json!({"by":"20261220-070100-ab0009"});
+        hub.doc_update(&key, doc.value, doc.revision).await?;
+    }
+    is_labelled(&play, 36, &["tier-2", "later"]).await?;
+    play.answer().await?;
+    play.run.until(|hub| gates(hub).len() > before).await?;
+    assert_eq!(saved(&play.run.hub), [34, 35, 37]);
+    for job in &requests(&play.run)[before..] {
+        assert!(!play.members(job).await?.contains(&36));
+    }
+    play.stop().await
+}
+
+fn one_platform(play: &Play) -> Result<()> {
+    let rows = "tiers.2.review_receipt=false\n\
+                [github.gate.demo.units.repository]\nverdicts=['linux-x86_64']\n";
+    Fleet::rows(play.run.fleet.dir.path(), rows)
+}
+
 /// The platforms of a repository without units are of the gate and not of its members.
 #[tokio::test]
 async fn a_wait_label_counts_again_once_the_gate_has_other_platforms() -> Result<()> {
@@ -1517,10 +1623,7 @@ async fn a_wait_label_counts_again_once_the_gate_has_other_platforms() -> Result
     delays_a_start(&play.run)?;
     let before = requests(&play.run).len();
     is_labelled(&play, 35, &["tier-2", "later"]).await?;
-    Fleet::rows(
-        play.run.fleet.dir.path(),
-        "tiers.2.review_receipt=false\n[github.gate.demo.units.repository]\nverdicts=['linux-x86_64']\n",
-    )?;
+    one_platform(&play)?;
     play.answer().await?;
     play.run
         .until(|hub| saved(hub) == [34] && gates(hub).len() > before)

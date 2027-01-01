@@ -105,10 +105,7 @@ impl Lander {
             .flat_map(|g| g.members.iter())
             .map(|m| &m.request)
             .collect::<BTreeSet<_>>();
-        lane.started = match std::mem::take(&mut lane.afresh) {
-            true => BTreeSet::new(),
-            false => pinned.iter().map(|id| (*id).clone()).collect(),
-        };
+        lane.started = pinned.iter().map(|id| (*id).clone()).collect();
         // Preserve first admission through restarts. Queue order breaks
         // ties between changes first found ready in this look.
         let places: BTreeMap<_, _> = active
@@ -588,33 +585,63 @@ impl Lander {
         let parked =
             solo.and_then(|edit| edit.select(train, &mut ready, &mut plans, &mut candidates));
         let later = matches!(formation, Formation::Later);
-        // Another gate is due where the group, its platforms or its search changed. Look again
-        // without those that may start none, also where this is the look at the later asks.
-        if let Some(old) = active.as_ref().filter(|_| !train.plan_only) {
-            let waits = statuses.iter().any(|(ask, _, judged)| {
-                judged.standing.waits.is_some()
-                    && lane.started.contains(&ask.request)
-                    && candidates.iter().any(|c| c.ask.request == ask.request)
+        // Read once: what lets members stay below is what keeps or ends the search.
+        let current = match active.as_ref().and_then(|old| old.search.as_ref()) {
+            Some(search) => search.current(self.hub.as_ref()).await?,
+            None => true,
+        };
+        let gone: BTreeSet<_> = active
+            .iter()
+            .flat_map(|old| &old.members)
+            .filter(|m| {
+                refused_visits.contains(&m.staged.pr)
+                    || !asks.iter().any(|(ask, _)| ask.request == m.request)
+                    || lane.visits.as_ref().is_some_and(|v| {
+                        v.began(m.staged.pr).is_some() && !v.same_visit(m.staged.pr, &m.visit)
+                    })
+            })
+            .map(|m| &m.request)
+            .collect();
+        // A search is for its members. One that is known to be out ends it at once, also where
+        // the ask stays, as under a hold. One that only waits can be back at the next look.
+        let left = |statuses: &[(&LandAsk, (usize, usize), Judged)], group: &[Candidate<'_>]| {
+            active.as_ref().is_some_and(|old| {
+                let kept_out = |m: &Admission| {
+                    statuses.iter().any(|(ask, _, judged)| {
+                        ask.request == m.request && judged.standing.is_kept_out()
+                    }) && !group.iter().any(|c| c.ask.request == m.request)
+                };
+                let mut members = old.members.iter();
+                old.search.is_some() && members.any(|m| gone.contains(&m.request) || kept_out(m))
+            })
+        };
+        // News of a label comes before the forge has read it. What has passed is not given up
+        // for that, and nothing lands on it: an unread member is out of this look.
+        let unread = active.as_ref().filter(|old| {
+            statuses.iter().any(|(ask, _, judged)| {
+                judged.standing.unread
+                    && judged.main.as_ref() == Some(&old.members[0].staged.main)
+                    && pinned.contains(&ask.request)
+            })
+        });
+        let rereads = !train.plan_only
+            && gone.is_empty()
+            && !left(&statuses, &candidates)
+            && unread.is_some_and(|old| {
+                let over =
+                    |(of, until): &(String, Time)| *of == old.tip().merge && self.now() >= *until;
+                !lane.rereads.as_ref().is_some_and(over)
             });
-            let kept = old.members[..] == ready[..candidates.len()]
-                && plans.last().is_some_and(|p| p.platforms == old.platforms);
-            let current = match &old.search {
-                Some(search) if waits && kept => search.current(self.hub.as_ref()).await?,
-                _ => true,
-            };
-            if waits && !(kept && current) {
-                lane.afresh = true;
-                train.again = true;
-                return Ok(());
-            }
-        }
         // The look can have taken minutes, so a group that is not saved yet is read again.
-        let unsaved = !later
+        // Nothing is saved while the gate of now stays for the forge.
+        let unsaved = !rereads
             && !train.plan_only
             && !candidates.is_empty()
-            && active
-                .as_ref()
-                .is_none_or(|g| g.members[..] != ready[..candidates.len()]);
+            && active.as_ref().is_none_or(|g| {
+                !current
+                    || g.members[..] != ready[..candidates.len()]
+                    || plans.last().is_none_or(|p| p.platforms != g.platforms)
+            });
         if unsaved {
             // No member counts as started that is judged again for it.
             lane.started.clear();
@@ -631,7 +658,8 @@ impl Lander {
             if let Some(news) = self.recheck_group(lane, r, s, group).await? {
                 // These were planned on a tip that is gone.
                 following.clear();
-                if candidates.is_empty() {
+                // A gate that none of its members may go on with ends below.
+                if candidates.is_empty() && active.is_none() {
                     // The next look can say less: why each one left is told here.
                     for (ask, place, judged) in &mut statuses {
                         if grouped.contains(&&ask.request) {
@@ -678,23 +706,7 @@ impl Lander {
             }
         }
         let without_gate = if untested { gate.take() } else { None };
-        let gone = |m: &Admission| {
-            refused_visits.contains(&m.staged.pr)
-                || !asks.iter().any(|(ask, _)| ask.request == m.request)
-                || lane.visits.as_ref().is_some_and(|v| {
-                    v.began(m.staged.pr).is_some() && !v.same_visit(m.staged.pr, &m.visit)
-                })
-        };
-        // A search is for its members. One that is known to be out ends it at once, also where
-        // the ask stays, as under a hold. One that only waits can be back at the next look.
-        let left = active.as_ref().is_some_and(|old| {
-            let kept_out = |m: &Admission| {
-                statuses.iter().any(|(ask, _, judged)| {
-                    ask.request == m.request && judged.standing.is_kept_out()
-                }) && !candidates.iter().any(|c| c.ask.request == m.request)
-            };
-            old.search.is_some() && old.members.iter().any(|m| gone(m) || kept_out(m))
-        });
+        let left = left(&statuses, &candidates);
         // Rejudge the entire group. Any changed visit, parent, plan or member discards the
         // search: at once if a member left, and else once the running work has finished.
         if let (Some(old), Some(next)) = (&active, &mut gate)
@@ -704,7 +716,7 @@ impl Lander {
             next.restart = old.restart.clone();
             next.sent = old.sent.clone();
             if let Some(search) = &old.search {
-                if search.current(self.hub.as_ref()).await? {
+                if current {
                     next.search = Some(search.clone());
                 } else {
                     next.restart();
@@ -715,11 +727,7 @@ impl Lander {
             // their jobs. Only an unchanged, saved gate keeps its ID, or
             // one that takes over the probe under way.
             let mut taken = false;
-            if left
-                && let Some(old) = &active
-                && let Some(search) = &old.search
-            {
-                let current = search.current(self.hub.as_ref()).await?;
+            if left && let Some(old) = &active {
                 taken = next.take_probe(old, &jobs, current)?;
             }
             if !taken {
@@ -734,7 +742,7 @@ impl Lander {
             if let Some(batch) = train.live {
                 self.check_train_enabled(&lane.repo, batch)?;
             }
-            let withdrawn = old.members.iter().any(gone);
+            let withdrawn = !gone.is_empty();
             if let Some(batch) = train.live
                 && let Some(next) = &gate
             {
@@ -781,31 +789,19 @@ impl Lander {
                     .train_ended(h, &lane.repo, old, &jobs, &answers, stop);
                 Box::pin(ended).await?.is_none()
             };
-            // News of a label comes before the forge has read it. What has passed is not given
-            // up for that, and nothing lands on it: an unread member is out of this look.
             let tip = &old.tip().merge;
-            let unread = !carried
-                && !stops
-                && !drains
-                && !train.plan_only
-                && statuses.iter().any(|(ask, _, judged)| {
-                    judged.standing.unread
-                        && judged.main.as_ref() == Some(&old.members[0].staged.main)
-                        && pinned.contains(&ask.request)
-                });
-            if !unread {
+            train.rereads.clear();
+            if rereads && !drains {
+                if lane.rereads.as_ref().is_none_or(|(of, _)| of != tip) {
+                    let until = self.now() + seconds(s.figures.risk_seconds);
+                    lane.rereads = Some((tip.clone(), until));
+                }
+                lane.train_recheck_at = lane.rereads.as_ref().map(|(_, until)| *until);
+                train.rereads = old.members.iter().map(|m| m.staged.pr).collect();
+            } else if drains || unread.is_none() {
                 lane.rereads = None;
-            } else if lane.rereads.as_ref().is_none_or(|(of, _)| of != tip) {
-                let until = self.now() + seconds(s.figures.risk_seconds);
-                lane.rereads = Some((tip.clone(), until));
             }
-            let until = lane.rereads.as_ref().map(|(_, until)| *until);
-            let until = until.filter(|until| self.now() < *until);
-            train.rereads = until.is_some();
-            if until.is_some() {
-                lane.train_recheck_at = until;
-            }
-            if drains || train.rereads {
+            if drains || rereads {
                 train.draining = Some(tip.clone());
                 plans.clear();
             } else {

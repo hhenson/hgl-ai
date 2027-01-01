@@ -88,11 +88,12 @@ a later look can ask about the open pull request.
   A label in both lists is a hold. `wait_labels` count for a group's gate, for an
   individual one and for a stack of them alike. They count again where a new gate is due:
   the group or its platforms changed, its search is stale, or `main` moved. The member is
-  then left out, and line 7 names the label. A change that needs no tests starts no gate, so
+  then left out, and line 7 names the label. An individual gate has begun while the builder
+  has work of it, or once one of its platforms has passed. A change that needs no tests starts no gate, so
   it lands under such a label, but joins no group that needs a gate.
 - **A label the forge told of but has not read yet** leaves the risk document behind the
-  pull. A finished gate then stays for up to `figures.risk_seconds`, and line 5 says so.
-  Nothing lands meanwhile. Once the labels are read, the table above decides; if they are not
+  pull. A finished gate then stays whole for up to `figures.risk_seconds`, and line 5 of its
+  members says so. Nothing lands meanwhile. Once the labels are read, the table above decides; if they are not
   read in time, the group is formed without the member.
 - **Before the push** there is no further read: the [landing](../README.md#service) has Forge
   read the labels of each member again, and the receiver compares the heads itself.
