@@ -9562,6 +9562,7 @@ async fn a_wait_for_many_issues_names_whole_ones_and_counts_the_rest() {
     let issue = |repo: &str, n: u64| json!({"issue":{"repo":repo,"issue":n}});
     let (a, b) = ("a".repeat(100), "b".repeat(100));
     let (c, d) = ("c".repeat(96), "d".repeat(97));
+    let (e, f) = ("e".repeat(90), "f".repeat(90));
     let later = json!({"later-kind":{"any":1}});
     for (list, detail) in [
         (
@@ -9577,7 +9578,11 @@ async fn a_wait_for_many_issues_names_whole_ones_and_counts_the_rest() {
             json!(vec![issue(&a, 1234567); 8]),
             format!("{a}#1234567, and 7 more"),
         ),
-        // Just 200 bytes.
+        // Just 200 bytes, with a count and without.
+        (
+            json!([issue(&a, 41), issue(&e, 42), issue(&f, 43)]),
+            format!("{e}#42, {f}#43, and 1 more"),
+        ),
         (
             json!([issue(&c, 41), issue(&d, 7)]),
             format!("{c}#41, {d}#7"),
@@ -9587,6 +9592,107 @@ async fn a_wait_for_many_issues_names_whole_ones_and_counts_the_rest() {
         assert_eq!(state["for"], "change", "{state}");
         assert_eq!(state["detail"], detail, "{state}");
         assert!(detail.len() <= 200);
+    }
+}
+
+#[tokio::test]
+async fn a_question_that_ends_leaves_what_else_the_block_waits_for() {
+    let ask = "q-0123abcd";
+    let issue = json!({"issue":{"repo":"demo","issue":41}});
+    let later = json!({"later-kind":{"any":1}});
+    let thread = json!({"thread":ask});
+    let second = json!({"thread":"q-1234abcd"});
+    let operator = json!({"operator":"Sign the build account in on host-b."});
+    let asked = |list: Value| {
+        let mut v = blocked_on(list);
+        v["env"]["about"]["ask"] = json!(ask);
+        v
+    };
+    let mut answer = example("evt.owner.answer.v1", "accept");
+    answer["env"]["about"] = json!({"repo":"demo","issue":12});
+    let close = owner_override("close", ask, "done");
+    let mut escalate = park();
+    escalate["body"]["action"] = json!("escalate");
+    escalate["body"]["rule"] = json!("worker-blocked");
+    escalate["body"]["trigger"] = json!(1);
+    let label = || labelled(&["blocked"]);
+    for (said, left) in [
+        (asked(json!([later])), Some(("owner", "other"))),
+        (
+            asked(json!([issue, later])),
+            Some(("change", "demo#41, other")),
+        ),
+        (asked(json!([issue])), Some(("change", "demo#41"))),
+        // Also where the list names it, or both do.
+        (
+            blocked_on(json!([thread, issue])),
+            Some(("change", "demo#41")),
+        ),
+        (asked(json!([thread, later])), Some(("owner", "other"))),
+        (
+            asked(json!([second, later])),
+            Some(("owner", "q-1234abcd, other")),
+        ),
+        (asked(json!([thread])), None),
+        (blocked_on(json!([thread])), None),
+    ] {
+        for end in [&answer, &close] {
+            let mut orders = vec![
+                vec![said.clone(), end.clone()],
+                vec![said.clone(), escalate.clone(), end.clone()],
+            ];
+            // The label outlasts a wait, so it is for one that goes on.
+            if left.is_some() {
+                orders.push(vec![said.clone(), label(), end.clone()]);
+                orders.push(vec![said.clone(), escalate.clone(), label(), end.clone()]);
+            }
+            for events in orders {
+                let state = last_state(&events).await;
+                if let Some((on, detail)) = left {
+                    assert_eq!(state["for"], on, "{state}");
+                    assert_eq!(state["detail"], detail, "{state}");
+                } else {
+                    assert_eq!(state["name"], "QUEUED", "{state}");
+                }
+            }
+        }
+    }
+    // What is left for the operator alone is a plain report again.
+    let state = last_state(&[asked(json!([operator, issue])), answer.clone()]).await;
+    assert_eq!(state["for"], "owner", "{state}");
+    assert_eq!(state["detail"], "blocked", "{state}");
+    // The question closed before the report came.
+    let state = last_state(&[label(), close, asked(json!([issue, later]))]).await;
+    assert_eq!(state["for"], "change", "{state}");
+    assert_eq!(state["detail"], "demo#41, other", "{state}");
+    // The end of the turn that said it brings the question back no more.
+    let [taken, start, mut end] = worker_turn("assign", "coordinator");
+    end["body"]["outcome"] = json!("blocked");
+    end["env"]["about"]["ask"] = json!(ask);
+    let state = last_state(&[taken, start, asked(json!([issue])), answer, end]).await;
+    assert_eq!(state["for"], "change", "{state}");
+    assert_eq!(state["detail"], "demo#41", "{state}");
+}
+
+#[tokio::test]
+async fn an_escalated_wait_of_an_unknown_kind_keeps_the_notes_text_under_the_label() {
+    let mut unknown = blocked_on(json!([{"later-kind":{"any":1}}]));
+    let text = "Blocked: demo#12 waits for a release of the kit.";
+    unknown["body"]["text"] = json!(text);
+    let mut escalate = park();
+    escalate["body"]["action"] = json!("escalate");
+    escalate["body"]["rule"] = json!("worker-blocked");
+    escalate["body"]["trigger"] = json!(1);
+    let label = || labelled(&["blocked"]);
+    for (events, detail) in [
+        (vec![unknown.clone(), label()], "other"),
+        (vec![unknown.clone(), escalate.clone(), label()], text),
+        (vec![unknown.clone(), label(), escalate.clone()], text),
+        (vec![unknown, escalate], "waiting for a dependency"),
+    ] {
+        let state = last_state(&events).await;
+        assert_eq!(state["for"], "owner", "{state}");
+        assert_eq!(state["detail"], detail, "{state}");
     }
 }
 

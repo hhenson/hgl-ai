@@ -175,7 +175,10 @@ an owner's wait lists every entry too, a thread by its ID and an operator's acti
 `operator`. Where the names do not fit in the 200 bytes, the detail has as many whole
 ones as do, the shortest first, and then `and N more`. A list that fails a reader check,
 or from a seat that is no worker, does not count. An `escalate` of the event makes it a
-wait for the owner.
+wait for the owner, with the escalation's reason or, under the label, the note's text.
+The answer or the close of a question takes that question off the list. The task then
+waits for what is left, so for `change` where that is issues, and no longer where nothing
+is left.
 
 `evt.roles.blocked` with `commit_refused` makes the task wait for `change`, with
 the rule, file and line in `state.detail` (hgl-ai#4243). Of several it gives the
