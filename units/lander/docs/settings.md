@@ -11,6 +11,7 @@
 | `checks` | | absolute path of the installed `hgl-ai-checks`. Without it `kit` and `contracts` have no gate |
 | `write_v5` | false | enable [flow landing marks](flow-landings.md#recovering-flow-landings) for destinations with a land step |
 | `write_scoped` | false | write [scoped landing marks](flow-landings.md#scoped-landing-marks) for the other destinations |
+| `write_v9_repositories` | [] | repositories where `write_scoped` also covers a [repository group of one](flow-landings.md#scoped-landing-marks). Only once the receiver lists them too |
 | `hold_labels` | `["hold", "freeze"]` | labels that block a pull request when `no-hold` is required. Only with `write_v5` may the list be empty. An empty list cannot prove `no-hold` anywhere. Blank entries are invalid |
 | `gate.stop_on_failure` | true | end sibling builds and tests when a gate build or test fails. Set to false for all results |
 | `wide.at_once` | 1 | how many `kit/` and `contracts/` landings may have a gate or land [at once](gates-ahead.md#wide-landings). With 0 new ones wait |

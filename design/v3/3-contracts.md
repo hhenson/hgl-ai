@@ -181,14 +181,15 @@ A way that writes a value takes it as the unit's contract says. The shape is one
 for every unit, as the envelope is. A unit's own contract, `<unit>.override.v1`, lists
 its ways and what each one names.
 
-**One answer.** The reply says done or refused, with the reason. An override is answered
-once, under the id of its request, and a refused one is spent. A unit acts at most once
-for an id. Where it runs as more than one instance, its first step is a write that names
-the request, made by the kit's put-if-revision, so two instances cannot both act. Where
-no reply comes, the outcome is not known, and that is not a refusal: the unit may have
-acted while the reply was lost, or it may still be at work. The command says so and
-prints the id. The operator asks again under that id (`--id ID`), and the unit answers
-what was done. Its record says the same. A request also carries the time until which
+**One answer.** The reply says done or refused, with the reason. Where an override set
+something aside, its done reply names it in `value.set_aside`, as its record does. An
+override is answered once, under the id of its request, and a refused one is spent. A unit
+acts at most once for an id. Where it runs as more than one instance, its first step is a
+write that names the request, made by the kit's put-if-revision, so two instances cannot
+both act. Where no reply comes, the outcome is not known, and that is not a refusal: the
+unit may have acted while the reply was lost, or it may still be at work. The command says
+so and prints the id. The operator asks again under that id (`--id ID`), and the unit
+answers what was done. Its record says the same. A request also carries the time until which
 the command waits for the reply, and a unit that receives a request after that time
 refuses it as late. That is judged before the unit's first write for the request: one
 whose first write is made is finished, also where the unit is handed it again after

@@ -50,6 +50,7 @@ mod scripted;
 #[path = "../tests/support/service.rs"]
 mod service;
 mod soft_limit;
+mod standing;
 mod target;
 mod test_writer;
 mod texts;

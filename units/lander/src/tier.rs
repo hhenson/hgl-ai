@@ -40,7 +40,7 @@ pub struct Assessment {
 }
 
 /// A PR label can close this gap. Other errors may prevent the comparison itself.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Shortfall {
     pub minimum: u8,
     pub actual: Option<u8>,
@@ -224,7 +224,7 @@ impl Gate {
             "invalid or conflicting task risk"
         );
         // Git can count lines but coordinator cannot. Even a small bug stays at 2.
-        let causes = tier3_causes(&risk, files, tier3_paths, labels);
+        let causes = tier3_causes(files, tier3_paths, labels);
         let minimum = if causes.is_empty() { 2 } else { 3 };
         let actual = highest_tier(pr);
         let tier = actual.filter(|tier| *tier >= minimum).ok_or(Shortfall {
@@ -253,14 +253,8 @@ impl Gate {
 }
 
 /// Each fact that raises the minimum to 3, and what ends it. With none it is 2.
-fn tier3_causes(
-    risk: &str,
-    files: &BTreeSet<String>,
-    tier3_paths: &[String],
-    labels: &Labels,
-) -> Vec<String> {
+fn tier3_causes(files: &BTreeSet<String>, tier3_paths: &[String], labels: &Labels) -> Vec<String> {
     let mut causes = Vec::new();
-    let task = &labels.task;
     for prefix in tier3_paths {
         let mut under = files.iter().filter(|path| path.starts_with(prefix));
         let Some(path) = under.next() else { continue };
@@ -274,18 +268,17 @@ fn tier3_causes(
             shown(prefix)
         ));
     }
-    if risk == "sensitive" {
-        causes.push(format!(
-            "risk:sensitive on task {task}, until its risk is another"
-        ));
-    }
+    let all = || {
+        [&labels.issue, &labels.pr]
+            .into_iter()
+            .chain(&labels.closing)
+    };
+    causes.extend(all().filter_map(|s| s.sensitive.clone()));
     if highest_tier(&labels.issue.current) == Some(3) {
+        let task = &labels.task;
         causes.push(format!("tier-3 on task {task}, until it is removed"));
     }
-    let all = [&labels.issue, &labels.pr]
-        .into_iter()
-        .chain(&labels.closing);
-    causes.extend(all.filter_map(|s| s.high.clone()));
+    causes.extend(all().filter_map(|s| s.high.clone()));
     causes
 }
 
@@ -468,13 +461,15 @@ impl Remotes {
         let (assessment, _, questions) = self
             .landing_tier_snapshot(t, Some(mark), &labels, settings, scope, Stage::Single)
             .await?;
+        let assessment = assessment?;
         questions?;
         require_current(events, &[], current_evt().await?)?;
         Ok(assessment)
     }
 
     // Dispatch must compare the actual settings used for tier and bar
-    // with those used for disjointness and platform selection.
+    // with those used for disjointness and platform selection. A refusal of the
+    // tier comes with them too.
     pub(crate) async fn landing_tier_snapshot(
         &self,
         t: Target<'_>,
@@ -483,7 +478,7 @@ impl Remotes {
         settings: &Path,
         scope: &[&str],
         stage: Stage<'_>,
-    ) -> Result<(Assessment, String, Result<()>)> {
+    ) -> Result<(Result<Assessment>, String, Result<()>)> {
         ensure!(
             hub::is_repo(t.repo)
                 && t.issue > 0
@@ -499,7 +494,8 @@ impl Remotes {
         let settings =
             toml::from_str::<Value>(&text).map_err(|_| anyhow::anyhow!("invalid landing TOML"))?;
         let gate = Gate::read(&settings, t.repo)?;
-        let result = gate.assess(&files, labels)?;
+        let result = gate.assess(&files, labels);
+        // A minimum too is only of the comparison that still stands.
         ensure!(
             self.verify_target(t, mark, stage).await? == merge,
             "staged merge moved"

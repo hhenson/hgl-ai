@@ -63,7 +63,7 @@ fn parked(p: &Player) -> Vec<Message> {
     found
 }
 async fn state(ctx: &Ctx) -> Value {
-    standing(ctx).await["routing"]["land"]["state"].clone()
+    row::saved(ctx).await["routing"]["land"]["state"].clone()
 }
 /// The same entry as the console's, under another request.
 async fn asked_again(p: &Player, request: &str) {
@@ -137,7 +137,7 @@ async fn a_drop_before_the_signoff_holds_until_a_new_head() {
 #[tokio::test]
 async fn a_cut_after_an_early_drop_asks_for_nothing() {
     let mut cuts = 0;
-    for point in ["doc.coordinator.pool", "evt.coordinator.decision"] {
+    for point in [POOL, "evt.coordinator.decision"] {
         for at_drop in [true, false] {
             for after in 0.. {
                 let (mut p, unit, ctx, _a) = console_asked().await;
@@ -277,7 +277,7 @@ async fn an_entry_made_after_the_drop_stands_and_is_never_renewed_here() {
     give(&ctx, &drop_of(43, "console-ask", Some(12))).await;
     asked_again(&p, "second-ask").await;
     give(&ctx, &arch(45, HEAD)).await;
-    let land = standing(&ctx).await["routing"]["land"].clone();
+    let land = row::saved(&ctx).await["routing"]["land"].clone();
     assert_eq!(
         (&land["state"], &land["entry"]),
         (&json!("Queued"), &json!("second-ask"))
@@ -431,7 +431,7 @@ async fn our_own_ask_that_comes_alive_after_the_drop_goes_to_the_controller() {
 #[tokio::test]
 async fn a_cut_after_our_ask_comes_alive_still_tells_the_controller_once() {
     let mut cuts = 0;
-    for point in ["doc.coordinator.pool", "evt.coordinator.decision"] {
+    for point in [POOL, "evt.coordinator.decision"] {
         for after in 0.. {
             let (mut p, unit, ctx, _, said) = on_its_way().await;
             give(&ctx, &on_34(drop_of(8, "their-ask", Some(12)))).await;
@@ -461,7 +461,7 @@ async fn an_entry_of_the_operator_after_the_drop_is_followed_and_not_told() {
     theirs.env.id = "second-ask".into();
     queue(&p, Some(&theirs)).await;
     give(&ctx, &changed(9)).await;
-    let land = standing(&ctx).await["routing"]["land"].clone();
+    let land = row::saved(&ctx).await["routing"]["land"].clone();
     assert_eq!(
         (&land["state"], &land["entry"]),
         (&json!("Queued"), &json!("second-ask"))
@@ -530,7 +530,7 @@ async fn an_attempt_set_aside_that_landed_is_no_drop() {
         give(&ctx, &changed(10)).await;
         assert_eq!(state(&ctx).await, "Queued", "{was}");
         give(&ctx, &on_34(landed(11))).await;
-        let row = standing(&ctx).await;
+        let row = row::saved(&ctx).await;
         assert_eq!(row["routing"]["land"]["state"], json!({"Landed":11}));
         assert_eq!(row["work"]["ended"], true);
         assert_eq!((asked(&p).len(), parked(&p).len()), (1, 0), "{was}");

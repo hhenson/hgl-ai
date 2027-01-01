@@ -196,10 +196,9 @@ async fn a_tick_starts_one_pass_for_each_repository() {
     let doc = r.doc().await;
     assert_eq!(doc["pass"]["place"], tick.place.seq);
     // A pass is no task.
-    let rows = r.ctx.hub.doc_keys("doc.coordinator.task.").await.unwrap();
+    let rows = r.ctx.hub.doc_keys(row::ARCHIVES).await.unwrap();
     assert!(rows.is_empty());
-    let pool = r.ctx.hub.doc_get("doc.coordinator.pool").await.unwrap();
-    assert!(pool.is_none());
+    assert!(row::find_pool(&r.ctx).await.is_none());
 
     // The same tick again, during the pass and after it, starts nothing.
     r.again(&tick).await;
@@ -758,8 +757,6 @@ async fn rules_that_ask_for_fewer_issues_start_the_pass_themselves() {
 }
 
 use hgl_ai_coordinator::expected::Monitor;
-
-const POOL: &str = "doc.coordinator.pool";
 
 impl Rig {
     async fn expect_daily(&self) {

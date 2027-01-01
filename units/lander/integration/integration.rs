@@ -334,6 +334,7 @@ struct Peers {
 }
 static NO_ISSUES: std::sync::LazyLock<hgl_ai_lander::risk::Issues> =
     std::sync::LazyLock::new(Default::default);
+static NO_REPOSITORIES: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
 static HOLD_LABELS: std::sync::LazyLock<[String; 2]> =
     std::sync::LazyLock::new(|| ["hold", "freeze"].map(String::from));
 impl Peers {
@@ -350,6 +351,7 @@ impl Peers {
             risk_wait: chrono::Duration::seconds(30),
             write_v5: false,
             write_scoped: false,
+            write_v9: &NO_REPOSITORIES,
             hold_labels: &|| HOLD_LABELS.to_vec(),
             limits: Limits::default(),
             unit: "demo",

@@ -1,0 +1,18 @@
+{
+  "env": {
+    "id": "rules-rev-60",
+    "kind": "evt.rules.changed",
+    "v": 3,
+    "time": "20261231T190000Z",
+    "sender": "rules"
+  },
+  "body": {
+    "revision": 60,
+    "keys": [
+      "roles.author_cargo.build-host-aaaaaaaaaaaaaaaaaaaaa.demo.lib_rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+      "builder.test_slots.build-host-aaaaaaaaaaaaaaaaaaaaa.demo.lib_rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr"
+    ],
+    "stamp": "20261231T190000Z",
+    "reason": "full host and repository names"
+  }
+}

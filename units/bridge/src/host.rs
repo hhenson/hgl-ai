@@ -52,6 +52,18 @@ impl Look for Here {
     }
 }
 
+/// Who has a tree, each as `{key, user}`. A reader in a tree of its own is there by the
+/// task's key, as tree frees it (hgl-ai#8146). The event leaves these readers out.
+pub(super) fn users(rows: &[Value]) -> Vec<Value> {
+    let mut found = Vec::new();
+    for row in rows {
+        let users = std::iter::once(row).chain(bindings::list(row, "reads"));
+        let users = users.map(|has| &has["user"]).filter(|u| u.is_object());
+        found.extend(users.map(|user| json!({"key":row["key"],"user":user})));
+    }
+    found
+}
+
 #[derive(Default)]
 struct State {
     /// When the hub last took an event.
@@ -106,7 +118,7 @@ impl Drop for Room {
 }
 
 impl Room {
-    /// `first` is given the trees of the first listing.
+    /// `first` is given the [`users`] of the trees in the first listing.
     pub fn start(
         bus: &Bus,
         host: &str,
@@ -156,7 +168,7 @@ struct Reporter {
     file: Option<PathBuf>,
     look: Arc<dyn Look>,
     shown: Shown,
-    /// Given the trees of the first good listing.
+    /// Given the users of the trees in the first good listing.
     first: Mutex<Option<oneshot::Sender<Vec<Value>>>>,
 }
 
@@ -248,11 +260,11 @@ impl Reporter {
         if rows.iter().any(|row| row["host"] != self.host.as_str()) {
             return Err("tree list is of another host".into());
         }
-        let trees: Vec<Value> = rows.iter().map(|row| picked(row, &ROW)).collect();
         // Before the volume is asked, which may not answer.
         if let Some(first) = self.first.lock().unwrap().take() {
-            let _ = first.send(trees.clone());
+            let _ = first.send(users(rows));
         }
+        let trees: Vec<Value> = rows.iter().map(|row| picked(row, &ROW)).collect();
         let free = self.look.free(&work).await;
         Ok(
             json!({"host":self.host,"work_root_free_gb":free.unwrap_or(0) / 1_000_000_000,

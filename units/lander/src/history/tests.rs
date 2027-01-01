@@ -2405,6 +2405,46 @@ async fn control_migration_preserves_an_append_on_the_same_index() -> Result<()>
     Ok(())
 }
 
+/// An event about the change, another risk document or an unread place each end a minimum
+/// tier. News of other work does not.
+#[tokio::test(start_paused = true)]
+async fn a_minimum_tier_stands_only_on_what_was_judged() -> Result<()> {
+    use crate::{risk::At, standing::Minimum};
+    let (bus, _) = MemoryHub::scripted();
+    let (forge, lander) = (bus.connect("forge"), bus.connect("lander"));
+    let judged = event(&bus, "evt.forge.pr", 40).await.place.seq;
+    let mut h = load(&bus).await;
+    h.take(
+        &lander
+            .read_at(&Place::new(hub::EVENTS, judged))
+            .await?
+            .unwrap(),
+        &page(BIG),
+    )
+    .await?;
+    let view = h.view(target(40), Issues::new()).await?;
+    let mut risk = At::with_closing_issue();
+    risk.revision = forge.doc_create(&risk.key, json!({"n":1})).await?;
+    let minimum = Minimum {
+        tier: 3,
+        main: String::new(),
+        risk,
+    };
+    let stands = async |tail: u64| minimum.stands(&lander, &mut view.onward(), tail).await;
+    assert!(stands(judged).await?);
+    let other = event(&bus, "evt.forge.pr", 41).await.place.seq;
+    assert!(stands(other).await?);
+    let label = event(&bus, "evt.forge.pr", 40).await.place.seq;
+    assert!(!stands(label).await?);
+    assert!(stands(label + 1).await.is_err());
+    // The judgement keeps its own view, so a decision still sees the news.
+    assert_eq!(view.through, judged);
+    let (key, at) = (&minimum.risk.key, minimum.risk.revision);
+    forge.doc_update(key, json!({"n":2}), at).await?;
+    assert!(stands(other).await.is_err());
+    Ok(())
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_group_shares_archived_pages_but_sees_the_live_tail_and_new_index() -> Result<()> {
     let (hub, _) = MemoryHub::scripted();

@@ -1,0 +1,21 @@
+{
+  "builder": {
+    "waits": {
+      "build-a": {
+        "author_wait": 1200,
+        "author_late": 1800
+      },
+      "build-b": {
+        "author_wait": 0,
+        "author_late": 60
+      },
+      "build-c": {
+        "author_wait": 604800,
+        "author_late": 604800
+      },
+      "build-d": {
+        "ready_ask": 30
+      }
+    }
+  }
+}

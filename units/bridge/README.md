@@ -105,10 +105,11 @@ hgl-ai#8045):
 | Open lock files of a bridge | before | now |
 |---|---|---|
 | seats: `W` workers and `C` control seats, no turn | `W + C` | 1 |
-| trees: `T` tasks with a turn in the tree | `T` | `T` |
+| trees: `T` tasks with a turn in the tree, of `U` users | `T` | `2T + U` |
 | trees: workers that wait | 0 | 0 |
 
-Turns of one task share its file, also where a test or debug worker has a tree of its own.
+Turns of one task share its files, also where a test or debug worker has a tree of its own.
+A user is one reader of the task, or all who write in it.
 [Open files of a worker](#open-files-of-a-worker) says who else has one, and how long.
 A bridge from before that knows a seat by `DATA/seats/NAME.lock` alone. So a bridge looks
 at that file before it takes a seat, and one that leaves takes it for each seat that it
@@ -130,7 +131,16 @@ end.
   takes the lock that a role needs, so the tree of a task has a lock between the bridges,
   `DATA/seats/HOST=REPO=ISSUE.lock`. A turn has it from its admission until
   its command has ended and its result is handled, and a claim is freed only under it
-  (`claims.rs`). A turn that finds it taken is not begun, and its note waits. A topic's close does not take it: one that ends busy runs
+  (`claims.rs`).
+  The turns and the free share it, also between the bridges, so a turn of one user does not keep the ended claim of another.
+  A follow command, a cleanup and a bridge from before this take it alone: every claim waits for them, and they for the last that shares it.
+  Beside it are, with the same stem:
+  - `.turns.lock`: the bridge that has turns in the tree. The other admits none there.
+  - `=read-ROLE.user.lock`, `=read-topic-NAME.user.lock` or `=write.user.lock`: the user's turns, with their IDs in the file. A free has that of its claim's user.
+  - `.admits.lock`: shared by an admission while it takes these, and had alone by a free that takes the lock which roles keeps for the task. Then no turn is admitted.
+
+  A free takes that lock of roles only once the claim lock of each turn in the tree names that turn: any other turn can still need the task's.
+  A turn that finds it taken is not begun, and its note waits. A topic's close does not take it: one that ends busy runs
   again.
 - A request about a turn or a wait of such a seat goes to the host's own mailbox,
   `doc.bridge.run.HOST`. Both read it, and the one that has the lock answers.
@@ -154,10 +164,10 @@ end.
   document at any moment. Without it a bridge that ends its last turns beside this one could
   take the seat for a `ready` or a `seat renew`, and both would act for it. So a wait does
   not let it go.
-- A turn admitted for a task's tree adds the lock of that tree, from its admission until its
+- A turn admitted for a task's tree adds the lock of that tree, `.turns` and its user's, from its admission until its
   result is handled and the result's messages are sent, also between the tries of a start. The
-  other turns there share it. A turn with no such tree has none. To free a claim takes the lock
-  too, alone and until that is done.
+  other turns there share it. A turn with no such tree has none. To free a claim shares the
+  tree's lock too, until that is done, and has its user's alone, and `.admits` where it needs that.
 - A turn whose command has started adds the socket of its endpoint and its request file, both
   until its result is handled, and two pipes, which close with the command. It also adds the
   connections to the endpoint: one whose request is being answered as the command ends stays
@@ -866,6 +876,10 @@ reports a send failure after eight unsuccessful attempts.
   `hgl-ai tree free` for each turn that a document names as its recovery reads it: the
   turn itself, and those whose round end is owed or that a restart ended. The first good
   listing of the trees names the claims that no document does.
+  It names a reader with a tree of its own too, under the task's key (#8167).
+  `evt.bridge.host` has neither these readers nor their paths.
+  Each claim is freed by itself: one that is kept holds back no other of the task.
+  Each turn of a reader that a document names is such a claim.
   A run can outlive its role, so a claim is freed only once nobody holds the locks that
   roles keeps for the task, no process group that roles recorded of a run is there (macOS),
   and on Linux the run’s slice is empty or its launch never started a command. For runs
@@ -873,6 +887,16 @@ reports a send failure after eight unsuccessful attempts.
   unreadable environment keeps the claim unless the process ended, predates the run
   (by its matching boot and start snapshot), or access was denied for another account.
   The claim lock of roles is held while tree is asked.
+  A reader's turn has locks of its own, in the directory of roles' locks and with the same endings
+  (`.lock`, `.run.lock`, `.run.groups`, `.run.RUNID.slice`), as agreed for roles (#8157) and the bridge (#8167):
+  `HOST=REPO=ISSUE=read-ROLE` for a reviewer, and `HOST=REPO=ISSUE=read-topic-NAME` for a topic that reads the tree.
+  Every other turn has the task's locks.
+  These are the ends that tree gives the readers' trees.
+  A reader has them also where it gets the task's tree.
+  Before it asks for the tree, roles writes the turn's ID alone into the reader's claim lock (`.lock`), in place of what is there.
+  Where that lock names the turn, the task's locks say nothing of it, so a writer that goes on does not keep the reader's claim.
+  Where it does not, the turn can be of a roles from before these locks, and the claim waits for the task's locks too.
+  A writer's claim goes by the task's locks alone.
   Nothing starts in the tree until then. Each beat tries again, also after a failure of
   tree, and health (`claims`) names the tree and why. Where tree names another user the
   turn owes no free, and nothing is held for it.

@@ -1,0 +1,17 @@
+{
+  "env": {
+    "id": "rules-rev-64",
+    "kind": "evt.rules.changed",
+    "v": 3,
+    "time": "20261231T190000Z",
+    "sender": "rules"
+  },
+  "body": {
+    "revision": 64,
+    "keys": [
+      "builder.test_slots.build-host-aaaaaaaaaaaaaaaaaaaaa.demo.lib_rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr"
+    ],
+    "stamp": "20261231T190000Z",
+    "reason": "full host and repository names"
+  }
+}
