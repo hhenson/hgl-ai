@@ -651,6 +651,37 @@ async fn a_row_of_another_build_in_between_makes_the_next_start_read_everything(
 }
 
 #[tokio::test]
+async fn a_document_whose_write_lost_its_answer_is_read_and_not_written_again() {
+    const TASK: &str = "doc.state.task.demo.101";
+    let (_, c) = context();
+    let counted = rejection::RejectOnce::new(c.hub.clone());
+    let held = Ctx {
+        unit: "state".into(),
+        hub: counted.clone(),
+    };
+    let p = Projector::default();
+    apply(&p, &held, issue(101), 1).await;
+    let before = c.hub.doc_get(TASK).await.unwrap().unwrap();
+    counted.lose_answer(TASK);
+    let mut next = issue(101);
+    next["body"]["title"] = json!("another title");
+    let cut = p.handle(&held, &msg(next.clone(), 2)).await;
+    assert!(!matches!(cut, Handled::Done), "{cut:?}");
+    let written = c.hub.doc_get(TASK).await.unwrap().unwrap();
+    assert!(written.revision > before.revision);
+
+    // The same program tries again, or a new one that has no picture.
+    for p in [p, Projector::default()] {
+        apply(&p, &held, next.clone(), 2).await;
+        let now = c.hub.doc_get(TASK).await.unwrap().unwrap();
+        assert_eq!(
+            (now.revision, &now.value),
+            (written.revision, &written.value)
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_usual_row_of_another_build_is_mended_without_a_full_read() {
     let (bus, c) = context();
     let p = Projector::saving_every(1);
