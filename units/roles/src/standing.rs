@@ -23,46 +23,54 @@ pub(crate) async fn replaced(
     read: impl AsyncFn(String) -> Result<Value>,
     pass: &Pass,
 ) -> Result<Option<String>> {
-    let run = record(&read, RUNS, Some(&pass.run)).await?;
+    // Each record is judged before the next is read: one that cannot be read hides no
+    // replacement that is known. So the pass's own two come before their sources.
+    let (run, why) = look(&read, RUNS, Some(&pass.run)).await?;
+    if why.is_some() {
+        return Ok(why);
+    }
+    let (build, why) = look(&read, BUILDS, Some(&pass.build)).await?;
+    if why.is_some() {
+        return Ok(why);
+    }
     // The run whose result this one states. A `fresh` of either is written there alone.
     let from = run["reused"]["from"].as_str().or(pass.from.as_deref());
-    let leader = record(&read, RUNS, from).await?;
-    for (id, run) in [(Some(&*pass.run), &run), (from, &leader)] {
-        // The tester fences a run whose build has to be made again.
-        if !run["replaced"].is_null() || run["ready_rebuild"] == true {
-            return Ok(Some(told("test run", id, run)));
-        }
+    let (leader, why) = look(&read, RUNS, from).await?;
+    if why.is_some() {
+        return Ok(why);
     }
-    for id in [Some(&*pass.build), leader["build"].as_str()] {
-        let build = record(&read, BUILDS, id).await?;
-        let from = build["reused"]["from"].as_str();
-        let maker = record(&read, BUILDS, from).await?;
-        for (id, build) in [(id, &build), (from, &maker)] {
-            if !build["replaced"].is_null() {
-                return Ok(Some(told("build", id, build)));
-            }
+    let (lent, why) = look(&read, BUILDS, leader["build"].as_str()).await?;
+    if why.is_some() {
+        return Ok(why);
+    }
+    for build in [build, lent] {
+        let (_, why) = look(&read, BUILDS, build["reused"]["from"].as_str()).await?;
+        if why.is_some() {
+            return Ok(why);
         }
     }
     Ok(None)
 }
 
-async fn record(
+/// The record `id`, and why it counts no more, if so. Null where there is none.
+async fn look(
     read: &impl AsyncFn(String) -> Result<Value>,
     prefix: &str,
     id: Option<&str>,
-) -> Result<Value> {
-    match id.filter(|id| build_id(id)) {
-        Some(id) => read(format!("{prefix}{id}")).await,
-        None => Ok(Value::Null),
+) -> Result<(Value, Option<String>)> {
+    let Some(id) = id.filter(|id| build_id(id)) else {
+        return Ok((Value::Null, None));
+    };
+    let record = read(format!("{prefix}{id}")).await?;
+    // The tester fences a run whose build has to be made again.
+    if record["replaced"].is_null() && record["ready_rebuild"] != true {
+        return Ok((record, None));
     }
-}
-
-fn told(what: &str, id: Option<&str>, record: &Value) -> String {
-    let id = id.unwrap_or_default();
-    match record["replaced"]["by"].as_str().filter(|by| build_id(by)) {
-        Some(by) => format!("{what} {id} was replaced by {by}"),
-        None => format!("{what} {id} was replaced"),
-    }
+    let what = if prefix == RUNS { "test run" } else { "build" };
+    let by = record["replaced"]["by"].as_str().filter(|by| build_id(by));
+    let by = by.map(|by| format!(" by {by}")).unwrap_or_default();
+    let why = format!("{what} {id} was replaced{by}");
+    Ok((record, Some(why)))
 }
 
 #[cfg(test)]
@@ -136,6 +144,29 @@ mod tests {
         // So is a source that the tester's fence replaced, for whichever ask.
         let fenced = json!({"replaced":{"by":NEW,"ready_run":RUN}});
         assert!(why(none(), none(), from(MAKER), fenced).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_known_replacement_counts_though_a_later_record_cannot_be_read() {
+        // The saved run, then the saved build. Every source is away.
+        for gone in [format!("{RUNS}{RUN}"), format!("{BUILDS}{BUILD}")] {
+            let read = async |name: String| {
+                let source = if name.starts_with(RUNS) {
+                    LEADER
+                } else {
+                    MAKER
+                };
+                let mut record = json!({"reused":{"from":source}});
+                if name == gone {
+                    record["replaced"] = json!({"by":NEW});
+                } else if name.ends_with(source) {
+                    anyhow::bail!("away");
+                }
+                Ok(record)
+            };
+            let why = replaced(read, &pass(Some(LEADER))).await.unwrap().unwrap();
+            assert!(why.ends_with(&format!("replaced by {NEW}")), "{why}");
+        }
     }
 
     #[tokio::test]
