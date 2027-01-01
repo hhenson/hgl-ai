@@ -972,6 +972,7 @@ fn drive_inner<const WIDTH: usize>(
                     .is_some_and(|r| r.job.main_plan.is_some()) =>
         {
             // The checkout is verified. The caller still has to pack the test inputs.
+            s.total_steps = Some(0);
             s.status = if cancel.is_cancelled() {
                 BuildStatus::Stopped
             } else {

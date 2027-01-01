@@ -155,7 +155,7 @@ impl Lander {
         let mut warned = BTreeSet::<String>::new();
         loop {
             news.borrow_and_update();
-            let result = self.round(&mut lane).await;
+            let result = Box::pin(self.round(&mut lane)).await;
             let figures = self.settings.current().figures;
             // Give each PR its own health entry and room for its reason.
             let alarms = lane.stale_evidence(self.now(), figures.not_ready_seconds);
@@ -588,7 +588,7 @@ impl Lander {
                 .filter(|_| !lane.flow_destination)
                 .map_or(train::Formation::All, train::Formation::Pinned);
             let form = self.form_train(lane, &r, &s, &asks, &refused_visits, formation);
-            let mut result = Box::pin(form).await;
+            let mut result = form.await;
             // Once the pinned gate has had its decision, waiting work can
             // receive its usual visit checks and train statuses.
             if result.is_ok()
@@ -631,7 +631,7 @@ impl Lander {
                         &refused_visits,
                         train::Formation::Later,
                     );
-                    result = Box::pin(form).await;
+                    result = form.await;
                 }
             }
             let alarm = lane.train.as_mut().and_then(|t| t.alarm.take());
@@ -669,7 +669,7 @@ impl Lander {
         };
         for (ask, place) in &asks {
             self.keep_lease(&lane.repo, &r, &s).await?;
-            match self.consider(lane, &r, &s, ask, *place, &mut ahead).await {
+            match Box::pin(self.consider(lane, &r, &s, ask, *place, &mut ahead)).await {
                 Ok(Next::Waits) => {}
                 Ok(Next::Again) => return Ok((true, None)),
                 Err(e) => {

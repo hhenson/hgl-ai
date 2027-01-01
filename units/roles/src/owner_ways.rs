@@ -215,6 +215,7 @@ mod tests {
             format_errors: None,
             unsent: None,
             passed: None,
+            pass: None,
             elsewhere: &Default::default(),
             build: None,
             merge: None,

@@ -27,7 +27,11 @@ impl Lane {
             && (job.opts.plan.as_ref())
                 .and_then(|plan| plan.get("pack"))
                 .is_some_and(|p| p.is_skipped());
-        let packs = u32::from(!without && (synthetic || left_out));
+        let separate_archive = job
+            .main_plan
+            .as_ref()
+            .is_some_and(|plan| plan["archive"].is_string());
+        let packs = u32::from(!without && (synthetic || left_out || separate_archive));
         let counted = |s: &Summary| Summary {
             total_steps: s.total_steps.map(|n| n + packs),
             ..s.clone()
@@ -62,12 +66,7 @@ impl Lane {
         };
         // The tester reads the packed tests.toml, from a step that passed. Where the plan
         // left out the recipe's own `pack`, the packing below is that row.
-        if summary.status == BuildStatus::Pass
-            && job
-                .main_plan
-                .as_ref()
-                .is_some_and(|plan| plan["archive"].is_string())
-        {
+        if summary.status == BuildStatus::Pass && separate_archive {
             // Only a planned skip has a separate archive. Keep dependency skips
             // so the archive cannot stand in for an applicable recipe command.
             summary

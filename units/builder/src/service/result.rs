@@ -316,6 +316,7 @@ async fn send_result(h: &dyn Hub, r: &Value, lane: &Arc<Lane>, id: &str) -> Resu
         "replacement",
         "stamp",
         "files",
+        "kit",
         "removed",
         "gone",
     ] {

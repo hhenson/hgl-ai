@@ -581,6 +581,9 @@ impl Worker {
         if let Some(files) = &job.files {
             r["files"] = json!(files);
         }
+        if let Some(kit) = &job.kit {
+            r["kit"] = kit.clone();
+        }
         r["recipe_rev"] = job.meta.recipe_rev.into();
         deadline::progress(h.as_ref(), r, "admission");
         if let Some(base) = &job.meta.base {

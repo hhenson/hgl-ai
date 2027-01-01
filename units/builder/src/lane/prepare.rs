@@ -288,6 +288,12 @@ impl Lane {
         let files = (purpose == "artifact")
             .then(|| self.landed_files(&ws.src, unit, head))
             .transpose()?;
+        // Of the artifacts that are compiled with this repository's kit. It is no input of the
+        // work: a person reads it.
+        let kit = stamped(repo, purpose)
+            .then(|| crate::history::kit_at(head, |args| self.git(&ws.src, args)))
+            .transpose()?
+            .flatten();
         let package = crate::unit::package(unit);
         let reviewed = if self.planned_by_main(&ws.src, repo, unit, main)? {
             let plan = self.reviewed(&ws.src, repo, unit, main, true)?;
@@ -699,6 +705,7 @@ impl Lane {
             version,
             stamp,
             files,
+            kit,
             packed,
             whole,
             reviewed,

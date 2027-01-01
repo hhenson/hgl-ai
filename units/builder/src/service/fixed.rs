@@ -154,6 +154,7 @@ pub(super) fn finish(r: &mut Value) {
             r["reason"] = "incomplete main build plan".into();
         }
         rows = ordered;
+        r["total_steps"] = rows.len().into();
         if r["status"] == "pass" {
             r["handoff"] = json!({"run":crate::build::new_build_id(),"test_plan":plan["tests"]});
         } else if !r["reason"].is_string() {

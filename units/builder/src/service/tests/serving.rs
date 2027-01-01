@@ -3991,6 +3991,10 @@ async fn run_fixed_main(recipe: &str) -> (Site, Value, Value, String) {
         .unwrap();
     let result = site.ended(FIRST).await;
     site.worker.drained().await;
+    assert_eq!(
+        result["total_steps"],
+        result["steps"].as_array().unwrap().len()
+    );
     (site, row, result, original)
 }
 
@@ -4026,7 +4030,22 @@ async fn main_fixture(recipe: &str) -> Value {
         result["handoff"]["test_plan"],
         json!([{"name":"suite","status":"planned"}])
     );
-    let archive = result["steps"].as_array().unwrap().last().unwrap();
+    let steps = result["steps"].as_array().unwrap();
+    let archive = steps.last().unwrap();
+    let runs = steps.iter().filter(|step| step["status"] == "pass").count();
+    let writes = site.memory.writes();
+    let packing = writes
+        .iter()
+        .find(|w| {
+            w.name == key(FIRST)
+                && w.value["status"] == "running"
+                && w.value["steps"].as_array().is_some_and(|rows| {
+                    rows.iter()
+                        .any(|s| s["name"] == archive["name"] && s["status"] == "running")
+                })
+        })
+        .expect("missing archive progress");
+    assert_eq!(packing.value["total_steps"], runs, "{}", packing.value);
     assert_eq!(archive["status"], "pass");
     let starts: Vec<_> = site
         .memory
@@ -4113,9 +4132,50 @@ run="false"
 
 #[tokio::test(start_paused = true)]
 async fn fixed_main_packs_scripts_when_every_command_is_excluded() {
-    for filter in ["platforms=['windows']", "on=['nightly']"] {
-        let result = main_fixture(&format!("[[step]]\nname='build'\nrun='false'\n{filter}")).await;
+    for (name, filter, archive) in [
+        ("build", "platforms=['windows']", "pack"),
+        ("build", "on=['nightly']", "pack"),
+        ("pack", "on=['nightly']", "test-archive"),
+    ] {
+        let result = main_fixture(&format!("[[step]]\nname='{name}'\nrun='false'\n{filter}")).await;
         assert_eq!(result["steps"][0]["status"], "skipped");
-        assert_eq!(result["steps"][1]["name"], "pack");
+        assert_eq!(result["steps"][1]["name"], archive);
+    }
+}
+
+/// hgl-ai#7851: a person reads it in the record. No other build has it, and no event.
+#[tokio::test(start_paused = true)]
+async fn only_the_record_of_an_artifact_names_the_kit_of_its_landed_commit() {
+    use crate::unit::HOME;
+
+    for purpose in ["ready", "artifact"] {
+        let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+        let mut ask = site.ask(FIRST);
+        if purpose == "artifact" {
+            site.script.tree.lock().unwrap().checkout["key"] =
+                format!("host-a={HOME}={}", crate::lane::FIRST_POOL_TREE).into();
+            let body = json!({"id":FIRST,"repo":HOME,"unit":"demo","head":HEAD,
+                "purpose":purpose,"platform":"linux","arch":site.worker.lane.arch});
+            let asked = json!({"event":{"body":body}});
+            ask = site.worker.initial(site.h.as_ref(), FIRST, asked);
+        }
+        site.worker.submit(site.h.clone(), ask).await.unwrap();
+        let row = site.ended(FIRST).await;
+        site.worker.drained().await;
+        assert_eq!(row["status"], "pass", "{row}");
+        let kit = json!({"commit":crate::lane::scripted::MAIN,"time":"20261216T093012Z"});
+        let expected = if purpose == "artifact" {
+            kit
+        } else {
+            Value::Null
+        };
+        assert_eq!(row["kit"], expected, "{row}");
+        let errors = Contracts::built()
+            .unwrap()
+            .check_value("doc.builder.build.v2", &row);
+        assert!(errors.iter().all(|e| !e.contains("kit")), "{errors:?}");
+        let sent = site.memory.stored();
+        let built = sent.iter().find(|s| s.subject == BUILT).unwrap();
+        assert!(built.decode().unwrap().body["kit"].is_null());
     }
 }
