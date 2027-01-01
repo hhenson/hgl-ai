@@ -231,7 +231,7 @@ impl Seen {
             let at = arguments.iter().position(|word| word == "--");
             return self.command(&arguments[at.ok_or(Unreadable)? + 1..], depth);
         }
-        let options = Options::read(wrapper.name, arguments)?;
+        let mut options = Options::read(wrapper.name, arguments)?;
         if let Some((_, text)) = options.stop {
             // `env -S` splits one word into its own arguments.
             let (text, rest) = match (text, options.rest) {
@@ -249,6 +249,15 @@ impl Seen {
             words.extend(text.split_ascii_whitespace().map(str::to_owned));
             words.extend_from_slice(rest);
             return self.command(&words, depth);
+        }
+        // After `--` such a word is the program.
+        if in_set("assigns-among", wrapper.name) {
+            while !options.ended
+                && let [word, rest @ ..] = options.rest
+                && word.contains('=')
+            {
+                options = Options::read(wrapper.name, rest)?;
+            }
         }
         let operands = wrapper.operands.parse().map_err(|_| Unreadable)?;
         let mut command = options.rest.get(operands..).unwrap_or_default();
@@ -274,13 +283,12 @@ impl Seen {
         if wrapper.name == "time" {
             // A shell takes `a=b/c` after its keyword `time` as an assignment, and the
             // program `time` runs it. So it is read both ways.
-            if command
-                .first()
-                .is_some_and(|word| word.contains(['/', '\0']))
-            {
+            let rest = after_prefix(command);
+            let is_path = |word: &String| word.contains('/') || word.contains(FOUND);
+            if rest.len() < command.len() && command.first().is_some_and(is_path) {
                 self.command(command, depth)?;
             }
-            command = after_prefix(command);
+            command = rest;
         }
         // `xargs` adds arguments that the text does not show. They can name a subcommand, a
         // target or a whole command, unless the program only takes data.
@@ -393,6 +401,8 @@ struct Options<'a> {
     seen: Vec<String>,
     /// The option of a `stop` row that ended the options, and its attached text.
     stop: Option<(String, Option<String>)>,
+    /// They ended with `--`.
+    ended: bool,
     rest: &'a [String],
 }
 
@@ -408,6 +418,7 @@ impl<'a> Options<'a> {
         let (posix, powershell) = (program == "sh", program == "pwsh");
         let mut seen = Vec::new();
         let mut stop = None;
+        let mut ended = false;
         'words: while let [raw, rest @ ..] = words {
             let word = if powershell {
                 raw.to_ascii_lowercase()
@@ -421,6 +432,7 @@ impl<'a> Options<'a> {
             };
             if word == "--" {
                 words = rest;
+                ended = true;
                 break;
             }
             if flags.contains(&&word[..]) {
@@ -486,6 +498,7 @@ impl<'a> Options<'a> {
         Ok(Self {
             seen,
             stop,
+            ended,
             rest: words,
         })
     }

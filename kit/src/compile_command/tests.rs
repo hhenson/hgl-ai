@@ -62,7 +62,7 @@ fn each_row_can_be_read() {
             "values" | "flags" | "stop" | "exec" | "pairs" => {
                 words.len() >= 3 && words[2..].iter().all(|flag| flag.starts_with(['-', '+']))
             }
-            "keywords" | "data" | "assigns" => words.len() >= 2,
+            "keywords" | "data" | "assigns" | "assigns-among" => words.len() >= 2,
             _ => false,
         };
         assert!(good, "{row}");
@@ -221,6 +221,12 @@ const TEST_RUNS: &[&str] = &[
     "find . -exec a=b/cargo test \\;",
     "sudo -n A=b cargo test",
     "cmake -E env A=b cargo test",
+    "cmake -E env A=b -- cargo test",
+    "cmake -E env A=b --unset=C pytest",
+    "cmake -E env -- a=b/cargo test",
+    "sudo A=b -u root pytest",
+    "sudo A=b -- a=b/cargo test",
+    "env -- a=b/c pytest",
     "env ./a=b cargo test",
     "cmake -E env --unset=A sh -c 'cargo test'",
     "sh -oc pipefail 'cargo test'",
@@ -313,6 +319,10 @@ fn a_mark_classifies_what_the_list_does_not() {
         "find . -type d -exec env A=b/{} {}=b cargo build \\;",
         "find . -type d -exec sudo -n A={} cargo build \\;",
         "time A=b cargo build",
+        "cmake -E env A=b -- cargo build",
+        "cmake -E env A=b --unset=C D=e cargo build",
+        "sudo A=b -u root C=d cargo build",
+        "find . -exec cmake -E env A={} -- cargo build \\;",
         "time A=b/c cargo build",
         "time -p env A=b cargo build",
         "find . -name pack.sh -exec sh -c 'true' {} \\;",
@@ -466,6 +476,12 @@ fn a_text_that_cannot_be_read_is_refused() {
         "find . -maxdepth 0 -exec build=1/{}/tests/unit \\;",
         "find . -maxdepth 0 -exec {}/build=1/tests/unit \\;",
         "find . -maxdepth 0 -exec nice build={} \\;",
+        "find . -maxdepth 0 -exec cmake -E env -- {}/build=1/tests/unit \\;",
+        "find . -maxdepth 0 -exec cmake -E env -- build=1/{}/tests/unit \\;",
+        "find . -maxdepth 0 -exec cmake -E env A=b -- {}/build=1/tests/unit \\;",
+        "find . -maxdepth 0 -exec cmake -E env A=b --unset=C D=e -- build=1/{}/tests/unit \\;",
+        "find . -maxdepth 0 -exec sudo -- build=1/{}/tests/unit \\;",
+        "find . -maxdepth 0 -exec sudo A=b -u root -- {}/build=1/tests/unit \\;",
         "find . -maxdepth 0 -exec time build=1/{}/tests/unit \\;",
         "find . -maxdepth 0 -exec /usr/bin/time build={} \\;",
         "find . -maxdepth 0 -exec env A=b timeout 5 build=1/{}/tests/unit \\;",
@@ -520,6 +536,9 @@ fn a_command_has_limits() {
         assert_eq!(kind(marked(&most, Kind::Build)), Ok(Some(Kind::Build)));
         assert_eq!(kind(marked(&over, Kind::Build)), refused);
     }
+    // A program after `time` counts once at each level.
+    let timed = format!("/usr/bin/time /usr/bin/cargo build{}", " a".repeat(1400));
+    assert_eq!(kind(marked(&timed, Kind::Build)), Ok(Some(Kind::Build)));
     // A long argument that the shell would copy many times.
     let copied = format!("sh -c 'true {}' _ {}", "$1 ".repeat(4000), long(40000));
     assert_eq!(kind(marked(&copied, Kind::Build)), refused);
@@ -580,6 +599,9 @@ fn a_listed_script_in_another_form_is_refused() {
         "find -L \"$dir\" -name a -exec ./pack.sh \\;",
         "flock lock sh pack.sh",
         "timeout 5 a=b/pack.sh",
+        "cmake -E env -- a=b/pack.sh",
+        "cmake -E env A=b -- a=b/pack.sh",
+        "sudo A=b -- a=b/pack.sh",
         "find . -exec a=b/pack.sh \\;",
         "find . -exec time a=b/pack.sh \\;",
         "/usr/bin/time a=b/pack.sh",
