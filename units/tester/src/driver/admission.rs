@@ -2,7 +2,7 @@
 //! ledgers. Only ordinary steps wait for earlier pools' queues (#6308).
 use super::capacity::{Capacity, growth};
 use super::figures::Rules;
-use super::memory::{Blocked, Bound, Holder, Memory, Waiter};
+use super::memory::{Blocked, Bound, Holder, Lever, Memory, Waiter};
 use super::peaks::Peaks;
 use crate::Step;
 use crate::exec::HostError;
@@ -106,8 +106,10 @@ struct Need {
     per_job: u64,
     /// `minimum` as it is where `step_count_percent` is 100.
     full: u64,
-    /// Whether a lower `step_count_percent` makes it less.
+    /// Whether `step_count_percent` changes it at all.
     scales: bool,
+    /// What makes `minimum` less now.
+    lever: Lever,
 }
 
 impl Need {
@@ -486,6 +488,17 @@ impl Host {
             Some(peak) => peak,
             None => job.map_or(0, |_| minimum),
         };
+        let lever = match job {
+            _ if !measured.is_empty() => match reserves(1).with(jobs) < minimum {
+                true => Lever::Percent,
+                false => Lever::None,
+            },
+            Some(_) if exclusive => Lever::None,
+            Some(_) if !self.reserves_limit() => Lever::Jobs,
+            // The reservation is the limit that ends the step, and that is not for tuning.
+            _ if step.memcap_gb.is_some() => Lever::None,
+            _ => Lever::Unmeasured,
+        };
         Ok(Need {
             small: !measured.is_empty() && peak <= rules.small && rules.small != 0,
             jobs,
@@ -494,6 +507,7 @@ impl Host {
             per_job: job.unwrap_or(0).saturating_mul(jobs as u64).min(minimum),
             full,
             scales: reserves(1).with(jobs) < full,
+            lever,
         })
     }
 
@@ -823,7 +837,7 @@ impl Host {
             blocked: blocked.map(|(w, bound)| Blocked {
                 waiter: waiter(w, w.elapsed(now).memory),
                 bound,
-                scales: w.need.scales,
+                lever: w.need.lever,
             }),
             available: (!self.session).then_some(snapshot.free.bytes),
             pressure: (self.pressure)(),
@@ -1182,6 +1196,7 @@ impl Client {
             per_job: 0,
             full: minimum,
             scales: false,
+            lever: Lever::None,
         };
         self.seek(state, index, need, clock, queue, None)
     }
@@ -2869,6 +2884,7 @@ mod tests {
             per_job: 1,
             full: 1,
             scales: false,
+            lever: Lever::None,
         };
         let try_small = || {
             peer.seek(
@@ -3188,6 +3204,33 @@ mod tests {
             (150, 950)
         );
         drop((state, held));
+    }
+
+    #[test]
+    fn each_request_knows_the_setting_that_makes_it_less() {
+        let host = Host::new(64 << 30, 16, true);
+        let lever = |step: &Step, percent: u32| {
+            let rules = Rules {
+                count_percent: percent,
+                ..Rules::of(64 << 30)
+            };
+            let state = host.state.lock().unwrap();
+            let need = host.measure("demo", step, &state.peaks, &rules).unwrap();
+            need.lever
+        };
+        // `step` sets `memcap_gb`, so this reservation is the step's hard limit.
+        let limit = step("");
+        let mut plain = limit.clone();
+        plain.memcap_gb = None;
+        let jobs = step("memory_per_job_mib=1024");
+        assert_eq!(lever(&limit, 100), Lever::None);
+        assert_eq!(lever(&plain, 100), Lever::Unmeasured);
+        assert_eq!(lever(&jobs, 100), Lever::Jobs);
+        measured(&host, 20, 8);
+        for step in [&limit, &plain, &jobs] {
+            assert_eq!(lever(step, 100), Lever::Percent);
+            assert_eq!(lever(step, 1), Lever::None);
+        }
     }
 
     #[test]

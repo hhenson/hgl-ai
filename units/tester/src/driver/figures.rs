@@ -94,8 +94,10 @@ pub(crate) struct Rules {
     /// The pool's size, and the setting that caps it (0: only the reserve does).
     pub total: u64,
     pub pool_gib: u32,
-    /// Whether that setting makes the pool smaller than the reserve alone would.
+    /// Whether that setting holds the pool at its size, and whether the reserve does.
+    /// Both do where they come to the same.
     pub capped: bool,
+    pub reserve_binds: bool,
     /// Memory the host keeps outside the pool.
     pub reserve: u64,
     /// How long smaller requests may pass a waiting one. `MAX`: always.
@@ -131,6 +133,7 @@ impl Rules {
             total,
             pool_gib: 0,
             capped: false,
+            reserve_binds: true,
             reserve: 0,
             backfill: Duration::from_secs(120),
             jobs: 8,
@@ -169,7 +172,8 @@ impl Rules {
         Ok(Self {
             total,
             pool_gib,
-            capped: pool < most,
+            capped: pool <= most,
+            reserve_binds: most <= pool,
             reserve,
             backfill: match cfg.step_backfill_seconds {
                 Some(0) => Duration::MAX,
@@ -683,6 +687,20 @@ mod tests {
         for bad in ["step_peak_runs=1001", "step_unmeasured_gib=0"] {
             let why = Rules::new(&read(bad), RAM).unwrap_err();
             assert!(why.starts_with(bad.split('=').next().unwrap()), "{why}");
+        }
+    }
+
+    #[test]
+    fn the_pool_is_held_by_its_own_size_by_the_reserve_or_by_both() {
+        for (pool, held) in [
+            (0, (false, true)),
+            (47, (true, false)),
+            (48, (true, true)),
+            (49, (false, true)),
+        ] {
+            let file = read(&format!("step_reserve_gib=16\nstep_pool_gib={pool}"));
+            let rules = Rules::new(&file, 64 << 30).unwrap();
+            assert_eq!((rules.capped, rules.reserve_binds), held, "{pool}");
         }
     }
 

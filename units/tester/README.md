@@ -979,9 +979,15 @@ on macOS a pressure level above normal.
 
 The alarm names the steps that hold the reservations and the settings that can help:
 
-- `step_count_percent`, where a measured step is among them and it is above 1.
-- `step_pool_gib`, where that caps the pool and the pool is too small. Otherwise `step_reserve_gib`.
-- The recipe's estimates, where no step is measured. The percentage does not change those.
+- First what makes the request of the waiting step less: `step_count_percent` for a measured step,
+  its jobs where it reserves `memory_per_job_mib` for each, or `step_unmeasured_gib` where its recipe
+  says nothing. With `memcap_gb` alone an unmeasured step reserves its hard limit. That is not for
+  tuning, and the alarm never names it.
+- Then what bounds its start: `step_pool_gib` where that holds the pool at its size, and
+  `step_reserve_gib` where the reserve does or the host has too little free. Where both hold the
+  pool, both have to change.
+- `step_count_percent` for measured steps that hold the memory. Running steps keep their grants, so
+  the alarm says that it is for steps that start later.
 
 It stands in `STATUS`, as `memory.alarm` and `memory.fix` in the JSON, as the warning `step memory`
 of `health`, and once in the log. No notification is sent for it yet. If a look fails, the last

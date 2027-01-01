@@ -40,13 +40,24 @@ pub(crate) enum Bound {
     Host,
 }
 
+/// The setting that makes what a waiting step asks for less. Its hard limit is none.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Lever {
+    /// `step_count_percent`: it was measured.
+    Percent,
+    /// Its jobs, each of which reserves the recipe's `memory_per_job_mib`.
+    Jobs,
+    /// `step_unmeasured_gib`: the recipe says nothing of its memory.
+    Unmeasured,
+    None,
+}
+
 /// A step that only memory holds up, and for how long that was so.
 #[derive(Clone, Debug)]
 pub(crate) struct Blocked {
     pub waiter: Waiter,
     pub bound: Bound,
-    /// Whether `step_count_percent` changes what it asks for.
-    pub scales: bool,
+    pub lever: Lever,
 }
 
 #[derive(Clone, Debug)]
@@ -127,26 +138,50 @@ impl Memory {
             )
         };
         let rules = &self.rules;
-        let mut ways = Vec::new();
-        let scales = stuck.scales || self.holders.iter().any(|h| h.scales);
-        if scales && rules.count_percent > 1 {
+        let percent = || {
             let now = rules.count_percent.into();
-            ways.push(set("lower", "step_count_percent", now, "PERCENT"));
+            set("lower", "step_count_percent", now, "PERCENT")
+        };
+        let mut ways = Vec::new();
+        match stuck.lever {
+            Lever::Percent => ways.push(percent()),
+            Lever::Jobs => ways.push(format!(
+                "give step {} fewer jobs in tester.jobs_by_step.{host}, as each reserves \
+                 memory_per_job_mib until a run is measured",
+                stuck.waiter.name
+            )),
+            Lever::Unmeasured if rules.unmeasured >> 30 > 1 => {
+                let now = rules.unmeasured >> 30;
+                ways.push(set("lower", "step_unmeasured_gib", now, "GIB"));
+            }
+            Lever::Unmeasured | Lever::None => {}
         }
+        // What bounds the step's start. Where two do, one alone changes nothing.
+        let mut bounds = Vec::new();
         if stuck.bound == Bound::Pool && rules.capped {
-            ways.push(set("raise", "step_pool_gib", rules.pool_gib.into(), "GIB"));
-        } else if rules.reserve >> 30 > 0 {
-            ways.push(set("lower", "step_reserve_gib", rules.reserve >> 30, "GIB"));
+            bounds.push(set("raise", "step_pool_gib", rules.pool_gib.into(), "GIB"));
         }
-        if !scales {
-            ways.push(
-                "lower the recipe's memcap_gb or memory_per_job_mib of these steps, which reserve \
-                 an estimate until a run is measured"
-                    .into(),
-            );
+        let reserve = stuck.bound == Bound::Host || rules.reserve_binds;
+        if reserve && rules.reserve >> 30 > 0 {
+            bounds.push(set("lower", "step_reserve_gib", rules.reserve >> 30, "GIB"));
+        }
+        if !bounds.is_empty() {
+            ways.push(bounds.join(" and also "));
+        }
+        // A running step keeps its grant.
+        if stuck.lever != Lever::Percent
+            && rules.count_percent > 1
+            && self.holders.iter().any(|h| h.scales)
+        {
+            ways.push(format!(
+                "only for measured steps that start later, {}",
+                percent()
+            ));
         }
         if ways.is_empty() {
-            ways.push("run fewer of these steps at a time: lower tester.slots".into());
+            ways.push(format!(
+                "run fewer tests at a time: lower tester.slots.{host}"
+            ));
         }
         ways.join(", or ")
     }
@@ -271,7 +306,7 @@ mod tests {
             blocked: Some(Blocked {
                 waiter: waiter("run-c/suite", 301),
                 bound: Bound::Host,
-                scales: true,
+                lever: Lever::Percent,
             }),
             available: Some(67 * GIB),
             pressure: Some(false),
@@ -280,7 +315,7 @@ mod tests {
 
     fn fixed() -> Memory {
         let mut memory = busy();
-        memory.blocked.as_mut().unwrap().scales = false;
+        memory.blocked.as_mut().unwrap().lever = Lever::None;
         for h in &mut memory.holders {
             (h.scales, h.full) = (false, Some(h.reserved));
         }
@@ -312,22 +347,43 @@ mod tests {
              tester.step_count_percent.test-a PERCENT --reason TEXT`"
         );
         // The pool's size says nothing where the host has too little free.
-        (memory.rules.pool_gib, memory.rules.capped) = (96, true);
+        memory.rules.pool_gib = 96;
+        (memory.rules.capped, memory.rules.reserve_binds) = (true, false);
         memory.rules.reserve = 24 * GIB;
         let said = fix(&memory);
         assert!(said.contains("lower step_reserve_gib (now 24)") && !said.contains("pool_gib"));
         memory.blocked.as_mut().unwrap().bound = Bound::Pool;
         let said = fix(&memory);
         assert!(said.contains("raise step_pool_gib (now 96)") && !said.contains("reserve_gib"));
-        // It is at its lowest.
-        memory.rules.count_percent = 1;
-        assert!(!fix(&memory).contains("step_count_percent"));
-        memory.rules.capped = false;
-        memory.rules.reserve = 0;
-        assert!(fix(&memory).contains("tester.slots"));
-        // No percentage changes an estimate.
+        // Where both hold the pool at its size, both have to change.
+        memory.rules.reserve_binds = true;
+        let said = fix(&memory);
+        let (pool, reserve) = said.split_once(" and also ").unwrap();
+        assert!(pool.contains("raise step_pool_gib") && reserve.contains("lower step_reserve_gib"));
+    }
+
+    #[test]
+    fn the_fix_begins_with_what_makes_the_request_of_the_waiting_step_less() {
+        // Measured steps hold the memory, and a lower percentage takes none of it back.
+        let with = |lever| {
+            let mut memory = busy();
+            memory.blocked.as_mut().unwrap().lever = lever;
+            fix(&memory)
+        };
+        let later = "only for measured steps that start later, lower step_count_percent";
+        assert!(with(Lever::None).starts_with(later));
+        let said = with(Lever::Unmeasured);
+        assert!(said.starts_with("lower step_unmeasured_gib (now 32)") && said.contains(later));
+        let said = with(Lever::Jobs);
+        assert!(said.starts_with("give step run-c/suite fewer jobs") && said.contains(later));
+        assert!(!with(Lever::Percent).contains("start later"));
+        // Nothing can be less, and no percentage changes what is held.
         let said = fix(&fixed());
-        assert!(said.contains("memcap_gb") && !said.contains("step_count_percent"));
+        assert!(said.contains("tester.slots") && !said.contains("step_count_percent"));
+        // A hard limit is never named.
+        for lever in [Lever::Percent, Lever::Jobs, Lever::Unmeasured, Lever::None] {
+            assert!(!with(lever).contains("memcap"));
+        }
     }
 
     #[test]
