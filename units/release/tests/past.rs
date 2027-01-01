@@ -3,6 +3,7 @@
 //! proven cut are in `prove.rs`.
 
 use chrono::Duration;
+use futures::FutureExt as _;
 use hgl_ai_kit::service::Status;
 use hgl_ai_kit::{
     Answer, Draft, Hub, Reply,
@@ -1299,6 +1300,53 @@ async fn the_commands_take_a_run_past_its_stop() {
     let refused = command::act(&operator, &act("withdraw", None)).await;
     let refused = refused.unwrap_err().to_string();
     assert!(refused.contains("the last one is abandoned"), "{refused}");
+}
+
+/// A look that is held at a fetch: what the operator asks for is done all the same, and so is
+/// what comes after it.
+#[tokio::test]
+async fn a_withdrawal_and_health_do_not_wait_for_a_long_look() {
+    let bench = hgraph();
+    let unit = bench.preparer();
+    unit.start("hgraph", "ask-1", None).await.unwrap();
+    let fetches = bench.world.hold_fetches("hgraph");
+    let _running = bench.start().await;
+    fetches.came().await;
+    let operator = bench.bus.connect("operator");
+    let wait = Duration::minutes(5);
+    let ends = command::Act {
+        action: "withdraw",
+        repo: "hgraph".into(),
+        version: None,
+        reason: None,
+        wait,
+    };
+    command::act(&operator, &ends).await.unwrap();
+    assert_eq!(bench.run("hgraph").await["state"], "withdrawn");
+    let health = Draft::new("req.release.health", json!({}));
+    let health = operator.request(health, bench.now() + wait).await.unwrap();
+    assert!(matches!(health, Answer::Reply(_)));
+}
+
+#[tokio::test]
+async fn a_look_at_one_repository_goes_on_while_another_is_started() {
+    let bench = hgraph();
+    bench.world.land("hgl_std", "First", &[]);
+    let unit = bench.preparer();
+    unit.start("hgraph", "ask-1", None).await.unwrap();
+    let fetches = bench.world.hold_fetches("hgraph");
+    let mut look = Box::pin(unit.advance(bench.list.release("hgraph").unwrap()));
+    assert!(look.as_mut().now_or_never().is_none());
+    fetches.came().await;
+    let started = unit.start("hgl_std", "ask-2", None).now_or_never();
+    let started = started.expect("it waits for the look");
+    assert_eq!(started.unwrap(), Started::Yes);
+    // One that began anew would fetch again.
+    assert!(look.as_mut().now_or_never().is_none());
+    assert!(fetches.came().now_or_never().is_none());
+    fetches.stay_open();
+    look.await;
+    assert_eq!(bench.run("hgl_std").await["id"], "ask-2");
 }
 
 /// A message that holds the others is set aside by the command, at the version that the

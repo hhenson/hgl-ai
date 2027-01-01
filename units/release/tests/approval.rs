@@ -10,7 +10,7 @@ use std::{
 
 use async_trait::async_trait;
 use chrono::Duration;
-use futures::StreamExt as _;
+use futures::{FutureExt as _, StreamExt as _};
 use hgl_ai_kit::{
     Draft, Hub, Message, Running, Time,
     hub::{About, new_id},
@@ -406,6 +406,49 @@ async fn row_2_every_proof_there_with_owner_asks_and_acts_on_yes_or_not_now() {
     assert_eq!(run["answer"]["choice"], "not_now");
     assert!(run["ended_at"].is_string());
     assert!(run.get("approval").is_none());
+}
+
+/// The recheck is held at a fetch. An answer to another question leaves it alone, and the
+/// owner's yes to this one is taken at once. The recheck is then made anew.
+#[tokio::test]
+async fn an_answer_does_not_wait_for_a_long_recheck() {
+    let case = Case::new(Some("owner")).await;
+    case.prepare().await;
+    let run = case.all_pass().await;
+    let qid = run["question"]["id"].as_str().unwrap().to_owned();
+    let unit = case.bench.preparer();
+    let yes = |seq, id: &str| {
+        let body = json!({
+            "id": id, "type": "answer", "user": "github:owner-login", "handle": "owner-a",
+            "choice": "option", "option": "yes", "session": "ses-passkey-1",
+        });
+        answer(&case.bench, seq, "owner", Some("hgraph"), body)
+    };
+    let fetches = case.bench.world.hold_fetches("hgraph");
+    let mut look = Box::pin(unit.advance_all());
+    assert!(look.as_mut().now_or_never().is_none());
+    fetches.came().await;
+    let other = yes(900, "q-00000000");
+    let went = unit.answer(&other).now_or_never();
+    went.expect("it waits for the look").unwrap();
+    // One that began anew would fetch again.
+    assert!(look.as_mut().now_or_never().is_none());
+    assert!(fetches.came().now_or_never().is_none());
+
+    let own = yes(901, &qid);
+    let (_, went) = tokio::join!(look, async {
+        let went = unit.answer(&own).await;
+        let run = case.bench.run("hgraph").await;
+        assert_eq!(
+            (&run["state"], &run["answer"]["choice"]),
+            (&json!("asked"), &json!("yes"))
+        );
+        fetches.came().await;
+        fetches.stay_open();
+        went
+    });
+    went.unwrap();
+    assert_eq!(case.bench.run("hgraph").await["state"], "publishing");
 }
 
 /// Row 3: something is missing -> nothing goes out and nobody is asked; the run waits.

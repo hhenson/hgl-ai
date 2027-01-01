@@ -1097,7 +1097,11 @@ impl Preparer {
         if title.is_some_and(is_p1) || labelled(BLOCKER) || labelled(BUG) {
             self.wake();
         }
-        let _busy = self.busy.lock().await;
+        // Issues come often, and each would end a look: this one waits.
+        let _turn = match self.turns.get(repo) {
+            Some(turn) => Some(turn.wait().await),
+            None => None,
+        };
         let kind = body["kind"].as_str().unwrap_or_default();
         let mut history = waits::issues_of(self.hub.as_ref(), repo).await?;
         if let Some(num) = number {

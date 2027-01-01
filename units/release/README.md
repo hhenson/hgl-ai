@@ -93,6 +93,11 @@ service goes on from it. A read that fails is tried again every `retry_every` fo
 then the run stops with `hgl-ai release again REPO`. What trying again does not mend, such as a
 cut that names no release, stops it at once with `hgl-ai release withdraw REPO`.
 
+A look at a run can take long: a fetch, the answer of another unit, a published file. A command on
+the repository, an override, the owner's answer to its question and a start do not wait for that
+(hgl-ai#7910). The look is given up where it is, as by a stop of the service, and is made anew once
+they are done. What is for another repository leaves it alone.
+
 ### Past a stop
 
 | Command | On | What it does |
