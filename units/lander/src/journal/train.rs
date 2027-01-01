@@ -382,7 +382,7 @@ impl Journal {
                     repo,
                     members,
                     refused_attempts: part(&doc.value, "train_refusals")?.unwrap_or_default(),
-                    held: part(&doc.value, "train_held").unwrap_or_default(),
+                    held: part(&doc.value, "train_held")?,
                 });
             }
         }
