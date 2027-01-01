@@ -381,7 +381,7 @@ gives the work up. It then stops the steps, saves the run as not run and removes
 fail. It also holds where the document is not written or the host goes away, and keeps a placed
 Ready from being built again. A start removes the documents of runs that are over.
 
-- `cancel` is answered at once. `override end` is answered once the run has ended: until then
+- `cancel` is answered once the end is on the hub. `override end` is answered once the run has ended: until then
   the kit gives the request again, and other requests go on. A version from before hgl-ai#7289
   does not watch, so there the answer comes when the steps have ended.
 - A result that was saved before stands, and `override end` is then refused.
@@ -400,8 +400,9 @@ Ready from being built again. A start removes the documents of runs that are ove
 - A step that finds such an end when its cap has started gives the cap back. It asks for a new
   one once the matter is settled, so none of this counts as time of the step.
 - `override end` is refused only where nothing of it is on the hub or can still get there. Until
-  that is known the kit gives the request again. `cancel`, which comes once, is accepted then
-  and tried again in the background, also by the next start, while other requests go on.
+  that is known the kit gives the request again. `cancel` is neither
+  accepted nor refused until then, and comes again in the same way. Other requests go on. The
+  reason that the lander has saved keeps each further step from starting meanwhile.
 - Where the file cannot be written, the end of this run is not written to the hub, and the
   caller is told. A close decision can have ended other runs of its task by then. It is given
   again.

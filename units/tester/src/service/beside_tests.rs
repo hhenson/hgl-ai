@@ -808,6 +808,24 @@ impl Ends {
         ov["body"]["item"]["id"] = RUN.into();
         message(&ov)
     }
+    fn tester(&self, hub: Bus) -> (Tester, Ctx) {
+        let unit = "tester".into();
+        let tester = Tester::new(Contracts::built().unwrap(), self.new.clone());
+        (tester, Ctx { unit, hub })
+    }
+    /// One delivery of the lander's request `m`. Whether it is accepted; else the kit gives
+    /// it again.
+    async fn accepts(&self, hub: Bus, m: &Message) -> bool {
+        let (tester, ctx) = self.tester(hub);
+        let reply = tester.request(&ctx, m).await;
+        if reply.state == hgl_ai_kit::State::Accepted {
+            // The example came by no request stream, so it cannot be answered here.
+            assert!(self.new.later.lock().unwrap().is_empty());
+            return true;
+        }
+        assert!(!tester.answer_or_later(&ctx, m, reply).await.unwrap());
+        false
+    }
     /// What the kit gets for `override end`.
     async fn way(&self) -> Option<WayOutcome> {
         self.way_by(self.site.h.clone()).await
@@ -815,11 +833,7 @@ impl Ends {
     async fn way_by(&self, hub: Bus) -> Option<WayOutcome> {
         let m = self.end();
         let ov: Override = serde_json::from_value(m.body.clone()).unwrap();
-        let tester = Tester::new(Contracts::built().unwrap(), self.new.clone());
-        let ctx = Ctx {
-            unit: "tester".into(),
-            hub,
-        };
+        let (tester, ctx) = self.tester(hub);
         tester.way_or_later(&ctx, &m, &ov).await
     }
     /// The new tester is told to end the run.
@@ -1503,18 +1517,30 @@ async fn a_late_wake_leaves_no_document_of_a_run_that_is_over() {
     ends.stop().await;
 }
 
-/// The lander sends a cancel once. Its first write gets no answer, and the hub refuses the
-/// next one. It is answered all the same, so that other requests go on, and tried again.
+/// What else can happen to the run before its cancel is on the hub.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Meanwhile {
+    Nothing,
+    Restart,
+    /// The old tester sent a pass before the lander saved its reason, and got no answer.
+    Pass,
+    Step,
+}
+
+/// The first write of a cancel gets no answer, and the hub refuses the next one. The lander
+/// hears nothing until the run cannot pass any more, and other requests go on.
 #[tokio::test(start_paused = true)]
-async fn a_cancel_that_may_stand_holds_up_no_other_request_and_is_tried_again() {
-    for restart in [false, true] {
+async fn a_cancel_is_accepted_only_once_it_stands_and_holds_up_no_other_request() {
+    use Meanwhile::*;
+    for meanwhile in [Nothing, Restart, Pass, Step] {
         let mut ends = Ends::handed_over().await;
         let hub = ends.site.p.connect("lander");
-        *ends.new.serving.lock().unwrap() = Some(hub.clone());
+        let mut pass = get(ends.h(), RUN).await.unwrap();
+        pass.value["status"] = "pass".into();
         let cancel = ends.cancel().await;
         ends.site.p.hub.cut(&key(RUN), 0);
         for _ in 0..2 {
-            ends.new.cancel_work(hub.as_ref(), &cancel).await.unwrap();
+            assert!(!ends.accepts(hub.clone(), &cancel).await);
             assert!(ends.run().await["ending"].is_null() && ends.mark().exists());
         }
         let other = json!({"repo":"demo","issue":8});
@@ -1524,19 +1550,57 @@ async fn a_cancel_that_may_stand_holds_up_no_other_request_and_is_tried_again() 
         assert!(closing::is_closed(ends.h(), &other).await.unwrap());
         assert!(!ends.cancel.is_cancelled());
 
-        if restart {
-            ends.new.shutdown().await;
-            ends.new = Worker::new(ends.site.lane());
-            ends.new.start(ends.site.h.clone()).await.unwrap();
-        } else {
-            ends.site.p.hub.grant("lander", "doc.tester.>");
+        let lands = || {
+            let h = ends.site.h.clone();
+            let (name, value, revision) = (pass.name.clone(), pass.value.clone(), pass.revision);
+            async move { h.doc_update(&name, value, revision).await }
+        };
+        match meanwhile {
+            Nothing => {}
+            Restart => {
+                ends.new.shutdown().await;
+                ends.new = Worker::new(ends.site.lane());
+                ends.new.start(ends.site.h.clone()).await.unwrap();
+            }
+            // It came first, as nobody was told otherwise.
+            Pass => drop(lands().await.unwrap()),
+            // The reason alone keeps it from starting, and the mark stays.
+            Step => assert!(!ends.starts().await && ends.mark().exists()),
         }
-        ends.site.p.clock.advance(chrono::Duration::seconds(1));
-        cancelled(&ends.cancel).await;
-        ends.pass().await;
-        ends.is_over(By::Cancel).await;
+        assert!(ends.accepts(ends.site.h.clone(), &cancel).await);
+        if meanwhile == Pass {
+            assert_eq!(ends.run().await["status"], "pass");
+        } else {
+            let refused = lands().await.unwrap_err();
+            assert!(matches!(refused, HubError::Conflict { .. }), "{refused}");
+            assert!(!ends.starts().await);
+            cancelled(&ends.cancel).await;
+            ends.pass().await;
+            ends.is_over(By::Cancel).await;
+        }
         ends.stop().await;
     }
+}
+
+/// The kit gives `override end` again and again while the document cannot be written.
+#[tokio::test(start_paused = true)]
+async fn an_end_that_comes_again_adds_no_second_wake() {
+    let mut ends = Ends::handed_over().await;
+    let hub = ends.denied();
+    ends.site.p.hub.grant("lander", "doc.tester.run.>");
+    *ends.new.serving.lock().unwrap() = Some(hub.clone());
+    let waking = || ends.new.retries.lock().unwrap().len();
+    let before = waking();
+    for _ in 0..3 {
+        assert_eq!(ends.way_by(hub.clone()).await, None);
+        assert_eq!(waking(), before + 1);
+    }
+    ends.site.p.hub.grant("lander", "doc.tester.end.>");
+    ends.site.p.clock.advance(chrono::Duration::seconds(1));
+    cancelled(&ends.cancel).await;
+    ends.pass().await;
+    ends.is_over(By::End).await;
+    ends.stop().await;
 }
 
 /// An old tester from before hgl-ai#7289 leaves the document, and the one that wrote it can

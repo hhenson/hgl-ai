@@ -226,12 +226,16 @@ impl Worker {
         }
     }
 
-    /// Wake the tester that has the run `id` until it is done. The next start goes on with
-    /// it where this one ends before.
+    /// Wake the tester that has the run `id` until it is done, once for all who ask for it.
+    /// The next start goes on with it where this one ends before.
     pub(super) fn wake_later(&self, id: String, by: String) {
         let Some(h) = self.serving.lock().unwrap().clone() else {
             return;
         };
+        if !self.waking.lock().unwrap().insert(id.clone()) {
+            return;
+        }
+        let waking = self.waking.clone();
         let mut stop = self.stop.subscribe();
         let clock = h.clock();
         let start = clock.now();
@@ -243,6 +247,7 @@ impl Worker {
                 wake(h.as_ref(), &id, &by).await.map(Some)
             })
             .await;
+            waking.lock().unwrap().remove(&id);
         });
     }
 
@@ -412,7 +417,7 @@ impl Worker {
             return Ok(true);
         }
         let now = get(h, id).await?.value;
-        Ok(self.goes_on(&now) && self.is_open(h, r).await?)
+        Ok(self.goes_on(&now) && self.is_wanted(h, r).await?)
     }
 
     /// Find out what came of an end of the run `r`. The caller holds the lock of its steps.
@@ -420,7 +425,7 @@ impl Worker {
         // The same value again: a write that got no answer is of an earlier revision, so the
         // hub has it by now, which this finds, or refuses it from here on.
         let now = amend(h, id, |now| Ok(self.goes_on(now))).await?.value;
-        let goes_on = self.goes_on(&now) && self.is_open(h, r).await?;
+        let goes_on = self.goes_on(&now) && self.is_wanted(h, r).await?;
         if goes_on {
             std::fs::remove_file(self.end_file(id))?;
         }
@@ -431,7 +436,11 @@ impl Worker {
         pending(now) && self.current(now) && now["closed"] != true && !asked(now)
     }
 
-    async fn is_open(&self, h: &dyn Hub, r: &Value) -> Result<bool> {
+    /// Whether the task of `r` is open and the lander has saved no reason to cancel the run.
+    async fn is_wanted(&self, h: &dyn Hub, r: &Value) -> Result<bool> {
+        if cancel::reason(h, r).await?.is_some() {
+            return Ok(false);
+        }
         match task(r) {
             Some(t) => Ok(!closing::is_closed(h, &t).await?),
             None => Ok(true),

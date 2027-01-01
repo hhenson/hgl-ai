@@ -27,6 +27,12 @@ pub(super) async fn reason(h: &dyn Hub, r: &Value) -> Result<Option<String>> {
     Ok(Some(field(&d.value, "reason")?.to_owned()))
 }
 
+/// It is not known yet whether this cancel is on the hub, so the kit gives the request again,
+/// also after a restart. Neither yes nor no would be safe: the run can still pass.
+#[derive(Debug, thiserror::Error)]
+#[error("it is not known yet whether this run ends")]
+pub(super) struct Later;
+
 impl Worker {
     pub(super) async fn cancel_work(&self, h: &dyn Hub, m: &Message) -> Result<Reply> {
         ensure!(
@@ -34,32 +40,30 @@ impl Worker {
             "only the lander can cancel work"
         );
         let id = field(&m.body, "id")?;
-        if let Some(d) = h.doc_get(&key(id)).await?
-            && pending(&d.value)
-        {
-            ensure!(self.owns(&d.value), "wrong tester");
-            ensure!(
-                reason(h, &d.value).await?.as_deref() == Some(field(&m.body, "reason")?),
-                "no matching cancellation"
-            );
-            let beside = self.is_beside(id);
-            match self.cancel_run(h, &d.value).await {
-                // The lander asks once, and the next request does not wait for this one.
-                Err(e) if beside && self.may_stand(id, &e) => {
-                    tracing::warn!(%id, %e, "this cancel is tried again");
-                    self.cancel_later(id.into());
-                }
-                known => known?,
+        let beside = self.is_beside(id);
+        match self.cancel_run(h, id, field(&m.body, "reason")?).await {
+            Ok(()) => Ok(Reply::accepted()),
+            Err(e) if beside && !e.is::<Refusal>() && self.may_stand(id, &e) => {
+                tracing::warn!(%id, %e, "{Later}");
+                Err(Later.into())
             }
+            Err(e) => Err(e),
         }
-        Ok(Reply::accepted())
     }
 
-    async fn cancel_run(&self, h: &dyn Hub, r: &Value) -> Result<()> {
-        let id = field(r, "id")?;
+    async fn cancel_run(&self, h: &dyn Hub, id: &str, why: &str) -> Result<()> {
+        let Some(d) = h.doc_get(&key(id)).await?.filter(|d| pending(&d.value)) else {
+            return Ok(());
+        };
+        if !self.owns(&d.value) {
+            return Err(Refusal("wrong tester".into()).into());
+        }
+        if reason(h, &d.value).await?.as_deref() != Some(why) {
+            return Err(Refusal("no matching cancellation".into()).into());
+        }
         // An earlier tester that still runs it ends it, and reads the saved reason then.
         if self.is_beside(id) {
-            self.cancel_beside(h, r).await?;
+            self.cancel_beside(h, &d.value).await?;
             // One that was let go meanwhile can have begun here without the mark.
             if self.is_beside(id) {
                 return Ok(());
@@ -67,35 +71,5 @@ impl Worker {
         }
         // The job may already have committed its own result. Either outcome stands.
         self.end(h, id).await.map(drop)
-    }
-
-    /// End the run `id`, which an earlier tester has, if the lander has saved a reason for it.
-    /// This goes on until it is done or the run is over. The next start takes it up again
-    /// where this tester ends before.
-    pub(super) fn cancel_later(&self, id: String) {
-        let Some(h) = self.serving.lock().unwrap().clone() else {
-            return;
-        };
-        let worker = self.clone();
-        let mut stop = self.stop.subscribe();
-        let clock = h.clock();
-        let start = clock.now();
-        self.retries.lock().unwrap().spawn(async move {
-            let stopped = async {
-                let _ = stop.wait_for(|s| *s).await;
-            };
-            let attempt = || async {
-                let h = h.as_ref();
-                let r = get(h, &id).await?.value;
-                if pending(&r) && worker.owns(&r) && reason(h, &r).await?.is_some() {
-                    worker.cancel_run(h, &r).await?;
-                }
-                anyhow::Ok(Some(()))
-            };
-            if let Err(e) = attempt().await {
-                tracing::warn!(%id, %e, "looking again for a cancel");
-                retry_on_clock(clock, start, &id, stopped, attempt).await;
-            }
-        });
     }
 }

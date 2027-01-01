@@ -437,7 +437,13 @@ impl Unit for Tester {
         } else {
             self.jobs.request(ctx.hub.as_ref(), m).await
         };
-        result.unwrap_or_else(|e| Reply::refused(self.jobs.told(m, &e)))
+        result.unwrap_or_else(|e| {
+            if e.is::<cancel::Later>() {
+                let mut later = self.jobs.later.lock().unwrap();
+                later.insert(m.env.id.clone());
+            }
+            Reply::refused(self.jobs.told(m, &e))
+        })
     }
     async fn answer_or_later(
         &self,
@@ -445,6 +451,9 @@ impl Unit for Tester {
         m: &Message,
         reply: Reply,
     ) -> hgl_ai_kit::hub::Result<bool> {
+        if self.jobs.later.lock().unwrap().remove(&m.env.id) {
+            return Ok(false);
+        }
         if m.env.kind == "req.tester.programs" && reply.state == hgl_ai_kit::State::Refused {
             // During drain a journal write may have been interrupted. Give
             // the delivery back even if replay itself is waiting on the hub.
@@ -820,6 +829,10 @@ pub struct Worker {
     // Shutdown joins these. A send or write under way must end before the root
     // is released, or the successor repeats it.
     retries: Arc<Mutex<tokio::task::JoinSet<()>>>,
+    /// Runs whose tester is still to be woken by one of `retries`.
+    waking: Arc<Mutex<BTreeSet<String>>>,
+    /// Requests that get no answer at this delivery, from `request` to `answer_or_later`.
+    later: Arc<Mutex<BTreeSet<String>>>,
     // Those of runs whose files this process holds. They outlast its hold on the work.
     finishing: Arc<Mutex<tokio::task::JoinSet<()>>>,
     // Set once this tester has no part in `root` but the runs whose files it holds.
@@ -904,6 +917,8 @@ impl Worker {
             discovery: Default::default(),
             binding_reads: Arc::new(tokio::sync::Semaphore::new(request::MAX_READS)),
             retries: Default::default(),
+            waking: Default::default(),
+            later: Default::default(),
             finishing: Default::default(),
             executing: tokio::sync::watch::channel(BTreeSet::new()).0,
             beside: Default::default(),
@@ -998,13 +1013,6 @@ impl Worker {
         }
         *self.intake.lock().await = intake;
         self.count_beside(rows.clone());
-        // Nor is it known whether the lander asked for the end of one that has no mark.
-        let uncancelled: Vec<_> = rows
-            .clone()
-            .filter(|r| pending(r) && !ends::asked(r))
-            .filter_map(|r| r["id"].as_str().map(str::to_owned))
-            .filter(|id| beside.contains(id))
-            .collect();
         // The tester before this one can have ended before it woke the one that has the run.
         let unwoken: Vec<_> = rows
             .clone()
@@ -1086,9 +1094,6 @@ impl Worker {
             }
             for (id, by) in unwoken {
                 self.wake_later(id, by);
-            }
-            for id in uncancelled {
-                self.cancel_later(id);
             }
             for id in owed {
                 self.settle_later(h.clone(), id);
