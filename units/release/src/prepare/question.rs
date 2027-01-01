@@ -3,7 +3,7 @@
 //!
 //! Once every preparation step holds, the unit checks again that the cut is on `main`, the
 //! proofs and reviews are still in force, no P1 bug or `release-blocker` is open (or appeared
-//! since), and the version is free. With `approval` `none` and nothing missing, the run moves
+//! since), and the version is free. With `approval` `none` and nothing missing or waived, the run moves
 //! to `publishing` with `approval` `none` written before anything else is done. With `owner`,
 //! or with something missing under `override publish`, the unit stores the question with its
 //! version and commit before publishing `evt.release.question`, and takes a `yes` only from
@@ -321,9 +321,11 @@ fn question_body(
         release["known_bugs"] = json!(bugs);
     }
     if !missing.is_empty() {
+        let ov = run
+            .override_id
+            .as_ref()
+            .context("missing items require an override")?;
         release["missing"] = json!(missing);
-    }
-    if let Some(ov) = &run.override_id {
         release["override"] = json!(ov);
     }
     Ok(json!({
@@ -1311,6 +1313,10 @@ impl Preparer {
                     step: "blockers",
                     reason: "a blocker was closed by hand after a newer landing".into(),
                 });
+            }
+            // A closed blocker can leave the waiver as the only reason to ask.
+            if missing.is_empty() {
+                missing.push("Blockers were set aside by override.".into());
             }
             known_bugs
         };
