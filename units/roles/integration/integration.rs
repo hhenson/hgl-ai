@@ -42,6 +42,8 @@ mod lines;
 mod main_moved;
 #[path = "overridden/mod.rs"]
 mod overridden;
+#[path = "passed/mod.rs"]
+mod passed;
 #[path = "pin/mod.rs"]
 mod pin;
 #[path = "platform/mod.rs"]
@@ -1456,6 +1458,10 @@ fn only_a_release_pass_at_the_clean_pushed_head_makes_ready_without_a_model() {
         assert!(text.contains(SAID), "{text}");
         assert_eq!(text.lines().nth(2), Some("Sooner."), "{text}");
         assert_eq!(sent["body"]["headline"], "Sooner.");
+        assert_eq!(
+            sent["body"]["tested"],
+            json!({"run":"20261218-164000-5d3e7a","build":build})
+        );
         assert!(ready.get("run").is_none());
     }
     assert_eq!(f.run.runs().len(), 1);

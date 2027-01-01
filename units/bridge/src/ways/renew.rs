@@ -848,7 +848,12 @@ impl<'a> Draw<'a> {
             let binding = &msg.body["binding"];
             let (used, ended) = if msg.env.kind == DECISION {
                 let to = serde_json::from_value::<Seat>(binding["worker"].clone());
-                let ours = msg.env.sender == "coordinator" && to.is_ok_and(|to| to == *self.seat);
+                // A park that says what the task waits for binds nothing: every reader
+                // refuses one with a binding, so its number was not used.
+                let refused = msg.body["action"] == "park" && msg.body.get("for").is_some();
+                let ours = msg.env.sender == "coordinator"
+                    && !refused
+                    && to.is_ok_and(|to| to == *self.seat);
                 (ours.then(|| number(&binding["number"])), false)
             } else {
                 let used = self.of_turn(msg).then(|| number(binding));
@@ -1190,7 +1195,13 @@ mod tests {
         }
 
         async fn decide(&self, number: u64) -> kit::Place {
-            let body = json!({"binding":{"worker":worker(),"number":number,"host":"one"}});
+            let body = decision(number);
+            let bus = &self.ways.bus;
+            bus.check("evt.coordinator.decision.v2", &body).unwrap();
+            self.decided(body).await
+        }
+
+        async fn decided(&self, body: Value) -> kit::Place {
             let hub = self.p.hub.connect("coordinator");
             let draft = Draft::new(DECISION, body).v(2);
             hub.publish(draft).await.unwrap().place
@@ -1254,6 +1265,13 @@ mod tests {
 
     fn worker() -> Seat {
         Seat::from_key("worker.impl.demo.12").unwrap()
+    }
+
+    /// An assign that binds the worker.
+    fn decision(number: u64) -> Value {
+        json!({"trigger":0,"candidates":[],"state":"applied","to":null,"rule":"queue-assign",
+            "action":"assign","reason":"first in the queue","binding":{"worker":worker(),
+            "number":number,"host":"one","account":"login","model":"model-a"}})
     }
 
     /// A worker's document with an ask that its contract refuses.
@@ -1413,6 +1431,22 @@ mod tests {
             let doc = r.renews(bad()).await;
             assert_eq!(doc["voided"], voided);
             assert_eq!(doc["bindings"], bad()["bindings"]);
+        }
+    }
+
+    /// State refuses a park with `for` that binds. Without `for` its number counts.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_park_uses_no_number() {
+        for (waits, voided) in [(true, Value::Null), (false, json!([2, 3, 4]))] {
+            let r = R::new();
+            r.decide(1).await;
+            let mut park = decision(4);
+            park["action"] = json!("park");
+            if waits {
+                park["for"] = json!("room");
+            }
+            r.decided(park).await;
+            assert_eq!(r.renews(bad()).await["voided"], voided, "{waits}");
         }
     }
 

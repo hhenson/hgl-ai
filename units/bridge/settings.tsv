@@ -35,8 +35,12 @@ bridge	bridge.models	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#bridge.mo
 bridge	bridge.models.*	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#bridge.models.*
 bridge	bridge.models.*.*	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#bridge.models.*.*
 bridge	bridge.models.*.*.*	local model pin	rules	yes	rules: doc.rules.v2	doc.rules.v2#bridge.models.*.*.*
+bridge	bridge.note_reader_idle_s	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#bridge.note_reader_idle_s
+bridge	bridge.note_reader_idle_s.*	1209600	rules	yes	rules: doc.rules.v2	doc.rules.v2#bridge.note_reader_idle_s.*
 bridge	bridge.note_readers_per_minute	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#bridge.note_readers_per_minute
 bridge	bridge.note_readers_per_minute.*	50	rules	yes	rules: doc.rules.v2	doc.rules.v2#bridge.note_readers_per_minute.*
+bridge	bridge.override_wait_s	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#bridge.override_wait_s
+bridge	bridge.override_wait_s.*	300	rules	yes	rules: doc.rules.v2	doc.rules.v2#bridge.override_wait_s.*
 bridge	bridge.quiet_beats	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#bridge.quiet_beats
 bridge	bridge.quiet_beats.*	10	rules	yes	rules: doc.rules.v2	doc.rules.v2#bridge.quiet_beats.*
 bridge	bridge.ready_attempts	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#bridge.ready_attempts
@@ -69,5 +73,6 @@ bridge	bridge.volume_wait_s	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#br
 bridge	bridge.volume_wait_s.*	5	rules	yes	rules: doc.rules.v2	doc.rules.v2#bridge.volume_wait_s.*
 bridge	bridge.wait_receipts	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#bridge.wait_receipts
 bridge	bridge.wait_receipts.*	32	rules	yes	rules: doc.rules.v2	doc.rules.v2#bridge.wait_receipts.*
+bridge	host	none	service	no	rights: local account or filesystem access	bridge/tuning:Named
 bridge	install.client.*.store_fail_percent	local hub_store.fail_percent	rules	yes	rules: doc.rules.v2	bridge/tuning:Limits
 bridge	install.client.*.store_warn_percent	local hub_store.warn_percent	rules	yes	rules: doc.rules.v2	bridge/tuning:Limits

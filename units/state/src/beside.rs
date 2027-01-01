@@ -1,5 +1,5 @@
 //! Read the history beside the writer, for a build that is to take over from it. The
-//! reader writes its own saved picture and the mark for part reclamation.
+//! reader saves its own picture and updates its fold's row in `doc.state.picture.folds`.
 use super::*;
 
 /// What a round of [`Projector::read_beside`] came to.

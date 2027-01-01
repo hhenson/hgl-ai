@@ -1,7 +1,7 @@
 //! How far the first read of the history is, for health, and the gate that
 //! keeps the events and the unit's `up` back until it ends. Requests are
 //! answered meanwhile.
-use crate::{Projector, late, policy::Policy, saved::Fold, usual::Shown};
+use crate::{HostVersion, Projector, late, policy::Policy, saved::Fold, usual::Shown};
 use async_trait::async_trait;
 use chrono::Duration;
 use futures::{StreamExt, stream};
@@ -75,6 +75,8 @@ pub(super) struct Reading {
     pub policy: Policy,
     /// Another setting: whose saved picture is read and written.
     pub fold: Fold,
+    /// Another: the version of each `doc.state.host`.
+    pub hosts: HostVersion,
     /// None: as fast as the hub gives them.
     pub beside_reads: Option<BesideReads>,
 }
@@ -86,6 +88,14 @@ impl Reading {
                 shown,
                 ..Policy::default()
             },
+            ..Self::default()
+        }
+    }
+    /// The same settings for the read of a rebuild, which health does not show.
+    pub fn quiet(&self) -> Self {
+        Self {
+            policy: self.policy,
+            hosts: self.hosts,
             ..Self::default()
         }
     }

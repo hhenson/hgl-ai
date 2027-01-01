@@ -1180,6 +1180,26 @@ async fn lease_loss_during_drain_returns_a_blocked_delivery() {
 }
 
 #[tokio::test]
+async fn a_warm_claim_publishes_the_standbys_host_version() {
+    let (_bus, c) = context();
+    apply(&of("old"), &c, example("evt.bridge.host.v1", "host"), 1).await;
+    let before = get(&c, "host.host-a").await;
+    let standby = Projector::stating_hosts(HostVersion::V2);
+    round(&standby, &c).await;
+    assert_eq!(get(&c, "host.host-a").await, before);
+    let running = hgl_ai_state::start_with(c.hub.clone(), standby)
+        .await
+        .unwrap();
+    let after = get(&c, "host.host-a").await;
+    assert_eq!(
+        after["trees"],
+        example("doc.state.host.v2", "from-bridge-host")["trees"]
+    );
+    assert_ne!(after["trees"], before["trees"]);
+    running.stop().await.unwrap();
+}
+
+#[tokio::test]
 async fn a_warm_claim_removes_the_timeline_that_expired_beside_the_writer() {
     use hgl_ai_kit::Hub;
     let (bus, c) = context();
