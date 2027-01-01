@@ -333,6 +333,13 @@ pub(crate) fn physical_memory() -> std::io::Result<u64> {
 }
 
 impl Rules {
+    fn above_pool(&self, bytes: u64) -> String {
+        format!(
+            "requests {bytes} bytes, host step budget is {} bytes",
+            self.total
+        )
+    }
+
     fn check_explicit_cap(&self, step: &Step) -> Result<(), HostError> {
         if let Some(gib) = step.memcap_gb
             && step.memcap_bytes() > self.total
@@ -423,6 +430,38 @@ impl Host {
             self.rules().check_explicit_cap(step)?;
         }
         Ok(())
+    }
+
+    /// Why one of `steps` can never start in this pool, also when it is empty. Of the limits
+    /// that the recipe sets the largest is named, and of equal ones the first. Without such a
+    /// limit it is the largest estimate. One that a larger pool held before can wait for it.
+    pub(super) fn never_fits(&self, scope: &str, steps: &[&Step]) -> Option<String> {
+        let mut state = self.state.lock().unwrap();
+        self.follow_source(&mut state);
+        let rules = self.rules();
+        let mut limit: Option<(u64, String)> = None;
+        for step in steps {
+            let bytes = step.memcap_bytes();
+            if let Err(HostError::Failed(why)) = rules.check_explicit_cap(step)
+                && limit.as_ref().is_none_or(|(most, _)| bytes > *most)
+            {
+                limit = Some((bytes, why));
+            }
+        }
+        if let Some((_, why)) = limit {
+            return Some(why);
+        }
+        let most = rules.total.max(self.largest.load(Ordering::SeqCst));
+        let mut estimate: Option<(u64, &str)> = None;
+        for step in steps {
+            // A count of jobs that is wrong is refused for itself.
+            if let Ok(need) = self.measure(scope, step, &state.peaks, &rules)
+                && need.minimum > estimate.map_or(most, |(bytes, _)| bytes)
+            {
+                estimate = Some((need.minimum, step.name.as_str()));
+            }
+        }
+        estimate.map(|(bytes, name)| format!("step {name} {}", rules.above_pool(bytes)))
     }
 
     pub(super) fn jobs(&self, step: &Step) -> Result<usize, String> {
@@ -1039,10 +1078,7 @@ impl Client {
                 self.host.blocked.notify_one();
                 return Ok(None);
             }
-            return Err(HostError::Failed(format!(
-                "requests {minimum} bytes, host step budget is {} bytes",
-                rules.total
-            )));
+            return Err(HostError::Failed(rules.above_pool(minimum)));
         }
         let permit = self.seek(
             &mut state,
@@ -2107,6 +2143,24 @@ mod tests {
             change(&mut set.lock().unwrap());
             pool.reread();
         })
+    }
+
+    #[test]
+    fn a_plan_fits_if_a_larger_pool_held_its_estimates_before() {
+        let (host, set) = adjustable(48);
+        let estimate = step("jobs=32\nmemory_per_job_mib=1024");
+        let limit = step("memcap_gb=32");
+        assert!(host.never_fits("demo", &[&estimate, &limit]).is_none());
+        set(&|r| r.total = 16 << 30);
+        assert!(host.never_fits("demo", &[&estimate]).is_none());
+        let why = host.never_fits("demo", &[&estimate, &limit]).unwrap();
+        assert!(why.contains("memcap_gb = 32"), "{why}");
+        // No pool here had as much as this asks for.
+        let mut larger = step("jobs=32\nmemory_per_job_mib=1024");
+        larger.memory_per_job_mib = Some(2048);
+        larger.job_budget_mib = Some(65536);
+        let why = host.never_fits("demo", &[&estimate, &larger]).unwrap();
+        assert!(why.contains(&(64u64 << 30).to_string()), "{why}");
     }
 
     #[test]

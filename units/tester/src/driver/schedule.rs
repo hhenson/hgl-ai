@@ -270,6 +270,38 @@ impl<'a> Schedule<'a> {
         false
     }
 
+    /// Which steps start if all before them pass.
+    fn due(&self) -> Vec<bool> {
+        let mut due: Vec<bool> = Vec::with_capacity(self.slots.len());
+        for slot in &self.slots {
+            // Prerequisites come first. A step behind one that is left out does not start.
+            let starts = !slot.plan.is_skipped()
+                && slot.missing.is_none()
+                && slot.deps.iter().all(|&dep| due[dep]);
+            due.push(starts);
+        }
+        due
+    }
+
+    /// Why a step of this run can never have its memory in the host's pool, whatever else
+    /// runs there (hgl-ai#8447).
+    fn never_fits(&self, ctx: &StepContext<'_>, external: &Cancel) -> Option<String> {
+        let policy = ctx.opts.admission.as_ref()?;
+        // A fixed main runs once, and a finding answers for each of its programs: both have
+        // what the other steps give. A run that failed has its result.
+        if ctx.opts.main.is_some()
+            || ctx.opts.program_ids.is_some()
+            || external.is_cancelled()
+            || self.failed_step.is_some()
+        {
+            return None;
+        }
+        let steps = self.slots.iter().zip(self.due());
+        let steps = steps.filter(|(slot, due)| *due && slot.summary.is_none());
+        let steps: Vec<_> = steps.map(|(slot, _)| slot.step).collect();
+        policy.host.never_fits(&ctx.opts.measured_as, &steps)
+    }
+
     /// Fail each step that is due and whose command no host can start, and leave out the
     /// others. The cause is in the change, so the run is a result and is not asked for again
     /// (hgl-ai#7140).
@@ -279,14 +311,8 @@ impl<'a> Schedule<'a> {
         if ctx.opts.program_ids.is_some() || external.is_cancelled() {
             return;
         }
-        let mut due: Vec<bool> = Vec::with_capacity(self.slots.len());
-        for index in 0..self.slots.len() {
+        for (index, starts) in self.due().into_iter().enumerate() {
             let slot = &self.slots[index];
-            // Prerequisites come first. A step behind one that is left out does not start.
-            let starts = !slot.plan.is_skipped()
-                && slot.missing.is_none()
-                && slot.deps.iter().all(|&dep| due[dep]);
-            due.push(starts);
             if !starts || slot.summary.is_some() {
                 continue;
             }
@@ -668,6 +694,7 @@ pub(super) fn run(
     width: usize,
 ) -> Driven {
     assert!(width > 0);
+    let unscheduled = ctx.opts.admission.is_some().then(|| summary.clone());
     let mut state = Schedule::new(plan, absent, summary, ctx.started);
     if let Some(prior) = &ctx.opts.resume {
         // Keep prerequisite edges and recipe positions. Logs and resource
@@ -710,6 +737,16 @@ pub(super) fn run(
     }
     state.stated = state.ended();
     state.refuse_commands(ctx, external, &child);
+    if let Some(mut summary) = unscheduled
+        && let Some(why) = state.never_fits(ctx, external)
+    {
+        // No row and no carried count: a later retry still goes by the attempt before this.
+        summary.total_steps = None;
+        return Driven {
+            summary: super::not_run(summary, why),
+            unreachable: false,
+        };
+    }
     // Serialize the launch decision with delivery of a stopping completion.
     // Neither preparation nor a potentially blocking progress callback holds this lock.
     let closing = &Mutex::new(Closing::default());
