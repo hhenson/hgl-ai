@@ -21,8 +21,10 @@ struct Settings {
     /// bad one stops no command.
     usual_durations: Option<Value>,
     /// The same.
+    ///
+    /// setting: 1000 | no | move: service policy #7628
     beside_reads_per_second: Option<Value>,
-    /// setting: 7200 | no | move: service handoff wait #7284
+    /// setting: from the history | no | move: service handoff wait #7284
     handoff_seconds: Option<Value>,
     rebuild_attempts: Option<Value>,
     /// As `usual_durations`.
@@ -36,15 +38,15 @@ impl Settings {
     fn load(ctx: &Ctx) -> Result<Self> {
         Ok(settings::load_from(&ctx.host_file()?, "state")?)
     }
-    fn handoff(&self) -> Result<chrono::Duration> {
-        let seconds = match &self.handoff_seconds {
-            None => 7200,
-            Some(v) => v
-                .as_i64()
-                .filter(|n| (1..=86400).contains(n))
-                .context("[state]: handoff_seconds must be a whole number from 1 to 86400")?,
+    /// None: as long as a full read of the history can take.
+    fn handoff(&self) -> Result<Option<chrono::Duration>> {
+        let Some(given) = &self.handoff_seconds else {
+            return Ok(None);
         };
-        Ok(chrono::Duration::seconds(seconds))
+        let seconds = given.as_i64().filter(|n| (1..=86400).contains(n));
+        let seconds =
+            seconds.context("[state]: handoff_seconds must be a whole number from 1 to 86400")?;
+        Ok(Some(chrono::Duration::seconds(seconds)))
     }
     fn shown(&self) -> Result<Shown> {
         number(&self.usual_durations, "usual_durations", Shown::new)
@@ -406,8 +408,8 @@ mod tests {
         only_the_service_reads(
             "handoff_seconds",
             Settings::handoff,
-            chrono::Duration::hours(2),
-            ("30", chrono::Duration::seconds(30)),
+            None,
+            ("30", Some(chrono::Duration::seconds(30))),
             &["0", "-3", "86401", "1.5", "\"many\"", "[]"],
         );
         only_the_service_reads(

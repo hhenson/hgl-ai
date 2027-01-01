@@ -582,9 +582,14 @@ The service lease lasts two minutes and renews every minute. If the writer dies,
 the standby can take over at expiry.
 
 With no registered standby the writer stops as usual. With one it waits up to
-`handoff_seconds` in `[state]` (1 to 86400, default 7200). If the standby dies or
-misses the deadline, the writer keeps serving. Start a replacement if needed and
-send SIGTERM again. An earlier reply cannot release the writer. A standby told
+`handoff_seconds` in `[state]` (1 to 86400). Without that setting it waits twice the
+time that `beside_reads_per_second` needs for its whole history, and two hours at least:
+so never less than a full read (hgl-ai#8079). It folds and saves meanwhile, so a way back
+needs no full read. The service manager must allow that wait: systemd kills after 90
+seconds unless the unit file has another `TimeoutStopSec` (hgl-ai#8528).
+
+If the standby dies or misses the deadline, the writer keeps serving. Start a
+replacement if needed and send SIGTERM again. An earlier reply cannot release the writer. A standby told
 to stop withdraws until the writer accepts its reply. Once accepted it stays
 through the transfer, even if asked to stop. To stop the new writer, send
 a fresh SIGTERM after takeover. `state health` checks the host settings.
@@ -594,9 +599,13 @@ then cuts unfinished work and waits for messages to return to the hub.
 Lease loss ends the drain immediately.
 
 - It reads at most `beside_reads_per_second` entries of the index a second, from 1 to
-  10,000, with a default of 250. The limit holds across rounds.
+  10,000, with a default of 1,000. The limit holds across rounds. At the default 1.54
+  million entries take 26 minutes, and the fold comes after that. A full read with no limit
+  did 1,250 a second with its fold and save, on a copy of the hub (hgl-ai#7968).
   Pacing applies to the beside reader's index entries. A part of old events counts as one.
-- It saves after the first round, and then as often as the writer. A start of that fold
+- It saves after the first round, and then as often as the writer. So a standby that is cut
+  short in its first round has saved nothing, and the next one reads everything again, until
+  hgl-ai#8076 lets a full read save on its way. A start of that fold
   then reads only the later events. It compares every document with the picture first,
   since another build wrote them. One that differs or is
   missing, and that no later event gives, still makes that start read everything.

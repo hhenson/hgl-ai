@@ -11,12 +11,14 @@ const TTL: Duration = Duration::seconds(120);
 
 /// Run until a stop with no replacement, or a successful handoff.
 /// A failed handoff leaves this instance serving until another stop.
+/// Without a limit it waits as long as a full read beside it can take.
 pub async fn serve(
     hub: Arc<dyn Hub>,
     projector: Projector,
-    limit: Duration,
+    limit: impl Into<Option<Duration>>,
     stops: impl Stream<Item = ()>,
 ) -> Result<()> {
+    let limit = limit.into();
     let mut stops = Box::pin(stops.fuse());
     let id = new_id();
     let (mut lease, listener) = match lock_acquire(hub.clone(), OWNER, &id, TTL).await {
@@ -56,7 +58,7 @@ pub async fn serve(
 async fn own(
     hub: Arc<dyn Hub>,
     projector: Projector,
-    limit: Duration,
+    limit: Option<Duration>,
     stops: &mut (impl Stream<Item = ()> + Unpin),
     lease: &mut Lease,
     listener: Option<(Running, reading::Gate)>,
@@ -110,6 +112,10 @@ async fn own(
         open_listener(hub.as_ref(), &projector, &listener.1).await?;
         let shutdown = async {
             while stops.next().await.is_some() {
+                let limit = match limit {
+                    Some(limit) => limit,
+                    None => projector.full_read(hub.as_ref()).await,
+                };
                 match handoff(hub.as_ref(), &token, limit).await {
                     Ok(()) => break,
                     Err(e) => tracing::warn!(%e, "handoff failed; continuing to serve"),

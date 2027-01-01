@@ -23,6 +23,8 @@ pub struct RejectOnce {
     part: Mutex<Option<(usize, bool)>>,
     /// The next write of this document is made, and its answer lost.
     unanswered: Mutex<Option<String>>,
+    /// What its user waits by, if not the hub's own.
+    clock: Mutex<Option<Arc<dyn Clock>>>,
 }
 
 /// A call that is held until it is let go.
@@ -48,7 +50,12 @@ impl RejectOnce {
             always: Mutex::default(),
             part: Mutex::default(),
             unanswered: Mutex::default(),
+            clock: Mutex::default(),
         })
+    }
+
+    pub fn wait_by(&self, clock: Arc<dyn Clock>) {
+        *self.clock.lock().unwrap() = Some(clock);
     }
 
     /// Inject an error into the next request stream on signal.
@@ -175,7 +182,8 @@ impl Hub for RejectOnce {
         self.hub.host()
     }
     fn clock(&self) -> Arc<dyn Clock> {
-        self.hub.clock()
+        let own = self.clock.lock().unwrap().clone();
+        own.unwrap_or_else(|| self.hub.clock())
     }
     async fn publish(&self, event: Draft) -> Result<SendReceipt> {
         let point = format!("publish:{}", event.kind);

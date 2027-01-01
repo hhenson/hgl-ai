@@ -41,11 +41,13 @@ struct Now {
 
 /// How many entries of the index a second a reading beside the writer takes at most:
 /// `beside_reads_per_second`. The writer works on the same hub meanwhile.
+/// The default is below the 1,250 a second of an unpaced full read of 1.54 million entries,
+/// fold and save included (hgl-ai#7968).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BesideReads(u32);
 impl Default for BesideReads {
     fn default() -> Self {
-        Self(250)
+        Self(1_000)
     }
 }
 impl BesideReads {

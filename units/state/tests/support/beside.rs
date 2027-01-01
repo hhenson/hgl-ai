@@ -1313,3 +1313,151 @@ async fn longer_retention_counts_the_whole_standby_replay() {
     assert_eq!(round(&reader, &new).await, read(1, 0));
     only_pictures(&bus);
 }
+
+#[tokio::test]
+async fn the_old_one_saves_while_it_waits_for_the_standby() {
+    let Pair {
+        bus,
+        clock,
+        c,
+        first,
+        old,
+        original,
+        reading,
+        ..
+    } = serving(Duration::minutes(30), 701).await;
+    let client = Arc::new(bus.connect("state"));
+    let pending = futures::stream::pending();
+    let new = tokio::spawn(serve(client, of("new"), None, pending));
+    reading.reached().await;
+    let mut tickets = c.hub.doc_watch("doc.state.handoff").await.unwrap();
+    let _registered = tickets.try_next().await.unwrap().unwrap();
+    first.unbounded_send(()).unwrap();
+    let asked = tickets.try_next().await.unwrap().unwrap();
+    assert!(asked.value["request"].is_string());
+    let mut saves = c.hub.doc_watch("doc.state.picture.head.old").await.unwrap();
+    for n in 702..704 {
+        // Longer than a lease.
+        renewals(&c, &clock, 3).await;
+        let place = deliver(&bus, &c, n).await;
+        while saves.try_next().await.unwrap().unwrap().value["through"] != place {}
+    }
+    assert_eq!(writer(&c).await, original);
+    // The way back: the new one is ready, and the picture of the old one stays.
+    reading.open();
+    old.await.unwrap().unwrap();
+    deliver(&bus, &c, 704).await;
+    assert_eq!(get(&c, "event.writer").await["fold"], "new");
+    assert!(usable(&c, "old").await);
+    new.abort();
+}
+
+/// The standby's pace moves the time, and an event comes with each second of it. Each
+/// longer wait is left to the time that passes so.
+struct Paced {
+    time: ScriptedClock,
+    bus: MemoryHub,
+    c: Ctx,
+    given: tokio::sync::Mutex<Vec<u64>>,
+}
+
+#[async_trait::async_trait]
+impl hgl_ai_kit::Clock for Paced {
+    fn now(&self) -> hgl_ai_kit::Time {
+        self.time.now()
+    }
+    async fn until(&self, time: hgl_ai_kit::Time) {
+        if time - self.now() > Duration::milliseconds(100) {
+            return self.time.until(time).await;
+        }
+        let mut given = self.given.lock().await;
+        if time <= self.now() {
+            return;
+        }
+        // The pace lets a reader that wakes late catch up on that much.
+        let (second, time) = (self.now().timestamp(), time + Duration::milliseconds(90));
+        self.time.set(time);
+        if time.timestamp() > second {
+            let n = 1_000_000 + given.len() as u64;
+            given.push(deliver(&self.bus, &self.c, n).await);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_new_fold_of_a_long_history_leaves_only_the_last_round_to_the_takeover() {
+    use hgl_ai_kit::Clock;
+    const HISTORY: u64 = 100_000;
+    let (bus, time) = MemoryHub::scripted();
+    bus.only("req.*.health", &["operator"]);
+    let c = Ctx {
+        unit: "state".into(),
+        hub: Arc::new(bus.connect("state")),
+    };
+    for seq in 1..=HISTORY {
+        // EVT gave these places, and no longer has the events.
+        bus.remove(&bus.inject("evt.test.filler", Vec::new()));
+        let message = msg(issue(1 + seq % 2_000), seq).to_json();
+        let entry = json!({"message":message,"at":"20261217T000000Z"});
+        let key = format!("doc.state.event.{seq:020}");
+        c.hub.doc_create(&key, entry).await.unwrap();
+    }
+    let (first, stop) = mpsc::unbounded();
+    let first_fold = Projector::saving_as("old", 1_000);
+    let old = tokio::spawn(serve(c.hub.clone(), first_fold, None, stop));
+    let before = deliver(&bus, &c, 1).await;
+    let original = writer(&c).await;
+
+    let counted = rejection::RejectOnce::new(Arc::new(bus.connect("state")));
+    let paced = Arc::new(Paced {
+        time: time.clone(),
+        bus: bus.clone(),
+        c: Ctx {
+            unit: "state".into(),
+            hub: c.hub.clone(),
+        },
+        given: Default::default(),
+    });
+    counted.wait_by(paced.clone());
+    let began = time.now();
+    let standby = Projector::configured(Shown::default(), BesideReads::default());
+    let claim = bus.gate("put:doc.state.event.writer");
+    let pending = futures::stream::pending();
+    let new = tokio::spawn(serve(counted.clone(), standby, None, pending));
+    let ups = |hub: &MemoryHub| {
+        hub.stored()
+            .iter()
+            .filter(|s| s.subject == "evt.state.up")
+            .count()
+    };
+    bus.until(|hub| ups(hub) == 2).await;
+    first.unbounded_send(()).unwrap();
+    claim.reached().await;
+    old.await.unwrap().unwrap();
+    assert_eq!(writer(&c).await, original);
+    let took = (time.now() - began).num_seconds();
+    let beside = entries(&counted);
+    let given = paced.given.lock().await.clone();
+    // The old one worked on for the whole read, and each entry was read once.
+    assert!((95..=105).contains(&took), "{took}");
+    assert!(
+        given.len() as i64 >= took - 1,
+        "{} in {took} s",
+        given.len()
+    );
+    let last = *beside.last().unwrap();
+    assert!(last >= *given.last().unwrap() && before == HISTORY + 1);
+    assert_eq!(beside, (1..=last).collect::<Vec<_>>());
+    claim.open();
+    deliver(&bus, &c, 2).await;
+    let tail = entries(&counted);
+    // No more than came during the first round, and none that it had.
+    assert!(tail.len() <= given.len(), "{tail:?}");
+    assert!(tail.iter().all(|&place| place > last), "{tail:?}");
+    assert_eq!(
+        get(&c, "event.writer").await["fold"],
+        env!("HGL_STATE_FOLD")
+    );
+    assert_eq!(saved::health(&bus.connect("operator")).await["level"], "ok");
+    new.abort();
+}

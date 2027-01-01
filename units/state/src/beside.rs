@@ -94,6 +94,14 @@ impl Projector {
         Ok(round)
     }
 
+    /// How long a standby may take to read all that this writer has, at the pace of the
+    /// rules now. It grows with the history, so no default falls below a full read.
+    pub(super) async fn full_read(&self, hub: &dyn Hub) -> chrono::Duration {
+        let pace = self.limits(hub, false).await.policy.beside;
+        let slot = self.0.slot.lock().await;
+        time_to_read(slot.as_ref().map_or(0, |p| p.entries), pace)
+    }
+
     // The round may have spent minutes reading or saving after its listing.
     // Count the tail now and reject insertions inside the folded prefix.
     pub(super) async fn caught_up(&self, hub: &dyn Hub) -> Result<bool> {
@@ -150,6 +158,12 @@ impl Projector {
         *self.saved_at() = Some(hub.clock().now());
         reading.saved(failed);
     }
+}
+
+/// Twice the paced reads, since the fold and the save come after them, and two hours at least.
+fn time_to_read(entries: u64, pace: BesideReads) -> chrono::Duration {
+    let reads = entries.div_ceil(pace.per_second());
+    chrono::Duration::hours(2).max(chrono::Duration::seconds(2 * reads as i64))
 }
 
 /// `picture` with the entries that came after it, or why everything must be read.
@@ -215,4 +229,18 @@ pub(super) async fn take_over(
         }
     }
     restore(hub, None, None, reading).await
+}
+
+#[test]
+fn the_default_wait_is_never_below_a_full_read() {
+    let wait = |entries, pace| time_to_read(entries, BesideReads::new(pace).unwrap()).num_seconds();
+    assert_eq!(wait(0, 1_000), 7_200);
+    // The history of 1 January 2027, at the default and at the pace before that.
+    assert_eq!(wait(1_540_000, 1_000), 7_200);
+    assert_eq!(wait(1_540_000, 250), 12_320);
+    for entries in [10_000_000, 40_000_000] {
+        for pace in [1, 250, 1_000, 10_000] {
+            assert!(wait(entries, pace) >= 2 * entries as i64 / pace);
+        }
+    }
 }
