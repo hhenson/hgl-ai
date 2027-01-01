@@ -119,7 +119,10 @@ message of each subject. It pulls at most 256 headers at a time. If the
 server refuses the size, it halves the request on the same consumer.
 Each listing has a 256 MiB budget for retained names, counting each string's
 capacity and four string slots for the set and result. Set it in bytes with
-`NatsHub::with_key_listing_limit`. Exceeding it fails the listing.
+`NatsHub::with_key_listing_limit`. Exceeding it fails the listing. Where a prefix can
+outgrow it, call `Hub::doc_keys_from(prefix, from)`: it gives the first names that the
+budget has room for, and in `next` where to ask again. Each part reads all headers under
+the prefix once more. A hub around another has to pass the call on.
 
 On NATS 2.11 and later (ADR-31, multi-subject requests)
 `doc_list` asks once on `$JS.API.DIRECT.GET.KV_<bucket>` (imported as

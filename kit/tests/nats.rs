@@ -950,6 +950,24 @@ async fn listing_keys_reads_no_bodies_even_with_whole_bucket_rights() {
         Err(HubError::Invalid(_))
     ));
     assert_eq!(limited.key_reads(), (keys.len() as u64 + 1, 0));
+    // No part has room for the first name.
+    assert!(matches!(
+        limited.doc_keys_from(prefix, None).await,
+        Err(HubError::Invalid(_))
+    ));
+    // Room for some of the names: they come in parts, each once and in order.
+    let limited = limited.with_key_listing_limit(16 << 10);
+    assert!(limited.doc_keys(prefix).await.is_err());
+    let mut part = limited.doc_keys_from(prefix, None).await.unwrap();
+    let (mut given, mut parts) = (part.names, 1);
+    while let Some(next) = part.next {
+        part = limited.doc_keys_from(prefix, Some(&next)).await.unwrap();
+        given.append(&mut part.names);
+        parts += 1;
+    }
+    assert_eq!(given, keys);
+    assert!(parts > 1);
+    assert_eq!(limited.key_reads().1, 0);
     assert!(
         limited
             .doc_keys("doc.shelf.empty.")

@@ -3086,6 +3086,10 @@ impl Hub for Fence {
         self.call().doc_keys(prefix).await
     }
 
+    async fn doc_keys_from(&self, prefix: &str, from: Option<&str>) -> Result<crate::KeyPart> {
+        self.hub.doc_keys_from(prefix, from).await
+    }
+
     async fn doc_list(&self, prefix: &str, reads: usize) -> Result<Vec<Doc>> {
         self.call().doc_list(prefix, reads).await
     }
