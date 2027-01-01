@@ -3089,6 +3089,19 @@ impl Pair {
         handled(running, id).await;
         self.ledger().await
     }
+
+    async fn skip_original(&self, running: &mut hgl_ai_kit::Running) -> Place {
+        self.mem.cut(LEDGER_KEY, 0);
+        let place = self.send_turn("original", "host-a", 1, 2, "time").await;
+        let status = running.wait(|s| s.stuck.is_some()).await;
+        assert_eq!(status.stuck.unwrap().0, "original");
+        hgl_ai_watcher::way::parse(&["skip", "original", "--reason", "repair"])
+            .unwrap()
+            .send(&self.mem.connect("operator"))
+            .await
+            .unwrap();
+        place
+    }
 }
 
 #[tokio::test]
@@ -3172,6 +3185,25 @@ async fn upgrade_includes_turns_passed_before_an_outstanding_tick() {
 }
 
 #[tokio::test]
+async fn a_skipped_first_end_is_not_imported_by_the_history_scan() {
+    let pair = Pair::new().await;
+    pair.mem.only("req.watcher.override", &["operator"]);
+    pair.turn_limits(json!({"turns_at_limit":2,"turns_at_limit_period":"1m"}))
+        .await;
+    let mut running = pair.start().await;
+    pair.skip_original(&mut running).await;
+    pair.turn(&mut running, "second", "host-a", 2, 3, "time")
+        .await;
+    assert!(published(&pair.mem).is_empty());
+    let saved = serde_json::to_value(pair.ledger().await).unwrap();
+    assert_eq!(saved["ends"].as_object().unwrap().len(), 1);
+    pair.turn(&mut running, "third", "host-a", 3, 3, "time")
+        .await;
+    assert_eq!(pair.kinds(), ["turns_at_limit"]);
+    running.stop().await.unwrap();
+}
+
+#[tokio::test]
 async fn unskip_restores_the_original_time_without_losing_the_newer_copy() {
     let pair = Pair::new().await;
     pair.mem.only("req.watcher.override", &["operator"]);
@@ -3179,22 +3211,24 @@ async fn unskip_restores_the_original_time_without_losing_the_newer_copy() {
     pair.turn_limits(json!({"turns_at_limit":2,"turns_at_limit_period":"1m"}))
         .await;
     let mut running = pair.start().await;
-    pair.mem.cut(LEDGER_KEY, 0);
-    let original = pair.send_turn("original", "host-a", 1, 2, "time").await;
-    running.wait(|s| s.stuck.is_some()).await;
-    hgl_ai_watcher::way::parse(&["skip", "original", "--reason", "repair"])
-        .unwrap()
-        .send(&operator)
-        .await
-        .unwrap();
+    let initial = serde_json::to_value(pair.checked_tick(&mut running, "seed").await).unwrap();
+    assert_eq!(initial["turns_seeded"], true);
+    let original_at = pair.clock.now();
+    let original = pair.skip_original(&mut running).await;
     pair.clock.advance(TimeDelta::minutes(10));
     pair.turn(&mut running, "copy", "host-a", 1, 3, "time")
         .await;
+    let id = "20261219T083000Z-host-a-impl-demo-12-1-1";
+    let before = serde_json::to_value(pair.ledger().await).unwrap();
+    assert_eq!(before["ends"][id]["at"], json!(pair.clock.now()));
     hgl_ai_watcher::way::parse(&["unskip", "original", "--reason", "repaired"])
         .unwrap()
         .send(&operator)
         .await
         .unwrap();
+    let after = serde_json::to_value(pair.ledger().await).unwrap();
+    assert_eq!(after["ends"][id]["at"], json!(original_at));
+    assert_eq!(after["ends"][id]["last"], before["ends"][id]["last"]);
     pair.mem.remove(&original);
     pair.clock.advance(TimeDelta::seconds(30));
     pair.turn(&mut running, "next", "host-a", 2, 3, "time")

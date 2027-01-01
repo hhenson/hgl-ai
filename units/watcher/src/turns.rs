@@ -5,6 +5,7 @@ use std::num::NonZeroUsize;
 use chrono::TimeDelta;
 use hgl_ai_kit::clock::utc_stamp;
 use hgl_ai_kit::hub::{EVENTS, EventStep, Place, is_host};
+use hgl_ai_kit::way::Aside;
 use hgl_ai_kit::{Hub, HubError, Message, Time};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -79,6 +80,14 @@ pub async fn seed(hub: &dyn Hub, ledger: &mut Ledger, delivery: &Place) -> Resul
         return Ok(false);
     }
     let through = Place::new(EVENTS, delivery.seq.saturating_sub(1));
+    // A failed first write can leave the ledger unseeded after a skip. The
+    // event is still in EVT, but only unskip may give that delivery back.
+    let mut skipped = BTreeSet::new();
+    for doc in hub.doc_list("doc.watcher.aside.", 16).await? {
+        let aside: Aside = serde_json::from_value(doc.value)
+            .map_err(|e| HubError::Invalid(format!("invalid {}: {e}", doc.name)))?;
+        skipped.insert(aside.place);
+    }
     let mut cursor = Place::new(EVENTS, 0);
     let filters = [KIND.to_owned()];
     while cursor < through {
@@ -94,6 +103,9 @@ pub async fn seed(hub: &dyn Hub, ledger: &mut Ledger, delivery: &Place) -> Resul
             let EventStep::Event(msg) = step else {
                 continue;
             };
+            if skipped.contains(&msg.place) {
+                continue;
+            }
             let contract = match msg.env.v {
                 2 => "evt.bridge.turn.v2",
                 3 => "evt.bridge.turn.v3",

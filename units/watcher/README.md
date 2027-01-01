@@ -114,7 +114,8 @@ already decided for its host.
 On upgrade the watcher reads retained turns in hub order before the first
 delivered tick or qualifying end. This includes turns passed before a tick
 that was still outstanding. It seeds the ledger once without reporting past
-crossings. The delivery itself is handled normally on the same durable.
+crossings. The scan excludes deliveries set aside by `skip`. The delivery
+itself is handled normally on the same durable.
 
 ## The ledger
 
