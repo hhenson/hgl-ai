@@ -37,8 +37,8 @@ impl Survey {
     }
 
     /// Ask about `pulls`, each with its task, at the same time. The evidence is
-    /// selected for the whole `line` that is still to be judged, `pulls` among it:
-    /// later groups then read only what the issues that they close add.
+    /// selected once for the whole `line` that is still to be judged: later groups
+    /// then read only what the issues that they close add.
     pub(in crate::service) async fn read(
         &mut self,
         lander: &Lander,
@@ -60,8 +60,10 @@ impl Survey {
                 .map_err(|e| format!("{e:#}"));
             Ok::<_, anyhow::Error>((pr, doc, answer))
         };
-        let pulls: BTreeSet<_> = pulls
-            .map(|(pr, _)| pr)
+        let group: Vec<_> = pulls.collect();
+        let pulls: BTreeSet<_> = group
+            .iter()
+            .map(|&(pr, _)| pr)
             .filter(|pr| !self.answers.contains_key(pr))
             .collect();
         let replies = crate::git::preview(join_all(pulls.into_iter().map(read))).await;
@@ -71,16 +73,18 @@ impl Survey {
             self.answers.insert(pr, answer);
         }
         let risks = &self.risks;
-        let subjects = line.map(|(pr, issue)| {
+        let subjects = |(pr, issue)| {
             let issues = risks
                 .get(&pr)
                 .map(|doc| risk::subjects(doc.as_ref(), &full, pr).0);
             (pr, issue, issues.unwrap_or_default())
-        });
+        };
         let mut history = lander.history.lock().await;
         history.configure(&s.figures);
+        let (group, line) = (group.into_iter().map(subjects), line.map(subjects));
         history
-            .select_changes(&mut self.selected, &lane.repo, subjects)
-            .await
+            .select_changes(&mut self.selected, &lane.repo, group, line)
+            .await;
+        Ok(())
     }
 }

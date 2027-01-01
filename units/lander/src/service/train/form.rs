@@ -177,20 +177,20 @@ impl Lander {
                 && !lane.main_wait.contains_key(&ask.request)
                 && !refused_visits.contains(&ask.pr)
             {
-                let judged = |rows: &[&(LandAsk, (usize, usize))]| -> Vec<_> {
-                    rows.iter()
+                // Lazy, as only the first group and a new index need the whole line.
+                let judged = |most| {
+                    ordered[index..]
+                        .iter()
                         .copied()
+                        .take(most)
                         .filter(|row| selected(row))
                         .filter(|(a, _)| {
                             !lane.main_wait.contains_key(&a.request)
                                 && !refused_visits.contains(&a.pr)
                         })
                         .map(|(a, _)| (a.pr, a.task()))
-                        .collect()
                 };
-                let line = &ordered[index..];
-                let group = judged(&line[..width.min(line.len())]).into_iter();
-                let line = judged(line).into_iter();
+                let (group, line) = (judged(width), judged(usize::MAX));
                 survey.read(self, lane, s, group, line).await?;
                 self.same_evt().await?;
             }

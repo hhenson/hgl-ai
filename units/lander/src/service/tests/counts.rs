@@ -33,6 +33,8 @@ super::forward::forward_hub! {
     }
     async fn read_at(&self, _place: &Place) -> Result<Option<Message>> {
         read(format!("read_at {:?}", _place));
+        // Let another reader come between the question and its answer.
+        tokio::task::yield_now().await;
         self.0.read_at(_place).await
     }
     async fn events_tail(&self) -> Result<Place> {
@@ -440,6 +442,58 @@ async fn old_facts(memory: &MemoryHub, lander: &Lander) -> anyhow::Result<Vec<Pl
         places.push(m.place);
     }
     Ok(places)
+}
+
+#[tokio::test(start_paused = true)]
+async fn views_at_the_same_time_ask_for_each_storage_time_once() -> anyhow::Result<()> {
+    let (memory, _) = MemoryHub::scripted();
+    let hub = Arc::new(Count(
+        memory.connect("lander"),
+        Arc::new(tokio::sync::Semaphore::new(0)),
+        Arc::default(),
+    ));
+    let builder = memory.connect("builder");
+    let count = async {
+        let figures = Figures::default();
+        let mut history = crate::history::History::open(hub.clone(), &figures).await?;
+        // More than are asked for at once, and of no repository, so every loop needs them.
+        for _ in 0..100 {
+            let draft = Draft::new("evt.builder.built", json!({}));
+            let place = builder.publish(draft).await?.place;
+            let mut m = builder.read_at(&place).await?.context("no event")?;
+            m.place = Place::new(hub::EVENTS, place.seq);
+            history.take(&m, &figures).await?;
+        }
+        let made = history.made();
+        let mut views = Vec::new();
+        for repo in ["demo", "other"] {
+            let target = Target {
+                repo,
+                issue: 101,
+                pr: 1,
+                head: "",
+                main: "",
+            };
+            views.push(history.view(target, Default::default()).await?);
+        }
+        CALLS.with(|calls| calls.take());
+        let asked = views
+            .iter_mut()
+            .map(|view| view.restore_visit_times(hub.as_ref(), made));
+        for restored in join_all(asked).await {
+            restored?;
+        }
+        for view in &views {
+            assert_eq!(view.events.len(), 100);
+            assert!(view.events.iter().all(|m| m.accepted_at().is_some()));
+        }
+        let (reads, _) = CALLS.with(|calls| calls.take());
+        let asked = reads.iter().filter(|(k, _)| k.starts_with("read_at"));
+        let times: Vec<_> = asked.map(|(_, times)| *times).collect();
+        assert_eq!(times, [1; 100]);
+        Ok(())
+    };
+    CALLS.scope(Default::default(), count).await
 }
 
 #[tokio::test(start_paused = true)]

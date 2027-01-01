@@ -2419,8 +2419,8 @@ async fn a_group_shares_archived_pages_but_sees_the_live_tail_and_new_index() ->
     let group = || (1..=40).map(|pr| (pr, 101, Issues::new()));
     let mut selected = Selection::default();
     history
-        .select_changes(&mut selected, "demo", group())
-        .await?;
+        .select_changes(&mut selected, "demo", group(), group())
+        .await;
     assert_eq!(history.page_reads, 3);
     for pr in 1..=40 {
         let t = Target {
@@ -2435,13 +2435,13 @@ async fn a_group_shares_archived_pages_but_sees_the_live_tail_and_new_index() ->
     assert_eq!(history.page_reads, 3);
     // Nothing is read again for what it has. A new one reads the pages that the cache lacks.
     history
-        .select_changes(&mut selected, "demo", group())
-        .await?;
+        .select_changes(&mut selected, "demo", group(), group())
+        .await;
     assert_eq!(history.page_reads, 3);
     let mut selected = Selection::default();
     history
-        .select_changes(&mut selected, "demo", group())
-        .await?;
+        .select_changes(&mut selected, "demo", group(), group())
+        .await;
     assert_eq!(history.page_reads, 5);
     for i in 5..=7 {
         let m = event(&hub, "evt.forge.pr", 1).await;
@@ -2571,5 +2571,64 @@ async fn a_storage_time_read_before_an_error_is_not_asked_for_again() -> Result<
         .await?;
     assert_eq!(view.events[0].accepted_at(), at);
     assert!(view.events[1].accepted_at().is_some());
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_storage_time_is_of_the_fact_that_was_verified_and_not_of_a_changed_one() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let mut history = load(&hub).await;
+    history.take(&unnumbered(&hub).await, &page(BIG)).await?;
+    let (own, made) = (hub.connect("lander"), history.made());
+    let mut view = history.view(target(1), Issues::new()).await?;
+    view.restore_visit_times(&own, made).await?;
+    assert!(view.events[0].accepted_at().is_some());
+
+    let name = format!("{PAGES}{}", history.head.pages[0]);
+    let change = |page: &mut Value| page["facts"][0]["message"]["body"] = json!({"status": "pass"});
+    spoil(&hub, &name, change).await;
+    history.refresh(&page(BIG)).await?;
+    let mut view = history.view(target(1), Issues::new()).await?;
+    assert_eq!(view.events[0].body["status"], "pass");
+    view.restore_visit_times(&own, made).await?;
+    assert!(view.events[0].accepted_at().is_none());
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_page_fails_only_its_own_changes_and_the_line_is_expanded_once() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let mut h = load(&hub).await;
+    for pr in 1..=3 {
+        let m = event(&hub, "evt.forge.pr", pr).await;
+        h.take(&m, &page(1)).await?;
+    }
+    let lost = format!("{PAGES}{}", h.head.pages[1]);
+    put_away_all(&hub, &mut h).await;
+    let own = hub.connect("lander");
+    let doc = own.doc_get(&lost).await?.unwrap();
+    own.doc_delete(&lost, doc.revision).await?;
+
+    let mut h = load(&hub).await;
+    let mut selected = Selection::default();
+    let expanded = std::cell::Cell::new(0);
+    for pr in 1..=3 {
+        let one = |pr| (pr, pr + 100, Issues::new());
+        let line = (pr..=3).inspect(|_| expanded.set(expanded.get() + 1));
+        h.select_changes(&mut selected, "demo", [one(pr)].into_iter(), line.map(one))
+            .await;
+        let has = selected
+            .subjects
+            .contains_key(&subject(Some("demo"), Some(pr)));
+        assert_eq!(has, pr != 2);
+        let view = h
+            .selected_view(target(pr), Issues::new(), Some(&selected))
+            .await;
+        match view {
+            Ok(view) => assert!(pr != 2 && view.events[0].place.seq == pr),
+            Err(e) => assert!(pr == 2 && e.to_string().starts_with("lost evidence page")),
+        }
+    }
+    assert_eq!(expanded.get(), 3);
     Ok(())
 }
