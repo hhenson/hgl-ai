@@ -428,8 +428,6 @@ fn text(path: &Path) -> Result<&str> {
     path.to_str().context("a path is not UTF-8")
 }
 
-/// The file that the owner gives a command, which nobody but `uid`, root, may change. It
-/// names what root restarts and what the forge runs.
 /// The forge's settings at `path`, which the forge knows as `ini`.
 fn forge_settings(path: &Path, ini: &str) -> Result<(String, fs::Metadata)> {
     let mut file = fs::File::options()
@@ -448,6 +446,8 @@ fn forge_settings(path: &Path, ini: &str) -> Result<(String, fs::Metadata)> {
     Ok((text, m))
 }
 
+/// The file that the owner gives a command, which nobody but `uid`, root, may change. It
+/// names what root restarts and what the forge runs.
 fn owners_file<T: serde::de::DeserializeOwned>(path: &Path, uid: u32) -> Result<T> {
     let mut file = fs::File::options()
         .read(true)
@@ -2357,8 +2357,6 @@ mod tests {
         assert_eq!(allowed(), repos);
     }
 
-    /// hgl-ai#4411: a child that another thread starts holds a copy of each descriptor of
-    /// this process until it runs its program.
     #[test]
     fn a_refused_file_of_root_is_named_with_what_is_wrong() {
         use crate::refusal::tests::{chmod, file, why};
@@ -2426,6 +2424,8 @@ mod tests {
         assert!(why(read()).ends_with(": it is no plain file"));
     }
 
+    /// hgl-ai#4411: a child that another thread starts holds a copy of each descriptor of
+    /// this process until it runs its program.
     #[test]
     fn a_lock_ends_with_its_run_and_not_with_a_copy_of_it() {
         let dir = OwnedDir::new("lock").unwrap();

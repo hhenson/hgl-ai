@@ -1980,10 +1980,11 @@ mod tests {
             client::mac::home::{Home, SEAT_DIRS, put},
             refusal::tests::why,
         };
-        let says = |said: String, start: &str| {
-            let cause = said.strip_prefix(start).unwrap_or_else(|| panic!("{said}"));
-            assert!(!cause.is_empty() && !said.contains("s3cret"), "{said}");
+        let says = |said: String, start: &str, cause: &str| {
+            assert!(!said.contains("s3cret"));
+            assert_eq!(said, format!("{start}{cause}"));
         };
+        let wrong_type = "a value of the wrong type, in `program`";
         let home = Home::new(SEAT_DIRS).unwrap();
         let file = home.path.join("host.toml");
         let journal = home.path.join(".host-generation");
@@ -1992,22 +1993,29 @@ mod tests {
             put(&journal, &host_digest(Some(text)), 0o600).unwrap();
         };
         let at = file.display();
-        write("key = s3cret\n");
-        says(why(home.open()), &format!("invalid host file {at}: "));
-        write("[install]\nhost = ['s3cret']\n");
+        write("key = 1\nkey = 's3cret'\n");
+        says(
+            why(home.open()),
+            &format!("invalid host file {at}: "),
+            "duplicate key at line 2, column 1",
+        );
+        let settings = "host = 'one'\nuser = 'svc'\nendpoint = 'e'\nprogram = 's3cret'\n";
+        write(&format!("[install]\n{settings}"));
         says(
             why(home.open()),
             &format!("invalid install record in {at}: "),
+            wrong_type,
         );
         fs::remove_file(&file).unwrap();
         fs::remove_file(&journal).unwrap();
 
         let mut host = home.open().unwrap();
-        let wrong = toml::Value::Table(toml::from_str("host = ['s3cret']").unwrap());
+        let wrong = toml::Value::Table(toml::from_str(settings).unwrap());
         host.tables.insert("install".into(), wrong);
         says(
             why(host.settings()),
             &format!("invalid install settings in {at}: "),
+            wrong_type,
         );
 
         // So is a stage that keeps a [load] of this file.
@@ -2016,17 +2024,21 @@ mod tests {
         let stage: Stage = toml::from_str(&stage).unwrap();
         let tables = toml::from_str("[load]\nvolumes = 's3cret'").unwrap();
         let kept = stage.configure(Role::Seat, &mut Settings::default(), (&tables, &file));
-        let said = why(kept);
-        assert!(
-            said.starts_with(&format!("invalid [load] in {at}: ")),
-            "{said}"
+        says(
+            why(kept),
+            &format!("invalid [load] in {at}: "),
+            "a value of the wrong type, in `volumes`",
         );
 
         let key = host.credentials().join("builder.cred");
         let read = || why(host.credential("builder", "builder"));
         let at = key.display();
         put(&key, "seed = s3cret\n", 0o600).unwrap();
-        says(read(), &format!("invalid credential {at}: "));
+        says(
+            read(),
+            &format!("invalid credential {at}: "),
+            "a hub credential without a `user` line",
+        );
         let other = Credential::generate("tester").unwrap();
         put(&key, &other.render(), 0o600).unwrap();
         assert_eq!(

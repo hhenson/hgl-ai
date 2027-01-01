@@ -314,18 +314,22 @@ struct Tree<'a> {
 }
 
 impl Tree<'_> {
+    /// All that a folder of the store must meet, which is `relative` to it.
+    fn folder(&self, found: Found, relative: &Path) -> Found {
+        found
+            .also(relative.components().count() < 64, "it is too deep")
+            .owner(self.uid)
+            .device(self.device)
+            .closed()
+            .usable()
+    }
+
     /// The folder `dir` of the store, which is `relative` to it, and all below.
     fn check(&self, dir: &File, relative: &Path) -> Result<()> {
         let m = dir.metadata()?;
         // No slash at the end of the store's own path.
         let at: PathBuf = self.at.join(relative).components().collect();
-        let all = m.mode() & 0o700 == 0o700;
-        Found::new(&m)
-            .also(relative.components().count() < 64, "it is too deep")
-            .owner(self.uid)
-            .device(self.device)
-            .closed()
-            .also(all, "its owner cannot read, write and enter it")
+        self.folder(Found::new(&m), relative)
             .accept("unsafe store directory", &at)?;
         accessat(dir, ".", self.access | Access::EXEC_OK, AtFlags::EACCESS)
             .with_context(|| format!("this login cannot use {}", at.display()))?;
@@ -341,21 +345,25 @@ impl Tree<'_> {
             let stat = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW);
             let stat = stat.with_context(|| format!("cannot look at {}", at.display()))?;
             let kind = FileType::from_raw_mode(stat.st_mode);
-            let (folder, file) = (kind == FileType::Directory, kind == FileType::RegularFile);
+            if kind == FileType::Directory {
+                // Before it is opened, which its mode can prevent.
+                let found = self.folder(Found::of(&stat), &path);
+                found.accept("unsafe store directory", &at)?;
+                let child = openat(dir, name, DIRECTORY, Mode::empty());
+                let child = File::from(child.with_context(|| no_folder(&at))?);
+                self.check(&child, &path)?;
+                continue;
+            }
+            let file = kind == FileType::RegularFile;
             let placed = !file || !requires_directory(&path);
             Found::of(&stat)
-                .also(folder || file, "it is no plain file or folder")
+                .also(file, "it is no plain file or folder")
                 .also(placed, "it is a file in place of a JetStream directory")
                 .owner(self.uid)
                 .device(self.device)
                 .closed()
                 .one_link()
                 .accept("unsafe store entry", &at)?;
-            if folder {
-                let child = openat(dir, name, DIRECTORY, Mode::empty());
-                let child = File::from(child.with_context(|| no_folder(&at))?);
-                self.check(&child, &path)?;
-            }
         }
         Ok(())
     }
@@ -474,6 +482,15 @@ mod tests {
         assert_eq!(
             check(),
             format!("unsafe store directory {at}: its owner cannot read, write and enter it")
+        );
+        // Both at once.
+        chmod(&path, 0o520);
+        assert_eq!(
+            check(),
+            format!(
+                "unsafe store directory {at}: its mode 0520 lets others write it, and its owner \
+                 cannot read, write and enter it"
+            )
         );
         chmod(&path, 0o700);
         let open = File::open(&store).unwrap();

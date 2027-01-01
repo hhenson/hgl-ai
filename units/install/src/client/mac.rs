@@ -1619,7 +1619,10 @@ mod tests {
         assert!(waits(&build.open()?, "builder")?);
         assert!(!waits(&build.open()?, "tester")?);
         put(&queue.join("other"), "", 0o600)?;
-        assert!(build.open().is_err());
+        assert_eq!(
+            crate::refusal::tests::why(build.open()),
+            format!("unexpected entry in {}: other", queue.display())
+        );
         fs::remove_file(queue.join("other"))?;
         fs::remove_file(queue.join("ready"))?;
         std::os::unix::fs::symlink("/dev/null", queue.join("ready"))?;

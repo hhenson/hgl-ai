@@ -1,7 +1,9 @@
 //! A refusal of a file or a folder: its path, and each condition that it does not meet.
 //! The caller gives the owner as a value. No check in here asks who runs it.
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use hgl_ai_kit::settings::{ConfigError, parse_at};
 use rustix::fs::{FileType, Stat};
+use serde::de::DeserializeOwned;
 use std::{
     fs::Metadata,
     os::unix::fs::MetadataExt,
@@ -118,6 +120,12 @@ impl Found {
         self.also(mode & bits != 0, why)
     }
 
+    /// The owner of a folder can do all there.
+    pub fn usable(self) -> Self {
+        let ok = self.mode & 0o700 == 0o700;
+        self.also(ok, "its owner cannot read, write and enter it")
+    }
+
     /// It has one name: none was added, and it was not removed since it was opened. A folder
     /// has a link for each folder in it, so its links tell nothing, and only `file` refuses it.
     pub fn one_link(self) -> Self {
@@ -156,20 +164,44 @@ impl Found {
     }
 }
 
-/// The TOML of the file `path`, named as `what` where it is refused. The cause says where and
-/// what is wrong, but leaves out the line itself.
-pub fn parsed<T: serde::de::DeserializeOwned>(text: &str, what: &str, path: &Path) -> Result<T> {
-    toml::from_str(text).map_err(|e| anyhow!("{what} {}: {}", path.display(), e.message()))
+/// The TOML of the file `path`, named as `what` where it is refused.
+pub fn parsed<T: DeserializeOwned>(text: &str, what: &str, path: &Path) -> Result<T> {
+    // The parser's own text can quote a value, and so a credential: only the kit's words for
+    // the fault, with its place or its key, are shown.
+    toml::from_str(text).map_err(|_| match toml::from_str::<toml::Table>(text) {
+        Ok(table) => refused::<T>(table.into(), what, path),
+        Err(_) => {
+            let fault = match parse_at::<toml::Table>(text, path, PART) {
+                Err(ConfigError::Parse { fault, at, .. }) => match at {
+                    Some((line, column)) => format!("{fault} at line {line}, column {column}"),
+                    None => fault.into(),
+                },
+                _ => "not valid TOML".into(),
+            };
+            anyhow!("{what} {}: {fault}", path.display())
+        }
+    })
 }
 
 /// The same for a part of the file that is TOML already.
-pub fn typed<T: serde::de::DeserializeOwned>(
-    part: toml::Value,
-    what: &str,
-    path: &Path,
-) -> Result<T> {
-    let part = part.try_into();
-    part.map_err(|e: toml::de::Error| anyhow!("{what} {}: {}", path.display(), e.message()))
+pub fn typed<T: DeserializeOwned>(part: toml::Value, what: &str, path: &Path) -> Result<T> {
+    let found = part.clone().try_into();
+    // As above, the parser's text stays out.
+    found.map_err(|_| refused::<T>(part, what, path))
+}
+
+/// The table that stands for a part of a file, for the kit takes a unit's table alone.
+const PART: &str = "part";
+
+/// Why `part` is no `T`, in the words of the kit, which hold no value.
+fn refused<T: DeserializeOwned>(part: toml::Value, what: &str, path: &Path) -> anyhow::Error {
+    let whole = toml::Table::from_iter([(PART.to_owned(), part)]).to_string();
+    let fault = match parse_at::<T>(&whole, path, PART) {
+        Err(ConfigError::Table { fault, .. }) => fault,
+        Err(ConfigError::Invalid(_)) => "it is not a table".into(),
+        _ => "a value that is not accepted".into(),
+    };
+    anyhow!("{what} {}: {fault}", path.display())
 }
 
 /// Each folder above `path`, up to `top`, is one of `uid` that nobody else can write.
@@ -379,15 +411,39 @@ pub mod tests {
 
     #[test]
     fn a_malformed_file_is_named_without_its_text() {
-        let path = Path::new("/home-of/file");
+        #[derive(Debug, serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Record {
+            #[allow(dead_code)]
+            keys: Vec<String>,
+        }
+        let path = Path::new("/f/record");
         let read = |text| parsed::<toml::Table>(text, "invalid record", path);
         assert!(read("a = 1").is_ok());
-        let said = why(read("a = s3cret\n"));
-        assert!(said.starts_with("invalid record /home-of/file: "), "{said}");
-        assert!(!said.contains("s3cret"), "{said}");
+        assert_eq!(
+            why(read("a = 1\na = 's3cret'\n")),
+            "invalid record /f/record: duplicate key at line 2, column 1"
+        );
+        // The parser quotes a value of a wrong type.
+        let wrong = "keys = 's3cret'\n";
+        let own = toml::from_str::<Record>(wrong).unwrap_err();
+        assert!(own.message().contains("s3cret"));
+        for (text, fault) in [
+            (wrong, "a value of the wrong type, in `keys`"),
+            ("keys = []\nother = 's3cret'\n", "unknown key `other`"),
+            ("", "missing key `keys`"),
+        ] {
+            let said = why(parsed::<Record>(text, "invalid record", path));
+            assert_eq!(said, format!("invalid record /f/record: {fault}"));
+            let part = toml::Value::Table(toml::from_str(text).unwrap());
+            let said = why(typed::<Record>(part, "invalid part", path));
+            assert_eq!(said, format!("invalid part /f/record: {fault}"));
+        }
         let part = toml::Value::from("s3cret");
-        let said = why(typed::<toml::Table>(part, "invalid part", path));
-        assert!(said.starts_with("invalid part /home-of/file: "), "{said}");
+        assert_eq!(
+            why(typed::<Record>(part, "invalid part", path)),
+            "invalid part /f/record: it is not a table"
+        );
     }
 
     #[test]

@@ -251,7 +251,7 @@ impl Retirement {
         ensure!(
             key.identity == id
                 && text == format!("# issued by {} for {id}\n{}", self.issuer, key.render()),
-            "foreign retiring key {}",
+            "foreign retiring key {}: it is not as this administrator issued it",
             path.display()
         );
         Ok(Some(key.public_key()))
@@ -338,7 +338,7 @@ impl Revocation {
         let origin = format!("# issued by {issuer} for {}\n", hub::agent_on(host));
         ensure!(
             key.identity == hub::DEPLOY && text == format!("{origin}{}", key.render()),
-            "foreign deploy agent key {}",
+            "foreign deploy agent key {}: it is not as this administrator issued it",
             file.display()
         );
         Ok(Some(key))
@@ -353,7 +353,7 @@ impl Revocation {
             let found: Self = parsed(&text, "invalid revocation record", &record)?;
             ensure!(
                 found.host == host && found.issuer == issuer,
-                "foreign revocation record {}",
+                "foreign revocation record {}: it is for another host or of another administrator",
                 record.display()
             );
             ensure!(
@@ -424,7 +424,7 @@ fn given(managed: &Managed, root: &Path, admin: &str, conf: &str) -> Result<(Nam
         let mut lines = text.lines();
         ensure!(
             lines.next() == Some(admin),
-            "foreign record of buckets {}",
+            "foreign record of buckets {}: it is not of this administrator",
             record.display()
         );
         return Ok((lines.map(str::to_owned).collect(), true));
@@ -802,7 +802,7 @@ impl Plan {
                 let intent: Retirement = parsed(&found, "invalid removal record", &path)?;
                 ensure!(
                     intent.host == *h && intent.issuer == admin.public_key(),
-                    "foreign removal intent {}",
+                    "foreign removal intent {}: it is for another host or of another administrator",
                     path.display()
                 );
                 intent
@@ -886,7 +886,7 @@ impl Plan {
                 let key = hub::credential(&text, "invalid identity file", &file)?;
                 ensure!(
                     key.identity == id && text == format!("{origin}{}", key.render()),
-                    "foreign identity file {}",
+                    "foreign identity file {}: it is not as this administrator issued it",
                     file.display()
                 );
                 if !prior.is_empty() && !remote {
@@ -1769,6 +1769,22 @@ mod tests {
                 .unwrap_or_else(|| panic!("{said}"));
             assert!(!cause.is_empty() && !said.contains("s3cret"), "{said}");
         };
+        let foreign = |said: String, what: &str, path: &Path| {
+            assert_eq!(
+                said,
+                format!(
+                    "foreign {what} {}: {}",
+                    path.display(),
+                    match what {
+                        "record of buckets" => "it is not of this administrator",
+                        "removal intent" | "revocation record" => {
+                            "it is for another host or of another administrator"
+                        }
+                        _ => "it is not as this administrator issued it",
+                    }
+                )
+            );
+        };
         let open = |what: &str, path: &Path, wrong: &str| {
             chmod(path, 0o750);
             assert_eq!(build(&p), format!("{what} {}: {wrong}", path.display()));
@@ -1809,41 +1825,60 @@ mod tests {
         let key = creds.join("bridge.one.cred");
         file(&key, "seed = s3cret\n", 0o600);
         malformed(build(&p), "invalid identity file", &key);
-        let foreign = Credential::generate("tester").unwrap();
-        file(&key, &foreign.render(), 0o600);
-        assert_eq!(
-            build(&p),
-            format!("foreign identity file {}", key.display())
-        );
+        let other = Credential::generate("tester").unwrap();
+        file(&key, &other.render(), 0o600);
+        foreign(build(&p), "identity file", &key);
         fs::remove_file(&key).unwrap();
 
         p.remove_hosts = vec!["two".into()];
         let record = root.join("retiring-two");
         file(&record, "issuer = s3cret\n", 0o600);
         malformed(build(&p), "invalid removal record", &record);
+        let intent = |issuer: &str, host: &str| Retirement {
+            issuer: issuer.into(),
+            host: host.into(),
+            keys: Default::default(),
+        };
+        for intent in [
+            intent("another", "two"),
+            intent(&admin.public_key(), "three"),
+        ] {
+            file(&record, &toml::to_string(&intent).unwrap(), 0o600);
+            foreign(build(&p), "removal intent", &record);
+        }
         fs::remove_file(&record).unwrap();
         p.remove_hosts.clear();
         p.remove_deploy_agents = vec!["two".into()];
         let record = Revocation::record(&root, "two");
         file(&record, "issuer = s3cret\n", 0o600);
         malformed(build(&p), "invalid revocation record", &record);
+        for (issuer, host) in [("another", "two"), (&*admin.public_key(), "three")] {
+            let found = Revocation {
+                issuer: issuer.into(),
+                host: host.into(),
+                key: String::new(),
+            };
+            file(&record, &toml::to_string(&found).unwrap(), 0o600);
+            foreign(build(&p), "revocation record", &record);
+        }
         fs::remove_file(&record).unwrap();
         let agent = Revocation::file(&root, "two");
         file(&agent, "seed = s3cret\n", 0o600);
         malformed(build(&p), "invalid deploy agent key", &agent);
         let listed = why(agents(&paths.managed, &root, ""));
         malformed(listed, "invalid deploy agent key", &agent);
+        file(&agent, &other.render(), 0o600);
+        foreign(build(&p), "deploy agent key", &agent);
         fs::remove_file(&agent).unwrap();
         p.remove_deploy_agents.clear();
 
-        let retiring = Retirement {
-            issuer: admin.public_key(),
-            host: "one".into(),
-            keys: Default::default(),
-        };
+        let retiring = intent(&admin.public_key(), "one");
         file(&key, "seed = s3cret\n", 0o600);
         let said = why(retiring.read_key(&paths, "bridge.one"));
         malformed(said, "invalid retiring key", &key);
+        file(&key, &other.render(), 0o600);
+        let said = why(retiring.read_key(&paths, "bridge.one"));
+        foreign(said, "retiring key", &key);
         fs::remove_file(&key).unwrap();
 
         let services = base.join("services");
@@ -1854,6 +1889,12 @@ mod tests {
         let worker = services.join(format!("{}.toml", crate::requests::WORKERS[0]));
         file(&worker, "credential = s3cret\n", 0o600);
         malformed(build(&p), "invalid worker settings", &worker);
+
+        let record = root.join(BUCKETS);
+        file(&record, "another\nstate", 0o600);
+        let said = why(given(&paths.managed, &root, &admin.public_key(), ""));
+        foreign(said, "record of buckets", &record);
+        fs::remove_file(&record).unwrap();
 
         // The reads of a hub that is there.
         let conf = root.join("nats.conf");
