@@ -157,6 +157,15 @@ impl ShellExecutor {
         };
         self.exec_recorded(unit, writes, &call, GIT_TIMEOUT)
     }
+
+    /// `checks change` on each line of `requests`, in one remote command
+    /// ([`crate::lane::CHECKS_EACH`]).
+    pub(crate) fn checks_each(&self, checks: &str, requests: &str) -> Result<Out, HostError> {
+        let checks = self.dialect.quote(checks);
+        let script = format!("set -- {checks}\n{}", crate::lane::CHECKS_EACH);
+        self.exec_fed("checks", &[], (&script, requests), GIT_TIMEOUT)
+    }
+
     pub(crate) fn prepare_tree(&self, build: &str, tmp: &str) -> Result<(), HostError> {
         supported(self.platform).map_err(|e| HostError::Failed(e.to_string()))?;
         self.reachable()?;

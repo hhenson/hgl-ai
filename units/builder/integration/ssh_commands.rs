@@ -5,7 +5,8 @@ use hgl_ai_builder::{
     build::Platform,
     container::nonce_carriers,
     exec::{
-        Again, ArtifactTarget, Cancel, Executor, HostError, Spent, StepRun, StepSpec, Workspace,
+        Again, ArtifactTarget, Cancel, Executor, HostError, Lines, Spent, StepRun, StepSpec,
+        Workspace,
         ssh::{Conn, Dialect, Ssh, set_helper_source},
     },
     lane::Lane,
@@ -1003,6 +1004,31 @@ async fn a_checkout_is_freed_only_after_its_commands_end() {
     let row = hub.doc_get(&name).await.unwrap().unwrap().value;
     assert!(row["taking_tree"].is_null() && !runs(&nonce) && remote.freed());
     worker.shutdown_remote().await;
+}
+
+/// hgl-ai#8061: a recorded command reads what has no room in a command line.
+#[test]
+fn a_recorded_command_reads_the_questions_of_a_large_group() {
+    let remote = Remote::new();
+    let ssh = remote.ssh(1);
+    let src = remote.place.join("src");
+    let head = remote.repo();
+    let src = src.to_str().unwrap();
+    let pairs = format!("{head} {head}\n").repeat(120);
+    assert!(pairs.len() > 8000);
+    let args = ["diff-tree", "--stdin", "--always"];
+    let out = ssh.git_input(src, &args, Lines::Read(&pairs)).unwrap();
+    assert_eq!(
+        (out.ok, out.stdout),
+        (true, format!("{head}\n").repeat(120))
+    );
+    let merges = vec![(&*head, &*head); 120];
+    let out = ssh.merge_trees(src, "hgl-ai", &merges).unwrap();
+    let tree = git(Path::new(src), &["rev-parse", "HEAD^{tree}"]);
+    assert_eq!(
+        (out.ok, out.stdout),
+        (true, format!("{tree}\n").repeat(120))
+    );
 }
 
 /// hgl-ai#3209: tree lists the checkout only after the reply was lost.
