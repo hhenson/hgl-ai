@@ -373,6 +373,14 @@ pub(super) struct Work {
     // The units that the issue's labels name.
     units: BTreeSet<String>,
     timeline: Vec<Value>,
+    // What changed since `render`: the task, and its timeline.
+    #[serde(skip)]
+    due: bool,
+    #[serde(skip)]
+    due_rows: bool,
+    #[cfg(test)]
+    #[serde(skip)]
+    pub renders: usize,
     bytes: usize,
     part: usize,
     first: Value,
@@ -2068,19 +2076,54 @@ impl Work {
         if !self.is_done() || self.first.get("done_at").is_none() {
             self.append(t, e, row, out);
         }
-        out.insert(format!("doc.state.task.{}", t.key()), self.row.clone());
+        self.due = true;
+        if !e.far {
+            self.render(t, out);
+        }
         ended
     }
+    pub fn is_due(&self) -> bool {
+        self.due
+    }
+    // The task and its timeline as the last event left them.
+    pub fn render(&mut self, t: &Task, out: &mut BTreeMap<String, Value>) {
+        #[cfg(test)]
+        {
+            self.renders += 1;
+        }
+        if std::mem::take(&mut self.due_rows) {
+            self.render_part(t, out);
+            let key = format!("doc.state.timeline.{}", t.key());
+            out.insert(key, self.first.clone());
+        }
+        out.insert(format!("doc.state.task.{}", t.key()), self.row.clone());
+        self.due = false;
+    }
+    fn render_part(&mut self, t: &Task, out: &mut BTreeMap<String, Value>) {
+        if self.part == 0 {
+            self.first["rows"] = json!(self.timeline);
+            return;
+        }
+        let n = self.part + 1;
+        let mut tail = t.value();
+        tail["part"] = json!(n);
+        tail["folded"] = self.first["folded"].clone();
+        tail["rows"] = json!(self.timeline);
+        out.insert(format!("doc.state.timeline.{}.{n}", t.key()), tail);
+    }
     fn append(&mut self, t: &Task, e: &Event, row: Value, out: &mut BTreeMap<String, Value>) {
-        let key = format!("doc.state.timeline.{}", t.key());
         let size = serde_json::to_vec(&row).unwrap().len() + 1;
         if self.bytes + size > thread::PART_BYTES {
+            if self.due_rows {
+                self.render_part(t, out);
+            }
             self.timeline.clear();
             self.bytes = 0;
             self.part += 1;
         }
         self.bytes += size;
         self.timeline.push(row);
+        self.due_rows = true;
         if self.first.is_null() {
             self.first = t.value();
         }
@@ -2093,16 +2136,6 @@ impl Work {
         } else {
             remove(&mut self.first, &["done_at"]);
         }
-        if self.part == 0 {
-            self.first["rows"] = json!(self.timeline);
-        } else {
-            let mut tail = t.value();
-            tail["part"] = json!(self.part + 1);
-            tail["folded"] = e.folded.clone();
-            tail["rows"] = json!(self.timeline);
-            out.insert(format!("{key}.{}", self.part + 1), tail);
-        }
-        out.insert(key, self.first.clone());
     }
 }
 
