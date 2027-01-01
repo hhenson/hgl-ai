@@ -99,7 +99,8 @@ The records of the other 29 were not read.
 
 The size is the length of the files, a file with several names once.
 Where files are compressed or share blocks as clones, as on APFS, a removal frees less.
-The size of an idle place counts for `waits.left_measure`, and one in use is measured at each look.
+A place has the task's trees and the checkouts of its readers: it is in use while any of them has a user, and its size is that of all.
+The size of an idle place counts for `waits.left_measure` while it has the same checkouts, and one in use is measured at each look.
 Where a directory cannot be read, or with a remote executor, the place is told as not measured.
 
 `hgl-ai build override tree-remove --left HOST --reason TEXT` asks for each place on the list by an `override tree-remove` of its own, one after the other, and tells what came of each.
