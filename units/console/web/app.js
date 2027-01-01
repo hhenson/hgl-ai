@@ -30,7 +30,7 @@ function bar(used, pace, full) {
   return e;
 }
 
-const state = { docs: {}, firsts: null, status: null, offset: 0, lost: null, timeline: null, turns: null, past: null, words: "", box: "", thread: null, aim: null, next: null, sought: "", listAt: 0 };
+const state = { docs: {}, firsts: null, mains: null, status: null, offset: 0, lost: null, timeline: null, turns: null, past: null, words: "", box: "", thread: null, aim: null, next: null, sought: "", listAt: 0 };
 const now = () => Date.now() + state.offset;
 const { list, some } = model;
 const timed = (ms, from) => model.clock(ms, from, state.status?.weekday_days ?? 6);
@@ -40,11 +40,12 @@ const clock = (stamp) => timed(typeof stamp === "number" ? stamp : model.time(st
 
 function receive(update) {
   const away = !state.status || state.status.lost || state.lost;
-  if (update.all) [state.docs, state.firsts, state.past] = [{}, null, null];
+  if (update.all) [state.docs, state.firsts, state.mains, state.past] = [{}, null, null, null];
   state.offset = model.time(update.now) - Date.now();
   state.lost = null;
   if (update.status) state.status = update.status;
   if (update.first_tests) state.firsts = update.first_tests;
+  if (update.main_tests) state.mains = update.main_tests;
   for (const [name, doc] of Object.entries(update.docs ?? {})) {
     if (doc === null) delete state.docs[name];
     else state.docs[name] = doc;
@@ -854,6 +855,16 @@ const runItem = (r) => {
       r.usual ? h("small", null, ms > r.usualMs ? `▲ longer than its usual ${r.usual}` : `usually ${r.usual}`) : null));
 };
 
+/** On the first screen: up to where each main is tested, and which units that holds for. */
+const mainsNote = () => model.mainTests(state.mains).map(({ repo, tested, others, further, newest }) =>
+  h("p", { class: "quiet", "data-row": `main ${repo}` }, `Main of ${repo}: `,
+    tested.length ? tested.map((t, i) => [i ? "; " : "tested up to ", h("span", { title: `${t.head}: ${t.ran.join("; ")}` }, `${t.commit} (${t.brief}), ${t.later}`)]) : "no commit is tested in full",
+    tested.some((t) => t.unordered) ? `. ${UNORDERED}` : null,
+    further ? h("span", { title: others.map((o) => `${o.head}: ${o.units}`).join("\n") }, `. Further tested commits of unknown order: ${further}`) : null,
+    newest ? h("span", { title: newest.head }, `. ${newest.says}`) : null, ". ", h("a", { href: "#health" }, "More")));
+
+const UNORDERED = "Not all of these commits are known to be newer or older than the others";
+
 function runsView() {
   const runs = model.runs(state.docs, state.status);
   const [going, waiting] = [runs.filter((r) => r.live), runs.filter((r) => !r.live)];
@@ -862,7 +873,8 @@ function runsView() {
     runs.length ? h("ul", { class: "card list runs" }, going.map(runItem),
       waiting.map((r) => h("li", { "data-row": r.id }, r.key ? h("a", { href: `#task/${r.key}` }, prose(r.title || r.of)) : h("b", null, r.title ? prose(r.title) : r.of), " ",
         h("small", null, [r.status.toLowerCase(), r.place && `number ${r.place} on ${r.host}`, r.why, r.place ? "" : r.host, r.reason].filter(Boolean).join(", ")))))
-      : h("p", { class: "empty card" }, "No build and no test run is going."));
+      : h("p", { class: "empty card" }, "No build and no test run is going."),
+    mainsNote());
 }
 
 function tasksView() {
@@ -1113,13 +1125,28 @@ function firstTestsView() {
   ];
 }
 
+function mainTestsView() {
+  const rows = model.mainTests(state.mains);
+  const each = (list) => list.map((says) => h("small", null, says));
+  return [
+    h("h3", null, "Main tested in full"),
+    rows.length ? table(["Repository", "Tested up to", "Newest run"], rows.map((r) =>
+      h("tr", { "data-row": `main ${r.repo}` }, cell("", null, r.repo),
+        cell("tested up to", null, r.tested.length ? r.tested.map((t) => h("div", { title: t.head }, h("code", null, t.commit), `, ${t.later}`, each(t.ran), t.unordered ? h("small", null, "not known whether it is the newest here") : null)) : "No commit yet",
+          r.others.length ? fold(`main ${r.repo}`, `Further tested commits of unknown order: ${r.further}`, r.others.map((o) => h("small", null, h("code", null, o.head), ` ${o.units}`))) : null),
+        cell("newest run", { title: r.newest?.head }, r.newest ? [badge(r.newest.mark, r.newest.says), each(r.newest.of)] : r.tested.length ? "Passed" : ""))), "mains")
+      : h("p", { class: "empty card" }, state.mains ? "No full run of a main is recorded." : "Not read yet."),
+    h("p", { class: "quiet" }, "A commit counts once every build of its run has passed, and the tests of each. Below it stands what that run held: a platform that nobody asked for is in no record, so it is not missed here. Landings are counted from the events that this console could read: “at least” and “known” say that another can be missing."),
+  ];
+}
+
 function healthView() {
   const [runs, services] = [model.runs(state.docs, state.status), model.services(state.docs, now())];
   return [
     h("section", null, h("h2", null, "Builds and tests"),
       runs.length ? table(["What", "Of", "Task", "State", "For", "Step now", "Host"], runs.map(runRow), "runs")
         : h("p", { class: "empty card" }, "No build and no test runs or waits."),
-      firstTestsView()),
+      mainTestsView(), firstTestsView()),
     h("section", null, h("h2", null, "Services"),
       services.length ? table(["Service", "Host", "State", "Started", "Version"], services.map(serviceRow), "services")
         : h("p", { class: "empty card" }, "No service has said that it started."),

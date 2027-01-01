@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
-  "description": "doc.rules: key `rules` of the bucket doc_rules, one document; its revision is the bucket's. Each section is the v2 value it names, which v2 keeps in separate hub keys or in the fleet and host files. Every section is optional. Added (#2445, #2452, decision 15; hgl-ai#2448): tasks_in_hand (N), accounts with their limits, mix, context, timeline_kept, a hold's `covers`, a control seat's `account`, the designer role, and the stall rows handover, unbound_work, bound_after_task and round_end_owed. Added (hgl-ai#3953): deputy; (hgl-ai#3964): powers; (hgl-ai#3983): ways and wakes; (hgl-ai#4061): triage. v2 (hgl-ai#2448; the designer's ruling, PR #2478 comment 88713): a seat row gains a v3 arm and the role designer, so the document takes the next major number. doc.rules.v1 stays unchanged beside it, as kit code and a file.unit.v1 example name it; both describe the one document `rules`. Added (hgl-ai#7215): a seat row's `then`, and standing. Added (hgl-ai#7611) optional operating settings for the owner and operator. Every omitted section, field or map entry keeps the value the service used before live overrides, including the file setting where present and the reader's existing default otherwise, except lander.group_conflict, where omission means wait. An override never supplies a missing mandatory local setting. Removing an override restores that behavior. Waits without a unit are whole seconds. Before publication rules validates host and repository keys with is_host and is_repo, the values, and the combinations that the document alone shows. Each reader checks the effective combination with its local values. If it breaks the unit's limits, the reader keeps the last usable values in force and the unit's health reports why. The lander section names what the lander checks before publication. Reject changes outside installed rights and resources. These settings grant no access and cannot change bootstrap, credentials or independent receiver limits.",
+  "description": "doc.rules: key `rules` of the bucket doc_rules, one document; its revision is the bucket's. Each section is the v2 value it names, which v2 keeps in separate hub keys or in the fleet and host files. Every section is optional. Added (#2445, #2452, decision 15; hgl-ai#2448): tasks_in_hand (N), accounts with their limits, mix, context, timeline_kept, a hold's `covers`, a control seat's `account`, the designer role, and the stall rows handover, unbound_work, bound_after_task and round_end_owed. Added (hgl-ai#3953): deputy; (hgl-ai#3964): powers; (hgl-ai#3983): ways and wakes; (hgl-ai#4061): triage. v2 (hgl-ai#2448; the designer's ruling, PR #2478 comment 88713): a seat row gains a v3 arm and the role designer, so the document takes the next major number. Added (hgl-ai#7215): a seat row's `then`, and standing. Added (hgl-ai#7611) optional operating settings for the owner and operator. Every omitted section, field or map entry keeps the value the service used before live overrides, including the file setting where present and the reader's existing default otherwise, except lander.group_conflict, where omission means wait. An override never supplies a missing mandatory local setting. Removing an override restores that behavior. Waits without a unit are whole seconds. Before publication rules validates host and repository keys with is_host and is_repo, the values, and the combinations that the document alone shows. Each reader checks the effective combination with its local values. If it breaks the unit's limits, the reader keeps the last usable values in force and the unit's health reports why. The lander section names what the lander checks before publication. Reject changes outside installed rights and resources. These settings grant no access and cannot change bootstrap, credentials or independent receiver limits.",
   "properties": {
     "dispatch_hold": {
       "type": "object",
@@ -2400,6 +2400,53 @@
           "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
           "description": "How long a service's durable reader may go without advancing while events wait."
         },
+        "bucket_keys": {
+          "type": "object",
+          "description": "Added (hgl-ai#8072): the most keys that a unit's bucket may have, a deleted key counted while the hub keeps its marker. A bucket with more is a stall `bucket_size`. The value for a unit is its entry in `units`, else `all`, else 150000. No v2 value.",
+          "properties": {
+            "all": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 4294967295,
+              "description": "For each unit without a value of its own. Absent: 150000."
+            },
+            "units": {
+              "type": "object",
+              "description": "By unit, such as `forge`. A name that is no unit with a bucket has no effect.",
+              "additionalProperties": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 4294967295
+              }
+            }
+          }
+        },
+        "bucket_gb": {
+          "type": "object",
+          "description": "Added (hgl-ai#8072): the most decimal GB that a unit's bucket may have on the hub. A bucket with more is a stall `bucket_size`. The value for a unit is its entry in `units`, else 40 for `state`, also where `all` is set, else `all`, else 10. No v2 value.",
+          "properties": {
+            "all": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 4294967295,
+              "description": "For each unit without a value of its own. Absent: 10."
+            },
+            "units": {
+              "type": "object",
+              "description": "By unit, such as `forge`. A name that is no unit with a bucket has no effect.",
+              "additionalProperties": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 4294967295
+              }
+            }
+          }
+        },
+        "bucket_alert_every": {
+          "type": "string",
+          "pattern": "^\\s*0*[1-9][0-9]{0,6}(s|m|h|d)?\\s*$",
+          "description": "Added (hgl-ai#8072): how often a `bucket_size` stall repeats while it holds. Longer than zero, and at most seven digits after leading zeros, so that every reader can hold it. Absent: 1d. No v2 value."
+        },
         "turns_at_limit": {
           "type": "integer",
           "minimum": 1,
@@ -4662,7 +4709,10 @@
         "index_reads": {"type": "integer", "minimum": 1, "maximum": 4294967295},
         "part_bytes": {"type": "integer", "minimum": 4, "maximum": 524288, "description": "Bytes per saved part before JSON string escaping. Default 512000."},
         "thread_part_bytes": {"type": "integer", "minimum": 1024, "maximum": 1048576, "description": "Soft payload budget in bytes for each thread or timeline part. Default 786432. Reserve 65536 bytes for metadata and framing. Split only after a nonempty part. An oversized first row stays alone in part one. Each encoded document including metadata must fit 1114112 bytes."},
-        "usual_bytes": {"type": "integer", "minimum": 1024, "maximum": 1114112, "description": "Byte budget per repository's usual-duration document, including reserved space for other fields. Default 524288."}
+        "usual_bytes": {"type": "integer", "minimum": 1024, "maximum": 1114112, "description": "Byte budget per repository's usual-duration document, including reserved space for other fields. Default 524288."},
+        "index_move": {"type": "boolean", "description": "Added (hgl-ai#8072): whether state moves old events out of its index into the archive's parts. Turned off, it moves no more after the part in hand. Default false."},
+        "index_events": {"type": "integer", "minimum": 1000, "maximum": 4294967295, "description": "Added (hgl-ai#8072): the newest events that stay in the index. Older ones may move. Default 50000."},
+        "index_moves_per_second": {"type": "integer", "minimum": 1, "maximum": 10000, "description": "Added (hgl-ai#8072): the most events that state moves out of the index in a second. Default 200."}
       }
     },
     "tree": {

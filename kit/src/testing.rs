@@ -5,6 +5,7 @@ pub mod artifact;
 mod built;
 pub mod command_player;
 pub mod contract;
+pub mod contract_fixtures;
 #[cfg(test)]
 pub(crate) mod data;
 #[cfg(unix)]
