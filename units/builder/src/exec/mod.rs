@@ -22,8 +22,7 @@ pub mod ssh;
 pub(crate) mod toolchain;
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use crate::build::Platform;
@@ -78,7 +77,9 @@ pub struct Cancel(Arc<CancelGate>, Option<Arc<CancelGate>>);
 
 #[derive(Default)]
 struct CancelGate {
-    requested: AtomicBool,
+    /// The first stop, and the build of a newer landing if that is why. One write has both, and
+    /// needs no lock: see [`Cancel::request_stop`].
+    stopped: OnceLock<Option<String>>,
     state: Mutex<CancelState>,
 }
 
@@ -129,7 +130,7 @@ impl Cancel {
     /// subsequent launches now. The hook registered by the current spawn
     /// is collected under the usual lock once that spawn returns.
     pub(crate) fn request_stop(&self) -> bool {
-        let already = self.0.requested.swap(true, Ordering::SeqCst);
+        let already = self.0.stopped.set(None).is_err();
         let cancel = self.clone();
         tokio::task::spawn_blocking(move || cancel.cancel());
         already
@@ -140,12 +141,29 @@ impl Cancel {
         run_hooks();
     }
 
+    /// [`Self::cancel`] for the build `by` of a newer landing. A stop that came before this
+    /// one keeps its own reason.
+    pub(crate) fn cancel_for(&self, by: &str) {
+        let run_hooks = self.begin_stop(Some(by.into()));
+        run_hooks();
+    }
+
+    /// The build that the first stop named, if that was [`Self::cancel_for`].
+    pub(crate) fn replaced_by(&self) -> Option<String> {
+        self.0.stopped.get().cloned().flatten()
+    }
+
     /// Close the launch gate before sending the verdict. Run hooks after
     /// releasing the coordinator lock since a hook may block.
     pub(crate) fn begin_cancel(&self) -> impl FnOnce() + use<> {
+        self.begin_stop(None)
+    }
+
+    fn begin_stop(&self, by: Option<String>) -> impl FnOnce() + use<> {
         let hooks = {
             let mut s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
-            self.0.requested.store(true, Ordering::SeqCst);
+            // An earlier stop stands.
+            let _ = self.0.stopped.set(by);
             std::mem::take(&mut s.hooks)
         };
         move || {
@@ -171,8 +189,8 @@ impl Cancel {
     pub fn is_cancelled(&self) -> bool {
         self.1
             .as_ref()
-            .is_some_and(|build| build.requested.load(Ordering::SeqCst))
-            || self.0.requested.load(Ordering::SeqCst)
+            .is_some_and(|build| build.stopped.get().is_some())
+            || self.0.stopped.get().is_some()
     }
 
     /// The scheduler forwards build stops to the child, but an earlier hook
@@ -218,7 +236,7 @@ impl Cancel {
         let mut s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
         let id = s.next;
         s.next += 1;
-        if self.0.requested.load(Ordering::SeqCst) {
+        if self.0.stopped.get().is_some() {
             drop(s);
             f();
         } else {
@@ -1638,6 +1656,48 @@ const NOT_REGULAR: &str = "is not a regular file";
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A deadline does not wait for a launch under way, and a newer landing's stop does.
+    #[tokio::test]
+    async fn the_first_stop_decides_why_also_during_a_launch() {
+        let cancel = Cancel::default();
+        let (entered, launching) = std::sync::mpsc::channel();
+        let (go, held) = std::sync::mpsc::channel::<()>();
+        let (stopped, hook) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let launcher = &cancel;
+            scope.spawn(move || {
+                let launched = launcher.launch(|| {
+                    entered.send(()).unwrap();
+                    held.recv().unwrap();
+                    Ok::<_, ()>(((), move || stopped.send(()).unwrap()))
+                });
+                // Its hook stays until the stop has run it.
+                std::mem::forget(launched.unwrap().unwrap().1);
+            });
+            launching.recv().unwrap();
+            let newer = scope.spawn(|| cancel.cancel_for("newer"));
+            let already = cancel.request_stop();
+            // Before any assertion, so that a failure leaves no thread waiting.
+            go.send(()).unwrap();
+            newer.join().unwrap();
+            assert!(!already, "the deadline is the first");
+        });
+        hook.recv().unwrap();
+        assert_eq!(cancel.replaced_by(), None);
+
+        let cancel = Cancel::default();
+        cancel.cancel_for("newer");
+        assert!(cancel.request_stop(), "the landing was the first");
+        cancel.cancel();
+        cancel.cancel_for("newest");
+        assert_eq!(cancel.replaced_by().as_deref(), Some("newer"));
+
+        let cancel = Cancel::default();
+        cancel.cancel();
+        cancel.cancel_for("newer");
+        assert_eq!(cancel.replaced_by(), None);
+    }
 
     #[test]
     fn vars_and_wildcards() {

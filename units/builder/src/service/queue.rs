@@ -1413,7 +1413,7 @@ impl Worker {
                     .remove("starting_unit");
                 match decision {
                     landing::UnitTurn::Superseded(by) => {
-                        let reason = format!("newer landing in build {by}");
+                        let reason = landing::replaced_reason(&by);
                         waits_no_more(&mut row.doc.value);
                         row.doc.value["superseded_by"] = by.into();
                         drop((tree, slot));

@@ -389,6 +389,13 @@ impl Worker {
         if let Some(by) = self.superseded(h, r).await? {
             return Ok(Some(superseded::reason(&by)));
         }
+        if r["status"] == "queued"
+            && let Some(by) = self.replaced_landing(h, r).await?
+        {
+            let reason = landing::replaced_reason(&by);
+            r["superseded_by"] = by.into();
+            return Ok(Some(reason));
+        }
         // The cleanup of the task can have looked for its builds here just before this one
         // moved here. A later cleanup finds it.
         if (!r["moved"].is_null() || accepted::is_placed(r)) && self.task_over(h, r).await? {
@@ -806,6 +813,7 @@ impl Worker {
         summary: Summary,
         cancel: &Cancel,
     ) -> Result<()> {
+        let id = field(&d.value, "id")?.to_owned();
         let r = &mut d.value;
         // While it ran this was the count of the steps to run.
         r.as_object_mut().unwrap().remove("total_steps");
@@ -819,7 +827,15 @@ impl Worker {
             .extend(portable.as_object().unwrap().clone());
         r.as_object_mut().unwrap().remove("admission");
         if cancel.is_cancelled() {
-            return self.conclude(h, d, Some("ended")).await;
+            // A landing's package that was whole before a newer one stopped the build is kept.
+            let whole = r["status"] == "pass"
+                && self
+                    .insist(h, &id, || self.stopped_for(h, r))
+                    .await?
+                    .is_some();
+            if !whole {
+                return self.conclude(h, d, Some("ended")).await;
+            }
         }
         if h.host().is_some() && r["status"] == "pass" && r["purpose"] == "artifact" {
             r["package_present"] = self.has_package(work(r)).into();
