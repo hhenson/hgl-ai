@@ -1170,6 +1170,10 @@ impl Handling<'_> {
             allowance::set(hub, task, None).await?;
             return Ok(ControlFlow::Break(None));
         }
+        if let Some(step) = boxed(|| self.wait_over(hub, &mut j, &mut rev, trigger)).await? {
+            boxed(|| self.take_up(hub, j, rev, step)).await?.ok();
+            return Ok(ControlFlow::Continue(()));
+        }
         boxed(|| self.resume_served(hub, &mut j, &mut rev, trigger)).await?;
         boxed(|| self.tell_tier(hub, &mut j, &mut rev, trigger)).await?;
         // A Ready that can dispute the send-back is kept until its change is

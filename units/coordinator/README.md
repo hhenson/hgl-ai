@@ -179,6 +179,7 @@ override merge REPO#PR HEAD`.
 | --- | --- |
 | No worker: N, a limit, the repository cap, an allowance, a hold, `start_labels`, no place in the queue, or the review plan | `step assign`, with `--account` to choose. Under a hold the note waits for its end |
 | No worker: the issue has no class, or the mix has no model for it | the labels, or `hgl-ai rules set` |
+| The task waits for an issue, a thread or the operator, as its worker said | what it waits for, or `step assign` |
 | An open question to the owner holds the task | the answer, `hgl-ai thread close` for one that nothing will answer, or `step` for that one step |
 | The worker is idle, blocked, or its turn failed or was refused | `step assign`, or the controller's `hgl-ai coordinator again` |
 | The worker's account, model or login cannot do the work | `step assign --account ACCOUNT` |
@@ -237,6 +238,11 @@ also require bridge relay access; tracked separately in #5569). `--request`,
 duplicate global flags (`--json`, `--host-file`), and unknown arguments fail
 with a usage error before reading files, standard input, or the hub.
 
+After these it lists each task that waits for something that its worker named, from `doc.coordinator.waiting.*` (#7240): since when, for what and who said it.
+`--json` has them in `waiting`.
+`why` prints the same line for its task.
+See [What a task waits for](docs/waits.md).
+
 ## Pages
 
 One subject, one page. A change edits the page of its subject.
@@ -253,3 +259,4 @@ One subject, one page. A change edits the page of its subject.
 - [Send-backs, disputes and objections](docs/sendbacks.md)
 - [Why a task stands where it does](docs/standing.md)
 - [The end of a task](docs/task-end.md)
+- [What a task waits for](docs/waits.md)

@@ -1058,3 +1058,6 @@ async fn a_reloaded_reminder_interval_survives_restart() {
     assert!(!why.contains("extra detail"), "{why}");
     assert_eq!(all(&p, "note.escalate").len(), 1);
 }
+
+#[path = "waits.rs"]
+mod waits;

@@ -99,6 +99,11 @@ impl Stepped {
         !self.done
     }
 
+    /// Whether it is open and starts a worker whose wait is over.
+    pub(super) fn wakes(&self) -> bool {
+        self.open() && self.asked.wait
+    }
+
     pub(super) fn opened_by(&self, request: &str) -> bool {
         self.open() && self.asked.request == request
     }
@@ -210,6 +215,7 @@ fn asked_by(request: &str, ask: &Ask, max_bytes: usize) -> AskedBy {
         failed: None,
         over: ask.over,
         keeps: None,
+        wait: false,
     }
 }
 
@@ -1032,7 +1038,7 @@ impl Handling<'_> {
         let open = j.row.stepped.as_ref().and_then(|s| s.open_review());
         let order = open.cloned();
         let step = j.row.stepped.as_ref().filter(|s| !s.done);
-        let turn = step.is_some_and(|s| s.asked.seat.is_some());
+        let turn = step.is_some_and(|s| s.asked.seat.is_some() || s.asked.wait);
         let admission = j.row.pending.as_ref().and_then(Step::admission);
         let outcome = if let Some(order) = &order {
             Box::pin(self.ask_again(hub, j, order)).await?

@@ -9,6 +9,7 @@ use super::commit::{self, Next};
 use super::sendback::{Item, fit};
 use super::unserved::ESCALATION;
 use super::*;
+use crate::dispatch::waiting::Word;
 use crate::{events::COMMIT_REFUSED, redact::quoted};
 use hgl_ai_kit::{Time, clock::parse_stamp};
 
@@ -818,6 +819,10 @@ impl Handling<'_> {
             row.judge_held(m, at, served, &tuning);
             // A round end alone does not resume the stopped work.
             let resumes = !quota::round_end_alone(&m.body);
+            let own = m.body["seat"] == json!(row.task.worker("impl").seat());
+            if own && resumes && row.waits.at.is_some_and(|said| at.newer(&said)) {
+                row.waits.now = None;
+            }
             row.reports.retain(|r| {
                 !r.decided
                     || r.place().newer(&at)
@@ -841,6 +846,14 @@ impl Handling<'_> {
         let Some(binding) = row.current_binding(&worker, &doc)? else {
             return Ok(());
         };
+        let mut ring = None;
+        if matches!(halt, Halt::Blocked) && worker.role == "impl" && served {
+            match Box::pin(self.wait_said(hub, row, m, at)).await? {
+                Word::Asleep => return Ok(()),
+                Word::Ring(tasks) => ring = Some(tasks),
+                Word::Plain => (),
+            }
+        }
         if matches!(halt, Halt::Blocked)
             && worker.role == "impl"
             && m.body["commit_refused"].is_object()
@@ -905,6 +918,10 @@ impl Handling<'_> {
                 return Ok(());
             }
         } else if let Halt::Idle { .. } = halt {
+            // It said what it waits for, and what ends that starts it.
+            if worker.role == "impl" && row.waits.now.is_some() {
+                return Ok(());
+            }
             if row.in_hand(m.body["end_head"].as_str()) {
                 return Ok(());
             }
@@ -926,6 +943,20 @@ impl Handling<'_> {
             return Ok(());
         }
         let mut held = None;
+        // The same words at the same head are no news, until the reminder is due. A pin
+        // updater's block has its own check.
+        let now = hub.clock().now();
+        let reason = (matches!(halt, Halt::Blocked) && worker.role != "pin").then(|| {
+            let text = m.body["text"].as_str().unwrap_or_default();
+            let ring = ring.as_deref().unwrap_or_default();
+            let words = format!("{} {ring} {text}", worker.role);
+            crate::waits_for::reason(&words, row.head_of(&worker))
+        });
+        let seconds = tuning.worker_stop_reminder_seconds;
+        let before = reason.as_ref().and_then(|r| {
+            let said = row.waits.told(r, now, seconds)?;
+            Some((said.id.clone(), said.at))
+        });
         let decides = if let Halt::Refused = halt {
             Decides::Control(None)
         } else {
@@ -954,11 +985,25 @@ impl Handling<'_> {
                 Some(to) if held.is_some() && served => Decides::Again(to),
                 to if held.is_some() => Decides::Control(to),
                 to => {
-                    let told = (id(&row.task, at), at);
+                    // The controller answers the escalation that it has.
+                    let first = before.as_ref().map(|(id, _)| id.clone());
+                    let told = (first.unwrap_or_else(|| id(&row.task, at)), at);
                     row.stalled(told, &worker, (binding, turn), to, served)
                 }
             }
         };
+        // That the owner decides now is news.
+        let before = before.filter(|_| held.is_none() && !matches!(decides, Decides::Owner));
+        if let Some((first, _)) = &before {
+            // Its own reminder is still to come.
+            if row.reports.iter().any(|r| r.id() == *first) {
+                return Ok(());
+            }
+        } else if let Some(reason) = reason
+            && held.is_none()
+        {
+            row.waits.tell(reason, id(&row.task, at), now);
+        }
         let review_note = if crate::worker::review(&worker.role) {
             let order = if matches!(halt, Halt::Blocked) {
                 row.requests_of(&worker).next()
@@ -977,7 +1022,10 @@ impl Handling<'_> {
         if pin.is_some() && row.routing.pin.as_ref().is_some_and(|p| !at.newer(&p.at)) {
             return Ok(());
         }
-        let halted = Halted::read((m, at), worker, halt, &doc);
+        let mut halted = Halted::read((m, at), worker, halt, &doc);
+        if let Some(ring) = ring {
+            halted.what += &format!(", and these wait for each other: {ring}");
+        }
         let mut report = Report {
             held,
             pin: pin.map(Box::new),
@@ -986,8 +1034,47 @@ impl Handling<'_> {
             ..Report::new(halted, decides, &tuning)
         };
         report.at_stop(row, binding);
+        if let Some((_, since)) = before {
+            // Told before, so only the reminder is left.
+            report.decided = true;
+            report.reminder_seconds = Some(seconds);
+            report.remind_at = Some(since + chrono::Duration::seconds(seconds as i64));
+        }
         row.reports.push(report);
         Ok(())
+    }
+
+    /// Keep for the controller what this event says of the wait of an implementor.
+    /// False: this event has told something of the task already, and what is told
+    /// has its ID. The caller saves the row.
+    pub(in crate::dispatch) async fn tell_of_wait(
+        &self,
+        hub: &dyn Hub,
+        row: &mut Row,
+        at: At,
+        (worker, binding): (Worker, u64),
+        what: String,
+    ) -> Result<bool> {
+        if row.reports.iter().any(|r| r.place().is(&at)) || told(hub, &row.task, at).await? {
+            return Ok(false);
+        }
+        let to = control(&rules(hub).await?, "controller");
+        let served = !self.landing.followed(&row.task.repo);
+        let told = (id(&row.task, at), at);
+        let decides = row.stalled(told, &worker, (binding, None), to, served);
+        let halted = Halted {
+            at,
+            rule: "worker-blocked",
+            head: row.head_of(&worker).map(str::to_owned),
+            worker,
+            what,
+            said: Vec::new(),
+            message: None,
+        };
+        let mut report = Report::new(halted, decides, &self.tuning.get());
+        report.at_stop(row, binding);
+        row.reports.push(report);
+        Ok(true)
     }
 
     pub(in crate::dispatch) async fn remind_controller(&self, hub: &dyn Hub) -> Result<()> {
@@ -1020,6 +1107,11 @@ impl Handling<'_> {
         j: &mut Journal,
         rev: &mut Revision,
     ) -> Result<()> {
+        // Here, since each step that saves a wait or its end comes by.
+        let row = &mut *j.row;
+        if row.waits.state(hub, &row.task).await? {
+            *rev = j.save(hub, Some(*rev)).await?;
+        }
         let mut at = 0;
         while at < j.row.reports.len() {
             let report = &j.row.reports[at];

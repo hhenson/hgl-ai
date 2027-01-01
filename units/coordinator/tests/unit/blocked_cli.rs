@@ -198,7 +198,10 @@ async fn empty_state_returns_clear_message_and_empty_json() {
 
     let all = blocked::show(&reader, &Asked::default()).await.unwrap();
     assert_eq!(all.text, "no blocked tasks\n");
-    assert_eq!(all.value, json!({ "blocked": [], "errors": [] }));
+    assert_eq!(
+        all.value,
+        json!({ "blocked": [], "waiting": [], "errors": [] })
+    );
 
     let by_repo = blocked::show(
         &reader,
@@ -209,7 +212,10 @@ async fn empty_state_returns_clear_message_and_empty_json() {
     .await
     .unwrap();
     assert_eq!(by_repo.text, "no blocked tasks for hgl-ai\n");
-    assert_eq!(by_repo.value, json!({ "blocked": [], "errors": [] }));
+    assert_eq!(
+        by_repo.value,
+        json!({ "blocked": [], "waiting": [], "errors": [] })
+    );
 }
 
 #[tokio::test]
@@ -290,7 +296,10 @@ async fn multiple_repos_deterministic_order_repo_filtering_and_revisions() {
     )
     .await
     .unwrap();
-    assert_eq!(none.value, json!({ "blocked": [], "errors": [] }));
+    assert_eq!(
+        none.value,
+        json!({ "blocked": [], "waiting": [], "errors": [] })
+    );
     let text = &none.text;
     assert!(text.contains("no blocked tasks for missing"), "{text}");
 }

@@ -43,6 +43,7 @@ impl Row {
             refused_builds: None,
             unbuilt: None,
             followed: false,
+            waits: Default::default(),
             questions: Vec::new(),
             landed_answers: BTreeMap::new(),
             held: false,

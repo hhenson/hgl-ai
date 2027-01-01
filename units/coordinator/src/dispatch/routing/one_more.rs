@@ -253,7 +253,7 @@ impl Row {
     }
 
     /// The head that this worker works at now, as far as it is known.
-    fn head_of(&self, worker: &Worker) -> Option<&str> {
+    pub(super) fn head_of(&self, worker: &Worker) -> Option<&str> {
         if crate::worker::review(&worker.role) {
             return self
                 .requests_of(worker)
@@ -285,6 +285,8 @@ impl Row {
         if worker.role != "impl" && order.is_none() {
             return Decides::Control(Some(to));
         }
+        // The same words again stand under the escalation that told them first.
+        self.one_more.stalls.retain(|s| s.id != told.0);
         self.one_more.stalls.push(Stall {
             id: told.0,
             trigger: told.1.seq,
@@ -500,6 +502,7 @@ impl Handling<'_> {
             failed: j.row.failed_lead().filter(|_| worker.role == "impl"),
             over: false,
             keeps: None,
+            wait: false,
         };
         let (decision, step) = if let Some((pr, head)) = change {
             let again = self.again(hub, &mut j.row, &s, (pr, head.as_str()), asked.clone());

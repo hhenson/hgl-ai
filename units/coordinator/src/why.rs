@@ -471,6 +471,12 @@ pub async fn why(hub: &dyn Hub, task: &Task, tuning: &Tuning) -> Result<(Done, V
             )?;
         }
     }
+    // For a person: the result has no field for it.
+    match crate::waits_for::of(hub, task).await? {
+        Some(Ok(waiting)) => writeln!(out, "{}", waiting.shown())?,
+        Some(Err(why)) => beside.push(format!("what the task waits for cannot be read: {why}")),
+        None => (),
+    }
     let decisions: Vec<Value> = decisions.values().map(|m| shown(task, m)).collect();
     // No task is taken from a seat in v3: doc.bridge.seat.v2 replaced the
     // document that held a release, and has none.

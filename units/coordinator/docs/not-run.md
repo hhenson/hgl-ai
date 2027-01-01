@@ -47,7 +47,7 @@ Nothing starts a bound worker again after these events, so each gives one
 | `evt.bridge.turn` failed, outcome not `quota` (#4135) | `turn-failed` | the turn is not run again (see "A turn that failed") |
 | `evt.bridge.turn` ended, outcome `prep-failed` (#4419) | `turn-failed` | the turn is not run again (see "A turn that failed") |
 | `evt.bridge.turn` ended, outcome `busy` (#5040) | `turn-failed` | no try is left, or there is nothing to repeat (see "A turn that failed") |
-| `evt.roles.blocked` of a worker | `worker-blocked` | always, but for a refused commit of the implementor (see "A commit that was refused") |
+| `evt.roles.blocked` of a worker | `worker-blocked` | always, but for a refused commit of the implementor (see "A commit that was refused"), for a wait (see [What a task waits for](waits.md)) and for words that were told before (below) |
 
 A Ready is in hand while it waits for review, signoff or landing. One that was
 sent back, or that the forge refused, is not. One whose push the forge has yet
@@ -84,6 +84,11 @@ assignment counts as a response even while delivery is held. Scheduler
 ticks check for due follow-ups even when the task has no new events.
 A failed turn whose request goes out again after a release pass uses
 `turn-failed-retrying`.
+
+A worker that says it is blocked in the same words, at the same head, gives no second escalation before the reminder of the first is due (#7240).
+That reminder still comes, also if the worker had a turn in between.
+`hgl-ai coordinator again` then answers the first escalation.
+Other words, another head or a passed reminder make it news again, and so does a block that is the owner's to decide.
 
 ### One more turn at the controller's word
 

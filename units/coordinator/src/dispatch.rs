@@ -62,6 +62,7 @@ mod seats;
 mod status;
 mod step;
 mod triage;
+mod waiting;
 use closing::Lands;
 pub(crate) use held::Questions;
 pub use reading::Kept;
@@ -367,6 +368,9 @@ struct Row {
     // Once they serve it, the next route takes it up (#3110).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     followed: bool,
+    // What the implementor waits for, and what was told of its blocks (#7240).
+    #[serde(default, skip_serializing_if = "crate::waits_for::Waits::is_empty")]
+    waits: Box<crate::waits_for::Waits>,
     // The open questions to the owner that the last decision on them names.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     questions: Vec<crate::question::Question>,
