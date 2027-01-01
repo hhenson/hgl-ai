@@ -991,7 +991,10 @@ async fn the_rescue_of_a_retry_from_before_a_closure_keeps_no_later_one_out() {
     let slot = ready::slot(&get(a.as_ref(), &old).await.unwrap().value);
     assert!(a.doc_get(&slot).await.unwrap().is_none());
     let (cancel, started) = (Cancel::default(), AtomicBool::new(false));
-    let run = owner.jobs.run_job(b.clone(), &new, &cancel, &started).await;
+    let run = owner
+        .jobs
+        .run_job(b.clone(), &new, &cancel, &started, &mut None)
+        .await;
     run.unwrap();
     assert_eq!(begun(&two), [new]);
     ends.open();

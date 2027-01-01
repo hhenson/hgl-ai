@@ -263,7 +263,11 @@ mod tests {
     fn a_tier_shortfall_uses_the_current_limit_until_the_label_is_raised() {
         let mut lane = serving();
         let gap = |actual| {
-            let error = crate::tier::Shortfall { minimum: 3, actual };
+            let error = crate::tier::Shortfall {
+                minimum: 3,
+                actual,
+                causes: vec!["tier-3 on task #7, until it is removed".into()],
+            };
             report(12, 1, error.into())
         };
         lane.told.insert("ask".into(), gap(Some(2)));
@@ -272,7 +276,8 @@ mod tests {
         let warnings = lane.stale_evidence(at(31), 30);
         assert_eq!(
             warnings["demo#12"],
-            "not_ready for at least 30s: PR tier 2 below minimum 3"
+            "not_ready for at least 30s: PR tier 2 below minimum 3: add tier-3 to the PR, \
+             or clear each cause: tier-3 on task #7, until it is removed"
         );
         assert!(lane.stale_evidence(at(32), 60).is_empty());
         assert!(lane.stale_evidence(at(60), 60).contains_key("demo#12"));

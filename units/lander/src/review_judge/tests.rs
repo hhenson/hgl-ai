@@ -1445,6 +1445,7 @@ mod flow_tests {
         let low = || crate::tier::Shortfall {
             minimum: 2,
             actual: Some(1),
+            causes: Vec::new(),
         };
         let ask = crate::queue::LandAsk {
             repo: "demo".into(),
@@ -1457,8 +1458,16 @@ mod flow_tests {
             under_way: false,
         };
         for (step, line, said) in [
-            ("join", 9, "cannot join: PR tier 1 below minimum 2"),
-            ("land", 2, "PR tier 1 below minimum 2"),
+            (
+                "join",
+                9,
+                "cannot join: PR tier 1 below minimum 2: add tier-2 to the PR. No change needs less",
+            ),
+            (
+                "land",
+                2,
+                "PR tier 1 below minimum 2: add tier-2 to the PR. No change needs less",
+            ),
         ] {
             let mut steps = json!({"join":{"needs":[]},"land":{"needs":[]}});
             steps[step]["needs"] = json!(["reviewed"]);

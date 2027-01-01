@@ -7,7 +7,7 @@ no limit in its code.
 - **Provides:** `evt.watcher.stall.v2` and `evt.watcher.stall.v4`.
 - **Consumes:** `evt.scheduler.tick.v1`, `doc.scheduler.heartbeat.v1`, `doc.rules.v2`,
   `doc.state.task.v1`, `doc.state.pr.v1`, `doc.state.seat.v2`, `doc.state.host.v1`,
-  `doc.state.unit.v1`, `doc.deploy.host.v1`.
+  `doc.state.host.v2`, `doc.state.unit.v1`, `doc.deploy.host.v1`.
 - **Commands:** `hgl-ai watcher serve`, `hgl-ai watcher check [--json]`,
   `hgl-ai watcher health`, `hgl-ai watcher override <skip|unskip> ...`.
 
@@ -27,6 +27,19 @@ The ledger keeps incidents and observation times where the evidence is incomplet
 Service health warns about the last check's unreadable inputs. The standalone
 `health` and `check` commands read current state. An incomplete `check` returns an
 error and includes `state_errors` alongside `stalls` in JSON.
+
+## Host documents
+
+State writes `doc.state.host.v1` or `.v2` under the same key, and the watcher takes both.
+Neither names its version. A document is refused only where both versions refuse it.
+
+`watcher check` fills its lists of largest and over-budget trees from a document that
+passes v2 and leaves no tree out, also where it passes v1. v1 drops idle task trees from
+`trees`, and State keeps every row in `tree_inventory` beside it: where the two differ in
+length, or the inventory is there and is no list, the host is not listed. Its other checks go on.
+
+A row whose key names another host, task, repository or kind is left out of the
+lists and named in `state_errors`, so the check is incomplete. The other checks go on.
 
 ## A stopped scheduler
 
@@ -162,7 +175,7 @@ both `seat` and `parts` and gate `ids` reopening), `restart_hold`, `reboot_pendi
 - Sending notes to seats or owner `Status` posts directly (watcher publishes
   `evt.watcher.stall` only; coordinator and notifier act on it).
 - `sweep` (`crates/gh/src/power/reoffer.rs`), nightly/gate-speed tick serving, host
-  directory walks (`largest`/`over_budget` read `doc.state.host.trees`), and Forge/Bus
+  directory walks (`largest`/`over_budget` read the `trees` of `doc.state.host.v2`), and Forge/Bus
   live tests that exercise v2's `Bus`, `Forge`, `Gh`, `LandLock`, or controller note
   delivery.
 

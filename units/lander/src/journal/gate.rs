@@ -1229,7 +1229,7 @@ impl Gate<'_> {
 pub(crate) fn unmet_tier(st: &mut Standing, e: &anyhow::Error) {
     for item in 1..=3 {
         let error = match e.downcast_ref::<crate::tier::Shortfall>() {
-            Some(gap) => anyhow::Error::new(*gap),
+            Some(gap) => anyhow::Error::new(gap.clone()),
             None => anyhow::anyhow!("{e}"),
         };
         st.proof::<()>(item, Err(error));

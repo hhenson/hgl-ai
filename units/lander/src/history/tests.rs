@@ -2421,7 +2421,9 @@ async fn a_group_shares_archived_pages_but_sees_the_live_tail_and_new_index() ->
         expected.push(m);
     }
     let group = || (1..=40).map(|pr| (pr, 101, Issues::new()));
-    let selected = history.select_changes("demo", group()).await?;
+    let selected = history
+        .select_changes(Selection::default(), "demo", group())
+        .await?;
     assert_eq!(history.page_reads, 3);
     for pr in 1..=40 {
         let t = Target {
@@ -2434,7 +2436,9 @@ async fn a_group_shares_archived_pages_but_sees_the_live_tail_and_new_index() ->
         assert_eq!(view.events, expected);
     }
     assert_eq!(history.page_reads, 3);
-    let selected = history.select_changes("demo", group()).await?;
+    let selected = history
+        .select_changes(Selection::default(), "demo", group())
+        .await?;
     assert_eq!(history.page_reads, 5);
     for i in 5..=7 {
         let m = event(&hub, "evt.forge.pr", 1).await;
@@ -2446,6 +2450,55 @@ async fn a_group_shares_archived_pages_but_sees_the_live_tail_and_new_index() ->
             .await?;
         assert_eq!(view.events, expected);
     }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_every_change_needs_is_read_once_also_after_a_new_index_and_a_reload() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let mut history = load(&hub).await;
+    let figures = Figures {
+        evidence_head_pages: 1,
+        evidence_page_cache: 1,
+        ..page(1)
+    };
+    let builder = hub.connect("builder");
+    let build = async || {
+        let about = About {
+            repo: Some("demo".into()),
+            ..Default::default()
+        };
+        let draft = Draft::new("evt.builder.built", json!({"repo":"demo"})).about(about);
+        let place = builder.publish(draft).await.unwrap().place;
+        let mut m = builder.read_at(&place).await.unwrap().unwrap();
+        // As a page of an earlier lander has it.
+        m.place = Place::new(hub::EVENTS, place.seq);
+        m
+    };
+    for _ in 0..3 {
+        history.take(&build().await, &figures).await?;
+    }
+    for pr in 1..=5 {
+        assert_eq!(seen(&mut history, pr).await.0, [1, 2, 3]);
+        assert_eq!(history.page_reads, 2);
+    }
+    history.take(&build().await, &figures).await?;
+    assert_eq!(seen(&mut history, 1).await.0, [1, 2, 3, 4]);
+    assert_eq!(history.page_reads, 3);
+
+    hub.remove(&Place::new(hub::EVENTS, 1));
+    let made = history.made();
+    let own = hub.connect("lander");
+    let mut view = history.view(target(1), Issues::new()).await?;
+    view.restore_visit_times(&own, made).await?;
+    history.refresh(&figures).await?;
+    // Nothing is asked of EVT again, also not for the place that it no longer has.
+    hub.cut("stream:EVT", 0);
+    let mut view = history.view(target(2), Issues::new()).await?;
+    view.restore_visit_times(&own, made).await?;
+    assert_eq!(history.page_reads, 0);
+    let timed = view.events.iter().map(|m| m.accepted_at().is_some());
+    assert_eq!(timed.collect::<Vec<_>>(), [false, true, true, true]);
     Ok(())
 }
 

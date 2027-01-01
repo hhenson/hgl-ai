@@ -15,7 +15,7 @@ const NAME: &str = "repositories";
 /// Those who read the core layer and the records.
 const EVERY: &str = "every seat";
 /// Repositories that are asked for at once.
-const AT_ONCE: usize = 4;
+pub(super) const AT_ONCE: usize = 4;
 /// Far more than the one line that names a branch.
 const MOST_OUTPUT: u64 = 4096;
 
@@ -276,11 +276,14 @@ impl Checker {
     async fn run(
         self,
         mut named: watch::Receiver<Option<Readers>>,
-        tuning: watch::Receiver<tuning::InForce>,
+        tuning: watch::Receiver<tuning::Effective>,
     ) {
         let mut last: Option<(Time, String, Readers)> = None;
         loop {
-            let figures = tuning.borrow().0;
+            let (figures, at_once) = {
+                let current = tuning.borrow();
+                (current.0, current.2.repositories_at_once)
+            };
             let layers = named.borrow_and_update().clone();
             match (settings(&self.file), layers) {
                 (Err(wrong), _) => {
@@ -299,7 +302,7 @@ impl Checker {
                         now < *at + every && *url == address && *of == readers
                     });
                     if !stands {
-                        let found = self.look(&address, &readers, figures).await;
+                        let found = self.look(&address, &readers, figures, at_once).await;
                         self.shown.set(found);
                         last = Some((now, address, readers));
                     }
@@ -316,7 +319,13 @@ impl Checker {
         }
     }
 
-    async fn look(&self, address: &str, readers: &Readers, tuning: Tuning) -> Finding {
+    async fn look(
+        &self,
+        address: &str,
+        readers: &Readers,
+        tuning: Tuning,
+        at_once: usize,
+    ) -> Finding {
         let wait_s = tuning.repositories_wait_s;
         let asks = readers.iter().map(|(repo, seats)| {
             let (forge, clock) = (self.forge.clone(), self.clock.clone());
@@ -334,7 +343,7 @@ impl Checker {
         // A list of its own first: the stream then borrows nothing of `readers`.
         let asks: Vec<_> = asks.collect();
         let unread: Vec<String> = futures::stream::iter(asks)
-            .buffered(AT_ONCE)
+            .buffered(at_once)
             .filter_map(std::future::ready)
             .collect()
             .await;
