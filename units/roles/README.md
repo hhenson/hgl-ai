@@ -506,11 +506,12 @@ work is pushed, the journal keeps the Ready, and the turn ends `clean` with the 
 | any other note, such as the new assignment of `hgl-ai coordinator again` | is dropped. The next prompt that is delivered says that it did not go out, and the model asks again |
 
 The coordinator sends the same order again only after a failed turn. After a clean one the
-controller uses `hgl-ai coordinator again`. That answers an open escalation, and gives one
-more turn for each role and head. If the rules still cannot be read in that turn and the
-head is the same, a second one is refused: the owner decides, and
-`hgl-ai coordinator override step REPO#N assign` gives the next turn. A turn whose request is not one order alone
-cannot keep its Ready: it is refused. So is that of a release pass.
+controller uses `hgl-ai coordinator again ESCALATION --reason TEXT`. That answers an open
+escalation, and gives one more turn for each role and head. If the rules still cannot be
+read in that turn and the head is the same, a second one is refused: the owner decides, and
+`hgl-ai coordinator override step REPO#N assign --reason TEXT` gives the next turn. A turn
+whose request is not one order alone cannot keep its Ready: it is refused. So is that of a
+release pass.
 
 Where the work is pushed and the round end then refuses the Ready, or cannot ask
 for its build, the turn is `failed` with the ending `crashed`, and
