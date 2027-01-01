@@ -89,6 +89,7 @@ impl Worker {
             }
             let mut r = d.value;
             end_as_gone(h, &mut r, &host);
+            self.obey_wish(h, &mut r).await?;
             match h.doc_update(&d.name, r, d.revision).await {
                 Ok(_) => break,
                 Err(HubError::Conflict { .. }) => {}

@@ -55,6 +55,7 @@ mod absent;
 mod accepted;
 mod admin;
 pub(crate) mod alive;
+mod authors;
 mod gate;
 mod reservations;
 pub use admin::Admin;
@@ -91,6 +92,7 @@ mod stalls;
 pub(crate) mod standby;
 pub(crate) use stalls::note_written;
 mod superseded;
+pub(crate) use superseded::by_author;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -194,6 +196,7 @@ impl Unit for Builder {
                 checks.extend(self.jobs.placement_check());
             }
             checks.extend(self.jobs.left_check());
+            checks.push(self.jobs.authors_check(ctx.hub.clock().now()));
             checks
         }
     }
@@ -313,6 +316,7 @@ pub struct Worker {
     salvages: Arc<tokio::sync::OnceCell<hgl_ai_kit::Held>>,
     active: Arc<Mutex<HashMap<String, Cancel>>>,
     slots: queue::Places,
+    authors: authors::Waiting,
     /// From taking the checkout through its verified release, even across
     /// cancellation of the async job and publication of its result.
     reserved: Arc<Mutex<BTreeMap<String, queue::Hold>>>,
@@ -406,6 +410,7 @@ impl Worker {
             missing_input: None,
             active: Default::default(),
             slots: queue::Places::new(slots),
+            authors: Default::default(),
             reserved: Default::default(),
             replies,
             packs: Default::default(),
@@ -885,7 +890,11 @@ impl Worker {
                 let d = get(h.as_ref(), id).await?;
                 change.before = Some(d.value.clone());
                 if way == "end" {
-                    let ended = self.end(h.as_ref(), id).await?;
+                    self.wish_end(h.as_ref(), id, field(&m.body, "reason")?)
+                        .await?;
+                    let ended = self.end(h.as_ref(), id).await;
+                    self.forget_wish(h.as_ref(), id).await?;
+                    let ended = ended?;
                     change.revision = Some(ended.revision.0);
                     change.after = Some(ended.value);
                 } else {

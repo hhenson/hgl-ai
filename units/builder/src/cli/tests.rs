@@ -1960,3 +1960,88 @@ async fn the_left_places_of_a_host_are_shown_and_asked_for_one_by_one() {
         (request.body.clone(), Some(id))
     );
 }
+
+/// hgl-ai#8303: the bulk form ends each queued build of an author, of a host or of a task.
+#[tokio::test(start_paused = true)]
+async fn the_waiting_builds_of_authors_are_ended_one_by_one() {
+    const IDS: [&str; 5] = [
+        "20261218-163500-00000a",
+        "20261218-163500-00000b",
+        "20261218-163500-00000c",
+        "20261218-163500-00000d",
+        "20261218-163500-00000e",
+    ];
+    let (hub, _) = hub();
+    hub.only("req.builder.override", &["operator"]);
+    let builder = Arc::new(hub.connect("builder.host-a"));
+    let op = hub.connect("operator");
+    let run = async |args: &[&str]| {
+        let args: Vec<_> = args.iter().map(|s| s.to_string()).collect();
+        client(&op, "override", &args, None).await
+    };
+    let row = |id: &str, issue: u64, host: &str, status: &str, role: &str| {
+        json!({"id":id,"repo":"demo","issue":issue,"host":host,"status":status,
+            "purpose":"iterate","asked":{"request":{"body":{"id":id,"issue":issue},
+            "env":{"id":"ask","sender":"bridge.host-a","role":role,
+                "about":{"repo":"demo","issue":issue}}}}})
+    };
+    for row in [
+        row(IDS[0], 12, "host-a", "queued", "implementor"),
+        row(IDS[1], 13, "host-a", "queued", "implementor"),
+        row(IDS[2], 14, "host-a", "running", "implementor"),
+        row(IDS[3], 15, "host-a", "queued", "debugger"),
+        row(IDS[4], 16, "host-b", "queued", "implementor"),
+    ] {
+        let name = format!("{PREFIX}{}", row["id"].as_str().unwrap());
+        builder.doc_create(&name, row).await.unwrap();
+    }
+    for bad in [
+        &["end", "--authors", "host-a"][..],
+        &["end", "--authors"],
+        &["end", "--authors", "demo#x", "--reason", "full"],
+        &[
+            "end",
+            "--authors",
+            "host-a",
+            "--reason",
+            "full",
+            "--id",
+            "o-1",
+        ],
+        &[
+            "end",
+            "--authors",
+            "host-a",
+            "--reason",
+            "full",
+            "--any-host",
+        ],
+    ] {
+        assert!(run(bad).await.is_err(), "{bad:?}");
+    }
+    let none = run(&["end", "--authors", "demo#99", "--reason", "full"]);
+    assert!(none.await.unwrap().text.contains("no queued build"));
+
+    let mut requests = builder.requests("builder").await.unwrap();
+    for (of, ids) in [("host-a", &IDS[..2]), ("demo#13", &IDS[1..2])] {
+        let serve = async {
+            for id in ids {
+                let ask = requests.next().await.unwrap().unwrap();
+                let m = ask.message.as_ref().unwrap();
+                assert_eq!(m.env.host.as_deref(), Some("host-a"));
+                assert_eq!(m.body["way"], "end");
+                assert_eq!(m.body["item"]["id"], **id);
+                assert_eq!(m.body["reason"], "full");
+                let reply = Reply::done().body(&m.env.id);
+                builder.answer(m, reply).await.unwrap();
+                ask.ack().await.unwrap();
+            }
+        };
+        let args = ["end", "--authors", of, "--reason", "full"];
+        let (done, ()) = tokio::join!(run(&args), serve);
+        let done = done.unwrap();
+        let ended = done.value.as_array().unwrap();
+        assert_eq!(ended.len(), ids.len());
+        assert!(ended.iter().all(|r| r["state"] == "ended"), "{ended:?}");
+    }
+}

@@ -271,6 +271,12 @@ impl Worker {
             {
                 bail!(reason);
             }
+            // Its author has the answer, and asks anew if need be.
+            ensure!(
+                m.env.sender != "coordinator" || old["note_owed"] != true,
+                "{}",
+                old["reason"].as_str().unwrap_or("ended for good")
+            );
             repeats(&mut r, m, old);
         } else if way == "fresh" {
             r["replaces"] = leader.value["id"].clone();

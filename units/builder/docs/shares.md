@@ -88,6 +88,26 @@ from before `asked_order` goes by the kit's record of its request. Where that is
 neither build ends the other. A build with `measurement` and the
 operator's `fresh` stay, as do a gate, a Ready and the builds of other roles.
 
+### No place for an author's build
+
+Ready and gate builds go first, so an author's own build can wait for hours.
+With `waits.author_wait` set, one that is queued for that long ends as `not-run` with the reason `no place on HOST after Ns: hand in, or go on without it`.
+What it waits for does not matter: a place, a TEST slot, its checkout or the end of a drain.
+The time counts from `started_at`, also over a restart.
+
+Such an end is an answer.
+The record has `note_owed`, the author gets `note.build.v2`, and `again` by the coordinator is refused with the reason.
+The author or the operator can ask anew.
+With the setting on, the operator's `override end` of an author's build is an answer too, with the operator's reason.
+`override end --authors HOST` ends each queued build of an author on that host, and `--authors REPO#N` that of one task.
+One that starts between the listing and its `end` is ended as well.
+
+Set it only once the bridge, roles and state read `note.build.v2` (`contracts/README.md`).
+Before that the author would get neither a build nor an answer, so the default is 0.
+
+`health` shows the age of the oldest in `author builds` and warns after `waits.author_late`.
+`build resources --json` has the time since when it waits in `oldest_author_at`.
+
 The debugger's `roles run-build` keeps its usual host slot with or without
 `--tests`. It needs no TEST slot. No iterate build can supply a gate.
 

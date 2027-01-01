@@ -107,6 +107,12 @@ impl Worker {
                 r["not_run_cause"] = "ended".into();
             }
         }
+        if stop.is_some() {
+            // Another build answers the author, or none is waited for.
+            d.value.as_object_mut().unwrap().remove("note_owed");
+        } else {
+            self.obey_wish(h, &mut d.value).await?;
+        }
         if d.value["status"] != "pass" {
             // Only of a build that passed, and a stop can come after the pass.
             d.value.as_object_mut().unwrap().remove("cxx_cache_unsaved");
@@ -308,6 +314,7 @@ async fn send_result(h: &dyn Hub, r: &Value, lane: &Arc<Lane>, id: &str) -> Resu
         "landing_seq",
         "superseded_by",
         "asked_order",
+        "note_owed",
         "starting_unit",
         "fingerprint",
         "replaced",
@@ -352,6 +359,17 @@ async fn send_result(h: &dyn Hub, r: &Value, lane: &Arc<Lane>, id: &str) -> Resu
         draft = draft.about(about.clone());
     }
     h.publish(draft).await?;
+    if r["note_owed"] == true
+        && let Some(seat) = &seat
+    {
+        // v2 is the word that no result comes. v1 has one.
+        let note = Draft::new("note.build", body)
+            .v(2)
+            .id(format!("build-{id}"))
+            .about(about);
+        h.send_note_to(seat, note).await?;
+        return Ok(());
+    }
     if judged(r)
         && let Some(seat) = seat
         && (r["test"].is_null() || (r["status"] == "fail" && matches!(seat, Seat::Worker { .. })))

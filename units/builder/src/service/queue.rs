@@ -858,6 +858,11 @@ impl Places {
         });
     }
 
+    /// Wake whoever shows the line or waits in it.
+    pub(super) fn look_again(&self) {
+        self.0.send_modify(|_| {});
+    }
+
     /// Hold the checkout independently of the slot until synchronous work has returned.
     /// Recovery by ID alone also excludes a concurrent release of that build.
     pub(super) fn writer(&self, id: &str, tree: Option<Tree>) -> Option<Hold> {
@@ -1271,6 +1276,21 @@ impl Worker {
     ) -> Result<Option<(Option<Hold>, Hold)>> {
         self.claim_as(h, d, cancel, self.slots.number()).await
     }
+    /// End the build of an author that has waited for a place too long. `false`: it has not,
+    /// as the setting changed meanwhile.
+    async fn end_without_place(&self, h: &dyn Hub, row: &mut Row<'_>) -> Result<bool> {
+        let Some(waited) = self.waited_out(h, &row.doc.value) else {
+            return Ok(false);
+        };
+        self.settle(h, row).await?;
+        let r = &mut row.doc.value;
+        waits_no_more(r);
+        let reason = authors::no_place(&self.lane.cfg.host, waited);
+        authors::answer(h, r, &reason);
+        self.conclude(h, row.doc.clone(), Some(&reason)).await?;
+        Ok(true)
+    }
+
     /// Take the checkout and a place for the queued build `d`, with its number `asked`.
     pub(super) async fn claim_as(
         &self,
@@ -1301,6 +1321,9 @@ impl Worker {
         }
         let turn = turn(&d.value);
         let mut peer_turn = None;
+        let _author = self.author_waits(&d.value);
+        // The record changes below, and neither who asked nor when does.
+        let asked_for = d.value.clone();
         let mut row = Row::of(d);
         // Before the first look at `starts_none`: see `Worker::claimed`.
         let _claiming = handover::Claiming::new(self);
@@ -1319,16 +1342,21 @@ impl Worker {
                         let resumed = async {
                             loop {
                                 tokio::select! {
-                                    _=stop.notified()=>return Ok(()),
-                                    ()=self.slots.closed()=>return Ok(()),
+                                    _=stop.notified()=>return Ok(false),
+                                    ()=self.slots.closed()=>return Ok(false),
+                                    ()=self.waits_out(h,&asked_for)=>return Ok(true),
                                     row=updates.next()=>{
-                                        if row.context("control stream ended")??.value["state"]!="draining"{return Ok(());}
+                                        if row.context("control stream ended")??.value["state"]!="draining"{return Ok(false);}
                                     }
                                 }
                             }
                         };
                         let asker = self.slots.ask(asked, turn, Ask::Resume);
-                        self.wait_for(h, &mut row, &asker, "", resumed).await?;
+                        let out = self.wait_for(h, &mut row, &asker, "", resumed).await?;
+                        drop(asker);
+                        if out && self.end_without_place(h, &mut row).await? {
+                            return Ok(None);
+                        }
                         continue;
                     }
                     Some("handover" | "retired") => return Ok(None),
@@ -1356,11 +1384,19 @@ impl Worker {
                 &mut row,
                 asked,
                 cancel,
-                self.none_starts(),
+                async {
+                    tokio::select! {
+                        () = self.none_starts() => {}
+                        () = self.waits_out(h, &asked_for) => {}
+                    }
+                },
                 peer_turn.take(),
             );
             let Some((tree, slot)) = taken.await? else {
-                return Ok(None);
+                if self.starts_none() || self.end_without_place(h, &mut row).await? {
+                    return Ok(None);
+                }
+                continue;
             };
             deadline::start(h);
             if self.starts_none() {

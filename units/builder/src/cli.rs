@@ -7,7 +7,7 @@ use crate::{
     recipe::unit_ok,
     render::{self, SpeedRow},
     service::{
-        Builder, CLAIMS, PREFIX, Worker, check_identity, claim_doc, follow_waits,
+        Builder, CLAIMS, PREFIX, Worker, by_author, check_identity, claim_doc, follow_waits,
         left::{self, LEFT},
         records,
         resources::IN_FORCE,
@@ -567,6 +567,8 @@ async fn control(h: &dyn Hub, host: &str, cmd: &str) -> Result<Done> {
 const WAYS: &str = "\
 end BUILD [--host HOST]                end it as not run; HOST: a builder that acts for
                                        one that is no longer in the host file
+    or end --authors HOST|REPO#N       the same for each queued build that an author asked
+                                       for, of that host or that task, one by one
 fresh BUILD                            build it again and replace its result
 without BUILD STEP                     build a landed artifact again without one step
 recipe UNIT [--repo REPO] [--host HOST]  take the unit's recipe from main now
@@ -1350,6 +1352,94 @@ async fn remove_left(h: &dyn Hub, host: &str, rest: &[String]) -> Result<Done> {
     }
     Ok(Done::new(rows.into(), lines))
 }
+/// `override end --authors OF`: an `end` for each queued build of an author, of the host or the
+/// task OF, one after the other, and what came of each.
+async fn end_authors(h: &dyn Hub, of: &str, rest: &[String]) -> Result<Done> {
+    not_in_turn(h, "override end --authors")?;
+    ensure!(
+        !rest
+            .iter()
+            .any(|arg| matches!(arg.as_str(), "--id" | "--host" | "--any-host")),
+        "each build is a request of its own: with --id or a destination name the BUILD"
+    );
+    let task = match of.split_once('#') {
+        Some((repo, issue)) => {
+            check_repo(repo)?;
+            Some((repo, issue.parse::<u64>().context("name a task as REPO#N")?))
+        }
+        None => {
+            ensure!(hgl_ai_kit::hub::is_host(of), "name a HOST or a task REPO#N");
+            None
+        }
+    };
+    let args = |id: &str| {
+        let head = ["end".to_owned(), id.to_owned()];
+        head.into_iter()
+            .chain(rest.iter().cloned())
+            .collect::<Vec<_>>()
+    };
+    // Before anything is asked: the options are the same for each.
+    override_body(&args("BUILD"))?;
+    let mut ids: Vec<String> = records(h)
+        .await?
+        .iter()
+        .filter(|r| r["status"] == "queued" && by_author(r))
+        .filter(|r| match task {
+            Some((repo, issue)) => r["repo"] == repo && crate::lane::task_issue(r) == Some(issue),
+            None => r["host"] == of,
+        })
+        .filter_map(|r| r["id"].as_str().map(str::to_owned))
+        .collect();
+    ids.sort();
+    let (mut rows, mut lines, mut failed, mut silent) = (Vec::new(), String::new(), 0, false);
+    for id in ids {
+        let (state, why) = if silent {
+            ("not asked", None)
+        } else {
+            let asked = async {
+                let (body, _) = override_body(&args(&id))?;
+                let host = override_host(h, &body).await?;
+                let request = override_id(host.as_deref());
+                let mut draft = Draft::new("req.builder.override", body).v(3).id(&request);
+                if let Some(host) = &host {
+                    draft = draft.host(host);
+                }
+                ask(h, draft).await
+            };
+            match asked.await {
+                Ok(Ok(reply)) if reply.state == State::Refused => ("refused", reply.reason),
+                Ok(Ok(_)) => ("ended", None),
+                Ok(Err(request)) => {
+                    silent = true;
+                    (
+                        "not known",
+                        Some(unanswered("override", "end", &request, "")),
+                    )
+                }
+                Err(error) => {
+                    silent = true;
+                    ("not known", Some(error.to_string()))
+                }
+            }
+        };
+        failed += usize::from(state != "ended");
+        lines.push_str(&format!("{state}  {id}"));
+        if let Some(why) = &why {
+            lines.push_str(&format!("  {why}"));
+        }
+        lines.push('\n');
+        rows.push(json!({"build":id,"state":state,"why":why}));
+    }
+    if rows.is_empty() {
+        lines = format!("no queued build of an author for {of}\n");
+    }
+    if failed > 0 {
+        let error = anyhow::anyhow!("{failed} of {} builds were not ended", rows.len());
+        let failure = hgl_ai_kit::command::WithValue::new(error, rows.into());
+        return Err(failure.text(lines).into());
+    }
+    Ok(Done::new(rows.into(), lines))
+}
 pub(crate) async fn client(
     h: &dyn Hub,
     cmd: &str,
@@ -1365,6 +1455,16 @@ pub(crate) async fn client(
             bail!("override tree-remove --left HOST --reason TEXT")
         };
         return remove_left(h, host, rest).await;
+    }
+    if cmd == "override"
+        && let [way, flag, rest @ ..] = args
+        && way == "end"
+        && flag == "--authors"
+    {
+        let [of, rest @ ..] = rest else {
+            bail!("override end --authors HOST|REPO#N --reason TEXT")
+        };
+        return end_authors(h, of, rest).await;
     }
     let mut asked = Asked::default();
     let (cmd, request) = if cmd == "recipe" {

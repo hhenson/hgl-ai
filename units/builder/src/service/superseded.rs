@@ -4,7 +4,7 @@
 use super::*;
 
 /// Whether an implementor asked for the `iterate` build `r`.
-fn by_author(r: &Value) -> bool {
+pub(crate) fn by_author(r: &Value) -> bool {
     let env = &r["asked"]["request"]["env"];
     r["purpose"] == "iterate"
         && env["role"] == "implementor"

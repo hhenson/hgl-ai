@@ -102,6 +102,15 @@ pub struct Waits {
     /// How long such a claim may wait for its build before the log and `health` warn of it.
     #[serde(with = "text")]
     pub claim_late: Duration,
+    /// How long an author's own build may wait for a place before it ends with that answer.
+    /// 0: for good, and the coordinator asks again for one that the operator ended.
+    /// setting: 0s | file | move: service policy, by host #7614
+    #[serde(with = "text")]
+    pub author_wait: Duration,
+    /// How long the oldest of them may wait before `health` warns.
+    /// setting: 1800s | file | move: service policy, by host #7614
+    #[serde(with = "text")]
+    pub author_late: Duration,
     /// Between two looks for the places of finished tasks that nothing removes any more,
     /// beside the look after each change.
     #[serde(with = "text")]
@@ -160,6 +169,8 @@ impl Default for Waits {
             claim_look: Duration::from_secs(120),
             // A release waits for the builds of its packages first.
             claim_late: Duration::from_secs(3600),
+            author_wait: Duration::ZERO,
+            author_late: Duration::from_secs(1800),
             left_look: Duration::from_secs(600),
             left_measure: Duration::from_secs(6 * 3600),
             artifact_copy: Duration::from_secs(60),
@@ -238,6 +249,8 @@ impl Waits {
                 "look_retry" => &mut waits.look_retry,
                 "claim_look" => &mut waits.claim_look,
                 "claim_late" => &mut waits.claim_late,
+                "author_wait" => &mut waits.author_wait,
+                "author_late" => &mut waits.author_late,
                 "left_look" => &mut waits.left_look,
                 "left_measure" => &mut waits.left_measure,
                 "artifact_copy" => &mut waits.artifact_copy,
@@ -348,6 +361,8 @@ impl Waits {
         within("transfer_idle", self.transfer_idle, 1, 86400)?;
         within("claim_look", self.claim_look, 1, 3600)?;
         within("claim_late", self.claim_late, 60, 7 * 86400)?;
+        within("author_wait", self.author_wait, 0, 7 * 86400)?;
+        within("author_late", self.author_late, 60, 7 * 86400)?;
         within("left_look", self.left_look, 60, 86400)?;
         within("left_measure", self.left_measure, 60, 30 * 86400)?;
         within("artifact_copy", self.artifact_copy, 0, 600)?;
