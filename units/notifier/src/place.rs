@@ -4,12 +4,13 @@
 use hgl_ai_kit::{Message, clock::parse_stamp};
 use serde_json::Value;
 
-use crate::{item::shown, notify::Priority};
+use crate::{item::shown, notify::Priority, release::LEAST_CHARS};
 
 pub const KIND: &str = "evt.coordinator.place";
 
-/// The line, and how much it presses: a role that waits does no work. The reason is last,
-/// so that a cut takes it first.
+/// The line, and how much it presses: a role that waits does no work. The contract bounds the
+/// places and the time, and they are never cut. The reason has what they leave of `max`, or
+/// [`LEAST_CHARS`] where that is more.
 pub fn message(msg: &Message, max: usize) -> (String, Priority) {
     let b = &msg.body;
     let (seat, reason) = (text(&b["seat"]), text(&b["reason"]));
@@ -31,7 +32,10 @@ pub fn message(msg: &Message, max: usize) -> (String, Priority) {
             (format!("{seat} serves again at {at}"), Priority::Normal)
         }
     };
-    (shown(&format!("{line}: {reason}"), max), priority)
+    let line = shown(&format!("{line}:"), usize::MAX);
+    let left = max.saturating_sub(line.chars().count() + 1);
+    let reason = shown(reason, left.max(LEAST_CHARS));
+    (format!("{line} {reason}"), priority)
 }
 
 /// A move can change the host alone, so it is named too.
@@ -41,14 +45,11 @@ fn place(v: &Value) -> String {
 }
 
 fn first(v: &Value) -> String {
-    let when = match v["until"].as_str() {
-        // The pattern of the contract also takes a stamp that is no time.
-        Some(until) => parse_stamp(until).map_or_else(
-            || format!("at {until}"),
-            |at| at.format("at %Y-%m-%d %H:%M UTC").to_string(),
-        ),
-        None => "at an unknown time".into(),
-    };
+    // The pattern of the contract also takes a stamp that is no time.
+    let when = v["until"].as_str().and_then(parse_stamp).map_or_else(
+        || "at an unknown time".into(),
+        |at| at.format("at %Y-%m-%d %H:%M:%S UTC").to_string(),
+    );
     format!("{} ({}) {when}", text(&v["account"]), text(&v["model"]))
 }
 

@@ -1,8 +1,9 @@
-//! The service: each release, each move or wait of a standing role, and each event that a row
-//! of the rules makes urgent, becomes one `doc.notifier.item.<id>`, written before the event
-//! is acknowledged, which the [`Sender`] delivers. The [`Waker`] then counts it where a row of `wakes` names it. One
-//! that waits for the deputy is counted first, and its item has the end of the wait as the
-//! time of its first attempt: that it goes out rests on nothing that comes later.
+//! The service: each release, each move, wait and end of a wait of a standing role, and each
+//! event that a row of the rules makes urgent, becomes one `doc.notifier.item.<id>`, written
+//! before the event is acknowledged, which the [`Sender`] delivers. The [`Waker`] then
+//! counts it where a row of `wakes` names it. One that waits for the deputy is
+//! counted first, and its item has the end of the wait as the time of its first attempt:
+//! that it goes out rests on nothing that comes later.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -803,7 +804,7 @@ impl Unit for Notify {
                     rows.into_iter().map(|r| r.event).partition(|k| reads(k));
                 let mut detail = format!(
                     "sent at once, unless a row of wakes lets it wait: each release, each \
-                     move or wait of a standing role, and by the rules: {}",
+                     move, wait and end of a wait of a standing role, and by the rules: {}",
                     list(read)
                 );
                 if !not.is_empty() {
@@ -889,8 +890,8 @@ impl Unit for Notify {
                 return handled;
             }
         }
-        // Told whatever the rows are: every release (hgl-ai#4341), and every move or wait of a
-        // standing role (hgl-ai#7268).
+        // Told whatever the rows are: every release (hgl-ai#4341), and every move, wait and
+        // end of a wait of a standing role (hgl-ai#7268).
         let always = matches!(kind, RELEASE | PLACE);
         let (doc, settings, _) = self.live.read_rules(hub).await;
         let (rules, rows) = match urgent_rows(doc) {

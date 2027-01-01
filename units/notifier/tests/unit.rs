@@ -238,6 +238,42 @@ impl Fleet {
     }
 }
 
+/// The `ok` example `name` of a contract, by its path: `<unit>/<contract>`.
+fn example(contract: &str, name: &str) -> Value {
+    serde_json::from_str(&CONTRACTS[&format!("{contract}.examples/ok/{name}.json")]).unwrap()
+}
+
+impl Fleet {
+    /// Store `event` as it is, under its kind.
+    fn inject(&self, event: &Value) -> hgl_ai_kit::Place {
+        let bytes = serde_json::to_vec(event).unwrap();
+        self.bus
+            .inject(event["env"]["kind"].as_str().unwrap(), bytes)
+    }
+
+    /// `event`, whose item is sent, tells nothing when it comes again, also after a restart.
+    async fn told_once(&mut self, mut up: Up, event: &Value) {
+        let id = event["env"]["id"].as_str().unwrap();
+        for restart in [false, true] {
+            if restart {
+                up.stop().await;
+                up = self.start().await;
+            }
+            let again = self.inject(event);
+            let status = up
+                .running
+                .wait(|s| s.handled.iter().any(|(at, ..)| at.seq == again.seq))
+                .await;
+            let last = status.handled.last().unwrap();
+            assert_eq!((last.1.as_str(), &last.2), (id, &Handled::Done));
+            self.check("delivery").await;
+            assert!(self.attempts.try_recv().is_err(), "told once");
+        }
+        let items = self.notifier().doc_keys("doc.notifier.item.").await;
+        assert_eq!(items.unwrap(), [format!("doc.notifier.item.{id}")]);
+    }
+}
+
 fn ask(priority: &str, title: &str) -> Value {
     json!({ "type": "ask", "title": title, "priority": priority, "question": "Which?" })
 }
@@ -457,15 +493,7 @@ async fn a_fault_in_main_without_its_row_sends_nothing() {
 
 /// The `ok` example `name` of a release run or a sync that stopped.
 fn stop(name: &str) -> Value {
-    let path = format!("release/evt.release.stopped.v1.examples/ok/{name}.json");
-    serde_json::from_str(&CONTRACTS[&path]).unwrap()
-}
-
-impl Fleet {
-    fn stopped(&self, event: &Value) -> hgl_ai_kit::Place {
-        let bytes = serde_json::to_vec(event).unwrap();
-        self.bus.inject("evt.release.stopped", bytes)
-    }
+    example("release/evt.release.stopped.v1", name)
 }
 
 /// hgl-ai#4747: one urgent item for a stop, also where its event is sent again, and one for
@@ -475,7 +503,7 @@ async fn each_stop_of_a_release_is_told_once() {
     let mut fleet = Fleet::new(&[]).await;
     let mut up = fleet.start().await;
     let mut event = stop("run-stopped");
-    fleet.stopped(&event);
+    fleet.inject(&event);
     let sent = fleet.attempts.recv().await.unwrap();
     assert_eq!(
         sent.title,
@@ -484,7 +512,7 @@ async fn each_stop_of_a_release_is_told_once() {
     assert_eq!(sent.priority, Priority::Urgent);
     let first = "01JFX456400000000000000001";
     fleet.settled(first, "sent", "").await;
-    let again = fleet.stopped(&event);
+    let again = fleet.inject(&event);
     let status = up
         .running
         .wait(|s| s.handled.iter().any(|(at, ..)| at.seq == again.seq))
@@ -494,7 +522,7 @@ async fn each_stop_of_a_release_is_told_once() {
     fleet.check("delivery").await;
     assert!(fleet.attempts.try_recv().is_err(), "told once");
     event["env"]["id"] = json!("stop-2");
-    fleet.stopped(&event);
+    fleet.inject(&event);
     assert_eq!(fleet.attempts.recv().await.unwrap(), sent);
     fleet.settled("stop-2", "sent", "").await;
     let items = fleet.notifier().doc_keys("doc.notifier.item.").await;
@@ -517,7 +545,7 @@ async fn a_stop_without_its_row_sends_nothing() {
     let mut up = fleet.start().await;
     for name in ["run-stopped", "sync-no-main"] {
         let event = stop(name);
-        fleet.stopped(&event);
+        fleet.inject(&event);
         let id = event["env"]["id"].as_str().unwrap();
         assert_eq!(handled(&mut up, id).await, Handled::Done);
         assert_eq!(fleet.item(id).await, None);
@@ -529,7 +557,7 @@ async fn a_stop_without_its_row_sends_nothing() {
 async fn a_stop_without_a_command_says_what_to_put_right() {
     let mut fleet = Fleet::new(&[]).await;
     let _up = fleet.start().await;
-    fleet.stopped(&stop("run-without-a-version-or-a-command"));
+    fleet.inject(&stop("run-without-a-version-or-a-command"));
     assert_eq!(
         fleet.attempts.recv().await.unwrap().title,
         "hgraph_spec: release stopped: The repository has no label release-blocker."
@@ -541,7 +569,7 @@ async fn a_long_reason_of_a_stop_is_cut_and_its_command_is_whole() {
     let mut fleet = Fleet::new(&[]).await;
     let _up = fleet.start().await;
     let mut event = stop("sync-other-tree-after-no-main");
-    fleet.stopped(&event);
+    fleet.inject(&event);
     let title = fleet.attempts.recv().await.unwrap().title;
     assert_eq!(title.chars().count(), 200, "{title}");
     let start = "hgraph: sync stopped: GitHub's main of hgraph is at ";
@@ -552,7 +580,7 @@ async fn a_long_reason_of_a_stop_is_cut_and_its_command_is_whole() {
     let path = ["", "home", "someone", "key"].join("/");
     event["env"]["id"] = json!("stop-2");
     event["body"]["reason"] = json!(format!("It cannot\nread {path} with token:"));
-    fleet.stopped(&event);
+    fleet.inject(&event);
     assert_eq!(
         fleet.attempts.recv().await.unwrap().title,
         "hgraph: sync stopped: It cannot read [redacted] with token:; hgl-ai release sync hgraph"
@@ -578,22 +606,14 @@ async fn a_stop_in_a_short_title_has_its_whole_command_or_none() {
         settings.tuning.title_chars = chars.try_into().unwrap();
         fleet.live = Arc::new(Live::fixed(settings));
         let _up = fleet.start().await;
-        fleet.stopped(&stop("sync-no-main"));
+        fleet.inject(&stop("sync-no-main"));
         assert_eq!(fleet.attempts.recv().await.unwrap().title, title);
     }
 }
 
 /// The `ok` example `name` of a release that is out.
 fn release(name: &str) -> Value {
-    let path = format!("release/evt.release.published.v1.examples/ok/{name}.json");
-    serde_json::from_str(&CONTRACTS[&path]).unwrap()
-}
-
-impl Fleet {
-    fn published(&self, event: &Value) -> hgl_ai_kit::Place {
-        let bytes = serde_json::to_vec(event).unwrap();
-        self.bus.inject("evt.release.published", bytes)
-    }
+    example("release/evt.release.published.v1", name)
 }
 
 /// hgl-ai#4341: no row of the rules names a release here.
@@ -601,7 +621,7 @@ impl Fleet {
 async fn a_release_without_a_question_is_told_at_once() {
     let mut fleet = Fleet::new(&[]).await;
     let _up = fleet.start().await;
-    fleet.published(&release("without-a-question"));
+    fleet.inject(&release("without-a-question"));
     let sent = fleet.attempts.recv().await.unwrap();
     assert_eq!(
         sent,
@@ -627,7 +647,7 @@ async fn a_release_names_what_was_let_pass() {
     let mut fleet = Fleet::new(&[]).await;
     let _up = fleet.start().await;
     // After the owner's yes, with a check set aside, and no links.
-    fleet.published(&release("at-the-owners-yes"));
+    fleet.inject(&release("at-the-owners-yes"));
     let sent = fleet.attempts.recv().await.unwrap();
     assert_eq!(
         sent.title,
@@ -635,7 +655,7 @@ async fn a_release_names_what_was_let_pass() {
     );
     assert_eq!(sent.link, "https://console.example/");
     // By an override, which states no repository and no version.
-    fleet.published(&release("v2-confirmed-by-override"));
+    fleet.inject(&release("v2-confirmed-by-override"));
     let sent = fleet.attempts.recv().await.unwrap();
     assert_eq!(
         sent.title,
@@ -652,7 +672,7 @@ async fn a_release_shows_headlines_up_to_the_limit_and_counts_the_rest() {
     fleet.live = Arc::new(Live::fixed(settings));
     let _up = fleet.start().await;
     let mut event = release("published");
-    fleet.published(&event);
+    fleet.inject(&event);
     let sent = fleet.attempts.recv().await.unwrap();
     assert_eq!(
         sent.title,
@@ -666,7 +686,7 @@ async fn a_release_shows_headlines_up_to_the_limit_and_counts_the_rest() {
     });
     event["body"]["manifest"]["entries"] = json!(entries);
     event["env"]["id"] = json!("release-2");
-    fleet.published(&event);
+    fleet.inject(&event);
     let sent = fleet.attempts.recv().await.unwrap();
     assert_eq!(
         sent.title,
@@ -717,7 +737,7 @@ async fn running_notifier_applies_and_removes_delivery_overrides() {
         value["notifier"] = section;
         rules.doc_update(RULES, value, doc.revision).await.unwrap();
         release["env"]["id"] = json!(id);
-        fleet.published(&release);
+        fleet.inject(&release);
         assert_eq!(handled(&mut up, id).await, Handled::Done);
         let sent = fleet.attempts.recv().await.unwrap();
         assert!(sent.title.ends_with(expected), "{}", sent.title);
@@ -750,7 +770,7 @@ async fn a_release_with_very_much_to_tell_fits_a_channel() {
     body["manifest"] = json!({ "from_fork_commit": commit, "to_fork_commit": commit,
         "entries": vec![entry; 30] });
     body["links"] = json!(links);
-    fleet.published(&event);
+    fleet.inject(&event);
     let sent = fleet.attempts.recv().await.unwrap();
     let bytes = format!("{}\n{}\n", sent.title, sent.link).len();
     assert!(bytes <= 4096, "{bytes}");
@@ -777,7 +797,7 @@ async fn a_release_counts_what_it_does_not_list() {
     event["body"]["missing"] = json!(steps);
     let url = format!("https://github.example/{}", "a".repeat(1000));
     event["body"]["links"][0]["url"] = json!(url);
-    fleet.published(&event);
+    fleet.inject(&event);
     let sent = fleet.attempts.recv().await.unwrap();
     assert_eq!(
         sent.title,
@@ -795,10 +815,10 @@ async fn a_release_counts_what_it_does_not_list() {
 #[tokio::test]
 async fn a_release_is_tried_again_and_told_once() {
     let mut fleet = Fleet::new(&[Some("down")]).await;
-    let mut up = fleet.start().await;
+    let up = fleet.start().await;
     let event = release("without-a-question");
     let id = "01JFX450100000000000000001";
-    fleet.published(&event);
+    fleet.inject(&event);
     let first = fleet.attempts.recv().await.unwrap();
     fleet.settled(id, "unsent", "down").await;
     let (level, detail) = fleet.check("delivery").await;
@@ -812,36 +832,12 @@ async fn a_release_is_tried_again_and_told_once() {
     fleet.after(30);
     assert_eq!(fleet.attempts.recv().await.unwrap(), first);
     fleet.settled(id, "sent", "").await;
-    for restart in [false, true] {
-        if restart {
-            up.stop().await;
-            up = fleet.start().await;
-        }
-        let again = fleet.published(&event);
-        let status = up
-            .running
-            .wait(|s| s.handled.iter().any(|(at, ..)| at.seq == again.seq))
-            .await;
-        let last = status.handled.last().unwrap();
-        assert_eq!((last.1.as_str(), &last.2), (id, &Handled::Done));
-        fleet.check("delivery").await;
-        assert!(fleet.attempts.try_recv().is_err(), "told once");
-    }
-    let items = fleet.notifier().doc_keys("doc.notifier.item.").await;
-    assert_eq!(items.unwrap(), [format!("doc.notifier.item.{id}")]);
+    fleet.told_once(up, &event).await;
 }
 
 /// The `ok` example `name` of a standing role's place.
 fn place(name: &str) -> Value {
-    let path = format!("coordinator/evt.coordinator.place.v1.examples/ok/{name}.json");
-    serde_json::from_str(&CONTRACTS[&path]).unwrap()
-}
-
-impl Fleet {
-    fn placed(&self, event: &Value) -> hgl_ai_kit::Place {
-        let bytes = serde_json::to_vec(event).unwrap();
-        self.bus.inject("evt.coordinator.place", bytes)
-    }
+    example("coordinator/evt.coordinator.place.v1", name)
 }
 
 /// hgl-ai#7268: no row of the rules names it here, and the event names no task.
@@ -849,6 +845,13 @@ impl Fleet {
 async fn a_standing_role_that_moves_waits_or_serves_again_is_told() {
     let mut fleet = Fleet::new(&[]).await;
     let _up = fleet.start().await;
+    let mut full = place("all-full");
+    full["body"]["first"]["until"] = json!("20261231T160059Z");
+    // The contract's pattern takes it, and it is no time.
+    let mut no_time = place("all-full");
+    no_time["env"]["id"] = json!("place-waits-architect-3");
+    no_time["body"]["wait"] = json!(3);
+    no_time["body"]["first"]["until"] = json!("20261399T160000Z");
     let mut unknown = place("all-full");
     unknown["env"]["id"] = json!("place-waits-architect-2");
     unknown["body"]["wait"] = json!(2);
@@ -862,8 +865,8 @@ async fn a_standing_role_that_moves_waits_or_serves_again_is_told() {
             Priority::Normal,
         ),
         (
-            place("all-full"),
-            "architect waits. Room first: claude-b (model-a) at 2026-12-31 16:00 UTC. It is at \
+            full,
+            "architect waits. Room first: claude-b (model-a) at 2026-12-31 16:00:59 UTC. It is at \
              codex-b (model-b, host-b): claude-a is at its stop, claude-b and codex-b are spent",
             Priority::High,
         ),
@@ -874,12 +877,18 @@ async fn a_standing_role_that_moves_waits_or_serves_again_is_told() {
             Priority::High,
         ),
         (
+            no_time,
+            "architect waits. Room first: claude-b (model-a) at an unknown time. It is at \
+             codex-b (model-b, host-b): claude-a is at its stop, claude-b and codex-b are spent",
+            Priority::High,
+        ),
+        (
             place("room-again"),
             "architect serves again at codex-b (model-b, host-b): codex-b: a new reading has room",
             Priority::Normal,
         ),
     ] {
-        fleet.placed(&event);
+        fleet.inject(&event);
         let sent = fleet.attempts.recv().await.unwrap();
         assert_eq!(sent.title, title);
         assert_eq!(sent.priority, priority);
@@ -895,7 +904,7 @@ async fn a_long_reason_of_a_move_is_cut_and_its_places_are_whole() {
     let _up = fleet.start().await;
     let mut event = place("controller-moved");
     event["body"]["reason"] = json!("why ".repeat(50).trim());
-    fleet.placed(&event);
+    fleet.inject(&event);
     let title = fleet.attempts.recv().await.unwrap().title;
     let places =
         "controller moved from claude-b (model-a, host-a) to codex-b (model-b, host-b): why";
@@ -903,31 +912,61 @@ async fn a_long_reason_of_a_move_is_cut_and_its_places_are_whole() {
     assert!(title.chars().count() == 200 && title.ends_with('…'));
 }
 
+/// The longest names that the contract takes: neither a place nor the time is cut.
+#[tokio::test]
+async fn long_names_leave_the_places_and_the_time_whole() {
+    let mut fleet = Fleet::new(&[]).await;
+    let _up = fleet.start().await;
+    let seat = "s".repeat(32);
+    let names = |c: &str| (c.repeat(32), c.repeat(128), c.repeat(32));
+    let [(a, m, h), (b, n, i)] = ["a", "b"].map(names);
+    let reason = "why ".repeat(50).trim().to_owned();
+    let cut = format!("{}…", &reason[..99]);
+
+    let mut moved = place("controller-moved");
+    moved["body"]["seat"] = json!(seat);
+    moved["body"]["from"] = json!({ "account": a, "model": m, "host": h });
+    moved["body"]["to"] = json!({ "account": b, "model": n, "host": i });
+    moved["body"]["reason"] = json!(reason);
+    fleet.inject(&moved);
+    assert_eq!(
+        fleet.attempts.recv().await.unwrap().title,
+        format!("{seat} moved from {a} ({m}, {h}) to {b} ({n}, {i}): {cut}")
+    );
+
+    let mut waits = place("all-full");
+    waits["body"]["seat"] = json!(seat);
+    waits["body"]["at_place"] = json!({ "account": a, "model": m, "host": h });
+    waits["body"]["first"] = json!({ "account": b, "model": n, "until": "20261231T160000Z" });
+    waits["body"]["reason"] = json!(reason);
+    for (id, when) in [
+        ("place-waits-s-1", "2026-12-31 16:00:00 UTC"),
+        ("place-waits-s-2", "an unknown time"),
+    ] {
+        waits["env"]["id"] = json!(id);
+        fleet.inject(&waits);
+        assert_eq!(
+            fleet.attempts.recv().await.unwrap().title,
+            format!(
+                "{seat} waits. Room first: {b} ({n}) at {when}. It is at {a} ({m}, {h}): {cut}"
+            )
+        );
+        let first = waits["body"]["first"].as_object_mut().unwrap();
+        first.remove("until");
+    }
+}
+
 /// The same event again, also after a restart, is one line.
 #[tokio::test]
 async fn a_move_given_again_is_told_once() {
     let mut fleet = Fleet::new(&[]).await;
-    let mut up = fleet.start().await;
+    let up = fleet.start().await;
     let event = place("controller-moved");
     let id = "place-moved-controller-2";
-    fleet.placed(&event);
+    fleet.inject(&event);
     fleet.attempts.recv().await.unwrap();
     fleet.settled(id, "sent", "").await;
-    for restart in [false, true] {
-        if restart {
-            up.stop().await;
-            up = fleet.start().await;
-        }
-        let again = fleet.placed(&event);
-        let status = up
-            .running
-            .wait(|s| s.handled.iter().any(|(at, ..)| at.seq == again.seq))
-            .await;
-        let last = status.handled.last().unwrap();
-        assert_eq!((last.1.as_str(), &last.2), (id, &Handled::Done));
-        fleet.check("delivery").await;
-        assert!(fleet.attempts.try_recv().is_err(), "told once");
-    }
+    fleet.told_once(up, &event).await;
 }
 
 /// v2's `an_undelivered_p1_is_kept_and_retried` and `disk_notifications_are_kept_until_

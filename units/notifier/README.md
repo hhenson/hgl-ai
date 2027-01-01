@@ -1,7 +1,7 @@
 # Notifier
 
-Part of hgl-ai#2400: what is urgent, each release that is out, and each move or wait of a
-standing role goes to the owner **at once**, by push or email, and is tried again until a channel
+Part of hgl-ai#2400: what is urgent, each release that is out, and each move, wait and end
+of a wait of a standing role goes to the owner **at once**, by push or email, and is tried again until a channel
 takes it. Only a row of `wakes` at the stage `instead` lets one wait, for some minutes ("An event that waits"). Urgent stalls are
 pushed at once and re-pushed on later `watch` ticks while they stay active ("Stalls"). The rest
 arrives in the scheduled digest on `evt.scheduler.tick` ("The digest"). It also keeps the owner's
@@ -23,10 +23,9 @@ report ("The report") and times the gates ("Gate speed").
 
 ## What is sent
 
-Each release is sent ("A release", below), and each move or wait of a standing role ("A standing
-role"). For every other event a row of `urgent` in the
-rules decides, and nothing in this unit. An event that matches no
-row sends nothing. The rows are read again for each event. The first rules document has
+Each release is sent ("A release", below), and each move, wait and end of a wait of a
+standing role ("A standing role"). For every other event a row of `urgent` in the rules decides,
+and nothing in this unit. An event that matches no row sends nothing. The rows are read again for each event. The first rules document has
 these rows for v3, among v2's ([rules](../rules/README.md), "Urgent events"):
 
 ```json
@@ -129,7 +128,8 @@ the reason last. Its link is the console.
 | `waits` | The place that has room first and when, or that the time is unknown; then where it is | high |
 | `room` | Where it serves again | normal |
 
-A place is its account, model and host. The line is cut at `title_chars`, so a long reason goes first.
+A place is its account, model and host. The places and the time are never cut. The reason has what
+they leave of `title_chars`, and at least 100 characters, so a line can be longer than that setting.
 
 ### The digest
 

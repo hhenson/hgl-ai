@@ -377,7 +377,7 @@ async fn a_release_wakes_the_deputy_by_its_row() {
     let rows = json!([{ "event": "evt.release.published", "stage": "beside", "per_day": 1 }]);
     let mut fleet = Fleet::waking(rows, 0).await;
     let _up = fleet.start().await;
-    fleet.published(&release("without-a-question"));
+    fleet.inject(&release("without-a-question"));
     let sent = fleet.attempts.recv().await.unwrap();
     let notes = fleet.noted(1).await;
     let event = &notes[0].body["event"];
@@ -396,7 +396,7 @@ async fn a_release_is_told_whatever_the_rules_are() {
     let mut fleet = Fleet::waking(json!([]), 0).await;
     fleet.rule("urgent", json!(["evt.x.y"])).await;
     let mut up = fleet.start().await;
-    fleet.published(&release("without-a-question"));
+    fleet.inject(&release("without-a-question"));
     fleet.attempts.recv().await.unwrap();
     let id = "01JFX450100000000000000001";
     assert_eq!(handled(&mut up, id).await, Handled::Done);
@@ -408,7 +408,7 @@ async fn a_move_is_told_whatever_the_rules_are() {
     let mut fleet = Fleet::waking(json!([]), 0).await;
     fleet.rule("urgent", json!(["evt.x.y"])).await;
     let mut up = fleet.start().await;
-    fleet.placed(&place("controller-moved"));
+    fleet.inject(&place("controller-moved"));
     fleet.attempts.recv().await.unwrap();
     let id = "place-moved-controller-2";
     assert_eq!(handled(&mut up, id).await, Handled::Done);
