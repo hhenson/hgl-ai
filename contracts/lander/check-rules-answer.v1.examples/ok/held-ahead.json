@@ -1,0 +1,22 @@
+{
+  "id": "check-held-ahead",
+  "state": "done",
+  "value": {
+    "scope": [
+      "demo"
+    ],
+    "repositories": [
+      {
+        "repo": "demo",
+        "existing": [
+          "group_proof compile requires train membership"
+        ],
+        "introduced": [
+          "compile_ahead requires train membership"
+        ],
+        "resolved": [],
+        "unavailable": []
+      }
+    ]
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "id": "check-train-membership",
+  "state": "done",
+  "value": {
+    "scope": [
+      "demo"
+    ],
+    "repositories": [
+      {
+        "repo": "demo",
+        "existing": [],
+        "introduced": [
+          "Inherited group_proof compile requires train membership"
+        ],
+        "resolved": [],
+        "unavailable": []
+      }
+    ]
+  }
+}
