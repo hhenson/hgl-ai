@@ -1576,6 +1576,19 @@ pub trait Hub: Send + Sync {
     /// (`state_keys`).
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>>;
 
+    /// One part of [`Self::doc_keys`], for a prefix with more names than a listing may
+    /// hold: in order, those at or after `from`, as many as the hub's budget has room for.
+    /// Ask again from [`KeyPart::next`] until there is none.
+    ///
+    /// Each part is a listing of its own. A name that is there throughout is in exactly one
+    /// part, and one written or deleted between two parts may be in none. This default has
+    /// the limit of [`Self::doc_keys`], so a hub around another passes this call on.
+    async fn doc_keys_from(&self, prefix: &str, from: Option<&str>) -> Result<KeyPart> {
+        let mut names = self.doc_keys(prefix).await?;
+        names.retain(|name| from.is_none_or(|from| name.as_str() >= from));
+        Ok(KeyPart { names, next: None })
+    }
+
     /// The current documents, including revisions, in name order as in [`Self::doc_keys`].
     /// Without batch reads, get at most `reads` documents concurrently (at least one).
     /// Fail if a listed key disappears before it can be read.
@@ -1665,6 +1678,15 @@ fn check_reader(identity: &str, durable: &str, stream: &str) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// A part of the names under a prefix ([`Hub::doc_keys_from`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KeyPart {
+    /// In order. It can be empty where more follow.
+    pub names: Vec<String>,
+    /// Where the next part begins. None: this is the last.
+    pub next: Option<String>,
 }
 
 /// A stream as the hub has it now, and what was asked for as that stream names it

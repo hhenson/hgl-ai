@@ -224,8 +224,10 @@ pub(crate) fn arguments(
     std::iter::from_fn(move || {
         let a = it.next()?;
         // Removing a global flag here could move the next word into the message slot.
-        // A thread can also be named --json. Keep these words for the override parser.
-        if std::mem::take(&mut needs_message) || value_of == Some("--thread") {
+        // A reason, a thread or a request id can also be --json. Keep these words for the
+        // override parser.
+        let is_value = matches!(value_of, Some("--reason" | "--thread" | "--id"));
+        if std::mem::take(&mut needs_message) || is_value {
             value_of = None;
             return Some(Ok(Arg::Word(a)));
         }
@@ -244,8 +246,8 @@ pub(crate) fn arguments(
                 .ok_or_else(|| Usage(format!("{flag} needs a file"))),
             _ => {
                 if message_way {
-                    // Only an option word can introduce a value. A reason or request
-                    // id can itself be spelled --thread.
+                    // Only an option word can introduce a value. The value of a unit's own
+                    // option can itself be spelled --thread.
                     if value_of.take().is_none() {
                         value_of = Some(a.as_str());
                     }

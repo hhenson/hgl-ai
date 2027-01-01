@@ -434,6 +434,14 @@ impl Reply {
         body
     }
 
+    /// What an override set aside, as its answer says, also when it is given again. None:
+    /// it does not say, as nothing was or as an older kit answered. Only then is the
+    /// override's record to be read for it.
+    pub fn set_aside(&self) -> Option<Vec<String>> {
+        let said = self.value.as_ref()?.get("set_aside")?;
+        serde_json::from_value(said.clone()).ok()
+    }
+
     /// Read a reply's body back, and the request id it names.
     pub fn of(body: &Value) -> Option<(String, Self)> {
         let id = body.get("id")?.as_str()?.to_owned();
