@@ -217,6 +217,13 @@ large for one message (hgl-ai#3080). The thread then has a fixed sentence as its
 `body` and the mark `wire_cut`, and nothing of the text, also not from before the
 edit. The next whole body removes both.
 
+A comment made on a pull request has its number as `pr` in the thread
+(hgl-ai#7217), from `about.pr` of its event. One without `pr` is not proved to be
+on the issue: an older fold did not keep it. A full read fills it in. An edit
+without `about.pr` follows the comment's other events, in either order. A deletion
+without it does so once an earlier event placed the comment in a task by its pull
+request. A deletion that comes before its comment leaves no mark.
+
 The task's `headline` is from its newest Ready that states one (hgl-ai#3881).
 
 The queue follows `doc.rules.v2.queue_priority` within each priority class.
@@ -299,6 +306,9 @@ still say that State sets this start aside. Correct both, then remove this note.
 
 An `evt.watcher.stall.v6` that breaks one of its contract's reader checks is
 refused. v2 and v4 have none and stay readable for replay.
+
+An `evt.coordinator.decision.v2` that is a `park` with `for` is refused where it
+names a seat in `to`, or has a `worker`, `binding`, `tier` or `override`.
 
 ## Start
 

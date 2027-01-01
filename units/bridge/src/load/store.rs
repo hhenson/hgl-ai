@@ -1,6 +1,7 @@
 //! How full the hub's store is, as the hub states it on its monitor port
 //! (hgl-ai#4021). Install's `doctor` reads the same figures and has the same
 //! levels. The port needs no key.
+use crate::tuning;
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -31,6 +32,15 @@ impl Set {
         let set = set.and_then(Self::valid);
         set.map(Some)
             .with_context(|| format!("[{TABLE}] of {}", file.display()))
+    }
+
+    pub fn with_thresholds(&self, limits: tuning::Limits) -> Result<Self> {
+        Self {
+            monitor: self.monitor,
+            warn_percent: limits.store_warn_percent.unwrap_or(self.warn_percent),
+            fail_percent: limits.store_fail_percent.unwrap_or(self.fail_percent),
+        }
+        .valid()
     }
 
     /// By the rule that install has for the two.
@@ -160,6 +170,30 @@ mod tests {
         ] {
             assert_eq!(set.level(used, LIMIT), level, "{used}");
         }
+    }
+
+    #[test]
+    fn store_overrides_keep_the_local_monitor_and_require_an_ordered_pair() {
+        let local =
+            read("[hub_store]\nmonitor='127.0.0.1:8323'\nwarn_percent=60\nfail_percent=85\n")
+                .unwrap()
+                .unwrap();
+        let mut limits = tuning::Limits {
+            store_warn_percent: Some(70),
+            ..Default::default()
+        };
+        let effective = local.with_thresholds(limits).unwrap();
+        assert_eq!(effective.monitor, local.monitor);
+        assert_eq!(effective.level(65, 100), "ok");
+        limits.store_fail_percent = Some(69);
+        assert!(local.with_thresholds(limits).is_err());
+        assert_eq!(
+            local
+                .with_thresholds(Default::default())
+                .unwrap()
+                .level(65, 100),
+            "warn"
+        );
     }
 
     #[test]

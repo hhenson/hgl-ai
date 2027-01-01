@@ -65,6 +65,7 @@ impl Thread {
                     return;
                 };
                 piece["id"] = json!(id);
+                extend(&mut piece, pick(&e.about, &["pr"]));
                 if e.field("review").is_u64() {
                     piece["review"] = b["review"].clone();
                 }
@@ -104,7 +105,8 @@ impl Thread {
             if let Some(id) = v["review"].as_u64() {
                 if let Some(review) = reviews.get_mut(&id) {
                     let mut finding = v.clone();
-                    remove(&mut finding, &["review"]);
+                    // The review names the pull request.
+                    remove(&mut finding, &["review", "pr"]);
                     push(review, "findings", finding);
                 }
             } else if v["author"].is_string() {
@@ -194,7 +196,7 @@ fn update(v: &mut Value, piece: Value) {
     }
     if v.get("revision").is_some() && piece.get("revision").is_none() {
         // A delayed opening fills gaps without replacing edited fields.
-        for key in ["author", "at", "review", "thread", "path", "line"] {
+        for key in ["author", "at", "pr", "review", "thread", "path", "line"] {
             if v.get(key).is_none() {
                 extend(v, pick(&piece, &[key]));
             }
