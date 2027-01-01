@@ -120,13 +120,16 @@ pub(crate) struct Red {
     pub builds: usize,
     /// The gate of now is a probe, or is of the same members again. So its first builds are
     /// extra too.
-    /// An earlier lander saved `charged`, also for the first gate of what a refusal left. That
-    /// is not read, so a train that it holds back goes on.
+    /// An earlier lander saved this as `charged`: see [Red::saved].
     #[serde(default, rename = "repeat")]
     pub charged: bool,
     /// The requests of the last gate and of those that wait beside it.
     #[serde(default)]
     pub members: BTreeSet<String>,
+    /// The kept compiles from before the gate of now. They are no work of its own, also where
+    /// its members still use them.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub older: BTreeSet<String>,
 }
 
 /// The builds that one gate can have cost.

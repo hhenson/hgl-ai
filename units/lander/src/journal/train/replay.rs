@@ -946,9 +946,39 @@ fn the_first_gate_of_what_a_search_left_is_no_extra_work() -> Result<()> {
         compiled: true,
         waiting_slot: false,
     }];
-    let mut own = kept.clone();
-    own.replace_gate(Some(rest.clone()));
-    assert_eq!(more(&own), (1, 43));
+    // A new compile of a lower member is work of this gate, also while the tip has none.
+    let mut tall = kept.clone();
+    let mut two = rest.clone();
+    two.members.push(gate.members[1].clone());
+    tall.train_gate = Some(two.clone());
+    tall.train_red.as_mut().context("no count")?.members =
+        two.members.iter().map(|m| m.request.clone()).collect();
+    for mut own in [kept.clone(), tall] {
+        let again = own.train_gate.clone();
+        own.replace_gate(again.clone());
+        assert_eq!(more(&own), (1, 43));
+        // That one is charged for good, and what it did not send itself changes nothing.
+        own.replace_gate(again);
+        assert_eq!(more(&own), (1, 43));
+    }
+    // One from before the gate is not, though its members still use it.
+    let mut shared = kept.clone();
+    shared.train_red.as_mut().context("no count")?.older = shared.ahead.ids();
+    let mut saved = json!({"train_red":shared.train_red});
+    shared.train_red = Red::saved(&saved, &shared.train_jobs, &Default::default())?;
+    // An earlier lander did not say which those are, and charged this gate.
+    let mut earlier = shared.clone();
+    let row = saved["train_red"].as_object_mut().context("no count")?;
+    row.retain(|key, _| key != "repeat" && key != "older");
+    row.insert("charged".into(), json!(true));
+    earlier.train_red = Red::saved(&saved, &earlier.train_jobs, &earlier.ahead)?;
+    for kept in [&mut shared, &mut earlier] {
+        kept.replace_gate(Some(rest.clone()));
+        assert_eq!(more(kept), (1, 0));
+    }
+    shared.ahead.rows[0].jobs[0].id = "compile-1".into();
+    shared.replace_gate(Some(rest.clone()));
+    assert_eq!(more(&shared), (1, 43));
     rest.members[0].staged.merge = "6".repeat(40);
     kept.train_gate = Some(rest.clone());
     rest.restart();
@@ -989,6 +1019,47 @@ fn a_rest_that_an_earlier_lander_held_back_goes_on() -> Result<()> {
     kept.train_red.as_mut().context("no count")?.charged = true;
     let kept = Journal::restore("demo", &kept.value()?)?;
     assert_eq!(kept.spent(), (3, true));
+    Ok(())
+}
+
+/// A repeat that an earlier lander had under way is still one, and its builds stay in the count.
+#[test]
+fn a_repeat_that_an_earlier_lander_sent_stays_charged() -> Result<()> {
+    let mut old = dispatch(false)?;
+    let gate = old.train_gate.clone().context("no gate")?;
+    let request = gate.request()?;
+    let (tip, main) = (&gate.tip().merge, &gate.members[0].staged.main);
+    let (platform, after) = ("linux-x86_64", gate.after());
+    let of = (request.as_str(), tip.as_str());
+    let digest = crate::plan::request_digest(of, main, "alpha", platform, "", after, None);
+    let tag = crate::plan::request_tag(&request, after, None);
+    let id = format!("gate-{tag}-{}", &digest[..24]);
+    let job = TrainJob {
+        unit: Some("alpha".into()),
+        build: format!("20261218-010000-{}", &digest[..6]),
+        platform: platform.into(),
+        until: Time::UNIX_EPOCH,
+    };
+    old.train_jobs.insert(id, job);
+    let members: Vec<_> = gate.members.iter().map(|m| &m.request).collect();
+    let mut raw = old.value()?;
+    raw["train_red"] = json!({
+        "main": gate.members[0].staged.main, "builds": 3, "charged": true, "members": members
+    });
+    // `queue-renew` reads it from the rows that it could mend.
+    let mut renewed = old.clone();
+    let mut damaged = raw.clone();
+    damaged["train_jobs"] = json!({});
+    (renewed.train_gate, renewed.train_jobs) = repair_ownership(&damaged)?;
+    renewed.train_red = Red::saved(&damaged, &renewed.train_jobs, &renewed.ahead)?;
+    for mut kept in [Journal::restore("demo", &raw)?, renewed] {
+        assert_eq!(kept.spent(), (3, true));
+        kept.replace_gate(Some(gate.clone()));
+        assert_eq!(kept.spent(), (4, true));
+    }
+    // Without the mark it was the first gate.
+    raw["train_red"]["charged"] = json!(false);
+    assert_eq!(Journal::restore("demo", &raw)?.spent(), (3, false));
     Ok(())
 }
 

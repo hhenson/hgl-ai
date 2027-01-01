@@ -116,6 +116,21 @@ impl Red {
     }
 }
 
+impl Red {
+    /// The saved count. An earlier lander also charged the first gate of what a refusal left,
+    /// and held it back before it sent anything. So its mark stays only beside sent requests.
+    /// It did not say which kept compiles are older than the gate, so they all count as such.
+    fn saved(value: &Value, jobs: &TrainJobs, book: &crate::ahead::Book) -> Result<Option<Self>> {
+        let mut red: Option<Self> = part(value, "train_red")?;
+        let saved = &value["train_red"];
+        if let Some(red) = red.as_mut().filter(|_| saved.get("repeat").is_none()) {
+            red.charged = saved["charged"] == true && !jobs.is_empty();
+            red.older = book.ids();
+        }
+        Ok(red)
+    }
+}
+
 impl<'a> Cost<'a> {
     pub(crate) fn of(jobs: &'a TrainJobs, answers: &crate::plan::Asked, charged: bool) -> Self {
         let mut taken = BTreeMap::new();
@@ -940,7 +955,10 @@ impl Kept {
         let begun = self.begun();
         if let Some(red) = &mut self.train_red {
             match &gate {
-                Some(next) => red.go_on(next, &self.queue, begun),
+                Some(next) => {
+                    red.go_on(next, &self.queue, begun);
+                    red.older = self.ahead.ids();
+                }
                 None => red.charged |= begun,
             }
         }
@@ -969,12 +987,14 @@ impl Kept {
         self.train_gate = Some(gate);
     }
 
-    /// Whether the gate of now was asked for, also as the kept compile of its own tip. The
-    /// book can still have the rows of an earlier gate, and a lower row can be as old as that.
+    /// Whether the gate of now was asked for, also as a kept compile of one of its members.
+    /// The book can still have compiles from before this gate, which are no work of its own.
     fn begun(&self) -> bool {
+        let older = self.train_red.as_ref().map(|red| &red.older);
         let compiled = self.train_gate.as_ref().is_some_and(|gate| {
-            let tip = self.ahead.rows.get(gate.members.len() - 1);
-            tip.is_some_and(|row| !row.jobs.is_empty() && row.member.staged == *gate.tip())
+            let own = self.ahead.prefix(&gate.members).flat_map(|row| &row.jobs);
+            own.into_iter()
+                .any(|job| older.is_none_or(|older| !older.contains(&job.id)))
         });
         !self.train_jobs.is_empty() || compiled
     }
@@ -1001,6 +1021,7 @@ impl Kept {
                 .map(|m| m.request.clone())
                 .chain(self.queue.asks().iter().map(|a| a.request.clone()))
                 .collect(),
+            older: BTreeSet::new(),
         })
     }
 
@@ -1360,6 +1381,8 @@ impl Journal {
         if let Some(r) = &refusal {
             in_part("refusal", queue.refusable(&r.ask))?;
         }
+        let ahead = part(value, "compile_ahead")?.unwrap_or_default();
+        let train_red = Red::saved(value, &train_jobs, &ahead)?;
         let drops = match part(value, "drops")? {
             Some(drops) => drops,
             // Saved when only the last one was kept.
@@ -1382,7 +1405,7 @@ impl Journal {
         };
         in_part("untold", named)?;
         Ok(Kept {
-            ahead: part(value, "compile_ahead")?.unwrap_or_default(),
+            ahead,
             queue,
             attempt,
             unstage: part(value, "unstage")?.unwrap_or_default(),
@@ -1399,7 +1422,7 @@ impl Journal {
             train_gate,
             train_jobs,
             train_answers,
-            train_red: part(value, "train_red")?,
+            train_red,
             train_held: part(value, "train_held").unwrap_or_default(),
             train_refusals: part(value, "train_refusals")?.unwrap_or_default(),
             train_wait: part(value, "train_wait")?,
