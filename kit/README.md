@@ -597,6 +597,11 @@ Only a settled consumer floor permits
 trimming before `past`. Only the coordinator's evidence part keys lose their
 `PURGE` markers, through the observed sequence (hgl-ai#7489).
 
+For the owner's bucket alone, `reclaim_owner` takes away the last `PURGE` marker of a
+`pending.<request>` or `doing.<thread>.<proposal>` key once it is as old as the caller
+says. Keep a cursor for each of the two `OwnerMarkers`. A live value, a marker with a
+later value, a `DEL` tombstone and any other key stay (hgl-ai#7918).
+
 The one-call harness holds the unit to what its `unit.toml` consumes: it reads the events
 and documents named there, a note, and its own unit's names, and a read beyond that is
 refused and found, whatever the unit does with the refusal. It writes the `ok` examples
