@@ -1,5 +1,5 @@
 //! The program: the service with `serve`, else one command of `command.rs`.
-use crate::{BesideReads, Projector, Shown, redact::single_line};
+use crate::{BesideReads, HostVersion, Projector, Shown, redact::single_line};
 use anyhow::{Context, Result};
 use hgl_ai_kit::{
     Check, UtcClock,
@@ -23,6 +23,10 @@ struct Settings {
     /// The same.
     beside_reads_per_second: Option<Value>,
     rebuild_attempts: Option<Value>,
+    /// The same.
+    ///
+    /// setting: 1 | no | move: version of doc.state.host until its readers take v2 #7995
+    host_version: Option<Value>,
 }
 impl Settings {
     fn load(ctx: &Ctx) -> Result<Self> {
@@ -41,6 +45,9 @@ impl Settings {
     fn beside(&self) -> Result<BesideReads> {
         let name = "beside_reads_per_second";
         number(&self.beside_reads_per_second, name, BesideReads::new)
+    }
+    fn hosts(&self) -> Result<HostVersion> {
+        number(&self.host_version, "host_version", HostVersion::new)
     }
 }
 
@@ -75,6 +82,7 @@ impl Command for Program {
                         .shown()
                         .and_then(|_| settings.beside())
                         .and_then(|_| settings.attempts())
+                        .and_then(|_| settings.hosts())
                     {
                         Ok(_) => Check::ok("settings", "[state.hub] loaded"),
                         Err(error) => Check::fail(
@@ -125,9 +133,11 @@ impl Command for Program {
                     let cfg = &settings.hub;
                     let (shown, beside) = (settings.shown()?, settings.beside()?);
                     let attempts = settings.attempts()?;
+                    let hosts = settings.hosts()?;
                     let clock = Arc::new(UtcClock);
                     let hub = NatsHub::connect(&cfg.url, &cfg.credential_path()?, clock).await?;
-                    let projector = Projector::configured_with_attempts(shown, beside, attempts);
+                    let projector = Projector::configured_with_attempts(shown, beside, attempts)
+                        .with_hosts(hosts);
                     let running = crate::start_with(Arc::new(hub), projector).await?;
                     running.join().await?;
                     return Ok(Done::new(Value::Null, ""));
@@ -345,6 +355,12 @@ mod tests {
             Settings::beside,
             (40, BesideReads::new(40).unwrap()),
             &["0", "-3", "10001", "1.5", "\"many\"", "[]"],
+        );
+        only_the_service_reads(
+            "host_version",
+            Settings::hosts,
+            (2, HostVersion::V2),
+            &["0", "-1", "3", "1.5", "\"v2\"", "[]"],
         );
     }
 

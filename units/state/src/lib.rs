@@ -6,6 +6,7 @@ pub mod command;
 mod days;
 mod delivery;
 mod fleet;
+mod hosts;
 mod late;
 mod pipeline;
 mod policy;
@@ -27,6 +28,7 @@ use hgl_ai_kit::{
     Changed, Check, Ctx, Delivery, Doc, Handled, Hub, HubError, Message, Override, Place, Service,
     Unit, WayOutcome, clock::utc_stamp, hub::EVENTS,
 };
+pub use hosts::HostVersion;
 use policy::Policy;
 pub use reading::BesideReads;
 use reading::Reading;
@@ -774,6 +776,9 @@ struct Picture {
     usual: usual::Usual,
     #[serde(skip)]
     usual_limits: Option<(Shown, usize)>,
+    // Whether the hub has each host in the version of the setting.
+    #[serde(skip)]
+    hosts_compared: bool,
     #[serde(skip)]
     days: days::Days,
 }
@@ -1216,12 +1221,15 @@ impl Picture {
         if !e.admitted.is_empty() && self.fleet.current(e) {
             self.reserve_notes(e);
         }
-        for (key, doc) in changes {
+        for (key, mut doc) in changes {
             let kind = key.split('.').nth(2).context("invalid projection key")?;
-            let version = if matches!(kind, "seat" | "thread") {
-                2
-            } else {
-                1
+            let version = match kind {
+                "seat" | "thread" => 2,
+                "host" => {
+                    doc = reading.hosts.document(doc);
+                    reading.hosts.number()
+                }
+                _ => 1,
             };
             ensure!(
                 schema::accepts(&format!("doc.state.{kind}.v{version}"), &doc),
@@ -1267,6 +1275,21 @@ impl Picture {
         self.usual_limits = Some((policy.shown, policy.usual_bytes));
         let mut added = Vec::new();
         for (key, doc) in self.usual.all(policy.shown, policy.usual_bytes) {
+            self.dirty.insert(key.clone());
+            if self.docs.insert(key.clone(), Arc::new(doc)).is_none() {
+                added.push(key);
+            }
+        }
+        added
+    }
+    // The same for the hosts, which the hub can have in another `host_version`.
+    // `stored` does not tell: it is as old as the saved picture. So a host that
+    // sends no more heartbeats is written again too.
+    fn compare_hosts(&mut self, version: HostVersion) -> Vec<String> {
+        self.hosts_compared = true;
+        let mut added = Vec::new();
+        for (key, host) in self.fleet.hosts() {
+            let doc = version.document(host.clone());
             self.dirty.insert(key.clone());
             if self.docs.insert(key.clone(), Arc::new(doc)).is_none() {
                 added.push(key);
@@ -2043,6 +2066,17 @@ impl Projector {
         }))
     }
 
+    /// State the hosts as `version` of `doc.state.host` has them, in place of v1.
+    pub fn stating_hosts(version: HostVersion) -> Self {
+        Self::default().with_hosts(version)
+    }
+
+    fn with_hosts(mut self, version: HostVersion) -> Self {
+        let inner = Arc::get_mut(&mut self.0).expect("a new projector is not shared");
+        inner.reading.hosts = version;
+        self
+    }
+
     // One snapshot for the operation, including its replay, publication and save.
     // Call with the picture lock held so an older read cannot replace a newer one.
     async fn limits(&self, hub: &dyn Hub, refresh: bool) -> Reading {
@@ -2090,12 +2124,15 @@ impl Projector {
     ) -> Result<()> {
         picture.days.refresh(reading.policy, hub.clock().now());
         picture.publish_summaries(reading.policy)?;
-        let added =
+        let mut added =
             if picture.usual_limits != Some((reading.policy.shown, reading.policy.usual_bytes)) {
                 picture.compare_usual(reading.policy)
             } else {
                 Vec::new()
             };
+        if !picture.hosts_compared {
+            added.extend(picture.compare_hosts(reading.hosts));
+        }
         publish(hub, picture, reading, delivering, cause).await?;
         for key in added {
             picture.docs.remove(&key);

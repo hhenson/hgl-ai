@@ -1,6 +1,6 @@
 // Scripted hub, no processes. Drive the same handler as the service.
 use hgl_ai_kit::{Ctx, Handled, Message, Place, Unit, hub::memory::MemoryHub};
-use hgl_ai_state::{Projector, command, program::Program};
+use hgl_ai_state::{HostVersion, Projector, command, program::Program};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, ffi::OsString, sync::Arc};
 
@@ -639,6 +639,81 @@ async fn a_host_heartbeat_replaces_the_inventory_and_task_trees() {
     assert_eq!(host["tree_inventory"], json!([]));
     assert_eq!(host["trees"], json!([]));
     assert!(get(&c, "task.demo.7").await.get("trees").is_none());
+}
+
+fn host_examples() -> Vec<(&'static str, Value)> {
+    let dir = "state/doc.state.host.v2.examples/ok/";
+    let all = inputs::CONTRACTS.iter();
+    all.filter_map(|(name, text)| {
+        let name = name.strip_prefix(dir)?;
+        Some((name, serde_json::from_str::<Value>(text).unwrap()))
+    })
+    .filter(|(_, doc)| doc["trees"].is_array())
+    .collect()
+}
+
+#[tokio::test]
+async fn host_v2_has_every_tree_of_the_last_heartbeat() {
+    let (_, c) = context();
+    let p = Projector::stating_hosts(HostVersion::V2);
+    let mut other = example("evt.bridge.host.v1", "host");
+    other["body"]["host"] = json!("host-b");
+    other["body"]["trees"] = json!([{"kind":"main", "key":"host-b=demo", "repo":"demo",
+        "size_bytes":42, "build_bytes":null}]);
+    let kept = other["body"]["trees"].clone();
+    apply(&p, &c, other, 1).await;
+    // Each example is what the heartbeat with its trees gives. The first has an
+    // idle task tree, and trees of a task's own kinds.
+    let examples = host_examples();
+    assert!(examples.len() > 1);
+    let mut seq = 1;
+    for (name, want) in examples {
+        let mut host = example("evt.bridge.host.v1", "host");
+        host["body"]["trees"] = want["trees"].clone();
+        for tree in host["body"]["trees"].as_array_mut().unwrap() {
+            tree["path"] = json!("work/private");
+        }
+        seq += 1;
+        apply(&p, &c, host, seq).await;
+        let doc = get(&c, "host.host-a").await;
+        assert_eq!(doc["trees"], want["trees"], "{name}");
+        assert!(!doc.to_string().contains("work/private"), "{name}");
+    }
+    apply(
+        &p,
+        &c,
+        example("evt.bridge.host.v1", "probe-failed"),
+        seq + 1,
+    )
+    .await;
+    assert_eq!(get(&c, "host.host-a").await["trees"], json!([]));
+    assert_eq!(get(&c, "host.host-b").await["trees"], kept);
+}
+
+#[tokio::test]
+async fn host_v2_keeps_a_finished_turn_out_of_its_trees() {
+    let (_, c) = context();
+    let p = Projector::stating_hosts(HostVersion::V2);
+    let host = example("evt.bridge.host.v1", "host");
+    apply(&p, &c, host, 1).await;
+    let before = get(&c, "host.host-a").await;
+    apply(&p, &c, test_tree_turn("started"), 2).await;
+    let doc = get(&c, "host.host-a").await;
+    assert_eq!(inventory_seats(&doc).len(), 2);
+    assert_eq!(doc["trees"], before["trees"]);
+}
+
+#[tokio::test]
+async fn status_hosts_reads_both_versions() {
+    for version in [HostVersion::V1, HostVersion::V2] {
+        let (_, c) = context();
+        let p = Projector::stating_hosts(version);
+        apply(&p, &c, example("evt.bridge.host.v1", "host"), 1).await;
+        let args = ["status".into(), "hosts".into()];
+        let done = command::run(c.hub.as_ref(), &args).await.unwrap();
+        assert_eq!(done.value["unreadable"], 0, "{version:?}");
+        assert_eq!(done.value["hosts"][0]["host"], "host-a", "{version:?}");
+    }
 }
 
 fn test_tree_turn(phase: &str) -> Value {

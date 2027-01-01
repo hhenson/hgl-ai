@@ -92,6 +92,39 @@ async fn a_start_reads_only_the_events_after_the_saved_picture() {
 }
 
 #[tokio::test]
+async fn a_start_writes_the_hosts_again_in_the_version_of_the_setting() {
+    let (bus, c) = context();
+    let mut service = start_with(c.hub.clone(), Projector::default())
+        .await
+        .unwrap();
+    let last = give(&bus, &mut service, example("evt.bridge.host.v1", "host"), 0).await;
+    service.stop().await.unwrap();
+    // This start saves the picture, and the next ones begin from it.
+    let service = start_with(c.hub.clone(), Projector::default())
+        .await
+        .unwrap();
+    service.stop().await.unwrap();
+    let first = get(&c, "host.host-a").await;
+    let v2 = example("doc.state.host.v2", "from-bridge-host");
+    assert_ne!(first["trees"], v2["trees"]);
+    for version in [HostVersion::V2, HostVersion::V2, HostVersion::V1] {
+        let counted = rejection::RejectOnce::new(c.hub.clone());
+        let service = start_with(counted.clone(), Projector::stating_hosts(version))
+            .await
+            .unwrap();
+        assert!(!entries(&counted).contains(&last), "{version:?}");
+        service.stop().await.unwrap();
+        let doc = get(&c, "host.host-a").await;
+        if version == HostVersion::V2 {
+            assert_eq!(doc["trees"], v2["trees"]);
+            assert_eq!(doc["folded"], first["folded"]);
+        } else {
+            assert_eq!(doc, first);
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_start_saves_the_prefix_before_finishing_the_pending_tail() {
     let (bus, c) = context();
     let mut service = start_with(c.hub.clone(), Projector::default())

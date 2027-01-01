@@ -874,8 +874,9 @@ struct DocError {
 }
 
 fn validate_host(key: &str, value: &Value) -> Result<String, String> {
-    if !schema::accepts("doc.state.host.v1", value) {
-        return Err("does not match doc.state.host.v1".into());
+    let known = ["doc.state.host.v1", "doc.state.host.v2"];
+    if !known.iter().any(|id| schema::accepts(id, value)) {
+        return Err("matches neither doc.state.host.v1 nor v2".into());
     }
     let Some(host) = value["host"].as_str() else {
         return Err("missing host field".into());

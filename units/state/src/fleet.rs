@@ -178,6 +178,11 @@ impl Fleet {
             _ => old["host"] == *host,
         }
     }
+    /// Each host as it was last given to `out`, by its document's key.
+    pub fn hosts(&self) -> impl Iterator<Item = (String, &Value)> {
+        let key = |host: &str| format!("doc.state.host.{}", token(host));
+        self.hosts.iter().map(move |(host, v)| (key(host), v))
+    }
     pub fn trees(&self, t: &Task) -> Vec<Value> {
         self.trees
             .iter()
