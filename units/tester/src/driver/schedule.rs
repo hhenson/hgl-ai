@@ -302,6 +302,9 @@ impl<'a> Schedule<'a> {
                 ..Default::default()
             };
             self.findings[index].add(&step.name, parsed);
+            if ctx.opts.main.is_some() {
+                self.findings[index].count_seen(true, false);
+            }
             self.slots[index].summary = Some(st);
             self.failed_step.get_or_insert_with(|| step.name.clone());
         }
@@ -309,6 +312,10 @@ impl<'a> Schedule<'a> {
             return;
         }
         Collect::fill_ordered(&self.findings, &mut self.summary);
+        if ctx.opts.main.is_some() {
+            // A fixed main is tested in full: only what needs such a step is left out.
+            return;
+        }
         self.stopped_by_failure = true;
         for index in 0..self.slots.len() {
             if self.slots[index].summary.is_none() {
@@ -574,8 +581,15 @@ impl<'a> Schedule<'a> {
                 cancel.cancel();
             }
         }
+        let made_up = done.parsed.made_up_failure;
         (st.errors, st.warnings) = self.findings[index].add(&st.name, done.parsed);
-        st.tests = Some(self.findings[index].counts());
+        if opts.main.is_some() {
+            self.findings[index].count_seen(made_up, st.status != StepStatus::NotRun);
+        }
+        let counts = self.findings[index].counts();
+        // A fixed main tells a step that gave no case by the absence of its counts.
+        let none = counts.passed + counts.failed + counts.skipped == 0;
+        st.tests = (opts.main.is_none() || !none).then_some(counts);
         self.slots[index].summary = Some(st);
         Collect::fill_ordered(&self.findings, &mut self.summary);
     }

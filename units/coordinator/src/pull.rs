@@ -50,6 +50,16 @@ pub(crate) enum Owner {
     Nobody,
 }
 
+/// A PR as its own record has it.
+pub(crate) struct Seen {
+    pub task: Option<Task>,
+    pub merged: bool,
+    /// Closed without a merge.
+    pub gone: bool,
+    /// The commit of a landing that came before its task was proved.
+    pub landed: Option<String>,
+}
+
 impl Observation {
     pub fn read(m: &Message) -> Result<Self> {
         let a = m.env.about.as_ref().context("missing PR identity")?;
@@ -223,6 +233,31 @@ impl Observation {
             None if staged.pull.merged.is_some() => Owner::Nobody,
             None => Owner::Unproved,
         })
+    }
+
+    /// What was kept of this PR by the time that its task was proved, or by now if
+    /// none is. None if the number is of no PR that the forge has stated.
+    pub async fn seen(hub: &dyn Hub, (repo, pr): (&str, u64)) -> Result<Option<Seen>> {
+        let key = stage_key(repo, pr)?;
+        let staged = crate::evidence::recover::<Stage>(hub, &key).await?;
+        let Some((s, _)) = staged else {
+            return Ok(None);
+        };
+        // One that the forge contradicts ends nothing.
+        let landed = s.landings.all().into_iter().rev().map(|(_, l)| l);
+        let holds = |l: &Landing| s.pull.merged.as_ref().is_none_or(|head| *head == l.head);
+        let landed = landed.into_iter().find(holds).map(|l| l.base);
+        // An answer of the lander alone can have made the record.
+        let stated = s.pull.number == pr || landed.is_some();
+        Ok(stated.then(|| Seen {
+            task: s.issue.map(|issue| Task {
+                repo: repo.into(),
+                issue,
+            }),
+            landed: landed.filter(|_| s.issue.is_none()),
+            merged: s.pull.merged.is_some(),
+            gone: s.pull.gone(),
+        }))
     }
 
     async fn owner(

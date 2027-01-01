@@ -137,10 +137,20 @@ fn holder(hub: &MemoryHub) -> Option<String> {
 
 /// Each turn that has ended: its note, and the host.
 fn ends(hub: &MemoryHub) -> Vec<(String, String)> {
+    stated(hub, |phase| phase != "started")
+}
+
+/// Each turn whose start is stated: its note, and the host.
+fn starts(hub: &MemoryHub) -> Vec<(String, String)> {
+    stated(hub, |phase| phase == "started")
+}
+
+fn stated(hub: &MemoryHub, of: impl Fn(&Value) -> bool) -> Vec<(String, String)> {
     let turns = messages(hub, "evt.bridge.turn").into_iter();
-    let ends = turns.filter(|turn| turn.body["phase"] != "started");
     let text = |value: &Value| value.as_str().unwrap().to_owned();
-    ends.map(|end| (text(&end.body["notes"][0]["id"]), text(&end.body["host"])))
+    turns
+        .filter(|turn| of(&turn.body["phase"]))
+        .map(|turn| (text(&turn.body["notes"][0]["id"]), text(&turn.body["host"])))
         .collect()
 }
 
@@ -387,6 +397,7 @@ async fn a_failure_of_main_that_comes_again_has_no_second_turn() {
     two.ran(&next).await;
     acked(&third.place).await;
     let expected = [(id.as_str(), PLAYED_HOST), (next.as_str(), SECOND)];
+    assert_eq!(starts(&hub), turns(&expected));
     assert_eq!(ends(&hub), turns(&expected));
     for turn in two.h.events("evt.bridge.turn") {
         assert!(turn.body.get("task").is_none(), "{}", turn.body);
