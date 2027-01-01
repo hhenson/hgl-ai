@@ -350,16 +350,26 @@ impl Worker {
         }
         let resolved = resolved(&row);
         let mut r = self.initial(hub, id, row["asked"].clone());
-        if !over && row["ready_placement"].is_string() {
+        let budget = match over {
+            true => None,
+            false => self.budget_for(hub, &row).await?,
+        };
+        if !over && (row["ready_placement"].is_string() || budget.is_some()) {
             let request = &row["asked"]["request"];
             let choice = self
-                .choose_ready(hub, request, &resolved, For::Recovery)
+                .choose_ready(hub, request, &resolved, For::Recovery, budget.as_ref())
                 .await?;
             if choice["host"] != here {
                 return Ok(());
             }
-            self.verify_ready(hub, &request["body"], &resolved, For::Recovery)
-                .await?;
+            self.verify_ready(
+                hub,
+                &request["body"],
+                &resolved,
+                For::Recovery,
+                budget.as_ref(),
+            )
+            .await?;
             r["ready_placement"] = choice["reason"].clone();
         } else if !over {
             match self.takeover(hub, &row, None).await? {

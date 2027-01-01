@@ -1,0 +1,24 @@
+{
+  "args": [
+    "status",
+    "demo"
+  ],
+  "result": [
+    {
+      "repo": "demo",
+      "members": [
+        34,
+        36,
+        41
+      ],
+      "refused_attempts": 0,
+      "held": {
+        "spent": 20,
+        "next": 43,
+        "figure": 24,
+        "command": "hgl-ai rules set lander.figures.red_builds 63 --reason TEXT"
+      }
+    }
+  ],
+  "exit": 0
+}

@@ -126,7 +126,7 @@ pub struct Launcher {
     /// Directories outside the workspace where a test's script marks its attempts.
     #[cfg(all(test, feature = "integration"))]
     pub(crate) marks: Vec<PathBuf>,
-    pub(crate) fenced: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) fenced: super::Fence,
     recorder: Option<Arc<Recorder>>,
     /// What the packed steps start by.
     own: Option<Arc<super::own::Own>>,
@@ -269,7 +269,7 @@ pub struct Launch {
     after_permit: Option<GateProbe>,
     pub(super) log_budget: u64,
     pub(super) packed: bool,
-    fenced: Arc<std::sync::atomic::AtomicBool>,
+    fenced: super::Fence,
     recorded: Option<(Held, Method)>,
     roots: Vec<PathBuf>,
     /// Directories that the command may read and not write.
@@ -367,14 +367,20 @@ impl Launcher {
     }
 
     pub fn fenced(&self) -> bool {
-        self.fenced.load(std::sync::atomic::Ordering::Acquire)
+        self.why().is_some()
+    }
+    pub fn why(&self) -> Option<super::Why> {
+        self.fenced.why()
+    }
+
+    /// An error while no command may start.
+    pub fn check(&self) -> io::Result<()> {
+        self.fenced.permit(|| Ok(()))
     }
 
     /// Record a command that is about to start: `what` it is and everything it may write.
     pub fn start(&self, what: &str, roots: &[&Path]) -> io::Result<Launch> {
-        if self.fenced() {
-            return Err(io::Error::other(RECOVERY));
-        }
+        self.check()?;
         let recorded = if let Some(r) = &self.recorder {
             let held = r.records.create(Record {
                 nonce: new_nonce()?,
@@ -422,6 +428,21 @@ impl Launcher {
     /// Wait for cap itself to finish draining descendants. Retain unknown
     /// records and their tree claims, including legacy outer sessions.
     pub fn take_over(&self) -> io::Result<Survey> {
+        let survey = self.survey()?;
+        self.fenced
+            .reset(!survey.unproven.is_empty() || survey.live != 0);
+        Ok(survey)
+    }
+    /// The same while live testers may have commands (hgl-ai#7288): those are left alone.
+    /// It never lifts a fence, which can be of a cap of this process. After an error no
+    /// command starts until a later call succeeds.
+    pub fn take_over_beside(&self) -> io::Result<Survey> {
+        let survey = self.survey();
+        self.fenced
+            .look(survey.as_ref().ok().map(|s| !s.unproven.is_empty()));
+        survey
+    }
+    fn survey(&self) -> io::Result<Survey> {
         let Some(r) = &self.recorder else {
             return Ok(Survey::default());
         };
@@ -502,10 +523,6 @@ impl Launcher {
             }
         }
         s.live = r.records.live()?;
-        self.fenced.store(
-            !s.unproven.is_empty() || s.live != 0,
-            std::sync::atomic::Ordering::Release,
-        );
         Ok(s)
     }
 }
@@ -766,6 +783,7 @@ impl Launch {
             } else {
                 None
             };
+            let denied = r.error.clone();
             // Cancellation or owner loss before the second permit is EOF
             // for the trusted command. Cap still drains and reports normally.
             drop(input);
@@ -838,6 +856,10 @@ impl Launch {
                     None => "test command could not start or report its exit".into(),
                 });
             }
+            // The command only saw its input end. This is why.
+            if denied.is_some() {
+                r.error = denied;
+            }
             if complete && let Some((held, _)) = self.recorded.take() {
                 held.remove()?;
             }
@@ -909,7 +931,8 @@ impl Launch {
             if let Some((held, _)) = &mut self.recorded {
                 held.set_container(Container::Cap { pid: child, leader })?;
             }
-            input.write_all(b"run\n")?;
+            // The fence can be up since this launch was made.
+            self.fenced.permit(|| input.write_all(b"run\n"))?;
             if let Some(registration) = &self.registration {
                 registration.started(self.nonce().map(str::to_owned));
             }
@@ -938,8 +961,7 @@ impl Launch {
             if let Some(temp) = self.temp.take() {
                 let _ = temp.keep();
             }
-            self.fenced
-                .store(true, std::sync::atomic::Ordering::Release);
+            self.fenced.raise();
             return;
         }
         if let Container::Session {

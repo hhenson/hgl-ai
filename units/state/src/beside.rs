@@ -123,7 +123,8 @@ impl Projector {
         } else {
             picture.stored.extend(marks);
         }
-        // The save sets the picture from before aside, so until it is done none is saved.
+        // The writer can remove the picture from before. So until this one is saved, none
+        // is known to be.
         (picture.saved, picture.saved_through) = (0, 0);
         let failed = match saved::save_beside(hub, picture, reading).await {
             Ok(true) => {

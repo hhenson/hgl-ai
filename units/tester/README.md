@@ -277,8 +277,8 @@ At the program's end each one left gets one attempt, all of them within
 outcome or stop the program.
 
 Each run saves its outcome before releasing its workspace. Failed sends retry on
-the hub clock. A stop waits for a send under way before it releases
-`tester.lock`, and leaves later retries to the next start. Restart restores
+the hub clock. A stop waits for a send under way before the tester lets
+the run go, and leaves later retries to the next start or to the tester that took over. Restart restores
 a saved final summary, finishes pending sends and ends interrupted work as not run. A recorded task closure
 also ends pending runs during recovery or publication retry. Recovery waits for cap's
 private result when the test may have started. Before authorizing the
@@ -338,17 +338,58 @@ time. With systemd that is `KillMode=mixed` and a long `TimeoutStopSec`. By
 default systemd also signals each cap, which ends its step, and kills after 90
 seconds.
 
-One tester works in a `root` at a time, by `tester.lock`. One that starts while
-another has the lock is a standby: it sends its `up` and answers `health`, whose
+One tester takes work in a `root` at a time, by the lock on `tester.work` (on Windows
+`tester.lock`). One that starts while another has the lock is a standby: it sends its `up` and answers `health`, whose
 `standby` check says so, and takes no event and no other request. It gives such a
-request back, for the other tester or for itself later. Once the other has ended,
-however it ended, the standby takes the lock, ends the commands that were left,
-and only then takes work, first the runs that are still `queued`. In a roll the old
-tester thus sends the result of the test that it runs, and until its end the
-host starts no other. A signal ends a standby at once. A tester that is
+request back, for the other tester or for itself later. Once the lock is free the
+standby takes it, ends the commands that a dead tester left, and only then takes
+work, first the runs that are still `queued`. A signal ends a standby at once. A tester that is
 ending the commands that were left finishes that first, and keeps the lock until then
 (hgl-ai#4642). A standby that cannot take
 over, as where a launch record proves nothing, ends with the error.
+
+**In a roll the new tester starts tests while the old one finishes its own**
+(hgl-ai#7288). The old one gives `tester.work` up once all that it still has are runs
+past their preparation. It keeps the file of each such run, `logs.live/<run>` below
+`root`, until the result is sent and the scratch is removed. The new tester:
+
+- counts those runs against the places of the host and shows them in `test resources`.
+  With one place the next run waits. With two, another one starts. Which kind of place
+  such a run has is not known, so it gets an ordinary one as soon as one is free. A run
+  whose steps have ended keeps no place while its result is still to be sent. The old
+  tester notes that end in the file of the run, and the new one looks there each second: the
+  hub can be away, and a result on it can be of another host that took the run over.
+  Without a memory pool no run starts beside one of these, whatever the places. The new
+  tester also writes that row from then on;
+- leaves each of them alone and serves its log. When the old tester lets one go, also by
+  its death, the new one ends the commands that were left, frees the place, and ends the
+  run or finishes its sends as after a restart. It also starts the retry of a gate that the
+  old one queued for a withheld result, or ends it if the gate's run is closed. While it
+  cannot read what was left, no test starts, no step that waits for its permit gets it, `health` says so, and it looks again
+  each second. Where a command that was left may still run, the same holds until the host is
+  restarted. The other runs stay queued, but a release without a step to run settles;
+- cannot stop them yet (hgl-ai#7289). `override end` of such a run is refused. A stop by
+  the lander or the end of its task ends it as not run, but only when its steps have ended,
+  and its output is removed after that, by the next start where this tester has ended;
+- removes no scratch but that of the runs that it takes over, and mounts none. The next
+  start that finds no such run does both.
+
+The old tester keeps the lock to its end, as before, where one of these is so:
+
+- there is no memory pool (`resources.concurrency` is 0) and more than one run at a time
+  is allowed, `short_slots` included. The pool counts the steps of both testers;
+- no standby waits that says that it can do this. An older version does not, nor does one
+  with another `scratch` directory, or with a pool where this one has none. Another
+  `scratch_memory_gib` keeps nothing: the new tester takes its own off the pool at once, and
+  a Mac makes a disk that is not there yet at the next start that finds no such run;
+- a request for [named programs](#named-programs-for-stack-diagnosis) still runs;
+- on Windows.
+
+Whoever takes work next looks for itself. A tester reads in `logs.live/<run>` whether it can
+work beside each run that goes on, and stays a standby until those that it cannot have ended.
+A version from before hgl-ai#7288 does not look. It needs `tester.lock` alone, and each newer
+tester holds that, shared, to its own end. So the older one starts nothing until no newer
+tester is left, also after a kill and in a roll back.
 
 When a fetch stops before its first step, the tester removes partial files
 and marks the run for return in the host index. It allows up to five seconds
@@ -614,7 +655,9 @@ On ordinary takeover the run keeps its ID, original ask, retry links and start n
 The new owner runs interrupted tests from the beginning. A former owner's late
 result cannot replace the current attempt. Each attempt has its own progress IDs
 and logs. A former owner that missed task closure drains its old job and removes
-that run's output on reconnect or restart, even if the task has reopened.
+that run's output on reconnect or restart, even if the task has reopened. Its
+output of a gate retry whose gate run is closed goes on restart, or once an earlier
+tester lets the retry go, marked itself or not.
 Cleanup retries separately for each run so other claims can still transfer.
 
 A nightly plan keeps its saved selection. Older claims and selections too large
@@ -991,7 +1034,8 @@ no effect.
 
 - **On a Mac**, with `scratch_memory_gib` above zero, the tester tries to mount an APFS
   disk of that size in memory at `/Volumes/<name>` with mode 0700. It does this after
-  taking `tester.lock`, also when a standby takes over. It leaves an existing mount alone.
+  it has the lock on the work, also when a standby takes over, unless an earlier
+  tester still finishes runs. It leaves an existing mount alone.
   Other unmounted paths or a failed setup give a warning and the usual checks still apply.
   Rules only change admission accounting. On macOS the reservation stays at
   least as large as the startup setting while that disk can still occupy memory.
@@ -1149,6 +1193,7 @@ and its own job has drained (hgl-ai#6353). Shared runs that end without
 a verdict release their work and scratch after publication and drain.
 The last 100 of these retain diagnostics separately. Takeover repairs
 missing publication markers before those directories can age out.
+In a roll it does that for a run of the earlier tester once that one lets the run go.
 A directory that ages out
 is renamed to `RUN.pruned` first, so that the next prune can finish a removal that a
 stop cut short. A start removes the lock files that no process holds.
