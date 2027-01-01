@@ -790,7 +790,8 @@ reports a send failure after eight unsuccessful attempts.
   tree, and health (`claims`) names the tree and why. Where tree names another user the
   turn owes no free, and nothing is held for it.
 - `chores.rs`: forgetting a copy and clearing. A failure is tried again at the
-  next beat. Each forget has `usage_limit_s`. On expiry the bridge kills the
+  next beat, and the warning shows the adaptor's `error`, to 500 characters.
+  Each forget has `usage_limit_s`. On expiry the bridge kills the
   command group, reaps the child and keeps the copy pending. The adaptor
   is not run for a binding that no turn ran under.
 - `topics.rs`: a control seat's note that names a task runs in the topic's
