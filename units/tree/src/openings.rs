@@ -246,7 +246,12 @@ fn an_opening_by_hand_in_the_same_life_is_another_one() {
 }
 
 fn listed(f: &Fixture, key: &str) -> Option<String> {
-    let rows = f.trees.rows_measured(None, |_| (0, None)).unwrap();
+    let clock = || chrono::DateTime::UNIX_EPOCH;
+    let filter = crate::command::ListFilter::default();
+    let rows = f
+        .trees
+        .rows_with_clock(clock, None, filter, None, true, |_| unreachable!())
+        .unwrap();
     let mut rows = rows.as_array().unwrap().iter();
     let row = rows.find(|row| row["key"] == key).unwrap();
     row.get("opening").map(|id| id.as_str().unwrap().to_owned())
