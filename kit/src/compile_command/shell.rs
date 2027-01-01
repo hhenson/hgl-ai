@@ -1,0 +1,318 @@
+//! Reads the simple commands of a shell text: quotes, comments, continued lines,
+//! redirections, blocks and substitutions. It expands nothing.
+
+use std::{iter::Peekable, str::Chars};
+
+/// One simple command. A substitution in a word is `$()`, and its content is a command
+/// of its own.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct Call {
+    /// Without quotes. A backslash before a letter or digit stays, for a Windows path.
+    pub words: Vec<String>,
+    pub redirected: bool,
+}
+
+/// The text has an open quote or block, or a form that this reader does not follow, such
+/// as a here-document.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Unreadable;
+
+pub(super) fn read(text: &str) -> Result<Vec<Call>, Unreadable> {
+    let text = text.replace("\r\n", "\n");
+    let mut reader = Reader {
+        text: text.chars().peekable(),
+        calls: Vec::new(),
+        ticks: 0,
+    };
+    reader.list(None)?;
+    Ok(reader.calls)
+}
+
+struct Reader<'a> {
+    text: Peekable<Chars<'a>>,
+    calls: Vec<Call>,
+    /// How many backtick substitutions are open.
+    ticks: usize,
+}
+
+/// The command that is being read.
+#[derive(Default)]
+struct Open {
+    call: Call,
+    word: Option<String>,
+    /// Open braces inside the word, as in `a{b,c}`.
+    braces: usize,
+    /// The next word is the target of a redirection.
+    target: bool,
+}
+
+impl Open {
+    fn push(&mut self, c: char) {
+        self.word.get_or_insert_default().push(c);
+    }
+
+    fn add(&mut self, text: &str) {
+        self.word.get_or_insert_default().push_str(text);
+    }
+
+    fn end_word(&mut self) {
+        self.braces = 0;
+        if let Some(word) = self.word.take()
+            && !std::mem::take(&mut self.target)
+        {
+            self.call.words.push(word);
+        }
+    }
+}
+
+impl Reader<'_> {
+    /// Read commands up to `end`, or to the end of the text.
+    fn list(&mut self, end: Option<char>) -> Result<(), Unreadable> {
+        let mut open = Open::default();
+        while let Some(c) = self.text.next() {
+            if Some(c) == end && !(c == '}' && open.braces > 0) {
+                self.finish(&mut open);
+                return Ok(());
+            }
+            match c {
+                '\'' => self.single(&mut open)?,
+                '"' => self.double(&mut open)?,
+                '\\' => self.escape(&mut open)?,
+                // PowerShell continues a line so.
+                '`' if self.text.next_if_eq(&'\n').is_some() => {}
+                '`' => self.ticks(&mut open)?,
+                '$' => self.dollar(&mut open)?,
+                '#' if open.word.is_none() => {
+                    let last = |c: &char| *c == '\n' || (end == Some('`') && *c == '`');
+                    while self.text.next_if(|c| !last(c)).is_some() {}
+                }
+                ' ' | '\t' | '\r' => open.end_word(),
+                '(' => {
+                    self.list(Some(')'))?;
+                    if open.word.is_some() || !open.call.words.is_empty() {
+                        open.add("()");
+                    }
+                }
+                '{' if open.word.as_ref().is_none_or(|word| word.ends_with("()")) => {
+                    self.list(Some('}'))?;
+                    if open.word.is_some() || !open.call.words.is_empty() {
+                        open.add("{}");
+                    }
+                }
+                '{' => {
+                    open.braces += 1;
+                    open.push(c);
+                }
+                '}' if open.braces > 0 => {
+                    open.braces -= 1;
+                    open.push(c);
+                }
+                '<' | '>' => self.redirect(c, &mut open)?,
+                '&' if self.text.peek() == Some(&'>') => open.end_word(),
+                ';' | '|' | '&' | '\n' | ')' | '}' => self.finish(&mut open),
+                _ => open.push(c),
+            }
+        }
+        self.finish(&mut open);
+        if end.is_none() {
+            Ok(())
+        } else {
+            Err(Unreadable)
+        }
+    }
+
+    fn finish(&mut self, open: &mut Open) {
+        open.end_word();
+        let call = std::mem::take(open).call;
+        if !call.words.is_empty() || call.redirected {
+            self.calls.push(call);
+        }
+    }
+
+    fn single(&mut self, open: &mut Open) -> Result<(), Unreadable> {
+        open.add("");
+        loop {
+            match self.text.next().ok_or(Unreadable)? {
+                '\'' => return Ok(()),
+                c => open.push(c),
+            }
+        }
+    }
+
+    fn double(&mut self, open: &mut Open) -> Result<(), Unreadable> {
+        open.add("");
+        loop {
+            match self.text.next().ok_or(Unreadable)? {
+                '"' => return Ok(()),
+                '`' => self.ticks(open)?,
+                '$' if self.text.peek() != Some(&'\'') => self.dollar(open)?,
+                '\\' => match self.text.next().ok_or(Unreadable)? {
+                    '`' if self.ticks > 0 => return Err(Unreadable),
+                    '\n' => {}
+                    c @ ('"' | '\\' | '$' | '`') => open.push(c),
+                    c => {
+                        open.push('\\');
+                        open.push(c);
+                    }
+                },
+                c => open.push(c),
+            }
+        }
+    }
+
+    fn escape(&mut self, open: &mut Open) -> Result<(), Unreadable> {
+        match self.text.next() {
+            Some('\n') => {}
+            // A nested backtick substitution.
+            Some('`') if self.ticks > 0 => return Err(Unreadable),
+            Some(c) if c.is_alphanumeric() => {
+                open.push('\\');
+                open.push(c);
+            }
+            Some(c) => open.push(c),
+            None => open.push('\\'),
+        }
+        Ok(())
+    }
+
+    fn ticks(&mut self, open: &mut Open) -> Result<(), Unreadable> {
+        self.ticks += 1;
+        self.list(Some('`'))?;
+        self.ticks -= 1;
+        open.add("$()");
+        Ok(())
+    }
+
+    fn dollar(&mut self, open: &mut Open) -> Result<(), Unreadable> {
+        if self.text.next_if_eq(&'(').is_some() {
+            self.list(Some(')'))?;
+            open.add("$()");
+        } else if self.text.next_if_eq(&'{').is_some() {
+            let (mut depth, mut inner) = (1, String::new());
+            loop {
+                let c = self.text.next().ok_or(Unreadable)?;
+                match c {
+                    '{' => depth += 1,
+                    '}' => depth -= 1,
+                    _ => {}
+                }
+                if depth == 0 {
+                    break;
+                }
+                inner.push(c);
+            }
+            if inner.contains('`') || inner.contains("$(") {
+                return Err(Unreadable);
+            }
+            open.add(&format!("${{{inner}}}"));
+        } else if self.text.next_if_eq(&'\'').is_some() {
+            open.add("");
+            loop {
+                match self.text.next().ok_or(Unreadable)? {
+                    '\'' => return Ok(()),
+                    // An escape can spell any character.
+                    '\\' => match self.text.next().ok_or(Unreadable)? {
+                        'n' => open.push('\n'),
+                        't' => open.push('\t'),
+                        c @ ('\\' | '\'' | '"') => open.push(c),
+                        _ => return Err(Unreadable),
+                    },
+                    c => open.push(c),
+                }
+            }
+        } else {
+            open.push('$');
+        }
+        Ok(())
+    }
+
+    fn redirect(&mut self, c: char, open: &mut Open) -> Result<(), Unreadable> {
+        let number = |word: &String| !word.is_empty() && word.bytes().all(|b| b.is_ascii_digit());
+        if open.word.as_ref().is_some_and(number) {
+            open.word = None;
+        } else {
+            open.end_word();
+        }
+        // `<<` is a here-document, and `<<<` a word.
+        if c == '<' && self.text.next_if_eq(&'<').is_some() && self.text.next_if_eq(&'<').is_none()
+        {
+            return Err(Unreadable);
+        }
+        while self
+            .text
+            .next_if(|c| matches!(c, '>' | '&' | '|'))
+            .is_some()
+        {}
+        if self.text.next_if_eq(&'(').is_some() {
+            self.list(Some(')'))?;
+            open.add("$()");
+        } else {
+            open.target = true;
+            open.call.redirected = true;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn words(text: &str) -> Vec<Vec<String>> {
+        let calls = read(text).unwrap_or_else(|_| panic!("unreadable: {text}"));
+        calls.into_iter().map(|call| call.words).collect()
+    }
+
+    #[test]
+    fn simple_commands_and_their_words() {
+        for (text, expected) in [
+            ("a b;c|d&&e\nf", &["a b", "c", "d", "e", "f"][..]),
+            ("a>log", &["a"]),
+            ("a 2>&1 b", &["a b"]),
+            ("a &>log b >| c", &["a b"]),
+            ("a 5 >x", &["a 5"]),
+            ("a # b\nc#d", &["a", "c#d"]),
+            ("# a \\\nb", &["b"]),
+            ("a \\\n b", &["a b"]),
+            ("a `\n b", &["a b"]),
+            ("a\\\r\nb", &["ab"]),
+            ("'a' \"b\"c '' '#'", &["a bc  #"]),
+            ("a \"$(b 'c)')\"", &["b c)", "a $()"]),
+            ("x=`a # b`; c", &["a", "x=$()", "c"]),
+            ("{ a; }; (b)", &["a", "b"]),
+            ("f() { a; }", &["a", "f() {}"]),
+            ("g { a }", &["a", "g {}"]),
+            ("if ($x) {a}", &["$x", "a", "if () {}"]),
+            ("a b{c,d} e", &["a b{c,d} e"]),
+            ("a ${b:-c} d", &["a ${b:-c} d"]),
+            ("a <(b) c", &["b", "a $() c"]),
+            ("a <<< 'b c'", &["a"]),
+            ("case a in b) c;; esac", &["case a in b", "c", "esac"]),
+            ("C:\\bin\\a.exe", &["C:\\bin\\a.exe"]),
+        ] {
+            let read: Vec<_> = words(text).iter().map(|call| call.join(" ")).collect();
+            assert_eq!(read, expected, "{text}");
+        }
+        assert_eq!(words("a 'b c'"), [["a", "b c"]]);
+        assert!(read("a >b").unwrap()[0].redirected);
+        assert!(!read("a '>b'").unwrap()[0].redirected);
+    }
+
+    #[test]
+    fn open_or_unknown_forms_are_unreadable() {
+        for text in [
+            "a 'b",
+            "a \"b",
+            "a $(b",
+            "a `b",
+            "{ a",
+            "a ${b",
+            "cat <<EOF\n\"\nEOF",
+            "a $'\\x62'",
+            "a ${b:-$(c)}",
+            "`a \\`b\\``",
+        ] {
+            assert_eq!(read(text), Err(Unreadable), "{text}");
+        }
+    }
+}

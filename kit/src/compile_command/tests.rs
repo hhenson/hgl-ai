@@ -1,0 +1,434 @@
+use super::*;
+
+const MARKS: [Kind; 3] = [Kind::Check, Kind::Build, Kind::Suites];
+
+fn step(run: &str) -> Step<'_> {
+    Step {
+        unit: "demo",
+        name: "step",
+        run,
+        cwd: ".",
+        mark: None,
+        cargo_parser: false,
+        needs: &[],
+    }
+}
+
+fn marked(run: &str, mark: Kind) -> Step<'_> {
+    Step {
+        mark: Some(mark),
+        ..step(run)
+    }
+}
+
+fn parsed(run: &str) -> Step<'_> {
+    Step {
+        cargo_parser: true,
+        ..step(run)
+    }
+}
+
+fn kind(step: Step<'_>) -> Result<Option<Kind>, Refused> {
+    Ok(step.classify()?.map(|command| command.kind))
+}
+
+#[test]
+fn each_row_can_be_read() {
+    for row in LIST.lines() {
+        let words: Vec<_> = row.split(' ').collect();
+        let good = match words[0] {
+            "rules" => words.len() == 2 && words[1].parse::<u32>().is_ok(),
+            "command" => {
+                let (want, text) = row["command ".len()..].split_once(' ').unwrap();
+                let want = Kind::parse(want);
+                want.is_some() && kind(step(text)) == Ok(want)
+            }
+            "cargo" => words.len() == 3 && Kind::parse(words[2]).is_some(),
+            "cargo-flags" => words[1..].iter().all(|flag| flag.starts_with("--")),
+            "script" => {
+                words.len() == 3
+                    && Kind::parse(words[1]).is_some()
+                    && rows("pin").any(|pin| pin.split(' ').next() == Some(words[2]))
+            }
+            "pin" => {
+                let hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+                words.len() == 4 && words[3].len() == 64 && words[3].bytes().all(hex)
+            }
+            "tests" => words.len() >= 3 && words[1].starts_with('-'),
+            "target" => words.len() == 3,
+            "values" => words[1..].iter().all(|flag| flag.starts_with('-')),
+            "shell" => words.len() == 2,
+            "keywords" | "wrapper" | "data" => words.len() >= 2,
+            _ => false,
+        };
+        assert!(good, "{row}");
+    }
+}
+
+#[test]
+fn the_digest_is_of_the_list_bytes() {
+    assert_eq!(digest(), sha256_hex(LIST.as_bytes()));
+    assert_eq!(check_digest(&digest()), Ok(()));
+    for other in [String::new(), digest().to_uppercase(), sha256_hex(b"abc")] {
+        let refused = check_digest(&other).unwrap_err();
+        assert_eq!(refused.to_string(), "compile command list differs");
+    }
+}
+
+#[test]
+fn unmarked_commands_take_their_kind_from_the_list() {
+    for (run, expected) in [
+        ("cargo fmt --check", Kind::Check),
+        ("cargo check --workspace --locked", Kind::Check),
+        ("cargo build", Kind::Build),
+        ("cargo build --release --locked\n", Kind::Build),
+        ("cargo build --tests", Kind::Build),
+        ("cargo test --no-run", Kind::Build),
+        (
+            "cargo build --all-targets --message-format=json",
+            Kind::Suites,
+        ),
+        (
+            "cargo test --locked --no-run --message-format=json-render-diagnostics",
+            Kind::Suites,
+        ),
+        ("sh pack.sh", Kind::Suites),
+    ] {
+        assert_eq!(kind(step(run)), Ok(Some(expected)), "{run}");
+    }
+}
+
+#[test]
+fn unclassified_candidates_are_refused() {
+    let refused = || Refused::Unclassified("step".into());
+    for run in [
+        "cargo xtask",
+        "cargo build --no-run",
+        "cargo build --locked && ./run",
+        "cargo build\n./run",
+        "cargo build >log",
+        "cargo fmt --check --all",
+        "cd sub && /opt/bin/cargo build",
+        "cargo.exe build --quiet",
+        "env -u X RUSTFLAGS=-g cargo build",
+        "sh -ec 'cargo build'",
+        "pwsh -NoProfile -Command cargo build",
+        "\"$CARGO\" build",
+        "if true; then cargo build; fi",
+        "hgl-ai cap --memory 4G -- cargo build",
+        "container run image cargo build",
+    ] {
+        assert_eq!(kind(step(run)), Err(refused()), "{run}");
+    }
+    for run in ["sh report.sh", "echo cargo", "command -v cargo", "true"] {
+        assert_eq!(kind(step(run)), Ok(None), "{run}");
+        assert_eq!(step(run).prerequisite(), Err(refused()), "{run}");
+        assert_eq!(kind(parsed(run)), Err(refused()), "{run}");
+        for name in ["compile", "build", "pack"] {
+            let named = Step { name, ..step(run) };
+            assert_eq!(kind(named), Err(Refused::Unclassified(name.into())));
+        }
+    }
+}
+
+const TEST_RUNS: &[&str] = &[
+    "cargo test",
+    "cargo test>log",
+    "cargo test >log 2>&1",
+    "cargo test # --no-run",
+    "cargo test -- --no-run",
+    "cargo test > --no-run",
+    "cargo te\\st",
+    "cargo t --locked",
+    "cargo bench",
+    "cargo nextest run",
+    "cargo +nightly miri test",
+    "cargo --locked --config net.offline=true test",
+    "cargo \"$toolchain\" test",
+    "${CARGO:-cargo} test",
+    "# cargo test --no-run\ncargo test",
+    "cargo \\\n  test",
+    "sh -c 'cargo test'",
+    "bash -o pipefail -ec \"cargo test | tee log\"",
+    "pwsh -ExecutionPolicy Bypass -Command cargo test",
+    "eval cargo test",
+    "x=$(cargo test)",
+    "x=`cargo test`",
+    "echo \"$(cargo test)\"",
+    "{ cargo test; }",
+    "(cargo test)",
+    "run() { cargo test; }; run",
+    "if cargo test; then true; fi",
+    "FOO=1 timeout 60 /opt/bin/cargo test",
+    "env -S 'cargo test'",
+    "rustup run stable cargo test",
+    "hgl-ai cap -- cargo test",
+    "other-wrapper cargo test",
+    "C:\\bin\\cargo.exe test",
+    "$out = cargo test",
+    "python3 -m unittest",
+    "python -m pytest",
+    "timeout 5 pytest",
+    "make -j 8 all test",
+    "go test ./...",
+    "ctest --output-on-failure",
+];
+
+/// These also build, so an unmarked step is no test step to leave out.
+const MIXED_RUNS: &[&str] = &[
+    "cargo build --release && cargo test",
+    "cargo test --no-run && cargo test",
+    "cargo test\r\ncargo build --no-run",
+    "cargo build && make test",
+    "sh -c 'cargo build; cargo test'",
+    "sh pack.sh && cargo test",
+];
+
+#[test]
+fn a_mark_permits_no_test_run() {
+    let refused = || Refused::RunsTests("step".into());
+    for run in TEST_RUNS.iter().chain(MIXED_RUNS) {
+        for mark in MARKS {
+            assert_eq!(kind(marked(run, mark)), Err(refused()), "{run}");
+            assert_eq!(marked(run, mark).prerequisite(), Err(refused()), "{run}");
+        }
+        assert_eq!(kind(parsed(run)), Err(refused()), "{run}");
+        assert_eq!(step(run).prerequisite(), Err(refused()), "{run}");
+    }
+}
+
+#[test]
+fn only_a_step_with_nothing_but_tests_is_left_out() {
+    for run in TEST_RUNS {
+        assert_eq!(kind(step(run)), Ok(None), "{run}");
+    }
+    for run in MIXED_RUNS {
+        let refused = Refused::RunsTests("step".into());
+        assert_eq!(kind(step(run)), Err(refused), "{run}");
+    }
+}
+
+#[test]
+fn a_mark_classifies_what_the_list_does_not() {
+    for run in [
+        "sh build-test-programs.sh",
+        "set -e\ncargo test --locked --no-run --message-format=json",
+        "cargo test \\\n  --locked \\\n  --no-run",
+        "cargo test 2>&1 --no-run",
+        "cargo test --no-run>log",
+        "# then cargo test\ncargo build --profile test -p demo",
+        "cargo --locked build --profile test",
+        "cargo build --test contracts --quiet",
+        "cargo build -p pytest",
+        "cargo build # not cargo test",
+        "echo cargo test; cargo build",
+        "echo 'then cargo test' && cargo build",
+        "pip install pytest",
+        "$p = @(cargo test --lib --no-run |\n  ForEach-Object { $_ | ConvertFrom-Json })",
+        "go test -c ./...",
+        "make all",
+        // The mark goes before the list.
+        "cargo build",
+    ] {
+        for mark in MARKS {
+            let command = marked(run, mark).prerequisite();
+            let command = command.unwrap_or_else(|refused| panic!("{run}: {refused}"));
+            assert_eq!((command.kind, command.script), (mark, None), "{run}");
+        }
+    }
+    assert!(!Kind::Check.is_producer());
+    assert!(Kind::Build.is_producer() && Kind::Suites.is_producer());
+}
+
+#[test]
+fn a_text_that_cannot_be_read_is_refused() {
+    let refused = || Refused::Unreadable("step".into());
+    for run in [
+        "sh <<EOF\ncargo test\nEOF",
+        "echo cargo test | sh",
+        "cargo build 'x",
+        "sh < pack.sh",
+    ] {
+        assert_eq!(kind(step(run)), Err(refused()), "{run}");
+        for mark in MARKS {
+            assert_eq!(kind(marked(run, mark)), Err(refused()), "{run}");
+        }
+    }
+    let report = "cat <<EOF\nit's done\nEOF";
+    assert_eq!(kind(step(report)), Ok(None));
+    assert_eq!(step(report).prerequisite(), Err(refused()));
+}
+
+#[test]
+fn a_listed_script_needs_its_reviewed_content() {
+    for run in [
+        "sh pack.sh",
+        "sh ./pack.sh",
+        "sh pack.sh\n",
+        " sh  './pack.sh' # pack",
+    ] {
+        for mark in [None, Some(Kind::Check), Some(Kind::Build)] {
+            let packer = Step { mark, ..step(run) };
+            let command = packer.classify().unwrap().unwrap();
+            assert_eq!(command.kind, mark.unwrap_or(Kind::Suites), "{run}");
+            let script = command.script.expect(run);
+            assert_eq!(script.path(), "pack.sh");
+            assert_eq!(
+                script.check(b"cargo test\n").unwrap_err().to_string(),
+                "unreviewed compile script pack.sh of demo"
+            );
+            for cwd in ["sub", "..", "/"] {
+                let refused = Refused::ScriptDirectory("step".into());
+                assert_eq!(Step { cwd, ..packer }.classify(), Err(refused));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_listed_script_in_another_form_is_refused() {
+    for run in [
+        "sh pack.sh --fast",
+        "sh pack.sh >log",
+        "sh -e pack.sh",
+        "sh -c 'sh pack.sh'",
+        "sh -c ./pack.sh",
+        "bash pack.sh",
+        "./pack.sh",
+        ". ./pack.sh",
+        "sh ../pack.sh",
+        "sh /pack.sh",
+        "sh \"$dir/pack.sh\"",
+        "sh tools/pack.sh",
+        "cd sub && sh pack.sh",
+        "FOO=1 sh pack.sh",
+        "env FOO=1 ./pack.sh",
+        "x=$(sh pack.sh)",
+        "sh pack.sh; sh pack.sh",
+    ] {
+        let refused = || Refused::ScriptForm("step".into());
+        assert_eq!(kind(step(run)), Err(refused()), "{run}");
+        for mark in MARKS {
+            assert_eq!(kind(marked(run, mark)), Err(refused()), "{run}");
+        }
+    }
+    assert_eq!(kind(step("cp pack.sh out")), Ok(None));
+}
+
+#[test]
+fn a_pin_of_one_unit_holds_for_no_other() {
+    for row in rows("pin") {
+        let words: Vec<_> = row.split(' ').collect();
+        let [path, unit, digest] = words[..] else {
+            panic!("{row}");
+        };
+        let held = |unit| pins(path, unit).any(|pin| pin == digest);
+        assert!(held(unit), "{row}");
+        assert_eq!(held("demo"), unit == "*", "{row}");
+        assert!(pins("other.sh", unit).next().is_none());
+    }
+}
+
+/// A plan of `(name, command, mark, needs)`.
+fn plan(steps: &[(&str, &str, Option<Kind>, &[&str])]) -> Result<Vec<(usize, Kind)>, Refused> {
+    let needs: Vec<Vec<String>> = steps
+        .iter()
+        .map(|(.., needs)| needs.iter().map(|&need| need.to_owned()).collect())
+        .collect();
+    let steps: Vec<_> = steps
+        .iter()
+        .zip(&needs)
+        .map(|(&(name, run, mark, _), needs)| Step {
+            name,
+            mark,
+            needs,
+            ..step(run)
+        })
+        .collect();
+    let selected = select(&steps)?;
+    Ok(selected
+        .iter()
+        .map(|one| (one.index, one.command.kind))
+        .collect())
+}
+
+#[test]
+fn a_plan_has_producers_and_their_needs_once_in_recipe_order() {
+    let steps = [
+        ("lint", "cargo clippy", None, &[][..]),
+        ("fetch", "sh fetch.sh", Some(Kind::Check), &["tool:curl"]),
+        ("fmt", "cargo fmt --check", None, &["fetch"]),
+        ("lib", "cargo build --locked", None, &["step:fmt"]),
+        ("suite", "cargo test", None, &["step:lib"]),
+        ("report", "sh report.sh", None, &["step:suite"]),
+        (
+            "programs",
+            "cargo build --bins",
+            None,
+            &["sdk:x", "step:fmt", "lib"],
+        ),
+    ];
+    let expected = [
+        (1, Kind::Check),
+        (2, Kind::Check),
+        (3, Kind::Build),
+        (6, Kind::Build),
+    ];
+    assert_eq!(plan(&steps), Ok(expected.to_vec()));
+}
+
+#[test]
+fn a_plan_without_what_it_needs_is_refused() {
+    let build = ("build", "cargo build", None, &["step:first"][..]);
+    let refused = |first| plan(&[first, build]).unwrap_err();
+    let missing = |step: &str, need: &str| Refused::Missing {
+        step: step.into(),
+        need: need.into(),
+    };
+    assert_eq!(plan(&[build]), Err(missing("build", "step:first")));
+    // A later step, and the step itself.
+    let first = ("first", "cargo check", None, &[][..]);
+    assert_eq!(plan(&[build, first]), Err(missing("build", "step:first")));
+    assert_eq!(
+        plan(&[("build", "cargo build", None, &["build"])]),
+        Err(missing("build", "build"))
+    );
+    assert_eq!(
+        refused(("first", "cargo check", None, &["gone"])),
+        missing("first", "gone")
+    );
+    assert_eq!(
+        refused(("first", "sh prepare.sh", None, &[])),
+        Refused::Unclassified("first".into())
+    );
+    assert_eq!(
+        refused(("first", "cargo test", None, &[])),
+        Refused::RunsTests("first".into())
+    );
+    assert_eq!(
+        refused(("first", "cargo check", None, &["resource:db/plain"])),
+        Refused::Resource {
+            step: "first".into(),
+            need: "resource:db/plain".into()
+        }
+    );
+    assert_eq!(
+        plan(&[first, first]),
+        Err(Refused::Repeated("first".into()))
+    );
+}
+
+#[test]
+fn a_plan_needs_a_producer_and_drops_no_candidate() {
+    assert_eq!(plan(&[]), Err(Refused::Empty));
+    let checks = [
+        ("fmt", "cargo fmt --check", None, &[][..]),
+        ("suite", "cargo test", None, &["step:fmt"]),
+    ];
+    assert_eq!(plan(&checks), Err(Refused::Empty));
+    let mixed = [
+        ("build", "cargo build", None, &[][..]),
+        ("assemble", "cargo build --release && cargo test", None, &[]),
+    ];
+    assert_eq!(plan(&mixed), Err(Refused::RunsTests("assemble".into())));
+}

@@ -1,8 +1,11 @@
-//! The compile command list that builder, lander and receiver share, and its
-//! classifier (contracts/README.md, "Compile group gates"). [`digest`] is the
-//! `classifier` of `req.builder.compile.v1`.
+//! The compile command list that builder, lander and receiver share, its classifier and
+//! the selection of a plan (contracts/README.md, "Compile group gates"). [`digest`] is
+//! the `classifier` of `req.builder.compile.v1`.
 
-use sha2::{Digest as _, Sha256};
+mod shell;
+
+use crate::adaptor::stamp::sha256_hex;
+use shell::{Call, Unreadable};
 
 /// The reviewed list. Its exact bytes are what [`digest`] hashes, so each rule that
 /// decides a command is a row. Raise `rules` when the code that reads the rows changes
@@ -16,6 +19,12 @@ use sha2::{Digest as _, Sha256};
 /// | `script KIND PATH` | `sh PATH` in the unit's directory, its content pinned. |
 /// | `pin PATH UNIT SHA256` | Reviewed content of a script, for one unit or for `*`. |
 /// | `tests FLAG PROGRAM WORDS` | Runs tests, unless it has FLAG. `-` is no flag. |
+/// | `target PROGRAM WORD` | Runs tests where any argument is WORD. |
+/// | `values OPTIONS` | Options before a subcommand that take the next word. |
+/// | `keywords WORDS` | Shell words before a command. |
+/// | `shell PROGRAM` | Runs a script, or the text after `-c`. |
+/// | `wrapper PROGRAM WORDS` | Runs the command in its arguments. |
+/// | `data PROGRAM WORDS` | Its arguments are never a command. |
 ///
 /// A `pin` is the SHA-256 of the file's exact bytes. Add the new one before the script
 /// changes, and remove the old one once no published base has it.
@@ -54,13 +63,56 @@ tests --no-run cargo miri test
 tests --no-run cross test
 tests -c go test
 tests - python -m unittest
+tests - python -m pytest
 tests - python3 -m unittest
+tests - python3 -m pytest
 tests - npm test
 tests - npm run test
-tests - make test
-tests - make check
 tests - ctest
 tests - pytest
+target make test
+target make check
+target ninja test
+values --config -C -Z --color --prefix -W -X
+keywords if then else elif do while until ! time
+shell sh
+shell bash
+shell dash
+shell zsh
+shell pwsh
+shell powershell
+shell eval
+shell source
+shell .
+wrapper env
+wrapper timeout
+wrapper nice
+wrapper nohup
+wrapper exec
+wrapper command
+wrapper builtin
+wrapper sudo
+wrapper setsid
+wrapper stdbuf
+wrapper xargs
+wrapper caffeinate
+wrapper rustup run
+wrapper hgl-ai cap
+data command -v
+data echo
+data printf
+data test
+data [
+data for
+data case
+data cd
+data cp
+data mv
+data rm
+data mkdir
+data cat
+data grep
+data git
 ";
 
 /// What a command does in a compile-only build: `compile` of a recipe's step.
@@ -90,7 +142,7 @@ impl Kind {
     }
 }
 
-/// Why a plan is refused.
+/// Why a plan is refused. A step is given by its name.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Refused {
     #[error("compile command list differs")]
@@ -99,15 +151,27 @@ pub enum Refused {
     RunsTests(String),
     #[error("unknown compile step {0}: recipe step lacks compile")]
     Unclassified(String),
+    #[error("the command of compile step {0} cannot be read: move it to a script")]
+    Unreadable(String),
     #[error("compile step {0} runs its script outside the unit's directory")]
     ScriptDirectory(String),
+    #[error("compile step {0} runs a pinned script in another form than `sh PATH`")]
+    ScriptForm(String),
     #[error("unreviewed compile script {path} of {unit}")]
     UnreviewedScript { unit: String, path: String },
+    #[error("no compile producer")]
+    Empty,
+    #[error("more than one step {0}")]
+    Repeated(String),
+    #[error("compile step {step} needs {need}, which is no earlier step of this gate")]
+    Missing { step: String, need: String },
+    #[error("compile step {step} needs the unreviewed {need}")]
+    Resource { step: String, need: String },
 }
 
 /// The SHA-256 of [`LIST`], in lowercase hex.
 pub fn digest() -> String {
-    hex(LIST.as_bytes())
+    sha256_hex(LIST.as_bytes())
 }
 
 /// Compare another participant's `classifier` before using its plan.
@@ -131,6 +195,8 @@ pub struct Step<'a> {
     pub mark: Option<Kind>,
     /// Whether the step has `parser = "cargo"`.
     pub cargo_parser: bool,
+    /// The recipe's `needs`, as written.
+    pub needs: &'a [String],
 }
 
 /// A command that a compile-only build may run.
@@ -157,7 +223,7 @@ impl Script {
 
     /// Compare the exact bytes of the file with the list.
     pub fn check(&self, content: &[u8]) -> Result<(), Refused> {
-        let digest = hex(content);
+        let digest = sha256_hex(content);
         if pins(self.path, &self.unit).any(|pin| pin == digest) {
             Ok(())
         } else {
@@ -169,26 +235,101 @@ impl Script {
     }
 }
 
+/// A step of a compile plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Selected {
+    /// Its place in the steps given to [`select`].
+    pub index: usize,
+    pub command: Command,
+}
+
+/// Select the producers and, once each, the steps that they need, in recipe order.
+///
+/// Give the steps that this gate would run, in recipe order: the caller applies the
+/// filters of platform, architecture, commands, triggers and paths, and keeps the needs
+/// for tools, sources, SDKs and git. A need for a resource is refused.
+pub fn select(steps: &[Step<'_>]) -> Result<Vec<Selected>, Refused> {
+    let mut chosen = Vec::with_capacity(steps.len());
+    for (at, step) in steps.iter().enumerate() {
+        if steps[..at].iter().any(|earlier| earlier.name == step.name) {
+            return Err(Refused::Repeated(step.name.to_owned()));
+        }
+        chosen.push(
+            step.classify()?
+                .filter(|command| command.kind.is_producer()),
+        );
+    }
+    if chosen.iter().all(Option::is_none) {
+        return Err(Refused::Empty);
+    }
+    // A step needs earlier steps only, so one pass from the end finds them all.
+    for at in (0..steps.len()).rev() {
+        if chosen[at].is_none() {
+            continue;
+        }
+        let step = &steps[at];
+        for need in step.needs {
+            let name = match need.split_once(':') {
+                None => need,
+                Some(("step", name)) => name,
+                Some(("resource", _)) => {
+                    return Err(Refused::Resource {
+                        step: step.name.to_owned(),
+                        need: need.clone(),
+                    });
+                }
+                Some(_) => continue,
+            };
+            let found = steps[..at].iter().position(|earlier| earlier.name == name);
+            let Some(found) = found else {
+                return Err(Refused::Missing {
+                    step: step.name.to_owned(),
+                    need: need.clone(),
+                });
+            };
+            if chosen[found].is_none() {
+                chosen[found] = Some(steps[found].prerequisite()?);
+            }
+        }
+    }
+    let selected = chosen.into_iter().enumerate();
+    Ok(selected
+        .filter_map(|(index, command)| command.map(|command| Selected { index, command }))
+        .collect())
+}
+
 impl Step<'_> {
     /// Classify the step while selecting producers. `None` is a step that is no
     /// candidate, and that the build leaves out.
     ///
     /// A mark decides the kind of a command and vouches for what its text does not show,
-    /// such as a script of its own. It permits no command that visibly runs tests, and
-    /// replaces no pin of a listed script.
+    /// such as a script of its own. It permits no command that visibly runs tests, none
+    /// whose text cannot be read, and replaces no pin of a listed script.
     pub fn classify(&self) -> Result<Option<Command>, Refused> {
-        let candidate = self.cargo_parser || matches!(self.name, "compile" | "build" | "pack");
-        if runs_tests(self.run) {
-            return if candidate || self.mark.is_some() {
-                Err(Refused::RunsTests(self.name.to_owned()))
+        let name = || self.name.to_owned();
+        let named = self.cargo_parser || matches!(self.name, "compile" | "build" | "pack");
+        let candidate = named || self.mark.is_some();
+        let Ok((calls, seen)) = look(self.run) else {
+            let hint = self.run.contains("cargo") || scripts().any(|(_, s)| self.run.contains(s));
+            return if candidate || hint {
+                Err(Refused::Unreadable(name()))
+            } else {
+                Ok(None)
+            };
+        };
+        if seen.tests {
+            // A step that only runs tests is left out. One that also builds is not.
+            return if candidate || seen.cargo || seen.script {
+                Err(Refused::RunsTests(name()))
             } else {
                 Ok(None)
             };
         }
-        if let Some((kind, path)) = script(self.run) {
-            if !matches!(self.cwd, "" | ".") {
-                return Err(Refused::ScriptDirectory(self.name.to_owned()));
+        if seen.script {
+            if !is_here(self.cwd) {
+                return Err(Refused::ScriptDirectory(name()));
             }
+            let (kind, path) = pinned(&calls).ok_or_else(|| Refused::ScriptForm(name()))?;
             return Ok(Some(Command {
                 kind: self.mark.unwrap_or(kind),
                 script: Some(Script {
@@ -197,11 +338,9 @@ impl Step<'_> {
                 }),
             }));
         }
-        match self.mark.or_else(|| listed(self.run)) {
+        match self.mark.or_else(|| listed(self.run.trim())) {
             Some(kind) => Ok(Some(Command { kind, script: None })),
-            None if candidate || calls_cargo(self.run) => {
-                Err(Refused::Unclassified(self.name.to_owned()))
-            }
+            None if candidate || seen.cargo => Err(Refused::Unclassified(name())),
             None => Ok(None),
         }
     }
@@ -211,28 +350,26 @@ impl Step<'_> {
     pub fn prerequisite(&self) -> Result<Command, Refused> {
         self.classify()?.ok_or_else(|| {
             let name = self.name.to_owned();
-            if runs_tests(self.run) {
-                Refused::RunsTests(name)
-            } else {
-                Refused::Unclassified(name)
+            match look(self.run) {
+                Err(Unreadable) => Refused::Unreadable(name),
+                Ok((_, seen)) if seen.tests => Refused::RunsTests(name),
+                Ok(_) => Refused::Unclassified(name),
             }
         })
     }
 }
 
-fn hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
-}
-
 /// The rows of one sort, without its name.
-fn rows(sort: &'static str) -> impl Iterator<Item = &'static str> {
+fn rows(sort: &str) -> impl Iterator<Item = &'static str> {
     LIST.lines().filter_map(move |row| {
         let (name, rest) = row.split_once(' ')?;
         (name == sort).then_some(rest)
     })
+}
+
+/// Whether a row of this sort is a set of words with this one.
+fn in_set(sort: &str, word: &str) -> bool {
+    rows(sort).any(|row| row.split(' ').any(|one| one == word))
 }
 
 fn pins(path: &str, unit: &str) -> impl Iterator<Item = &'static str> {
@@ -243,12 +380,31 @@ fn pins(path: &str, unit: &str) -> impl Iterator<Item = &'static str> {
     })
 }
 
-fn script(run: &str) -> Option<(Kind, &'static str)> {
-    let called = run.strip_prefix("sh ")?;
-    rows("script").find_map(|row| {
+fn scripts() -> impl Iterator<Item = (Kind, &'static str)> {
+    rows("script").filter_map(|row| {
         let (kind, path) = row.split_once(' ')?;
-        (path == called).then_some((Kind::parse(kind)?, path))
+        Some((Kind::parse(kind)?, path))
     })
+}
+
+fn is_here(cwd: &str) -> bool {
+    !cwd.starts_with('/') && cwd.split('/').all(|part| matches!(part, "" | "."))
+}
+
+/// The listed script, where the text is `sh PATH` and no more.
+fn pinned(calls: &[Call]) -> Option<(Kind, &'static str)> {
+    let [call] = calls else { return None };
+    let [program, file] = &call.words[..] else {
+        return None;
+    };
+    if call.redirected || program != "sh" || file.starts_with('/') {
+        return None;
+    }
+    let file: Vec<_> = file
+        .split('/')
+        .filter(|part| !matches!(*part, "" | "."))
+        .collect();
+    scripts().find(|(_, path)| path.split('/').eq(file.iter().copied()))
 }
 
 /// The kind of an unmarked command, where the list has it.
@@ -278,7 +434,7 @@ fn listed(run: &str) -> Option<Kind> {
             no_run = true;
             continue;
         }
-        if !rows("cargo-flags").any(|row| row.split(' ').any(|flag| flag == word)) {
+        if !in_set("cargo-flags", word) {
             return None;
         }
         suites |= matches!(word, "--tests" | "--all-targets");
@@ -294,308 +450,215 @@ fn listed(run: &str) -> Option<Kind> {
     })
 }
 
-/// The text without comment lines, with each continued line as one, and with no
-/// redirection that looks like the end of a command.
-fn plain(run: &str) -> String {
-    run.lines()
-        .filter(|line| !line.trim_start().starts_with('#'))
-        .collect::<Vec<_>>()
-        .join("\n")
-        .replace("\\\n", " ")
-        .replace(">&", ">")
-        .replace("&>", ">")
+/// What the text of a command shows that it runs.
+#[derive(Debug, Default, Clone, Copy)]
+struct Seen {
+    tests: bool,
+    /// Cargo, for something else than a test run.
+    cargo: bool,
+    /// A listed script.
+    script: bool,
 }
 
-/// The words of each simple command in a plain text. It reads no quotes, so a command
-/// inside a quoted text counts as one that runs.
-fn commands(plain: &str) -> Vec<Vec<&str>> {
-    plain
-        .split([';', '|', '&', '\n', '(', ')', '`'])
-        .map(|command| {
-            command
-                .split_ascii_whitespace()
-                .map(|word| word.trim_matches(['"', '\'', '{', '}']))
-                .filter(|word| !word.is_empty())
-                .collect()
-        })
-        .collect()
+/// How deep a text can hold another one, as in `sh -c 'sh -c …'`.
+const DEPTH: usize = 8;
+
+fn look(run: &str) -> Result<(Vec<Call>, Seen), Unreadable> {
+    let calls = shell::read(run)?;
+    let mut seen = Seen::default();
+    for call in &calls {
+        look_at(&call.words, &mut seen, DEPTH)?;
+    }
+    Ok((calls, seen))
 }
 
-fn is_program(word: &str, program: &str) -> bool {
-    let name = word.rsplit(['/', '\\']).next().unwrap_or(word);
-    name.strip_suffix(".exe").unwrap_or(name) == program
+fn look_in(text: &str, seen: &mut Seen, depth: usize) -> Result<(), Unreadable> {
+    let depth = depth.checked_sub(1).ok_or(Unreadable)?;
+    for call in shell::read(text)? {
+        look_at(&call.words, seen, depth)?;
+    }
+    Ok(())
 }
 
-fn calls_cargo(run: &str) -> bool {
-    commands(&plain(run))
-        .iter()
-        .flatten()
-        .any(|word| is_program(word, "cargo"))
-}
-
-/// Whether the text shows that the command runs tests.
-fn runs_tests(run: &str) -> bool {
-    let run = plain(run);
-    let commands = commands(&run);
-    rows("tests").any(|row| {
-        let mut row = row.split(' ');
-        let (Some(flag), Some(program)) = (row.next(), row.next()) else {
-            return false;
+fn look_at(mut words: &[String], seen: &mut Seen, depth: usize) -> Result<(), Unreadable> {
+    loop {
+        words = match words {
+            [word, rest @ ..] if is_assignment(word) || in_set("keywords", word) => rest,
+            // PowerShell.
+            [name, is, rest @ ..] if name.starts_with('$') && is == "=" => rest,
+            _ => break,
         };
-        let action: Vec<_> = row.collect();
-        commands.iter().any(|words| {
-            words.iter().enumerate().any(|(at, word)| {
-                let arguments = words[at + 1..].split(|word| *word == "--").next();
-                let arguments = arguments.unwrap_or_default();
-                is_program(word, program)
-                    && has_action(arguments, &action)
-                    && !arguments.contains(&flag)
-            })
-        })
+    }
+    let [program, arguments @ ..] = words else {
+        return Ok(());
+    };
+    seen.script |= is_script(program);
+    if has_row("data", program, arguments) {
+        return Ok(());
+    }
+    if has_row("shell", program, arguments) {
+        return look_at_shell(program, arguments, seen, depth);
+    }
+    if has_row("wrapper", program, arguments) {
+        // `env -S` takes a whole command as one word.
+        for text in arguments.iter().filter(|word| word.contains(' ')) {
+            look_in(text, seen, depth)?;
+        }
+        if let Some(at) = arguments.iter().position(|word| is_known(word)) {
+            look_at(&arguments[at..], seen, depth)?;
+        }
+        return Ok(());
+    }
+    if runs_tests(program, arguments) {
+        seen.tests = true;
+    } else if is_program(program, "cargo") {
+        seen.cargo = true;
+    } else if !is_known(program) {
+        // The program can be a wrapper that the list does not have. Only a whole Cargo
+        // or test command in its arguments counts, and no single word.
+        for (at, word) in arguments.iter().enumerate() {
+            let rest = &arguments[at + 1..];
+            seen.tests |= !rest.is_empty() && runs_tests(word, rest) && !is_lone(word);
+            seen.cargo |= is_program(word, "cargo")
+                && !runs_tests(word, rest)
+                && rest.first().is_some_and(|action| {
+                    rows("cargo").any(|row| row.split(' ').next() == Some(action))
+                });
+        }
+    }
+    Ok(())
+}
+
+fn look_at_shell(
+    program: &str,
+    arguments: &[String],
+    seen: &mut Seen,
+    depth: usize,
+) -> Result<(), Unreadable> {
+    if program == "eval" {
+        return look_in(&arguments.join(" "), seen, depth);
+    }
+    if arguments.iter().all(|word| word.starts_with('-')) {
+        // It reads its commands from standard input.
+        return Err(Unreadable);
+    }
+    seen.script |= arguments.iter().any(|word| is_script(word));
+    for (at, pair) in arguments.windows(2).enumerate() {
+        if pair[0].starts_with('-') && pair[0].contains(['c', 'C']) {
+            let last = at + 2 == arguments.len();
+            if last || pair[1].contains(char::is_whitespace) {
+                look_in(&pair[1], seen, depth)?;
+            }
+            // PowerShell takes all words that follow. They have lost their quotes here,
+            // so a text that cannot be read shows nothing.
+            let _ = look_in(&arguments[at + 1..].join(" "), seen, depth);
+        }
+    }
+    Ok(())
+}
+
+fn is_assignment(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(name, _)| {
+        let name = name.strip_suffix('+').unwrap_or(name);
+        name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
     })
 }
 
-/// Whether `action` is the program's subcommand. Options can precede it, each with a
-/// value of its own.
-fn has_action(arguments: &[&str], action: &[&str]) -> bool {
+fn is_script(word: &str) -> bool {
+    let base = |path: &str| path.rsplit(['/', '\\']).next().map(str::to_owned);
+    scripts().any(|(_, path)| base(word) == base(path) || base(&unescaped(word)) == base(path))
+}
+
+/// The word as `sh` reads it. The reader keeps a backslash before a letter.
+fn unescaped(word: &str) -> String {
+    word.replace('\\', "")
+}
+
+fn is_program(word: &str, program: &str) -> bool {
+    let is = |word: &str| {
+        let name = word.rsplit(['/', '\\']).next().unwrap_or(word);
+        name.strip_suffix(".exe").unwrap_or(name) == program
+    };
+    // `$CARGO` and `${CARGO:-cargo}` are Cargo.
+    is(word)
+        || is(&unescaped(word))
+        || program == "cargo"
+            && word.starts_with('$')
+            && word.to_ascii_lowercase().contains(program)
+}
+
+/// Whether the list says what the program does with its arguments.
+fn is_known(word: &str) -> bool {
+    let program = |sort: &str, at: usize| {
+        rows(sort).any(|row| {
+            let mut row = row.split(' ').skip(at);
+            row.next().is_some_and(|program| is_program(word, program))
+        })
+    };
+    is_program(word, "cargo")
+        || is_script(word)
+        || program("tests", 1)
+        || ["target", "shell", "data"].iter().any(|s| program(s, 0))
+}
+
+/// Whether the program alone runs tests, so that its name can be plain data elsewhere.
+fn is_lone(word: &str) -> bool {
+    rows("tests").any(|row| {
+        let mut row = row.split(' ').skip(1);
+        row.next().is_some_and(|program| is_program(word, program)) && row.next().is_none()
+    })
+}
+
+/// Whether a row `PROGRAM WORDS` of this sort has the command.
+fn has_row(sort: &str, program: &str, arguments: &[String]) -> bool {
+    let arguments: Vec<_> = arguments.iter().map(|word| unescaped(word)).collect();
+    rows(sort).any(|row| {
+        let mut row = row.split(' ');
+        let named = row.next().is_some_and(|name| is_program(program, name));
+        named && has_action(&arguments, &row.collect::<Vec<_>>())
+    })
+}
+
+fn runs_tests(program: &str, arguments: &[String]) -> bool {
+    let arguments: Vec<_> = arguments
+        .iter()
+        .take_while(|word| *word != "--")
+        .map(|word| unescaped(word))
+        .collect();
+    let target = rows("target").any(|row| {
+        row.split_once(' ').is_some_and(|(name, target)| {
+            is_program(program, name) && arguments.iter().any(|word| word == target)
+        })
+    });
+    target
+        || rows("tests").any(|row| {
+            let mut row = row.split(' ');
+            let (Some(flag), Some(name)) = (row.next(), row.next()) else {
+                return false;
+            };
+            is_program(program, name)
+                && has_action(&arguments, &row.collect::<Vec<_>>())
+                && !arguments.iter().any(|word| word == flag)
+        })
+}
+
+/// Whether `action` is the program's subcommand. Options can precede it, and a word that
+/// the shell expands.
+fn has_action(arguments: &[String], action: &[&str]) -> bool {
     let mut value = false;
     for (at, word) in arguments.iter().enumerate() {
-        if arguments[at..].starts_with(action) {
+        let rest = &arguments[at..];
+        if rest.len() >= action.len() && rest.iter().zip(action).all(|(word, want)| word == want) {
             return true;
         }
-        let option = word.starts_with('-');
-        if !(option || value || word.starts_with(['+', '$'])) {
+        if !(value || word.starts_with(['-', '+', '$'])) {
             return false;
         }
-        value = option;
+        value = !value && in_set("values", word);
     }
     action.is_empty()
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn step(run: &str) -> Step<'_> {
-        Step {
-            unit: "demo",
-            name: "step",
-            run,
-            cwd: ".",
-            mark: None,
-            cargo_parser: false,
-        }
-    }
-
-    fn kind(step: Step<'_>) -> Result<Option<Kind>, Refused> {
-        Ok(step.classify()?.map(|command| command.kind))
-    }
-
-    #[test]
-    fn each_row_can_be_read() {
-        for row in LIST.lines() {
-            let words: Vec<_> = row.split(' ').collect();
-            let good = match words[0] {
-                "rules" => words.len() == 2 && words[1].parse::<u32>().is_ok(),
-                "command" => {
-                    let (kind, text) = row["command ".len()..].split_once(' ').unwrap();
-                    let kind = Kind::parse(kind);
-                    kind.is_some() && listed(text) == kind && !runs_tests(text)
-                }
-                "cargo" => words.len() == 3 && Kind::parse(words[2]).is_some(),
-                "cargo-flags" => words[1..].iter().all(|flag| flag.starts_with("--")),
-                "script" => {
-                    words.len() == 3
-                        && Kind::parse(words[1]).is_some()
-                        && rows("pin").any(|pin| pin.split(' ').next() == Some(words[2]))
-                }
-                "pin" => {
-                    let hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
-                    words.len() == 4 && words[3].len() == 64 && words[3].bytes().all(hex)
-                }
-                "tests" => words.len() >= 3,
-                _ => false,
-            };
-            assert!(good, "{row}");
-        }
-    }
-
-    #[test]
-    fn the_digest_is_of_the_list_bytes() {
-        assert_eq!(
-            hex(b"abc"),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-        assert_eq!(digest(), hex(LIST.as_bytes()));
-        assert_eq!(check_digest(&digest()), Ok(()));
-        for other in [String::new(), digest().to_uppercase(), hex(b"abc")] {
-            let refused = check_digest(&other).unwrap_err();
-            assert_eq!(refused.to_string(), "compile command list differs");
-        }
-    }
-
-    #[test]
-    fn unmarked_commands_take_their_kind_from_the_list() {
-        for (run, expected) in [
-            ("cargo fmt --check", Kind::Check),
-            ("cargo check --workspace --locked", Kind::Check),
-            ("cargo build", Kind::Build),
-            ("cargo build --release --locked", Kind::Build),
-            ("cargo build --tests", Kind::Build),
-            ("cargo test --no-run", Kind::Build),
-            (
-                "cargo build --all-targets --message-format=json",
-                Kind::Suites,
-            ),
-            (
-                "cargo test --locked --no-run --message-format=json-render-diagnostics",
-                Kind::Suites,
-            ),
-            ("sh pack.sh", Kind::Suites),
-        ] {
-            assert_eq!(kind(step(run)), Ok(Some(expected)), "{run}");
-        }
-    }
-
-    #[test]
-    fn unclassified_candidates_are_refused() {
-        let refused = || Refused::Unclassified("step".into());
-        for run in [
-            "cargo xtask",
-            "cargo build --no-run",
-            "cargo build --locked && ./run",
-            "cargo build\n./run",
-            "cargo fmt --check --all",
-            "cd sub && /opt/bin/cargo build",
-            "cargo.exe build --quiet",
-        ] {
-            assert_eq!(kind(step(run)), Err(refused()), "{run}");
-        }
-        for run in ["sh report.sh", "sh ./pack.sh", "sh pack.sh --fast"] {
-            assert_eq!(kind(step(run)), Ok(None), "{run}");
-            assert_eq!(step(run).prerequisite(), Err(refused()), "{run}");
-            let parsed = Step {
-                cargo_parser: true,
-                ..step(run)
-            };
-            assert_eq!(kind(parsed), Err(refused()), "{run}");
-            for name in ["compile", "build", "pack"] {
-                let named = Step { name, ..step(run) };
-                assert_eq!(kind(named), Err(Refused::Unclassified(name.into())));
-            }
-        }
-    }
-
-    #[test]
-    fn a_mark_permits_no_test_run() {
-        let refused = || Refused::RunsTests("step".into());
-        for run in [
-            "cargo test",
-            "cargo test -- --no-run",
-            "cargo t --locked",
-            "cargo bench",
-            "cargo nextest run",
-            "cargo +nightly miri test",
-            "cargo --locked --config net.offline=true test",
-            "cargo \"$toolchain\" test",
-            "cargo test --no-run && cargo test",
-            "cargo test --no-run --message-format=json | tee log; cargo test 2>&1",
-            "# cargo test --no-run\ncargo test",
-            "cargo build \\\n  --locked\ncargo \\\n  test",
-            "cargo test\r\ncargo build --no-run",
-            "sh -c 'cargo test'",
-            "x=$(cargo test)",
-            "x=`cargo test`",
-            "{ cargo test; }",
-            "FOO=1 timeout 60 /opt/bin/cargo test",
-            "C:\\bin\\cargo.exe test",
-            "python3 -m unittest",
-            "python -m pytest",
-            "make -j 8 test",
-            "go test ./...",
-            "ctest --output-on-failure",
-        ] {
-            for mark in [Kind::Check, Kind::Build, Kind::Suites] {
-                let marked = Step {
-                    mark: Some(mark),
-                    ..step(run)
-                };
-                assert_eq!(kind(marked), Err(refused()), "{run}");
-            }
-            let parsed = Step {
-                cargo_parser: true,
-                ..step(run)
-            };
-            assert_eq!(kind(parsed), Err(refused()), "{run}");
-            // An ordinary test step is left out, and can be no prerequisite.
-            assert_eq!(kind(step(run)), Ok(None), "{run}");
-            assert_eq!(step(run).prerequisite(), Err(refused()), "{run}");
-        }
-    }
-
-    #[test]
-    fn a_mark_classifies_what_the_list_does_not() {
-        for run in [
-            "sh build-test-programs.sh",
-            "set -e\ncargo test --locked --no-run --message-format=json",
-            "cargo test \\\n  --locked \\\n  --no-run",
-            "cargo test 2>&1 --no-run",
-            "# then cargo test\ncargo build --profile test -p demo",
-            "cargo build --test contracts --quiet",
-            "$p = @(cargo test --lib --no-run |\n  ConvertFrom-Json)",
-            "go test -c ./...",
-            "make all",
-            // The mark goes before the list.
-            "cargo build",
-        ] {
-            for mark in [Kind::Check, Kind::Build, Kind::Suites] {
-                let marked = Step {
-                    mark: Some(mark),
-                    ..step(run)
-                };
-                let command = marked.prerequisite().unwrap();
-                assert_eq!((command.kind, command.script), (mark, None), "{run}");
-            }
-        }
-        assert!(!Kind::Check.is_producer());
-        assert!(Kind::Build.is_producer() && Kind::Suites.is_producer());
-    }
-
-    #[test]
-    fn a_listed_script_needs_its_reviewed_content() {
-        for mark in [None, Some(Kind::Build)] {
-            let packer = Step {
-                mark,
-                ..step("sh pack.sh")
-            };
-            let command = packer.classify().unwrap().unwrap();
-            assert_eq!(command.kind, mark.unwrap_or(Kind::Suites));
-            let script = command.script.unwrap();
-            assert_eq!(script.path(), "pack.sh");
-            assert_eq!(
-                script.check(b"cargo test\n").unwrap_err().to_string(),
-                "unreviewed compile script pack.sh of demo"
-            );
-            let elsewhere = Step {
-                cwd: "sub",
-                ..packer
-            };
-            let refused = Refused::ScriptDirectory("step".into());
-            assert_eq!(elsewhere.classify(), Err(refused));
-        }
-    }
-
-    #[test]
-    fn a_pin_of_one_unit_holds_for_no_other() {
-        for row in rows("pin") {
-            let words: Vec<_> = row.split(' ').collect();
-            let [path, unit, digest] = words[..] else {
-                panic!("{row}");
-            };
-            let held = |unit| pins(path, unit).any(|pin| pin == digest);
-            assert!(held(unit), "{row}");
-            assert_eq!(held("demo"), unit == "*", "{row}");
-            assert!(pins("other.sh", unit).next().is_none());
-        }
-    }
-}
+mod tests;
