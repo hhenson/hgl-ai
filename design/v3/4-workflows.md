@@ -620,10 +620,12 @@ sequenceDiagram
   they are rolled one at a time.
 - Deploy rolls what runs: services and commands, but for **install** and **integration**,
   which a person renews as root (`install integration FILE` for **integration**,
-  [install's card](3-contracts.md#install)). A change to **contracts** or the **kit**
-  has nothing to roll. It reaches a host inside the next unit built with it. So a newer
-  kit reaches a unit by a landing of that unit: one line in its directory names the kit's
-  commit. For an urgent fix the operator orders those landings.
+  [install's card](3-contracts.md#install)). A change to **contracts**, the **kit**
+  or a library has nothing to roll. Its gate builds and tests the units that use it, and
+  rolls none of them. It reaches a host inside the next version of a unit, which is built
+  with the kit and the libraries of its own commit (V4). So a newer kit reaches a unit by
+  the next landing of that unit, and no line of the unit names the kit's commit. For an
+  urgent fix the operator orders those landings.
 - A version that stops providing a contract is rolled only when no installed version of
   another unit, and none kept for roll-back, still consumes it. So a pin or a kept version
   holds a retirement back.

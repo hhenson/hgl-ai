@@ -156,6 +156,8 @@ flowchart BT
     Unit --> Contracts
     Unit --> Lib[a library<br/>that lists the unit]
     Lib --> Contracts
+    Lib -->|where that one lists it| Lib2[another library]
+    Lib2 --> Contracts
     Checks[checks<br/>the repository's own rules] --> Contracts
 ```
 

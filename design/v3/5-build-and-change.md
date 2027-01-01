@@ -44,9 +44,10 @@ spelling is settled with the contracts (hgl-ai#2386).
 1. **No workspace sits over the units.** Each unit has its own manifest and lock file. A
    build of one unit reads no other unit's source.
 2. **The kit and the libraries are read from the same commit,** by path in the unit's own
-   tree (V4). A unit builds against the libraries that list it and no other. So a change
-   to a library is gated with each unit that it lists, and a change to the kit with every
-   unit.
+   tree (V4). A unit builds against the libraries that list it and no other. The
+   gate of a library is the library itself and each user that it lists, a unit or another
+   library. The gate of the kit is the kit and every unit. A gate rolls nothing: a unit that
+   runs takes the change with its own next version (workflow 6).
 3. **Contracts are read from the same commit.** That is safe because a contract only grows
    inside a major version (V5), and `checks` refuses a change to one that does anything
    else. A unit names the major version it uses, such as `builder.built.v1`, and nothing
@@ -203,7 +204,7 @@ the change that adds the record still builds the package.
 
 - the change touches one unit, or one library, or the contracts, or the kit, or documents. This is the one
   rule of a change: it runs in each build of a task's change, and not in a build of `main`
-  for an artifact or a release;
+  for an artifact or a release. A library is not yet an area of its own there (hgl-ai#8458);
 - a contract change inside a major version only adds, and adds an example for what it
   adds; a new major version is new files beside the old; a major version's files are
   removed only when no `unit.toml` names it;
@@ -226,7 +227,7 @@ the change that adds the record still builds the package.
 
 **One change, one unit (V6).** A pull request touches exactly one of: one directory under
 `units/` or `libs/`, `contracts/`, `kit/`, or documents. `checks` refuses anything else when the pull
-request opens. The rule is strict: a contract change and the unit that provides it are two
+request opens; for `libs/` it does so once hgl-ai#8458 has landed. The rule is strict: a contract change and the unit that provides it are two
 changes (owner, 2026-12-18). Only the operator's override or the owner's own hand can land
 a change that crosses units. It is recorded as that, and each unit that it touches is
 built and proven for itself (workflow 6).

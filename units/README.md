@@ -47,6 +47,9 @@ and files.
 5. **Code has one home.** What one unit needs lives in that unit.
    What two or more need lives once, in a library that lists its users.
    A library owns no fact: no contract, no hub identity, no process, no settings file.
+   `checks` holds this with two rules, both to come with hgl-ai#8458: `new-copy` fails every new
+   copy of 10 lines or more, wherever the two places are, and `library` holds the list of
+   users in `lib.toml` and the manifests equal.
    Code is moved with its tests, and not written again without a reason. From v2 a unit
    copies v2's files with their tests, keeps the logic, and changes what its contract
    needs: what it called directly in another crate becomes a message or a command of
@@ -84,7 +87,8 @@ Besides its files, a library needs three things that the operator and the owner 
 
 The tools come first: the contract of `lib.toml` (hgl-ai#8457), `checks` (hgl-ai#8458) and the
 lander's gate (hgl-ai#8459).
-Until then `checks change` takes `libs/` for no area of its own, and review alone holds rules 2 and 5.
+Until then `checks change` takes `libs/` for no area of its own, `new-copy` keeps its advisory tiers
+(`units/checks/README.md`), and review holds the rest of rules 2 and 5.
 
 ## The rest of the repository
 
