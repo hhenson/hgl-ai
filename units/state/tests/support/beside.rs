@@ -1065,16 +1065,23 @@ async fn the_tail_is_measured_after_the_read() {
     held.reached().await;
     apply(&old, &c, issue(403), 3).await;
     apply(&old, &c, issue(404), 4).await;
-    // The first place leaves the index and the second is in both sources.
-    crate::past::move_in(c.hub.as_ref(), &[], std::slice::from_ref(&(1..=2)), &[2]).await;
+    // The folded prefix ends inside the part. Place 2 is also in the index.
+    let rows =
+        crate::past::move_in(c.hub.as_ref(), &[], std::slice::from_ref(&(1..=3)), &[2]).await;
+    let part = rows[0].key();
+    assert_eq!(entries(&counted), [2]);
     held.open();
     assert!(futures::poll!(&mut standby).is_pending());
+    assert!(!counted.take_reads().contains(&part));
+    clock.advance(Duration::seconds(1));
+    assert!(futures::poll!(&mut standby).is_pending());
+    assert!(counted.take_reads().contains(&part));
     assert!(get(&c, "handoff").await["ready"].is_null());
     for _ in 0..2 {
         clock.advance(Duration::seconds(1));
         assert!(futures::poll!(&mut standby).is_pending());
     }
-    assert_eq!(entries(&counted), [2, 3, 4]);
+    assert_eq!(entries(&counted), [4]);
     assert_eq!(get(&c, "handoff").await["ready"], "catch-up");
     stop.unbounded_send(()).unwrap();
     standby.await.unwrap();

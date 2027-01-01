@@ -102,6 +102,8 @@ impl Projector {
         let reading = self.limits(hub, false).await;
         let pace = reading.policy.beside.per_second();
         let writer = hub.doc_get(WRITER).await?.context("missing writer")?;
+        // Counting a prefix that ends inside a part reads that part.
+        let _beside = reading.beside();
         let past = past::History::list(hub, &reading).await?;
         if text(&writer.value["epoch"]) != picture.epoch
             || past.count(picture.through).await? != picture.entries
