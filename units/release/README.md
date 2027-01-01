@@ -394,7 +394,8 @@ repository that `serves` does not name. One that cannot be read stays, and is lo
   event waits for no look, and neither does what comes after it. One that cannot be read
   stays as it is and stops the run: a blocker that was closed since is in no list. The start of the
   next run takes it away. `run-REPO` says it meanwhile, also without a run. What was
-  said is taken off once the run that is there has it. A tag is let out by a write to this document
+  said is taken off once the run that is there has it. Where new events get in first three times,
+  the look ends, `run-REPO` says so, and it is all taken again after `retry_every`. A tag is let out by a write to this document
   too, over the revision that had nothing to take, and only where what the run waits for has not
   changed since the recheck began, whichever process changed it. So an issue event is either before
   the tag and decided on, or too late for this release.

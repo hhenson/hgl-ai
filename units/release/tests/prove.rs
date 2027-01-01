@@ -3942,6 +3942,26 @@ async fn what_the_forge_said_is_taken_once_the_hub_is_back() {
     }
 }
 
+const TESTS: &str = "doc.release.tests.hgraph";
+const VERDICT: &str = "tester/evt.tester.verdict.v1.examples/ok/gate-pass.json";
+const NOT_RUN: &str = "tester/evt.tester.not_run.v1.examples/ok/no-tester.json";
+
+/// The tester says by `event`, an example, that the run of the release build has ended, and the
+/// service keeps it. No look is made meanwhile.
+async fn named(case: &Case, event: &str, build: &str, run: &str) {
+    let mut whole = example(event);
+    let body = &mut whole["body"];
+    (body["repo"], body["build"], body["id"]) = (json!("hgraph"), json!(build), json!(run));
+    (body["purpose"], body["unit"]) = (json!("release"), json!("repository"));
+    let settings = std::fs::read_to_string(case.bench.file()).unwrap();
+    std::fs::write(case.bench.file(), "[release.prepare]\nserves = []\n").unwrap();
+    deliver(case, vec![("tester.test-a", whole)]).await;
+    std::fs::write(case.bench.file(), settings).unwrap();
+    let kept = case.bench.unit().doc_get(TESTS).await.unwrap();
+    let kept = kept.expect("the service keeps the run").value;
+    assert_eq!(kept["builds"][build], json!([run]), "{kept}");
+}
+
 /// The tester's word names the run of a build, so a pass is judged without the records of every
 /// other run, also after a restart. Where the named one is no pass, they are all looked at: a
 /// retry that has not ended has no event.
@@ -3949,18 +3969,11 @@ async fn what_the_forge_said_is_taken_once_the_hub_is_back() {
 async fn a_pass_that_the_tester_named_needs_no_list_of_all_runs() {
     let case = Case::new().await;
     let run = case.prepare().await;
-    let named = async |build: &str, id: &str| {
-        let mut whole = example("tester/evt.tester.verdict.v1.examples/ok/gate-pass.json");
-        let body = &mut whole["body"];
-        (body["repo"], body["build"], body["id"]) = (json!("hgraph"), json!(build), json!(id));
-        let msg = case.event(whole, "evt.tester.verdict.v1");
-        case.bench.preparer().tested(&msg).await.unwrap();
-    };
     let (linux, macos) = (build(&run, "linux-x86_64"), build(&run, "macos-arm64"));
     for id in [&linux, &macos] {
         case.fleet.built(id, |_| {}).await;
         let tests = case.fleet.tested(&case.bench, id, |_| {}).await;
-        named(id, &tests).await;
+        named(&case, VERDICT, id, &tests).await;
     }
     let list = case.bench.bus.gate("keys:doc.tester.run.");
     let unit = case.bench.preparer();
@@ -3982,11 +3995,7 @@ async fn a_failure_that_the_tester_named_gives_way_to_a_retry_that_runs() {
     case.fleet.built(&id, |_| {}).await;
     let not_run = |r: &mut Value| r["status"] = json!("not-run");
     let first = case.fleet.tested(&case.bench, &id, not_run).await;
-    let mut whole = example("tester/evt.tester.verdict.v1.examples/ok/gate-pass.json");
-    let body = &mut whole["body"];
-    (body["repo"], body["build"], body["id"]) = (json!("hgraph"), json!(id), json!(first));
-    let msg = case.event(whole, "evt.tester.verdict.v1");
-    case.bench.preparer().tested(&msg).await.unwrap();
+    named(&case, NOT_RUN, &id, &first).await;
     assert_eq!(row(&case.look().await, "linux-x86_64")["state"], "not_run");
     let runs = |r: &mut Value| {
         (r["status"], r["steps"]) = (json!("running"), json!([]));
