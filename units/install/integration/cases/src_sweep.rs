@@ -121,7 +121,11 @@ mod fixtures {
         let units = ["coordinator", "forge", "state"];
         let live = LaidOut::start(&layout, &units).await;
         let js = live.admin();
-        assert!(locks(js, &units).await?.is_empty());
+        let look = async || {
+            let (found, failed) = locks(&units, async |name| lock(js, name).await).await;
+            failed.map_or(Ok(found), Err)
+        };
+        assert!(look().await?.values().all(Vec::is_empty));
 
         let other = BucketMaintenance::acquire(js, "coordinator").await?;
         // As the kit's sweep leaves them that stopped as it released its lock.
@@ -153,14 +157,8 @@ mod fixtures {
                 })
                 .into(),
         };
-        let found = locks(js, &units).await?;
-        let rows = rows(
-            &Settings::default(),
-            &units,
-            Some(&record),
-            Some(&found),
-            now,
-        );
+        let found = look().await?;
+        let rows = rows(&Settings::default(), &units, Some(&record), &found, now);
         let [fine, coordinator, forge] = &rows[..] else {
             panic!("{rows:?}");
         };
@@ -180,7 +178,7 @@ mod fixtures {
             assert!(parts.iter().all(|part| line.contains(part)), "{line}");
         }
         other.finish().await?;
-        assert!(!locks(js, &units).await?.contains_key("coordinator"));
+        assert!(look().await?["coordinator"].is_empty());
         Ok(())
     }
 }

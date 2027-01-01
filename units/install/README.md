@@ -2067,8 +2067,8 @@ pause_seconds = 600     # between two rounds, 1 to 43200
 leave_out = []          # units whose buckets are left alone
 ```
 
-One call of the sweep reads at most 100 records, and no more than the purges of one second. One
-of a pass reads at most 10. So a burst is never more than a second's purges.
+One call of the sweep reads at most 100 records, and one of a pass at most 10. Neither reads more
+than the purges of the last second leave of `purges_a_second`, so no second has more than that.
 
 `.local/state/hgl-v3/logs/sweep.log` has a line for each bucket after its first whole turn, the
 passes included, and then once a day: keys, messages, bytes, markers purged by the sweep and

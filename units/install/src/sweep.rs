@@ -2,7 +2,7 @@
 //! (hgl-ai#7911). It goes over the buckets in turn with the kit's sweep, then runs the passes
 //! of [`maintenance`]. Nothing else is done with the administrator's key here.
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     future::Future,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
@@ -58,9 +58,8 @@ pub const STOP: Duration = Duration::from_secs(600);
 const GAP: Duration = Duration::from_millis(50);
 /// Until the hub's directory is asked for again, which another command has alone.
 const AGAIN: Duration = Duration::from_secs(1);
-/// Before each round, which is the allowance that a service before this one, or a round that
-/// failed, may have used.
-const ALLOWANCE: Duration = Duration::from_secs(1);
+/// The time that `purges_a_second` counts over.
+const SECOND: Duration = Duration::from_secs(1);
 
 /// `[sweep]` of the hub's profile.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -123,15 +122,6 @@ impl Settings {
             );
         }
         Ok(())
-    }
-
-    fn records(&self) -> u32 {
-        self.purges_a_second.min(RECORDS)
-    }
-
-    /// How long so many purges are to take.
-    fn time_of(&self, purges: u64) -> Duration {
-        Duration::from_secs_f64(purges as f64 / f64::from(self.purges_a_second))
     }
 }
 
@@ -233,6 +223,8 @@ struct Service<'a, B: Buckets, S> {
     stop: S,
     stopped: bool,
     turns: Vec<Turn<'a, B::Place>>,
+    /// The purges that count against the allowance still, each with the end of its call.
+    spent: VecDeque<(Instant, u32)>,
     record: Record,
 }
 
@@ -264,6 +256,8 @@ impl<'a, B: Buckets, S: Future<Output = ()> + Unpin> Service<'a, B, S> {
             stop,
             stopped: false,
             record,
+            // What a service just before this one purged is not known.
+            spent: VecDeque::from([(Instant::now(), u32::MAX)]),
         })
     }
 
@@ -301,10 +295,37 @@ impl<'a, B: Buckets, S: Future<Output = ()> + Unpin> Service<'a, B, S> {
         Err(End::Asked)
     }
 
-    /// After a call that did so many purges. When in the call is not known, so its own time
-    /// does not count, and no second has more than its allowance.
-    async fn pace(&mut self, settings: &Settings, purges: u64) -> Result<(), End> {
-        self.wait(settings.time_of(purges).max(GAP)).await
+    /// How many records the next call may read, of `most`. Each can become a purge, and with
+    /// those of the last second they are never more than one second's allowance. For less than
+    /// half of what it asks for it waits, as each call has its own cost.
+    async fn allowed(&mut self, settings: &Settings, most: u32) -> Result<u32, End> {
+        let rate = settings.purges_a_second;
+        let most = most.min(rate);
+        loop {
+            while let Some((at, _)) = self.spent.front()
+                && at.elapsed() >= SECOND
+            {
+                self.spent.pop_front();
+            }
+            let spent = self
+                .spent
+                .iter()
+                .fold(0, |all: u32, s| all.saturating_add(s.1));
+            let left = rate.saturating_sub(spent).min(most);
+            match self.spent.front() {
+                Some((at, _)) if left < most.div_ceil(2) => {
+                    self.wait(SECOND.saturating_sub(at.elapsed())).await?;
+                }
+                _ => return Ok(left),
+            }
+        }
+    }
+
+    /// After a call that did at most so many purges, whenever in it that was.
+    fn spend(&mut self, purges: u32) {
+        if purges > 0 {
+            self.spent.push_back((Instant::now(), purges));
+        }
     }
 
     /// Put each bucket that is to be swept on record, also one whose turn never comes.
@@ -328,7 +349,6 @@ impl<'a, B: Buckets, S: Future<Output = ()> + Unpin> Service<'a, B, S> {
     async fn round(&mut self) -> Result<(), End> {
         let settings = self.hub.settings()?;
         self.track(&settings);
-        self.wait(ALLOWANCE).await?;
         // The one that waits longest comes first, so a service that is often started again
         // gets to each.
         let record = &self.record.buckets;
@@ -357,10 +377,6 @@ impl<'a, B: Buckets, S: Future<Output = ()> + Unpin> Service<'a, B, S> {
                 self.say(&format!("{unit}: passed over: {news}"));
             }
             self.keep();
-            if self.record.buckets[unit].trouble.is_some() {
-                // What a call that failed had purged is not known.
-                self.wait(ALLOWANCE).await?;
-            }
         }
         Ok(())
     }
@@ -376,21 +392,26 @@ impl<'a, B: Buckets, S: Future<Output = ()> + Unpin> Service<'a, B, S> {
         if self.turns[i].before.is_none() {
             self.turns[i].before = Some(self.size(unit).await?);
         }
-        let how = Sweep {
-            min_age: Duration::from_secs(u64::from(settings.marker_hours) * 3600),
-            recover_after: RECOVER,
-            records: (settings.records() as usize)
-                .try_into()
-                .expect("at least one"),
-        };
         let lock_kept = loop {
+            let records = self.allowed(settings, RECORDS).await?;
+            let how = Sweep {
+                min_age: Duration::from_secs(u64::from(settings.marker_hours) * 3600),
+                recover_after: RECOVER,
+                records: (records as usize).try_into().expect("at least one"),
+            };
             let page = match self.hub.sweep(unit, how, self.turns[i].place).await {
                 Err(e) if in_use(&e) => {
                     self.wait(AGAIN).await?;
                     continue;
                 }
-                page => page?,
+                Err(e) => {
+                    // What it purged before that is not known.
+                    self.spend(records);
+                    return Err(e.into());
+                }
+                Ok(page) => page,
             };
+            self.spend(page.markers.try_into().unwrap_or(records));
             let turn = &mut self.turns[i];
             turn.place = Some(page.next);
             turn.markers += page.markers;
@@ -401,7 +422,7 @@ impl<'a, B: Buckets, S: Future<Output = ()> + Unpin> Service<'a, B, S> {
                     family.bytes += read.bytes;
                 }
             }
-            self.pace(settings, page.markers).await?;
+            self.wait(GAP).await?;
             if page.end {
                 break page.lock_kept;
             }
@@ -423,8 +444,15 @@ impl<'a, B: Buckets, S: Future<Output = ()> + Unpin> Service<'a, B, S> {
             return passes;
         }
         let left = (lock_kept || passes.is_err()).then_some("passes not finished");
-        self.report(i, left).await?;
-        passes
+        let said = self.report(i, left).await;
+        // Why a pass failed says more, such as why a lock stayed.
+        match (passes, said) {
+            (Err(End::Failed(why)), Err(End::Failed(e))) => Err(End::Failed(anyhow::anyhow!(
+                "{why:#}. Its figures could not be read either: {e:#}"
+            ))),
+            (Ok(()), said) => said,
+            (passes, _) => passes,
+        }
     }
 
     async fn size(&mut self, unit: &str) -> Result<Size, End> {
@@ -440,20 +468,24 @@ impl<'a, B: Buckets, S: Future<Output = ()> + Unpin> Service<'a, B, S> {
     async fn passes(&mut self, i: usize, settings: &Settings) -> Result<(), End> {
         for p in 0..self.turns[i].passes.len() {
             loop {
-                let turn = &mut self.turns[i];
-                let pass = &mut turn.passes[p];
-                let records = settings.purges_a_second.min(PASS_RECORDS);
+                let records = self.allowed(settings, PASS_RECORDS).await?;
+                let pass = &mut self.turns[i].passes[p];
                 let purged = match self.hub.reclaim(pass, records as usize).await {
                     Err(e) if in_use(&e) => {
                         self.wait(AGAIN).await?;
                         continue;
                     }
-                    purged => purged?,
+                    // It says what went, and not how often it asked for a purge.
+                    purged => {
+                        self.spend(records);
+                        purged?
+                    }
                 };
+                let turn = &mut self.turns[i];
+                let pass = &turn.passes[p];
                 *turn.passed.entry(pass.kind()).or_default() += purged;
                 let end = pass.cursor.is_none();
-                // It says what went, and not how often it asked for a purge.
-                self.pace(settings, records.into()).await?;
+                self.wait(GAP).await?;
                 if end {
                     break;
                 }
@@ -670,35 +702,54 @@ impl Lock {
     }
 }
 
+/// By unit. One that could not be looked at is not there.
 type Locks = BTreeMap<String, Vec<Lock>>;
 
+async fn lock(js: &Context, name: String) -> Result<Option<Lock>> {
+    let stream = match js.get_stream(&name).await {
+        Ok(stream) => stream,
+        Err(e)
+            if matches!(e.kind(), GetStreamErrorKind::JetStream(e)
+                if e.error_code() == ErrorCode::STREAM_NOT_FOUND) =>
+        {
+            return Ok(None);
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let info = stream.cached_info();
+    let nanos = info.created.unix_timestamp_nanos().try_into()?;
+    Ok(Some(Lock {
+        name,
+        subject: info.config.subjects.join(", "),
+        since: Time::from_timestamp_nanos(nanos),
+    }))
+}
+
 /// The locks that are there now. Doctor has the hub's directory, so the service is in no call
-/// and none is of its work.
-async fn locks(js: &Context, units: &[&str]) -> Result<Locks> {
+/// and none is of its work. It ends at the first that cannot be read, and gives those before
+/// it with the error: where the hub went away, each more would wait as long.
+async fn locks(
+    units: &[&str],
+    look: impl AsyncFn(String) -> Result<Option<Lock>>,
+) -> (Locks, Option<anyhow::Error>) {
     let mut out = Locks::new();
     for unit in units {
         let lock = format!("MAINT_{}", bucket(unit));
+        let mut found = vec![];
         for name in [lock.clone(), format!("{lock}=guard")] {
-            let stream = match js.get_stream(&name).await {
-                Ok(stream) => stream,
-                Err(e)
-                    if matches!(e.kind(), GetStreamErrorKind::JetStream(e)
-                        if e.error_code() == ErrorCode::STREAM_NOT_FOUND) =>
-                {
-                    continue;
+            match look(name.clone()).await {
+                Ok(there) => found.extend(there),
+                Err(e) => {
+                    if !found.is_empty() {
+                        out.insert(unit.to_string(), found);
+                    }
+                    return (out, Some(e.context(format!("looking for {name}"))));
                 }
-                Err(e) => return Err(e.into()),
-            };
-            let info = stream.cached_info();
-            let nanos = info.created.unix_timestamp_nanos().try_into()?;
-            out.entry(unit.to_string()).or_default().push(Lock {
-                name,
-                subject: info.config.subjects.join(", "),
-                since: Time::from_timestamp_nanos(nanos),
-            });
+            }
         }
+        out.insert(unit.to_string(), found);
     }
-    Ok(out)
+    (out, None)
 }
 
 /// Doctor's rows on the hub's host. `js` is the administrator's, if the hub answers.
@@ -719,18 +770,19 @@ pub async fn checks(host: &Host, js: Option<&Context>) -> Vec<Check> {
         let units = units(&layout);
         let settings = Settings::read(&host.managed, &host.base)?;
         let record = kept(&host.managed, &host.home)?;
-        let locks = match js {
-            Some(js) => Some(locks(js, &units).await.context("reading the locks")?),
-            None => None,
+        let (locks, failed) = match js {
+            Some(js) => locks(&units, async |name| lock(js, name).await).await,
+            None => Default::default(),
         };
-        let now = UtcClock.now();
-        anyhow::Ok(rows(
-            &settings,
-            &units,
-            record.as_ref(),
-            locks.as_ref(),
-            now,
-        ))
+        let mut out = rows(&settings, &units, record.as_ref(), &locks, UtcClock.now());
+        if let Some(e) = failed {
+            out.push(Check::warn(
+                "sweep locks",
+                format!("not all could be looked at: {e:#}"),
+                "run doctor again once the hub answers",
+            ));
+        }
+        anyhow::Ok(out)
     };
     let read = read.await.context("what the sweep did is not known");
     out.extend(read.unwrap_or_else(|e| vec![Check::warn("sweep", format!("{e:#}"), LOG)]));
@@ -739,12 +791,12 @@ pub async fn checks(host: &Host, js: Option<&Context>) -> Vec<Check> {
 
 const LOG: &str = "read .local/state/hgl-v3/logs/sweep.log";
 
-/// Without `locks` the hub does not answer, and what stopped the last turn is said instead.
+/// Of a unit that `locks` lacks, what stopped its last turn is said instead.
 fn rows(
     settings: &Settings,
     units: &[&str],
     record: Option<&Record>,
-    locks: Option<&Locks>,
+    locks: &Locks,
     now: Time,
 ) -> Vec<Check> {
     let (mut fine, mut out) = (vec![], vec![]);
@@ -757,8 +809,8 @@ fn rows(
     }
     for unit in units {
         let name = format!("sweep {unit}");
-        let held = locks.and_then(|locks| locks.get(*unit));
-        let held = held.map(|held| {
+        let looked = locks.get(*unit);
+        let held = looked.filter(|held| !held.is_empty()).map(|held| {
             let held: Vec<_> = held.iter().map(Lock::held).collect();
             held.join(". ")
         });
@@ -779,7 +831,7 @@ fn rows(
                 None => ("not on the service's record".into(), record.is_some(), None),
             }
         };
-        let trouble = trouble.filter(|_| late || locks.is_none());
+        let trouble = trouble.filter(|_| late || looked.is_none());
         if let Some(held) = held {
             let late = if late { ", over a day ago" } else { "" };
             out.push(Check::warn(

@@ -1,39 +1,65 @@
-//! The sweep as apply installs it, on a live hub: the command of its own unit, as a process
-//! that ends and is started again.
-use super::{first::Beside, *};
-use async_nats::{Subscriber, jetstream::Context as Jetstream};
+//! The sweep as apply installs it, on a live hub: the command of its own unit as a process
+//! that ends and is started again, and the unit in the hands of a user manager.
+use super::{
+    first::{Beside, Port, port, said},
+    *,
+};
+use async_nats::{Client, Subscriber, jetstream::Context as Jetstream};
 use std::{
-    io::{BufRead, BufReader, Lines},
-    process::{Child, ChildStdout, Command, Stdio},
+    os::{
+        linux::net::SocketAddrExt as _,
+        unix::net::{SocketAddr, UnixDatagram},
+    },
+    process::{Child as Process, Stdio},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncBufReadExt as _, BufReader, Lines},
+    process::{Child, ChildStdout, Command},
 };
 
 const LIVE: u64 = 3;
 /// Four seconds of purges at the default pace, and a few in another bucket.
 const MARKERS: [(&str, u64); 2] = [("builder", 400), ("state", 20)];
+/// Each purge of the first bucket that somebody asks the hub for.
+const PURGE: &str = "$JS.API.STREAM.PURGE.KV_doc_builder";
+/// The lock of the other bucket, which is taken once the first is finished.
+const LATER: &str = "$JS.API.STREAM.CREATE.MAINT_doc_state";
 
-/// A hub after apply, with markers in two buckets and the program staged.
-struct Installed {
-    f: Beside,
-    js: Jetstream,
-    client: async_nats::Client,
-    /// Each purge of the first bucket that somebody asks the hub for.
-    purges: Subscriber,
-    /// The lock of the other bucket, which is taken once the first is finished.
-    later: Subscriber,
+/// What comes, or an error where nothing does: no wait here is without an end.
+async fn soon<T>(what: &str, it: impl Future<Output = T>) -> Result<T> {
+    let out = tokio::time::timeout(Duration::from_secs(60), it).await;
+    out.with_context(|| format!("waited 60 s for {what}"))
 }
 
-impl Installed {
-    async fn new() -> Result<Self> {
-        let f = Beside::with(hub::contracts()?, &[]).await?;
-        let text = fs::read_to_string(f.base.join("nats/admin.cred"))?;
-        let seed = Credential::parse(&text).unwrap().keypair().seed()?;
-        let client = async_nats::ConnectOptions::new().nkey(seed);
-        let client = client.connect(f.url()).await?;
+async fn asked(of: &mut Subscriber, times: usize) -> Result<()> {
+    for _ in 0..times {
+        let next = soon("a request to the hub", of.next()).await?;
+        next.context("the hub ended")?;
+    }
+    Ok(())
+}
+
+/// The hub that apply made, as its administrator.
+struct Admin {
+    client: Client,
+    js: Jetstream,
+}
+
+impl Admin {
+    async fn of(p: &Profile) -> Result<Self> {
+        let file = p.home.join(".local/share/hgl-v3/nats/admin.cred");
+        let seed = Credential::parse(&fs::read_to_string(file)?).unwrap();
+        let client = async_nats::ConnectOptions::new().nkey(seed.keypair().seed()?);
+        let client = client.connect(p.url()).await?;
         let js = async_nats::jetstream::new(client.clone());
+        Ok(Self { client, js })
+    }
+
+    async fn mark(&self) -> Result<()> {
         for (unit, markers) in MARKERS {
-            let store = js
-                .get_key_value(hgl_ai_kit::hub::nats::bucket(unit))
-                .await?;
+            let bucket = hgl_ai_kit::hub::nats::bucket(unit);
+            let store = self.js.get_key_value(bucket).await?;
             for i in 0..markers {
                 store.put(format!("old.{i}"), "x".into()).await?;
                 store.purge(format!("old.{i}")).await?;
@@ -42,48 +68,14 @@ impl Installed {
                 store.put(format!("live.{i}"), "x".into()).await?;
             }
         }
-        let purges = client
-            .subscribe("$JS.API.STREAM.PURGE.KV_doc_builder")
-            .await?;
-        let later = client
-            .subscribe("$JS.API.STREAM.CREATE.MAINT_doc_state")
-            .await?;
-        client.flush().await?;
-        let it = Self {
-            f,
-            js,
-            client,
-            purges,
-            later,
-        };
-        it.stage()?;
-        Ok(it)
-    }
-
-    /// Put the program in its place as a stage does, which gives it another inode.
-    fn stage(&self) -> Result<()> {
-        let bin = self.f.base.join("bin");
-        fs::copy(
-            env!("CARGO_BIN_EXE_hgl-ai-install-fixture"),
-            bin.join("next"),
-        )?;
-        fs::set_permissions(bin.join("next"), fs::Permissions::from_mode(0o700))?;
-        fs::rename(bin.join("next"), bin.join("install"))?;
         Ok(())
     }
 
-    async fn purged(&mut self, count: usize) -> Result<()> {
-        for _ in 0..count {
-            self.purges.next().await.context("the hub ended")?;
-        }
-        Ok(())
-    }
-
-    /// Forget the purges so far, which are those of a process that has ended.
-    async fn again(&mut self) -> Result<()> {
-        let subject = "$JS.API.STREAM.PURGE.KV_doc_builder";
-        self.purges = self.client.subscribe(subject).await?;
-        Ok(self.client.flush().await?)
+    /// The requests on `subject` from now on.
+    async fn requests(&self, subject: &'static str) -> Result<Subscriber> {
+        let requests = self.client.subscribe(subject).await?;
+        self.client.flush().await?;
+        Ok(requests)
     }
 
     async fn keys(&self, unit: &str) -> Result<u64> {
@@ -92,195 +84,279 @@ impl Installed {
     }
 }
 
+/// Put the program in its place as a stage does, which gives it another inode.
+fn stage(p: &Profile) -> Result<()> {
+    let bin = p.home.join(".local/share/hgl-v3/bin");
+    let next = bin.join("next");
+    fs::copy(env!("CARGO_BIN_EXE_hgl-ai-install-fixture"), &next)?;
+    fs::set_permissions(&next, fs::Permissions::from_mode(0o700))?;
+    Ok(fs::rename(&next, bin.join("install"))?)
+}
+
 /// The process of the unit, which does not outlive the test.
 struct Running(Child, Lines<BufReader<ChildStdout>>);
 
 impl Running {
     /// As systemd starts it, by the unit's own line.
-    fn start(f: &Beside) -> Result<Self> {
-        let unit = Paths::open(&f.p)?.unit(sweep::ROLE);
-        let text = fs::read_to_string(unit)?;
+    fn start(p: &Profile) -> Result<Self> {
+        let text = fs::read_to_string(Paths::open(p)?.unit(sweep::ROLE))?;
         let line = text.lines().find_map(|l| l.strip_prefix("ExecStart="));
-        let line = line
-            .context("no command")?
-            .replace("%h", f.p.home.to_str().unwrap());
+        let line = line.context("no command")?;
+        let line = line.replace("%h", p.home.to_str().unwrap());
         let mut words = line.split(' ');
         let mut child = Command::new(words.next().unwrap())
             .args(words)
             .env_clear()
-            .envs([
-                ("HOME", f.p.home.as_os_str()),
-                ("PATH", "/usr/bin:/bin".as_ref()),
-            ])
+            .env("HOME", &p.home)
+            .env("PATH", "/usr/bin:/bin")
             .stdout(Stdio::piped())
+            .kill_on_drop(true)
             .spawn()?;
         let lines = BufReader::new(child.stdout.take().unwrap()).lines();
         Ok(Self(child, lines))
     }
 
-    fn end(mut self, signal: libc::c_int) -> Result<Option<i32>> {
+    async fn end(mut self, signal: libc::c_int) -> Result<Option<i32>> {
+        let id = self.0.id().context("it has ended")?;
         // SAFETY: it is a child of this process and not reaped yet.
-        ensure!(unsafe { libc::kill(self.0.id() as libc::pid_t, signal) } == 0);
-        Ok(self.0.wait()?.code())
-    }
-}
-
-impl Drop for Running {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        ensure!(unsafe { libc::kill(id as libc::pid_t, signal) } == 0);
+        Ok(soon("the end of the process", self.0.wait()).await??.code())
     }
 }
 
 #[tokio::test]
 async fn the_installed_command_ends_when_asked_and_finishes_after_a_kill() -> Result<()> {
-    let mut it = Installed::new().await?;
+    let f = Beside::with(hub::contracts()?, &[]).await?;
+    let hub = Admin::of(&f.p).await?;
+    hub.mark().await?;
+    stage(&f.p)?;
     // Asked to end, it ends after the call under way and leaves no lock.
-    let first = Running::start(&it.f)?;
-    it.purged(20).await?;
-    assert_eq!(first.end(libc::SIGTERM)?, Some(0));
-    let left = it.keys("builder").await?;
+    let mut purges = hub.requests(PURGE).await?;
+    let first = Running::start(&f.p)?;
+    asked(&mut purges, 20).await?;
+    assert_eq!(first.end(libc::SIGTERM).await?, Some(0));
+    let left = hub.keys("builder").await?;
     assert!(left > LIVE && left < LIVE + 400, "{left}");
-    assert!(it.js.get_stream("MAINT_doc_builder").await.is_err());
+    assert!(hub.js.get_stream("MAINT_doc_builder").await.is_err());
 
     // Killed as it purges, it can leave the lock with purges on their way.
-    it.again().await?;
-    let second = Running::start(&it.f)?;
-    it.purged(1).await?;
-    assert_eq!(second.end(libc::SIGKILL)?, None);
-    assert!(it.keys("builder").await? > LIVE);
+    let mut purges = hub.requests(PURGE).await?;
+    let second = Running::start(&f.p)?;
+    asked(&mut purges, 1).await?;
+    assert_eq!(second.end(libc::SIGKILL).await?, None);
+    assert!(hub.keys("builder").await? > LIVE);
 
-    // The next one goes on to the end, and then makes room for another version.
-    let mut third = Running::start(&it.f)?;
-    it.stage()?;
-    let lines = third.1.by_ref().collect::<std::io::Result<Vec<_>>>()?;
-    println!("{}", lines.join("\n"));
-    assert_eq!(third.0.wait()?.code(), Some(0));
+    // The next one goes on to the end, and then makes room for another version. That comes
+    // once it purges, so it knows by then which program it is.
+    let mut purges = hub.requests(PURGE).await?;
+    let mut third = Running::start(&f.p)?;
+    asked(&mut purges, 1).await?;
+    stage(&f.p)?;
+    let mut lines = vec![];
+    while let Some(line) = soon("its next line", third.1.next_line()).await?? {
+        println!("{line}");
+        lines.push(line);
+    }
+    let end = soon("the end of the process", third.0.wait()).await??;
+    assert_eq!(end.code(), Some(0));
     assert!(lines.last().unwrap().contains("another version"));
     for (unit, _) in MARKERS {
-        assert_eq!(it.keys(unit).await?, LIVE, "{unit}");
-        assert!(
-            lines
-                .iter()
-                .any(|l| l.contains(&format!(" {unit}: {LIVE} keys ("))),
-            "{lines:?}"
-        );
+        assert_eq!(hub.keys(unit).await?, LIVE, "{unit}");
+        let line = format!(" {unit}: {LIVE} keys (");
+        assert!(lines.iter().any(|l| l.contains(&line)), "{lines:?}");
     }
     Ok(())
 }
 
-/// A user manager of its own, which knows only this home's units.
-struct UserManager {
-    child: Child,
-    run: PathBuf,
+/// A user manager of its own, which knows the units of this home alone. Apply works with it
+/// as with a login's.
+struct UserManager<'a> {
+    p: &'a Profile,
+    server: PathBuf,
+    /// With its `run` directory and the units of the login itself.
+    dir: &'a Path,
+    systemd: Process,
 }
 
-impl UserManager {
-    fn boot(it: &Installed) -> Result<Self> {
-        let scope = ["--user", "--scope", "--quiet", "true"];
-        ensure!(
-            Command::new("systemd-run").args(scope).status()?.success(),
-            "this login has no user manager"
-        );
-        let (run, played) = (it.f.dir.path().join("run"), it.f.dir.path().join("played"));
-        for dir in [&run, &played, &played.join("hgl-v3-sweep.service.d")] {
-            DirBuilder::new().mode(0o700).create(dir)?;
+impl<'a> UserManager<'a> {
+    /// What every login has, and a shorter pause before the sweep is started again.
+    fn login(dir: &Path) -> Result<()> {
+        for name in ["run", "login", "login/hgl-v3-sweep.service.d"] {
+            DirBuilder::new().mode(0o700).create(dir.join(name))?;
         }
-        // The hub runs already, as a child of the test. Its service only stands for it.
+        let units = dir.join("login");
         write(
-            &played.join(SERVICE),
-            "[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/bin/true\n\
-             [Install]\nWantedBy=default.target\n",
+            &units.join("hgl-v3-sweep.service.d/soon.conf"),
+            "[Unit]\nStartLimitIntervalSec=0\n[Service]\nRestartSec=1\n",
         )?;
+        write(&units.join("basic.target"), "[Unit]\n")?;
         write(
-            &played.join("hgl-v3-sweep.service.d/soon.conf"),
-            "[Service]\nRestartSec=1\n",
+            &units.join("default.target"),
+            "[Unit]\nRequires=basic.target\nAfter=basic.target\n",
         )?;
-        for target in ["basic", "default"] {
-            write(&played.join(format!("{target}.target")), "[Unit]\n")?;
-        }
         for file in ["shutdown.target", "exit.target", "systemd-exit.service"] {
-            fs::copy(
-                Path::new("/usr/lib/systemd/user").join(file),
-                played.join(file),
-            )?;
+            let of_systemd = Path::new("/usr/lib/systemd/user").join(file);
+            fs::copy(of_systemd, units.join(file))?;
         }
-        let units = it.f.p.home.join(".config/systemd/user");
-        let child = Command::new("systemd-run")
+        Ok(())
+    }
+
+    /// As a login or a boot starts it. It says itself when it is up.
+    fn boot(p: &'a Profile, server: PathBuf, dir: &'a Path) -> Result<Self> {
+        // An abstract name, as a path can be longer than a socket may have.
+        let up = dir.file_name().unwrap().to_str().unwrap();
+        let socket = UnixDatagram::bind_addr(&SocketAddr::from_abstract_name(up)?)?;
+        socket.set_read_timeout(Some(Duration::from_secs(60)))?;
+        let (run, login) = (dir.join("run"), dir.join("login"));
+        let units = p.home.join(".config/systemd/user");
+        let path = format!("{}:{}", login.display(), units.display());
+        let systemd = std::process::Command::new("systemd-run")
             .args(["--user", "--scope", "--quiet", "--property=Delegate=yes"])
             .args(["env", "-i", "PATH=/usr/bin:/bin"])
-            .arg(format!("HOME={}", it.f.p.home.display()))
+            .arg(format!("HOME={}", p.home.display()))
             .arg(format!("XDG_RUNTIME_DIR={}", run.display()))
-            .arg(format!(
-                "SYSTEMD_UNIT_PATH={}:{}",
-                played.display(),
-                units.display()
-            ))
+            .arg(format!("NOTIFY_SOCKET=@{up}"))
+            .arg(format!("SYSTEMD_UNIT_PATH={path}"))
             .args(["/usr/lib/systemd/systemd", "--user"])
             .spawn()?;
-        Ok(Self { child, run })
+        let it = Self {
+            p,
+            server,
+            dir,
+            systemd,
+        };
+        let mut said = [0; 4096];
+        loop {
+            let size = socket.recv(&mut said);
+            let size = size.context("no user manager came up")?;
+            let said = String::from_utf8_lossy(&said[..size]);
+            if said.lines().any(|line| line == "READY=1") {
+                return Ok(it);
+            }
+        }
     }
 
-    fn ask(&self, home: &Path, args: &[&str]) -> Result<String> {
-        let out = Command::new("systemctl")
-            .arg("--user")
-            .args(args)
-            .env("HOME", home)
-            .env("XDG_RUNTIME_DIR", &self.run)
-            .env_remove("DBUS_SESSION_BUS_ADDRESS")
-            .output()?;
-        ensure!(
-            out.status.success(),
-            "{args:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        Ok(String::from_utf8(out.stdout)?.trim().to_owned())
+    fn show(&self, unit: &str, what: &str) -> Result<String> {
+        self.control(&["show", "-P", what, unit])
     }
 }
 
-impl Drop for UserManager {
+impl Drop for UserManager<'_> {
+    /// It ends its services first.
     fn drop(&mut self) {
         // SAFETY: systemd-run has become it, and it is not reaped yet.
-        unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM) };
-        let _ = self.child.wait();
+        unsafe { libc::kill(self.systemd.id() as libc::pid_t, libc::SIGTERM) };
+        let _ = self.systemd.wait();
     }
 }
 
-/// Nobody gives it a command: a boot starts it, and systemd starts it again after a kill.
+impl Manager for UserManager<'_> {
+    fn control(&self, args: &[&str]) -> Result<String> {
+        let out = std::process::Command::new("systemctl")
+            .args(["--user", "--no-ask-password", "--no-pager"])
+            .args(args)
+            .env("HOME", &self.p.home)
+            .env("XDG_RUNTIME_DIR", self.dir.join("run"))
+            .env_remove("DBUS_SESSION_BUS_ADDRESS")
+            .output()?;
+        let why = String::from_utf8_lossy(&out.stderr);
+        ensure!(out.status.success(), "{args:?}: {why}");
+        Ok(String::from_utf8(out.stdout)?.trim().to_owned())
+    }
+    fn server(&self) -> &Path {
+        &self.server
+    }
+    fn url(&self) -> String {
+        self.p.url()
+    }
+    fn inspect(&self, paths: &Paths, _: bool) -> Result<Option<u32>> {
+        paths.managed.check_store(&paths.root)?;
+        if !paths.unit(HUB).exists() {
+            return Ok(None);
+        }
+        let pid = self.show(SERVICE, "MainPID")?.parse().unwrap_or(0);
+        Ok(Some(pid).filter(|pid| *pid != 0))
+    }
+    fn busy(&self) -> Vec<String> {
+        vec![]
+    }
+    fn capacity(&self, _: &Paths, _: u64, _: u64) -> Result<()> {
+        Ok(())
+    }
+    fn health(&self, paths: &Paths) -> Result<()> {
+        crate::linux::health(self.p, paths)
+    }
+    fn live_limits_match(&self, p: &Profile, paths: &Paths) -> Result<bool> {
+        crate::linux::live_limits_match(p, paths)
+    }
+    fn loaded(&self) -> Result<String> {
+        crate::linux::loaded(self.p)
+    }
+}
+
+/// From apply on nobody gives the sweep a command: the manager starts it once its program is
+/// staged, after a kill, with the hub and at a boot. It needs `systemd-run --user`, which the
+/// tester's profile refuses a step, so only the integration tier runs it.
 #[tokio::test]
-#[ignore = "needs a login with a user manager: cargo test --all-features --test \
-            integration_engine systemd_starts -- --ignored"]
-async fn systemd_starts_the_sweep_at_boot_and_after_a_kill() -> Result<()> {
-    let mut it = Installed::new().await?;
-    let paths = Paths::open(&it.f.p)?;
-    // What `systemctl --user enable` makes, as apply calls it.
-    let link = enabled(&paths, sweep::ROLE)?;
-    let with_hub = paths.units.join(format!("{SERVICE}.wants"));
-    paths.managed.mkdir(&with_hub)?;
-    symlink(
-        paths.unit(sweep::ROLE),
-        with_hub.join(link.file_name().unwrap()),
-    )?;
+async fn a_user_manager_starts_the_sweep_after_apply_a_kill_and_a_boot() -> Result<()> {
+    let (dir, mut p, paths, server) = setup()?;
+    let ports: [Port; 2] = [port()?, port()?];
+    [p.client, p.monitor] = [ports[0].0, ports[1].0];
+    p.account = said("id", "-un")?;
+    p.machine = said("uname", "-n")?;
+    UserManager::login(dir.path())?;
+    let manager = UserManager::boot(&p, server.clone(), dir.path())?;
+    run(&p, &manager, Mode::Apply).await?;
+    for (unit, enabled) in [(SERVICE, "enabled"), (sweep::SERVICE, "enabled")] {
+        assert_eq!(manager.show(unit, "UnitFileState")?, enabled, "{unit}");
+    }
+    let file = manager.show(sweep::SERVICE, "FragmentPath")?;
+    assert_eq!(Path::new(&file), paths.unit(sweep::ROLE));
+    assert_eq!(manager.show(sweep::SERVICE, "TimeoutStopUSec")?, "10min");
 
-    let manager = UserManager::boot(&it)?;
-    it.purged(120).await?;
-    let ask = |args: &[&str]| manager.ask(&it.f.p.home, args);
-    let show = |what: &str| ask(&["show", "-P", what, sweep::SERVICE]);
-    assert_eq!(show("TimeoutStopUSec")?, "10min");
-    let pid = show("MainPID")?;
-    ask(&["kill", "--signal=KILL", sweep::SERVICE])?;
-    // The next process takes the lock over and goes on with the other bucket.
-    it.later.next().await.context("the hub ended")?;
-    assert_eq!(it.keys("builder").await?, LIVE);
-    let ask = |args: &[&str]| manager.ask(&it.f.p.home, args);
-    let show = |what: &str| ask(&["show", "-P", what, sweep::SERVICE]);
-    assert_ne!(show("MainPID")?, pid);
-    assert_eq!(show("NRestarts")?, "1");
+    // The program comes after apply.
+    let hub = Admin::of(&p).await?;
+    hub.mark().await?;
+    let mut before = vec![];
+    for (unit, _) in MARKERS {
+        before.push(hub.keys(unit).await?);
+    }
+    let mut later = hub.requests(LATER).await?;
+    let mut purges = hub.requests(PURGE).await?;
+    stage(&p)?;
+    asked(&mut purges, 1).await?;
+    let pid = manager.show(sweep::SERVICE, "MainPID")?;
+    manager.control(&["kill", "--signal=KILL", sweep::SERVICE])?;
+    asked(&mut later, 1).await?;
+    assert_eq!(hub.keys("builder").await?, LIVE);
+    let next = manager.show(sweep::SERVICE, "MainPID")?;
+    assert!(next != pid && next != "0", "{pid} {next}");
 
-    // It goes and comes with the hub.
-    ask(&["stop", SERVICE])?;
-    assert_eq!(show("ActiveState")?, "inactive");
-    ask(&["start", SERVICE])?;
-    assert_eq!(show("ActiveState")?, "active");
+    // It ends before the hub, after the call under way, and comes back with it.
+    manager.control(&["stop", SERVICE])?;
+    assert_eq!(manager.show(sweep::SERVICE, "ActiveState")?, "inactive");
+    assert_eq!(manager.show(sweep::SERVICE, "Result")?, "success");
+    manager.control(&["start", SERVICE])?;
+    let hub = Admin::of(&p).await?;
+    asked(&mut hub.requests("$JS.API.STREAM.CREATE.*").await?, 1).await?;
+    drop(manager);
+
+    // A boot starts both. The sweep's first call comes a second after its start.
+    let manager = UserManager::boot(&p, server, dir.path())?;
+    manager.control(&["is-system-running", "--wait"])?;
+    let hub = Admin::of(&p).await?;
+    asked(&mut hub.requests("$JS.API.STREAM.CREATE.*").await?, 1).await?;
+    for unit in [SERVICE, sweep::SERVICE] {
+        assert_eq!(manager.show(unit, "ActiveState")?, "active", "{unit}");
+    }
+    for ((unit, _), before) in MARKERS.into_iter().zip(before) {
+        println!(
+            "{unit}: {before} keys before, {} after",
+            hub.keys(unit).await?
+        );
+    }
+    let log = fs::read_to_string(p.home.join(".local/state/hgl-v3/logs/sweep.log"))?;
+    println!("{log}");
+    assert_eq!(hub.keys("builder").await?, LIVE);
     Ok(())
 }

@@ -23,7 +23,7 @@ pub(super) struct Beside {
     pub(super) manager: FixtureManager,
 }
 
-fn said(program: &str, arg: &str) -> Result<String> {
+pub(super) fn said(program: &str, arg: &str) -> Result<String> {
     let out = Command::new(program).arg(arg).output()?;
     Ok(String::from_utf8(out.stdout)?.trim().to_owned())
 }
@@ -31,9 +31,9 @@ fn said(program: &str, arg: &str) -> Result<String> {
 /// A port that is held for a server until it listens there, and after. The socket never
 /// listens, so Linux lets one that also has SO_REUSEADDR, as every server's here, bind
 /// beside it, and gives the port to nobody who asks for any.
-struct Port(u16, #[allow(dead_code)] tokio::net::TcpSocket);
+pub(super) struct Port(pub(super) u16, #[allow(dead_code)] tokio::net::TcpSocket);
 
-fn port() -> Result<Port> {
+pub(super) fn port() -> Result<Port> {
     let socket = tokio::net::TcpSocket::new_v4().context("port: new_v4")?;
     socket.set_reuseaddr(true).context("port: reuseaddr")?;
     let addr = "127.0.0.1:0".parse()?;

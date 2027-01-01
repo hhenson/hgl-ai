@@ -39,6 +39,10 @@ struct Scripted {
     end: RefCell<Option<(usize, oneshot::Sender<()>)>>,
     /// What one page of each pass of a unit does, or why it fails.
     passes: RefCell<BTreeMap<&'static str, std::result::Result<u64, &'static str>>>,
+    /// Markers in each next page of the builder's bucket, before those above.
+    pages: RefCell<VecDeque<u64>>,
+    /// No figures come once a pass has failed.
+    lost: Cell<bool>,
     /// What was last kept for doctor.
     kept: RefCell<String>,
     start: Option<Instant>,
@@ -74,6 +78,9 @@ impl Buckets for &Scripted {
     }
 
     async fn size(&self, unit: &str) -> Result<Size> {
+        let failed = matches!(self.passes.borrow().get(unit), Some(Err(_)));
+        let swept = self.names().iter().any(|name| name == unit);
+        ensure!(!(self.lost.get() && failed && swept), "the hub went away");
         let keys = 10 + self.markers.borrow().get(unit).copied().unwrap_or(0);
         Ok(Size {
             keys,
@@ -95,7 +102,11 @@ impl Buckets for &Scripted {
             }
             .into());
         }
-        let (markers, left) = self.purge(unit, how.records.get());
+        let next = (unit == "builder").then(|| self.pages.borrow_mut().pop_front());
+        let (markers, left) = match next.flatten() {
+            Some(markers) => (markers.min(how.records.get() as u64), 1),
+            None => self.purge(unit, how.records.get()),
+        };
         self.called(unit.into(), markers);
         let family = Family {
             records: markers,
@@ -170,9 +181,9 @@ async fn a_bucket_with_a_busy_lock_is_passed_over_and_the_others_go_on() {
     assert_eq!(hub.names(), round);
     let purged: Vec<_> = hub.calls.borrow().iter().map(|call| call.2).collect();
     assert_eq!(purged, [100, 50, 0, 30, 0, 0]);
-    // The pause between the rounds, then the allowance at the start and after the busy one.
+    // The pause between the rounds.
     let calls = hub.calls.borrow();
-    assert!((602..603).contains(&(calls[5].0 - calls[4].0).as_secs()));
+    assert!((600..602).contains(&(calls[5].0 - calls[4].0).as_secs()));
 
     let of = |unit: &str| &record.buckets[unit];
     assert!(of("forge").swept.is_some() && of("forge").trouble.is_none());
@@ -213,13 +224,35 @@ async fn a_slower_pace_holds_over_all_buckets() {
     // Ten calls of each, one pass of two of them and two of the coordinator.
     let (_, took) = run_until(&mut hub, 34).await;
     assert!((34..37).contains(&took.as_secs()), "{took:?}");
-    // In no second more than it allows, also not within one call.
+    within(&hub, 10);
+}
+
+/// No second has more purges than `most`, over the calls.
+fn within(hub: &Scripted, most: u64) {
     let calls = hub.calls.borrow();
     for (i, (at, ..)) in calls.iter().enumerate() {
         let near = calls[i..]
             .iter()
             .take_while(|call| call.0 < *at + Duration::from_secs(1));
-        assert!(near.map(|call| call.2).sum::<u64>() <= 10);
+        let purged = near.map(|call| call.2).sum::<u64>();
+        assert!(purged <= most, "{purged} from {at:?}: {calls:?}");
+    }
+}
+
+/// A page with few markers leaves the next one only what is left of the second.
+#[tokio::test(start_paused = true)]
+async fn pages_of_any_mixture_stay_within_the_allowance() {
+    for pages in [
+        vec![1, 100, 100],
+        vec![60, 100, 1, 1, 99, 100],
+        vec![0, 30, 30, 30, 100, 0, 100, 49, 51, 100],
+    ] {
+        let mut hub = Scripted::default();
+        let calls = pages.len();
+        hub.pages.borrow_mut().extend(pages);
+        hub.markers.borrow_mut().insert("builder", 500);
+        run_until(&mut hub, calls + 6).await;
+        within(&hub, 100);
     }
 }
 
@@ -259,12 +292,11 @@ async fn each_bucket_is_on_record_before_the_first_call() {
     let record: Record = serde_json::from_str(&hub.kept.borrow()).unwrap();
     assert!(record.buckets.keys().eq(UNITS));
     let later = Virtual(Instant::now()).at(Duration::from_secs(25 * 3600));
-    let none = Locks::new();
     let rows = rows(
         &Settings::default(),
         &UNITS,
         Some(&record),
-        Some(&none),
+        &Locks::new(),
         later,
     );
     assert_eq!(rows.len(), 3);
@@ -355,6 +387,60 @@ async fn the_line_is_written_after_the_passes_also_where_one_fails() {
     );
 }
 
+/// Why a pass failed is what doctor needs, also where the hub gives no figures after it.
+#[tokio::test(start_paused = true)]
+async fn a_report_that_fails_does_not_hide_why_a_pass_did() {
+    let mut hub = Scripted::default();
+    hub.passes.borrow_mut().insert("builder", Err("no answer"));
+    hub.lost.set(true);
+    let (record, _) = run_until(&mut hub, 5).await;
+    let trouble = record.buckets["builder"].trouble.as_ref().unwrap();
+    assert!(trouble.contains("no answer") && trouble.contains("the hub went away"));
+    assert!(record.buckets["coordinator"].trouble.is_none());
+}
+
+/// The hub goes away while doctor looks: each bucket keeps its row, and what stopped the
+/// last turn of those that it did not get to.
+#[tokio::test]
+async fn a_lock_that_cannot_be_read_takes_no_row_away() {
+    let now: Time = "2027-01-03T12:00:00Z".parse().unwrap();
+    let asked = Cell::new(0);
+    let (found, failed) = locks(&UNITS, async |name| {
+        asked.set(asked.get() + 1);
+        ensure!(!name.starts_with("MAINT_doc_coordinator"), "no answer");
+        Ok((name == "MAINT_doc_builder").then(|| Lock {
+            name,
+            subject: "_maintenance.abc".into(),
+            since: now,
+        }))
+    })
+    .await;
+    let failed = format!("{:#}", failed.unwrap());
+    assert!(
+        failed.contains("MAINT_doc_coordinator: no answer"),
+        "{failed}"
+    );
+    assert_eq!(asked.get(), 3);
+    let bucket = |unit: &str| {
+        let bucket = Bucket {
+            since: now,
+            swept: Some(now),
+            trouble: Some("held by X".into()),
+        };
+        (unit.to_owned(), bucket)
+    };
+    let record = Record {
+        buckets: UNITS.map(bucket).into(),
+    };
+    let rows = rows(&Settings::default(), &UNITS, Some(&record), &found, now);
+    let lines: Vec<_> = rows.iter().map(Check::line).collect();
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert!(lines[0].contains("holder abc"), "{lines:?}");
+    for line in &lines[1..] {
+        assert!(line.contains("last gone over") && line.contains("held by X"));
+    }
+}
+
 #[test]
 fn every_family_is_named_the_largest_first() {
     let family = |i: u64| Family {
@@ -378,7 +464,7 @@ fn doctor_says_when_and_warns_after_a_day() {
         swept: swept.map(ago),
         trouble: trouble.map(Into::into),
     };
-    let one = |bucket: Bucket, locks: Option<&Locks>| {
+    let one = |bucket: Bucket, locks: &Locks| {
         let record = Record {
             buckets: BTreeMap::from([("builder".to_owned(), bucket)]),
         };
@@ -392,8 +478,8 @@ fn doctor_says_when_and_warns_after_a_day() {
         assert_eq!(rows.len(), 1);
         rows[0].line()
     };
-    let none = Locks::new();
-    let row = |bucket| one(bucket, Some(&none));
+    let none = Locks::from([("builder".to_owned(), vec![])]);
+    let row = |bucket| one(bucket, &none);
     let fine = row(bucket(Some(24), None));
     assert!(
         fine.starts_with("ok") && fine.contains("20270102T120000Z"),
@@ -410,7 +496,7 @@ fn doctor_says_when_and_warns_after_a_day() {
         assert!(line.starts_with("warn") && line.contains(says), "{line}");
     }
     // Without the hub nobody can look whether that lock is still there.
-    let line = one(bucket(Some(1), Some("held by X")), None);
+    let line = one(bucket(Some(1), Some("held by X")), &Locks::new());
     assert!(line.starts_with("warn") && line.contains("held by X"));
 
     // What is there now is named at any age.
@@ -430,7 +516,7 @@ fn doctor_says_when_and_warns_after_a_day() {
     ] {
         let locks = Locks::from([("builder".to_owned(), held)]);
         for (hours, late) in [(1, false), (25, true)] {
-            let line = one(bucket(Some(hours), Some("why")), Some(&locks));
+            let line = one(bucket(Some(hours), Some("why")), &locks);
             assert!(line.starts_with("warn"), "{line}");
             assert!(parts.iter().all(|part| line.contains(part)), "{line}");
             assert!(line.contains("20270103T100000Z"), "{line}");
@@ -440,7 +526,7 @@ fn doctor_says_when_and_warns_after_a_day() {
 
     let empty = Record::default();
     let without = |record| {
-        let all = rows(&Settings::default(), &["builder"], record, Some(&none), now);
+        let all = rows(&Settings::default(), &["builder"], record, &none, now);
         assert_eq!(all.len(), 1);
         all[0].line()
     };
@@ -451,7 +537,7 @@ fn doctor_says_when_and_warns_after_a_day() {
         leave_out: BTreeSet::from(["builder".to_owned()]),
         ..Default::default()
     };
-    let out = rows(&left_out, &["builder"], Some(&empty), Some(&none), now);
+    let out = rows(&left_out, &["builder"], Some(&empty), &none, now);
     assert!(out[0].line().contains("builder left out"));
 }
 
