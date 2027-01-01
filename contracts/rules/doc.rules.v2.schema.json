@@ -4863,7 +4863,7 @@
         "keep_transcripts": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0, "maximum": 4294967295}},
         "renew_before": {
           "type": "object",
-          "description": "The adaptor uses the effective bridge.usage_every_s of its host. Require at least that interval plus the effective usage_timeout plus 300 seconds, and at most four hours.",
+          "description": "Seconds by host, at most four hours. The seat-claude adaptor has no rules input: its own renew_before, usage_every and usage_timeout come from the host file. The bridge reads a claude login at least as often as that file says, whatever bridge.usage_every_s is. The rules writer requires more than usage_timeout and 300 seconds together, and does not compare with bridge.usage_every_s.",
           "additionalProperties": {"type": "integer", "minimum": 302, "maximum": 14400}
         }
       }
