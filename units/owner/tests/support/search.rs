@@ -17,12 +17,12 @@ fn minutes(n: i64) -> Duration {
 }
 
 /// A day's document, as unit state writes it.
-fn day(day: &str, lines: Value) -> Value {
+pub(super) fn day(day: &str, lines: Value) -> Value {
     json!({ "day": day, "folded": { "place": 1, "id": "evt-1" }, "lines": lines })
 }
 
 /// The ids of the threads of a result, its hits' ids, and the texts of its lines.
-fn ids(v: &Value) -> Vec<&str> {
+pub(super) fn ids(v: &Value) -> Vec<&str> {
     let all = v["threads"].as_array().unwrap().iter();
     all.map(|t| t["id"].as_str().unwrap()).collect()
 }
@@ -37,7 +37,7 @@ fn hits(v: &Value) -> Vec<(&str, &str)> {
     .collect()
 }
 
-fn lines(v: &Value) -> Vec<&str> {
+pub(super) fn lines(v: &Value) -> Vec<&str> {
     let all = v["days"].as_array().unwrap().iter();
     all.map(|l| l["text"].as_str().unwrap()).collect()
 }
@@ -49,7 +49,7 @@ impl Fleet {
     }
 
     /// The result of a search, which is as its contract has it.
-    async fn finds(&self, body: Value) -> Value {
+    pub(super) async fn finds(&self, body: Value) -> Value {
         let reply = self.asks(body.clone()).await;
         assert_eq!(reply.state, State::Done, "{body}: {reply:?}");
         let value = reply.value.unwrap();
@@ -70,7 +70,7 @@ impl Fleet {
         self.said(id, say(thread, body)).await;
     }
 
-    async fn writes_day(&self, name: &str, doc: Value) {
+    pub(super) async fn writes_day(&self, name: &str, doc: Value) {
         let state = self.bus.connect("state");
         let name = format!("doc.state.day.{name}");
         state.doc_create(&name, doc).await.unwrap();

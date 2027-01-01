@@ -252,10 +252,19 @@ impl Seen {
         }
         // After `--` such a word is the program.
         if in_set("assigns-among", wrapper.name) {
+            let programs = options_of("assigns-not", wrapper.name);
             while !options.ended
                 && let [word, rest @ ..] = options.rest
                 && word.contains('=')
             {
+                // An expansion and a found path can start with any character.
+                let open = word.starts_with(['$', '~', '*', '?', '[', '{']);
+                if !programs.is_empty() && (open || word.starts_with(FOUND)) {
+                    return Err(Unreadable);
+                }
+                if programs.iter().any(|start| word.starts_with(start)) {
+                    break;
+                }
                 options = Options::read(wrapper.name, rest)?;
             }
         }

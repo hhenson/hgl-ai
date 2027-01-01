@@ -28,6 +28,7 @@ use shell::{Call, Unreadable};
 /// | `wrapper PROGRAM OPERANDS WORDS` | Runs the command after its options and this many operands, or after `--`. |
 /// | `assigns PROGRAMS` | Wrappers that take `NAME=VALUE` after their options and `--`. Without this row or the next, such a word is the command. |
 /// | `assigns-among PROGRAMS` | Wrappers that take `NAME=VALUE` among their options, up to `--`. |
+/// | `assigns-not PROGRAM STARTS` | Among these, a word with such a start is the command, also with a `=`. |
 /// | `values PROGRAM OPTIONS` | Options that take the next word. Shells go by their sort. `xargs -I` is left out, since it rewrites the command. |
 /// | `pairs PROGRAM OPTIONS` | Options that take the next two words. |
 /// | `flags PROGRAM OPTIONS` | Options that take none. |
@@ -38,7 +39,7 @@ use shell::{Call, Unreadable};
 /// A `pin` is the SHA-256 of the file's exact bytes. Add the new one before the script
 /// changes, and remove the old one once no published base has it.
 pub const LIST: &str = "\
-rules 10
+rules 11
 command check cargo fmt --check
 command check cargo fmt --all -- --check
 command check cargo fmt --check && rustfmt --edition 2024 --check src/lib.rs
@@ -114,6 +115,7 @@ wrapper cmake 0 -E env
 wrapper hgl-ai -- cap
 assigns env
 assigns-among sudo cmake
+assigns-not sudo / =
 values sh -o +o -O +O --rcfile --init-file
 flags sh - --login --norc --noprofile --posix --noediting --verbose --restricted
 values pwsh -executionpolicy -ep -ex -workingdirectory -wd -outputformat -inputformat -windowstyle -version

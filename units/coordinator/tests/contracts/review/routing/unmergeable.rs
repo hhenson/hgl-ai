@@ -77,6 +77,42 @@ async fn a_ready_that_the_forge_cannot_confirm_goes_back_with_the_main_to_merge(
 }
 
 #[tokio::test]
+async fn a_member_turn_includes_main_only_when_the_forge_conflict_is_newer() {
+    for forge_last in [false, true] {
+        let mut w = writer(3);
+        w.body["family"] = json!("gpt");
+        let (mut p, unit, ctx) = setup_unopened(19, true, Some(MAIN), Some(w)).await;
+        let answering = p.answer_requests(&unit).await;
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            r["lander"]["group_conflict"]["demo"] = json!("turn");
+        })
+        .await;
+        // Deliver the refusal before ownership is known in both EVT orders.
+        let mut member = refused(if forge_last { 7 } else { 8 }, "CONFLICT", "blocked");
+        member.body["blocking_member"] = json!({"pr":41,"head":NEXT,"request":"member"});
+        play(&ctx, &member).await;
+        play(&ctx, &pr(5, "opened-with-files", HEAD, Some(12))).await;
+        play(&ctx, &pr(6, "read", HEAD, Some(12))).await;
+        play(&ctx, &stated(if forge_last { 8 } else { 7 }, json!(false))).await;
+        play(&ctx, &ready(9, HEAD, Some(40))).await;
+        let (_, note) = sent_back(&p, ["note", "decision"]);
+        assert!(text(&note).contains("demo#41 in the landing group"));
+        assert_eq!(text(&note).contains("the forge at EVT"), forge_last);
+        if forge_last {
+            assert_eq!(note.body["conflict"], json!({"base": MAIN}));
+        } else {
+            assert!(note.body.get("conflict").is_none());
+        }
+        // Clearing the forge conflict leaves the member turn in force.
+        play(&ctx, &stated(10, json!(true))).await;
+        assert!(asks(&p).is_empty());
+        assert_eq!(all(&p, "note.sendback").len(), 1);
+        assert!(answering.findings().is_empty());
+        assert!(p.check_published(&unit).is_empty());
+    }
+}
+
+#[tokio::test]
 async fn a_change_in_review_goes_back_and_asks_for_no_further_review() {
     let (mut p, unit, ctx, m) = setup_route(19, true, false).await;
     let answering = p.answer_requests(&unit).await;
