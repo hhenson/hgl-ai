@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "Level: the task's. One recipe platform of an operator main run. Batch identifies the invocation. Platform and arch identify the recipe pair independently of placement.",
+  "description": "Level: the task's. One recipe platform of a main run. Batch identifies the invocation. Platform and arch identify the recipe pair independently of placement.",
   "type": "object",
   "properties": {
     "purpose": {

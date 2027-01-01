@@ -219,7 +219,13 @@ impl<'a> Schedule<'a> {
                 .rev()
                 .filter_map(|&dep| self.slots[dep].summary.as_ref())
                 .find(|s| s.status != StepStatus::Pass);
-            let spec = ctx.prepare(index, step, self.after(index));
+            let spec = ctx
+                .opts
+                .admission
+                .as_ref()
+                .filter(|_| failed_dep.is_none())
+                .map_or(Ok(()), |policy| policy.host.check_explicit_cap(step))
+                .and_then(|()| ctx.prepare(index, step, self.after(index)));
             if child.is_cancelled() && !external.is_cancelled() {
                 return false;
             }
@@ -334,7 +340,7 @@ impl<'a> Schedule<'a> {
             st.jobs = Some(permit.jobs);
             st.reserved_bytes = Some(permit.reserved);
             st.cmake_jobs = (cmake < permit.jobs).then_some(cmake);
-            spec.mem_bytes = permit.session_limit(spec.mem_bytes);
+            spec.mem_bytes = permit.step_limit(slot.step);
             spec.track_profile = permit.track_profile;
             spec.slice = Some(permit.registration());
         } else {
