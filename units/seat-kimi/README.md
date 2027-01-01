@@ -105,9 +105,10 @@ binding that would replace a link, and the login's own refresh token can be used
   binding is first noted as void in `<login>/renewal.void/`, where no worker can write: what
   is written there counts for nothing until a command has put the binding right, which it
   does while no run holds it. Only then does `seat-kimi login` install the new sign-in. The
-  note names the one that is to end and counts once the login has another, so a login that is
-  stopped before that loses no renewed sign-in. An offer that is kept for its binding names
-  it too. A sign-in made by hand in the native place is found by the next `where`, `usage` or `forget`.
+  note names the new one and counts only if that became the login's, so a login that is
+  stopped before loses no renewed sign-in, also where the old one cannot be read then. An
+  offer that is kept for its binding names the sign-in that it was made for. A sign-in made
+  by hand in the native place is found by the next `where`, `usage` or `forget`.
 - A run that holds its binding then goes on with the new access token, without what renews
   it, where its CLI finds that under the same name. Else it loses its copy.
 - A run begins only with `.hgl-ready` in its binding, which goes when the binding is void. A
