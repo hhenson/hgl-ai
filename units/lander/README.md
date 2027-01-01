@@ -246,6 +246,7 @@ of another way, line 8 names none. `drop` stands for
 | A message cannot be taken | the kit's health check `messages` | `skip`, then `unskip` |
 | A lease of a lander that was killed, or whose stop did not release it | none | it ends by itself. One that the running lander could not let go of is taken again at its next use |
 | [A red train](docs/trains-red.md#a-red-train) sent the change back, and it is asked for again at the same head | `evt.lander.refused`, with the step | a new Ready or push, or `merge` |
+| Two requested risk reads show the same missing history | line 9 of the member and its dependants | A complete read clears the hold. They stay queued while the rest get a new gate. |
 | A request of a shared train is itself at fault, or its evidence disagrees | line 5 of each member, and the health check `landing` | once its cause is gone, `drop` of a member: the rest gets a new gate |
 | [A red train](docs/trains-red.md#a-red-train) needs more than `figures.red_builds` | line 5 of each member, and the health check `landing` | `drop` of the member at fault, or a higher figure |
 | The builder did not take a gate request | the health check `landing` | it is sent again by itself, or `merge` |

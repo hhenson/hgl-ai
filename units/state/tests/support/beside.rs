@@ -8,13 +8,18 @@ use std::collections::BTreeSet;
 /// The writer, and one that reads beside it on a connection of its own name.
 fn pair() -> (MemoryHub, Ctx, Ctx, Arc<rejection::RejectOnce>) {
     let (bus, old) = context();
+    let (new, counted) = standby(&bus);
+    (bus, old, new, counted)
+}
+
+fn standby(bus: &MemoryHub) -> (Ctx, Arc<rejection::RejectOnce>) {
     bus.grant("standby", "doc.state.>");
     let counted = rejection::RejectOnce::new(Arc::new(bus.connect("standby")));
     let new = Ctx {
         unit: "state".into(),
         hub: counted.clone(),
     };
-    (bus, old, new, counted)
+    (new, counted)
 }
 
 fn of(fold: &str) -> Projector {
@@ -647,4 +652,90 @@ async fn the_limit_holds_for_what_a_skip_reads_again() {
         assert_eq!(entries(&counted), [seq]);
         clock.advance(chrono::Duration::seconds(1));
     }
+}
+
+#[tokio::test]
+async fn takeover_does_not_replay_intentionally_expired_timelines() {
+    use hgl_ai_kit::Hub;
+    for already_removed in [true, false] {
+        let (bus, old, new, counted) = pair();
+        let rules = bus.connect("rules");
+        let key = "doc.state.timeline.hgl-ai.2385";
+        if already_removed {
+            rules
+                .doc_create("doc.rules.rules", json!({}))
+                .await
+                .unwrap();
+        }
+        apply(&of("old"), &old, example("evt.forge.issue.v1", "closed"), 1).await;
+        let standby = of("new");
+        if !already_removed {
+            // The policy changes between rounds, before the writer sees it.
+            assert_eq!(round(&standby, &new).await, read(1, 1));
+            rules
+                .doc_create("doc.rules.rules", json!({}))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            round(&standby, &new).await,
+            read(1, u64::from(already_removed))
+        );
+        only_pictures(&bus);
+        assert_eq!(
+            old.hub.doc_get(key).await.unwrap().is_none(),
+            already_removed
+        );
+        entries(&counted);
+        apply(&of("new"), &new, issue(102), 2).await;
+        assert!(!entries(&counted).contains(&1));
+        assert!(old.hub.doc_get(key).await.unwrap().is_none());
+    }
+}
+
+#[tokio::test]
+async fn takeover_rechecks_a_dirty_timeline_after_a_second_close() {
+    let Expiry { bus, c, clock, .. } = expiry().await;
+    let (new, counted) = standby(&bus);
+    let writer = of("old");
+    let closed = example("evt.forge.issue.v1", "closed");
+    let key = "doc.state.timeline.hgl-ai.2385";
+    apply(&writer, &c, closed.clone(), 1).await;
+    clock.advance(chrono::Duration::minutes(5));
+    assert_eq!(round(&of("new"), &new).await, read(1, 1));
+    apply(&writer, &c, example("evt.forge.issue.v1", "opened"), 2).await;
+    apply(&writer, &c, closed, 3).await;
+    clock.advance(chrono::Duration::minutes(5));
+    assert!(c.hub.doc_get(key).await.unwrap().is_some());
+    entries(&counted);
+    apply(&of("new"), &new, issue(102), 4).await;
+    assert!(!entries(&counted).contains(&1));
+    assert!(c.hub.doc_get(key).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn longer_retention_counts_the_whole_standby_replay() {
+    use hgl_ai_kit::Hub;
+    let Expiry {
+        bus,
+        c,
+        clock,
+        rules,
+        rev,
+    } = expiry().await;
+    let (new, counted) = standby(&bus);
+    let reader = of("new");
+    apply(&of("old"), &c, example("evt.forge.issue.v1", "closed"), 1).await;
+    clock.advance(chrono::Duration::minutes(5));
+    assert_eq!(round(&reader, &new).await, read(1, 1));
+    entries(&counted);
+    rules
+        .doc_update("doc.rules.rules", json!({"timeline_kept":"1h"}), rev)
+        .await
+        .unwrap();
+    let restored = round(&reader, &new).await;
+    assert!(entries(&counted).contains(&1));
+    assert_eq!(restored, read(1, 1));
+    assert_eq!(round(&reader, &new).await, read(1, 0));
+    only_pictures(&bus);
 }

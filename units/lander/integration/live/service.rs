@@ -1134,7 +1134,12 @@ impl Clock for Watched {
     async fn until(&self, time: Time) {
         let wait = time - self.now();
         // Service fixtures that advance on errors also cover refused pushes.
-        if wait == self.1 || (self.1 == seconds(RETRY) && wait == seconds(3)) {
+        // The background risk loop uses the same retry interval even during a round.
+        if (wait == self.1 || (self.1 == seconds(RETRY) && wait == seconds(3)))
+            && hgl_ai_lander::service::RISK_RECHECK
+                .try_with(|_| ())
+                .is_err()
+        {
             self.2.notify_one();
         }
         self.0.until(time).await;

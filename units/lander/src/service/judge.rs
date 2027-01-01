@@ -329,6 +329,12 @@ impl Lander {
         why: &str,
     ) -> Result<bool> {
         let mut body = refused(ask, end, why, judged.main.as_deref());
+        if end.kind == "CONFLICT"
+            && end.failure == "blocked"
+            && let Some(member) = &judged.blocking_member
+        {
+            body["blocking_member"] = json!(member);
+        }
         let lacked = judged.standing.lacked();
         if !lacked.is_empty() {
             body["ids"] = json!(lacked);
@@ -698,12 +704,8 @@ impl Lander {
         let staged = match staged {
             Ok(staged) => staged,
             Err(ref e) if let Some(conflict) = e.downcast_ref::<train::PrefixConflict>() => {
-                j.prefix_conflict = true;
-                // An included ancestor still needs its own flow judgement.
-                let ahead = matches!(conflict, train::PrefixConflict::Merge(_))
-                    && lane.train.as_ref().is_some_and(|t| t.compiling);
-                let why = train::ahead::conflict(ahead, &e.to_string());
-                j.standing.take::<()>(6, Err(why));
+                let enabled = lane.train.as_ref().is_some_and(|t| t.compiling);
+                train::ahead::conflict(&mut j, enabled, conflict);
                 return Ok(j);
             }
             Err(e) if e.is::<Unmet>() => {

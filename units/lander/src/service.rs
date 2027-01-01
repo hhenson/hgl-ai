@@ -68,6 +68,12 @@ mod merge;
 mod train;
 use batch::Batch;
 
+#[cfg(feature = "integration")]
+tokio::task_local! {
+    /// The scripted clock distinguishes risk retries from landing round waits.
+    pub static RISK_RECHECK: ();
+}
+
 /// Seconds that a stop waits for the writes in work, after the `[kit] stop_for` of the message
 /// in hand. The service manager has to give a stop at least the sum of both: 80 with the default
 /// `stop_for` of 60, within the 90 of systemd's default `TimeoutStopSec`.
@@ -345,6 +351,7 @@ struct Judged {
     staged: Option<Staged>,
     /// A conflict with the proposed prefix makes this ask ineligible for its gate.
     prefix_conflict: bool,
+    blocking_member: Option<train::BlockingMember>,
     /// The paths that the change can have.
     scope: Vec<String>,
     /// The owner's rows that chose the unit.

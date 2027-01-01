@@ -1,0 +1,9 @@
+{
+  "release": {
+    "prepare": {
+      "demo": {
+        "every_days": 0
+      }
+    }
+  }
+}

@@ -443,6 +443,7 @@ impl Gate<'_> {
         hub: &dyn Hub,
         ask: &LandAsk,
         lease: hgl_ai_kit::Time,
+        train: bool,
     ) -> Result<risk::Proof> {
         let target = Target {
             repo: &ask.repo,
@@ -462,6 +463,15 @@ impl Gate<'_> {
             }
         }
         let (seen, _) = crate::tier::bound(target, &originals)?;
+        if train {
+            let read = risk::Read {
+                events: self.events,
+                issues: self.issues,
+                seen: &seen,
+            };
+            return risk::train_proof(hub, target, self.full_repo, &read, lease, self.risk_wait)
+                .await;
+        }
         let until = lease.min(hub.clock().now() + self.risk_wait);
         let proof = risk::ask(hub, target, seen.stay, until).await;
         proof.map_err(|e| on(1, format!("{e:#}")))
@@ -593,6 +603,7 @@ impl Gate<'_> {
         };
         let risk = risk::labels(hub, target, self.full_repo, &read, proof).await;
         let risk = st.take(1, risk);
+        st.risk_complete = risk.as_ref().is_some_and(|(at, _)| at.complete());
         let holds = (self.hold_labels)();
 
         let names = risk.as_ref().map(|(_, labels)| &labels.issue.current[..]);

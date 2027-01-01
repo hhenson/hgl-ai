@@ -68,7 +68,7 @@ fn main() {
         let _ = writeln!(io::stderr(), "hgl-ai: {e}");
         std::process::exit(EXIT_FAIL);
     });
-    let reply = match hgl_ai_cli::dispatch(&root, &args, |run| {
+    let reply = match hgl_ai_cli::dispatch_operator(&root, &args, |run| {
         hgl_ai_cli::execute_installed(&root, run)
     }) {
         Ok(reply) => reply,

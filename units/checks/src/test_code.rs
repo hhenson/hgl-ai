@@ -646,13 +646,13 @@ fn eval_cfg_with(
         return feature_enabled(&feature[1]);
     }
     if expr == "unix" {
-        return Some(true);
+        return Some(os != "windows");
     }
     if expr == "windows" {
-        return Some(false);
+        return Some(os == "windows");
     }
     if let Some(family) = re!(r#"^target_family\s*=\s*"([^"]*)"$"#).captures(expr) {
-        return Some(&family[1] == "unix");
+        return Some(&family[1] == if os == "windows" { "windows" } else { "unix" });
     }
     if let Some(target) = re!(r#"^target_os\s*=\s*"([^"]*)"$"#).captures(expr) {
         return Some(&target[1] == os);
@@ -693,6 +693,23 @@ fn eval_cfg_with(
     }
 }
 
+// The settings inventory also covers Windows readers shared with Unix tests.
+// Unknown feature flags cannot prove that a binding hides a fallback.
+pub(crate) const ALL_PRODUCTION_TARGETS: u64 = (1 << (TARGETS.len() + 1)) - 1;
+
+fn production_platforms() -> impl Iterator<Item = (&'static str, &'static str)> {
+    TARGETS.iter().copied().chain([("windows", "x86_64")])
+}
+
+pub(crate) fn production_targets(expr: &str, unknown: bool) -> u64 {
+    production_platforms()
+        .enumerate()
+        .filter(|(_, (os, arch))| {
+            eval_cfg_with(expr, false, &|_| None, os, arch).unwrap_or(unknown)
+        })
+        .fold(0, |mask, (i, _)| mask | (1 << i))
+}
+
 fn eval_cfg(expr: &str, test: bool, features: &[&str], os: &str, arch: &str) -> Option<bool> {
     eval_cfg_with(
         expr,
@@ -705,7 +722,7 @@ fn eval_cfg(expr: &str, test: bool, features: &[&str], os: &str, arch: &str) -> 
 
 /// Whether the predicate needs `test` or a test feature, whatever its other
 /// conditions (a target, say) turn out to be.
-fn requires_test(expression: &str) -> bool {
+pub(crate) fn requires_test(expression: &str) -> bool {
     let expression = expression.trim();
     if expression == "test"
         || re!(r#"^feature\s*=\s*"(?:integration|integration-tests|test-util)"$"#)
@@ -836,8 +853,8 @@ fn test_fn_spans(code: &str) -> Vec<Span> {
 }
 
 /// Items of a production file that only tests compile.
-fn test_spans(code: &str, text: &str) -> Vec<Span> {
-    let mut spans = cfg_item_spans(code, text, test_gated);
+fn test_spans(code: &str, text: &str, predicate: fn(&str) -> bool) -> Vec<Span> {
+    let mut spans = cfg_item_spans(code, text, predicate);
     spans.extend(test_fn_spans(code));
     spans
 }
@@ -1077,6 +1094,44 @@ fn modules(path: &str, text: &str, raw: &str, is_root: bool) -> Vec<(String, usi
     candidates
 }
 
+/// Each external module and the possible and certain production targets
+/// of its declaration, including enclosing inline modules and file attributes.
+pub(crate) fn module_targets(path: &str, raw: &str, is_root: bool) -> Vec<(String, u64, u64)> {
+    if !raw.contains("mod") && !raw.contains("include!") {
+        return Vec::new();
+    }
+    let children = modules(path, raw, raw, is_root);
+    if children.is_empty() {
+        return Vec::new();
+    }
+    let (text, code) = strip_comments(raw);
+    let tests = test_fn_spans(&code);
+    let mut masks = vec![(ALL_PRODUCTION_TARGETS, ALL_PRODUCTION_TARGETS); children.len()];
+    for (i, (os, arch)) in production_platforms().enumerate() {
+        for unknown in [true, false] {
+            let excluded = excluded_cfg_spans(&code, &text, |expr| {
+                requires_test(expr)
+                    || !eval_cfg_with(expr, false, &|_| None, os, arch).unwrap_or(unknown)
+            });
+            for ((_, offset), (possible, certain)) in children.iter().zip(&mut masks) {
+                if tests
+                    .iter()
+                    .chain(&excluded)
+                    .any(|(start, end)| start <= offset && offset < end)
+                {
+                    let mask = if unknown { possible } else { certain };
+                    *mask &= !(1 << i);
+                }
+            }
+        }
+    }
+    children
+        .into_iter()
+        .zip(masks)
+        .map(|((child, _), (possible, certain))| (child, possible, certain))
+        .collect()
+}
+
 /// The files that `text`, a file's test code, declares as modules.
 fn test_modules(path: &str, text: &str, raw: &str) -> impl Iterator<Item = String> {
     let binary = re!(r"^(?:units/[^/]+|kit)/tests/[^/]+\.rs$").is_match(path);
@@ -1088,6 +1143,7 @@ fn test_modules(path: &str, text: &str, raw: &str) -> impl Iterator<Item = Strin
 /// Each file with test code, cut to that code; its lines stay where they were.
 /// Test directories and modules declared only by test code count whole.
 pub fn test_code(files: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let predicate = test_gated;
     // An integration harness can include the library or import a private
     // production module. Keep scanning its test spans without treating every
     // deadline in the program under test as a test deadline.
@@ -1096,16 +1152,16 @@ pub fn test_code(files: &BTreeMap<String, String>) -> BTreeMap<String, String> {
         .filter(|p| p.ends_with("/src/lib.rs") || p.ends_with("/src/main.rs"))
         .cloned()
         .collect();
-    let production = production_files(files, &roots, test_gated);
+    let production = production_files(files, &roots, predicate);
     let mut found = BTreeMap::new();
     let mut whole = Vec::new();
     for (path, raw) in files {
         let (text, code) = strip_comments(raw);
-        if test_directory(path) || file_cfg(&code, &text, test_gated) {
+        if test_directory(path) || file_cfg(&code, &text, predicate) {
             whole.push(path.clone());
             continue;
         }
-        let test = retain_spans(raw, test_spans(&code, &text));
+        let test = retain_spans(raw, test_spans(&code, &text, predicate));
         if !test.trim().is_empty() {
             whole.extend(test_modules(path, &test, raw));
             found.insert(path.clone(), test);
@@ -1173,10 +1229,20 @@ fn is_auto_entry(path: &str, dir_prefix: &str) -> bool {
         .is_some_and(|dir| !dir.is_empty() && !dir.contains('/'))
 }
 
+/// Service readers can live in targets omitted from default unit tests.
+pub(crate) fn service_roots(
+    target: &str,
+    manifest: Option<&str>,
+    files: &BTreeMap<String, String>,
+) -> BTreeSet<String> {
+    target_config(target, manifest, files, false).prod_roots
+}
+
 fn target_config(
     target: &str,
     manifest: Option<&str>,
     files: &BTreeMap<String, String>,
+    unit_tests: bool,
 ) -> TargetConfig {
     let mut defaults = BTreeSet::new();
     let mut autotests = true;
@@ -1222,8 +1288,9 @@ fn target_config(
             .flatten()
             .filter_map(toml::Value::as_table)
         {
-            let enabled = required_features_met(bin, &defaults)
-                && bin.get("test").and_then(toml::Value::as_bool) != Some(false);
+            let enabled = !unit_tests
+                || (required_features_met(bin, &defaults)
+                    && bin.get("test").and_then(toml::Value::as_bool) != Some(false));
             let paths = if let Some(path) = bin.get("path").and_then(toml::Value::as_str) {
                 vec![normalize_join(target, path)]
             } else if let Some(name) = bin.get("name").and_then(toml::Value::as_str) {
@@ -1280,7 +1347,7 @@ fn target_config(
     }
 
     let mut prod_roots = BTreeSet::new();
-    if lib_test {
+    if !unit_tests || lib_test {
         let lib = lib_path.unwrap_or_else(|| format!("{target}/src/lib.rs"));
         if files.contains_key(&lib) {
             prod_roots.insert(lib);
@@ -1299,7 +1366,7 @@ fn target_config(
             }
         }
     }
-    if autotests {
+    if unit_tests && autotests {
         let tests_prefix = format!("{target}/tests/");
         for path in files.keys() {
             if is_auto_entry(path, &tests_prefix) && !disabled_tests.contains(path) {
@@ -1307,7 +1374,7 @@ fn target_config(
             }
         }
     }
-    if manifest.is_none() && prod_roots.is_empty() {
+    if unit_tests && manifest.is_none() && prod_roots.is_empty() {
         let src_prefix = format!("{target}/src/");
         for path in files.keys() {
             if path.starts_with(&src_prefix) {
@@ -1447,7 +1514,7 @@ fn unit_test_code_for_target(
     files: &BTreeMap<String, String>,
     manifest: Option<&str>,
 ) -> Vec<Vec<UnitTestView>> {
-    let cfg = target_config(target, manifest, files);
+    let cfg = target_config(target, manifest, files, true);
     let defaults: Vec<&str> = cfg.default_features.iter().map(String::as_str).collect();
     let mut found = Vec::new();
     for &(os, arch) in TARGETS {
@@ -1487,6 +1554,40 @@ pub(crate) fn unit_test_code<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn service_roots_include_targets_outside_default_unit_tests() {
+        let manifest = Some(
+            r#"
+            [package]
+            name = "demo"
+            autobins = false
+            [lib]
+            path = "src/root.rs"
+            test = false
+            [[bin]]
+            name = "worker"
+            path = "src/worker.rs"
+            required-features = ["worker"]
+        "#,
+        );
+        let files = ["root", "worker", "lib", "main"]
+            .into_iter()
+            .map(|name| (format!("units/demo/src/{name}.rs"), String::new()))
+            .collect();
+        assert_eq!(
+            service_roots("units/demo", manifest, &files),
+            BTreeSet::from([
+                "units/demo/src/root.rs".into(),
+                "units/demo/src/worker.rs".into()
+            ])
+        );
+        assert!(
+            target_config("units/demo", manifest, &files, true)
+                .prod_roots
+                .is_empty()
+        );
+    }
 
     #[test]
     fn test_gated_checks_all_supported_os_and_arch_targets() {
