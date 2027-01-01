@@ -479,7 +479,7 @@ mod tests {
             word["body"][work] = wait["ref"].clone();
             item["note"] = word.clone();
             let job = crate::job::Job::parse(&turn).unwrap();
-            assert!(job.waits().is_empty() && !job.takes_main(), "{name}");
+            assert!(job.waits().is_empty() && !job.takes_main(""), "{name}");
 
             let seat = turn["seat"].clone();
             let ok = |note: &Value, wait: &Value| check(&seat, None, note, Some(wait)).is_ok();
@@ -536,7 +536,7 @@ mod tests {
             // The handoff lists the ask, and the turn that goes on waits for it no longer.
             let job = crate::job::Job::parse(&turn).unwrap();
             assert_eq!(job.asked(), [wait["id"].clone()], "{name}");
-            assert!(job.waits().is_empty() && !job.takes_main(), "{name}");
+            assert!(job.waits().is_empty() && !job.takes_main(""), "{name}");
 
             let seat = turn["seat"].clone();
             let ok = |note: &Value, wait: &Value| check(&seat, None, note, Some(wait)).is_ok();

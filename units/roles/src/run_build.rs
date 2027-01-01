@@ -423,7 +423,7 @@ mod tests {
         ] {
             let j = answered(kind, status, "iterate");
             // No Ready is made of it, and the branch does not take main in.
-            assert!(j.pass().is_none() && !j.takes_main(), "{kind} {status}");
+            assert!(j.pass().is_none() && !j.takes_main(""), "{kind} {status}");
             assert!(!waits(&j));
             let head = j.items()[0].note["body"]["head"].as_str().unwrap();
             // Only a build without tests is answered by its own pass.
@@ -652,6 +652,7 @@ mod tests {
                 refresh: None,
                 formatted: None,
                 format_errors: None,
+                unsent: None,
                 passed: None,
                 pass: None,
                 elsewhere: &Default::default(),

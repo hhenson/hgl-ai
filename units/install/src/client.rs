@@ -1739,6 +1739,10 @@ impl Host {
         let ready = bundle.check(self, &mut settings)?;
         // A restart half way would join the old program to the new settings.
         let [programs, tables] = ready.replaced(self);
+        // Before the looks below, so that no start comes between them and the end.
+        let mut hold = mac::Hold::take(self, |app| {
+            programs.contains(&app) || ready.launches(self, app)
+        })?;
         for app in &programs {
             ensure!(
                 matches!(self.role, Role::Hub | Role::Single) || !mac::handed_over(self, app)?,
@@ -1807,28 +1811,26 @@ impl Host {
             }
         }
         // launchd starts a job that was asked for once its program is there.
-        let jobs: &[&str] = match self.role {
-            // A person's own Mac has no queue: apply alone starts a service there.
-            Role::Hub | Role::Single => &[],
-            Role::Seat => &["bridge", crate::hub::DEPLOY, crate::hub::SCHEDULER],
-            Role::Build => &crate::requests::WORKERS,
-        };
-        for app in jobs {
+        for app in self.role.queues() {
             ensure!(
                 !ready.launches(self, app) || !mac::waits(self, app)?,
                 "queue-{app} holds a request, so staging {app} would start it. Empty the queue first"
             );
         }
+        // Before anything is written, the redirects of Git too.
+        hold.complete()?;
         self.preflight(&settings)?;
         if self.role != Role::Hub {
             crate::worker::stage_redirects(&self.system(), self)?;
         }
+        hold.keep();
         self.announce(prior, &ready)?;
         if let Some(contracts) = contracts {
             contracts.publish(self)?;
         }
         ready.publish(self)?;
         self.save(&settings)?;
+        hold.release()?;
         drop(adaptors);
         for app in programs {
             report!("{app}: program replaced, start it again");

@@ -243,8 +243,8 @@ impl Checkout {
                 Merged::No(why) => Some(prompt::Merge::Failed(base.to_owned(), why)),
                 _ => None,
             }
-        } else if j.takes_main()
-            && self.trees.merging(&self.dir)?.is_none()
+        } else if self.trees.merging(&self.dir)?.is_none()
+            && j.takes_main(&self.trees.head()?)
             && !self.has_unsent_pass(j)?
         {
             let why = self.take_main(env, MergeFor::Start).await?;
@@ -525,6 +525,8 @@ impl Checkout {
         self.journal(|rec| {
             if let Some(said) = said.filter(|_| why.is_some()) {
                 keep_words(rec, j, &pass.head, said.clone());
+                // One that is stated as refused is sent by no later turn.
+                rec.ready_order = sole_order(j).ok();
             }
             rec.pass = Some(Pass {
                 unsent: why.clone(),
@@ -569,7 +571,9 @@ impl Checkout {
         self.journal(|rec| {
             rec.successor = None;
             rec.activate(next.clone());
-            rec.unsent = None;
+            if let Some(unsent) = rec.unsent.take() {
+                rec.untold = Some(unsent.said.headline);
+            }
             if let Some(order) = j.order() {
                 rec.order = Some(order);
             }
@@ -610,6 +614,14 @@ impl Checkout {
         let rules = rules.map_err(|e| e.to_string());
         self.review_limits(env, j, &rules, known, control).await
     }
+
+    /// Keep the Ready for the turn that brings this turn's order again. [`Self::unsent`] sends
+    /// it for an order that comes alone, so no other request can keep one.
+    fn keep_unsent(&self, j: &Job, build: Choice, said: note_send::Said) -> Result<()> {
+        let order = sole_order(j)?;
+        self.journal(|rec| rec.unsent = Some(Unsent { order, build, said }))
+    }
+
     async fn review_limits(
         &self,
         env: &Env,
@@ -622,9 +634,7 @@ impl Checkout {
         let Some(bridge) = control.bridge.clone() else {
             return Ok(crate::review::ReviewLimits::default());
         };
-        let rules = rules
-            .as_ref()
-            .map_err(|why| anyhow::anyhow!("Cannot check review size for Ready: {why}"))?;
+        let rules = rules.as_ref().map_err(|why| RulesUnread(why.clone()))?;
         ensure!(control.ended().is_none(), "ended before Ready");
         let mut task = crate::review::ReviewTask {
             repo: j.repo(),
@@ -652,8 +662,9 @@ impl Checkout {
         crate::review::ready_limits(env, rules, &j.binding.host, &task)
     }
 
-    /// [`Self::pass_waits`] for a Ready that goes out with a pass. `limits` check any other,
-    /// and an error refuses it. None for them: they are read now.
+    /// Check the review's size for a Ready. Some: why it has to wait. [`Self::pass_waits`] keeps
+    /// one with a pass, and the caller any other. `limits` are those of the turn's start: they
+    /// are read now where it has none, or where a gap of the rules can be over.
     async fn ready_waits(
         &self,
         env: &Env,
@@ -667,9 +678,12 @@ impl Checkout {
             return self.pass_waits(env, j, pass, Some(said), control).await;
         }
         let limits = match limits {
-            Some(limits) => limits,
-            None => self.limits_now(env, j, false, control).await,
+            Some(limits) if rules_unread(&limits).is_none() => limits,
+            _ => self.limits_now(env, j, false, control).await,
         };
+        if let Some(why) = rules_unread(&limits) {
+            return Ok(Some(why));
+        }
         crate::review::check_review_size(&self.trees, head, limits, control).await?;
         Ok(None)
     }
@@ -734,6 +748,7 @@ impl Checkout {
     ) -> Result<Value> {
         let (warnings, text, pr) = self.journal(|rec| {
             rec.unsent = None;
+            rec.untold = None;
             // This Ready takes the place of one that waits to go out with a pass.
             rec.settle_pass();
             let (warnings, text) = keep_words(rec, j, head, said.clone());
@@ -839,6 +854,13 @@ impl Checkout {
         }
         json!({"role":role})
     }
+}
+
+/// The order that sends a Ready of this turn later, when it comes again. It has to be the
+/// turn's only request.
+fn sole_order(j: &Job) -> Result<String> {
+    let order = j.order().filter(|_| j.items().len() == 1);
+    order.context("the request of this turn cannot send it later")
 }
 
 /// Keep the author's words for the Readys at `head`. Gives the formatter's diagnostics there
@@ -1192,6 +1214,23 @@ pub(crate) fn fail(j: &Job, result: &mut Value, why: &str, ending: Option<Value>
     if !j.taskless() {
         result["failure"]["task"] = j.task();
     }
+}
+
+/// The bridge gave no rules, so the limits of a review are not known. It says nothing of the
+/// work, so the Ready is kept and not refused (hgl-ai#7933).
+#[derive(Debug, thiserror::Error)]
+#[error("Cannot check review size for Ready: {0}")]
+struct RulesUnread(String);
+
+/// Why the Ready has to wait, where the rules were not read.
+fn rules_unread<T>(limits: &Result<T>) -> Option<String> {
+    let unread = limits.as_ref().err()?.downcast_ref::<RulesUnread>()?;
+    Some(unread.to_string())
+}
+
+/// The turn ends clean, and `why` says that its Ready is kept and not sent.
+fn ready_unsent(result: &mut Value, why: &str) {
+    result["why"] = json!(single_line(why, 512));
 }
 
 /// The work is pushed at `head`, and its Ready was refused or could not be asked for. It
@@ -1700,7 +1739,7 @@ async fn run_held(
             (None, Ok(()), Ok(()), _) if !waiting.is_empty() => {
                 tracing::warn!("the pass makes no Ready. {}", ask::refusal(&waiting));
             }
-            (None, Ok(()), Ok(()), _) if unsent.is_some() => result["why"] = json!(unsent),
+            (None, Ok(()), Ok(()), _) if let Some(why) = &unsent => ready_unsent(&mut result, why),
             // The branch that `check_ready` read on the forge.
             (None, Ok(()), Ok(()), Some(branch)) => {
                 let work = work::read_work(&ck.dir)?;
@@ -1781,6 +1820,8 @@ async fn run_held(
         debug: None,
         out: Default::default(),
     };
+    let unsent = kept.unsent.as_ref().map(|u| &u.said.headline);
+    let untold = unsent.or(kept.untold.as_ref());
     let mut run = Run::default();
     let limits = Limits::read(env);
     // From here every way out is through the round end.
@@ -1799,6 +1840,7 @@ async fn run_held(
                 refresh: refresh.as_deref(),
                 formatted: kept.formatted.as_deref(),
                 format_errors: kept.format_errors(&start),
+                unsent: untold.map(String::as_str),
                 passed: kept.passed(&start),
                 pass: kept.pass(&start).as_ref(),
                 elsewhere: &elsewhere,
@@ -1828,6 +1870,12 @@ async fn run_held(
         })
     {
         tracing::warn!("the next turn shows the formatter notice again: {e}");
+    }
+    if run.prompt_delivered
+        && untold.is_some()
+        && let Err(e) = ck.journal(|rec| rec.untold = None)
+    {
+        tracing::warn!("the next turn is told of the unsent Ready again: {e}");
     }
     // No early return from launch can bypass the writer's round end. It
     // commits only once every process of the run is gone (PROTO-28 step 3).
@@ -1909,9 +1957,21 @@ async fn run_held(
                     let waits = ck.ready_waits(env, j, at, &said, Some(limit), control);
                     match waits.await {
                         Ok(None) => Some(ck.send_ready(j, head, ready, said)),
-                        Ok(why) => {
-                            unsent = why;
-                            None
+                        Ok(Some(why)) => {
+                            let kept = match ready {
+                                // The journal has it with the pass.
+                                ReadyAtHead::Passed(..) => sole_order(j).map(drop),
+                                _ => ck.keep_unsent(j, choice, said),
+                            };
+                            match kept {
+                                Ok(()) => {
+                                    unsent = Some(why);
+                                    None
+                                }
+                                Err(e) => {
+                                    Some(Err(anyhow::anyhow!("{why}. The Ready is not kept: {e}")))
+                                }
+                            }
                         }
                         Err(e) => Some(Err(e)),
                     }
@@ -1945,8 +2005,11 @@ async fn run_held(
         match ready {
             Some(Err(why)) => refuse_ready(j, &mut result, head, &why),
             Some(Ok(message)) => events.messages.push(message),
-            None if unsent.is_some() => result["why"] = json!(unsent),
-            None => {}
+            None => {
+                if let Some(why) = &unsent {
+                    ready_unsent(&mut result, why);
+                }
+            }
         }
         match trial.transpose() {
             Err(why) => {
@@ -1990,9 +2053,10 @@ async fn unsent_turn(
     if let Some(checkpoint) = checkpoint {
         prepared["checkpoint"] = checkpoint;
     }
-    // Until this turn may act, the journal keeps the Ready. It is dropped before its build is
-    // asked for, so one that is stated as refused below is never sent by a later turn. Where it
-    // cannot be dropped nothing is asked for, and the same order can send it later.
+    // Until this turn may act, has the rules and was not ended, the journal keeps the Ready. It
+    // is dropped before its build is asked for, so one that is stated as refused below is never
+    // sent by a later turn. Where it cannot be dropped nothing is asked for, and the same order
+    // can send it later.
     let dropped = match work::WithoutUnsent::stage(&ck.dir) {
         Ok(dropped) => dropped,
         Err(e) => return Ok(ck.held_back(j, result, draft, &start, &e.to_string(), control)),
@@ -2002,13 +2066,19 @@ async fn unsent_turn(
         let why = refused.unwrap_or_default();
         return Ok(ck.held_back(j, result, draft, &start, &why, control));
     }
-    if let Err(e) = dropped.commit() {
+    let (at, said) = ((start.as_str(), &ready), unsent.said);
+    let waits = ck.ready_waits(env, j, at, &said, None, control).await;
+    control.heard().await;
+    // One that waits for its build stays as it is. The journal has any other with its pass.
+    let stays = matches!(waits, Ok(Some(_))) && !matches!(ready, ReadyAtHead::Passed(..));
+    if !stays
+        && control.ended().is_none()
+        && let Err(e) = dropped.commit()
+    {
         return Ok(ck.held_back(j, result, draft, &start, &e.to_string(), control));
     }
     let end = json!({"head":start,"branch":"task","pushed":true,"commits":[]});
     draft.round_end(&end, true);
-    let (at, said) = ((start.as_str(), &ready), unsent.said);
-    let waits = ck.ready_waits(env, j, at, &said, None, control).await;
     if let Some((why, ending)) = control.ended() {
         fail(j, &mut result, &why, Some(ending));
     } else {
@@ -2019,7 +2089,7 @@ async fn unsent_turn(
         };
         match sent {
             Ok(Ok(message)) => result["messages"] = json!([message]),
-            Ok(Err(why)) => result["why"] = json!(why),
+            Ok(Err(why)) => ready_unsent(&mut result, &why),
             Err(e) => refuse_ready(j, &mut result, &start, &e.to_string()),
         }
     }

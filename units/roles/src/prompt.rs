@@ -25,6 +25,8 @@ pub struct Context<'a> {
     pub refresh: Option<&'a str>,
     pub formatted: Option<&'a str>,
     pub format_errors: Option<&'a str>,
+    /// The headline of a Ready that an earlier turn kept, and that this one does not send.
+    pub unsent: Option<&'a str>,
     /// The record of the passing Ready run at this head.
     pub passed: Option<&'a str>,
     /// The run of that record, where the journal has it for a further Ready.
@@ -142,6 +144,12 @@ pub fn build(c: Context<'_>) -> String {
     }
     if let Some(errors) = c.format_errors {
         let _ = writeln!(s, "Turn-end formatter diagnostics for this head\n{errors}");
+    }
+    if let Some(headline) = c.unsent {
+        let _ = writeln!(
+            s,
+            "The Ready that an earlier turn asked for did not go out: no build was asked for, and nothing sends it now. Its headline was: {headline}\nOnce the notes below are settled and the work is done, ask for Ready again."
+        );
     }
     if let Some(passed) = c.passed {
         let _ = writeln!(
@@ -1511,6 +1519,7 @@ mod tests {
                 refresh: Some("branch topic has diverged. Files in the way: src/lib.rs"),
                 formatted: None,
                 format_errors: None,
+                unsent: None,
                 passed: None,
                 pass: None,
                 elsewhere: &BTreeMap::new(),
@@ -1585,6 +1594,7 @@ mod tests {
             refresh: None,
             formatted: None,
             format_errors: None,
+            unsent: None,
             passed: None,
             pass: None,
             elsewhere: &BTreeMap::new(),
@@ -1802,6 +1812,7 @@ mod tests {
                 refresh: None,
                 formatted: None,
                 format_errors: None,
+                unsent: None,
                 passed,
                 pass: None,
                 elsewhere: &BTreeMap::new(),
@@ -1844,6 +1855,7 @@ mod tests {
             refresh: None,
             formatted: None,
             format_errors: None,
+            unsent: None,
             passed: None,
             pass: None,
             elsewhere: &lines,
@@ -1963,6 +1975,7 @@ mod tests {
                 refresh: None,
                 formatted: None,
                 format_errors: None,
+                unsent: None,
                 passed: None,
                 pass: None,
                 elsewhere: &BTreeMap::new(),
@@ -2021,6 +2034,7 @@ mod tests {
                 refresh: None,
                 formatted: None,
                 format_errors: None,
+                unsent: None,
                 passed: None,
                 pass: None,
                 elsewhere: &BTreeMap::new(),
@@ -2075,6 +2089,7 @@ mod tests {
                 refresh: None,
                 formatted: None,
                 format_errors: None,
+                unsent: None,
                 passed: None,
                 pass: None,
                 elsewhere: &BTreeMap::new(),

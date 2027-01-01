@@ -213,19 +213,27 @@ fn other_words_at_a_passed_head_go_out_at_once_with_the_pass() {
     assert_eq!(find(&r, "evt.roles.ready").unwrap()["about"]["pr"], 40);
     assert_eq!(r["round_end"]["head"], p.first["round_end"]["head"]);
 
-    // The limits are checked for it too, and the new words wait with the pass.
+    // The limits are checked for it too. No later turn has this request, so it is refused.
     p.f.model(&reword("").replace("Clearer.", "Newest."));
-    let r = p.played(&req, |bridge| {
-        no_rules(relay::Taken::next(bridge));
-        assert!(prepared::serve(bridge, prepared::accept).is_some());
-        // After the run.
-        no_rules(relay::Taken::next(bridge));
-    });
-    p.kept(&r);
-    assert_eq!(
-        p.sent(&p.f.turn(&again(&assign(), 5)))["headline"],
-        "Newest."
-    );
+    let away = |req: &Value| {
+        p.played(req, |bridge| {
+            no_rules(relay::Taken::next(bridge));
+            assert!(prepared::serve(bridge, prepared::accept).is_some());
+            // After the run.
+            no_rules(relay::Taken::next(bridge));
+        })
+    };
+    let r = away(&req);
+    refused_ready(&p.f, &r, UNREAD);
+    refused_ready(&p.f, &r, "the request of this turn cannot send it later");
+    let runs = p.runs();
+    // So the order is work for the model. Its own new words wait with the pass.
+    p.kept(&away(&again(&assign(), 5)));
+    assert!(p.journal().get("unsent").is_none());
+    assert_eq!(p.runs(), runs + 1);
+    let r = p.f.turn(&again(&assign(), 6));
+    assert_eq!(p.sent(&r)["headline"], "Newest.");
+    assert_eq!(p.runs(), runs + 1);
 }
 
 #[test]

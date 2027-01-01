@@ -345,6 +345,27 @@ pub(super) async fn keep_reserved(
     drop(reservation);
 }
 
+/// The most characters of an adaptor's `error` that a warning shows.
+const REASON: usize = 500;
+
+/// `failure` with the `error` that the adaptor gave on stdout, on one line and
+/// bounded. `failure` alone where it gave none, as after a usage error.
+fn refusal(failure: &str, stdout: &[u8]) -> String {
+    let value: Value = serde_json::from_slice(stdout).unwrap_or_default();
+    // Line separators are white space, and other controls become it.
+    let why = value["error"]
+        .as_str()
+        .unwrap_or_default()
+        .replace(char::is_control, " ");
+    let why = why.split_whitespace().collect::<Vec<_>>().join(" ");
+    let why: String = why.chars().take(REASON).collect();
+    if why.is_empty() {
+        failure.into()
+    } else {
+        format!("{failure}: {why}")
+    }
+}
+
 /// Run a single JSON request. The file remains alive until the child exits.
 pub(super) async fn request_json(
     bus: &Bus,
@@ -358,7 +379,8 @@ pub(super) async fn request_json(
     let file = tempfile::NamedTempFile::new().context(NotStarted)?;
     serde_json::to_writer(file.as_file(), request).context(NotStarted)?;
     let clock = bus.hub.clock();
-    let key = if args == ["forget"] {
+    let forgets = args == ["forget"];
+    let key = if forgets {
         json!(["forget", request["binding"]])
     } else {
         json!(["follow", request["repo"], request["issue"]])
@@ -402,7 +424,13 @@ pub(super) async fn request_json(
                     .take()
                     .context("missing request stdout")?;
                 stdout.read_to_end(&mut bytes).await?;
-                ensure!(child.as_mut().unwrap().wait().await?.success(), "{failure}");
+                if !child.as_mut().unwrap().wait().await?.success() {
+                    anyhow::bail!(if forgets {
+                        refusal(failure, &bytes)
+                    } else {
+                        failure.to_owned()
+                    });
+                }
                 Ok(serde_json::from_slice(&bytes)?)
             },
             async |child| {
@@ -617,6 +645,38 @@ mod deadline_tests {
     use super::*;
 
     crate::integration_items!("src_chores_tests.rs");
+
+    #[test]
+    fn a_failed_forget_says_why_on_one_bounded_line() {
+        let failure = "seat-claude forget failed";
+        let why = "forgetting: keeping the transcripts: Permission denied";
+        let said = |value: Value| refusal(failure, value.to_string().as_bytes());
+        assert_eq!(
+            said(json!({"error":why,"code":"no-login"})),
+            format!("{failure}: {why}")
+        );
+        assert_eq!(
+            said(json!({"error":"one\ntwo\u{1b}[31m\u{2028}three\u{2029}"})),
+            format!("{failure}: one two [31m three")
+        );
+        assert_eq!(
+            said(json!({"error":"é".repeat(REASON + 1)})),
+            format!("{failure}: {}", "é".repeat(REASON))
+        );
+        for none in [
+            json!({}),
+            json!({"error":7}),
+            json!({"error":" "}),
+            json!({"error":"\0"}),
+            json!({"error":"\u{2028}\u{1b}\n"}),
+            json!([]),
+        ] {
+            assert_eq!(said(none), failure);
+        }
+        for bytes in [&b""[..], b"no json", b"\xff"] {
+            assert_eq!(refusal(failure, bytes), failure);
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn a_full_listing_is_retried_before_releasing_the_claim() {
