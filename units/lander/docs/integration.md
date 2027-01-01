@@ -68,6 +68,11 @@ moves the time. The timer of the risk rechecks runs beside the rounds and does n
 (`RISK_RETRY`). A rest that has ended counts no more. A test asserts a status or a gate at a
 rest, so a wrong one fails at once.
 
+News ends a rest before its time, also news that came during the round before it. So a rest
+names no attempt. `tries` in `service.rs` does: each request for a read of the risk with its
+time, and the statuses after it. Where a test needs the whole delay, the played builder states
+its events first (`EventsFirst`), and its answer is held until the lander has read them.
+
 The integration tier runs isolated NATS servers and bare Git repositories.
 Played peers publish the request, gate events, work documents and rules.
 After a push, the test moves the source branch, replaces the lease holder

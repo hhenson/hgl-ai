@@ -6,13 +6,13 @@ use futures::StreamExt;
 use hgl_ai_kit::{
     About, Answer, Draft, Reply, Running, ScriptedClock, Service, State as Said,
     clock::{Clock, utc_stamp},
-    hub::nats::NatsHub,
+    hub::{memory::Ev, nats::NatsHub},
 };
 use hgl_ai_lander::{
     service::{Lander, RISK_RETRY, Site},
     settings::{Live, Settings, seconds},
 };
-use std::{collections::BTreeSet, sync::Mutex};
+use std::{collections::BTreeMap, sync::Mutex};
 
 mod ahead;
 mod attempt;
@@ -200,6 +200,8 @@ pub(super) enum Work {
     LateMacOnce,
     /// Passes, with another test recipe for this target.
     Swapped(&'static str),
+    /// Passes, and states the events of the gate before it answers the request.
+    EventsFirst,
 }
 
 pub(super) type Connect = Box<dyn Fn(&str) -> Arc<dyn Hub>>;
@@ -492,6 +494,49 @@ pub(super) async fn until(
     }
 }
 
+/// One read of the risk that the lander asked for: when the hub took the request, its ID, and
+/// each status stated from then to the next request. The first is the decision of its attempt.
+pub(super) struct Try {
+    pub at: Time,
+    pub id: String,
+    pub said: Vec<Message>,
+}
+
+pub(super) fn tries(hub: &MemoryHub) -> Vec<Try> {
+    let mut tries: Vec<Try> = Vec::new();
+    for stored in hub.stored() {
+        let Ok(m) = stored.decode() else { continue };
+        match (m.env.kind.as_str(), tries.last_mut()) {
+            ("req.forge.refresh-risk", _) => tries.push(Try {
+                at: stored.accepted_at,
+                id: m.env.id,
+                said: Vec::new(),
+            }),
+            (STATUS, Some(last)) => last.said.push(m),
+            _ => {}
+        }
+    }
+    tries
+}
+
+/// With [Work::EventsFirst]: the gate is answered once the lander has read every event. So the
+/// next round begins after the last news, and none ends a later rest before its time.
+pub(super) async fn answer_after_the_news(hub: &MemoryHub) {
+    let verdict = hub.gate("publish:evt.tester.verdict");
+    verdict.reached().await;
+    // The request is there by now, and its answer comes after the verdict.
+    let to = stated(hub, GATE).pop().expect("a gate request").env.reply;
+    let answer = hub.gate(&format!("answer:{}", to.expect("a reply subject")));
+    verdict.open();
+    answer.reached().await;
+    let read = |hub: &MemoryHub| {
+        let last = stated(hub, "evt.tester.verdict").pop();
+        last.is_some_and(|m| hub.events(&m.place).contains(&Ev::Ack))
+    };
+    hub.until(read).await;
+    answer.open();
+}
+
 /// More waits than any of these tests has. None of them ends without this bound.
 const WAITS: usize = 50;
 
@@ -724,6 +769,13 @@ async fn play_gate(
             Work::LateAndLost(_) if slow && !known => json!({"id":m.env.id}),
             _ => reply.body(&m.env.id),
         };
+        let (early, tree) = match work {
+            Work::EventsFirst => (tree, None),
+            _ => (None, tree),
+        };
+        if let Some(tree) = early {
+            answer_gate(builder.as_ref(), tester.as_ref(), work, &m, &id, &tree).await?;
+        }
         builder.answer(&m, body).await?;
         delivery.ack().await?;
         if let Some(tree) = tree {
@@ -1159,7 +1211,7 @@ impl Clock for Watched {
         let beside = RISK_RETRY.try_with(|()| ()).is_ok();
         // Service fixtures that advance on errors also cover refused pushes.
         let paused = wait == self.1 || (self.1 == seconds(RETRY) && wait == seconds(3));
-        let _rest = (paused && !beside).then(|| self.2.begin());
+        let _rest = (paused && !beside).then(|| self.2.begin(time));
         self.0.until(time).await;
     }
 }
@@ -1171,25 +1223,34 @@ pub(super) struct Idle(tokio::sync::watch::Sender<Rests>);
 #[derive(Default)]
 struct Rests {
     begun: u64,
-    unheard: BTreeSet<u64>,
+    /// When each is to end.
+    unheard: BTreeMap<u64, Time>,
 }
 
 impl Idle {
     /// Once a loop rests that nobody has heard of. It looks when it is polled: a rest that
     /// woke it and is over by then does not count.
     pub async fn notified(&self) {
-        let mut rests = self.0.subscribe();
-        let rest = rests.wait_for(|rests| !rests.unheard.is_empty()).await;
-        drop(rest.expect("its sender is here"));
-        self.0.send_modify(|rests| rests.unheard.clear());
+        self.rest().await;
     }
 
-    fn begin(&self) -> Rest<'_> {
+    /// [Self::notified], with the time at which the newest such rest is to end.
+    pub async fn rest(&self) -> Time {
+        let mut rests = self.0.subscribe();
+        let rest = rests.wait_for(|rests| !rests.unheard.is_empty()).await;
+        let rest = rest.expect("its sender is here");
+        let end = *rest.unheard.values().next_back().expect("a rest");
+        drop(rest);
+        self.0.send_modify(|rests| rests.unheard.clear());
+        end
+    }
+
+    fn begin(&self, end: Time) -> Rest<'_> {
         let mut id = 0;
         self.0.send_modify(|rests| {
             rests.begun += 1;
             id = rests.begun;
-            rests.unheard.insert(id);
+            rests.unheard.insert(id, end);
         });
         Rest(self, id)
     }
