@@ -187,6 +187,7 @@ pub(super) async fn refold(
     new.ids = old.ids;
     new.ids.retain(|_, seq| *seq < from);
     new.points = old.points;
+    new.timelines.published(old.timelines);
     new.stored = old.stored;
     new.listed = old.listed;
     new.writer = old.writer;

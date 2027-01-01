@@ -2064,7 +2064,10 @@ impl Work {
             self.row["state"] = state;
         }
         self.publish_waits(held);
-        self.append(t, e, row, out);
+        // A listed tree still refreshes the task after the closing row.
+        if !self.is_done() || self.first.get("done_at").is_none() {
+            self.append(t, e, row, out);
+        }
         out.insert(format!("doc.state.task.{}", t.key()), self.row.clone());
         ended
     }
