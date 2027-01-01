@@ -76,6 +76,11 @@ impl Seen {
         if is_data(program, arguments) {
             return Ok(());
         }
+        // The text shows a part of the program's name.
+        let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+        if name.find('$').is_some_and(|at| at > 0) {
+            return Err(Unreadable);
+        }
         let shell = rows("shell").filter_map(|row| row.split_once(' '));
         if let Some((sort, _)) = shell
             .into_iter()
@@ -205,10 +210,7 @@ impl Seen {
         // A descriptor gives commands that the text does not show. A name that the shell
         // expands can be that of a listed script.
         let name = file.rsplit('/').next().unwrap_or(file);
-        if name.contains(['$', '*', '?', '[', '{', '}'])
-            || file.starts_with("/dev/")
-            || file.starts_with("/proc/")
-        {
+        if is_expanded(name) || file.starts_with("/dev/") || file.starts_with("/proc/") {
             return Err(Unreadable);
         }
         self.script |= is_script(file);
@@ -415,6 +417,11 @@ fn is_data(program: &str, arguments: &[String]) -> bool {
     })
 }
 
+/// Whether the shell can make another word of it, or several.
+fn is_expanded(word: &str) -> bool {
+    word.contains(['$', '*', '?', '[', '{', '}']) || word.starts_with('@')
+}
+
 /// Whether the command runs tests. With `expanded`, whether it does for some value of the
 /// words that the shell expands.
 fn runs_tests(program: &str, arguments: &[String], expanded: bool) -> bool {
@@ -422,8 +429,8 @@ fn runs_tests(program: &str, arguments: &[String], expanded: bool) -> bool {
     let target = rows("target").any(|row| {
         row.split_once(' ').is_some_and(|(name, target)| {
             is_program(program, name)
-                && targets(name, &arguments)
-                    .any(|word| word == target || expanded && word.starts_with('$'))
+                && (targets(name, &arguments).any(|word| word == target)
+                    || expanded && arguments.iter().any(|word| is_expanded(word)))
         })
     });
     target
@@ -432,7 +439,10 @@ fn runs_tests(program: &str, arguments: &[String], expanded: bool) -> bool {
             let (Some(flag), Some(name)) = (row.next(), row.next()) else {
                 return false;
             };
-            let mut options = arguments.iter().take_while(|word| *word != "--");
+            // An expansion can be the `--` too.
+            let mut options = arguments
+                .iter()
+                .take_while(|word| *word != "--" && !(expanded && is_expanded(word)));
             is_program(program, name)
                 && has_action(&arguments, &row.collect::<Vec<_>>(), expanded)
                 && !options.any(|word| word == flag)
@@ -457,9 +467,7 @@ fn has_action(arguments: &[String], action: &[&str], expanded: bool) -> bool {
     let mut value = false;
     for (at, word) in arguments.iter().enumerate() {
         let rest = &arguments[at..];
-        let same = |(word, want): (&String, &&str)| {
-            word == want || expanded && !value && word.starts_with('$')
-        };
+        let same = |(word, want): (&String, &&str)| word == want || expanded && is_expanded(word);
         if rest.len() >= action.len() && rest.iter().zip(action).all(same) {
             return true;
         }

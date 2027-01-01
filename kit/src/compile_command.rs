@@ -26,7 +26,7 @@ use shell::{Call, Unreadable};
 /// | `keywords WORDS` | Shell words before a command. |
 /// | `shell SORT PROGRAM` | Runs a file, or a text in its arguments. |
 /// | `wrapper PROGRAM OPERANDS WORDS` | Runs the command after its options and this many operands, or after `--`. |
-/// | `values PROGRAM OPTIONS` | Options that take the next word. Shells go by their sort. |
+/// | `values PROGRAM OPTIONS` | Options that take the next word. Shells go by their sort. `xargs -I` is left out, since it rewrites the command. |
 /// | `flags PROGRAM OPTIONS` | Options that take none. |
 /// | `stop PROGRAM OPTIONS` | Options after which the rest is a text or a file. |
 /// | `data PROGRAM WORDS` | Its arguments are never a command. |
@@ -34,7 +34,7 @@ use shell::{Call, Unreadable};
 /// A `pin` is the SHA-256 of the file's exact bytes. Add the new one before the script
 /// changes, and remove the old one once no published base has it.
 pub const LIST: &str = "\
-rules 1
+rules 2
 command check cargo fmt --check
 command check cargo fmt --all -- --check
 command check cargo fmt --check && rustfmt --edition 2024 --check src/lib.rs
@@ -125,7 +125,7 @@ values sudo -u --user -g --group -h --host -p --prompt -C -D --chdir -R --chroot
 flags sudo -n --non-interactive -E --preserve-env -H --set-home -k -S --stdin -b --background
 flags setsid -c --ctty -f --fork -w --wait
 values stdbuf -i --input -o --output -e --error
-values xargs -n --max-args -P --max-procs -I -L --max-lines -s --max-chars -d --delimiter -E -a --arg-file
+values xargs -n --max-args -P --max-procs -L --max-lines -s --max-chars -d --delimiter -E -a --arg-file
 flags xargs -0 --null -r --no-run-if-empty -t --verbose -x --exit -p
 values caffeinate -t -w
 flags caffeinate -d -i -m -s -u
@@ -356,8 +356,9 @@ impl Step<'_> {
     /// A mark decides the kind of a command and vouches for what its text does not show,
     /// such as a script of its own or a variable that names a program. It permits no
     /// command that visibly runs tests, none whose text cannot be read, and replaces no
-    /// pin of a listed script. Shell arguments (`$1`), what `xargs` adds and the escapes of
-    /// `env -S` are not followed: where they can matter, the text cannot be read.
+    /// pin of a listed script. Shell arguments (`$1`), what `xargs` adds or replaces, the
+    /// escapes of `env -S` and the value of an expansion are not followed: where they can
+    /// change a subcommand, a target or a script, the text cannot be read.
     pub fn classify(&self) -> Result<Option<Command>, Refused> {
         let name = || self.name.to_owned();
         let named = self.cargo_parser || matches!(self.name, "compile" | "build" | "pack");

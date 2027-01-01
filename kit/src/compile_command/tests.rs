@@ -259,8 +259,9 @@ fn a_mark_classifies_what_the_list_does_not() {
         "awk '{ print $1 }' versions && cargo build",
         "env -S 'A=b cargo build' --locked",
         "cargo build $FLAGS",
-        "cargo --config \"$config\" build",
-        "make -C \"$dir\" all",
+        "cargo build --config \"$config\"",
+        "cargo test --no-run $FLAGS",
+        "echo cargo test | xargs cmake -E echo",
         "sh \"$dir/build.sh\"",
         "chmod +x pack.sh",
         // The mark goes before the list.
@@ -297,6 +298,12 @@ fn a_text_that_cannot_be_read_is_refused() {
         "echo cargo test | xargs timeout 5",
         "echo cargo test | xargs -I{} sh -c '{}'",
         "echo cargo test | xargs other-wrapper",
+        // Replacement can change the program or its action.
+        "echo env | xargs -I echo cmake -E echo cargo test",
+        "echo env | xargs -Iecho cmake -E echo sh pack.sh",
+        "echo env | xargs -0I echo cmake -E echo cargo test",
+        "echo env | xargs --replace=echo cmake -E echo cargo test",
+        "echo env | xargs -J echo cmake -E echo cargo test",
         // Arguments of a shell or function.
         "sh -c '\"$@\"' _ cargo test",
         "sh -c 'exec cargo $1' _ test",
@@ -312,6 +319,16 @@ fn a_text_that_cannot_be_read_is_refused() {
         // Another expansion, where a subcommand or a script is.
         "for x in test; do cargo $x; done",
         "cargo $(echo test)",
+        "suffix=st\ncargo te${suffix}",
+        "suffix=st\ncargo te\"$suffix\" --locked",
+        "cargo te{st,}",
+        "cargo te?t",
+        "$a = 'test'; cargo @a",
+        "suffix=go; car$suffix test # cargo",
+        // One expansion can be several words.
+        "x='a test'; cargo --config $x build",
+        "x='stable test'; cargo +$x build",
+        "x=--; cargo test $x --no-run",
         "for x in pack.sh; do sh $x; done",
         "sh pack.s? # pack.sh",
         // `env -S` has its own escapes, quotes, variables and comments.
@@ -335,6 +352,9 @@ fn a_text_that_cannot_be_read_is_refused() {
     for run in [
         "echo test | xargs make",
         "make $target",
+        "suffix=st\nmake te${suffix}",
+        "x='all test'; make -j$x",
+        "x='dir test'; make -C $x all",
         "sh -c 'make $1' _ test",
         "sh -c 'sh \"$1.sh\"' _ pack",
     ] {
