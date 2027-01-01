@@ -117,6 +117,8 @@ pub struct Parsed {
     pub unnamed: (u64, u64, u64),
     /// The standalone XML suites of the log that gave cases: each is a report.
     pub inline_suites: u64,
+    /// One of the failures is no case: it stands for a step that named none.
+    pub made_up_failure: bool,
 }
 
 impl Parsed {

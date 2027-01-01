@@ -187,7 +187,7 @@ async fn manifests(
 
 /// The release list, whose `[[release.platform]]` rows name the units that the
 /// builder packs into the release unit (`release_units` in
-/// units/builder/src/service.rs).
+/// units/builder/src/service/packages.rs).
 const RELEASE_LIST: &str = "units/release/release.toml";
 
 /// The release unit has an ordinary gate only while its list packs no unit: the

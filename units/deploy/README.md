@@ -154,7 +154,13 @@ Use `hgl-ai deploy status [--host HOST] [--unit UNIT] [--waiting] [--stalled]`,
 `hgl-ai deploy status` prints a tabular summary of active and waiting flights,
 per-host unit versions (`installed`, `prior`, state and waiting reason), ways
 past stalls, and pending restarts; `--json` preserves the structured document
-output (filtered by any flags given). `--host HOST` narrows to one host,
+output (filtered by any flags given). `KIT` and `KIT-AGE` are the last commit
+that changed `kit/` in the installed build and how long ago it was made, from the
+`kit` of that build's record. They say `unknown` where the host names no build, or
+the record is gone, cannot be read, is of another version or names no kit, as one
+from an older builder. JSON has them in `kits`, by host and unit: `commit`, `time`
+and `age_seconds`, or the reason in `unknown`. They decide nothing.
+`--host HOST` narrows to one host,
 `--unit UNIT` narrows to one unit, `--waiting` limits output to active,
 behind, stalled, or pending items, and `--stalled` narrows further to items
 with an active stall, health fault (`missing-round`, unreadable host or set

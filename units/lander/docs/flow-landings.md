@@ -133,6 +133,10 @@ so too where the primary has its history. That of a single, v1 or v6, does not:
 it rests on the operator's outcome and on `main`. A `waiver` mark has no writer
 and is not read, as the receiver refuses it.
 
+For strict marks (v1, v2 and v4), the lander checks the final EVT interval
+against every member and advances all event bounds together. A later event
+on a bound subject can still refuse the push.
+
 **What passes is for the receiver.** The contract text lets only turns of other
 tasks pass. The receiver in this repository (`hub/scoped/others.rs` of
 `units/forge`) also passes other events, such as a label on an issue outside
