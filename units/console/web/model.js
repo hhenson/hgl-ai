@@ -583,7 +583,7 @@ function became({ answer, messages = [] }) {
   else if (answer.dropped) out.push({ at: null, says: `Nobody takes it: ${answer.dropped}`, bad: true });
   else out.push({ at: null, says: "Still on its way to who asked" });
   const came = messages.findLast((m) => m.outcome);
-  if (came) out.push({ at: time(came.at), says: came.body });
+  if (came) out.push({ at: time(came.at), says: came.body ?? "See the thread for the outcome." });
   return out;
 }
 
@@ -615,7 +615,7 @@ export function questions(docs, status) {
       answer: q.answer ? answered(q) : "",
       became: q.answer ? became(q) : [],
       ended: ENDED[q.state] ?? "",
-      messages: (q.messages ?? []).map((m) => ({ who: m.sender === "owner" ? "You" : m.sender, at: time(m.at), says: m.body })),
+      messages: (q.messages ?? []).map((m) => ({ who: m.sender === "owner" ? "You" : m.sender, at: time(m.at), says: m.body ?? "" })),
       older: q.older ?? 0,
     };
   });
@@ -1002,6 +1002,7 @@ export function proposals(docs, status, now) {
       since: p.at,
       at: time(p.at),
       ended: time(p.ended_at),
+      needsWords: p.act === "pass" && t.messages?.some((m) => m.id === p.message && m.body === undefined),
       facts: facts(p, t, docs, status),
       became: outcome(p, t, status),
       // It changes what the deputy may do.

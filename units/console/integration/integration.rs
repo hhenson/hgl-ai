@@ -132,7 +132,7 @@ struct Page {
 
 impl Page {
     fn open(address: &str) -> Self {
-        let (status, lines) = ask(address, "/api/live", address);
+        let (status, lines) = ask(address, "/api/live/v2", address);
         assert_eq!(status, 200);
         Self {
             lines,
@@ -248,6 +248,14 @@ async fn the_page_shows_the_documents_of_a_real_hub_and_follows_them() {
             // Of a question's thread the page is not given who answered.
             if contract == "doc.owner.thread.v1" {
                 without_who(&mut doc);
+                for message in doc
+                    .get_mut("messages")
+                    .and_then(Value::as_array_mut)
+                    .into_iter()
+                    .flatten()
+                {
+                    message.as_object_mut().unwrap().remove("body");
+                }
             }
             // Of a thread only the title is shown.
             if contract == "doc.state.thread.v2" {
@@ -422,6 +430,8 @@ async fn the_page_shows_the_documents_of_a_real_hub_and_follows_them() {
 fn the_pages_own_tests() {
     let dir = OwnedDir::new("console-web").unwrap();
     for (name, text) in [
+        ("live.js", include_str!("../web/live.js")),
+        ("live.test.mjs", include_str!("../tests/live.test.mjs")),
         ("chat.js", include_str!("../web/chat.js")),
         ("chat.test.mjs", include_str!("../tests/chat.test.mjs")),
         ("drafts.js", include_str!("../web/drafts.js")),
@@ -439,6 +449,7 @@ fn the_pages_own_tests() {
     let run = Command::new("node")
         .args([
             "--test",
+            "live.test.mjs",
             "chat.test.mjs",
             "drafts.test.mjs",
             "find.test.mjs",
@@ -487,6 +498,7 @@ fn a_change_moves_the_page_smoothly() {
         ("web/app.css", include_str!("../web/app.css")),
         ("web/signin.css", include_str!("../web/signin.css")),
         ("web/app.js", include_str!("../web/app.js")),
+        ("web/live.js", include_str!("../web/live.js")),
         ("web/chat.js", include_str!("../web/chat.js")),
         ("web/drafts.js", include_str!("../web/drafts.js")),
         ("web/find.js", include_str!("../web/find.js")),

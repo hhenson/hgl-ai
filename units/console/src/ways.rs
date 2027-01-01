@@ -11,7 +11,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use hgl_ai_kit::{
-    Hub, HubError,
+    Held, HeldDocs, HubError,
     clock::utc_stamp,
     hub::Draft,
     redact::{redact, single_line},
@@ -63,7 +63,64 @@ fn lines(document: &Value) -> BTreeMap<String, Value> {
 
 /// The versions of each line, kept once read: the archive never changes.
 #[derive(Default)]
-pub struct Past(Mutex<Kept>);
+pub struct Past(Mutex<Archive>);
+
+#[derive(Default)]
+struct Archive {
+    held: Option<Held>,
+    seen: Option<HeldDocs>,
+    kept: Kept,
+}
+
+impl Archive {
+    async fn refresh(&mut self, feed: &feed::Feed) -> Result<(), HubError> {
+        let Some(held) = &self.held else {
+            return Ok(());
+        };
+        let docs = held.newest().await?;
+        let seen = self.seen.as_ref();
+        if seen.is_some_and(|old| Arc::ptr_eq(old, &docs)) {
+            return Ok(());
+        }
+        // Held replaces every Arc when it cannot prove bucket continuity.
+        // A missing or rewritten revision, or a late insertion, also needs a replay.
+        let mut added = BTreeMap::new();
+        let mut retained = 0;
+        for (name, doc) in docs.iter() {
+            if seen
+                .and_then(|old| old.get(name))
+                .is_some_and(|old| Arc::ptr_eq(old, doc))
+            {
+                retained += 1;
+            } else if let Some(n) = revision(name) {
+                added.insert(n, doc);
+            }
+        }
+        if seen.is_some_and(|old| retained != old.len())
+            || added.keys().next().is_some_and(|n| *n <= self.kept.upto)
+        {
+            self.kept = Kept::default();
+            added = docs
+                .iter()
+                .filter_map(|(name, doc)| Some((revision(name)?, doc)))
+                .collect();
+        }
+        for (n, doc) in added {
+            self.kept.add(&doc.value);
+            self.kept.upto = n;
+        }
+        if self.seen.replace(docs).is_some() {
+            feed.archive_changed();
+        }
+        Ok(())
+    }
+}
+
+fn revision(name: &str) -> Option<u64> {
+    let digits = name.strip_prefix(ARCHIVE)?;
+    let n: u64 = digits.parse().ok()?;
+    (n > 0 && n.to_string() == digits).then_some(n)
+}
 
 #[derive(Default)]
 struct Kept {
@@ -93,25 +150,25 @@ impl Kept {
 }
 
 impl Past {
-    async fn read(&self, hub: &dyn Hub) -> Result<Value, HubError> {
-        let mut kept = self.0.lock().await;
-        let names = hub.doc_keys("doc.rules.archive.").await?;
-        let mut all: Vec<u64> = (names.iter())
-            .filter_map(|name| name.strip_prefix(ARCHIVE)?.parse().ok())
-            .collect();
-        all.sort_unstable();
-        // The bucket was made again, and counts anew.
-        if kept.upto > 0 && !all.contains(&kept.upto) {
-            *kept = Kept::default();
-        }
-        let upto = kept.upto;
-        for n in all.into_iter().filter(|n| *n > upto) {
-            if let Some(doc) = hub.doc_get(&format!("{ARCHIVE}{n}")).await? {
-                kept.add(&doc.value);
-                kept.upto = n;
+    /// Once history has been requested, signal catch-up even when the live ways
+    /// arrived first and no further rules change follows.
+    pub(crate) async fn follow(&self, app: &App) {
+        loop {
+            tokio::time::sleep(app.live.now().tuning.hub_check()).await;
+            if let Err(e) = self.0.lock().await.refresh(&app.feed).await {
+                tracing::warn!("rules archive: {}", single_line(&e.to_string(), 300));
             }
         }
-        let mut out = json!(kept.versions);
+    }
+
+    async fn read(&self, app: &App) -> Result<Value, HubError> {
+        let mut archive = self.0.lock().await;
+        if archive.held.is_none() {
+            archive.held = Some(app.hub.doc_hold("doc.rules.archive.").await?);
+        }
+        archive.refresh(&app.feed).await?;
+        let mut out = json!(archive.kept.versions);
+        drop(archive);
         feed::mask(&mut out);
         Ok(out)
     }
@@ -119,7 +176,7 @@ impl Past {
 
 /// `GET /api/ways`: every version that each line had, also of those that were taken out.
 pub async fn past(State(app): State<Arc<App>>) -> Response {
-    match app.past.read(app.hub.as_ref()).await {
+    match app.past.read(&app).await {
         Ok(lines) => Json(json!({ "lines": lines })).into_response(),
         Err(e) => {
             let why = single_line(&e.to_string(), 300);

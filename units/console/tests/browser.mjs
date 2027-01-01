@@ -37,12 +37,12 @@ const POLICY = "default-src 'none'; script-src 'self'; style-src 'self'; connect
 /** The page's files from `web`, and `api/live` as `say` writes it. `past`: what `api/ways` gives.
  *  `find` answers a search, and `say` a message: each gives a status and a body, or a promise of
  *  them. */
-async function serve(web, session, past, find, say) {
+async function serve(web, session, past, find, say, thread) {
   const streams = new Set();
   const [posted, answers, taps] = [[], [], []];
   const server = createServer((request, response) => {
     const path = new URL(request.url, "http://page").pathname;
-    if (path === "/api/live") {
+    if (path === "/api/live/v2") {
       response.writeHead(200, { "Content-Type": "text/event-stream" });
       response.flushHeaders();
       streams.add(response);
@@ -74,6 +74,11 @@ async function serve(web, session, past, find, say) {
     if (/^\/api\/threads\/[^/]+\/answer$/.test(path)) {
       response.writeHead(202, { "Content-Type": "application/json" });
       response.end(JSON.stringify({ error: "It is not recorded yet" }));
+      return;
+    }
+    if (thread && /^\/api\/threads\/[^/]+$/.test(path)) {
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(JSON.stringify(thread(path.split("/").at(-1))));
       return;
     }
     if (path === "/api/ways") {
@@ -210,8 +215,8 @@ export function start(program) {
 /** The page, open in a window of `chrome` of its own and connected. `media`: the reader's settings;
  *  `session`: what `api/session` says of who is signed in; `past`: the versions of each line;
  *  `find`: what answers a search; `say`: what answers a message; `first`: what runs in the page before its own scripts. */
-export async function open(chrome, web, { session = { sign_in: false }, past = {}, find = () => [503, { error: "no hub" }], say = () => [503, { error: "no hub" }], ...settings } = {}) {
-  const site = await serve(web, session, past, find, say);
+export async function open(chrome, web, { session = { sign_in: false }, past = {}, thread, find = () => [503, { error: "no hub" }], say = () => [503, { error: "no hub" }], ...settings } = {}) {
+  const site = await serve(web, session, past, find, say, thread);
   try {
     return await show(chrome, site, settings);
   } catch (e) {

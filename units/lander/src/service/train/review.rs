@@ -125,6 +125,7 @@ impl ReviewWait {
     }
 
     pub(super) fn retain(&mut self, keep: impl Fn(&str) -> bool) {
+        self.risk.retain(|root, _| keep(root));
         self.before_gate.retain(|root| keep(root));
         self.excluded.retain(|request, roots| {
             roots.retain(|root| keep(root));
@@ -132,7 +133,31 @@ impl ReviewWait {
         });
     }
 
+    pub(in crate::service) fn hold_risk(&mut self, request: &str, hold: risk::Persistent) {
+        self.hold_before_gate(request);
+        self.risk.insert(request.to_owned(), hold);
+    }
+
+    pub(super) fn risk_reason(&self, request: &str) -> Option<&str> {
+        self.excluded
+            .get(request)?
+            .iter()
+            .find_map(|id| self.risk.get(id).map(|hold| hold.reason.as_str()))
+    }
+
+    pub(in crate::service) fn reconsider(&mut self, request: &str, complete: bool, eligible: bool) {
+        if complete {
+            self.risk.remove(request);
+        }
+        if eligible {
+            self.release(request);
+        }
+    }
+
     pub(super) fn release(&mut self, request: &str) {
+        if self.risk.contains_key(request) {
+            return;
+        }
         self.before_gate.remove(request);
         self.excluded.retain(|_, roots| {
             roots.remove(request);
@@ -235,6 +260,69 @@ mod tests {
             async |a, b, _| ancestor(a, b).await,
         )
         .await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn risk_hold_reforms_seven_in_order_and_releases_the_closure_on_recovery() -> Result<()> {
+        let units = [
+            "alpha", "bravo", "charlie", "bravo", "echo", "foxtrot", "golf",
+        ];
+        let (_, _, gate) = formation::tests::gated(&units)?;
+        let asks: Vec<_> = (1..)
+            .zip(units)
+            .map(|(pr, unit)| formation::tests::member(pr, unit).0)
+            .collect();
+        let mut wait = ReviewWait::default();
+        wait.hold_risk(
+            "ask-2",
+            risk::Persistent {
+                stay: risk::Stay::Push(42),
+                reason: "PR #2 needs a complete risk read".into(),
+            },
+        );
+        let mut wait: ReviewWait = serde_json::from_value(json!(wait))?;
+        assert_eq!(wait.risk["ask-2"].stay, risk::Stay::Push(42));
+        let queued = asks.iter().collect::<Vec<_>>();
+        extend(&mut wait, &queued, &gate.members, &[], async |a, b| {
+            Ok(a == asks[3].head && b == asks[5].head)
+        })
+        .await?;
+        wait.reconsider("ask-2", false, true);
+        assert_eq!(
+            wait.risk_reason("ask-6"),
+            Some("PR #2 needs a complete risk read")
+        );
+        // Re-stage the surviving heads on their new parents. The last PR
+        // is the same, but its former gate cannot prove the shortened train.
+        let mut train = Train::default();
+        let mut next = gate.clone();
+        next.members.clear();
+        for ask in &queued {
+            if wait.excluded.contains_key(&ask.request) {
+                continue;
+            }
+            let pr = ask.pr;
+            let (_, mut judged) = formation::tests::member(pr, units[pr as usize - 1]);
+            let staged = judged.staged.as_mut().unwrap();
+            if let Some(prev) = next.members.last() {
+                staged.main.clone_from(&prev.staged.merge);
+                staged.merge = format!("{:040x}", 300 + pr);
+                staged.tree = format!("{:040x}", 400 + pr);
+            }
+            next.members
+                .push(train.admit(ask, format!("visit-{pr}"), &mut judged)?);
+        }
+        let remaining: Vec<_> = next.members.iter().map(|m| m.staged.pr).collect();
+        assert_eq!(remaining, [1, 3, 5, 7]);
+        assert_eq!(next.tip().head, gate.tip().head);
+        assert_ne!(next.tip().tree, gate.tip().tree);
+        next.restart();
+        assert_ne!(next.request()?, gate.request()?);
+        assert!(!next.keeps_work_of(Some(&gate))?);
+        wait.reconsider("ask-2", true, true);
+        assert!(wait.excluded.is_empty());
+        assert_eq!(queued.len(), 7);
+        Ok(())
     }
 
     #[test]

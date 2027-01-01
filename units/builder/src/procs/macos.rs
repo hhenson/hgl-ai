@@ -98,10 +98,10 @@ impl StepTree {
                     }),
                     _ => self.contains(pid),
                 };
-                if matched.is_err() || p.handle.still(pid).is_err() {
-                    sample.complete = false;
-                } else if matches!(matched, Ok(true)) {
-                    sample.members.push(p);
+                match p.checked_read(matched) {
+                    Ok(true) => sample.members.push(p),
+                    Ok(false) => {}
+                    Err(_) => sample.complete = false,
                 }
             } else {
                 // An exited process can no longer fork. Any other could be the step's.

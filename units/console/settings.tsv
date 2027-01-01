@@ -21,3 +21,5 @@ console	console.sign_in.figures.provider_seconds	15	rules	yes	rules: doc.rules.v
 console	console.sign_in.figures.session_days	30	rules	yes	rules: doc.rules.v2	doc.rules.v2#console.sign_in.figures.session_days
 console	console.turn_minutes	120	rules	yes	rules: doc.rules.v2	doc.rules.v2#console.turn_minutes
 console	console.weekday_days	6	rules	yes	rules: doc.rules.v2	doc.rules.v2#console.weekday_days
+console	tuning.feed_changes	4096	service	file	move: service policy #7616	console/settings:Tuning
+console	tuning.question_reads	4	service	file	move: service policy #7616	console/settings:Tuning
