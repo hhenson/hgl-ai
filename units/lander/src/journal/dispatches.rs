@@ -672,13 +672,19 @@ impl Journal {
 
 impl Kept {
     pub(super) fn remember_refs(&mut self, record: &Record) {
-        // Train merges are local. A repository train of one uses a single
-        // mark, so check the gate before settle_tip releases it.
-        if record.train.is_none() && self.train_gate.is_none() {
-            let pair = (record.staged.pr, record.staged.merge.clone());
+        let mut enqueue = |pair| {
             if !self.unstage.contains(&pair) {
                 self.unstage.push_back(pair);
             }
+        };
+        if let Some(train) = &record.train {
+            // Batch merges are local. Only individual gates staged mirror refs.
+            for pair in &train.mirror_refs {
+                enqueue(pair.clone());
+            }
+        } else if self.train_gate.is_none() {
+            // A repository train of one uses a single mark until settle_tip.
+            enqueue((record.staged.pr, record.staged.merge.clone()));
         }
     }
 }

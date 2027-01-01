@@ -46,7 +46,7 @@ struct Refusal {
 }
 
 pub(in crate::adaptor) struct Refusals {
-    figures: Source<Figures>,
+    pub(in crate::adaptor) figures: Source<Figures>,
     newest: Mutex<VecDeque<Refusal>>,
 }
 

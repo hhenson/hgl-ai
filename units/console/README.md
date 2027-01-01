@@ -580,6 +580,18 @@ are `https`, or on this host.
 defaults in v2's `crates/config/src/console.rs`; Apple's issuer is the origin of its
 `token_url`, Google's that of its `authorize_url`.
 
+The running console follows `doc.rules.rules`. Set the tuning keys defined by
+`doc.rules.v2` under `console` and sign-in figures under `console.sign_in.figures`.
+Set `feed_changes` and `question_reads` in the host file.
+Rules take precedence over the host file. Removing a key restores the latest local
+value, or the default below. An invalid revision keeps the last usable overrides
+and the service's documents check reports the refusal. The service's settings check
+shows effective values and defaults. Local `console health` reads only the host file.
+
+The listen port, URLs, user grants, sign-in storage, provider configuration and
+secrets come from the host file. Timing changes apply where the service next reads
+a figure. Issued sessions keep their stored expiry.
+
 | `[console.tuning]` | Default | Range | |
 | --- | --- | --- | --- |
 | `landed_hours` | 168 | 1 to 720 | How long a task that landed is shown |
@@ -607,6 +619,12 @@ defaults in v2's `crates/config/src/console.rs`; Apple's issuer is the origin of
 | `keys_again_seconds` | 60 | 1 to 3600 | Between two fetches for a signing key that is not among them |
 | `clock_leeway_seconds` | 60 | 0 to 300 | By how much a provider's clock may differ |
 | `apple_secret_seconds` | 300 | 60 to 3600 | How long a client secret made for Apple is valid |
+
+| Rules-only limit under `console` | Default | What it controls |
+| --- | --- | --- |
+| `first_days` | 8 | Days of first-test results shown |
+| `reads` | 16 | Concurrent event reads per turn-history request |
+| `kept` | 20000 | Cached turn events, trimmed on the next turn-history request or cache write |
 
 ## Health of a host
 

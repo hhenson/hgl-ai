@@ -4,10 +4,10 @@ The v3 watcher unit (`hgl-ai#2399`, card **watcher** in `design/v3/3-contracts.m
 for what is stuck and publishes `evt.watcher.stall`. It never acts on a stall and keeps
 no limit in its code.
 
-- **Provides:** `evt.watcher.stall.v2` and `evt.watcher.stall.v4`.
-- **Consumes:** `evt.scheduler.tick.v1`, `doc.scheduler.heartbeat.v1`, `doc.rules.v2`,
+- **Provides:** `evt.watcher.stall.v2`, `evt.watcher.stall.v4` and `evt.watcher.stall.v6`.
+- **Consumes:** `evt.bridge.turn.v2` and `.v3`, `evt.scheduler.tick.v1`, `doc.scheduler.heartbeat.v1`, `doc.rules.v2`,
   `doc.state.task.v1`, `doc.state.pr.v1`, `doc.state.seat.v2`, `doc.state.host.v1`,
-  `doc.state.unit.v1`, `doc.deploy.host.v1`.
+  `doc.state.host.v2`, `doc.state.unit.v1`, `doc.deploy.host.v1`.
 - **Commands:** `hgl-ai watcher serve`, `hgl-ai watcher check [--json]`,
   `hgl-ai watcher health`, `hgl-ai watcher override <skip|unskip> ...`.
 
@@ -28,6 +28,19 @@ Service health warns about the last check's unreadable inputs. The standalone
 `health` and `check` commands read current state. An incomplete `check` returns an
 error and includes `state_errors` alongside `stalls` in JSON.
 
+## Host documents
+
+State writes `doc.state.host.v1` or `.v2` under the same key, and the watcher takes both.
+Neither names its version. A document is refused only where both versions refuse it.
+
+`watcher check` fills its lists of largest and over-budget trees from a document that
+passes v2 and leaves no tree out, also where it passes v1. v1 drops idle task trees from
+`trees`, and State keeps every row in `tree_inventory` beside it: where the two differ in
+length, or the inventory is there and is no list, the host is not listed. Its other checks go on.
+
+A row whose key names another host, task, repository or kind is left out of the
+lists and named in `state_errors`, so the check is incomplete. The other checks go on.
+
 ## A stopped scheduler
 
 A stopped scheduler sends no tick. So the watcher keeps a deadline on
@@ -38,24 +51,38 @@ heartbeat, the limit counts from when the watcher first missed it, also for a ti
 `watcher check`.
 This is a time-out inside a part and no timed job (hgl-ai#999, Q3, option a).
 
+## Operating rules
+
+`watcher.largest` caps each disk list in `watcher check` at five entries by
+default. `watcher.reopen_after` sets the heartbeat watch's delay after an error.
+The delay defaults to 30 seconds. If rules change during a pending retry, the
+watcher uses the new delay from the original failure time. During a rules read
+failure it uses the last validated value it saw.
+`watcher.wait` sets the answer deadline of each new `watcher override` request
+and defaults to 300 seconds. The command reads rules with its operator
+connection, which already has document read access. The rules do not authorize
+override requests. Removing a setting from valid rules restores its default.
+
 ## Stopped event readers
 
 Deploy State (#7003) and Notifier (#7004) with v4 support before setting
 `stall_limits.reader_stopped` in `doc.rules.v2`. That setting enables the check.
 Owner notifications also require a matching Notifier urgent rule.
 
-In the Watcher host file, list the expected placements by host and unit. Each
-value is the service's hub identity.
+Set `watcher.placements` in `doc.rules.v2` by host and unit. Each value is the
+service's hub identity. Each live entry overrides the corresponding host and unit
+in `[watcher.placements]` in the host file. Omitted entries use the host-file
+values. The default inventory is empty.
 
-```toml
-[watcher.placements.host-a]
-state = "state"
-builder = "builder.host-a"
+```json
+{"watcher": {"placements": {"host-a": {"state": "state", "builder": "builder.host-a"}}}}
 ```
 
 Watcher checks the standard EVT durable for each listed service whose deployment
-report records it as installed. Update the placements and restart Watcher when
-retiring a host or service. A backlog starts aging on the first scan that sees it.
+report records it as installed. Ticks, health and `watcher check` read the current
+inventory. The inventory controls observations only. Deployment, credentials and
+broker permissions stay under their existing controls.
+A backlog starts aging on the first scan that sees it.
 If a report or reader observation is unavailable, Watcher keeps that reader's
 previous wait and continues the other checks.
 Health fails if the rule is enabled and the placement inventory is empty.
@@ -76,9 +103,32 @@ gives one event. An instance whose write is overtaken starts its round again at 
 ledger as it is then, and is not stuck. What one leaves owed the other sends, under the same
 id.
 
-Both need a program that knows the outbox (below), and the same `[watcher.placements]`. The
-restart at once needs a program with hgl-ai#7298 on both. An older one that is overtaken is
-stuck on its tick, or does not watch the heartbeat, for 30 seconds, and then goes on.
+Both instances must support the same ledger and outbox. For the transition to or
+from stall v6, stop every running watcher and confirm each has exited before
+starting the other version. A pre-v6 instance can discard turn history, clear
+an active crossing or send an owed v6 report as v2. Before going back, drain the
+outbox as below. Keep the existing durable and ledger on upgrade.
+
+## Turns at the time limit
+
+Set `stall_limits.turns_at_limit` and `stall_limits.turns_at_limit_period` in
+`doc.rules.v2`. Both are required for reporting. A zero period disables it.
+On each time-limited end the watcher counts distinct turns on that host, including
+the end exactly one period earlier. It reports `turns_at_limit` at the threshold
+and again only after the count falls below it before a new end.
+
+The ledger keeps the turn id and the hub's first acceptance time even while
+reporting is off. A replay of a recorded turn adds no end. The watcher can forget
+an id once the period has passed and the hub has dropped the event.
+The period still protects ids while the threshold is absent. An older end
+given by `unskip` can contribute to a later window but cannot change a crossing
+already decided for its host.
+
+On upgrade the watcher reads retained turns in hub order before the first
+delivered tick or qualifying end. This includes turns passed before a tick
+that was still outstanding. It seeds the ledger once without reporting past
+crossings. The scan excludes deliveries set aside by `skip`. The delivery
+itself is handled normally on the same durable.
 
 ## The ledger
 
@@ -148,7 +198,7 @@ both `seat` and `parts` and gate `ids` reopening), `restart_hold`, `reboot_pendi
 - Sending notes to seats or owner `Status` posts directly (watcher publishes
   `evt.watcher.stall` only; coordinator and notifier act on it).
 - `sweep` (`crates/gh/src/power/reoffer.rs`), nightly/gate-speed tick serving, host
-  directory walks (`largest`/`over_budget` read `doc.state.host.trees`), and Forge/Bus
+  directory walks (`largest`/`over_budget` read the `trees` of `doc.state.host.v2`), and Forge/Bus
   live tests that exercise v2's `Bus`, `Forge`, `Gh`, `LandLock`, or controller note
   delivery.
 
@@ -163,5 +213,5 @@ The first unit follows the owner's December 26 scope in #2399, comment 179949.
   records. Worker lifecycle, dispatch, PR acknowledgements, reboot transitions, missed
   slots and disk/idle observations need the source evidence or parity tests described
   there.
-- #6292 tracks queued tests beside free places. `evt.watcher.stall.v2` has no kind for it,
-  and `doc.tester.resources.v1` does not name `idle_since`.
+- #6292 tracks queued tests beside free places. The v6 rollout in `contracts/README.md`
+  requires the watcher to consume `doc.state.host.v2` and `doc.tester.resources.v1` first.

@@ -5,8 +5,8 @@
 //!    supervisor reads it through a handle, following no link, and copies it into the
 //!    run directory. It checks the SHA-256 on the way. A mismatch stops the build
 //!    before anything parses the archive.
-//! 2. A list child, the same `tar` without network, lists the archive. The supervisor
-//!    refuses it before extraction for entry types other than file, directory, link
+//! 2. A list child, the same `tar` without network, lists the archive. Its stdout alone
+//!    is the listing: cap writes messages of its own to stderr. The supervisor refuses it before extraction for entry types other than file, directory, link
 //!    and hard link, for names that are absolute or climb with `..`, for a link line
 //!    whose name and target cannot be told apart, and when the archive exceeds
 //!    [`LIMITS`]. Entries count the parent directories tar creates for a name the
@@ -48,7 +48,7 @@ use crate::recipe::{Source, source_var};
 /// The largest archive staged.
 pub(crate) const ARCHIVE_BYTES: u64 = 1 << 30;
 /// The bounds of an extracted tree.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Limits {
     /// Entries, the parent directories tar creates included.
     pub entries: usize,
@@ -67,6 +67,10 @@ pub(crate) const LIMITS: Limits = Limits {
 /// The longest listing read. The runner keeps 64 MiB of a child's output, so a
 /// listing it cut short is refused here.
 const LISTING_BYTES: u64 = 32 << 20;
+/// The file in the run directory that takes the list child's stdout, and nothing else.
+const LISTING_FILE: &str = "listing";
+/// The most bytes of a refused listing line that the error quotes.
+const QUOTED_BYTES: usize = 160;
 /// The most links followed resolving one link's target, as the kernel's limit.
 const LINK_HOPS: usize = 40;
 
@@ -81,8 +85,25 @@ pub(crate) enum Phase {
     Extract,
 }
 
-/// Runs a source child: its command, its log, its run directory and its phase.
+/// Runs a source child, as [`run_child`] does: its command, its log, its run directory and
+/// its phase.
 pub(crate) type Runner<'a> = dyn FnMut(&Command, &Path, &Path, Phase) -> StepRun + 'a;
+
+/// Run a source child. The log gets all that it and cap write, but for the stdout of
+/// [`Phase::List`], which goes to the run directory's [`LISTING_FILE`].
+pub(super) fn run_child(
+    launch: super::launch::Launch,
+    cmd: &Command,
+    spec: crate::cap::CapSpec,
+    (log, run): (&Path, &Path),
+    phase: Phase,
+    cancel: &Cancel,
+) -> StepRun {
+    match phase {
+        Phase::List => launch.run_split(cmd, spec, &run.join(LISTING_FILE), log, cancel),
+        Phase::Download | Phase::Extract => launch.run_piped(cmd, spec, log, cancel),
+    }
+}
 
 /// How the children are made, and the bounds of what they extract.
 pub(crate) struct Tools {
@@ -284,7 +305,13 @@ pub(crate) fn check_listing(text: &str, limits: &Limits) -> Result<(), String> {
         if line.trim().is_empty() {
             continue;
         }
-        let bad = |why: &str| Err(format!("the archive's listing, line {}: {why}", i + 1));
+        let bad = |why: &str| {
+            Err(format!(
+                "the archive's listing, line {}: {why}: \"{}\"",
+                i + 1,
+                crate::redact::single_line(line, QUOTED_BYTES)
+            ))
+        };
         let spans = leading_fields(line, 8);
         let t: Vec<&str> = spans.iter().map(|&(a, b)| &line[a..b]).collect();
         // GNU: mode owner/group size date time name; bsdtar: mode links owner group
@@ -667,6 +694,11 @@ pub(crate) fn download_log(name: &str) -> String {
     format!("fetch-download-{name}.log")
 }
 
+/// The log of the listing of source `name`, without the listing.
+pub(crate) fn list_log(name: &str) -> String {
+    format!("fetch-list-{name}.log")
+}
+
 /// The extraction log of source `name` in a build's log directory.
 pub(crate) fn extract_log(name: &str) -> String {
     format!("fetch-extract-{name}.log")
@@ -704,6 +736,11 @@ pub(crate) fn stage(
         }
         let log = log_dir.join(download_log(&s.name));
         let staged = if archives_fd.is_none() && is_dir(&dir_fd, &s.sha256)? {
+            if tools.limits != LIMITS {
+                let tree = open_dir(&dir.join(&s.sha256))?;
+                walk(&tree, &mut Vec::new(), &mut Walk::default(), &tools.limits)
+                    .map_err(|why| format!("source {}: {why}", s.name))?;
+            }
             "cached"
         } else {
             let ex = runs.create()?;
@@ -836,15 +873,18 @@ fn unpack(
     for d in ["home", "tree"] {
         std::fs::create_dir(ex.join(d)).map_err(|e| format!("the run directory: {e}"))?;
     }
-    let listing = ex.join("listing");
-    let r = runner(&tools.list(ex), &listing, ex, Phase::List);
-    if let Some(why) = super::fetch::failure(&r, &listing) {
-        return Err(format!("listing the archive: {why}"));
+    let log = log_dir.join(list_log(&s.name));
+    let r = runner(&tools.list(ex), &log, ex, Phase::List);
+    if let Some(why) = super::fetch::failure(&r, &log) {
+        return Err(format!(
+            "listing the archive: {why} (log {})",
+            list_log(&s.name)
+        ));
     }
     let mut text = String::new();
     open_regular(
         &open_dir(ex)?,
-        "listing",
+        LISTING_FILE,
         LISTING_BYTES - 1,
         "the archive's listing",
     )?
@@ -1222,13 +1262,13 @@ mod tests {
         bytes: &'a [u8],
         seen: &'a RefCell<Vec<Phase>>,
     ) -> impl FnMut(&Command, &Path, &Path, Phase) -> StepRun + 'a {
-        move |_, log, run, phase| {
+        move |_, _, run, phase| {
             seen.borrow_mut().push(phase);
             match phase {
                 Phase::Download => fs::write(run.join("archive"), bytes).unwrap(),
                 Phase::List => {
                     assert_eq!(fs::read(run.join("archive")).unwrap(), bytes);
-                    fs::write(log, LISTING).unwrap();
+                    fs::write(run.join(LISTING_FILE), LISTING).unwrap();
                 }
                 Phase::Extract => {
                     let top = run.join("tree/date-3.0.4");
@@ -1771,10 +1811,10 @@ mod tests {
         let f = fixture();
         let elsewhere = f.dir.path().join("elsewhere");
         fs::create_dir_all(&elsewhere).unwrap();
-        let e = shared(&f, &mut |_, log, run, phase| {
+        let e = shared(&f, &mut |_, _, run, phase| {
             match phase {
                 Phase::Download => fs::write(run.join("archive"), ARCHIVE).unwrap(),
-                Phase::List => fs::write(log, LISTING).unwrap(),
+                Phase::List => fs::write(run.join(LISTING_FILE), LISTING).unwrap(),
                 Phase::Extract => {
                     fs::remove_dir(run.join("tree")).unwrap();
                     std::os::unix::fs::symlink(&elsewhere, run.join("tree")).unwrap();
@@ -1790,10 +1830,10 @@ mod tests {
 
     /// Stage an archive whose extraction `make` lays out under `tree/`.
     fn extracted(f: &Fixture, make: &dyn Fn(&Path)) -> Result<Vec<(String, String)>, String> {
-        shared(f, &mut |_, log, run, phase| {
+        shared(f, &mut |_, _, run, phase| {
             match phase {
                 Phase::Download => fs::write(run.join("archive"), ARCHIVE).unwrap(),
-                Phase::List => fs::write(log, LISTING).unwrap(),
+                Phase::List => fs::write(run.join(LISTING_FILE), LISTING).unwrap(),
                 Phase::Extract => {
                     fs::create_dir_all(run.join("tree/top/sub")).unwrap();
                     fs::write(run.join("tree/top/sub/file"), "x").unwrap();
@@ -2042,11 +2082,15 @@ mod tests {
         // A refused listing: nothing is extracted or staged.
         let f = fixture();
         let mut seen = Vec::new();
-        let e = shared(&f, &mut |_, log, run, phase| {
+        let e = shared(&f, &mut |_, _, run, phase| {
             seen.push(phase);
             match phase {
                 Phase::Download => fs::write(run.join("archive"), ARCHIVE).unwrap(),
-                _ => fs::write(log, bsd("-rw-r--r--", LIMITS.bytes + 1, "big")).unwrap(),
+                _ => fs::write(
+                    run.join(LISTING_FILE),
+                    bsd("-rw-r--r--", LIMITS.bytes + 1, "big"),
+                )
+                .unwrap(),
             }
             ok()
         })
@@ -2055,6 +2099,63 @@ mod tests {
         assert_eq!(seen, [Phase::Download, Phase::List]);
         assert!(entries(&f.shared).is_empty());
         assert!(entries(&f.runs).is_empty());
+    }
+
+    /// hgl-ai#8164: what cap says beside a good listing refuses nothing. In the listing
+    /// itself it does, and the error shows the line.
+    #[test]
+    fn a_line_of_cap_is_no_part_of_the_listing() {
+        const SAID: &str = "hgl-ai cap: \u{1b}the group is not empty";
+        let staged = |in_listing: bool| {
+            let f = fixture();
+            let seen = RefCell::new(Vec::new());
+            let mut script = scripted(ARCHIVE, &seen);
+            let got = shared(&f, &mut |cmd, log, run, phase| {
+                let r = script(cmd, log, run, phase);
+                if phase == Phase::List {
+                    if in_listing {
+                        let text = format!("{LISTING}{SAID}\n");
+                        fs::write(run.join(LISTING_FILE), text).unwrap();
+                    } else {
+                        fs::write(log, format!("{SAID}\n")).unwrap();
+                    }
+                }
+                r
+            });
+            drop(script);
+            (got.map(drop), entries(&f.shared).len(), seen.into_inner())
+        };
+        let all = vec![Phase::Download, Phase::List, Phase::Extract];
+        assert_eq!(staged(false), (Ok(()), 1, all.clone()));
+        let why = "source date: the archive's listing, line 3: not a listing line: \
+                   \"hgl-ai cap: \\u{1b}the group is not empty\"";
+        assert_eq!(staged(true), (Err(why.into()), 0, all[..2].to_vec()));
+
+        let e = check_listing(&"x".repeat(10_000), &LIMITS).unwrap_err();
+        assert!(e.ends_with("x…\"") && e.len() < QUOTED_BYTES + 80, "{e}");
+    }
+
+    /// A failed listing names the end of what tar wrote to stderr.
+    #[test]
+    fn a_failed_listing_says_what_tar_said() {
+        let f = fixture();
+        let seen = RefCell::new(Vec::new());
+        let mut script = scripted(ARCHIVE, &seen);
+        let e = shared(&f, &mut |cmd, log, run, phase| {
+            let r = script(cmd, log, run, phase);
+            if phase == Phase::List {
+                fs::write(log, "tar: not an archive\n").unwrap();
+                return exit(2);
+            }
+            r
+        })
+        .unwrap_err();
+        assert_eq!(
+            e,
+            "source date: listing the archive: exit 2: tar: not an archive (log fetch-list-date.log)"
+        );
+        let kept = fs::read_to_string(f.logs.join(list_log("date"))).unwrap();
+        assert_eq!(kept, "tar: not an archive\n");
     }
 
     /// Two builds stage one archive at once in the shared store: the first tree moved
@@ -2177,7 +2278,7 @@ mod tests {
     #[test]
     fn source_logs_are_fetch_logs_and_distinct() {
         for name in ["date", "catch2", "a_b-c", "date-extract"] {
-            for n in [download_log(name), extract_log(name)] {
+            for n in [download_log(name), list_log(name), extract_log(name)] {
                 assert!(super::super::fetch::is_fetch_log(&n), "{n}");
             }
         }

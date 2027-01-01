@@ -1,0 +1,7 @@
+scheduler	scheduler	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#scheduler
+scheduler	scheduler.generator_poll	1	rules	yes	rules: doc.rules.v2	doc.rules.v2#scheduler.generator_poll
+scheduler	scheduler.hb_every	30	rules	yes	rules: doc.rules.v2	doc.rules.v2#scheduler.hb_every
+scheduler	scheduler.lease_refresh_every	10	rules	yes	rules: doc.rules.v2	doc.rules.v2#scheduler.lease_refresh_every
+scheduler	scheduler.lease_ttl	60	rules	yes	rules: doc.rules.v2	doc.rules.v2#scheduler.lease_ttl
+scheduler	scheduler.slot_cap	100000	rules	yes	rules: doc.rules.v2	doc.rules.v2#scheduler.slot_cap
+scheduler	scheduler.trigger_max_age	300	rules	yes	rules: doc.rules.v2	doc.rules.v2#scheduler.trigger_max_age

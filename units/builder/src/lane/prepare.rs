@@ -141,6 +141,15 @@ impl Lane {
         .map_err(anyhow::Error::msg)
     }
 
+    /// Whether `path` of `unit` is a file of the commit `rev`.
+    pub(crate) fn tracked(&self, src: &str, rev: &str, unit: &str, path: &str) -> bool {
+        let path = crate::unit::path(unit, path);
+        let list = ["--literal-pathspecs", "ls-tree", "-z", rev, "--", &path];
+        // A directory of that name is none: `tests/unit/main.rs` gives a program `tests/unit`.
+        let file = |found: String| found.starts_with("100") || found.starts_with("120000");
+        self.git(src, &list).is_ok_and(file)
+    }
+
     pub(super) fn read_recipe(
         &self,
         ws: &Workspace,
@@ -174,7 +183,7 @@ impl Lane {
         programs: &[Landed],
         cancel: &Cancel,
     ) -> Result<Prepared> {
-        self.prepare_as(record, programs, cancel, false)
+        self.prepare_as(record, programs, cancel, false, &|_| ())
     }
 
     pub(crate) fn prepare_as(
@@ -183,6 +192,7 @@ impl Lane {
         programs: &[Landed],
         cancel: &Cancel,
         reader: bool,
+        told: Told<'_>,
     ) -> Result<Prepared> {
         let packed = Value::Null;
         let b = request::asked_body(&record["asked"]);
@@ -206,6 +216,7 @@ impl Lane {
                 taken => taken?,
             }
         };
+        told("prepare: input");
         let mut meta = Meta {
             slot: Some(slot),
             slot_reason,
@@ -258,10 +269,18 @@ impl Lane {
             .transpose()?;
         let train = if let Some(judge) = judge.as_ref().filter(|_| proof) {
             let tip = (purpose == "gate" && sha == head).then_some((head, meta.issue));
-            self.check_target(&ws, (unit, purpose), main, &tree, judge, tip)?
+            self.check_target(
+                &ws,
+                (unit, purpose),
+                (main, &tree),
+                judge,
+                tip,
+                (cancel, told),
+            )?
         } else {
             false
         };
+        told("prepare: recipe");
         let version = self.version(&ws.src, &crate::unit::dir(unit))?;
         let files = (purpose == "artifact")
             .then(|| self.landed_files(&ws.src, unit, head))
@@ -347,9 +366,11 @@ impl Lane {
                 "the recipe is not the one that the former builder of this build used"
             );
         }
-        if proof {
+        if proof && !pins.is_empty() {
+            told("prepare: pinned repositories");
             self.pins_landed(&ws, &pins, cancel)?;
         }
+        told("prepare: plan");
         let eligible = matches!(purpose, "artifact" | "release" | "gate" | "ready");
         let current_recipe = eligible
             && pins.is_empty()
@@ -364,6 +385,30 @@ impl Lane {
             .filter(|o| landed.left_out.contains(o) && omissions.contains(o))
             .cloned()
             .collect();
+        let mut planning = compare::planning(b, purpose)?;
+        let mut added = Vec::new();
+        let sender = record["asked"]["request"]["env"]["sender"].as_str();
+        if let Some(named) = named::Named::of(b, sender) {
+            // The tester says what is wrong with a file that cannot be read.
+            let tests = match &reviewed {
+                _ if !named.has_tests() => None,
+                Some(plan) => Some(plan.tests.clone()),
+                None => {
+                    let path = crate::unit::path(unit, "tests.toml");
+                    self.git(&ws.src, &["show", &format!("HEAD:{path}")]).ok()
+                }
+            };
+            let tests = tests.and_then(|text| Recipe::test_plan(&text).ok());
+            let site = named::Site {
+                platform,
+                arch: Some(&self.arch),
+                tracked: &|path| self.tracked(&ws.src, "HEAD", unit, path),
+                omitted: &|step| omitted(&decisions, step, platform, Some(&self.arch)),
+            };
+            added = named
+                .select(&mut recipe, &mut planning.only, tests.as_ref(), &site)
+                .map_err(InvalidSteps)?;
+        }
         // Platform applicability belongs to the landing settings. An
         // approved target/package omission remains a step in the receipt.
         recipe
@@ -437,9 +482,12 @@ impl Lane {
         if let Some(commit) = &stamp {
             inputs["stamp"] = commit.clone().into();
         }
+        // Other tests can need other steps of the same request.
+        if !added.is_empty() {
+            inputs["added_steps"] = json!(added);
+        }
         // A marked step's result follows its exact comparison inputs, never
         // the tree alone. The driver decides the skip from the same options.
-        let mut planning = compare::planning(b, purpose)?;
         if kept_full {
             planning.compile_only = false;
         }

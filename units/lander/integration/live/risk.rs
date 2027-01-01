@@ -31,6 +31,13 @@ async fn only_a_proven_and_current_document_starts_an_attempt() -> Result<()> {
     let same: Reshape = |_| {};
     let keep: Rewrite = |_| {};
     let r = Rig::new().await?;
+    let below = |cause| {
+        format!("PR tier 2 below minimum 3: add tier-3 to the PR, or clear each cause: {cause}")
+    };
+    let on_the_pr = below("risk-high on PR #34, until the owner removes it");
+    let unread = below(
+        "unknown label history of task #12, until the forge reads the history whole with no risk-high that the owner did not remove",
+    );
     let cases: [(&str, Reshape, Rewrite); 14] = [
         (
             "the forge refused to refresh the risk: too large",
@@ -68,10 +75,10 @@ async fn only_a_proven_and_current_document_starts_an_attempt() -> Result<()> {
             doc["read"]["complete"] = json!(false);
             doc["read"]["closing"] = json!({"state":"unknown","reason":"cut"});
         }),
-        ("PR tier 2 below minimum 3", same, |doc| {
+        (&on_the_pr, same, |doc| {
             doc["read"]["subjects"][0]["labels"]["names"] = json!(["tier-2", "risk-high"])
         }),
-        ("PR tier 2 below minimum 3", same, |doc| {
+        (&unread, same, |doc| {
             doc["read"]["complete"] = json!(false);
             doc["read"]["subjects"][1]["transitions"] = json!({"state":"unknown","reason":"cut"});
         }),
@@ -706,11 +713,12 @@ async fn a_silent_forge_is_waited_for_by_the_setting_and_asked_afresh() -> Resul
             "the forge did not refresh the risk in time",
             "the forge refused to refresh the risk: too large",
         ] {
+            // The end of the look, whose status has to say why.
             idle.notified().await;
-            assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
-            assert!(!saved(&hub));
             let last = stated(&hub, STATUS).pop().unwrap();
             assert_eq!(row(&last, 1), ("missing", why));
+            assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
+            assert!(!saved(&hub));
             assert_eq!(readies(&hub), 0);
             fleet.clock.advance(service_seconds(RETRY));
         }
@@ -980,7 +988,7 @@ async fn a_label_first_shown_by_the_attempts_own_read_is_named() -> Result<()> {
     let act = async {
         tokio::select! {
             () = idle.notified() => {}
-            () = hub.until(landed) => {}
+            () = hub.until(landed) => panic!("landed"),
         }
         assert!(held_by(&hub, "freeze"));
         assert!(!saved(&hub));

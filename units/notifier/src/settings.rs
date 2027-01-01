@@ -6,15 +6,17 @@
 use std::{
     ops::RangeInclusive,
     path::PathBuf,
-    sync::{Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
 
 use hgl_ai_kit::{
-    Check,
-    hub::{About, is_repo},
+    Check, Doc, Hub, Revision,
+    hub::{self, About, is_repo},
     settings,
 };
+use serde::Serialize;
+use serde_json::Value as Json;
 use toml::{Table, Value};
 
 use crate::{
@@ -28,8 +30,10 @@ const FIX: &str = "correct [notifier] in the host file, no restart is needed";
 pub const MAX_STALL_REPEAT_SECS: u64 = 604_800;
 
 /// `[notifier.tuning]`, each figure with a default and a range.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct Tuning {
+    /// Maximum EVT steps per digest or question read.
+    pub event_batch: u32,
     /// Seconds for one channel's attempt, the secret read included.
     pub attempt_seconds: u32,
     /// Seconds until an item that no channel took is tried again. The wait doubles.
@@ -53,11 +57,26 @@ pub struct Tuning {
     /// Bytes of a row as JSON that the record of wakes keeps as it is. A longer one is kept as
     /// its event and a digest.
     pub wake_row_bytes: u32,
+    // The local tuning representation covers host-file keys. The rules-only values
+    // are included separately in running service health.
+    #[serde(skip)]
+    pub wake_gather_minutes: u32,
+    #[serde(skip)]
+    pub gate_speed_hours: u32,
+    #[serde(skip)]
+    pub target_ms: u32,
+    #[serde(skip)]
+    pub digest_questions: u32,
+    #[serde(skip)]
+    pub digest_listed: u32,
+    #[serde(skip)]
+    pub release_listed: u32,
 }
 
 impl Default for Tuning {
     fn default() -> Self {
         Self {
+            event_batch: 256,
             attempt_seconds: 10,
             retry_min_seconds: 30,
             retry_max_seconds: 1800,
@@ -69,6 +88,12 @@ impl Default for Tuning {
             stall_repeat_max_seconds: 28_800,
             wake_most_minutes: 1440,
             wake_row_bytes: 1024,
+            wake_gather_minutes: 5,
+            gate_speed_hours: 24,
+            target_ms: 900_000,
+            digest_questions: crate::digest::QUESTIONS as u32,
+            digest_listed: 10,
+            release_listed: 10,
         }
     }
 }
@@ -79,7 +104,12 @@ struct Key {
     slot: fn(&mut Tuning) -> &mut u32,
 }
 
-const KEYS: [Key; 11] = [
+const KEYS: [Key; 12] = [
+    Key {
+        name: "event_batch",
+        range: 1..=4096,
+        slot: |t| &mut t.event_batch,
+    },
     Key {
         name: "attempt_seconds",
         range: 1..=120,
@@ -142,6 +172,11 @@ const KEYS: [Key; 11] = [
 ];
 
 impl Tuning {
+    pub(crate) fn batch(self) -> std::num::NonZeroUsize {
+        std::num::NonZeroUsize::new(self.event_batch as usize)
+            .unwrap_or(std::num::NonZeroUsize::MIN)
+    }
+
     /// Take each good value of the table, and the default of each key it leaves out.
     fn apply(&mut self, table: Option<&Value>, bad: &mut Vec<String>) {
         let empty = Table::new();
@@ -200,12 +235,15 @@ impl Tuning {
         Duration::from_secs(self.attempt_seconds.into())
     }
 
-    fn shown(mut self) -> String {
-        let mut default = Self::default();
+    fn shown(self) -> String {
+        let values = serde_json::to_value(self).expect("tuning is JSON");
+        let defaults = serde_json::to_value(Self::default()).expect("tuning defaults are JSON");
         KEYS.iter()
             .map(|k| {
-                let (now, default) = (*(k.slot)(&mut self), *(k.slot)(&mut default));
-                format!("{} {now} (default {default})", k.name)
+                format!(
+                    "{} {} (default {})",
+                    k.name, values[k.name], defaults[k.name]
+                )
             })
             .collect::<Vec<_>>()
             .join(", ")
@@ -233,10 +271,15 @@ pub struct Settings {
     pub tuning: Tuning,
 }
 
-fn repositories(v: &Value) -> Result<Vec<String>, String> {
-    let name = |v: &Value| v.as_str().filter(|s| is_repo(s)).map(str::to_owned);
-    v.as_array()
-        .and_then(|list| list.iter().map(name).collect())
+fn repositories<'a>(
+    values: Option<impl Iterator<Item = Option<&'a str>>>,
+) -> Result<Vec<String>, String> {
+    values
+        .and_then(|values| {
+            values
+                .map(|value| value.filter(|s| is_repo(s)).map(str::to_owned))
+                .collect()
+        })
         .ok_or_else(|| "gate_speed is not a list of repositories".into())
 }
 
@@ -287,7 +330,10 @@ impl Settings {
                 Some(Err(why)) => bad.push(why),
             }
         }
-        match table.get("gate_speed").map(repositories) {
+        match table
+            .get("gate_speed")
+            .map(|v| repositories(v.as_array().map(|values| values.iter().map(Value::as_str))))
+        {
             None => self.gate_speed.clear(),
             Some(Ok(repos)) => self.gate_speed = repos,
             Some(Err(why)) => bad.push(why),
@@ -303,6 +349,75 @@ impl Settings {
         ];
         unknown(table, |name| known.contains(&name), &mut bad);
         bad
+    }
+
+    fn apply_rules(&mut self, rules: &Json) -> Result<(), String> {
+        let Some(section) = rules.get("notifier") else {
+            return Ok(());
+        };
+        if !section.is_object() {
+            return Err("notifier must be an object".into());
+        }
+        let t = &mut self.tuning;
+        for Key { name, range, slot } in &KEYS {
+            // doc.rules.v2 has no batch-size override.
+            if *name == "event_batch" {
+                continue;
+            }
+            rule_integer(section, name, range.clone(), slot(t))?;
+        }
+        for (min, max, lower, upper) in [
+            (
+                "retry_min_seconds",
+                "retry_max_seconds",
+                t.retry_min_seconds,
+                t.retry_max_seconds,
+            ),
+            (
+                "stall_repeat_min_seconds",
+                "stall_repeat_max_seconds",
+                t.stall_repeat_min_seconds,
+                t.stall_repeat_max_seconds,
+            ),
+        ] {
+            if (section.get(min).is_some() || section.get(max).is_some()) && lower > upper {
+                return Err(format!("effective {min} exceeds {max}"));
+            }
+        }
+        rule_integer(
+            section,
+            "wake_gather_minutes",
+            0..=u32::MAX,
+            &mut t.wake_gather_minutes,
+        )?;
+        rule_integer(
+            section,
+            "gate_speed_hours",
+            1..=8760,
+            &mut t.gate_speed_hours,
+        )?;
+        rule_integer(section, "target_ms", 1..=u32::MAX, &mut t.target_ms)?;
+        for (group, key, slot) in [
+            ("digest", "questions", &mut t.digest_questions),
+            ("digest", "listed", &mut t.digest_listed),
+            ("release", "listed", &mut t.release_listed),
+        ] {
+            if let Some(section) = section.get(group) {
+                if !section.is_object() {
+                    return Err(format!("notifier.{group} must be an object"));
+                }
+                rule_integer(section, key, 1..=u32::MAX, slot)
+                    .map_err(|why| format!("notifier.{group}.{why}"))?;
+            }
+        }
+        if let Some(repos) = section.get("gate_speed") {
+            self.gate_speed = repositories(
+                repos
+                    .as_array()
+                    .map(|values| values.iter().map(Json::as_str)),
+            )?;
+        }
+        Ok(())
     }
 
     /// Where the owner reads of it: the thread on the console, or else the issue or pull
@@ -351,11 +466,154 @@ impl Settings {
     }
 }
 
+fn rule_integer(
+    section: &Json,
+    name: &str,
+    range: RangeInclusive<u32>,
+    slot: &mut u32,
+) -> Result<(), String> {
+    if let Some(value) = section.get(name) {
+        *slot = value
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|n| range.contains(n))
+            .ok_or_else(|| {
+                format!(
+                    "{name} must be an integer from {} to {}",
+                    range.start(),
+                    range.end()
+                )
+            })?;
+    }
+    Ok(())
+}
+
+struct Operating {
+    issued: u64,
+    applied: u64,
+    overlapping_through: u64,
+    generation_floor: u64,
+    revision: Option<Revision>,
+    rules: hub::Result<Option<Arc<Json>>>,
+    last: Option<(Tuning, Vec<String>)>,
+    bad: Option<String>,
+}
+
+impl Default for Operating {
+    fn default() -> Self {
+        Self {
+            issued: 0,
+            applied: 0,
+            overlapping_through: 0,
+            generation_floor: 0,
+            revision: None,
+            rules: Ok(None),
+            last: None,
+            bad: None,
+        }
+    }
+}
+
+impl Operating {
+    fn accept(
+        &mut self,
+        request: u64,
+        local: Settings,
+        rules: hub::Result<Option<Doc>>,
+    ) -> Settings {
+        let revision = rules
+            .as_ref()
+            .ok()
+            .and_then(Option::as_ref)
+            .map(|doc| doc.revision);
+        // Revisions order overlapping reads. A read started after the last
+        // accepted result can see a replacement bucket with smaller revisions.
+        let stale = request <= self.generation_floor
+            || (request <= self.overlapping_through
+                && match (revision, self.revision) {
+                    (Some(new), Some(old)) if new != old => new < old,
+                    _ => request < self.applied,
+                });
+        if stale {
+            return self.last_usable(local);
+        }
+        self.applied = self.applied.max(request);
+        self.overlapping_through = self.issued;
+        if matches!(rules, Ok(None))
+            || revision
+                .zip(self.revision)
+                .is_some_and(|(new, old)| new < old)
+        {
+            // Reads already in flight may still carry revisions from the old bucket.
+            self.generation_floor = self.issued;
+        }
+        // Errors have no revision and leave the previous document's ordering intact.
+        if rules.is_ok() {
+            self.revision = revision;
+        }
+        let rules = rules.map(|doc| doc.map(|doc| Arc::new(doc.value)));
+        let settings = self.effective(
+            local,
+            rules
+                .as_ref()
+                .map(|doc| doc.as_deref().unwrap_or(&Json::Null))
+                .map_err(|_| "could not read the rules record".into()),
+        );
+        self.rules = rules;
+        settings
+    }
+
+    fn effective(&mut self, local: Settings, rules: Result<&Json, String>) -> Settings {
+        let mut proposed = local.clone();
+        self.bad = rules.and_then(|rules| proposed.apply_rules(rules)).err();
+        if self.bad.is_none() {
+            self.last = Some((proposed.tuning, proposed.gate_speed.clone()));
+            return proposed;
+        }
+        self.last_usable(local)
+    }
+
+    fn last_usable(&self, mut local: Settings) -> Settings {
+        if let Some((tuning, repos)) = &self.last {
+            local.tuning = Tuning {
+                event_batch: local.tuning.event_batch,
+                ..*tuning
+            };
+            local.gate_speed.clone_from(repos);
+        }
+        local
+    }
+
+    fn check(settings: &Settings, bad: Option<&str>) -> Check {
+        let t = settings.tuning;
+        let shown = format!(
+            "gate_speed {:?}, {}, wake_gather_minutes {}, gate_speed_hours {}, target_ms {}, digest.questions {}, digest.listed {}, release.listed {}",
+            settings.gate_speed,
+            t.shown(),
+            t.wake_gather_minutes,
+            t.gate_speed_hours,
+            t.target_ms,
+            t.digest_questions,
+            t.digest_listed,
+            t.release_listed
+        );
+        match bad {
+            Some(why) => Check::warn(
+                "operating settings",
+                format!("{why}; in force: {shown}"),
+                "see hgl-ai rules show",
+            ),
+            None => Check::ok("operating settings", shown),
+        }
+    }
+}
+
 /// The settings in force, kept with the file that they come from.
 #[derive(Default)]
 pub struct Live {
     path: Option<PathBuf>,
     state: Mutex<InForce>,
+    operating: Mutex<Operating>,
 }
 
 #[derive(Default)]
@@ -383,6 +641,7 @@ impl Live {
         Self {
             path: None,
             state: Mutex::new(state),
+            ..Self::default()
         }
     }
 
@@ -407,6 +666,36 @@ impl Live {
             }
         }
         state.settings.clone()
+    }
+
+    pub(crate) async fn effective(&self, hub: &dyn Hub) -> Settings {
+        self.read_rules(hub).await.1
+    }
+
+    pub(crate) async fn read_rules(
+        &self,
+        hub: &dyn Hub,
+    ) -> (hub::Result<Option<Arc<Json>>>, Settings, Option<String>) {
+        let request = {
+            let mut operating = self
+                .operating
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            operating.issued += 1;
+            operating.issued
+        };
+        let rules = hub.doc_get(crate::service::RULES).await;
+        let local = self.refresh();
+        let mut operating = self
+            .operating
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let settings = operating.accept(request, local, rules);
+        (operating.rules.clone(), settings, operating.bad.clone())
+    }
+
+    pub(crate) fn operating_check(settings: &Settings, bad: Option<&str>) -> Check {
+        Operating::check(settings, bad)
     }
 
     /// The values in force, and what the file asks for in vain.
@@ -435,6 +724,115 @@ impl Live {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_size_follows_the_file_even_when_rules_are_unavailable() {
+        let mut operating = Operating::default();
+        let mut local = Settings::default();
+        local.tuning.event_batch = 32;
+        let rules = serde_json::json!({"notifier":{"event_batch":64,"title_chars":80}});
+        let active = operating.effective(local.clone(), Ok(&rules));
+        assert_eq!(active.tuning.batch().get(), 32);
+        assert_eq!(active.tuning.title_chars, 80);
+        local.tuning.event_batch = 128;
+        let fallback = operating.effective(local, Err("unavailable".into()));
+        assert_eq!(fallback.tuning.batch().get(), 128);
+        assert_eq!(fallback.tuning.title_chars, 80);
+    }
+
+    #[test]
+    fn rules_validate_the_effective_retry_pair_against_the_file() {
+        let mut local = Settings::default();
+        local.tuning.retry_min_seconds = 45;
+        let mut operating = Operating::default();
+        let valid = serde_json::json!({ "notifier": { "retry_max_seconds": 60 } });
+        let active = operating.effective(local.clone(), Ok(&valid));
+        assert_eq!(active.tuning.retry_max_seconds, 60);
+        let invalid = serde_json::json!({ "notifier": { "retry_max_seconds": 40 } });
+        assert_eq!(operating.effective(local.clone(), Ok(&invalid)), active);
+        assert_eq!(
+            operating.bad.as_deref(),
+            Some("effective retry_min_seconds exceeds retry_max_seconds")
+        );
+        assert_eq!(operating.effective(local.clone(), Ok(&Json::Null)), local);
+    }
+
+    #[tokio::test]
+    async fn a_delayed_rules_read_does_not_hold_up_another_reader() {
+        let bus = hgl_ai_kit::hub::memory::MemoryHub::scripted().0;
+        let live = Live::default();
+        let hub = bus.connect("notifier");
+        let rules = bus.connect("rules");
+        let name = crate::service::RULES;
+        let revision = rules.doc_create(name, serde_json::json!({})).await.unwrap();
+        let gate = bus.gate(&format!("get:{name}"));
+
+        let (slow, ()) = tokio::join!(live.read_rules(&hub), async {
+            gate.reached().await;
+            rules
+                .doc_update(
+                    name,
+                    serde_json::json!({
+                        "notifier": { "title_chars": 81 },
+                    }),
+                    revision,
+                )
+                .await
+                .unwrap();
+            assert_eq!(live.effective(&hub).await.tuning.title_chars, 81);
+            gate.open();
+        });
+        let (doc, settings, _) = slow;
+        assert_eq!(settings.tuning.title_chars, 81);
+        assert_eq!(doc.unwrap().unwrap()["notifier"]["title_chars"], 81);
+    }
+
+    #[test]
+    fn rules_snapshot_survives_stale_reads_and_restarts_after_absence() {
+        let mut operating = Operating {
+            issued: 5,
+            ..Operating::default()
+        };
+        let doc = |revision, title_chars| {
+            Ok(Some(Doc {
+                name: crate::service::RULES.into(),
+                revision: Revision(revision),
+                created: hgl_ai_kit::Time::UNIX_EPOCH,
+                value: serde_json::json!({ "notifier": { "title_chars": title_chars } }),
+            }))
+        };
+        let snapshot = |operating: &mut Operating, request, read, expected| {
+            let settings = operating.accept(request, Settings::default(), read);
+            assert_eq!(settings.tuning.title_chars, expected);
+            if let Ok(Some(doc)) = &operating.rules {
+                assert_eq!(doc["notifier"]["title_chars"], expected);
+            }
+        };
+        snapshot(&mut operating, 2, doc(10, 100), 100);
+        snapshot(&mut operating, 1, doc(11, 110), 110);
+        snapshot(
+            &mut operating,
+            3,
+            Err(hgl_ai_kit::HubError::Invalid("rules read failed".into())),
+            110,
+        );
+        snapshot(&mut operating, 4, doc(10, 100), 110);
+        assert!(operating.rules.is_err());
+        snapshot(&mut operating, 5, Ok(None), Tuning::default().title_chars);
+        snapshot(
+            &mut operating,
+            4,
+            doc(12, 120),
+            Tuning::default().title_chars,
+        );
+        assert!(matches!(operating.rules, Ok(None)));
+        operating.issued = 6;
+        snapshot(&mut operating, 6, doc(1, 50), 50);
+        operating.issued = 7;
+        snapshot(&mut operating, 7, doc(30, 130), 130);
+        operating.issued = 8;
+        snapshot(&mut operating, 8, doc(1, 51), 51);
+    }
 
     fn table(text: &str) -> Table {
         toml::from_str(text).unwrap()

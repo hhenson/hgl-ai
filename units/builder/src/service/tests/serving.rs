@@ -506,7 +506,7 @@ async fn a_follower_shows_the_second_preparation_after_a_failed_leader() {
         .hold_phase(&site.script.make, SECOND, async { drop(busy) })
         .await;
     let preparing = site.saved(SECOND).await;
-    assert_eq!(preparing["phase"], "prepare");
+    assert_eq!(preparing["phase"], "prepare: checkout");
     assert!(preparing["reason"].is_null() && preparing["queue_position"].is_null());
     drop(go);
     assert_eq!(site.ended(SECOND).await["status"], "pass");
@@ -1290,7 +1290,7 @@ async fn an_end_frees_the_checkout_only_after_the_step_of_a_job_that_has_just_st
 async fn overall_limit_ends_prepare_and_pack_even_with_live_host_beats() {
     use hgl_ai_kit::Clock as _;
     for (phase, step) in [
-        ("prepare", "lint"),
+        ("prepare: checkout", "lint"),
         ("pack", "lint"),
         ("pack", "pack"),
         ("cleanup", "lint"),
@@ -1299,7 +1299,7 @@ async fn overall_limit_ends_prepare_and_pack_even_with_live_host_beats() {
         let (entered, up) = oneshot::channel();
         let (go, resume) = mpsc::channel::<()>();
         let wait = match phase {
-            "prepare" => &site.script.make,
+            "prepare: checkout" => &site.script.make,
             "pack" => &site.script.pack,
             _ => &site.script.free,
         };
@@ -2027,7 +2027,7 @@ async fn a_lost_job_is_ended_once_and_releases_its_active_entry() {
     let ended = site.ended(FIRST).await;
     assert_eq!(
         ended["reason"],
-        "builder host fault: build job panicked during prepare"
+        "builder host fault: build job panicked during prepare: checkout"
     );
     site.worker.drained().await;
     assert_eq!(site.worker.slots.available_permits(), 1);
@@ -2478,6 +2478,93 @@ async fn a_cargo_log_with_other_bytes_still_packs_its_programs() {
         let program = packed.join("pack/bin").join(name);
         assert_eq!(fs::read_to_string(program).unwrap(), name);
     }
+}
+
+/// hgl-ai#7846
+#[tokio::test(start_paused = true)]
+async fn a_named_test_or_step_runs_what_main_alone_runs_and_a_ready_does_not() {
+    let site = Site::new(
+        "[[step]]\nname='lint'\nrun='true'\n\
+         [[step]]\nname='programs'\nrun='true'\non=['main']\nartifacts=['$HGL_AI_BUILD_DIR/t.tar']\n\
+         [[step]]\nname='slow'\nrun='true'\non=['main']\nneeds=['step:programs']\n\
+         [[step]]\nname='night'\nrun='true'\non=['nightly']\n\
+         [[step]]\nname='mac'\nrun='true'\nplatforms=['macos']\n",
+    )
+    .await;
+    let lane = &site.worker.lane;
+    let src = lane.cfg.root.parent().unwrap().join("task/src");
+    let tests = "repo='hgl-ai'\nunit='demo'\n\
+                 [[step]]\nname='unit'\nrun='tar -xf artifacts/programs/t.tar && tests/unit'\n\
+                 [[step]]\nname='lost'\nrun='tar -xf artifacts/programs/u.tar && tests/unit'\n";
+    fs::write(src.join("units/demo/tests.toml"), tests).unwrap();
+    site.run(|ws, step, _, _| {
+        if step.name == "programs" {
+            fs::write(Path::new(&ws.build).join("t.tar"), "programs").unwrap();
+        }
+        Script::pass()
+    });
+    let ready = site.ask(FIRST);
+    let prepare = |id: &str, more: Value| {
+        let mut ask = site.ask(id);
+        ask["purpose"] = "iterate".into();
+        let request = &mut ask["asked"]["request"];
+        request["env"]["sender"] = "bridge.host-a".into();
+        request["body"]["purpose"] = "iterate".into();
+        for (key, value) in more.as_object().unwrap() {
+            request["body"][key] = value.clone();
+        }
+        lane.prepare(&ask, &[], &Default::default())
+    };
+    let passed = |job: &crate::lane::Prepared| -> Vec<String> {
+        let s = lane
+            .execute_job(job, &Cancel::default(), &mut |_| {})
+            .unwrap();
+        assert_eq!(s.status, crate::build::BuildStatus::Pass, "{s:?}");
+        let steps = s.steps.into_iter();
+        steps
+            .filter(|s| s.status == crate::build::StepStatus::Pass)
+            .map(|s| s.name)
+            .filter(|name| !name.starts_with("checks-") && name != "pack")
+            .collect()
+    };
+
+    let named = prepare(SECOND, json!({"test":{"steps":["unit"]}})).unwrap();
+    assert!(named.ready_key.is_none());
+    assert_eq!(passed(&named), ["lint", "programs"]);
+    let file = (lane.cfg.root.join("artifacts").join(SECOND)).join("programs/t.tar");
+    assert_eq!(fs::read_to_string(file).unwrap(), "programs");
+
+    let steps = json!({"steps":["slow"],"worktree_trigger":"manual"});
+    let steps = prepare(THIRD, steps).unwrap();
+    assert!(steps.ready_key.is_none());
+    assert_eq!(passed(&steps), ["programs", "slow"]);
+
+    for (more, part) in [
+        (
+            json!({"test":{"steps":["lost"]}}),
+            "artifacts/programs/u.tar",
+        ),
+        (
+            json!({"steps":["night"],"worktree_trigger":"manual"}),
+            "step night does not run on main",
+        ),
+        (
+            json!({"steps":["mac"],"worktree_trigger":"manual"}),
+            "step mac does not run on linux",
+        ),
+    ] {
+        let error = prepare(SECOND, more).err().unwrap();
+        assert!(error.is::<crate::lane::InvalidSteps>(), "{error}");
+        assert!(error.to_string().contains(part), "{error}");
+    }
+
+    // The plain build and Ready keep to `on`, and share no work with the others.
+    let plain = prepare("20261218-163500-4c2a2f", json!({})).unwrap();
+    assert_eq!(passed(&plain), ["lint"]);
+    let ready = lane.prepare(&ready, &[], &Default::default()).unwrap();
+    assert_eq!(passed(&ready), ["lint"]);
+    let keys = [&named, &steps, &plain, &ready].map(|job| job.work_key.clone());
+    assert_eq!(keys.iter().collect::<BTreeSet<_>>().len(), 4);
 }
 
 /// hgl-ai#4038: the builder's own disk is no fault of the change.
@@ -3204,7 +3291,9 @@ async fn a_restart_keeps_the_last_good_figures_and_shows_its_own_alone() {
         next.shows.send_replace(Some(epoch));
         let row = follow(&next).await;
         assert_eq!(row["owner"], epoch);
-        assert_eq!(row["in_force"]["figures"], figures);
+        for (name, value) in figures.as_object().unwrap() {
+            assert_eq!(&row["in_force"]["figures"][name], value);
+        }
         assert_eq!(row["in_force"]["rules_revision"], good.0);
         assert_eq!(row["refused"]["rules_revision"], bad.0, "{row}");
         starts.push(next);
@@ -3232,6 +3321,71 @@ async fn a_restart_keeps_the_last_good_figures_and_shows_its_own_alone() {
     let row = follow(&next).await;
     assert_eq!(row["in_force"]["figures"]["step_backfill_seconds"], 120);
     assert_eq!(row["in_force"]["set"], json!({}));
+}
+
+#[tokio::test(start_paused = true)]
+async fn operating_rules_change_and_reset_on_the_existing_watch() {
+    let site = Site::with("[[step]]\nname='lint'\nrun='true'\n", |_| {}).await;
+    let rules = site.memory.connect("rules");
+    let name = "doc.rules.rules";
+    let follow = site.worker.follow_resources(site.h.clone()).await;
+    let mut rows = site
+        .h
+        .doc_watch("doc.builder.resources.host-a")
+        .await
+        .unwrap();
+    let mut next = async || rows.next().await.unwrap().unwrap().value;
+    let defaults = next().await;
+    let lane = &site.worker.lane;
+    let default_waits = lane.cfg.waits.get();
+    let good = json!({"builder":{
+        "waits":{"host-a":{"kept_retry":45}},
+        "source_cache_bytes":{"host-a":0},
+        "cxx_history_rows":{"host-a":20},
+        "source":{"host-a":{"depth":8}},
+        "probe_ms":{"host-a":50},
+        "peer_slots":{"host-a":{"unconfigured":2}}
+    }});
+    let revision = rules.doc_create(name, good.clone()).await.unwrap();
+    let applied = next().await;
+    assert!(applied["refused"].is_null());
+    assert_eq!(applied["in_force"]["figures"]["source_cache_bytes"], 0);
+    assert_eq!(applied["in_force"]["figures"]["cxx_history_rows"], 20);
+    assert_eq!(applied["in_force"]["figures"]["source"]["depth"], 8);
+    assert_eq!(
+        lane.cfg.waits.get().kept_retry,
+        std::time::Duration::from_secs(45)
+    );
+    assert!(lane.operating.read().peer_slots.is_empty());
+    assert_eq!(lane.operating.read().probe_ms, Some(50));
+
+    let mut bad = good;
+    bad["builder"]["waits"]["host-a"]["kept_retry"] = json!(90);
+    bad["builder"]["probe_ms"]["host-a"] = json!(49);
+    let revision = rules.doc_update(name, bad, revision).await.unwrap();
+    let refused = next().await;
+    assert!(
+        refused["refused"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("probe_ms")
+    );
+    assert_eq!(refused["in_force"], applied["in_force"]);
+    assert_eq!(
+        lane.cfg.waits.get().kept_retry,
+        std::time::Duration::from_secs(45)
+    );
+
+    rules.doc_update(name, json!({}), revision).await.unwrap();
+    let reset = next().await;
+    assert!(reset["refused"].is_null());
+    assert_eq!(
+        reset["in_force"]["figures"],
+        defaults["in_force"]["figures"]
+    );
+    assert_eq!(lane.cfg.waits.get(), default_waits);
+    assert_eq!(lane.operating.read().probe_ms, None);
+    follow.abort();
 }
 
 /// hgl-ai#3897: also on a lane without a step pool, and for the next step that ends.

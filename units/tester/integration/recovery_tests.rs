@@ -299,7 +299,7 @@ async fn closure_wins_over_saved_pass_on_restart_and_background_retry() {
         if !restart {
             p.hub.cut(&key(id), 0);
             p.hub.cut(&key(id), 0);
-            w.finish_job(h.clone(), id, Ok(summary)).await;
+            w.finish_job(h.clone(), id, Ok(summary), None).await;
             assert_eq!(
                 get(h.as_ref(), id).await.unwrap().value["status"],
                 "running"

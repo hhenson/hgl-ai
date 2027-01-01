@@ -456,7 +456,7 @@ impl Lander {
         let (clock, until) = (self.hub.clock(), self.now() + seconds(most));
         let looked = tokio::select! {
             biased;
-            looked = self.look(lane, s, &ask, None) => Some(looked),
+            looked = self.look(lane, s, &ask, None,None) => Some(looked),
             () = clock.until(until) => None,
         };
         let judged = match looked {
@@ -492,6 +492,7 @@ impl Lander {
             schema::accepts("evt.lander.status.v1", &body),
             "invalid land status"
         );
+        let body = Report::new(body, &standing);
         if lane.told.get(id) != Some(&body) {
             if let Err(e) = self.tell(&ask, &body).await {
                 let why = redact(&e.to_string());

@@ -548,22 +548,23 @@ async fn the_turns_that_ended_at_the_time_limit_are_counted_once_each() {
         json!({ "kind": "evt.forge.issue", "id": "e-7", "place": 1 }),
     ];
     let turns = Turns::default();
-    let read = turns.count(&console, &rows).await.unwrap();
+    let live = Live::default();
+    let read = turns.count(&console, &rows, &live).await.unwrap();
     assert_eq!(read, json!({ "ended": 4, "limited": 2, "unread": 0 }));
 
     // An event that was read is not asked for again: this hub has none of them.
     let empty = MemoryHub::scripted().0.connect("console");
-    assert_eq!(turns.count(&empty, &rows).await.unwrap(), read);
-    let anew = Turns::default().count(&empty, &rows).await.unwrap();
+    assert_eq!(turns.count(&empty, &rows, &live).await.unwrap(), read);
+    let anew = Turns::default().count(&empty, &rows, &live).await.unwrap();
     assert_eq!(anew, json!({ "ended": 0, "limited": 0, "unread": 8 }));
 
     // One that the hub no longer has, and one whose place has another event now.
     rows.push(json!({ "kind": "evt.bridge.turn", "id": "e-8", "place": 900 }));
     rows[1]["id"] = json!("e-9");
     rows[2]["id"] = json!("e-9");
-    let read = turns.count(&console, &rows).await.unwrap();
+    let read = turns.count(&console, &rows, &live).await.unwrap();
     assert_eq!(read, json!({ "ended": 3, "limited": 1, "unread": 3 }));
-    let none = turns.count(&console, &[]).await.unwrap();
+    let none = turns.count(&console, &[], &live).await.unwrap();
     assert_eq!(none, json!({ "ended": 0, "limited": 0, "unread": 0 }));
 }
 
@@ -810,6 +811,38 @@ async fn the_page_has_usual_step_durations() {
         let update = reader.until(|u| u["docs"].get(name).is_some()).await;
         assert!(update["docs"][name]["rows"].is_array());
         assert_eq!(update["status"]["refused"], json!([]));
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_host_of_either_version_gives_the_page_the_same() {
+    let page = Page::new();
+    let state = page.hub.connect("state");
+    let shown = json!({
+        "host": "host-a",
+        "units": [{ "unit": "bridge", "version": "3.0.1" }],
+    });
+    // Each is good as its own version alone.
+    for version in ["v1", "v2"] {
+        let mut host = example(&format!(
+            "state/doc.state.host.{version}.examples/ok/from-bridge-host.json"
+        ));
+        for field in ["host", "units"] {
+            host[field] = shown[field].clone();
+        }
+        let name = format!("doc.state.host.{version}");
+        state.doc_create(&name, host).await.unwrap();
+    }
+    let bad = example("state/doc.state.host.v2.examples/bad/tree-without-size.json");
+    state.doc_create("doc.state.host.bad", bad).await.unwrap();
+    page.beside(async {
+        let update = page.reader().until(followed).await;
+        assert_eq!(
+            update["docs"],
+            json!({ "doc.state.host.v1": shown, "doc.state.host.v2": shown })
+        );
+        assert_eq!(update["status"]["refused"], json!(["doc.state.host.bad"]));
     })
     .await;
 }

@@ -1,0 +1,18 @@
+{
+  "builder": {
+    "waits": {
+      "build-a": {
+        "warm_wait": 300
+      },
+      "build-b": {
+        "warm_wait": 0
+      },
+      "build-c": {
+        "warm_wait": 86400
+      },
+      "build-d": {
+        "ready_ask": 30
+      }
+    }
+  }
+}

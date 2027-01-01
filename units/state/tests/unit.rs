@@ -3309,6 +3309,40 @@ async fn turn_cause_supplies_optional_kind_and_undeclared_release_is_inert() {
 }
 
 #[tokio::test]
+async fn a_comment_on_the_pull_request_names_it_and_one_on_the_issue_does_not() {
+    let (_, c) = context();
+    let p = Projector::default();
+    apply(&p, &c, ready(18, &"a".repeat(40)), 1).await;
+    let on_issue = example("evt.forge.comment.v1", "created-with-text");
+    apply(&p, &c, on_issue.clone(), 2).await;
+    let mut on_pr = on_issue;
+    on_pr["env"]["about"]["pr"] = json!(18);
+    on_pr["body"]["number"] = json!(18);
+    on_pr["body"]["comment"] = json!(504);
+    apply(&p, &c, on_pr, 3).await;
+    let review = example("evt.forge.review.v1", "changes-with-text");
+    apply(&p, &c, review, 4).await;
+    apply(&p, &c, example("evt.forge.comment.v1", "finding"), 5).await;
+    let mut edit = example("evt.forge.comment.v1", "edited-reply");
+    edit["body"]["comment"] = json!(504);
+    apply(&p, &c, edit.clone(), 6).await;
+
+    let thread = get(&c, "thread.demo.17").await;
+    let comments = thread["comments"].as_array().unwrap();
+    assert_eq!(comments.len(), 2);
+    assert_eq!(comments[0]["id"], 501);
+    assert!(comments[0].get("pr").is_none());
+    assert_eq!(comments[1]["id"], 504);
+    assert_eq!(comments[1]["pr"], 18);
+    assert_eq!(comments[1]["body"], edit["body"]["body"]);
+    // A finding is under its review, which has the number.
+    let review = &thread["reviews"][0];
+    assert_eq!(review["pr"], 18);
+    assert_eq!(review["findings"][0]["id"], 502);
+    assert!(review["findings"][0].get("pr").is_none());
+}
+
+#[tokio::test]
 async fn delayed_first_link_recovers_history_without_moving_the_forge_head() {
     let (_, c) = context();
     let p = Projector::default();
@@ -8064,6 +8098,60 @@ async fn a_limited_reviewer_leaves_the_clean_tasks_landing_wait_in_force() {
     assert_eq!(get(&c, key).await["state"], before["state"]);
 }
 
+/// hgl-ai#8098: only a decision that starts a wait replaces the one for a review allowance.
+#[tokio::test]
+async fn an_ignored_decision_leaves_the_wait_for_a_review_allowance() {
+    let key = "task.demo.17";
+    let head = "a".repeat(40);
+    let on_pr = |mut event: Value| {
+        event["env"]["about"] = json!({"repo":"demo","issue":17,"pr":18,"head":head});
+        event
+    };
+    let mut asked = on_pr(example("evt.roles.blocked.v1", "blocked"));
+    asked["env"]["about"]["ask"] = json!("q-0123abcd");
+    let refused = on_pr(example("evt.roles.blocked.v1", "commit-refused"));
+    let close = owner_override("close", "q-0123abcd", "done");
+    let other = owner_override("close", "q-1234abcd", "done");
+    let mut escalate = on_pr(park());
+    escalate["body"]["action"] = json!("escalate");
+    escalate["body"]["rule"] = json!("worker-blocked");
+    escalate["body"]["trigger"] = json!(3);
+    let question = |trigger| on_pr(coordinator_question(trigger));
+    for (case, third, fourth, decision, ignored) in [
+        ("closed question", &asked, &close, &escalate, true),
+        ("open question", &asked, &other, &escalate, false),
+        ("refused commit", &refused, &other, &escalate, true),
+        ("older park", &question(3), &other, &question(2), true),
+        ("newer park", &question(3), &other, &question(5), false),
+    ] {
+        let (_, c) = context();
+        let p = Projector::default();
+        let mut open = forge_pr_at("opened", &head);
+        open["env"]["about"]["issue"] = json!(17);
+        let mut allowance = on_pr(park_for("allowance"));
+        allowance["body"]["rule"] = json!("ready-review");
+        let before = [open, ready(18, &head), third.clone(), fourth.clone()];
+        for (event, seq) in before.into_iter().chain([allowance]).zip(1..) {
+            apply(&p, &c, event, seq).await;
+        }
+        let waiting = get(&c, key).await;
+        assert_eq!(waiting["state"]["for"], "allowance", "{case}");
+        // The same from a warm fold and from a replay.
+        for handler in [&p, &Projector::default()] {
+            apply(handler, &c, decision.clone(), 6).await;
+            let task = get(&c, key).await;
+            if ignored {
+                assert_eq!(task["state"], waiting["state"], "{case}");
+                assert_eq!(task["open_waits"], waiting["open_waits"], "{case}");
+            } else {
+                let open = task["open_waits"].as_array().unwrap();
+                assert!(open.iter().any(|w| w["on"] == "owner"), "{case}");
+                assert!(open.iter().all(|w| w["on"] != "allowance"), "{case}");
+            }
+        }
+    }
+}
+
 fn author_allowance_turn(head: &str) -> [Value; 2] {
     let [_, mut start, mut end] = worker_turn("assign", "coordinator").map(in_v3);
     for turn in [&mut start, &mut end] {
@@ -8145,6 +8233,37 @@ async fn a_held_landing_waits_on_the_hold_until_a_status_without_it() {
             assert_eq!(pr["waits"]["on"], on);
             assert_eq!(pr["waits"]["detail"], missing.2);
         }
+    }
+}
+
+#[tokio::test]
+async fn a_queued_minimum_tier_waits_on_the_change_after_holds_and_conflicts() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let mut link = forge_pr_at("opened", &"a".repeat(40));
+    link["env"]["about"]["issue"] = json!(17);
+    apply(&p, &c, link, 1).await;
+
+    let summary = "PR tier 2 below minimum 3";
+    let record = "PR tier 2 below minimum 3. Set the tier 3 label.";
+    let tier = ("pull request", "missing", record);
+    let held = ("holds", "fails", HELD);
+    let clash = ("gate", "missing", "no build yet: it conflicts with #16");
+    for (seq, lines, minimum, on, detail) in [
+        (2, vec![tier], true, "change", record),
+        (3, vec![tier, held], true, "hold", HELD_DETAIL),
+        (4, vec![tier, clash], true, "change", "conflict #16"),
+        (5, vec![tier], false, "queue", summary),
+    ] {
+        let mut status = landing_status("not_ready", &lines);
+        status["body"]["summary"] = json!(summary);
+        if minimum {
+            status["body"]["minimum_tier"] = json!(3);
+        }
+        apply(&p, &c, status, seq).await;
+        let task = get(&c, "task.demo.17").await;
+        assert_eq!(task["open_waits"][0]["on"], on);
+        assert_eq!(task["open_waits"][0]["detail"], detail);
     }
 }
 
@@ -8908,6 +9027,34 @@ fn park_for(cause: &str) -> Value {
     let mut v = park();
     v["body"]["for"] = json!(cause);
     v
+}
+
+#[tokio::test]
+async fn a_park_with_for_that_names_a_seat_or_binds_is_refused() {
+    let worker = json!({"kind":"worker","role":"impl","repo":"demo","issue":12});
+    let mut binding =
+        example("evt.coordinator.decision.v2", "v3-assign-binds-a-worker")["body"]["binding"]
+            .take();
+    binding["worker"] = worker.clone();
+    for (field, value) in [
+        ("to", json!("controller")),
+        ("worker", worker),
+        ("binding", binding),
+        ("tier", json!(2)),
+        ("override", json!({"request":"ov-1"})),
+    ] {
+        let (_, c) = context();
+        let p = Projector::default();
+        let mut named = park_for("room");
+        named["body"][field] = value;
+        refuse(&p, &c, named.clone(), 1, field).await;
+        // The rest of the event is good: without `for` State takes it.
+        named["body"].as_object_mut().unwrap().remove("for");
+        apply(&p, &c, named, 1).await;
+    }
+    let (_, c) = context();
+    apply(&Projector::default(), &c, park_for("room"), 1).await;
+    assert_eq!(get(&c, "task.demo.12").await["state"]["for"], "room");
 }
 
 fn admission(cause: &str) -> Value {

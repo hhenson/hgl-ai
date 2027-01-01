@@ -1,0 +1,16 @@
+{
+  "repo": "demo",
+  "issue": 56,
+  "folded": {
+    "place": 140,
+    "id": "evt-owner-56"
+  },
+  "state": {
+    "name": "WAITING",
+    "since": "20261226T060000Z",
+    "place": 140,
+    "for": "owner",
+    "detail": "the export needs a second account",
+    "origin": "report"
+  }
+}

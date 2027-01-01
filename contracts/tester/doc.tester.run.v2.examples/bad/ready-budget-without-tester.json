@@ -1,0 +1,42 @@
+{
+  "v": 1,
+  "id": "20261228-051300-7812bb",
+  "repo": "demo",
+  "head": "f7d2e4f60a1b3c5d7e9f0a2b4c6d8e0f1a3b5c7d",
+  "host": "host-b",
+  "platform": "macos",
+  "arch": "aarch64",
+  "executor": "local",
+  "recipe_rev": 7,
+  "started_at": "20261228T051300Z",
+  "log_dir": "",
+  "status": "not-run",
+  "steps": [],
+  "build": "20261228-051000-7812ba",
+  "builder": "host-b",
+  "full": true,
+  "kind": "release",
+  "purpose": "ready",
+  "unit": "demo",
+  "notify_parts": {"kind": "worker", "role": "impl", "repo": "demo", "issue": 72},
+  "asked": {
+    "event": {
+      "kind": "evt.builder.built",
+      "id": "built-ready-budget",
+      "build": "20261228-051000-7812ba",
+      "purpose": "ready",
+      "unit": "demo",
+      "worktree_trigger": "full",
+      "notify_parts": {"kind": "worker", "role": "impl", "repo": "demo", "issue": 72},
+      "ask": "ask-ready-budget"
+    }
+  },
+  "ended_at": "20261228T051301Z",
+  "reason": "tests.toml:12 unit requests 34359738368 bytes, host step budget is 25769803776 bytes.",
+  "ready_rebuild": true,
+  "ready_budget": {
+    "step": "unit",
+    "required_bytes": 34359738368,
+    "pool_bytes": 25769803776
+  }
+}

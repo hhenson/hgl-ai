@@ -48,7 +48,8 @@ impl Bridge {
         let bound = self.bound.get_mut(name).unwrap();
         // A cleared topic still listed: its removal failed.
         let listed = lease && bound.seen.get("cleared_by").is_some();
-        if bound.chore != Chore::None
+        if bound.verifying()
+            || bound.chore != Chore::None
             || bound.running.is_some()
             || (!clears(&bound.seen, &host, lease)
                 && bindings::releasable(&bound.seen, &host).next().is_none()
@@ -76,6 +77,7 @@ impl Bridge {
             doc: bound.doc.clone(),
             rules: self.state.rules.clone(),
             adaptors: self.opts.adaptors.clone(),
+            limit: chrono::Duration::seconds(self.state.tuning.usage_limit_s.into()),
         };
         self.chores
             .spawn(async move { (chore.name.clone(), chore.run().await) });
@@ -129,18 +131,267 @@ impl std::fmt::Display for NotStarted {
     }
 }
 
+/// A deadline after spawn leaves the outcome unknown. Keep the caller's
+/// reservation through termination and wait, including on a pipe error.
+async fn bounded_request<C>(
+    clock: &dyn kit::Clock,
+    until: Time,
+    command: &str,
+    child: &mut C,
+    read: impl AsyncFnOnce(&mut C) -> Result<Value>,
+    stop: impl AsyncFnOnce(&mut C) -> Result<()>,
+) -> Result<Value> {
+    let result = tokio::select! {
+        biased;
+        result = read(child) => result,
+        () = clock.until(until) => Err(anyhow::anyhow!("{command} took too long")),
+    };
+    if result.is_err() {
+        stop(child).await?;
+    }
+    result
+}
+
+/// Roles gives remote Git its own process group and passes it the
+/// claim. Keep both groups in a private session, even across exec.
+fn session(program: PathBuf) -> Command {
+    let mut command = Command::new(program);
+    // SAFETY: setsid is async-signal-safe. No allocation after fork.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    command
+}
+
+fn clean_session(id: u32, budget: std::time::Duration) -> std::io::Result<()> {
+    use kit::session::{Process, Session};
+    let grace = std::time::Duration::ZERO;
+    // The leader called setsid before exec and the scan owns its child
+    // lock through verification. Darwin may already have lost its task.
+    #[cfg(target_os = "macos")]
+    if kit::session::bsd(id)?.pbi_status == libc::SZOMB {
+        return Session::cleanup_unreaped(id, grace, budget);
+    }
+    Session::pin(Process::open(id)?, budget)?.cleanup(grace)
+}
+
+async fn cleanup_until(
+    clock: &dyn kit::Clock,
+    until: Time,
+    cleanup: impl Future<Output = Result<()>>,
+) -> Result<()> {
+    tokio::select! {
+        biased;
+        ()=clock.until(until)=>anyhow::bail!("command cleanup expired, claim unresolved"),
+        result=cleanup=>result.context("command cleanup failed, claim unresolved"),
+    }
+}
+
+async fn retry_scans<F: Future<Output = std::io::Result<()>> + Send>(
+    clock: &dyn kit::Clock,
+    mut scan: impl FnMut() -> F + Send,
+) -> Result<()> {
+    let mut retry = false;
+    loop {
+        match scan().await {
+            Ok(()) => return Ok(()),
+            Err(error) => tracing::warn!("cannot verify command session: {error}"),
+        }
+        if retry {
+            clock
+                .until(clock.now() + Tuning::default().hub_retry())
+                .await;
+        }
+        retry = true;
+    }
+}
+
+struct Leader {
+    child: tokio::process::Child,
+    verified: bool,
+}
+
+type HeldLeader = Arc<tokio::sync::Mutex<Leader>>;
+
+// Keep the unreaped child and the verification result together even
+// when the async deadline expires during a blocking kit cleanup.
+async fn scan_session(leader: HeldLeader, budget: std::time::Duration) -> std::io::Result<()> {
+    let mut held = leader.lock_owned().await;
+    if held.verified {
+        return Ok(());
+    }
+    let Some(id) = held.child.id() else {
+        return Ok(());
+    };
+    tokio::task::spawn_blocking(move || {
+        clean_session(id, budget).inspect_err(|_| {
+            // Even a failed pin must stop the command. Keep its child
+            // handle until a later pass can verify all descendants.
+            let _ = held.child.start_kill();
+        })?;
+        held.verified = true;
+        Ok(())
+    })
+    .await
+    .map_err(std::io::Error::other)?
+}
+
+/// Keep the unreaped leader across cleanup deadlines. A follow-check
+/// must finish the push's cleanup before it can inspect its claim.
+pub(super) struct Sessions {
+    leaders: Mutex<BTreeMap<String, HeldLeader>>,
+    follows: Mutex<Option<tokio::sync::watch::Sender<()>>>,
+}
+
+impl Default for Sessions {
+    fn default() -> Self {
+        Self {
+            leaders: Mutex::default(),
+            follows: Mutex::new(Some(tokio::sync::watch::Sender::new(()))),
+        }
+    }
+}
+
+impl Sessions {
+    // Register before spawn. Shutdown seals registration under the same
+    // mutex, including for scans still being cancelled by the seat loop.
+    pub(super) fn register(&self) -> Result<tokio::sync::watch::Receiver<()>> {
+        self.follows
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|tx| tx.subscribe())
+            .context("bridge stopping")
+            .context(NotStarted)
+    }
+
+    pub(super) async fn finish(&self) {
+        let follows = self.follows.lock().unwrap().take();
+        if let Some(follows) = follows {
+            follows.send_replace(());
+            follows.closed().await;
+        }
+    }
+
+    async fn retry(
+        &self,
+        key: &str,
+        clock: &dyn kit::Clock,
+        limit: chrono::Duration,
+    ) -> Result<()> {
+        let pending = self.leaders.lock().unwrap().get(key).cloned();
+        let Some(leader) = pending else { return Ok(()) };
+        let budget = limit.min(tuning::beat());
+        cleanup_until(clock, clock.now() + budget, async {
+            let wait = budget.to_std()?;
+            retry_scans(clock, || scan_session(leader.clone(), wait)).await?;
+            leader.lock().await.child.wait().await?;
+            Ok(())
+        })
+        .await?;
+        let mut sessions = self.leaders.lock().unwrap();
+        if sessions
+            .get(key)
+            .is_some_and(|old| Arc::ptr_eq(old, &leader))
+        {
+            sessions.remove(key);
+        }
+        Ok(())
+    }
+
+    async fn terminate(
+        &self,
+        key: &str,
+        slot: &mut Option<tokio::process::Child>,
+        clock: &dyn kit::Clock,
+        limit: chrono::Duration,
+    ) -> Result<()> {
+        if slot.as_ref().and_then(|child| child.id()).is_none() {
+            return Ok(());
+        }
+        let held = Arc::new(tokio::sync::Mutex::new(Leader {
+            child: slot.take().unwrap(),
+            verified: false,
+        }));
+        self.leaders
+            .lock()
+            .unwrap()
+            .insert(key.to_owned(), held.clone());
+        self.retry(key, clock, limit).await?;
+        *slot = Arc::into_inner(held).map(|leader| leader.into_inner().child);
+        Ok(())
+    }
+}
+
+// The caller can retire its journal when a PR closes. Only the cleanup
+// task can release its share of the admission lock.
+pub(super) async fn keep_reserved(
+    reservation: (Arc<FileLock>, tokio::sync::watch::Receiver<()>),
+    first: tokio::sync::oneshot::Sender<Result<()>>,
+    stop: impl Future<Output = Result<()>>,
+    retry: impl Future<Output = ()>,
+) {
+    let result = stop.await;
+    let unresolved = result.is_err();
+    let _ = first.send(result);
+    if unresolved {
+        retry.await;
+    }
+    drop(reservation);
+}
+
+/// The most characters of an adaptor's `error` that a warning shows.
+const REASON: usize = 500;
+
+/// `failure` with the `error` that the adaptor gave on stdout, on one line and
+/// bounded. `failure` alone where it gave none, as after a usage error.
+fn refusal(failure: &str, stdout: &[u8]) -> String {
+    let value: Value = serde_json::from_slice(stdout).unwrap_or_default();
+    // Line separators are white space, and other controls become it.
+    let why = value["error"]
+        .as_str()
+        .unwrap_or_default()
+        .replace(char::is_control, " ");
+    let why = why.split_whitespace().collect::<Vec<_>>().join(" ");
+    let why: String = why.chars().take(REASON).collect();
+    if why.is_empty() {
+        failure.into()
+    } else {
+        format!("{failure}: {why}")
+    }
+}
+
 /// Run a single JSON request. The file remains alive until the child exits.
 pub(super) async fn request_json(
+    bus: &Bus,
+    limit: chrono::Duration,
     program: PathBuf,
     args: &[&str],
     request: &Value,
     failure: &str,
+    tree: Option<Arc<FileLock>>,
 ) -> Result<Value> {
     let file = tempfile::NamedTempFile::new().context(NotStarted)?;
     serde_json::to_writer(file.as_file(), request).context(NotStarted)?;
-    let mut command = Command::new(program);
+    let clock = bus.hub.clock();
+    let forgets = args == ["forget"];
+    let key = if forgets {
+        json!(["forget", request["binding"]])
+    } else {
+        json!(["follow", request["repo"], request["issue"]])
+    }
+    .to_string();
+    let documents = bus.bound.clone();
+    documents.sessions.retry(&key, &*clock, limit).await?;
+    let until = clock.now() + limit;
+    let mut command = session(program);
     nofile::keep(&mut command);
-    let out = command
+    command
         .args(args)
         .arg("--request")
         .arg(file.path())
@@ -148,18 +399,86 @@ pub(super) async fn request_json(
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .stdout(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .context(NotStarted)?
-        .wait_with_output()
-        .await?;
-    ensure!(out.status.success(), "{failure}");
-    Ok(serde_json::from_slice(&out.stdout)?)
+        .kill_on_drop(true);
+    let reserved = tree.is_some();
+    let reservation = tree
+        .map(|lock| documents.sessions.register().map(|active| (lock, active)))
+        .transpose()?;
+    let failure = failure.to_owned();
+    let run = async move {
+        let _file = file;
+        let failure = failure.as_str();
+        let mut child = Some(command.spawn().context(NotStarted)?);
+        bounded_request(
+            &*clock,
+            until,
+            failure,
+            &mut child,
+            async |child| {
+                use tokio::io::AsyncReadExt;
+                let mut bytes = Vec::new();
+                let mut stdout = child
+                    .as_mut()
+                    .unwrap()
+                    .stdout
+                    .take()
+                    .context("missing request stdout")?;
+                stdout.read_to_end(&mut bytes).await?;
+                if !child.as_mut().unwrap().wait().await?.success() {
+                    anyhow::bail!(if forgets {
+                        refusal(failure, &bytes)
+                    } else {
+                        failure.to_owned()
+                    });
+                }
+                Ok(serde_json::from_slice(&bytes)?)
+            },
+            async |child| {
+                let Some(reservation) = reservation else {
+                    return documents
+                        .sessions
+                        .terminate(&key, child, &*clock, limit)
+                        .await;
+                };
+                let clock = clock.clone();
+                let mut slot = child.take();
+                let (first, result) = tokio::sync::oneshot::channel();
+                tokio::spawn(async move {
+                    let sessions = &documents.sessions;
+                    let stop = sessions.terminate(&key, &mut slot, &*clock, limit);
+                    let retry = async {
+                        loop {
+                            clock.until(clock.now() + tuning::beat()).await;
+                            match sessions.retry(&key, &*clock, limit).await {
+                                Ok(()) => break,
+                                Err(error) => {
+                                    tracing::warn!(
+                                        "follow cleanup still pending for {key}: {error:#}"
+                                    )
+                                }
+                            }
+                        }
+                    };
+                    keep_reserved(reservation, first, stop, retry).await;
+                });
+                result.await?
+            },
+        )
+        .await
+    };
+    // Dropping the follow watch cancels its caller, never the owner of
+    // the running child or its cleanup registration.
+    if reserved {
+        tokio::spawn(run).await?
+    } else {
+        run.await
+    }
 }
 
 /// Have the adaptor of `runtime` forget the session that `request` names.
 pub(super) async fn forget(
     bus: &Bus,
+    limit: chrono::Duration,
     adaptors: &BTreeMap<String, PathBuf>,
     runtime: &str,
     request: &Value,
@@ -169,7 +488,7 @@ pub(super) async fn forget(
         .cloned()
         .unwrap_or_else(|| format!("seat-{runtime}").into());
     let failure = format!("seat-{runtime} forget failed");
-    let result = request_json(program, &["forget"], request, &failure).await?;
+    let result = request_json(bus, limit, program, &["forget"], request, &failure, None).await?;
     bus.check(
         "cmd.seat.forget.v1",
         &json!({"args":["--request","request.json","--json"],"exit":0,
@@ -178,6 +497,7 @@ pub(super) async fn forget(
 }
 
 struct Task {
+    limit: chrono::Duration,
     bus: Bus,
     host: String,
     name: String,
@@ -249,7 +569,7 @@ impl Task {
             .with_context(|| format!("the runtime of {account} is not known"))?;
         let request = json!({"account":account,
             "binding":{"seat":value["seat"],"number":binding["number"]}});
-        forget(&self.bus, &self.adaptors, runtime, &request).await
+        forget(&self.bus, self.limit, &self.adaptors, runtime, &request).await
     }
 
     async fn clear(&self) -> Result<()> {
@@ -318,4 +638,103 @@ pub(super) async fn state_clearing(
     })
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod deadline_tests {
+    use super::*;
+
+    crate::integration_items!("src_chores_tests.rs");
+
+    #[test]
+    fn a_failed_forget_says_why_on_one_bounded_line() {
+        let failure = "seat-claude forget failed";
+        let why = "forgetting: keeping the transcripts: Permission denied";
+        let said = |value: Value| refusal(failure, value.to_string().as_bytes());
+        assert_eq!(
+            said(json!({"error":why,"code":"no-login"})),
+            format!("{failure}: {why}")
+        );
+        assert_eq!(
+            said(json!({"error":"one\ntwo\u{1b}[31m\u{2028}three\u{2029}"})),
+            format!("{failure}: one two [31m three")
+        );
+        assert_eq!(
+            said(json!({"error":"é".repeat(REASON + 1)})),
+            format!("{failure}: {}", "é".repeat(REASON))
+        );
+        for none in [
+            json!({}),
+            json!({"error":7}),
+            json!({"error":" "}),
+            json!({"error":"\0"}),
+            json!({"error":"\u{2028}\u{1b}\n"}),
+            json!([]),
+        ] {
+            assert_eq!(said(none), failure);
+        }
+        for bytes in [&b""[..], b"no json", b"\xff"] {
+            assert_eq!(refusal(failure, bytes), failure);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_full_listing_is_retried_before_releasing_the_claim() {
+        let mut tries = 0;
+        retry_scans(&kit::ScriptedClock::at_epoch(), || {
+            tries += 1;
+            std::future::ready(if tries == 1 {
+                Err(std::io::Error::other("incomplete listing"))
+            } else {
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(tries, 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cleanup_that_cannot_confirm_exit_leaves_the_claim_unresolved() {
+        use kit::Clock;
+        let clock = kit::ScriptedClock::at_epoch();
+        let until = clock.now() + tuning::beat();
+        let cleanup = cleanup_until(&clock, until, std::future::pending());
+        tokio::pin!(cleanup);
+        assert!(futures::poll!(&mut cleanup).is_pending());
+        clock.set(until);
+        let err = cleanup.await.unwrap_err();
+        assert!(err.to_string().contains("unresolved"));
+        assert!(!err.is::<NotStarted>());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stuck_request_is_reaped_before_its_reservation_returns() {
+        use kit::Clock;
+        for command in ["forget", "follow", "follow-check"] {
+            let clock = kit::clock::ScriptedClock::at_epoch();
+            let until = clock.now() + tuning::beat();
+            let mut reaped = false;
+            {
+                let wait = bounded_request(
+                    &clock,
+                    until,
+                    command,
+                    &mut reaped,
+                    async |_| std::future::pending().await,
+                    async |done| {
+                        *done = true;
+                        Ok(())
+                    },
+                );
+                tokio::pin!(wait);
+                assert!(futures::poll!(&mut wait).is_pending());
+                clock.set(until);
+                let error = wait.await.unwrap_err();
+                assert!(!error.is::<NotStarted>());
+                assert!(error.to_string().contains(command));
+            }
+            assert!(reaped);
+        }
+    }
 }

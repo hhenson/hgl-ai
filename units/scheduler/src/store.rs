@@ -14,8 +14,8 @@ use std::sync::Arc;
 
 use chrono::Duration;
 use hgl_ai_kit::{
-    Clock, Hub, HubError, Lease, LeaseError, LockRecord, Revision, SendReceipt, fenced_write,
-    lock_acquire,
+    Clock, Hub, HubError, Lease, LeaseError, LockRecord, Revision, SendReceipt, fenced_write, hub,
+    lock_acquire, lock_get, lock_take_over,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -88,12 +88,77 @@ impl std::fmt::Debug for TimerStore {
     }
 }
 
+/// A takeover can commit without returning the kit's new token. Keep a
+/// unique holder for this recovery so a retry can identify its own write.
+pub(crate) struct StoppedLease {
+    record: LockRecord,
+    attempt: Option<String>,
+}
+
+impl StoppedLease {
+    pub(crate) fn new(record: &LockRecord) -> Self {
+        Self {
+            record: record.clone(),
+            attempt: None,
+        }
+    }
+}
+
 impl TimerStore {
     /// Try once to acquire `doc.scheduler.lease`. Fails with `StoreError::Lease(LeaseError::Held)`
     /// when another scheduler currently holds it.
     pub async fn try_acquire(hub: Arc<dyn Hub>, holder: &str) -> Result<Self> {
-        let ttl = Duration::seconds(LEASE_TTL);
-        let lease = lock_acquire(hub.clone(), LEASE_DOC, holder, ttl).await?;
+        Self::acquire(hub, holder, Duration::seconds(LEASE_TTL), &mut None).await
+    }
+
+    /// Only a record saved by this generator can authorize a takeover.
+    pub(crate) async fn acquire(
+        hub: Arc<dyn Hub>,
+        holder: &str,
+        ttl: Duration,
+        stopped: &mut Option<StoppedLease>,
+    ) -> Result<Self> {
+        let lease = match stopped.as_mut() {
+            Some(stopped) => {
+                if let Some(attempt) = &stopped.attempt
+                    && let Some(record) = lock_get(hub.as_ref(), LEASE_DOC).await?
+                    && record.holder == *attempt
+                {
+                    stopped.record = record;
+                }
+                let attempt = stopped
+                    .attempt
+                    .get_or_insert_with(|| format!("{holder}:{}", hub::new_id()));
+                lock_take_over(hub.clone(), LEASE_DOC, attempt, ttl, &stopped.record).await?
+            }
+            None => lock_acquire(hub.clone(), LEASE_DOC, holder, ttl).await?,
+        };
+        // Keep the acquisition recoverable if setup fails and release errors.
+        *stopped = Some(StoppedLease::new(lease.record()));
+        match Self::load_state(hub.as_ref(), &lease).await {
+            Ok((timers_identity, vault)) => {
+                *stopped = None;
+                Ok(Self {
+                    hub,
+                    lease,
+                    timers_identity,
+                    vault,
+                    stopped: false,
+                })
+            }
+            Err(error) => {
+                match lease.release().await {
+                    Ok(_) => *stopped = None,
+                    Err(release_error) => {
+                        tracing::warn!(error = %release_error, "could not release scheduler lease after initialization failed");
+                    }
+                }
+                Err(error)
+            }
+        }
+    }
+
+    async fn load_state(hub: &dyn Hub, lease: &Lease) -> Result<(Created, FencedVault)> {
         let stream = hub.stream_state(LEASE_DOC).await?;
         let timers_identity = time_to_nanos(stream.created);
         let has_vault_field = lease
@@ -108,18 +173,12 @@ impl TimerStore {
         };
         // If `doc.scheduler.lease` had no vault yet, adopt any existing per-schedule docs.
         if !has_vault_field && vault.states.is_empty() {
-            for st in schedule_list(hub.as_ref()).await? {
+            for st in schedule_list(hub).await? {
                 vault.next_gen = vault.next_gen.max(st.generation);
                 vault.states.insert(st.name.clone(), st);
             }
         }
-        Ok(Self {
-            hub,
-            lease,
-            timers_identity,
-            vault,
-            stopped: false,
-        })
+        Ok((timers_identity, vault))
     }
 
     /// Acquire `doc.scheduler.lease`, retrying up to `wait` while another holder owns it.
@@ -732,6 +791,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn initialization_failure_releases_lease_for_standby() {
+        let (memory, _) = MemoryHub::scripted();
+        let hub: Arc<dyn Hub> = Arc::new(memory.connect("scheduler"));
+        memory.cut("stream:KV_doc_scheduler", 0);
+
+        let error = TimerStore::try_acquire(hub.clone(), "first")
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            StoreError::Hub(HubError::Unreachable { reason, .. })
+                if reason == "cut at stream:KV_doc_scheduler"
+        ));
+
+        let standby = TimerStore::try_acquire(hub, "standby").await.unwrap();
+        assert!(standby.release().await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn initialization_failure_with_failed_release_keeps_lease_recoverable() {
+        let (memory, _) = MemoryHub::scripted();
+        let hub: Arc<dyn Hub> = Arc::new(memory.connect("scheduler"));
+        memory.cut("stream:KV_doc_scheduler", 0);
+        memory.cut(LEASE_DOC, 1);
+        let mut stopped = None;
+
+        let ttl = Duration::seconds(LEASE_TTL);
+        let error = TimerStore::acquire(hub.clone(), "first", ttl, &mut stopped)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            StoreError::Hub(HubError::Unreachable { reason, .. })
+                if reason == "cut at stream:KV_doc_scheduler"
+        ));
+
+        let recovered = TimerStore::acquire(hub, "first", ttl, &mut stopped)
+            .await
+            .unwrap();
+        assert!(stopped.is_none());
+        assert!(recovered.release().await.unwrap());
+    }
+
+    #[tokio::test]
     async fn unanswered_write_preserves_committed_state_and_stops_the_holder() {
         let (memory, _) = MemoryHub::scripted();
         let hub: Arc<dyn Hub> = Arc::new(memory.connect("scheduler"));
@@ -746,7 +849,18 @@ mod tests {
         let later = sample_state("later", 2);
         assert!(store.put_state(&later).await.unwrap_err().is_lease_lost());
         assert!(store.is_stopped());
-        assert_eq!(schedule_list(hub.as_ref()).await.unwrap(), vec![state]);
+        assert_eq!(
+            schedule_list(hub.as_ref()).await.unwrap(),
+            vec![state.clone()]
+        );
+
+        let mut stopped = Some(StoppedLease::new(store.lease_record()));
+        let recovered = TimerStore::acquire(hub, "old", Duration::seconds(LEASE_TTL), &mut stopped)
+            .await
+            .unwrap();
+        assert!(stopped.is_none());
+        assert!(recovered.generation() > store.generation());
+        assert_eq!(recovered.states(), vec![state]);
     }
 
     #[tokio::test]
