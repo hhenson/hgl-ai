@@ -100,8 +100,10 @@ One that is overdue ends so even if a place is free by then or comes free in tha
 Such an end is an answer.
 The record has `note_owed`, the author gets `note.build.v2`, and `again` by the coordinator is refused with the reason.
 The author or the operator can ask anew.
+No note is owed where a newer ask or another build of the same ask answers the author.
 With the setting on, the operator's `override end` of an author's build is an answer too, with the operator's reason.
 `override end --authors HOST` ends each queued build of an author on that host, and `--authors REPO#N` that of one task.
+One that has no host yet is ended by the second form only.
 One that starts between the listing and its `end` is ended as well.
 A builder that does not answer is not asked again for the rest of its builds, and the command goes on with those of other hosts.
 Any builder ends those of a retired one, so each of these is asked for.

@@ -1409,7 +1409,8 @@ async fn end_authors(h: &dyn Hub, of: &str, rest: &[String]) -> Result<Done> {
         .filter(|r| r["status"] == "queued" && by_author(r))
         .filter(|r| match task {
             Some((repo, issue)) => r["repo"] == repo && crate::lane::task_issue(r) == Some(issue),
-            None => r["host"] == of,
+            // The host of one that has no place yet only accepted it.
+            None => r["host"] == of && !is_unplaced(r),
         })
         .filter_map(|r| r["id"].as_str().map(str::to_owned))
         .collect();

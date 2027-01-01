@@ -363,6 +363,134 @@ async fn an_accepted_build_and_its_retry_are_each_made_once() {
     assert_eq!(a.h.doc_keys(PREFIX).await.unwrap().len(), 2);
 }
 
+/// [`open`] of a seat that a note can go to.
+fn of_a_seat(id: &str, head: &str) -> Message {
+    let ask = open(id, head);
+    let mut m = ask.to_json();
+    m["env"].as_object_mut().unwrap().remove("seat");
+    let issue = m["env"]["about"]["issue"].clone();
+    m["env"]["seat_parts"] = json!({"kind":"worker","role":"impl","repo":"demo","issue":issue});
+    Message::decode(m.to_string().as_bytes(), ask.place).unwrap()
+}
+
+/// The coordinator asks again for [`FIRST`], which `ask` made.
+fn by_coordinator(ask: &Message) -> Message {
+    let mut again = ask.clone();
+    again.env.kind = "req.builder.again".into();
+    again.env.id = "again".into();
+    again.env.sender = "coordinator".into();
+    again.body = json!({"id":FIRST});
+    again
+}
+
+/// host-a, which accepts the builds of authors. `wait`: `waits.author_wait`.
+async fn with_deadline(memory: &MemoryHub, wait: std::time::Duration) -> Site {
+    let a = Site::new(memory, LINUX).await;
+    a.worker.lane.cfg.waits.set(Waits {
+        ready_placement: true,
+        author_wait: wait,
+        ..Waits::default()
+    });
+    a.worker.admit();
+    slots(memory, &[&a.worker], &[(LINUX, 1), (MAC, 1)]).await;
+    offer(memory, LINUX, json!(["demo"]), 0).await;
+    a
+}
+
+/// How many notes went to the author of the build `id`.
+fn notes(memory: &MemoryHub, id: &str) -> usize {
+    let stored = memory.stored().into_iter().map(|m| m.decode().unwrap());
+    stored
+        .filter(|m| m.env.kind == "note.build" && m.body["id"] == id)
+        .count()
+}
+
+async fn end(site: &Site, id: &str) -> Value {
+    let body = json!({"way":"end","item":{"id":id},"reason":"hand in"});
+    let ov = serde_json::from_value(body.clone()).unwrap();
+    let ended = site.worker.way(site.h.clone(), &message(&body), &ov).await;
+    ended.unwrap().after.unwrap()
+}
+
+/// The coordinator's own retry owes no answer that another build of the ask gives.
+#[tokio::test(start_paused = true)]
+async fn an_overdue_retry_leaves_the_answer_to_another_build() {
+    let wait = std::time::Duration::from_secs(1200);
+    for (by_operator, other, owes) in [
+        (false, "pass", false),
+        (false, "not-run", true),
+        (true, "pass", false),
+        (true, "queued", false),
+        (true, "not-run", true),
+    ] {
+        let (memory, clock) = setup();
+        let a = with_deadline(&memory, wait).await;
+        let h = a.h.as_ref();
+        let ask = of_a_seat(FIRST, &"a".repeat(40));
+        assert_eq!(accept(&a, &ask).await.unwrap(), FIRST);
+        let mut row = get(h, FIRST).await.unwrap().value;
+        row["status"] = "not-run".into();
+        row["published"] = true.into();
+        owner::replace(h, &key(FIRST), row.clone()).await.unwrap();
+        let id = accept(&a, &by_coordinator(&ask)).await.unwrap();
+        assert_eq!(get(h, &id).await.unwrap().value["automatic_retry"], true);
+        row["id"] = THIRD.into();
+        row["status"] = "queued".into();
+        row.as_object_mut().unwrap().remove("placing");
+        h.doc_create(&key(THIRD), row.clone()).await.unwrap();
+        clock.advance(chrono::Duration::seconds(1200));
+        assert!(!look(&a, &id).await.unwrap());
+        assert!(is_unplaced(&get(h, &id).await.unwrap().value));
+
+        row["status"] = other.into();
+        owner::replace(h, &key(THIRD), row).await.unwrap();
+        if by_operator {
+            end(&a, &id).await;
+        } else {
+            assert!(look(&a, &id).await.unwrap());
+        }
+        let ended = get(h, &id).await.unwrap().value;
+        assert_eq!(ended["status"], "not-run", "{ended}");
+        assert_eq!(ended["note_owed"] == true, owes, "{other}: {ended}");
+        assert_eq!(notes(&memory, &id), usize::from(owes), "{other}");
+    }
+}
+
+/// The newer ask comes after the look for one, and before the end is written.
+#[tokio::test(start_paused = true)]
+async fn an_end_owes_no_note_once_a_newer_ask_is_there() {
+    for by_operator in [true, false] {
+        let (memory, clock) = setup();
+        let a = with_deadline(&memory, std::time::Duration::from_secs(1200)).await;
+        let h = a.h.as_ref();
+        let old = of_a_seat(FIRST, &"a".repeat(40));
+        assert_eq!(accept(&a, &old).await.unwrap(), FIRST);
+        if !by_operator {
+            clock.advance(chrono::Duration::seconds(1200));
+            offer(&memory, LINUX, json!(["demo"]), 0).await;
+        }
+        let looked = memory.gate(&format!("get:{}", landing::landing(h, "demo", 12)));
+        let newer = async {
+            looked.reached().await;
+            accept(&a, &of_a_seat(NEW, &"b".repeat(40))).await.unwrap();
+            looked.open();
+        };
+        let ends = async {
+            if by_operator {
+                end(&a, FIRST).await;
+            } else {
+                while !look(&a, FIRST).await.unwrap() {}
+            }
+        };
+        tokio::join!(ends, newer);
+        let row = get(h, FIRST).await.unwrap().value;
+        assert_eq!(row["superseded_by"], NEW, "{row}");
+        assert_eq!(row["reason"], superseded::reason(NEW), "{row}");
+        assert!(row["note_owed"].is_null(), "{row}");
+        assert_eq!(notes(&memory, FIRST), 0);
+    }
+}
+
 /// hgl-ai#8303: a build without a host ends with an answer as one in a queue does, and the
 /// coordinator gets no other one for it.
 #[tokio::test(start_paused = true)]
@@ -370,26 +498,11 @@ async fn an_accepted_build_without_a_host_ends_with_an_answer() {
     let wait = std::time::Duration::from_secs(1200);
     for (by_operator, set) in [(false, true), (true, true), (true, false)] {
         let (memory, clock) = setup();
-        let a = Site::new(&memory, LINUX).await;
-        a.worker.lane.cfg.waits.set(Waits {
-            ready_placement: true,
-            author_wait: if set { wait } else { Default::default() },
-            ..Waits::default()
-        });
-        a.worker.admit();
-        slots(&memory, &[&a.worker], &[(LINUX, 1), (MAC, 1)]).await;
-        offer(&memory, LINUX, json!(["demo"]), 0).await;
-        let mut ask = open(FIRST, &"a".repeat(40)).to_json();
-        ask["env"].as_object_mut().unwrap().remove("seat");
-        ask["env"]["seat_parts"] = json!({"kind":"worker","role":"impl","repo":"demo","issue":ask["env"]["about"]["issue"]});
-        let place = hgl_ai_kit::Place::new("REQ", 1);
-        let ask = Message::decode(ask.to_string().as_bytes(), place).unwrap();
+        let a = with_deadline(&memory, if set { wait } else { Default::default() }).await;
+        let ask = of_a_seat(FIRST, &"a".repeat(40));
         assert_eq!(accept(&a, &ask).await.unwrap(), FIRST);
         let reason = if by_operator {
-            let body = json!({"way":"end","item":{"id":FIRST},"reason":"hand in"});
-            let ov = serde_json::from_value(body.clone()).unwrap();
-            let ended = a.worker.way(a.h.clone(), &message(&body), &ov).await;
-            ended.unwrap();
+            end(&a, FIRST).await;
             match set {
                 true => "ended by the operator: hand in".to_owned(),
                 false => "ended before a builder took it".to_owned(),
@@ -404,16 +517,10 @@ async fn an_accepted_build_without_a_host_ends_with_an_answer() {
         assert_eq!(row["reason"], reason, "{row}");
         assert_eq!(row["not_run_cause"], "ended", "{row}");
         assert_eq!(row["note_owed"] == true, set, "{row}");
-        let stored = memory.stored().into_iter().map(|m| m.decode().unwrap());
-        let notes = stored.filter(|m| m.env.kind == "note.build" && m.body["id"] == FIRST);
-        assert_eq!(notes.count(), usize::from(set));
+        assert_eq!(notes(&memory, FIRST), usize::from(set));
 
         offer(&memory, LINUX, json!(["demo"]), 0).await;
-        let mut again = ask.clone();
-        again.env.kind = "req.builder.again".into();
-        again.env.id = "again".into();
-        again.env.sender = "coordinator".into();
-        again.body = json!({"id":FIRST});
+        let again = by_coordinator(&ask);
         let made = a.worker.request(a.h.clone(), &again).await;
         assert_eq!(made.is_err(), set, "{made:?}");
         if let Err(refused) = made {

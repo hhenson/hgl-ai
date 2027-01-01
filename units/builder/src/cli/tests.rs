@@ -2045,6 +2045,32 @@ async fn the_waiting_builds_of_authors_are_ended_one_by_one() {
         assert!(ended.iter().all(|r| r["state"] == "ended"), "{ended:?}");
     }
 
+    // No host has this one yet. host-a only accepted it, and any builder can end it.
+    const UNPLACED: &str = "20261218-163500-00000f";
+    let mut unplaced = row(UNPLACED, 17, "host-a", "queued", "implementor");
+    unplaced["placing"] = json!({});
+    let name = format!("{PREFIX}{UNPLACED}");
+    builder.doc_create(&name, unplaced).await.unwrap();
+    for id in &IDS[..2] {
+        let name = format!("{PREFIX}{id}");
+        let at = builder.doc_get(&name).await.unwrap().unwrap().revision;
+        builder.doc_delete(&name, at).await.unwrap();
+    }
+    let none = run(&["end", "--authors", "host-a", "--reason", "full"]);
+    assert!(none.await.unwrap().text.contains("no queued build"));
+    let serve = async {
+        let ask = requests.next().await.unwrap().unwrap();
+        let m = ask.message.as_ref().unwrap();
+        assert_eq!(m.env.host, None);
+        assert_eq!(m.body["item"]["id"], UNPLACED);
+        let reply = Reply::done().body(&m.env.id);
+        builder.answer(m, reply).await.unwrap();
+        ask.ack().await.unwrap();
+    };
+    let args = ["end", "--authors", "demo#17", "--reason", "full"];
+    let (done, ()) = tokio::join!(run(&args), serve);
+    assert_eq!(done.unwrap().value[0]["state"], "ended");
+
     // A builder that does not answer is asked once, and that of another host all the same. A
     // text that reads as an option is a text.
     const MORE: [&str; 3] = [

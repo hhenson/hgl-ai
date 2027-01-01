@@ -204,16 +204,6 @@ impl Worker {
             self.try_publish_ended(hub, &id).await?;
             return Ok(true);
         }
-        if let Some(waited) = self.waited_out(hub, &d.value) {
-            if !self.acts_for(hub, &d.value).await? {
-                return Ok(false);
-            }
-            let reason = authors::no_place("any host", waited);
-            authors::answer(hub, &mut d.value, &reason);
-            hub.doc_update(name, d.value, d.revision).await?;
-            self.try_publish_ended(hub, &id).await?;
-            return Ok(true);
-        }
         match self.retried(hub, &d.value).await? {
             Other::None => {}
             Other::Pending => return Ok(false),
@@ -232,6 +222,19 @@ impl Worker {
                 hub.doc_update(name, d.value, d.revision).await?;
                 return Ok(true);
             }
+        }
+        if let Some(waited) = self.waited_out(hub, &d.value) {
+            // A newer ask can have come since. The next look ends this build for it.
+            if !self.acts_for(hub, &d.value).await?
+                || self.superseded(hub, &d.value).await?.is_some()
+            {
+                return Ok(false);
+            }
+            let reason = authors::no_place("any host", waited);
+            authors::answer(hub, &mut d.value, &reason);
+            hub.doc_update(name, d.value, d.revision).await?;
+            self.try_publish_ended(hub, &id).await?;
+            return Ok(true);
         }
         let asked = d.value["asked"].clone();
         let (request, wanted) = (&asked["request"], wanted(&d.value));
@@ -314,13 +317,17 @@ impl Worker {
             }
             if pending(&d.value) {
                 let over = self.over(h, &d.value).await?;
-                // Else nobody waits for the answer.
-                let why = why.filter(|_| over.is_none());
+                // Else nobody waits for the answer, or another build gives it.
+                let answers = over.is_none() && self.retried(h, &d.value).await? == Other::None;
+                self.note_newer(h, &mut d.value).await?;
+                if over.is_none() && d.value["superseded_by"].is_string() {
+                    // The newer ask came after the look for one, and is the reason.
+                    continue;
+                }
                 let (reason, cause) = over
                     .unwrap_or_else(|| ("ended before a builder took it".into(), Some("ended")));
-                self.note_newer(h, &mut d.value).await?;
                 not_run(h, &mut d.value, &reason, cause);
-                if let Some(why) = why {
+                if let Some(why) = why.filter(|_| answers) {
                     self.end_for(h, &mut d.value, why);
                 }
                 match h.doc_update(&d.name, d.value, d.revision).await {
@@ -347,13 +354,16 @@ impl Worker {
     /// retry `r`. One that ended without a result has not. A retry that a seat or an operator
     /// asks for is made all the same.
     async fn retried(&self, h: &dyn Hub, r: &Value) -> Result<Other> {
-        let Some(old) = r["again_of"]
-            .as_str()
-            .filter(|_| wanted(r) == For::Recovery)
-        else {
+        if wanted(r) != For::Recovery {
             return Ok(Other::None);
+        }
+        let old = match r["again_of"].as_str() {
+            Some(old) => get(h, old).await?.value,
+            // Only a Ready's retry names what it repeats. That of an author's build has the
+            // same ask, and what it repeats ended without a result and so counts for nothing.
+            None if superseded::by_author(r) => r.clone(),
+            None => return Ok(Other::None),
         };
-        let old = get(h, old).await?.value;
         self.built_since(h, &old, Some(r)).await
     }
 }
