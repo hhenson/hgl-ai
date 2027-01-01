@@ -31,6 +31,30 @@
     "main_head": {
       "$ref": "../builder/summary.v1.schema.json#/properties/head"
     },
+    "main_place": {
+      "description": "Where head and main_head stand on main's first-parent line, as the builder found it at admission. It is written with the admission and never added or changed later. Without it the order is unknown. See The place of a tested commit on main.",
+      "type": "object",
+      "properties": {
+        "line": {
+          "description": "The line on which the places count, from doc.builder.main-line.v1. Places of different lines are not comparable.",
+          "$ref": "../common/envelope.v1.schema.json#/properties/id"
+        },
+        "head": {
+          "description": "The place of head. Left out where head is an ancestor of main_head but not on its first-parent line. Reader check: at most main_head, and equal to it only for the same commit.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "main_head": {
+          "description": "The place of main_head: the number of commits on its first-parent line from the root up to and with itself.",
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "required": [
+        "line",
+        "main_head"
+      ]
+    },
     "ask": {
       "$ref": "../common/envelope.v1.schema.json#/properties/id"
     },

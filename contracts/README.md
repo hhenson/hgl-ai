@@ -1008,6 +1008,65 @@ request for its existing kinds. Existing writers retain their versions for
 their existing purposes. Landing and release readers exclude main runs from
 proof. Scheduling, reporting and monitoring belong to hgl-ai#7595.
 
+### The place of a tested commit on main
+
+`main_place` in the build record and its outcome events orders the tested commits of a
+repository for good, without landing events and without a clock (hgl-ai#8050). A place is
+the number of commits on main's first-parent line from the root up to and with the commit.
+Count on the full history, without grafts or replace refs.
+
+Places compare only on one line. A push straight to main can take it to a commit whose
+first parent is not the old tip, and a forced push can drop commits. Both can move it to
+another line, where a newer commit may have a lower place. So the builders of all hosts
+share `doc.builder.main-line.v1`, one per repository, and its `line` goes into each record.
+At admission, before the build ID is claimed, the builder reads it and compares the observed
+tip with the stored one:
+
+| The observed tip | The document |
+| --- | --- |
+| No document yet | Create it with a new `line` ID, the observed tip and its place |
+| Is the stored tip, or on its first-parent line | Stays. The place counts on the stored `line` |
+| Has the stored tip on its own first-parent line | Same `line`, with the observed tip and its place |
+| Neither | A new `line` ID, the observed tip and its place |
+
+- If the clone lacks the stored tip, fetch and observe main again before the last row
+  applies. The tip observed then is `main_head`.
+- Each write is by revision. If it fails or its answer is lost, read again and decide again,
+  with another new ID where a line starts.
+- The place is part of the admission. An exact replay returns it as stored, and nothing adds
+  or changes it later. Each outcome event copies it from the record.
+- If the history or the document cannot be read or written, the build goes on without
+  `main_place`. That never refuses or holds a build.
+
+`main_place.main_head` is always there. `main_place.head` is left out where the head came in
+by another parent of a merge: such a head is on main but has no place on the line.
+
+**Order.** A reader takes `main_place` from `doc.builder.build.v5` or its outcome event. For
+a test result it takes that of the build that the result names. Any record of the same
+repository and line may give a commit's place.
+
+| Two different commits of a repository | Order |
+| --- | --- |
+| Both have a place on one line | The higher place is newer |
+| One has none, and the other's place is that of the first's `main_head` or higher, on one line | The one without a place is older |
+| Any other | Unknown |
+
+A `head` above its `main_head`, or one place for two commits of a line, is a fault: the order
+of those records is unknown. Show unknown as such, and never settle it by the time of a
+request, the order of arrival or a build ID. A test of an older commit that ends after that
+of a newer one changes nothing: the newer stays the newest tested.
+
+**Lag.** The highest known `main_head` place on the line less the place of the tested commit
+is the number of commits that main gained after it, up to that tip. Pushes without a landing
+are among them, so it is no number of landings. It leaves out what came after that tip: call
+it "at least", unless main is known to stand there still. For a head without a place, count
+from its own `main_head`, which gives a lower bound. Without `main_place`, or between
+different lines, the lag is unknown.
+
+**Rollout.** The field is optional, so the versions stay, and a record without it is valid
+with its order unknown. The readers of hgl-ai#7984 and hgl-ai#7985 take it before the
+builder's main writes are switched on.
+
 ## Rights follow the names
 
 A unit publishes `evt.<unit>.>`, writes `doc.<unit>.>`, and nothing else.
