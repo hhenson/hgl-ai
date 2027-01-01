@@ -168,11 +168,14 @@ A Ready that is newer than the note ends that. A later park keeps its own reason
 
 A worker's `evt.roles.blocked` that names issues in `waits_for` makes the task wait for
 `change`, with each as `repo#number` in `state.detail`, also under the label `blocked`
-(hgl-ai#8003). An entry of an unknown kind beside them adds `other`. The wait stays
-`owner` where the event has an `ask` or the list names a `thread` or an `operator`, since
-the owner then has something to do. It does so too for a list that names no issue or fails
-a reader check, and for a seat that is no worker. An `escalate` of the event makes it a wait
-for the owner.
+(hgl-ai#8003). The wait is for the `owner` where the event has an `ask` or the list names
+a `thread` or an `operator`, since the owner then has something to do, and where the list
+names no issue. An entry of an unknown kind is shown as `other`. With one, the detail of
+an owner's wait lists every entry too, a thread by its ID and an operator's action as
+`operator`. Where the names do not fit in the 200 bytes, the detail has as many whole
+ones as do, the shortest first, and then `and N more`. A list that fails a reader check,
+or from a seat that is no worker, does not count. An `escalate` of the event makes it a
+wait for the owner.
 
 `evt.roles.blocked` with `commit_refused` makes the task wait for `change`, with
 the rule, file and line in `state.detail` (hgl-ai#4243). Of several it gives the

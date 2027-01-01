@@ -9495,6 +9495,8 @@ async fn a_worker_that_waits_for_an_issue_does_not_wait_for_the_owner() {
     let later = json!({"later-kind":{"any":1}});
     let mut asked = blocked_on(json!([issue]));
     asked["env"]["about"]["ask"] = json!("q-0123abcd");
+    let mut asked_later = blocked_on(json!([issue, later]));
+    asked_later["env"]["about"]["ask"] = json!("q-0123abcd");
     let mut control = blocked_on(json!([issue]));
     let env = control["env"].as_object_mut().unwrap();
     env.remove("seat_parts");
@@ -9521,8 +9523,19 @@ async fn a_worker_that_waits_for_an_issue_does_not_wait_for_the_owner() {
         (asked, "owner", "blocked"),
         (blocked_on(json!([issue, thread])), "owner", "blocked"),
         (blocked_on(json!([operator, issue])), "owner", "blocked"),
-        // Nothing that State can name.
-        (blocked_on(json!([later])), "owner", "blocked"),
+        // A kind that State does not know is shown, whoever is waited for.
+        (blocked_on(json!([later])), "owner", "other"),
+        (
+            blocked_on(json!([thread, later])),
+            "owner",
+            "q-0a1b2c3d, other",
+        ),
+        (
+            blocked_on(json!([issue, operator, later])),
+            "owner",
+            "demo#41, operator, other",
+        ),
+        (asked_later, "owner", "q-0123abcd, demo#41, other"),
         // The list does not count.
         (control, "owner", "blocked"),
         (topic, "owner", "blocked"),
@@ -9545,8 +9558,42 @@ async fn a_worker_that_waits_for_an_issue_does_not_wait_for_the_owner() {
 }
 
 #[tokio::test]
+async fn a_wait_for_many_issues_names_whole_ones_and_counts_the_rest() {
+    let issue = |repo: &str, n: u64| json!({"issue":{"repo":repo,"issue":n}});
+    let (a, b) = ("a".repeat(100), "b".repeat(100));
+    let (c, d) = ("c".repeat(96), "d".repeat(97));
+    let later = json!({"later-kind":{"any":1}});
+    for (list, detail) in [
+        (
+            json!([issue(&a, 41), issue(&b, 7)]),
+            format!("{b}#7, and 1 more"),
+        ),
+        // A short name keeps its place beside long ones.
+        (
+            json!([issue(&a, 41), issue(&b, 42), issue("demo", 43), later]),
+            format!("{a}#41, demo#43, other, and 1 more"),
+        ),
+        (
+            json!(vec![issue(&a, 1234567); 8]),
+            format!("{a}#1234567, and 7 more"),
+        ),
+        // Just 200 bytes.
+        (
+            json!([issue(&c, 41), issue(&d, 7)]),
+            format!("{c}#41, {d}#7"),
+        ),
+    ] {
+        let state = last_state(&[blocked_on(list)]).await;
+        assert_eq!(state["for"], "change", "{state}");
+        assert_eq!(state["detail"], detail, "{state}");
+        assert!(detail.len() <= 200);
+    }
+}
+
+#[tokio::test]
 async fn a_wait_for_an_issue_outlasts_its_turn_and_the_label() {
     let blocked = || blocked_on(json!([{"issue":{"repo":"demo","issue":41}}]));
+    let unknown = || blocked_on(json!([{"later-kind":{"any":1}}]));
     let [taken, start, mut end] = worker_turn("assign", "coordinator");
     end["body"]["outcome"] = json!("blocked");
     // Of another worker, so the turn has no report of its own.
@@ -9567,6 +9614,8 @@ async fn a_wait_for_an_issue_outlasts_its_turn_and_the_label() {
         (turn(unmatched, end), "change", "demo#41"),
         (turn(blocked(), asks), "owner", ""),
         (vec![blocked(), label()], "change", "demo#41"),
+        (vec![unknown(), label()], "owner", "other"),
+        (vec![unknown(), label(), unblock.clone()], "owner", "other"),
         (
             vec![blocked(), label(), unblock.clone()],
             "change",
@@ -9580,7 +9629,7 @@ async fn a_wait_for_an_issue_outlasts_its_turn_and_the_label() {
     ] {
         let state = last_state(&events).await;
         assert_waits(&json!({"state":state}), on, detail);
-        assert!(on == "owner" || state["detail"] == detail, "{state}");
+        assert!(detail.is_empty() || state["detail"] == detail, "{state}");
     }
     let ended = last_state(&[blocked(), unblock]).await;
     assert_eq!(ended["name"], "QUEUED", "{ended}");

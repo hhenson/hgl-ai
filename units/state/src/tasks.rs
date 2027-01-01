@@ -173,13 +173,18 @@ struct Hold {
     since: String,
 }
 
-// What a blocked note says, its place, and the issues that it waits for where
-// it names them and nothing of the owner's.
+// What a blocked note says, its place, and the wait that its `waits_for` names.
 #[derive(Clone, Serialize, Deserialize)]
 struct BlockedNote {
     place: u64,
     text: String,
-    issues: Option<String>,
+    named: Option<NamedWait>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct NamedWait {
+    on: String,
+    detail: String,
 }
 
 // The newest blocked turn: the place of its word, and that of the wait
@@ -1361,14 +1366,14 @@ impl Work {
             }
             "evt.roles.blocked" => {
                 let said: Vec<_> = text(&b["text"]).split_whitespace().collect();
-                let issues = awaited_issues(e);
+                let named = named_wait(e);
                 self.blocked_note = Some(BlockedNote {
                     place: e.msg.place.seq,
                     text: single_line(&said.join(" "), 200),
-                    issues: issues.clone(),
+                    named: named.clone(),
                 });
-                match issues {
-                    Some(issues) => self.block(e, "change", &issues, fleet),
+                match named {
+                    Some(named) => self.block(e, &named.on, &named.detail, fleet),
                     // The console knows a report that nobody has judged by this word.
                     None => self.block(e, "owner", "blocked", fleet),
                 }
@@ -1628,7 +1633,9 @@ impl Work {
                 && self.stands_for_block(key)
                 && let Some(note) = self.block_named()
             {
-                &note.text
+                // An escalation of a wait for issues alone is the owner's.
+                let named = note.named.as_ref().filter(|named| named.on == wait.on);
+                named.map_or(&note.text, |named| &named.detail)
             } else {
                 &wait.detail
             };
@@ -1641,8 +1648,8 @@ impl Work {
         }
         // The label outlasts the wait that the note began.
         if let Some(note) = self.block_named() {
-            return match &note.issues {
-                Some(issues) => ("WAITING", "change", issues, false),
+            return match &note.named {
+                Some(named) => ("WAITING", &named.on, &named.detail, false),
                 None => ("WAITING", "owner", &note.text, false),
             };
         }
@@ -2141,38 +2148,83 @@ fn refused_commit(refused: &Value) -> String {
     format!("commit refused{places}: {}", at.join(", "))
 }
 
-// The issues that a worker's block waits for (evt.roles.blocked.v1
-// `waits_for`). None where the owner has something to do as well, or where the
-// list fails a reader check: then the event means what it means without it.
-fn awaited_issues(e: &Event) -> Option<String> {
-    if e.about["ask"].is_string() || e.seat_parts()?["kind"] != "worker" {
+// What a worker's block waits for (evt.roles.blocked.v1 `waits_for`): `change`
+// for issues, and `owner` where the owner has something to do or no issue is
+// named. None where the list fails a reader check, as if it were absent, and
+// for an owner's wait with no entry of an unknown kind: the note says enough.
+fn named_wait(e: &Event) -> Option<NamedWait> {
+    if e.seat_parts()?["kind"] != "worker" {
         return None;
     }
     let list = rows(&e.b["waits_for"]);
     if list.len() > 8 {
         return None;
     }
-    let (mut issues, mut other) = (Vec::new(), false);
+    let ask = e.about["ask"].as_str();
+    let (mut names, mut issue, mut owner, mut other) = (Vec::new(), false, ask.is_some(), false);
     for entry in list {
         let entry = entry.as_object().filter(|entry| entry.len() == 1)?;
         let (kind, value) = entry.iter().next()?;
-        match kind.as_str() {
-            "issue" => issues.push(format!(
-                "{}#{}",
-                value["repo"].as_str()?,
-                value["issue"].as_u64()?
-            )),
-            "thread" | "operator" => return None,
-            _ => other = true,
-        }
+        names.push(match kind.as_str() {
+            "issue" => {
+                issue = true;
+                format!("{}#{}", value["repo"].as_str()?, value["issue"].as_u64()?)
+            }
+            "thread" => {
+                owner = true;
+                value.as_str()?.to_owned()
+            }
+            "operator" => {
+                owner = true;
+                "operator".to_owned()
+            }
+            _ => {
+                other = true;
+                "other".to_owned()
+            }
+        });
     }
-    if issues.is_empty() {
+    let on = if issue && !owner {
+        "change"
+    } else if other {
+        "owner"
+    } else {
         return None;
+    };
+    if let Some(ask) = ask
+        && !names.iter().any(|name| name == ask)
+    {
+        names.insert(0, ask.to_owned());
     }
-    if other {
-        issues.push("other".into());
+    Some(NamedWait {
+        on: on.into(),
+        detail: single_line(&fit_names(&names, 200), 200),
+    })
+}
+
+// As many whole names as fit, the shortest first, and how many are left out.
+fn fit_names(names: &[String], max: usize) -> String {
+    let all = names.join(", ");
+    if all.len() <= max {
+        return all;
     }
-    Some(single_line(&issues.join(", "), 200))
+    let mut room = max.saturating_sub(", and 9 more".len());
+    let mut shortest: Vec<_> = (0..names.len()).collect();
+    shortest.sort_by_key(|&at| names[at].len());
+    let mut kept = BTreeSet::new();
+    for at in shortest {
+        let Some(left) = room.checked_sub(names[at].len() + ", ".len()) else {
+            break;
+        };
+        room = left;
+        kept.insert(at);
+    }
+    let shown: Vec<_> = kept.iter().map(|&at| names[at].as_str()).collect();
+    format!(
+        "{}, and {} more",
+        shown.join(", "),
+        names.len() - kept.len()
+    )
 }
 
 // The lander's gate record names the PR blocking a stacked build.
