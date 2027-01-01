@@ -207,6 +207,7 @@ impl Worker {
         let b = doc.value;
         self.lane.check_build(&doc.name, &b)?;
         ensure!(b["status"] == "pass", "build did not pass");
+        ensure!(b["purpose"] != plan::fixed::KIND, plan::fixed::ONCE);
         let keep = &b["compile_only"]["keep"];
         if m.env.v == 2 || keep.is_object() {
             let original = &b["asked"]["request"]["body"];

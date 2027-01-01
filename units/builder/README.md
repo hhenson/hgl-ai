@@ -239,7 +239,7 @@ One subject, one page. A change edits the page of its subject.
 - [What a pending record states](docs/record.md)
 - [The SSH lane and records of remote commands](docs/remote.md)
 - [Shares of the processors, and gates first](docs/shares.md)
-- [Commit stamp and files of the landed commit](docs/stamp.md)
+- [Commit stamp, files and kit of the landed commit](docs/stamp.md)
 - [At task end](docs/task-end.md)
 - [Waits and their settings](docs/waits.md)
 - [Windows](docs/windows.md)
