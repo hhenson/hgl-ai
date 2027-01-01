@@ -27,6 +27,7 @@ mod world;
 use world::{Bench, step};
 
 const RUN: &str = "doc.release.run.hgraph";
+const HEARD: &str = "doc.release.heard.hgraph";
 const ACTED: &str = "doc.release.acted.act-1";
 
 /// hgraph with 0.9.41 out and a landing since.
@@ -643,6 +644,39 @@ async fn an_unreadable_run_that_the_settings_do_not_name_is_one_stop() {
     }
 }
 
+/// What the forge said cannot be read either. The one stop has that too, with since when.
+#[tokio::test]
+async fn a_run_that_cannot_be_read_or_named_shows_what_else_holds_its_looks_up() {
+    let heard = "doc.release.heard.hgraph";
+    let bench = hgraph();
+    bench.prepare("hgraph", "ask-1").await;
+    std::fs::write(bench.file(), "[release.prepare]\nserves = []\n").unwrap();
+    spoil(&bench, RUN, json!({ "state": "no state", "id": "ask-1" })).await;
+    let bad = json!({ "said": 1 });
+    bench.unit().doc_create(heard, bad).await.unwrap();
+    let unit = bench.preparer();
+    let since = format!("Also, since {} ", utc_stamp(bench.now()));
+    unit.advance_all().await;
+    bench.clock.advance(Duration::minutes(1));
+    unit.advance_all().await;
+    let operator = bench.bus.connect("operator");
+    let shown = status::status(&operator, &bench.list, &Ok(unit.checks())).await;
+    let shown = shown.unwrap_err();
+    let shown = shown.downcast_ref::<WithValue>().unwrap();
+    let rows = shown.value["releases"].as_array().unwrap();
+    let row = rows.iter().find(|r| r["repo"] == "hgraph").unwrap();
+    let stops = row["stops"].as_array().unwrap().iter();
+    let stops: Vec<_> = stops.filter(|s| s["step"] == "run").collect();
+    assert_eq!(stops.len(), 1, "{stops:?}");
+    let reason = stops[0]["reason"].as_str().unwrap();
+    let unnamed = "`serves` of [release.prepare] does not name hgraph";
+    for part in ["The run cannot be read", unnamed, &since, heard] {
+        assert!(reason.contains(part), "{part}: {reason}");
+        assert!(shown.text.contains(part), "{part}: {}", shown.text);
+    }
+    assert_eq!(shown.text.matches("stop at run").count(), 1);
+}
+
 /// The hub goes away at each write around that alert: it still goes out once.
 #[tokio::test]
 async fn the_alert_of_a_run_that_is_not_named_goes_out_once_over_a_cut() {
@@ -1038,7 +1072,8 @@ async fn a_word_and_a_start_beside_each_other_do_not_both_count() {
             let line = bench.world.line("hgraph", &third).await.unwrap();
             let landing = line.iter().find(|l| l.commit == second).unwrap();
             let revoked = Revoked::Unknown;
-            let review = reviews::review(&hub, "hgraph", Some(3), landing, &revoked);
+            let rows = reviews::Rows::direct(&hub, "hgraph");
+            let review = reviews::review(&rows, Some(3), landing, &revoked);
             assert_eq!(review.await.unwrap().issue, Some(800));
         }
     }
@@ -1302,8 +1337,26 @@ async fn the_commands_take_a_run_past_its_stop() {
     assert!(refused.contains("the last one is abandoned"), "{refused}");
 }
 
-/// A look that is held at a fetch: what the operator asks for is done all the same, and so is
-/// what comes after it.
+/// The forge says something of an issue of hgraph.
+async fn forge_says(bench: &Bench, id: &str, body: Value) {
+    let mut draft = Draft::new("evt.forge.issue", body).id(id);
+    draft.about = serde_json::from_value(json!({ "repo": "hgraph" })).unwrap();
+    bench.bus.connect("forge").publish(draft).await.unwrap();
+}
+
+/// Until so many events of issues are kept and not taken yet, after the first `past` writes.
+async fn heard(bench: &Bench, past: usize, count: usize) {
+    let is_it = |value: &Value| value["said"].as_array().is_some_and(|s| s.len() == count);
+    let until = bench.bus.until(|hub| {
+        let writes = hub.writes();
+        let mut heard = writes.iter().filter(|w| w.name == HEARD).skip(past);
+        heard.any(|w| is_it(&w.value))
+    });
+    until.await;
+}
+
+/// A look that is held at a fetch: an event of an issue is kept, what the operator asks for after
+/// it is done, and so is what comes after that.
 #[tokio::test]
 async fn a_withdrawal_and_health_do_not_wait_for_a_long_look() {
     let bench = hgraph();
@@ -1312,6 +1365,14 @@ async fn a_withdrawal_and_health_do_not_wait_for_a_long_look() {
     let fetches = bench.world.hold_fetches("hgraph");
     let _running = bench.start().await;
     fetches.came().await;
+    let body = json!({
+        "kind": "issue-labelled", "number": 700, "created_at": "2026-12-24T05:00:00Z",
+        "updated_at": "2026-12-24T06:00:00Z", "labels": [1], "names": ["release-blocker"],
+    });
+    forge_says(&bench, "issue-1", body).await;
+    heard(&bench, 0, 1).await;
+    // It gave up no look.
+    assert!(fetches.came().now_or_never().is_none());
     let operator = bench.bus.connect("operator");
     let wait = Duration::minutes(5);
     let ends = command::Act {
@@ -1326,6 +1387,33 @@ async fn a_withdrawal_and_health_do_not_wait_for_a_long_look() {
     let health = Draft::new("req.release.health", json!({}));
     let health = operator.request(health, bench.now() + wait).await.unwrap();
     assert!(matches!(health, Answer::Reply(_)));
+}
+
+/// What the forge said is taken between two looks too. That holds up no command either, and is
+/// done after it.
+#[tokio::test]
+async fn a_withdrawal_does_not_wait_for_what_the_forge_said_to_be_taken() {
+    let bench = stopped().await;
+    let _running = bench.start().await;
+    let closed = |n: u64| json!({ "kind": "issue-closed", "number": n, "closed_at": "2026-12-24T06:00:00Z" });
+    forge_says(&bench, "issue-1", closed(700)).await;
+    heard(&bench, 0, 1).await;
+    heard(&bench, 1, 0).await;
+    // The look at the start is over, and a run that has stopped gets no other.
+    let gate = bench.bus.gate("get:doc.release.issues.hgraph");
+    forge_says(&bench, "issue-2", closed(701)).await;
+    gate.reached().await;
+    let operator = bench.bus.connect("operator");
+    let ends = command::Act {
+        action: "withdraw",
+        repo: "hgraph".into(),
+        version: None,
+        reason: None,
+        wait: Duration::minutes(5),
+    };
+    command::act(&operator, &ends).await.unwrap();
+    assert_eq!(bench.run("hgraph").await["state"], "withdrawn");
+    heard(&bench, 3, 0).await;
 }
 
 #[tokio::test]

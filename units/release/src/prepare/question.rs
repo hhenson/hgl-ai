@@ -830,6 +830,7 @@ impl Preparer {
         let mut unreviewed_missing = Vec::new();
         if check_step("reviews") {
             *step = "reviews";
+            let rows = self.rows(repo).await?;
             let revoked = self.rules.now().map_or(Revoked::Unknown, Revoked::Rows);
             for change in &run.changes {
                 let Some(landing) = main.iter().find(|l| l.commit == change.commit) else {
@@ -838,12 +839,12 @@ impl Preparer {
                         "a landing is not on the forge's main".into(),
                     ));
                 };
-                let of = reviews::review(hub, repo, change.pr, landing, &revoked).await?;
+                let of = reviews::review(&rows, change.pr, landing, &revoked).await?;
                 if of.review == Review::Clean {
                     continue;
                 }
                 if let (Review::Findings(_, at), Some(issue)) = (&of.review, of.issue)
-                    && reviews::mended(hub, repo, &run.changes, issue, *at).await?
+                    && reviews::mended(&rows, &run.changes, issue, *at).await?
                 {
                     continue;
                 }
@@ -857,6 +858,7 @@ impl Preparer {
         } else {
             // Keep `*step = RECHECK` when `reviews` is waived so a transient landing-row read
             // failure never overwrites `reviews = set_aside` with `open`.
+            let rows = self.rows(repo).await?;
             let revoked = self.rules.now().map_or(Revoked::Unknown, Revoked::Rows);
             for change in &run.changes {
                 let Some(landing) = main.iter().find(|l| l.commit == change.commit) else {
@@ -864,12 +866,12 @@ impl Preparer {
                         "a landing is not on the forge's main".into(),
                     ));
                 };
-                let of = reviews::review(hub, repo, change.pr, landing, &revoked).await?;
+                let of = reviews::review(&rows, change.pr, landing, &revoked).await?;
                 if of.review == Review::Clean {
                     continue;
                 }
                 if let (Review::Findings(_, at), Some(issue)) = (&of.review, of.issue)
-                    && reviews::mended(hub, repo, &run.changes, issue, *at).await?
+                    && reviews::mended(&rows, &run.changes, issue, *at).await?
                 {
                     continue;
                 }
@@ -1217,6 +1219,7 @@ impl Preparer {
             let newest = main.last().map(|l| l.commit.clone());
             let mut w = waits::of(hub, run).await?;
             let both_readable = blockers_readable && bugs_readable;
+            let rows = self.rows(repo).await?;
             let mut move_cut = false;
             let mut kept = Vec::with_capacity(w.waits.causes.len());
             for mut cause in std::mem::take(&mut w.waits.causes) {
@@ -1245,7 +1248,7 @@ impl Preparer {
                 }
                 if let (Some(ended), Some(issue)) = (&cause.ended, cause.issue) {
                     match self
-                        .closer(repo, after, issue, ended, &cause, figures)
+                        .closer(&rows, after, issue, ended, &cause, figures)
                         .await?
                     {
                         Closer::At(_) | Closer::Until(_) => {

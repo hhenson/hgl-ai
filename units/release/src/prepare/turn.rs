@@ -38,11 +38,6 @@ impl Turn {
         self.busy.lock().await
     }
 
-    /// Take the turn once nobody has it, and a look has come to its end.
-    pub async fn wait(&self) -> MutexGuard<'_, ()> {
-        self.busy.lock().await
-    }
-
     /// Take the turn for a look, behind all that want it.
     pub async fn look(&self) -> MutexGuard<'_, ()> {
         self.until(|state| state.wanted == 0).await;
@@ -106,12 +101,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn one_that_goes_away_or_only_waits_wants_nothing() {
+    async fn one_that_goes_away_wants_nothing() {
         let turn = Turn::default();
         let _look = turn.look().await;
         assert!(turn.take().now_or_never().is_none());
-        let mut waits = Box::pin(turn.wait());
-        assert!(waits.as_mut().now_or_never().is_none());
         assert!(turn.is_wanted().now_or_never().is_none());
     }
 }

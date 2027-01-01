@@ -22,6 +22,7 @@ pub(crate) mod compile;
 mod faults;
 mod files;
 pub(crate) mod gates;
+pub(crate) mod named;
 pub(crate) mod pins;
 mod placement;
 pub(crate) mod ready;
