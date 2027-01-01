@@ -3,8 +3,8 @@
 //! with no topic and a new session each time. [`crate::escalate::turn`] runs it. It gives
 //! the controller no new right (contracts/README.md, "The controller's note of a failure").
 use crate::{
-    check_head,
-    job::{Job, id, matches},
+    check_head, escalate,
+    job::{Job, matches},
     lines::REPO,
 };
 use anyhow::{Result, ensure};
@@ -12,46 +12,40 @@ use serde_json::Value;
 
 pub const KIND: &str = "note.main-failure";
 
-/// The longest `text` of note.main-failure.v1, in characters.
-const MAX_TEXT: usize = 8192;
-
 /// Gives a stalled worker one more turn, for an escalation. Here there is neither.
 const AGAIN: &str = "req.coordinator.again";
 
 /// The one note of the turn. [`Job::parse`] has checked the seat, its inbox and the binding.
 pub fn check(j: &Job) -> Result<()> {
-    let [item] = j.items() else {
-        anyhow::bail!("expected one failure of main")
-    };
-    let env = &item.note["env"];
+    let env = &escalate::sent(j, KIND)?["env"];
     let about = &env["about"];
     let text = |v: &Value, ok: &dyn Fn(&str) -> bool| v.as_str().is_some_and(ok);
     ensure!(
-        j.create.is_none() && j.owed.is_none() && j.life.is_none() && j.resume().is_none(),
+        j.life.is_none() && j.resume().is_none(),
         "a turn for a failure of main has no task and a new session"
     );
     ensure!(
-        item.delivery > 0
-            && item.seq > 0
-            && env["kind"] == KIND
-            && env["v"] == 1
-            && env["sender"] == "coordinator"
-            && env["to"] == j.seat["name"]
-            && env.get("to_parts").is_none()
-            && text(&about["repo"], &|s| matches(s, REPO))
+        text(&about["repo"], &|s| matches(s, REPO))
             && text(&about["head"], &|s| check_head(s).is_ok())
             && about.get("issue").is_none()
-            && about.get("pr").is_none()
-            // The decision, which gives the note its id.
-            && text(&about["step"], &|step| {
-                id(step) && text(&env["id"], &|s| id(s) && s.strip_prefix("note-") == Some(step))
-            })
-            && text(&item.note["body"]["text"], &|s| {
-                !s.trim().is_empty() && s.chars().count() <= MAX_TEXT
-            }),
-        "expected the coordinator's note of a failure of main to this seat, which names no task"
+            && about.get("pr").is_none(),
+        "a failure of main names its repository and head, and no task"
+    );
+    // The decision, which gives the note its id.
+    ensure!(
+        text(&about["step"], &|step| {
+            matches(step, r"^main-failure-[0-9a-f]{64}$")
+                && text(&env["id"], &|s| s.strip_prefix("note-") == Some(step))
+        }),
+        "the note's id is not that of a decision on a failure of main"
     );
     Ok(())
+}
+
+/// What a run that ended well still owes: its finding, which is its last `words`.
+pub fn owes(j: &Job, words: Option<&str>) -> Option<String> {
+    let none = words.is_none_or(|s| s.trim().is_empty());
+    (j.main_failed() && none).then(|| "the turn for a failure of main gave no finding".into())
 }
 
 /// Why the turn may not ask this of the controller's row, if it may not.
@@ -75,6 +69,7 @@ pub fn commands(all: &str) -> String {
 mod tests {
     use super::*;
     use crate::{
+        escalate::MAX_TEXT,
         job::{contract, example},
         limits::Limits,
         prompt, relay,
@@ -189,6 +184,37 @@ mod tests {
             v["notes"][0]["note"]["body"]["text"] = json!("é".repeat(length));
             assert_eq!(Job::parse(&v).is_ok(), fits, "{length}");
         }
+    }
+
+    #[test]
+    fn the_step_has_the_form_of_a_decision_on_a_failure_of_main() {
+        let v = failed(TESTS);
+        let hex = "0a".repeat(32);
+        for (step, fits) in [
+            (format!("main-failure-{hex}"), true),
+            (format!("main-failure-{}", hex.to_uppercase()), false),
+            (format!("main-failure-{}", &hex[1..]), false),
+            (format!("main-failure-{hex}0"), false),
+            (hex, false),
+            ("unrelated".into(), false),
+        ] {
+            let mut v = v.clone();
+            let env = &mut v["notes"][0]["note"]["env"];
+            env["id"] = json!(format!("note-{step}"));
+            env["about"]["step"] = json!(step);
+            assert_eq!(Job::parse(&v).is_ok(), fits, "{step}");
+        }
+    }
+
+    #[test]
+    fn only_this_turn_owes_a_finding() {
+        let j = Job::parse(&failed(TESTS)).unwrap();
+        for words in [None, Some(""), Some(" \n")] {
+            assert!(owes(&j, words).unwrap().contains("no finding"));
+        }
+        assert_eq!(owes(&j, Some("The operator has to act.")), None);
+        let other = Job::parse(&example("assign")).unwrap();
+        assert_eq!(owes(&other, None), None);
     }
 
     /// Without a bridge, what passes ends at the lack of one.

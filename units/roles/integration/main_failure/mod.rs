@@ -5,6 +5,7 @@ use super::*;
 
 /// The bridge gives a turn without a binding's number no `--prepared-v1`.
 const ARGS: [&str; 3] = ["--request", "request", "--json"];
+const SESSION: &str = "sessions/control.controller.1";
 const FINDING: &str = "The failure is of the last landing. Its author has to fix it.";
 
 /// The request as the bridge writes it for the contract's example `name`.
@@ -21,7 +22,7 @@ fn each_example_starts_a_new_session_without_a_tree_and_its_finding_is_the_summa
     for name in ["build", "tests", "test-in-failing-step"] {
         let f = Fixture::control("controller");
         let req = failed(&f, name);
-        f.last_words("sessions/control.controller.1", FINDING);
+        f.last_words(SESSION, FINDING);
         f.agent(&format!(
             "{}grep -q 'sends no note' note\n\
              hgl-ai ask --title Main --priority p2 --question 'Hold it?' \
@@ -57,6 +58,7 @@ fn each_example_starts_a_new_session_without_a_tree_and_its_finding_is_the_summa
 fn the_run_reaches_the_bridge_without_the_flag_and_coordinator_again_is_refused() {
     let f = Fixture::control("controller");
     let req = failed(&f, "tests");
+    f.last_words(SESSION, FINDING);
     let r = f.held(&req, &ARGS, |held| {
         // Refused here: the bridge next takes the request below.
         let again = error(held.ask(send("req.coordinator.again")));
@@ -72,4 +74,23 @@ fn the_run_reaches_the_bridge_without_the_flag_and_coordinator_again_is_refused(
     f.no_tree(&r);
     assert_eq!(kinds(&r), ["evt.roles.run"]);
     assert!(f.text("prompt").contains("hgl-ai rules set"));
+}
+
+#[test]
+fn a_run_without_a_finding_fails_the_turn() {
+    // No capture at all, and one with blank last words.
+    for words in [None, Some(" \n")] {
+        let f = Fixture::control("controller");
+        let req = failed(&f, "tests");
+        if let Some(words) = words {
+            f.last_words(SESSION, words);
+        }
+        let r = f.turn(&req);
+        assert_eq!(r["outcome"], "failed", "{words:?}: {r}");
+        let why = r["failure"]["why"].as_str().unwrap();
+        assert!(why.contains("no finding"), "{why}");
+        assert!(r["failure"].get("task").is_none(), "{r}");
+        f.no_tree(&r);
+        assert_eq!(kinds(&r), ["evt.roles.run"]);
+    }
 }

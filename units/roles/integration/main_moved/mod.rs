@@ -13,7 +13,7 @@ const LATER: &str = "20261219T110000Z-host-a-impl-demo-12-1-2";
 impl Fixture {
     /// Main and the branch with these files in common, and the branch pushed. The task
     /// starts there.
-    fn shared(&self, files: &[(&str, &str)]) {
+    pub fn shared(&self, files: &[(&str, &str)]) {
         self.commit_files(files);
         fs::write(self.root.join("task-main"), self.head()).unwrap();
         self.at(&["push", "-q", "origin", "HEAD:main", "q12-fix"]);
@@ -27,12 +27,12 @@ impl Fixture {
         self.at(&["add", "--all"]);
         self.at(&["commit", "-qm", "change"]);
     }
-    fn at(&self, args: &[&str]) -> String {
+    pub fn at(&self, args: &[&str]) -> String {
         self.git.run(&self.src, args).unwrap()
     }
     /// Another author's change on origin's main, which the checkout's clone has not seen.
     /// Returns main.
-    fn land(&self, files: &[(&str, &str)]) -> String {
+    pub fn land(&self, files: &[(&str, &str)]) -> String {
         let other = self.root.join("other");
         if !other.exists() {
             let clone = ["clone", "-q", "forge.git", "other"];
@@ -565,7 +565,7 @@ fn a_ready_build_is_at_the_main_of_the_round_end() {
 }
 
 impl Fixture {
-    fn land_after(&self, first: &[&str], files: &[(&str, &str)]) {
+    pub fn land_after(&self, first: &[&str], files: &[(&str, &str)]) {
         self.git.run(&self.root.join("other"), first).unwrap();
         self.land(files);
     }

@@ -22,16 +22,16 @@ use std::io::Write;
 pub const NO_NOTE: &str = "a controller's turn sends no note. End with what you did, or what \
      you could not do and who can: that is the summary of the turn";
 
-/// The longest `text` of note.escalate.v1, in characters.
-const MAX_TEXT: usize = 8192;
+/// The longest `text` of the coordinator's notes to the controller, in characters.
+pub const MAX_TEXT: usize = 8192;
 
-/// The one note of the turn. [`Job::parse`] has checked the seat, its topic and the binding.
-pub fn check(j: &Job) -> Result<()> {
+/// The one note of a controller's turn, where it is the coordinator's `kind` to this seat.
+/// What it is about, beyond that it names a decision, is for the caller to check.
+pub fn sent<'a>(j: &'a Job, kind: &str) -> Result<&'a Value> {
     let [item] = j.items() else {
-        anyhow::bail!("expected one escalation")
+        anyhow::bail!("expected one {kind}")
     };
     let env = &item.note["env"];
-    let about = &env["about"];
     let text = item.note["body"]["text"].as_str();
     ensure!(
         j.create.is_none()
@@ -39,16 +39,24 @@ pub fn check(j: &Job) -> Result<()> {
             && item.delivery > 0
             && item.seq > 0
             && env["id"].as_str().is_some_and(id)
-            && env["kind"] == "note.escalate"
+            && env["kind"] == kind
             && env["v"] == 1
             && env["sender"] == "coordinator"
             && env["to"] == j.seat["name"]
             && env.get("to_parts").is_none()
-            && about["repo"] == j.repo()
-            && about["issue"] == j.issue()
-            // The decision, which `coordinator again` names.
-            && about["step"].as_str().is_some_and(id)
+            && env["about"]["step"].as_str().is_some_and(id)
             && text.is_some_and(|s| !s.trim().is_empty() && s.chars().count() <= MAX_TEXT),
+        "expected the coordinator's {kind} to this seat, with its decision and a text"
+    );
+    Ok(&item.note)
+}
+
+/// The one note of the turn. [`Job::parse`] has checked the seat, its topic and the binding.
+/// `coordinator again` names its decision.
+pub fn check(j: &Job) -> Result<()> {
+    let about = &sent(j, "note.escalate")?["env"]["about"];
+    ensure!(
+        about["repo"] == j.repo() && about["issue"] == j.issue(),
         "a controller's turn takes the coordinator's escalation of its topic's task alone"
     );
     ensure!(
@@ -89,7 +97,9 @@ pub async fn turn(
     base.state(env, j, &mut result, &run);
     if result["outcome"] == "clean" {
         let messages = result["messages"].as_array().map_or(&[][..], Vec::as_slice);
-        if let Some(why) = crate::said::owes(j, messages) {
+        let words = run.capture.as_ref().and_then(|c| c.summary.as_deref());
+        let owed = crate::said::owes(j, messages);
+        if let Some(why) = owed.or_else(|| crate::main_failure::owes(j, words)) {
             fail(j, &mut result, &why, None);
         }
     }

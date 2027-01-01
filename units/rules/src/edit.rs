@@ -354,10 +354,11 @@ fn write(
         "use waivers.ID"
     );
     if section == "lander" {
-        let repo = sub
-            .and_then(|s| s.strip_prefix("batch."))
-            .context("use lander.batch.REPO")?;
-        ensure!(hub::is_repo(repo), "invalid repository in lander.batch");
+        let (field, repo) = sub
+            .and_then(|s| s.split_once('.'))
+            .filter(|(field, _)| matches!(*field, "batch" | "group_conflict"))
+            .context("use lander.batch.REPO or lander.group_conflict.REPO")?;
+        ensure!(hub::is_repo(repo), "invalid repository in lander.{field}");
     }
     let operating = operating::SECTIONS.contains(&section);
     let Some(sub) = sub else {

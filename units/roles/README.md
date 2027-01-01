@@ -464,6 +464,18 @@ free text of a `reason`. Nothing is cut. Each later prompt of the author at
 that head shows the record, so a send-back for missing evidence can be answered.
 It is as it was at the pass: a run that was replaced since is still in it.
 
+Beside that text the journal keeps the pass itself (`pass`, #8155): the head, the run,
+the build, its platform and the result as the Ready shows it. A Ready that a pass made
+names the run and the build in `tested` (#7206). An override, a pin updater's Ready and
+one that a rule sent without a pass have no `tested`. Nothing is read from the text, so
+a journal from before the field has no pass.
+
+A later Ready at that head goes out at once with its new words and that pass, and asks
+for no build (#8135). All checks of a Ready are made again. The newest `main` is not
+merged before it, as that would make another head. A Ready asks for a build as before at
+a new head, where `--platform` names one that the run was not on, and where a later Ready
+build of that head failed.
+
 The tester gives no row for a step that is not for the OS of its run. So the result of
 a Ready's tests ends with a line such as `Not run here: check-lists-pins, linux.`
 (#7376), in the author's note, in the kept record and in the Ready. Each result has the
@@ -517,8 +529,8 @@ controller uses `hgl-ai coordinator again ESCALATION --reason TEXT`. That answer
 escalation, and gives one more turn for each role and head. If the rules still cannot be
 read in that turn and the head is the same, a second one is refused: the owner decides, and
 `hgl-ai coordinator override step REPO#N assign --reason TEXT` gives the next turn. A turn
-whose request is not one order alone cannot keep its Ready: it is refused. So is that of a
-release pass.
+whose request is not one order alone cannot keep its Ready: it is refused. A Ready with a
+pass is kept as said below.
 
 Where the work is pushed and the round end then refuses the Ready, or cannot ask
 for its build, the turn is `failed` with the ending `crashed`, and
@@ -529,8 +541,21 @@ the rules, also where the role is killed or the turn is ended by then, and drops
 before the build is asked for. So no later turn sends a Ready that was stated as
 refused. If it cannot be dropped, nothing
 is asked for: the turn ends `prep-failed` and the Ready stays kept. A run that
-failed itself, a round end that is owed or refused, a pin updater's turn and one
-that takes in a release pass do not state it.
+failed itself, a round end that is owed or refused and a pin updater's turn do not
+state it. One that takes in a release pass states it where the review's size refuses
+the Ready.
+
+Where a Ready has a pass and the review limits cannot be checked, since the rules, the
+task's state or `main` could not be read, the turn ends `clean` with the reason in `why`
+(#7949). The journal keeps the reason and the author's words with the pass. The Ready goes
+out, with no model, when the same pass comes again, or the order that asked for it and no
+writer began since. Labels that the rules need for this task and its state lacks count as not read.
+Any other note goes to the model, which is told the reason: its Ready at that head needs no build.
+Such a turn begins without the newest `main`, unless it has a send-back. If the limits cannot
+be checked for a Ready of the model either, and the turn's request is not one order alone, it
+is refused, and the journal keeps the pass and the words as they were. Once the limits are
+checked, a Ready that they refuse is `failed` as above, and no later turn sends it. The Ready
+of an override takes the place of one that waits.
 
 The role reads `platforms` of `units/UNIT/unit.toml` as data and runs
 nothing of a recipe. `--platform` limits the list to one OS. Of what is
@@ -637,7 +662,7 @@ While a question on the worker's own task is open, no Ready goes out (#4504):
 | `note send --kind ready` | refused; the reason names the question |
 | a Ready sent earlier in the turn that asks | dropped, and `ask` says so |
 | a Ready that the journal kept for a build | not sent: the turn goes to the model |
-| the release pass of a Ready build | makes no Ready; the turn ends `clean` with no message |
+| the release pass of a Ready build | makes no Ready; the turn ends `clean` with no message. The journal keeps the pass |
 
 The owner's `note.answer` lifts it, and so does `ask withdraw`. The worker then
 sends the Ready again. A question that is closed without an answer
@@ -948,7 +973,7 @@ the run. Roles counts the entire prompt, including the diff. The host table's
 At Ready, roles checks the full diff against the task class's review offers.
 Every stage of a fitting review path needs an offer that meets both limits.
 Roles uses its host's settings for local offers and runtime defaults for remote
-ones. If the rules cannot be read through the bridge, Ready is refused. An
+ones. If the rules cannot be read through the bridge, the Ready waits. An
 oversized diff stops Ready with its size and the seat limits so the author can
 split the change. The reviewer checks its own limits with the actual prompt.
 
@@ -1097,8 +1122,8 @@ The turn itself returns the run's usage and what it asked the owner.
 A controller's turn without a topic takes one `note.main-failure.v1` from the
 coordinator (#8300, `src/main_failure.rs`; `contracts/README.md`, "The controller's note
 of a failure"). `to` names the seat. `about` has `repo`, `head` and, as `step`, the
-coordinator's decision, and no issue or pull request. The note's ID is `note-` and the
-decision's. Anything else is refused, as is a text over the contract's 8192 characters.
+coordinator's decision, and no issue or pull request. The decision's ID is
+`main-failure-` and 64 lower-case hex digits, and the note's is `note-` and that. Anything else is refused, as is a text over the contract's 8192 characters.
 
 It runs as an escalation does: no tree, no round end, no handoff, an empty private
 directory and cap's `seat` profile. The session is always a new one, kept under the note's
@@ -1108,7 +1133,8 @@ and no binding.
 The prompt has `skills/main-failure.md`, the commands of the relay, the controller's text
 rules and the note. The turn has the relay's row of the controller but for
 `req.coordinator.again`, which is refused: there is no escalation. `note send` is refused
-too. The run's last words are the finding, the `summary` of the turn's record.
+too. The run's last words are the finding, the `summary` of the turn's record. A run that
+ends well without one fails the turn.
 
 ## The owner's words to a control seat
 
