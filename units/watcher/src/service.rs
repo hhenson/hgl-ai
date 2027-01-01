@@ -1,5 +1,5 @@
 //! The watcher service: reads `doc.rules.v2`, `doc.scheduler.heartbeat.v1`, and
-//! `doc.state.*` on each tick and publishes `evt.watcher.stall` via its durable ledger.
+//! `doc.state.*` and `doc.tester.resources.*` on each tick and publishes `evt.watcher.stall` via its durable ledger.
 //! Turn ends use the same ledger and are evaluated as they arrive.
 
 mod state;
@@ -23,6 +23,7 @@ use crate::readers::{self, Observations, Placements};
 use crate::rules::{RULES_KEY, Rules};
 use crate::schema;
 use crate::stall::Stall;
+use crate::test_queue;
 use crate::turns;
 
 pub(crate) const TICK_KIND: &str = "evt.scheduler.tick";
@@ -33,6 +34,7 @@ const HOST_CONTRACTS: [&str; 2] = ["doc.state.host.v1", HOST_V2];
 const SEAT_PREFIX: &str = "doc.state.seat.";
 const TASK_PREFIX: &str = "doc.state.task.";
 const PR_PREFIX: &str = "doc.state.pr.";
+const TESTER_PREFIX: &str = "doc.tester.resources.";
 
 /// Schedules whose ticks trigger watcher checks.
 const WATCH_SCHEDULES: [&str; 3] = ["watch", "watcher", "fleet-health"];
@@ -47,6 +49,7 @@ pub struct Picture {
     pub(crate) seats: Vec<Value>,
     pub(crate) tasks: Vec<Value>,
     pub(crate) prs: Vec<Value>,
+    pub(crate) testers: Vec<Value>,
     pub(crate) readers: Observations,
     pub(crate) forge_unit: Option<Value>,
 }
@@ -145,6 +148,7 @@ pub(crate) fn evaluate_picture(
         }
     }
     stalls.extend(disk::check_hosts(&picture.hosts, &limits, now));
+    stalls.extend(test_queue::check(&picture.testers, now));
     stalls.extend(check_ready_stalled(
         picture.prs.iter().filter(|pr| unknown.ready_known(pr)),
         &picture.tasks,
@@ -265,6 +269,8 @@ pub async fn read_doc(hub: Arc<dyn Hub>, name: String) -> Result<(), String> {
         &["doc.state.seat.v2"]
     } else if name.starts_with(HOST_PREFIX) {
         &HOST_CONTRACTS
+    } else if name.starts_with(TESTER_PREFIX) {
+        &["doc.tester.resources.v1"]
     } else if name.starts_with(readers::DEPLOY_PREFIX) {
         &["doc.deploy.host.v1"]
     } else if name.starts_with("doc.state.unit.") {
@@ -341,6 +347,7 @@ impl Watcher {
             force_save,
             |key| {
                 !key.starts_with(turns::PREFIX)
+                    && !test_queue::goes_on(&picture.testers, key)
                     && picture.unknown.reconciles(key)
                     && picture.readers.reconciles(key)
             },

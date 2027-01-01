@@ -55,8 +55,8 @@ pub(super) fn sums(dir: &Path, files: &Files) -> Result<BTreeMap<String, String>
         let side = format!("{archive}.sha256");
         let text = fs::read_to_string(dir.join(&side));
         let text = text.with_context(|| format!("no checksum of {archive}"))?;
-        let said = published::said(&text).filter(|(_, of)| *of == Some(archive.as_str()));
-        let (sum, _) = said.with_context(|| format!("{side} is not of {archive} alone"))?;
+        let sum = published::sum_named(&text, archive);
+        let sum = sum.with_context(|| format!("{side} is not of {archive} alone"))?;
         ensure!(is_checksum(sum), "{side} holds no SHA-256");
         sums.insert(target.clone(), sum.to_owned());
     }
