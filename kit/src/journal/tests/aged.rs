@@ -138,3 +138,62 @@ async fn a_held_message_outlives_the_hubs_own() {
         assert_eq!(inputs().await, 0);
     }
 }
+
+fn asks(hub: &MemoryHub) -> usize {
+    let calls = hub.sent_calls();
+    let of = |(subject, _): &&(String, String)| subject == "req.other.work";
+    calls.iter().filter(of).count()
+}
+
+fn then_ask(clock: &ScriptedClock) -> Vec<Effect> {
+    let ask = Effect::Ask {
+        request: Draft::new("req.other.work", Value::Null),
+        until: clock.now() + chrono::Duration::hours(1),
+    };
+    vec![event(1), ask]
+}
+
+#[tokio::test]
+async fn an_ask_waits_for_what_was_committed_before_it() {
+    let (hub, clock) = MemoryHub::scripted();
+    hub.only("req.other.work", &["worker"]);
+    let a = lane(&hub, "a").await;
+    let mut waiting = Box::pin(a.wait());
+    assert!(futures::poll!(&mut waiting).is_pending());
+    let publish = hub.gate(&format!("publish:{MADE}"));
+    let mut commit = Box::pin(a.commit(&(), then_ask(&clock)));
+    assert!(futures::poll!(&mut commit).is_pending());
+    publish.reached().await;
+    assert!(futures::poll!(&mut waiting).is_pending());
+    assert_eq!(asks(&hub), 0);
+    publish.open();
+    commit.await.unwrap();
+    assert!(futures::poll!(&mut waiting).is_pending());
+    assert_eq!(asks(&hub), 1);
+}
+
+/// Its time is over by then, and the step hears that only once the doubt is resolved.
+#[tokio::test]
+async fn an_ask_behind_a_doubt_waits_for_its_end() {
+    let (hub, clock) = MemoryHub::scripted();
+    hub.only("req.other.work", &["worker"]);
+    hub.cut(MADE, 0);
+    let a = lane(&hub, "a").await;
+    assert!(a.commit(&(), then_ask(&clock)).await.is_err());
+    days(&clock, 14);
+    let a = lane(&hub, "a").await;
+    assert!(a.doubt().is_some());
+    let mut waiting = Box::pin(a.wait());
+    assert!(futures::poll!(&mut waiting).is_pending());
+    a.resolve(true).await.unwrap();
+    waiting.await.unwrap();
+    let cause = a.cause().await.unwrap();
+    assert!(matches!(
+        cause,
+        Some(Cause::Answer {
+            answer: Answer::NoAnswer { .. },
+            ..
+        })
+    ));
+    assert_eq!(asks(&hub), 0);
+}

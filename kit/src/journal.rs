@@ -94,7 +94,8 @@ impl Lane {
             more: Default::default(),
         };
         if !lane.kept().left.is_empty() {
-            lane.write(false, |_| ()).await?;
+            // A step: an owner that still stores one of them has lost the lane.
+            lane.write(true, |_| ()).await?;
         }
         lane.send().await?;
         if !lane.kept().sent.is_empty() {

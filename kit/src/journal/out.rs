@@ -194,6 +194,15 @@ impl Out {
         unsent.cloned().collect()
     }
 
+    /// The asks that may go out: each has its turn after what was committed before it.
+    pub(super) fn due(&self, sent: &HashSet<u64>) -> Vec<Asked> {
+        let message = |u: &&Unsent| !matches!(u.to, To::Discard(_));
+        let unsent = self.unsent.iter().filter(|u| !sent.contains(&u.number));
+        let first = unsent.filter(message).map(|u| u.number).min();
+        let due = |a: &&Asked| first.is_none_or(|first| a.number < first);
+        self.asks.iter().filter(due).cloned().collect()
+    }
+
     pub(super) fn asked(&self) -> HashSet<String> {
         let ids = self.asks.iter().filter_map(|a| a.request.id.clone());
         ids.collect()
@@ -264,17 +273,21 @@ impl Unsent {
     }
 }
 
-/// Leave no document `doc`, also where its write is still on its way to the hub, as of a
-/// process that was stopped: that one creates, which fails after a deletion.
+/// Leave no document `doc`, also where its one create is still on its way to the hub, as of
+/// an owner that was stopped: the deletion that this leaves refuses it.
 async fn discard(hub: &dyn Hub, doc: &str) -> Result<()> {
-    loop {
-        if let Some(found) = hub.doc_get(doc).await? {
-            return hub.doc_delete(doc, found.revision).await;
-        }
-        match hub.doc_create(doc, Value::Null).await {
-            Ok(_) | Err(HubError::Conflict { .. }) => {}
+    let found = match hub.doc_get(doc).await? {
+        Some(found) => Some(found.revision),
+        None => match hub.doc_create_new(doc, Value::Null).await {
+            Ok(made) => Some(made),
+            // It came meanwhile, or is deleted already.
+            Err(HubError::Conflict { .. }) => hub.doc_get(doc).await?.map(|d| d.revision),
             Err(e) => return Err(e),
-        }
+        },
+    };
+    match found {
+        Some(revision) => hub.doc_delete(doc, revision).await,
+        None => Ok(()),
     }
 }
 

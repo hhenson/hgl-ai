@@ -4,11 +4,11 @@ use futures::StreamExt;
 use futures::future::BoxFuture;
 use futures::stream::FuturesUnordered;
 
-use super::Lane;
 use super::cause::{Entry, Whole};
 use super::input::Stored;
 use super::out::{Asked, Out, Watched, Woken};
 use super::record::Record;
+use super::{Kept, Lane};
 use crate::hub::{Answer, Hub, HubError, Result, Revision};
 
 /// One thing that came.
@@ -19,9 +19,14 @@ enum Came {
     Changed(Watched),
 }
 
-fn waits<'a>(out: Out, hub: &'a dyn Hub) -> FuturesUnordered<BoxFuture<'a, Result<Came>>> {
+/// `due`: of the asks of `out`, those whose turn it is.
+fn waits<'a>(
+    out: Out,
+    due: Vec<Asked>,
+    hub: &'a dyn Hub,
+) -> FuturesUnordered<BoxFuture<'a, Result<Came>>> {
     let all = FuturesUnordered::<BoxFuture<'a, _>>::new();
-    for asked in out.asks {
+    for asked in due {
         all.push(Box::pin(answer(asked, hub)));
     }
     for wake in out.wakes {
@@ -103,15 +108,19 @@ fn entry(out: &mut Out, came: &Came, reply: &Option<Whole>) -> Option<Entry> {
 impl Lane {
     /// Wait until an entry is appended: the first answer, wake or change, or what another
     /// lane hands over. It may run beside a step, and be dropped: what it waited for is
-    /// waited for again. What a commit adds meanwhile is waited for too.
+    /// waited for again. What a commit adds meanwhile is waited for too. An ask goes out once
+    /// what was committed before it has: one after an effect in doubt waits with the rest.
     pub async fn wait(&self) -> Result<()> {
         let start = self.kept().grown;
         loop {
             if self.kept().grown != start {
                 return Ok(());
             }
-            let out = self.kept().record.out.clone();
-            let mut waits = waits(out, &*self.hub);
+            let (out, due) = {
+                let Kept { record, sent, .. } = &*self.kept();
+                (record.out.clone(), record.out.due(sent))
+            };
+            let mut waits = waits(out, due, &*self.hub);
             let came = tokio::select! {
                 // First: what is waited for is about to be another.
                 biased;

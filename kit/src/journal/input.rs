@@ -74,11 +74,9 @@ impl Lane {
             stored.settled();
             return Ok(None);
         }
-        match self.hub.doc_create(&name, value).await {
-            // The one of this name is this one, where the hub's answer was lost.
-            Ok(_) | Err(HubError::Conflict { .. }) => Ok(Some(stored)),
-            Err(e) => Err(e),
-        }
+        // A conflict: another owner has the lane, and dropped this input.
+        self.hub.doc_create_new(&name, value).await?;
+        Ok(Some(stored))
     }
 
     /// Append a message of the unit's serial durable, whole; acknowledge it after that.

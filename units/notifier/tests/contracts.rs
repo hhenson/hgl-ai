@@ -223,7 +223,12 @@ fn the_urgent_rows_of_the_rules_examples() {
 
 #[test]
 fn the_state_examples_are_accepted_and_bad_ones_refused() {
-    for id in ["doc.state.task.v1", "doc.state.host.v1", "doc.state.day.v1"] {
+    for id in [
+        "doc.state.task.v1",
+        "doc.state.host.v1",
+        "doc.state.host.v2",
+        "doc.state.day.v1",
+    ] {
         let prefix = format!("state/{id}.examples/");
         let (mut ok, mut bad) = (0, 0);
         for (name, text) in CONTRACTS.iter() {

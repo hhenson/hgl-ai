@@ -72,7 +72,9 @@ async fn a_stop_while_an_input_is_stored_leaves_no_document() {
 
 /// A lane whose ask has a large answer, held as the answer's document is written: the lane's
 /// own names it by then.
-async fn answered(hub: &MemoryHub) -> (Arc<Lane>, tokio::task::JoinHandle<()>, Gate, String) {
+async fn answered(
+    hub: &MemoryHub,
+) -> (Arc<Lane>, tokio::task::JoinHandle<Result<()>>, Gate, String) {
     hub.only("req.other.work", &["worker"]);
     let (other, worker) = (hub.connect("other"), hub.connect("worker"));
     let a = Arc::new(lane(hub, "a").await);
@@ -84,7 +86,7 @@ async fn answered(hub: &MemoryHub) -> (Arc<Lane>, tokio::task::JoinHandle<()>, G
     let named = hub.gate("wrote:doc.worker.lane.a");
     let waiting = tokio::spawn({
         let a = a.clone();
-        async move { a.wait().await.unwrap() }
+        async move { a.wait().await }
     });
     let d = other.requests("other").await.unwrap().next().await;
     let d = d.unwrap().unwrap();
@@ -137,7 +139,32 @@ async fn a_wait_that_is_dropped_as_it_stores_an_answer_leaves_no_document() {
     a.done().await.unwrap();
     let worker = hub.connect("worker");
     assert_eq!(inputs(&worker).await, [""; 0]);
-    // The first was created before it was deleted: a write of it that comes only now fails.
-    let of = |w: &crate::hub::memory::Write| w.name == name && w.value.is_null();
-    assert!(hub.writes().iter().any(of));
+    // A create of it that the hub gets only now is refused.
+    let late = worker.doc_create_new(&name, large("answer")).await;
+    assert!(matches!(late, Err(HubError::Conflict { .. })), "{late:?}");
+}
+
+/// The owner is not stopped, only late: its document reaches the hub after the next owner
+/// has cleaned up.
+#[tokio::test]
+async fn a_document_that_comes_after_the_next_owner_is_refused() {
+    let (hub, _) = MemoryHub::scripted();
+    let (_old, waiting, create, _) = answered(&hub).await;
+    let new = lane(&hub, "a").await;
+    let worker = hub.connect("worker");
+    create.open();
+    let late = waiting.await.unwrap();
+    assert!(matches!(late, Err(HubError::Conflict { .. })), "{late:?}");
+    assert_eq!(inputs(&worker).await, [""; 0]);
+    // The ask is still the lane's, with its answer.
+    new.wait().await.unwrap();
+    assert!(matches!(
+        new.cause().await.unwrap(),
+        Some(Cause::Answer {
+            answer: Answer::Reply(_),
+            ..
+        })
+    ));
+    new.done().await.unwrap();
+    assert_eq!(inputs(&worker).await, [""; 0]);
 }

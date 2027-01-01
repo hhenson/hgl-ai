@@ -21,6 +21,7 @@ impl Lane {
         let now = self.hub.clock().now();
         self.write(true, |r| r.out.resolve(sent, now)).await?;
         self.send().await?;
+        self.more.notify_one();
         self.sweep().await.map(drop)
     }
 
@@ -50,6 +51,7 @@ impl Lane {
             (kept.record.epoch.clone(), unsent)
         };
         let mut places = HashMap::new();
+        let any = !unsent.is_empty();
         for one in unsent {
             let from = (self.unit.as_str(), self.key.as_str(), epoch.as_str());
             match one.send(&*self.hub, from).await? {
@@ -57,10 +59,14 @@ impl Lane {
                 Outcome::Unknown(why) => {
                     tracing::warn!(lane = %self.name, %why, "a lane is held");
                     self.write(true, |r| r.out.set_doubt(&one, &why)).await?;
-                    break;
+                    return Ok(places);
                 }
             }
             self.kept().sent.insert(one.number);
+        }
+        if any {
+            // An ask that waited for its turn has it.
+            self.more.notify_one();
         }
         Ok(places)
     }
