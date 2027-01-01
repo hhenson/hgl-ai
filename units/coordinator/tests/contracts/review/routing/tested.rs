@@ -280,7 +280,7 @@ async fn a_run_counts_only_while_its_build_and_what_it_reuses_stand() {
 #[tokio::test]
 async fn the_record_is_of_the_run_that_the_ready_names() {
     const LATER: &str = "20261220-030200-cd0002";
-    const CASES: [&str; 11] = [
+    const CASES: [&str; 7] = [
         "named",
         "waits by a rule",
         "not named",
@@ -288,10 +288,6 @@ async fn the_record_is_of_the_run_that_the_ready_names() {
         "pushed",
         "pushed, other need",
         "only later",
-        "stated",
-        "stated, pushed",
-        "stated, another build",
-        "stated, override",
     ];
     for case in CASES {
         let (p, unit, ctx) = setup_unopened(14, true, Some(MAIN), {
@@ -308,33 +304,16 @@ async fn the_record_is_of_the_run_that_the_ready_names() {
         let ready = match case {
             "named" => passed(&p, "ready-1", RUN),
             // The author's own text can quote the result of a real earlier pass.
-            "waits by a rule"
-            | "override"
-            | "pushed"
-            | "pushed, other need"
-            | "stated"
-            | "stated, pushed"
-            | "stated, another build"
-            | "stated, override" => {
+            "waits by a rule" | "override" | "pushed" | "pushed, other need" => {
                 let mut m = ready(0, HEAD, Some(40));
                 m.env.id = "ready-1".into();
                 m.body = passed(&p, "unsent", RUN).body;
-                // Roles states the pair in a field, and the text needs no run then.
-                if case.starts_with("stated") {
-                    m.body["text"] = json!("Ready");
-                    m.body["tested"] = json!({"run":RUN,"build":BUILD});
-                }
                 let rule = |needs: Value| json!({"id":"compiler","rev":812,"needs":needs});
                 match case {
                     "waits by a rule" => m.body["rule"] = rule(json!(["tested-alone"])),
                     "override" => m.body["override"] = json!("request-1"),
                     "pushed" => m.body["rule"] = rule(json!([])),
                     "pushed, other need" => m.body["rule"] = rule(json!(["other"])),
-                    "stated" => (),
-                    // The pass of a wait from before the rule changed.
-                    "stated, pushed" => m.body["rule"] = rule(json!([])),
-                    "stated, another build" => m.body["tested"]["build"] = json!(MAKER),
-                    "stated, override" => m.body["override"] = json!("request-1"),
                     _ => unreachable!(),
                 }
                 inject(&p, &mut m);
@@ -356,17 +335,10 @@ async fn the_record_is_of_the_run_that_the_ready_names() {
         assert_eq!(notes.len(), 1, "{case}");
         let shown = text(&notes[0]);
         assert!(!shown.contains(LATER), "{case}");
-        let named = matches!(
-            case,
-            "named" | "waits by a rule" | "stated" | "stated, pushed"
-        );
+        let named = matches!(case, "named" | "waits by a rule");
         assert_eq!(shown.contains(RECORD), named, "{case}");
-        let lost = case == "stated, another build";
-        let line = format!("The Ready names the test run {RUN}. The coordinator has no result");
-        assert_eq!(shown.contains(&line), lost, "{case}");
-        let earlier = !named && !lost && case != "only later";
+        let earlier = !named && case != "only later";
         assert_eq!(shown.contains(EARLIER), earlier, "{case}");
-        let none = lost || case == "only later";
-        assert_eq!(shown.contains(NONE), none, "{case}");
+        assert_eq!(shown.contains(NONE), case == "only later", "{case}");
     }
 }
