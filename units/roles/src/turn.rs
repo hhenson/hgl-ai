@@ -529,14 +529,12 @@ impl Checkout {
         }
     }
 
-    /// Keep the Ready for the turn that brings the same order again. Without an order no turn
-    /// could send it.
-    fn keep_unsent(&self, build: Choice, said: note_send::Said) -> Result<()> {
-        self.journal(|rec| {
-            let order = rec.order.clone().context("no order to send it with")?;
-            rec.unsent = Some(Unsent { order, build, said });
-            Ok(())
-        })?
+    /// Keep the Ready for the turn that brings this turn's order again. [`Self::unsent`] sends
+    /// it for an order that comes alone, so no other request can keep one.
+    fn keep_unsent(&self, j: &Job, build: Choice, said: note_send::Said) -> Result<()> {
+        let order = j.order().filter(|_| j.items().len() == 1);
+        let order = order.context("the request of this turn cannot send it later")?;
+        self.journal(|rec| rec.unsent = Some(Unsent { order, build, said }))
     }
 
     async fn review_limits(
@@ -1596,6 +1594,7 @@ async fn run_held(
                 refresh: refresh.as_deref(),
                 formatted: kept.formatted.as_deref(),
                 format_errors: kept.format_errors(&start),
+                unsent: kept.unsent.as_ref().map(|u| u.said.headline.as_str()),
                 passed: kept.passed(&start),
                 elsewhere: &elsewhere,
                 build: kept.build.as_ref(),
@@ -1689,7 +1688,11 @@ async fn run_held(
     let ready = match events.ready {
         Some(_) if run.error.is_some() || run.quota || control.ended().is_some() => None,
         Some((build, said)) if stands => {
-            if let Err(e) = ck.keep_unsent(build, said) {
+            let kept = ck.journal(|rec| {
+                let order = rec.order.clone();
+                rec.unsent = order.map(|order| Unsent { order, build, said });
+            });
+            if let Err(e) = kept {
                 tracing::warn!("the Ready is not kept, and the model has to ask again: {e}");
             }
             None
@@ -1697,9 +1700,17 @@ async fn run_held(
         Some((choice, said)) if end["refusal"].is_null() => {
             let check = ck.check_ready(j, head, &choice, &said.text);
             let checked = control.step(check).await;
+            let mut limit = limit;
+            // The run took its time, so a short gap of the rules can be over.
+            if checked.is_ok() && rules_unread(&limit).is_some() {
+                let rules = crate::lines::rules(control)
+                    .await
+                    .map_err(|e| e.to_string());
+                limit = ck.review_limits(env, j, &rules, control).await;
+            }
             match (checked, rules_unread(&limit)) {
                 (Err(why), _) => Some(Err(why)),
-                (Ok(_), Some(why)) => match ck.keep_unsent(choice, said) {
+                (Ok(_), Some(why)) => match ck.keep_unsent(j, choice, said) {
                     Ok(()) => {
                         unsent = Some(why);
                         None
@@ -1787,10 +1798,10 @@ async fn unsent_turn(
     if let Some(checkpoint) = checkpoint {
         prepared["checkpoint"] = checkpoint;
     }
-    // Until this turn may act and has the rules, the journal keeps the Ready. It is dropped
-    // before its build is asked for, so one that is stated as refused below is never sent by a
-    // later turn. Where it cannot be dropped nothing is asked for, and the same order can send
-    // it later.
+    // Until this turn may act, has the rules and was not ended, the journal keeps the Ready. It
+    // is dropped before its build is asked for, so one that is stated as refused below is never
+    // sent by a later turn. Where it cannot be dropped nothing is asked for, and the same order
+    // can send it later.
     let dropped = match work::WithoutUnsent::stage(&ck.dir) {
         Ok(dropped) => dropped,
         Err(e) => return Ok(ck.held_back(j, result, draft, &start, &e.to_string(), control)),
@@ -1805,14 +1816,16 @@ async fn unsent_turn(
         .map_err(|e| e.to_string());
     let limits = ck.review_limits(env, j, &rules, control).await;
     let unread = rules_unread(&limits);
+    let checked = crate::review::check_review_size(&ck.trees, &start, limits, control).await;
+    control.heard().await;
     if unread.is_none()
+        && control.ended().is_none()
         && let Err(e) = dropped.commit()
     {
         return Ok(ck.held_back(j, result, draft, &start, &e.to_string(), control));
     }
     let end = json!({"head":start,"branch":"task","pushed":true,"commits":[]});
     draft.round_end(&end, true);
-    let checked = crate::review::check_review_size(&ck.trees, &start, limits, control).await;
     if let Some((why, ending)) = control.ended() {
         fail(j, &mut result, &why, Some(ending));
     } else if let Some(why) = unread {

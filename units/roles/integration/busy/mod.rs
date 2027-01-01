@@ -253,6 +253,34 @@ fn a_kept_ready_outlives_a_role_that_is_killed_while_it_waits_for_the_bridge() {
     f.sends_kept(4);
 }
 
+/// hgl-ai#7933: the end comes while the turn reads the rules, after the bridge's yes.
+#[test]
+fn a_kept_ready_outlives_a_turn_that_is_ended_while_it_reads_the_rules() {
+    let f = Fixture::new();
+    f.keeps_ready();
+    let request = again(&assign(), 3);
+    let bridge = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut role = f
+        .bound_command(&request, &bridge)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    assert!(prepared::serve(&bridge, prepared::accept).is_some());
+    let read = relay::Taken::next(&bridge);
+    let end = json!({"turn":request["turn_id"],"decision":{"action":"end"},"reason":"stuck"});
+    // More than a pipe holds: the write ends once the role has read the end.
+    let lines = format!("{end}\n{}", "\n".repeat(1 << 20));
+    let mut stdin = role.stdin.take().unwrap();
+    stdin.write_all(lines.as_bytes()).unwrap();
+    read.answer(&json!({"ok":{"revision":7,"value":{"context":{}}}}).to_string());
+    let r = f.checked(&request, &prepared::ARGS, role.wait_with_output().unwrap());
+    assert_eq!(r["failure"]["ending"]["kind"], "controller-ended", "{r}");
+    assert!(find(&r, "req.builder.run").is_none(), "{r}");
+    assert!(f.journal_has("unsent"));
+    f.sends_kept(4);
+}
+
 #[test]
 fn a_kept_ready_that_cannot_be_dropped_is_not_asked_for_and_stays() {
     let f = Fixture::new();

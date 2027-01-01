@@ -495,20 +495,28 @@ leaves independent files and merges eligible for checking. A pin turn that finds
 the controller so an implementor can inspect it and submit Ready.
 
 Where the rules cannot be read, the limits of a review are not known and no Ready goes
-out. That is no failure (#7933): the work is pushed, the journal keeps the Ready, and the
-turn ends `clean` with the reason in `why`. The same order again sends it with no run of
-the model, or keeps it once more if the rules still cannot be read. A clean turn's order
-does not come again by itself: the controller sends it with `hgl-ai coordinator again`. A
-Ready that cannot be kept is refused, and so is that of a release pass, which the journal
-does not keep.
+out. A turn that could not read them at its start reads them once more at its end, so a
+short gap holds up nothing. If they still cannot be read, that is no failure (#7933): the
+work is pushed, the journal keeps the Ready, and the turn ends `clean` with the reason in
+`why`. What comes next decides:
+
+| The next turn has | The kept Ready |
+| --- | --- |
+| the same order, unchanged and alone | goes out with no run of the model, or stays kept if the rules still cannot be read |
+| any other note, such as the new assignment of `hgl-ai coordinator again` | is dropped. The prompt says that it did not go out, and the model asks again |
+
+The coordinator sends the same order again only after a failed turn. After a clean one the
+controller uses `hgl-ai coordinator again`. A turn whose request is not one order alone
+cannot keep its Ready: it is refused. So is that of a release pass.
 
 Where the work is pushed and the round end then refuses the Ready, or cannot ask
 for its build, the turn is `failed` with the ending `crashed`, and
 `failure.ready_refused` has the pushed `head` and the `reason` (#6699). The same
 holds for a turn that brings an order again and cannot ask for the kept Ready's
 build. The journal keeps that Ready until the bridge has accepted the turn and given
-the rules, also where the role is killed, and drops it before the build is asked for. So no later
-turn sends a Ready that was stated as refused. If it cannot be dropped, nothing
+the rules, also where the role is killed or the turn is ended by then, and drops it
+before the build is asked for. So no later turn sends a Ready that was stated as
+refused. If it cannot be dropped, nothing
 is asked for: the turn ends `prep-failed` and the Ready stays kept. A run that
 failed itself, a round end that is owed or refused, a pin updater's turn and one
 that takes in a release pass do not state it.

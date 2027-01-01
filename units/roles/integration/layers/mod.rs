@@ -496,10 +496,35 @@ fn a_resumed_session_without_versions_gets_skills_but_no_layers() {
     assert!(r.get("layers").is_none(), "{r}");
 }
 
-fn denied(bridge: &TcpListener) {
-    let read = Taken::next(bridge);
+fn denied(read: Taken) {
     assert_eq!(read.1["read"], json!({"doc":"doc.rules"}));
     read.answer(&json!({"error":"denied"}).to_string());
+}
+
+fn readable(read: Taken) {
+    assert_eq!(read.1["read"], json!({"doc":"doc.rules"}));
+    read.answer(&json!({"ok":{"revision":7,"value":{"context":{}}}}).to_string());
+}
+
+impl Fixture {
+    /// Run `req`, whose rules cannot be read at its start. `last` answers the read at its end.
+    fn gap(&self, req: &Value, last: fn(Taken)) -> (Value, String) {
+        let r = self.while_held_with(
+            req,
+            &ARGS,
+            |bridge| {
+                denied(Taken::next(bridge));
+                assert!(serve(bridge, accept).is_some());
+            },
+            |held| {
+                std::thread::spawn(move || last(held.taken()));
+            },
+        );
+        for name in ["held", "go"] {
+            fs::remove_file(self.root.join(name)).unwrap();
+        }
+        (r, self.text("prompt"))
+    }
 }
 
 /// hgl-ai#7933: the turn is clean, its work is pushed, and the journal keeps its Ready.
@@ -523,10 +548,7 @@ fn a_worker_whose_rules_cannot_be_read_still_runs() {
     let [_, project] = f.layered();
     let mut req = assign();
     req.as_object_mut().unwrap().remove("layers");
-    let (r, prompt) = f.run_told(&req, &ARGS, |bridge| {
-        denied(bridge);
-        assert!(serve(bridge, accept).is_some());
-    });
+    let (r, prompt) = f.gap(&req, denied);
     ordered(
         &prompt,
         &[
@@ -545,7 +567,7 @@ fn a_worker_whose_rules_cannot_be_read_still_runs() {
         &ARGS,
         |bridge| {
             assert!(serve(bridge, accept).is_some());
-            denied(bridge);
+            denied(Taken::next(bridge));
         },
         |_| panic!("a model ran"),
     );
@@ -553,4 +575,52 @@ fn a_worker_whose_rules_cannot_be_read_still_runs() {
 
     // Once the rules can be read, the same Ready goes out.
     f.sends_kept(3);
+}
+
+#[test]
+fn a_gap_of_the_rules_that_is_over_by_the_end_of_the_turn_holds_up_no_ready() {
+    let f = Fixture::implementor();
+    f.layered();
+    let (r, _) = f.gap(&assign(), readable);
+    assert_eq!(r["outcome"], "clean", "{r}");
+    assert!(r.get("why").is_none(), "{r}");
+    let build = find(&r, "req.builder.run").expect("a Ready build");
+    assert_eq!(build["body"]["head"], f.head());
+    assert!(!f.journal_has("unsent"));
+}
+
+/// What `hgl-ai coordinator again` sends is an assignment with a text of its own.
+#[test]
+fn a_new_assignment_tells_the_model_that_the_kept_ready_did_not_go_out() {
+    let f = Fixture::implementor();
+    f.layered();
+    let (r, prompt) = f.gap(&assign(), denied);
+    unsent(&f, &r);
+    let told = "The Ready that an earlier turn asked for did not go out";
+    assert!(!prompt.contains(told), "{prompt}");
+
+    let mut next = again(&assign(), 2);
+    next["notes"][0]["note"]["body"]["text"] =
+        "[coord] Assign demo#12, by the controller's word: the rules are back".into();
+    let (r, prompt) = f.placed(&next, &json!({}));
+    assert!(prompt.contains(told), "{prompt}");
+    assert!(prompt.contains("Its headline was: Sooner."), "{prompt}");
+    let build = find(&r, "req.builder.run").expect("a Ready build");
+    assert_eq!(build["body"]["head"], f.head());
+    assert!(!f.journal_has("unsent"));
+}
+
+/// The assignment before it is in the journal, and its replay must not send this Ready.
+#[test]
+fn a_ready_of_a_turn_without_an_order_is_refused_where_the_rules_cannot_be_read() {
+    let f = Fixture::implementor();
+    f.layered();
+    let (r, _) = f.placed(&assign(), &json!({}));
+    assert!(find(&r, "req.builder.run").is_some(), "{r}");
+    let mut next = again(&assign(), 2);
+    next["notes"][0]["note"]["env"]["kind"] = "note.said".into();
+    let (r, _) = f.gap(&next, denied);
+    refused_ready(&f, &r, "the rules were not read: denied");
+    refused_ready(&f, &r, "the request of this turn cannot send it later");
+    assert!(!f.journal_has("unsent"));
 }
