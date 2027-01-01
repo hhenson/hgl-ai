@@ -446,6 +446,12 @@ impl Denials {
     }
 }
 
+#[derive(serde::Deserialize)]
+struct ConsumerPage<T> {
+    total: usize,
+    consumers: Option<Vec<T>>,
+}
+
 impl Conn {
     fn denial(&self, subject: &str) -> HubError {
         HubError::Denied {
@@ -484,26 +490,55 @@ impl Conn {
         }
     }
 
+    // Client::request inherits the document wait. Bound one non-document
+    // reply at a time, so progress on one page never shortens the next.
+    async fn reply<T>(&self, what: &str, call: impl Future<Output = T>) -> Result<T> {
+        if self.doc_wait.is_some() {
+            tokio::time::timeout(SIGNAL_WAIT, call)
+                .await
+                .map_err(|_| self.away(format!("{what}: no answer")))
+        } else {
+            Ok(call.await)
+        }
+    }
+
     async fn retry<T, F: Future<Output = Result<T>>>(
         &self,
         subject: &str,
         mut attempt: impl FnMut() -> F,
     ) -> Result<T> {
+        self.retry_operation(subject, || {
+            let call = Box::pin(attempt());
+            async move { self.reply(subject, call).await? }
+        })
+        .await
+    }
+
+    // Compound operations bound each reply themselves.
+    async fn retry_operation<T, F: Future<Output = Result<T>>>(
+        &self,
+        subject: &str,
+        mut attempt: impl FnMut() -> F,
+    ) -> Result<T> {
         self.recovery
-            .run(&self.url, subject, || {
-                let call = Box::pin(attempt());
-                self.guarded(subject, async {
-                    // Client::request also carries the document wait. Keep other
-                    // requests within the usual client timeout on this connection.
-                    if self.doc_wait.is_some() {
-                        return tokio::time::timeout(Duration::from_secs(10), call)
-                            .await
-                            .map_err(|_| self.away(format!("{subject}: no answer")))?;
-                    }
-                    call.await
-                })
-            })
+            .run(&self.url, subject, || self.guarded(subject, attempt()))
             .await
+    }
+
+    async fn consumer_pages<T, F: Future<Output = Result<ConsumerPage<T>>>>(
+        &self,
+        subject: &str,
+        mut page: impl FnMut(usize) -> F,
+    ) -> Result<Vec<T>> {
+        let mut all = Vec::new();
+        loop {
+            let offset = all.len();
+            let next = self.retry(subject, || page(offset)).await?;
+            all.extend(next.consumers.unwrap_or_default());
+            if all.len() == offset || all.len() >= next.total {
+                return Ok(all);
+            }
+        }
     }
 
     // connect_waiting leaves the document timeout and any repeat to its caller.
@@ -697,7 +732,7 @@ impl Conn {
         }
         let mut wanted = config.clone();
         wanted.deliver_policy = current.deliver_policy;
-        match stream.update_consumer(wanted).await {
+        match self.reply(&what, stream.update_consumer(wanted)).await? {
             Ok(c) => Ok(Some(c)),
             Err(e) if e.kind() == ConsumerUpdateErrorKind::DoesNotExist => Ok(None),
             Err(e) => Err(self.failed(&what, e)),
@@ -770,7 +805,7 @@ impl Conn {
         created: time::OffsetDateTime,
         what: &str,
     ) -> Result<Option<PullConsumer>> {
-        match stream.update_consumer(config).await {
+        match self.reply(what, stream.update_consumer(config)).await? {
             Ok(c) if c.cached_info().created == created => Ok(Some(c)),
             Ok(c) => {
                 // After a restart JetStream 2.15.3 can reply with the recovery
@@ -1288,7 +1323,7 @@ impl NatsHub {
                 .attempt(&conn.url, &what, conn.guarded(subject, send()))
                 .await
         } else {
-            conn.retry(subject, send).await
+            conn.retry_operation(subject, send).await
         };
         let ack = match ack {
             Err(HubError::Conflict { .. }) if first => return Ok(None),
@@ -3237,11 +3272,23 @@ impl Hub for NatsHub {
     async fn note_readers(&self) -> Result<Vec<(String, Vec<String>)>> {
         let conn = &self.conn;
         let own = consumer_name(&conn.identity, "");
-        let stream = conn.stream(NOTES).await?;
-        let subject = format!("{API_PREFIX}.CONSUMER.LIST.{NOTES}");
-        let listed = conn.retry(&subject, || async {
-            let all = stream.consumers().try_collect::<Vec<_>>().await;
-            all.map_err(|e| conn.failed("listing the note readers", e))
+        let api = format!("CONSUMER.LIST.{NOTES}");
+        let subject = format!("{API_PREFIX}.{api}");
+        let listed = conn.consumer_pages(&subject, |offset| {
+            let api = api.clone();
+            async move {
+                use jetstream::response::Response;
+                let what = "listing the note readers";
+                let response: Response<ConsumerPage<jetstream::consumer::Info>> = conn
+                    .js
+                    .request(api, &serde_json::json!({ "offset": offset }))
+                    .await
+                    .map_err(|e| conn.failed(what, e))?;
+                match response {
+                    Response::Ok(page) => Ok(page),
+                    Response::Err { error } => Err(conn.failed(what, error)),
+                }
+            }
         });
         let mut readers: Vec<_> = (listed.await?.into_iter())
             .filter_map(|info| {
@@ -3275,7 +3322,7 @@ impl Hub for NatsHub {
         let created = info.created;
         let mut first = Some(info);
         let subject = format!("{API_PREFIX}.CONSUMER.CREATE.{NOTES}.{name}");
-        Box::pin(conn.retry(&subject, || {
+        Box::pin(conn.retry_operation(&subject, || {
             let initial = first.take();
             let name = &name;
             async move {
@@ -4110,6 +4157,40 @@ mod tests {
             denials: Arc::default(),
             reads: None,
             writes_notes: false,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn each_consumer_page_gets_its_own_reply_timeout() {
+        let conn = silent_conn(Some(Duration::from_secs(60))).await;
+        for lose_second in [false, true] {
+            let mut offsets = Vec::new();
+            let start = tokio::time::Instant::now();
+            let listed = conn
+                .consumer_pages("list", |offset| {
+                    offsets.push(offset);
+                    let lose = lose_second && offsets.len() == 2;
+                    async move {
+                        if lose {
+                            std::future::pending::<()>().await;
+                        }
+                        tokio::time::advance(Duration::from_secs(4)).await;
+                        Ok(ConsumerPage {
+                            total: 3,
+                            consumers: Some(vec![offset]),
+                        })
+                    }
+                })
+                .await
+                .unwrap();
+            assert_eq!(listed, [0, 1, 2]);
+            if lose_second {
+                assert_eq!(offsets, [0, 1, 1, 2]);
+                assert_eq!(start.elapsed(), Duration::from_secs(23));
+            } else {
+                assert_eq!(offsets, [0, 1, 2]);
+                assert_eq!(start.elapsed(), Duration::from_secs(12));
+            }
         }
     }
 

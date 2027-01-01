@@ -297,7 +297,7 @@ impl Conn {
             // from one request at the directory's original sequence.
             let body = body.to_string();
             let page = self
-                .retry(subject, || self.direct_page(subject, &body))
+                .retry_operation(subject, || self.direct_page(subject, &body))
                 .await?;
             let mut last = 0;
             for m in page {
