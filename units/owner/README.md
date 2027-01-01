@@ -15,8 +15,9 @@ recorded on it once, and its seat gets the answer as a note. Conversations too.
   `evt.deploy.rolled_back.v1` (what came of them).
 - Sends `req.forge.write.v2`, `req.rules.set.v1`, `req.builder.again.v2`, `req.tester.again.v1`,
   `req.bridge.run.v1`, `req.lander.land.v1` and `req.deploy.roll.v1`.
-- Looks up by its id the `note.wake.v1` that a message of the deputy answers. For that a row of
-  `contracts/owner/hub.toml` lets it read the notes.
+- Looks up by its id the `note.wake.v1` that a message of the deputy answers. It needs the read
+  of the stream `NOTE` for that, by a row of `contracts/owner/hub.toml`. Until it has that, a
+  wake opens no conversation.
 - Commands: the group `thread` (below).
 
 ## From an answer to its note
