@@ -188,15 +188,16 @@ impl Lander {
                 view: looked.with_news(&tail.events),
                 ..Default::default()
             };
-            let head = heads.get(&pull_ref(ask.pr)).map(String::as_str);
-            let mut why = at_head(ask, head).err().map(|e| (1, e));
-            found.unknown = why.is_some() && head.is_none();
-            if why.is_none()
-                && let Some(view) = &found.view
-            {
+            // As the look does: a change that is over can have lost its pull ref too.
+            let mut why = found.view.as_ref().and_then(|view| {
                 let pull =
                     crate::history::task_through(&view.events, &ask.repo, ask.pr, view.through);
-                why = over(ask, view, pull.visit_task()).map(|e| (1, e));
+                over(ask, view, pull.visit_task()).map(|e| (1, e))
+            });
+            if why.is_none() {
+                let head = heads.get(&pull_ref(ask.pr)).map(String::as_str);
+                why = at_head(ask, head).err().map(|e| (1, e));
+                found.unknown = why.is_some() && head.is_none();
             }
             if why.is_none() {
                 // No answer of the hub is no evidence: the look fails then.
@@ -204,7 +205,7 @@ impl Lander {
                 let same = doc.as_ref().is_some_and(|d| Some(d.revision) == risk_at);
                 if found.view.is_some() || !same {
                     let view = found.view.as_ref().unwrap_or(looked);
-                    match current_labels(ask, &s.full(&ask.repo), view, doc) {
+                    match current_labels(ask, &s.full(&ask.repo), view, doc.as_ref()) {
                         Ok(labels) => why = self.held(ask, &labels).filter(|_| heeds),
                         // Nothing shows that it is not held, as in the look.
                         Err(e) => {
@@ -246,7 +247,7 @@ impl Lander {
         group: &mut Group<'_, '_>,
         found: &mut [Reread],
         roots: &mut BTreeSet<String>,
-    ) -> Result<BTreeMap<String, (String, anyhow::Error)>> {
+    ) -> Result<review::PathFailures> {
         if !lane.flow_destination {
             roots.clear();
             return Ok(BTreeMap::new());
@@ -311,6 +312,23 @@ impl Lander {
         Ok(false)
     }
 
+    /// Without the survey of the look, so that all is read now.
+    #[inline(never)]
+    fn judge_again<'f>(
+        &'f self,
+        lane: &'f mut Lane,
+        s: &'f Settings,
+        ask: &'f LandAsk,
+        answered: &'f Asked,
+        view: &'f View,
+        path_failure: Option<(String, anyhow::Error)>,
+    ) -> futures::future::LocalBoxFuture<'f, Result<Judged>> {
+        let pull = crate::history::task_through(&view.events, &ask.repo, ask.pr, view.through);
+        let seen = (view, pull.visit_task());
+        let work = self.judge(lane, s, ask, Ok(answered), seen, path_failure, None);
+        Box::pin(crate::git::preview(work))
+    }
+
     /// Judge it on the shorter prefix. The receiver is not asked again: its answer is of this
     /// look, and it refuses a later change at the push.
     async fn readmit<'a>(
@@ -327,10 +345,9 @@ impl Lander {
             view,
             ..
         } = member;
-        let pull = crate::history::task_through(&view.events, &ask.repo, ask.pr, view.through);
-        let seen = (&view, pull.visit_task());
-        let mut judged =
-            Box::pin(self.judge(lane, s, ask, Ok(&answered), seen, path_failure)).await?;
+        let mut judged = self
+            .judge_again(lane, s, ask, &answered, &view, path_failure)
+            .await?;
         judged.batch = Some(lane.batch);
         judged.standing.word = lane.words.get(&ask.request).cloned();
         let flow = judged.standing.flow.clone().filter(|f| f.mark.is_some());
@@ -385,7 +402,7 @@ fn current_labels(
     ask: &LandAsk,
     full: &str,
     view: &View,
-    doc: Option<hgl_ai_kit::Doc>,
+    doc: Option<&hgl_ai_kit::Doc>,
 ) -> Result<Vec<String>> {
     let target = Target {
         repo: &ask.repo,
@@ -401,7 +418,7 @@ fn current_labels(
         issues: &view.issues,
         seen: &seen,
     };
-    let (_, labels) = risk::labels_of(doc.context(risk::NONE)?, target, full, &read)?;
+    let (_, labels) = risk::from_doc(doc, target, full, &read, None)?;
     Ok(labels.pr.current)
 }
 

@@ -45,7 +45,7 @@ impl Stay {
     }
 }
 
-fn key(repo: &str, pr: u64) -> Result<String> {
+pub(crate) fn key(repo: &str, pr: u64) -> Result<String> {
     let repo = hub::key_token(repo).map_err(anyhow::Error::msg)?;
     Ok(format!("doc.forge.risk.{repo}.{pr}"))
 }
@@ -136,8 +136,12 @@ pub(crate) async fn issues(
     pr: u64,
 ) -> Result<(Issues, BTreeSet<u64>)> {
     let doc = hub.doc_get(&key(repo, pr)?).await?;
-    let value = doc.map(|d| d.value).unwrap_or_default();
-    Ok((named(&value), within(&value["read"], full, pr).collect()))
+    Ok(subjects(doc.as_ref(), full, pr))
+}
+
+pub(crate) fn subjects(doc: Option<&Doc>, full: &str, pr: u64) -> (Issues, BTreeSet<u64>) {
+    let value = doc.map_or(&Value::Null, |d| &d.value);
+    (named(value), within(&value["read"], full, pr).collect())
 }
 
 /// The subjects in the repository `full` beside the pull request, which the
@@ -238,7 +242,22 @@ pub(crate) async fn labels(
     proof: Option<&Proof>,
 ) -> Result<(At, Labels)> {
     let doc = document(hub, t.repo, t.pr).await?;
-    let doc = doc.context(NONE)?;
+    from_doc(doc.as_ref(), t, full, read, proof)
+}
+
+pub(crate) async fn document(hub: &dyn Hub, repo: &str, pr: u64) -> Result<Option<Doc>> {
+    Ok(hub.doc_get(&key(repo, pr)?).await?)
+}
+
+/// The labels by this one read of the document.
+pub(crate) fn from_doc(
+    doc: Option<&Doc>,
+    t: Target<'_>,
+    full: &str,
+    read: &Read<'_>,
+    proof: Option<&Proof>,
+) -> Result<(At, Labels)> {
+    let doc = doc.context("the forge has no risk evidence for the pull request")?;
     if let Some(proof) = proof {
         let refresh = &doc.value["read"]["refresh"];
         ensure!(
@@ -250,22 +269,6 @@ pub(crate) async fn labels(
             "the risk evidence is not of this refresh"
         );
     }
-    labels_of(doc, t, full, read)
-}
-
-pub(crate) const NONE: &str = "the forge has no risk evidence for the pull request";
-
-pub(crate) async fn document(hub: &dyn Hub, repo: &str, pr: u64) -> Result<Option<Doc>> {
-    Ok(hub.doc_get(&key(repo, pr)?).await?)
-}
-
-/// The labels by this one read of the document.
-pub(crate) fn labels_of(
-    doc: Doc,
-    t: Target<'_>,
-    full: &str,
-    read: &Read<'_>,
-) -> Result<(At, Labels)> {
     let labels = judge(&doc.value, t, full, read)?;
     let at = At {
         gap: gap(&doc.value),

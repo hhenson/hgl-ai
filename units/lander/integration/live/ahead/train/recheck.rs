@@ -5,9 +5,8 @@ use super::live::enable;
 use super::trial::{forge_list, in_order, main_is_built, pass, pushes, requests, trial};
 use super::units::{FILES, asked_for};
 use super::*;
+use futures::future::LocalBoxFuture;
 use hgl_ai_kit::hub::{EVENTS, memory::Gate};
-use std::cell::Cell;
-use std::pin::pin;
 
 const HELD: &str = "held by the pull request's label hold";
 
@@ -16,6 +15,8 @@ enum Change {
     /// Forge has not told of the push yet.
     Head,
     Closed,
+    /// The pull ref is gone too.
+    ClosedNoRef,
     Hold,
     /// The forge's document still has the labels from before.
     HoldToldOnly,
@@ -33,6 +34,16 @@ fn about(pr: u64, head: Option<String>) -> About {
         head,
         ..Default::default()
     }
+}
+
+/// Trains, with one pull request read after the other: what a look has of the earlier ones is
+/// from before the read at which it is held.
+fn one_by_one(run: &Run) -> Result<()> {
+    enable(run, 16, 4)?;
+    run.fleet.figures(&format!(
+        "batch=16\ntrains=4\ntrain_reads=1\nretry_seconds={RETRY}\nlease_seconds={}",
+        3 * RETRY
+    ))
 }
 
 /// The intake stops behind an event of another change, so that it takes none after it.
@@ -64,9 +75,14 @@ async fn changes(run: &Run, change: Change, pr: u64) -> Result<()> {
             ws.run_checked(&["update-ref", &name, &head], None, None)
                 .await?;
         }
-        Change::Closed => {
+        Change::Closed | Change::ClosedNoRef => {
             let event = Draft::new("evt.forge.pr", json!({"kind":"pull-request-closed"}));
             forge.publish(event.about(about(pr, Some(head)))).await?;
+            if change == Change::ClosedNoRef {
+                let ws = &run.fleet.rig.primary;
+                ws.run_checked(&["update-ref", "-d", &name], None, None)
+                    .await?;
+            }
         }
         Change::Hold | Change::HoldToldOnly => {
             let facts = run.fleet.facts().await?;
@@ -102,14 +118,20 @@ async fn changes(run: &Run, change: Change, pr: u64) -> Result<()> {
 /// The change comes once #34 and #35 were looked at, before the look at #36. The group forms
 /// in that same pass, without #35 alone, and its gate is the only one. The lander's own index
 /// has no event of the change by then.
-async fn forms_without(change: Change, why: &str) -> Result<()> {
+/// Its future is made here, as the stack of a test is small.
+#[inline(never)]
+fn forms_without(change: Change, why: &'static str) -> LocalBoxFuture<'static, Result<()>> {
+    Box::pin(formed_without(change, why))
+}
+
+async fn formed_without(change: Change, why: &str) -> Result<()> {
     let (run, _) = trial(4).await?;
     forge_list(&run, true)?;
-    enable(&run, 16, 4)?;
+    one_by_one(&run)?;
     let base = run.fleet.on(MAIN).await?;
     let old = run.fleet.on("refs/pull/35/head").await?;
     {
-        let mut round = pin!(run.lander.exercise_round("demo"));
+        let mut round = Box::pin(run.lander.exercise_round("demo"));
         let last = "get:doc.forge.risk.demo.36";
         let looking = held_at(&run.hub, round.as_mut(), last, |_| true).await;
         assert!(requests(&run).is_empty());
@@ -198,8 +220,13 @@ async fn a_member_whose_labels_are_not_known_now_is_no_part_of_the_group() -> Re
 }
 
 /// Under landing rules. The heads of #36 and #37 do not have that of #35, but each changes a
-/// path that it changes too. The next look finds the same group.
-async fn dependants_leave(change: Change, needs: &[&str]) -> Result<()> {
+/// path that it changes too.
+#[inline(never)]
+fn shared_path<'f>(change: Change, needs: &'f [&'f str]) -> LocalBoxFuture<'f, Result<Run>> {
+    Box::pin(looked_at_shared_path(change, needs))
+}
+
+async fn looked_at_shared_path(change: Change, needs: &[&str]) -> Result<Run> {
     let files = ["src/a", "src/b", "src/c", "src/d"];
     let rig = super::super::super::repository::change("", None, &[files[0]]).await?;
     let set = set_up(rig, Work::Queued, 6).await?;
@@ -209,10 +236,10 @@ async fn dependants_leave(change: Change, needs: &[&str]) -> Result<()> {
     )?;
     let (run, _) = split_asks(set, &files, "", 4, Some("src/shared")).await?;
     caught_up(&run).await?;
-    enable(&run, 16, 4)?;
+    one_by_one(&run)?;
     flow_needs(&run, needs).await?;
     {
-        let mut round = pin!(run.lander.exercise_round("demo"));
+        let mut round = Box::pin(run.lander.exercise_round("demo"));
         let last = "get:doc.forge.risk.demo.37";
         let looking = held_at(&run.hub, round.as_mut(), last, |_| true).await;
         changes(&run, change, 35).await?;
@@ -220,6 +247,12 @@ async fn dependants_leave(change: Change, needs: &[&str]) -> Result<()> {
         round.await?;
     }
     caught_up(&run).await?;
+    Ok(run)
+}
+
+/// The next look finds the same group.
+async fn dependants_leave(change: Change, needs: &[&str]) -> Result<()> {
+    let run = shared_path(change, needs).await?;
     for look in 1..=2 {
         let saved = run.fleet.hub("lander").doc_get(KEY).await?.unwrap().value;
         if needs.contains(&"tested") {
@@ -260,24 +293,40 @@ async fn what_depends_on_a_held_member_without_tests_leaves_with_it() -> Result<
     dependants_leave(Change::Hold, &["no-hold"]).await
 }
 
-/// The change comes after the look has read the labels of the only member.
+/// It is over, so nothing waits for it, as in the next look.
+#[tokio::test]
+async fn a_closed_member_without_its_ref_keeps_out_no_other() -> Result<()> {
+    let run = shared_path(Change::ClosedNoRef, &["tested", "no-hold"]).await?;
+    let status = told(&run.hub, 35).pop().unwrap();
+    assert!(row(&status, 1).1.contains("PR closed"), "{status:?}");
+    for _ in 0..2 {
+        let saved = run.fleet.hub("lander").doc_get(KEY).await?.unwrap().value;
+        let members = saved["train_gate"]["members"].as_array().unwrap();
+        let prs: Vec<_> = members.iter().map(|m| &m["staged"]["pr"]).collect();
+        assert_eq!(prs, [34, 36, 37]);
+        assert!(saved["review_wait"]["excluded"]["land-36"].is_null());
+        assert_eq!(requests(&run).len(), 1);
+        run.lander.exercise_round("demo").await?;
+    }
+    run.running.stop().await?;
+    Ok(())
+}
+
+/// The look has read the document of the only member, and its index stays behind the change.
 #[tokio::test]
 async fn the_only_member_is_told_the_hold_that_left_no_group() -> Result<()> {
     let (run, _) = trial(1).await?;
     forge_list(&run, true)?;
-    enable(&run, 16, 4)?;
+    one_by_one(&run)?;
     {
-        let mut round = pin!(run.lander.exercise_round("demo"));
-        let reads = Cell::new(0);
-        let labels = |_: &MemoryHub| {
-            reads.set(reads.get() + 1);
-            reads.get() == 2
-        };
+        let mut round = Box::pin(run.lander.exercise_round("demo"));
         let last = "get:doc.forge.risk.demo.34";
-        let looking = held_at(&run.hub, round.as_mut(), last, labels).await;
+        let looking = held_at(&run.hub, round.as_mut(), last, |_| true).await;
+        let intake = stop_intake(&run).await?;
         changes(&run, Change::HoldToldOnly, 34).await?;
         looking.open();
         round.await?;
+        intake.open();
     }
     assert!(requests(&run).is_empty());
     let status = told(&run.hub, 34).pop().unwrap();
