@@ -50,6 +50,8 @@ pub(super) struct Handler {
     pub read: Option<kit::About>,
     /// The thread of the note that started the turn, where that names one.
     pub thread: Option<String>,
+    /// The wake that started the turn, where one did.
+    pub wake: Option<deputy::Wake>,
     /// States the start of a control seat's own turn once its command runs. None: the turn
     /// states that itself, once it is prepared.
     pub starts: Option<Bus>,
@@ -247,6 +249,7 @@ impl Handler {
             confirmed: Default::default(),
             read: None,
             thread: None,
+            wake: None,
             starts: None,
             answered: AtomicBool::new(false),
             warning,
@@ -734,11 +737,24 @@ impl Handler {
                 body.get("note").is_none(),
                 "only the bridge names the note that started the turn"
             );
+            ensure!(
+                body["type"] != "message"
+                    || (body.get("title").is_none() && body.get("issue").is_none()),
+                "only the bridge writes the title and the issue of a message"
+            );
             if !worker
                 && body["type"] == "message"
                 && let Some(note) = self.started_by().await?
             {
                 body["note"] = note;
+                if let Some(wake) = &self.wake {
+                    if let Some(title) = &wake.title {
+                        body["title"] = json!(title);
+                    }
+                    if let Some(issue) = &wake.issue {
+                        body["issue"] = json!(issue);
+                    }
+                }
             }
         }
         if kind == "evt.roles.proposed" {
@@ -3593,6 +3609,71 @@ mod relay_tests {
             let asked = p.hub.stored()[0].decode().unwrap();
             assert!(asked.body.get("note").is_none(), "{role}");
         }
+    }
+
+    /// Unit owner is to open the wake's thread by them (hgl-ai#5138), so they are the bridge's word alone.
+    #[tokio::test(start_paused = true)]
+    async fn a_message_of_a_wakes_turn_has_the_bridges_title_and_issue() {
+        let mut message = question();
+        message["about"]["ask"] = json!("c-1234abcd");
+        message["body"] = json!({"type":"message","text":"Look."});
+        let wake = |title: Option<&str>, issue: Option<&str>| deputy::Wake {
+            title: title.map(str::to_owned),
+            issue: issue.map(str::to_owned),
+        };
+        for (woken, title, issue) in [
+            (
+                Some(wake(Some("Rolled back"), Some("demo#12"))),
+                Some("Rolled back"),
+                Some("demo#12"),
+            ),
+            (
+                Some(wake(Some("Rolled back"), None)),
+                Some("Rolled back"),
+                None,
+            ),
+            // The owner's words started the turn.
+            (None, None, None),
+        ] {
+            let (mut p, mut handler) = relay(deputy::ROLE);
+            handler.wake = woken;
+            let sent = handler.send(&message).await.unwrap();
+            assert_eq!(handler.send(&message).await.unwrap(), sent);
+            assert_eq!(p.hub.stored().len(), 1);
+            let body = p.hub.stored()[0].decode().unwrap().body;
+            assert_eq!(body.get("title").and_then(Value::as_str), title);
+            assert_eq!(body.get("issue").and_then(Value::as_str), issue);
+            assert_eq!(body["note"], "one");
+            let errors = p.check_published(&UnitToml::load(Path::new("unit.toml")).unwrap());
+            assert!(errors.is_empty(), "{errors:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_role_that_writes_a_messages_title_or_issue_is_refused() {
+        let why = "only the bridge writes the title and the issue of a message";
+        let mut message = question();
+        for role in ["designer", deputy::ROLE] {
+            for (key, value) in [("title", "Rolled back"), ("issue", "demo#12")] {
+                let (p, mut handler) = relay(role);
+                // Also the right one.
+                handler.wake = (role == deputy::ROLE).then(|| deputy::Wake {
+                    title: Some("Rolled back".into()),
+                    issue: Some("demo#12".into()),
+                });
+                message["body"] = json!({"type":"message","text":"Look.",key:value});
+                let refused = handler.send(&message).await.unwrap_err();
+                assert_eq!(refused.to_string(), why, "{role} {key}");
+                assert!(p.hub.stored().is_empty());
+            }
+        }
+        // A worker's too.
+        let (p, handler) = bound_relay().await;
+        prepare(&handler).await;
+        message["body"] = json!({"type":"message","text":"Look.","title":"Mine"});
+        let refused = handler.send(&message).await.unwrap_err();
+        assert_eq!(refused.to_string(), why);
+        assert!(p.hub.stored().is_empty());
     }
 
     /// What `hgl-ai act` gives the bridge: each act of the contract, with no note.
