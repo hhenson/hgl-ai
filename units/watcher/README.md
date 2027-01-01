@@ -31,9 +31,13 @@ error and includes `state_errors` alongside `stalls` in JSON.
 ## Host documents
 
 State writes `doc.state.host.v1` or `.v2` under the same key, and the watcher takes both.
-v1 leaves out idle task trees, so `watcher check` fills its lists of largest and
-over-budget trees from v2 alone. A document names no version: one that passes v1 counts
-as v1, also where it passes v2, and its trees are not listed.
+`watcher check` fills its lists of largest and over-budget trees only from a document
+that passes v2 and leaves no tree out. v1 drops idle task trees from `trees`, and State
+keeps every row in `tree_inventory` beside it: where that one is longer, the host is not
+listed. A row whose key names another host, task, repository or kind is left out of the
+lists, and the check names it.
+
+A document names no version. So one that is bad as v2 and good as v1 is taken as v1.
 
 ## A stopped scheduler
 

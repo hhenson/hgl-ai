@@ -27,8 +27,7 @@ use crate::stall::Stall;
 pub const TICK_KIND: &str = "evt.scheduler.tick";
 const HOST_PREFIX: &str = "doc.state.host.";
 const HOST_V2: &str = "doc.state.host.v2";
-/// State writes either under one key. Neither names its version, and a value can pass
-/// both, so v1 comes first: only a value that v1 refuses is known to be v2.
+/// State writes either under one key. Neither names its version, and a value can pass both.
 const HOST_CONTRACTS: [&str; 2] = ["doc.state.host.v1", HOST_V2];
 const SEAT_PREFIX: &str = "doc.state.seat.";
 const TASK_PREFIX: &str = "doc.state.task.";
@@ -59,14 +58,18 @@ impl Picture {
             .map(|(key, why)| format!("{key}: {why}"))
     }
 
-    /// The trees of each host known to be `doc.state.host.v2`, for the largest and the
-    /// over-budget ones. v1 leaves out idle task trees, so a list of it can be wrong.
-    pub fn tree_sizes(&self) -> Vec<HostTree> {
-        self.hosts
-            .iter()
-            .filter(|host| schema::first(&HOST_CONTRACTS, host) == Some(HOST_V2))
-            .flat_map(disk::trees_from_host)
-            .collect()
+    /// The trees of each host whose document is a whole `doc.state.host.v2`, for the
+    /// largest and the over-budget ones, and the keys left out as they name another row.
+    pub fn tree_sizes(&self) -> (Vec<HostTree>, Vec<String>) {
+        let (mut trees, mut misnamed) = (Vec::new(), Vec::new());
+        for host in &self.hosts {
+            if disk::lists_every_tree(host) && schema::accepts(HOST_V2, host) {
+                let (rows, bad) = disk::trees_from_host(host);
+                trees.extend(rows);
+                misnamed.extend(bad);
+            }
+        }
+        (trees, misnamed)
     }
 }
 

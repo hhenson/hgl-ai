@@ -2619,57 +2619,6 @@ async fn placement_entries_override_and_fall_back_individually() {
 }
 
 #[tokio::test]
-async fn each_host_example_of_v1_and_v2_is_taken_and_a_document_of_neither_is_refused() {
-    const IDS: [&str; 2] = ["doc.state.host.v1", "doc.state.host.v2"];
-    let (mem, _) = MemoryHub::scripted();
-    let hub: Arc<dyn Hub> = Arc::new(mem.connect("watcher"));
-    mem.connect("rules")
-        .doc_create("doc.rules.rules", json!({}))
-        .await
-        .unwrap();
-    let state = mem.connect("state");
-    let (mut good, mut bad) = (Vec::new(), Vec::new());
-    for (v, id) in IDS.iter().enumerate() {
-        let dir = format!("state/{id}.examples/");
-        let before = (good.len(), bad.len());
-        for (path, text) in inputs::CONTRACTS.iter() {
-            let Some(file) = path.strip_prefix(&dir) else {
-                continue;
-            };
-            let value: Value = serde_json::from_str(text).unwrap();
-            let name = file.trim_end_matches(".json").replace('/', "-");
-            let key = format!("doc.state.host.v{}-{name}", v + 1);
-            if file.starts_with("ok/") {
-                good.push(key.clone());
-            } else if schema::first(&IDS, &value).is_none() {
-                bad.push(key.clone());
-            } else {
-                // Bad as one version and good as the other.
-                continue;
-            }
-            state.doc_create(&key, value).await.unwrap();
-        }
-        assert!(good.len() > before.0 && bad.len() > before.1, "{id}");
-    }
-    for key in &good {
-        assert_eq!(service::read_doc(hub.clone(), key.clone()).await, Ok(()));
-    }
-    for key in &bad {
-        let refused = service::read_doc(hub.clone(), key.clone()).await;
-        assert!(refused.is_err(), "{key}");
-    }
-    let (_, picture) = service::check_once(hub.as_ref()).await.unwrap();
-    assert_eq!(picture.hosts.len(), good.len());
-    let err = cmd::run_check(hub.as_ref()).await.unwrap_err().to_string();
-    for key in &bad {
-        assert!(err.contains(&format!("{key}: expected")), "{key}: {err}");
-    }
-    for key in &good {
-        assert!(!err.contains(&format!("{key}:")), "{key}: {err}");
-    }
-}
-
-#[tokio::test]
 async fn disk_output_uses_the_current_rules_count() {
     let (mem, clock) = MemoryHub::scripted();
     let watcher = mem.connect("watcher");
@@ -2689,19 +2638,11 @@ async fn disk_output_uses_the_current_rules_count() {
                 "host": "host-a", "updated_at": utc_stamp(clock.now()),
                 "folded": {"place": 1, "id": "h1"},
                 "trees": [
-                    {"kind": "task", "key": "host-a=demo=1", "task": {"repo": "demo", "issue": 1}, "review": false, "size_bytes": 500_000_000, "build_bytes": null},
                     {"kind": "main", "key": "host-a=large", "repo": "large", "size_bytes": 4_000_000_000_u64, "build_bytes": 3_000_000_000_u64},
                     {"kind": "main", "key": "host-a=small", "repo": "small", "size_bytes": 3_000_000_000_u64, "build_bytes": 2_000_000_000_u64}
                 ]
             }),
         )
-        .await
-        .unwrap();
-
-    // v1 leaves out idle task trees, so its trees are in no list.
-    let old = state_example("state/doc.state.host.v1.examples/ok/with-trees.json");
-    mem.connect("state")
-        .doc_create("doc.state.host.build-1", old)
         .await
         .unwrap();
 
@@ -2717,7 +2658,118 @@ async fn disk_output_uses_the_current_rules_count() {
     let with_default = cmd::run_check(&watcher).await.unwrap().text;
     assert!(with_default.contains("host-a=large"));
     assert!(with_default.contains("host-a=small"));
-    assert!(!with_default.contains("hgl-ai#173"), "{with_default}");
+}
+
+/// The lists of `watcher check` for one host with `trees` and State's `inventory` beside it.
+async fn disk_lists(trees: Value, inventory: Option<Value>) -> String {
+    let (mem, clock) = MemoryHub::scripted();
+    mem.connect("rules")
+        .doc_create(
+            "doc.rules.rules",
+            json!({"stall_limits": {"target_budget_gb": 1}}),
+        )
+        .await
+        .unwrap();
+    let mut host = json!({
+        "host": "host-a", "updated_at": utc_stamp(clock.now()), "free_measured": true,
+        "work_root_free_gb": 1, "min_free_gb": 10,
+        "folded": {"place": 1, "id": "h1"}, "trees": trees
+    });
+    if let Some(rows) = inventory {
+        host["tree_inventory"] = rows;
+    }
+    mem.connect("state")
+        .doc_create("doc.state.host.host-a", host)
+        .await
+        .unwrap();
+    let err = cmd::run_check(&mem.connect("watcher")).await.unwrap_err();
+    let text = err
+        .downcast_ref::<command::WithValue>()
+        .unwrap()
+        .text
+        .clone();
+    assert!(text.contains("disk critical on host-a"), "{text}");
+    text
+}
+
+#[tokio::test]
+async fn disk_lists_are_of_a_host_whose_document_leaves_no_tree_out() {
+    let main = json!({"kind": "main", "key": "host-a=demo", "repo": "demo",
+        "size_bytes": 4_000_000_000_u64, "build_bytes": 3_000_000_000_u64});
+    let idle = json!({"kind": "task", "key": "host-a=demo=1",
+        "task": {"repo": "demo", "issue": 1}, "review": false,
+        "size_bytes": 9_000_000_000_u64, "build_bytes": 8_000_000_000_u64});
+    let listed = |text: &str| {
+        let lists = ["build output over 1 GB: ", "largest trees: "];
+        lists.map(|list| text.contains(&format!("{list}host-a=demo")))
+    };
+    // Idle main trees alone pass v1 and v2.
+    let text = disk_lists(json!([main]), None).await;
+    assert_eq!(listed(&text), [true; 2], "{text}");
+    let text = disk_lists(json!([idle, main]), None).await;
+    assert_eq!(listed(&text), [true; 2], "{text}");
+    // v1 drops the idle task tree, and State keeps it beside.
+    let text = disk_lists(json!([main]), Some(json!([idle, main]))).await;
+    assert_eq!(listed(&text), [false; 2], "{text}");
+    // A v1 row that v2 refuses.
+    let mut built = main.clone();
+    built["user"] = json!("builder");
+    let text = disk_lists(json!([built]), None).await;
+    assert_eq!(listed(&text), [false; 2], "{text}");
+}
+
+#[tokio::test]
+async fn a_tree_whose_key_names_another_row_is_left_out_and_named() {
+    let row = |key: &str, more: Value| {
+        let mut row = json!({"key": key, "task": {"repo": "demo", "issue": 12},
+            "review": false, "size_bytes": 4_000_000_000_u64, "build_bytes": 3_000_000_000_u64});
+        row.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        row
+    };
+    let main = |key: &str| {
+        let mut row = row(key, json!({"kind": "main", "repo": "demo"}));
+        row.as_object_mut().unwrap().remove("task");
+        row
+    };
+    let good = [
+        row("host-a=demo=12", json!({})),
+        row("host-a=demo=12=gate", json!({"kind": "gate"})),
+        row("host-a.w1.demo-12", json!({"seat": "w1"})),
+        row(
+            "host-a.w1.demo-12-review",
+            json!({"seat": "w1", "review": true}),
+        ),
+        main("host-a=demo"),
+    ];
+    let bad = [
+        row("host-b=demo=12", json!({})),
+        row("host-a=other=12", json!({})),
+        row("host-a=demo=13", json!({})),
+        row("host-b=demo=12=gate", json!({"kind": "gate"})),
+        row("host-a.w2.demo-12", json!({"seat": "w1"})),
+        row("host-a.w1.demo-13", json!({"seat": "w1"})),
+        row("host-a.w3.demo-12-review", json!({"seat": "w3"})),
+        main("host-a=other"),
+        main("host-b=demo"),
+    ];
+    let key = |row: &Value| row["key"].as_str().unwrap().to_owned();
+    let doc = json!({"host": "host-a", "folded": {"place": 1, "id": "h1"},
+        "trees": good.iter().chain(&bad).collect::<Vec<_>>()});
+    // The schema cannot tell them apart.
+    assert!(schema::accepts("doc.state.host.v2", &doc));
+    let (trees, misnamed) = disk::trees_from_host(&doc);
+    let labels: Vec<_> = trees.into_iter().map(|t| t.label).collect();
+    assert_eq!(labels, good.iter().map(key).collect::<Vec<_>>());
+    assert_eq!(misnamed, bad.iter().map(key).collect::<Vec<_>>());
+
+    let text = disk_lists(json!([good[0], bad[2]]), None).await;
+    for line in text.lines() {
+        let left_out = line.starts_with("trees left out");
+        assert_eq!(line.contains("host-a=demo=13"), left_out, "{text}");
+    }
+    assert!(text.contains("trees left out"), "{text}");
 }
 
 #[tokio::test]

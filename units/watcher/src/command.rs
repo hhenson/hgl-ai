@@ -87,7 +87,15 @@ pub async fn run_check_with_placements(hub: &dyn Hub, fallback: &Placements) -> 
         writeln!(text, "{}", stall.summary).expect("string write");
     }
     let count = picture.rules.watcher.largest as usize;
-    let trees = picture.tree_sizes();
+    let (trees, misnamed) = picture.tree_sizes();
+    if !misnamed.is_empty() {
+        writeln!(
+            text,
+            "trees left out, whose key names another tree: {}",
+            misnamed.join(", ")
+        )
+        .expect("string write");
+    }
     if let Some(budget_gb) = picture.rules.limits().target_budget_gb.filter(|&b| b > 0) {
         let over = disk::over_budget(&trees, budget_gb, count);
         if !over.is_empty() {

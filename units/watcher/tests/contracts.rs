@@ -5,8 +5,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use hgl_ai_kit::testing::{contract, hub_process::OwnedDir, player::Fixtures, schema::Schemas};
-use hgl_ai_watcher::{schema, service, way};
+use hgl_ai_kit::testing::{
+    contract,
+    hub_process::OwnedDir,
+    player::{Fixtures, Player, UnitToml},
+    schema::Schemas,
+};
+use hgl_ai_watcher::{command, schema, service, way};
 use serde_json::{Value, json};
 
 #[path = "support/inputs.rs"]
@@ -89,7 +94,8 @@ async fn the_service() {
     report.assert_clean();
 }
 
-/// Bad as `doc.state.host.v2`, and good as v1, which has the same key and names no version.
+/// Bad as `doc.state.host.v2`, and good as v1, which has the same key and names no version:
+/// v1's `ok/from-bridge-host.json`, which every reader accepts, has a row of each form.
 const BAD_V2_GOOD_V1: [&str; 2] = ["main-with-string-user", "task-with-forged-seat"];
 
 /// Every consumed document contract (`doc.*` in `unit.toml`): all `ok` examples accepted
@@ -117,6 +123,38 @@ async fn the_consumed_documents() {
         assert_eq!(report.findings.len() + 1, before, "{name}");
     }
     report.assert_clean();
+}
+
+/// A check takes each host example into its picture, or names it as unread.
+#[tokio::test]
+async fn a_check_takes_the_host_examples_of_v1_and_v2() {
+    let dir = staged();
+    let unit = UnitToml::load(&dir.path().join("unit.toml")).unwrap();
+    let mut player = Player::new(&roots(dir.path())).unwrap();
+    let (mut cases, findings) = player.doc_cases(&unit);
+    assert!(findings.is_empty(), "{findings:?}");
+    cases.retain(|case| case.id.starts_with("doc.state.host."));
+    let hub = player.connect(&player.identity("watcher"));
+    let rules = player.connect(&player.identity("rules"));
+    let mut seen = std::collections::BTreeSet::new();
+    for case in cases {
+        player.give_doc(&case).await.unwrap();
+        rules
+            .doc_create("doc.rules.rules", json!({}))
+            .await
+            .unwrap();
+        let good = case.good
+            || BAD_V2_GOOD_V1
+                .iter()
+                .any(|name| case.name.ends_with(&format!(".bad-{name}")));
+        let (_, picture) = service::check_once(hub.as_ref()).await.unwrap();
+        assert_eq!(picture.hosts.len(), usize::from(good), "{}", case.from);
+        let refused = command::run_check(hub.as_ref()).await.err();
+        let named = refused.is_some_and(|e| e.to_string().contains(&case.name));
+        assert_eq!(named, !good, "{}", case.from);
+        seen.insert((case.id, case.good));
+    }
+    assert_eq!(seen.len(), 4, "{seen:?}");
 }
 
 /// Every `evt.watcher.stall.v2` example passes or fails the embedded schema checker as marked.
