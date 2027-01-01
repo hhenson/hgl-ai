@@ -48,7 +48,7 @@ use crate::recipe::{Source, source_var};
 /// The largest archive staged.
 pub(crate) const ARCHIVE_BYTES: u64 = 1 << 30;
 /// The bounds of an extracted tree.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Limits {
     /// Entries, the parent directories tar creates included.
     pub entries: usize,
@@ -704,6 +704,11 @@ pub(crate) fn stage(
         }
         let log = log_dir.join(download_log(&s.name));
         let staged = if archives_fd.is_none() && is_dir(&dir_fd, &s.sha256)? {
+            if tools.limits != LIMITS {
+                let tree = open_dir(&dir.join(&s.sha256))?;
+                walk(&tree, &mut Vec::new(), &mut Walk::default(), &tools.limits)
+                    .map_err(|why| format!("source {}: {why}", s.name))?;
+            }
             "cached"
         } else {
             let ex = runs.create()?;

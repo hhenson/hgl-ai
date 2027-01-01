@@ -477,8 +477,12 @@ impl Lander {
         if let Some(change) = &change {
             let ready = judged.standing.can_join();
             if end.is_none() && ready && judged.stands && !untaken {
-                if lane.stack.most > 0 {
-                    ahead.eligible.insert(ask.request.clone(), ask.clone());
+                if lane.stack.most > 0
+                    && let Some(staged) = &judged.staged
+                {
+                    ahead
+                        .eligible
+                        .insert(ask.request.clone(), (ask.clone(), staged.merge.clone()));
                 }
                 lane.stack.add(&ask.request, ask.pr, &ask.head, change);
             }
@@ -512,8 +516,8 @@ impl Lander {
                 && let Some((_, under)) = &judged.base
                 && let Some(main) = &judged.main
                 && let Some(members) = ahead.members(under, &ask.request)
-                && lane.stack.can_land(&members, &lane.changes)
-                && Box::pin(self.land_stack(lane, r, s, &members, main, &tip)).await?
+                && lane.stack.can_land(&members.asks, &lane.changes)
+                && Box::pin(self.land_stack(lane, r, s, members, main, &tip)).await?
             {
                 return Ok(Next::Again);
             }

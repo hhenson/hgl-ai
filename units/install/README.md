@@ -255,6 +255,13 @@ the command line.
    `systemctl --user stop hgl-v3-<component>.service`. In a Mac's seat home
    empty `queue-bridge`, and have the launchd job `org.hgl-ai.v3.bridge`
    stopped (`launchctl print system/org.hgl-ai.v3.bridge` says `not running`).
+   launchd can also keep `spawn scheduled` and start the job every 10 seconds with
+   an empty queue. That counts as stopped where two looks 11 seconds apart say so,
+   no process of the service is seen and no request comes or goes from the first to
+   the second, and root's start script is the bootstrap's own, which refuses
+   without a request. `install stopped bridge` says by this rule
+   whether it is, with exit code 0, and doctor shows `stopped; launchd still tries`.
+   The builder and the tester in the build home have the same rule.
    Settings alone may change while it runs, and
    those that it reads only at its start need a restart. The word may stay in
    the table. The contracts tree, the landing policy, the skills and
@@ -1960,6 +1967,47 @@ The console's key may also change, or go to a login of its own and back, this wa
 and the release under their own logins count as services that run: prepare and apply name them
 with the others.
 
+### Document maintenance
+
+Off by default. As the service login on the hub host, run one supervised
+`install maintain --coordinated SECONDS RECORDS UNIT...` in the foreground.
+List only units for which **every** administrator, restore tool and manual
+procedure follows the exclusion below. Leave a unit out if this cannot be
+assured. Stop older tools before enabling it. No unit grants change.
+
+For example, `install maintain --coordinated 60 100 builder coordinator`
+examines at most 100 records, waits 60 seconds after completion and moves
+to the next history. Both numbers must be positive. Each unit gets a turn
+for settled stuck deliveries. The coordinator gets another for evidence
+part purge markers. Each scan resumes independently up to its original
+ceiling, then starts again from zero. A busy lock or failure skips the turn
+without advancing it. Restarting begins fresh scans. TERM and INT allow
+the current page to finish.
+
+* For a live replacement or restore run `install hold-bucket UNIT` in a
+  terminal on the hub host. Give the unit name, for example `coordinator`.
+  Check that the locked stream printed (`KV_doc_coordinator` in this example)
+  matches the replacement target before starting work in another terminal.
+  Keep the holder running until the server confirms
+  all operations and the restored bucket is verified. Only then type
+  `finished UNIT`. Never remove or restore the lock stream with the bucket.
+  Apply, clear-reads and maintenance take this same per-unit lock.
+* For a whole-store restore, stop maintenance and all admin writers,
+  disable restarts, settle every operation and stop the hub before moving
+  any files. Use `install restore` on the hub directory. It locks the
+  destination exclusively against live work and refuses to overwrite
+  persistent locks. Never swap directories around the locked destination.
+  Keep the installation isolated until the restored store and any locks
+  brought back with it have been checked.
+* After interruption, never expire or steal `MAINT_doc_UNIT`. Stop and
+  fence all holders and their supervisors, including remote administrators.
+  Drain outstanding requests. If completion is uncertain, stop the server
+  completely and restart it isolated with only the recovery administrator.
+  Verify the bucket and settle any partial replacement under the existing
+  lock. Only then use JetStream administration to delete that exact lock
+  stream, confirm deletion and resume work. If any step is uncertain,
+  leave the lock and cleanup disabled.
+
 ### Records of the builder's reads
 
 `install clear-reads` takes away the documents that the kit wrote for each
@@ -1974,8 +2022,9 @@ service login; the services go on. It
   the hub is never held for the whole job;
 - says how many records went and how many keys the bucket then holds, markers included.
 
-Stopped or failed, run it again: it goes on with what is left. Run it again too for the
-records that came since.
+Read failures release the lock once all purges have been confirmed.
+After interruption or an unconfirmed purge, follow Document maintenance
+above for the builder's lock before retrying.
 
 ### Rights from the versions in use
 
@@ -2593,7 +2642,8 @@ the same manifest as before, and older backups still restore. An older
    command is killed, remove that stage by hand: no restore removes a
    directory that it did not make.
    With `--replace`, DEST may hold live data in the layout of a backup. Stop
-   its servers first. What the backup replaces, with the old database's
+   its servers first and follow Document maintenance above for the hub.
+   What the backup replaces, with the old database's
    journals, moves to `.replaced-ID` in DEST and is never deleted. Other
    entries stay. A bad backup or a failed move leaves DEST as it was. It is
    refused if DEST has `repos/`, `app.ini` or `buckets` and the backup does

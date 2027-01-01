@@ -1,0 +1,19 @@
+{
+  "env": {
+    "id": "check-current-compile-ahead-null",
+    "kind": "req.lander.check-rules",
+    "v": 1,
+    "time": "20261231T202000Z",
+    "sender": "rules",
+    "until": "20261231T202100Z",
+    "reply": "_INBOX.rules.check-current-compile-ahead-null"
+  },
+  "body": {
+    "current": {
+      "lander": {
+        "compile_ahead": null
+      }
+    },
+    "proposed": {}
+  }
+}

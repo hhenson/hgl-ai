@@ -1,0 +1,9 @@
+{
+  "id": "check-refused-with-results",
+  "state": "refused",
+  "reason": "No defaults",
+  "value": {
+    "scope": [],
+    "repositories": []
+  }
+}
