@@ -2083,4 +2083,39 @@ async fn the_waiting_builds_of_authors_are_ended_one_by_one() {
     let states: Vec<_> = told.value.as_array().unwrap().iter().collect();
     let states: Vec<_> = states.iter().map(|r| &r["state"]).collect();
     assert_eq!(states, ["not known", "not asked", "ended"]);
+
+    // Any builder acts for a retired one, so no answer for one says nothing of the next.
+    const GONE: [&str; 2] = ["20261218-163500-000020", "20261218-163500-000021"];
+    for (id, host) in GONE.iter().zip(["host-c", "host-d"]) {
+        let name = format!("{PREFIX}{id}");
+        let row = row(id, 21, host, "queued", "implementor");
+        builder.doc_create(&name, row).await.unwrap();
+        let control = format!("doc.builder.control.{host}");
+        let retired = json!({"state":"retired"});
+        builder.doc_create(&control, retired).await.unwrap();
+    }
+    let serve = async {
+        for id in GONE {
+            let ask = requests.next().await.unwrap().unwrap();
+            let m = ask.message.as_ref().unwrap();
+            assert_eq!(m.env.host, None);
+            assert_eq!(m.body["item"]["id"], id);
+            if id == GONE[1] {
+                let reply = Reply::done().body(&m.env.id);
+                other.answer(m, reply).await.unwrap();
+            }
+            ask.ack().await.unwrap();
+            if id == GONE[0] {
+                clock.advance(chrono::Duration::minutes(6));
+            }
+        }
+    };
+    let args = ["end", "--authors", "demo#21", "--reason", "full"];
+    let (done, ()) = tokio::join!(run(&args), serve);
+    let error = done.unwrap_err();
+    let told = error
+        .downcast_ref::<hgl_ai_kit::command::WithValue>()
+        .unwrap();
+    assert_eq!(told.value[0]["state"], "not known");
+    assert_eq!(told.value[1]["state"], "ended");
 }

@@ -67,13 +67,19 @@ impl Worker {
     }
 
     /// `end` of the build `id` of another builder, which is gone and so cannot do it. An
-    /// end that is written is never answered as refused, so this waits for the hub.
-    pub(super) async fn end_of_gone(&self, h: &dyn Hub, id: &str) -> Result<Doc> {
-        self.insist(h, id, || Box::pin(self.try_end_of_gone(h, id)))
+    /// end that is written is never answered as refused, so this waits for the hub. `why`: the
+    /// operator's reason.
+    pub(super) async fn end_of_gone(
+        &self,
+        h: &dyn Hub,
+        id: &str,
+        why: Option<&str>,
+    ) -> Result<Doc> {
+        self.insist(h, id, || Box::pin(self.try_end_of_gone(h, id, why)))
             .await
     }
 
-    async fn try_end_of_gone(&self, h: &dyn Hub, id: &str) -> Result<Doc> {
+    async fn try_end_of_gone(&self, h: &dyn Hub, id: &str, why: Option<&str>) -> Result<Doc> {
         loop {
             let d = get(h, id).await?;
             // Written by an earlier try, whose answer was lost. The builder may be back.
@@ -89,7 +95,9 @@ impl Worker {
             }
             let mut r = d.value;
             end_as_gone(h, &mut r, &host);
-            self.obey_wish(h, &mut r).await?;
+            if let Some(why) = why {
+                self.end_for(h, &mut r, why);
+            }
             match h.doc_update(&d.name, r, d.revision).await {
                 Ok(_) => break,
                 Err(HubError::Conflict { .. }) => {}

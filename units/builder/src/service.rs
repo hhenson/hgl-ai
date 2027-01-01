@@ -612,7 +612,8 @@ impl Worker {
             ..Reply::accepted()
         })
     }
-    async fn end(&self, h: &dyn Hub, id: &str) -> Result<Doc> {
+    /// `why`: the operator's reason, for a build whose builder is gone.
+    async fn end(&self, h: &dyn Hub, id: &str, why: Option<&str>) -> Result<Doc> {
         let d = get(h, id).await?;
         let d = if unplaced(&d.value) {
             // Maybe the end of an earlier delivery, by any builder that stopped after it.
@@ -629,7 +630,7 @@ impl Worker {
             }
             d
         } else {
-            self.end_of_gone(h, id).await?
+            self.end_of_gone(h, id, why).await?
         };
         check_unjudged(id, &d.value)?;
         Ok(d)
@@ -892,7 +893,7 @@ impl Worker {
                 if way == "end" {
                     let reason = field(&m.body, "reason")?;
                     let wished = self.wish_end(h.as_ref(), id, reason).await?;
-                    let ended = self.end(h.as_ref(), id).await;
+                    let ended = self.end(h.as_ref(), id, Some(reason)).await;
                     if wished {
                         self.end_obeyed(h.as_ref(), id).await;
                     }

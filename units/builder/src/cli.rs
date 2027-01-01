@@ -1420,7 +1420,7 @@ async fn end_authors(h: &dyn Hub, of: &str, rest: &[String]) -> Result<Done> {
         let (body, _) = override_body(&args(&id))?;
         let (state, why) = match override_host(h, &body).await {
             Err(error) => ("not asked", Some(error.to_string())),
-            Ok(host) if silent.contains(&host) => ("not asked", None),
+            Ok(Some(host)) if silent.contains(&host) => ("not asked", None),
             Ok(host) => {
                 let request = override_id(host.as_deref());
                 let mut draft = Draft::new("req.builder.override", body).v(3).id(&request);
@@ -1431,7 +1431,8 @@ async fn end_authors(h: &dyn Hub, of: &str, rest: &[String]) -> Result<Done> {
                     Ok(Ok(reply)) if reply.state == State::Refused => ("refused", reply.reason),
                     Ok(Ok(_)) => ("ended", None),
                     unknown => {
-                        silent.insert(host);
+                        // Without a host any builder could have answered.
+                        silent.extend(host);
                         let why = match unknown {
                             Err(error) => error.to_string(),
                             _ => unanswered("override", "end", &request, ""),

@@ -138,6 +138,52 @@ async fn a_build_that_is_overdue_at_a_start_does_not_take_a_free_place() {
     site.worker.drained().await;
 }
 
+/// The place comes free in the same moment, before the build looks again.
+#[tokio::test(start_paused = true)]
+async fn a_build_takes_no_place_that_comes_with_its_deadline() {
+    let site = Site::answering(WAIT).await;
+    site.take(&ask(OLD, HEAD, |_| {})).await;
+    site.waits(OLD, "a TEST slot").await;
+    site.clock.advance(minutes(20));
+    site.test_slots(1);
+    let row = site.ended(OLD).await;
+    assert_eq!(row["reason"], no_place("host-a", WAIT), "{row}");
+    site.worker.drained().await;
+}
+
+/// The builder of another host would obey an ask for the end, so none is written: neither for
+/// an end that is refused nor before one that is not.
+#[tokio::test(start_paused = true)]
+async fn the_end_of_a_gone_builders_build_has_the_reason_and_leaves_no_ask() {
+    let site = Site::answering(WAIT).await;
+    let h = site.h.as_ref();
+    let mut row = site.row(&ask(OLD, HEAD, |_| {})).await;
+    row["host"] = "host-b".into();
+    site.h.doc_create(&key(OLD), row).await.unwrap();
+    let end = json!({"way":"end","item":{"id":OLD},"reason":"hand in"});
+    site.over(OLD, end.clone()).await.unwrap_err();
+    assert!(!site.worker.end_asked(h, OLD).await.unwrap());
+    assert_eq!(site.saved(OLD).await["status"], "queued");
+
+    let control = "doc.builder.control.host-b";
+    let retired = json!({"state":"retired"});
+    site.h.doc_create(control, retired).await.unwrap();
+    let write = site.memory.gate(&format!("put:{}", key(OLD)));
+    let look = async {
+        write.reached().await;
+        assert!(!site.worker.end_asked(h, OLD).await.unwrap());
+        write.open();
+    };
+    let (ended, ()) = tokio::join!(site.over(OLD, end), look);
+    ended.unwrap();
+    let reason = "ended by the operator: hand in";
+    let row = site.saved(OLD).await;
+    assert_eq!(row["reason"], reason, "{row}");
+    assert_eq!(row["away"], "host-b", "{row}");
+    site.check_note(OLD, reason);
+    assert!(!site.worker.end_asked(h, OLD).await.unwrap());
+}
+
 /// A release gets no slot while an input of it is built anew.
 #[tokio::test(start_paused = true)]
 async fn a_build_that_waits_for_its_input_ends_with_an_answer() {

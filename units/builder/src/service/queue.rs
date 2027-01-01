@@ -1398,6 +1398,11 @@ impl Worker {
                 }
                 continue;
             };
+            // A place can come free in the moment that the deadline is due, which goes first.
+            if self.waited_out(h, &asked_for).is_some() {
+                drop((tree, slot));
+                continue;
+            }
             deadline::start(h);
             if self.starts_none() {
                 return Ok(None);

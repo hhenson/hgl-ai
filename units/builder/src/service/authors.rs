@@ -20,6 +20,10 @@ pub(super) fn no_place(host: &str, waited: std::time::Duration) -> String {
     )
 }
 
+fn by_operator(reason: &str) -> String {
+    format!("ended by the operator: {reason}")
+}
+
 /// `r` ends here for good, and its author is told why.
 pub(super) fn answer(h: &dyn Hub, r: &mut Value, reason: &str) {
     not_run(h, r, reason, Some("ended"));
@@ -127,25 +131,31 @@ impl Worker {
 
     /// The operator ends the build `id`. Say so in the ask for its end before its job is
     /// stopped: whoever writes the end reads the reason there, also after a restart. `false`:
-    /// the end is no answer, or this builder is not to write it.
+    /// the end is no answer, or the build is of another host. The builder of that host would
+    /// obey the ask also if the end is refused here, so [`Worker::end_of_gone`] takes the
+    /// reason itself.
     pub(super) async fn wish_end(&self, h: &dyn Hub, id: &str, reason: &str) -> Result<bool> {
-        if self.lane.cfg.waits.get().author_wait.is_zero() {
-            return Ok(false);
+        let row = h.doc_get(&key(id)).await?;
+        let wished = row.is_some_and(|d| {
+            d.value["host"] == self.lane.cfg.host && pending(&d.value) && self.answers(&d.value)
+        });
+        if wished {
+            let ask = json!({"id":id,"reason":reason});
+            owner::replace(h, &handover::end_doc(id), ask).await?;
         }
-        let Some(d) = h.doc_get(&key(id)).await? else {
-            return Ok(false);
-        };
-        let (r, own) = (&d.value, self.lane.cfg.host.as_str());
-        let (true, Some(host)) = (pending(r) && answerable(r), r["host"].as_str()) else {
-            return Ok(false);
-        };
-        // The builder of another host would obey an ask that is refused here.
-        if host != own && !self.is_gone(h, host).await? {
-            return Ok(false);
+        Ok(wished)
+    }
+
+    /// Whether the operator's end of the build `r` is an answer to its author.
+    fn answers(&self, r: &Value) -> bool {
+        !self.lane.cfg.waits.get().author_wait.is_zero() && answerable(r)
+    }
+
+    /// `r` ends without its builder, for the operator's `reason`.
+    pub(super) fn end_for(&self, h: &dyn Hub, r: &mut Value, reason: &str) {
+        if self.answers(r) {
+            answer(h, r, &by_operator(reason));
         }
-        let ask = json!({"id":id,"reason":reason});
-        owner::replace(h, &handover::end_doc(id), ask).await?;
-        Ok(true)
     }
 
     /// Before the end `r` is written: if the operator wished it, it is the last word.
@@ -155,7 +165,7 @@ impl Worker {
         }
         let ask = h.doc_get(&handover::end_doc(field(r, "id")?)).await?;
         if let Some(why) = ask.as_ref().and_then(|d| d.value["reason"].as_str()) {
-            answer(h, r, &format!("ended by the operator: {why}"));
+            answer(h, r, &by_operator(why));
         }
         Ok(())
     }

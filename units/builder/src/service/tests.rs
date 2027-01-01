@@ -488,7 +488,7 @@ async fn end_cancels_a_queued_build_even_with_every_slot_taken() {
     r["head"] = "1".repeat(40).into();
     h.doc_create(&key(FIRST), r).await.unwrap();
     worker.dispatch(h.clone(), FIRST.into());
-    let ended = worker.end(h.as_ref(), FIRST).await.unwrap();
+    let ended = worker.end(h.as_ref(), FIRST, None).await.unwrap();
     assert_eq!(ended.value["status"], "not-run");
     assert_eq!(ended.value["not_run_cause"], "ended");
     worker.drained().await;
@@ -510,7 +510,7 @@ async fn an_end_does_not_wait_for_a_build_whose_last_write_failed() {
         .lock()
         .unwrap()
         .extend([running(FIRST), running(SECOND)]);
-    let end = worker.end(h.as_ref(), FIRST);
+    let end = worker.end(h.as_ref(), FIRST, None);
     tokio::pin!(end);
     assert!(end.as_mut().now_or_never().is_none());
     assert!(cancel.is_cancelled());
@@ -624,7 +624,7 @@ async fn a_build_that_its_builder_lost_is_ended_and_asked_again() {
         h.doc_create(&key(FIRST), lost).await.unwrap();
         // The hub is away as the end is stated.
         memory.cut("evt.builder.not_run", 0);
-        let ended = full_hub::with_time(&clock, worker.end(h.as_ref(), FIRST))
+        let ended = full_hub::with_time(&clock, worker.end(h.as_ref(), FIRST, None))
             .await
             .unwrap()
             .value;
@@ -650,7 +650,7 @@ async fn a_build_that_is_being_ended_is_not_dispatched() {
         .await
         .unwrap();
     let ending = memory.gate(&format!("put:{}", key(FIRST)));
-    let end = worker.end(h.as_ref(), FIRST);
+    let end = worker.end(h.as_ref(), FIRST, None);
     let adopt = async {
         ending.reached().await;
         assert!(worker.active.lock().unwrap().contains_key(FIRST));

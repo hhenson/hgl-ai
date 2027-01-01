@@ -94,7 +94,7 @@ Ready and gate builds go first, so an author's own build can wait for hours.
 With `waits.author_wait` set, one that is queued for that long ends as `not-run` with the reason `no place on HOST after Ns: hand in, or go on without it`.
 What it waits for does not matter: a place, a TEST slot, its checkout, an input of a release or the end of a drain.
 The time counts from `started_at`, also over a restart.
-One that is overdue ends so even if a place is free by then.
+One that is overdue ends so even if a place is free by then or comes free in that moment.
 
 Such an end is an answer.
 The record has `note_owed`, the author gets `note.build.v2`, and `again` by the coordinator is refused with the reason.
@@ -103,6 +103,7 @@ With the setting on, the operator's `override end` of an author's build is an an
 `override end --authors HOST` ends each queued build of an author on that host, and `--authors REPO#N` that of one task.
 One that starts between the listing and its `end` is ended as well.
 A builder that does not answer is not asked again for the rest of its builds, and the command goes on with those of other hosts.
+Any builder ends those of a retired one, so each of these is asked for.
 
 Set it only once the bridge, roles and state read `note.build.v2` (`contracts/README.md`).
 Before that the author would get neither a build nor an answer, so the default is 0.
