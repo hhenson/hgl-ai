@@ -1214,6 +1214,10 @@ uncertain outcome leaves the draft for recovery.
   and `withdraw` name a question. A message leaves no ask open.
 - Into a `message` of a control seat, also in a topic, the bridge writes as `note` the id of
   the note that started the turn, where one alone did. It refuses a `note` that a role wrote.
+- Into a `message` of a turn that a `note.wake` started, it also writes `title` (the wake's, one
+  line, at most 200 characters) and `issue` (`repo#n`, where the wake names both), for unit
+  owner to open the thread by (#5138). It refuses a `title` or an `issue` that any role wrote into
+  a `message`.
 
 The bridge checks encoded size before saving a role event in `events`
 alongside the ask. Identical sends by the same role and sender in one
