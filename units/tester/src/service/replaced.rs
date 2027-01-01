@@ -261,13 +261,15 @@ mod tests {
         Ok(())
     }
 
-    async fn withheld_gate(p: &Player, w: &Worker) -> Result<(Value, String)> {
+    const LEADER: &str = "20261219-101502-bbbbbb";
+
+    /// A gate run that has the result of another run, which is not sent yet.
+    async fn reusing_gate(p: &Player) -> Result<Value> {
         let h = p.connect("tester");
         let build = "20261219-090500-aaaaaa";
         let ready = "20261219-090500-bbbbbb";
-        let leader = "20261219-101502-bbbbbb";
         let mut gate = run(p, OLD, build, "20261219T090000Z").await;
-        let mut source = run(p, leader, ready, "20261219T090000Z").await;
+        let mut source = run(p, LEADER, ready, "20261219T090000Z").await;
         let builder = p.connect("builder");
         let name = format!("{}{build}", lane::BUILDS);
         let mut gate_build = builder.doc_get(&name).await?.unwrap();
@@ -278,11 +280,28 @@ mod tests {
         source["purpose"] = "ready".into();
         source["host"] = "test-b".into();
         source["status"] = "pass".into();
-        h.doc_create(&key(leader), source).await?;
+        h.doc_create(&key(LEADER), source).await?;
         gate["status"] = "pass".into();
         gate["claims"] = json!([{"host":"test-b"}]);
-        gate["reused"] = json!({"from":leader,"host":"test-b","how":"pass"});
+        gate["reused"] = json!({"from":LEADER,"host":"test-b","how":"pass"});
         h.doc_create(&key(OLD), gate.clone()).await?;
+        Ok(gate)
+    }
+
+    /// Replace the run whose result the gate has. The ID that the retry of the gate gets.
+    async fn replace_leader(h: &dyn Hub) -> Result<String> {
+        amend(h, LEADER, |r| {
+            r["replaced"] = json!({"by":"20261219-102000-cccccc","override":"fresh-ready"});
+            Ok(true)
+        })
+        .await?;
+        let hash = crate::lane::digest(format!("{OLD}:withheld-gate").as_bytes());
+        Ok(format!("20261219-101502-{:06x}", hash & 0xffffff))
+    }
+
+    async fn withheld_gate(p: &Player, w: &Worker) -> Result<(Value, String)> {
+        let h = p.connect("tester");
+        let gate = reusing_gate(p).await?;
         let w = w.for_run(&gate);
 
         p.hub.cut("evt.tester.verdict", 0);
@@ -291,14 +310,62 @@ mod tests {
         assert_eq!(saved["sent_end"], true);
         assert_ne!(saved["published"], true);
 
-        amend(h.as_ref(), leader, |r| {
-            r["replaced"] = json!({"by":"20261219-102000-cccccc","override":"fresh-ready"});
-            Ok(true)
-        })
-        .await?;
+        Ok((gate, replace_leader(h.as_ref()).await?))
+    }
 
-        let hash = crate::lane::digest(format!("{OLD}:withheld-gate").as_bytes());
-        Ok((gate, format!("20261219-101502-{:06x}", hash & 0xffffff)))
+    /// hgl-ai#7288: the earlier tester still sends the result of the gate after it gave the
+    /// work up, and the next one has read all runs by then.
+    #[tokio::test(start_paused = true)]
+    async fn a_gate_retry_that_an_earlier_tester_queues_starts_at_the_next_one() -> Result<()> {
+        for occupied in [false, true] {
+            let e = Examples::new();
+            let p = Player::new(&e.roots()).map_err(anyhow::Error::msg)?;
+            let h = p.connect("tester");
+            let dir = tempfile::tempdir()?;
+            let earlier = worker(dir.path());
+            earlier.start(h.clone()).await?;
+            earlier.finish_discovery().await;
+            let gate = reusing_gate(&p).await?;
+            let held = earlier.lane.live.register(OLD, 1)?;
+            for _ in 0..2 {
+                p.hub.cut("evt.tester.verdict", 0);
+            }
+            let result = Ok(serde_json::from_value(gate.clone())?);
+            let own = earlier.for_run(&gate);
+            own.finish_job(h.clone(), OLD, result, Some(held)).await;
+            earlier.quiesce();
+            earlier.hand_over().await;
+
+            let (begin, mut begun) = tokio::sync::mpsc::unbounded_channel();
+            let play: lane::Play = Arc::new(move |r| {
+                begin.send(r["id"].clone()).unwrap();
+                Box::pin(async { bail!("no steps here") })
+            });
+            let next = worker(dir.path());
+            *next.lane.play.lock().unwrap() = Some(play);
+            next.start(h.clone()).await?;
+            next.finish_discovery().await;
+            assert!(next.is_beside(OLD));
+            let mut retry = replace_leader(h.as_ref()).await?;
+            assert!(h.doc_get(&key(&retry)).await?.is_none());
+            if occupied {
+                let mut other = plan::repeat(h.as_ref(), "test-b", &retry, &gate);
+                other["status"] = "pass".into();
+                h.doc_create(&key(&retry), other).await?;
+                let hash = u32::from_str_radix(&retry[16..], 16)?;
+                retry = format!("{}{:06x}", &retry[..16], (hash + 1) & 0xffffff);
+            }
+
+            p.clock.advance(chrono::Duration::seconds(1));
+            assert_eq!(begun.recv().await.unwrap(), *retry);
+            next.drained().await;
+            assert!(begun.try_recv().is_err());
+            assert_eq!(get(h.as_ref(), &retry).await?.value["withheld_gate"], OLD);
+            assert_eq!(get(h.as_ref(), OLD).await?.value["published"], true);
+            earlier.shutdown().await;
+            next.shutdown().await;
+        }
+        Ok(())
     }
 
     async fn close_and_reopen(p: &Player, w: &Worker, h: &dyn Hub, id: &str) -> Result<Value> {

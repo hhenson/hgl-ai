@@ -279,6 +279,7 @@ impl Worker {
         } else {
             // Also a published one: its output may still have to be let age out.
             own.recover(h.as_ref(), id).await?;
+            in_force::take_retry(self, h.as_ref(), &r).await?;
         }
         let Some(t) = task(&r) else { return Ok(()) };
         if r["closed"] == true || closing::is_closed(h.as_ref(), &t).await? {
