@@ -126,11 +126,12 @@ impl Open {
         (reads.count(), rows.collect())
     }
 
-    /// How often the last event judged a task: reviews planned, tasks routed, and picks for
-    /// the queue. Most of that reads nothing of the hub.
-    fn judged(&self) -> [usize; 3] {
+    /// How often the last event judged a task: reviews planned, tasks routed, picks for the
+    /// queue, and reviews of other tasks worked out for the places that they claim. Most
+    /// of that reads nothing of the hub.
+    fn judged(&self) -> [usize; 4] {
         let judged = self.d.kept.take_judged();
-        [judged.planned, judged.routed, judged.picked]
+        [judged.planned, judged.routed, judged.picked, judged.claimed]
     }
 
     /// The pull request of this task closes, and then its issue.
@@ -170,7 +171,7 @@ async fn forty_closed_items_are_one_look_at_the_tasks_that_wait_for_them() {
     let mut sum = 0;
     for (n, m) in &events {
         let (reads, rows) = open.handled(m).await;
-        assert_eq!(open.judged(), [0, 1, 0], "{n}");
+        assert_eq!(open.judged(), [0, 1, 0, 0], "{n}");
         // Its own, and the one that the pool held.
         assert!(
             rows.iter().filter(|row| *row != n).count() <= 1,
@@ -185,9 +186,12 @@ async fn forty_closed_items_are_one_look_at_the_tasks_that_wait_for_them() {
     let (reads, rows) = open.handled(&last).await;
     // The review that waits, and up to three picks for each place: in memory, by the
     // journal, and by a fresh reading. The other 360 of the queue get one in all.
-    let [planned, routed, picked] = open.judged();
+    let [planned, routed, picked, claimed] = open.judged();
     assert!(planned <= 1 && routed <= 3, "{planned} {routed}");
     assert!(picked as u64 <= 3 * CLOSED + 1, "{picked} picks");
+    // Each place given works out the claims of the 100 in hand for its picks, and what
+    // stays in the queue adds none.
+    assert!(claimed as u64 <= (3 * CLOSED + 3) * 100, "{claimed} claims");
     // It gives the places to the next in the queue and lets the review go out that
     // waited. It loads no other review.
     let next: Vec<_> = (QUEUED..QUEUED + CLOSED).collect();
@@ -208,8 +212,9 @@ async fn an_end_by_itself_gives_its_place_at_once() {
     for n in 0..3 {
         for m in open.closed(1000 + 2 * n, FIRST + n) {
             let (reads, rows) = open.handled(&m).await;
-            let [planned, routed, picked] = open.judged();
+            let [planned, routed, picked, claimed] = open.judged();
             assert!(planned <= 1 && routed <= 3 && picked <= 4, "{n}");
+            assert!(claimed <= 6 * 21, "{n}: {claimed} claims");
             assert!(rows.len() <= 4, "{n}: {rows:?}");
             let other = rows.range(FIRST..FIRST + 19).find(|row| **row != FIRST + n);
             assert_eq!(other, None, "{n}");
@@ -278,14 +283,14 @@ async fn a_rule_about_places_looks_at_the_tasks_that_wait_for_one() {
     // Each in the queue says once that it waits for the hold now.
     let (_, rows) = open.handled(&rule(1000, "dispatch_hold.1")).await;
     // One pick finds that the word is another, and one goes on record.
-    assert_eq!(open.judged(), [1, 1, 2 * 31]);
+    assert_eq!(open.judged(), [1, 1, 2 * 31, 1322]);
     let reviews = |rows: &BTreeSet<u64>| rows.range(FIRST..QUEUED).copied().collect::<Vec<_>>();
     assert!(reviews(&rows).iter().all(|n| *n == waits), "{rows:?}");
     // After that, a rule that frees none of them loads none.
     for (seq, key) in [(1001, "dispatch_hold.2"), (1002, "fleet.open_prs.other")] {
         let (_, rows) = open.handled(&rule(seq, key)).await;
         // Of the queue one pick stands for all, since they are alike.
-        assert_eq!(open.judged(), [1, 1, 1], "{key}");
+        assert_eq!(open.judged(), [1, 1, 1, 41], "{key}");
         // The pool held one more, which is saved beside it.
         assert!(
             rows.iter().filter(|n| **n != waits).count() <= 1,
@@ -298,15 +303,15 @@ async fn a_rule_about_places_looks_at_the_tasks_that_wait_for_one() {
     })
     .await;
     open.handled(&rule(1003, "dispatch_hold.1")).await;
-    assert_eq!(open.judged(), [1, 1, 2 * 31]);
+    assert_eq!(open.judged(), [1, 1, 2 * 31, 1322]);
     let (_, rows) = open.handled(&rule(1004, "dispatch_hold.1")).await;
-    assert_eq!(open.judged(), [0, 0, 1]);
+    assert_eq!(open.judged(), [0, 0, 1, 21]);
     assert!(rows.is_empty(), "{rows:?}");
     let (_, rows) = open.handled(&rule(1005, "review")).await;
     assert_eq!(reviews(&rows), (FIRST..=waits).collect::<Vec<_>>());
     // The pool held one of them, which is saved beside it.
     assert!(rows.range(QUEUED..).count() <= 1, "{rows:?}");
-    assert_eq!(open.judged(), [21, 21, 1]);
+    assert_eq!(open.judged(), [21, 21, 1, 441]);
 }
 
 /// The last end is delivered twice. Its copy has a later place, and is no end to come.

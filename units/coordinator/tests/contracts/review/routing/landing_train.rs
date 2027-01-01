@@ -1172,6 +1172,44 @@ async fn a_later_member_releases_what_waits_for_it_alone() {
     keeps_contracts(&mut p, &unit);
 }
 
+/// The first member moves main, so the change that waits for the second needs its review
+/// again, and the reviewer's bridge is silent. The second member leaves that bind its wait.
+#[tokio::test]
+async fn a_later_member_leaves_a_bind_with_no_answer_its_wait() {
+    let (p, _, ctx, answering) = queued(|_| ()).await;
+    let head = "d".repeat(40);
+    let mut member = member_ask();
+    let about = member.env.about.as_mut().unwrap();
+    (about.issue, about.pr, about.head) = (Some(14), Some(42), Some(head.clone()));
+    queue(&p, Some(&member)).await;
+    let mut refused = conflict(43, &asked(&p)[0]);
+    refused.body["blocking_member"] = json!({"pr":42,"head":head,"request":"member"});
+    give(&ctx, &refused).await;
+    let mut a = prefix(&p, &ctx, 45).await;
+    a.body["train_remaining"]["members"][0] =
+        json!({"pr":42,"issue":14,"head":head,"merge_commit":LATER});
+    // The reviewer's model is gone from the mix, so another is bound.
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        let offers = r["mix"][0]["models"].as_array_mut().unwrap();
+        offers.retain(|offer| offer["model"] != NEON);
+    })
+    .await;
+    drop(answering);
+    let (binds, reviews) = (bind_requests(&p).len(), asks(&p).len());
+    let mut b = second(46);
+    b.env.about = member.env.about;
+    for m in [&a, &b, &b] {
+        let done = with_silence(lands(), &p, &ctx, m, "host-b").await;
+        assert_eq!(done, Handled::Done);
+        assert_eq!(bind_requests(&p).len(), binds + 1, "{}", m.place.seq);
+    }
+    assert_eq!(asks(&p).len(), reviews);
+
+    // Its own next try is still to come.
+    p.clock.advance(RETRY);
+    assert_eq!(binds_due(&p, &ctx, 1).await.len(), 1);
+}
+
 #[tokio::test]
 async fn a_closed_unmerged_member_or_a_sendback_releases_the_wait() {
     for close in [true, false] {

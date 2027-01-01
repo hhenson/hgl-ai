@@ -40,7 +40,7 @@ use crate::{
 
 pub(super) const TAP: &str = "tap";
 const PYPI: &str = "check-pypi";
-const FORGE_TAG: &str = "forge-tag";
+pub(super) const FORGE_TAG: &str = "forge-tag";
 const EVENT: &str = "event";
 const PUBLISHED: &str = "evt.release.published";
 
@@ -470,6 +470,7 @@ impl Preparer {
         let (repo, tag, cut) = (out.r.repo.as_str(), &out.tag, &out.cut);
         let is_first = held.run.step(FORGE_TAG).is_none();
         if self.is_on_forge(out).await? {
+            self.keep_turn(repo);
             self.still_stands(out, held).await?;
             self.done(held, FORGE_TAG, is_first).await?;
             return Ok(Looked::On);
@@ -484,6 +485,7 @@ impl Preparer {
             at.as_ref() == Some(cut),
             "GitHub does not show the tag {tag} at the cut any more"
         );
+        self.keep_turn(repo);
         let pushed = self.forge.push_tag(repo, tag, cut).await;
         // As with any push: what counts is what is there.
         if !self.is_on_forge(out).await? {

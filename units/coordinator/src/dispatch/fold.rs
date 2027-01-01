@@ -90,6 +90,7 @@ impl Handling<'_> {
             });
         }
         revision = journal.save(hub, Some(revision)).await?;
+        self.state_wait(hub, journal, &mut revision).await?;
         Ok((outcome, revision))
     }
 
@@ -443,6 +444,8 @@ impl Handling<'_> {
         if m.env.kind == "evt.scheduler.tick" {
             boxed(|| expected::observe(hub, m)).await?;
             boxed(|| self.remind_controller(hub)).await?;
+            // Whatever a wait has missed is found here.
+            boxed(|| self.wake_waiting(hub, None, m.place.seq)).await?;
         }
         boxed(|| self.triage(hub, m)).await?;
         boxed(|| self.refill(hub, m)).await?;
@@ -579,6 +582,10 @@ impl Handling<'_> {
                 {
                     boxed(|| self.route_released(hub, repo, pr, m.place.seq)).await?;
                 }
+                // So can the work of another task, which its worker said.
+                if let Some(task) = &task {
+                    boxed(|| self.wake_waiting(hub, Some(task), m.place.seq)).await?;
+                }
                 // Main moved for each review of the repository. The first member of a
                 // train says so for the whole group.
                 let moved = repo.filter(|_| !follows).map(Look::repo);
@@ -609,6 +616,10 @@ impl Handling<'_> {
             boxed(|| self.route_reviews(hub, m.place.seq, look, closing, own)).await?;
             if let Some(write) = main {
                 write.reviewed(hub).await?;
+            }
+            // Work in hand goes on before a new task starts.
+            if let Some(task) = task.as_ref().filter(|_| landed) {
+                boxed(|| self.wake_waiting(hub, Some(task), m.place.seq)).await?;
             }
             // An end makes room, and so can other rules.
             if rules || began {
@@ -657,6 +668,9 @@ impl Handling<'_> {
             return Ok(result);
         }
         boxed(|| self.route(hub, &task, m.place.seq)).await?;
+        if ended || opened {
+            boxed(|| self.wake_waiting(hub, Some(&task), m.place.seq)).await?;
+        }
         if ended && !(began || answered || opened) {
             self.owe(m.place.seq, Look::waiting()).await;
             return Ok(result);
@@ -1234,6 +1248,9 @@ impl Handling<'_> {
             // the stack of a test's thread.
             match self.boxed_handle_fact(hub, &m, fact).await {
                 Ok(Handled::Done) => {
+                    if let Err(e) = boxed(|| self.wake_for_pull(hub, &m)).await {
+                        return Handled::Stuck(e.to_string());
+                    }
                     let left = match Box::pin(left_free(hub, &self.reading, &m)).await {
                         Ok(left) => left,
                         Err(e) => return Handled::Stuck(e.to_string()),

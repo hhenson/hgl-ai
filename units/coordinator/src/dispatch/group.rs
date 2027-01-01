@@ -217,6 +217,8 @@ impl Handling<'_> {
                 && let Some(w) = &row.routing.group
                 && w.member.pr == pr
                 && events.releases(w)
+                // A bind with no answer has its own next try, which sees the release too.
+                && !again::held(&BIND, hub).await?.contains(&row.task)
             {
                 boxed(|| self.route(hub, &row.task, trigger)).await?;
             }

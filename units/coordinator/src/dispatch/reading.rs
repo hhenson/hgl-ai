@@ -47,6 +47,9 @@ pub struct Judged {
     pub routed: usize,
     /// Picks of an account for a task in the queue.
     pub picked: usize,
+    /// Reviews of other tasks in hand that were worked out for the places that a pick, or
+    /// a review that is routed, has to leave them.
+    pub claimed: usize,
 }
 
 /// The tasks' rows. Only the coordinator writes them, each with a save of the
@@ -650,6 +653,7 @@ impl Reading {
             let mut mains = BTreeMap::new();
             for task in s.in_hand().into_iter().filter(|task| task != current) {
                 let row = &ends[&task];
+                self.kept.judges(|j| j.claimed += 1);
                 let Some(candidate) = row
                     .review
                     .current(&task, rules, landing)
