@@ -81,15 +81,21 @@ impl command::Command for Owner {
                     // command.
                     let own = outbox.keep(words, Local::now(), tuning.waiting())?;
                     let hub = hub.await.map_err(|e| outbox.waits(e))?;
-                    return outbox.send(hub.as_ref(), tuning.answer_wait(), &own).await;
+                    let wait = live.effective(hub.as_ref()).await.answer_wait();
+                    return outbox.send(hub.as_ref(), wait, &own).await;
                 }
                 let hub = hub.await?;
                 match cmd {
                     Cmd::Order(order) => {
-                        order.send(hub.as_ref(), live.refresh().answer_wait()).await
+                        order
+                            .send(
+                                hub.as_ref(),
+                                live.effective(hub.as_ref()).await.answer_wait(),
+                            )
+                            .await
                     }
                     Cmd::Find(order) => {
-                        let wait = live.refresh().answer_wait();
+                        let wait = live.effective(hub.as_ref()).await.answer_wait();
                         order
                             .find(hub.as_ref(), wait, |v| {
                                 find::printed(v, live.forge().as_deref())
@@ -97,12 +103,12 @@ impl command::Command for Owner {
                             .await
                     }
                     Cmd::Since { start, limit } => {
-                        let most = live.refresh().since_lines as usize;
+                        let most = live.effective(hub.as_ref()).await.since_lines as usize;
                         let (most, forge) = (limit.unwrap_or(most), live.forge());
                         Ok(since(hub.as_ref(), &start, most, forge.as_deref()).await?)
                     }
                     Cmd::Import { rows, dry } => {
-                        let tuning = live.refresh();
+                        let tuning = live.effective(hub.as_ref()).await;
                         let dry = dry.then(|| tuning.limits());
                         old::bring(hub.as_ref(), rows, dry, tuning.answer_wait()).await
                     }
