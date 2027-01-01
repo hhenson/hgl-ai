@@ -76,6 +76,8 @@ pub enum BuildStatus {
     NotRun,
     /// Stopped before the end (a signal, a builder shutting down).
     Stopped,
+    /// No test of a fixed main applies here (`evt.tester.verdict.v3`): nothing was judged.
+    Skipped,
 }
 
 /// The bounded, non-judging reasons a running build may be asked to stop for.
@@ -100,6 +102,7 @@ impl BuildStatus {
             BuildStatus::Fail => "fail",
             BuildStatus::NotRun => "not-run",
             BuildStatus::Stopped => "stopped",
+            BuildStatus::Skipped => "skipped",
         }
     }
     pub fn is_final(self) -> bool {
@@ -109,11 +112,11 @@ impl BuildStatus {
         )
     }
     /// Exit status of `hgl-ai build run|wait` (docs/build.md BUILD-4): 0 pass, 1 fail,
-    /// 3 not run.
+    /// 3 not run, or no test that applies.
     pub fn exit_code(self) -> i32 {
         match self {
             BuildStatus::Pass => 0,
-            BuildStatus::NotRun => 3,
+            BuildStatus::NotRun | BuildStatus::Skipped => 3,
             _ => 1,
         }
     }
@@ -265,6 +268,14 @@ pub struct ResourceUse {
 /// One step of a run. Status and diagnostics describe the final attempt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepSummary {
+    /// Original execution, even across several automatic retries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub carried_from: Option<String>,
+    /// The executor verified that this prerequisite changed no files.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unchanged: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tests: Option<Tests>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub resources: Vec<ResourceUse>,
     pub name: String,
@@ -348,6 +359,9 @@ pub const HOST_OOM: &str = "host out of memory";
 impl StepSummary {
     pub fn new(name: impl Into<String>, status: StepStatus) -> Self {
         StepSummary {
+            carried_from: None,
+            unchanged: false,
+            tests: None,
             resources: Vec::new(),
             name: name.into(),
             status,

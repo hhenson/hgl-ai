@@ -409,7 +409,7 @@ impl Handling<'_> {
             {
                 return Err(Unanswered::known(&bind).into());
             }
-            let until = hub.clock().now() + chrono::Duration::seconds(self.bind_seconds.into());
+            let until = hub.clock().now() + chrono::Duration::seconds(self.bind_seconds().into());
             let request = bind.bind();
             let id = request.id.clone().unwrap();
             let Answer::Reply(answer) = self.reading.ask(hub, request, until).await? else {
@@ -450,8 +450,8 @@ impl Handling<'_> {
                         // The earlier write can still win the race. Only a
                         // durable void fences its number. A done reply can
                         // also mean the bridge found the original binding.
-                        let until =
-                            hub.clock().now() + chrono::Duration::seconds(self.bind_seconds.into());
+                        let until = hub.clock().now()
+                            + chrono::Duration::seconds(self.bind_seconds().into());
                         let answer = self.reading.ask(hub, bind.void(), until).await?;
                         evidence = reconcile(
                             (hub, &self.reading),
@@ -524,6 +524,10 @@ impl Handling<'_> {
         journal.row.parked = step.choice.as_ref().err().and_then(Refusal::word);
         journal.row.repo_full =
             step.choice.as_ref().err().and_then(|r| r.cause) == Some(crate::Cause::RepoFull);
+        if step.choice.is_ok() {
+            // Also where a note that waits goes with it.
+            journal.row.waits.end_of(&step.worker.role);
+        }
         if let Some(kept) = step.keeps() {
             // Older rows went by the decision that bound the worker, which is
             // another now.

@@ -100,9 +100,13 @@ impl History {
         if saved.recovery_pending() {
             saved.recovery = std::mem::take(&mut self.recovery);
         }
+        // Both are of this same EVT. A repair can have found a page changed, so the
+        // facts are read again after one.
         if saved.mended.is_none() {
             saved.mended = self.mended.take();
+            saved.shared = std::mem::take(&mut self.shared);
         }
+        saved.stored = self.stored.clone();
         saved.health = self.health.take();
         *self = saved;
         self.report_health();

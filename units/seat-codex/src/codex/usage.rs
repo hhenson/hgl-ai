@@ -6,6 +6,8 @@ use chrono::{DateTime, Utc};
 use hgl_ai_kit::{adaptor::stamp::account_fingerprint, clock::utc_stamp};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -152,12 +154,10 @@ fn codex_limits(sessions: &Path, id: &str) -> Result<CodexLimits, String> {
 }
 
 fn codex_limits_in(sessions: &Path, id: &str, tail: u64) -> Result<CodexLimits, String> {
-    let files = newest_tree(sessions, |n| {
-        n.starts_with("rollout-") && n.ends_with(".jsonl")
-    })
-    .map_err(|e| format!("codex sessions at {}: {e}", sessions.display()))?;
+    let files = newest_rollouts(sessions, ROLLOUTS_TRIED)
+        .map_err(|e| format!("codex sessions at {}: {e}", sessions.display()))?;
     let mut best: Option<CodexLimits> = None;
-    for (written, p) in files.iter().take(ROLLOUTS_TRIED) {
+    for (written, p) in &files {
         if let Some(b) = &best {
             let written = DateTime::<Utc>::from(*written);
             if (b.observed_at - written).num_seconds() > ROLLOUT_MTIME_SLACK_S {
@@ -215,46 +215,52 @@ fn read_rollout(p: &Path, tail: u64) -> std::io::Result<Rollout> {
     }
 }
 
-/// Files over `dir` and its subdirectories (symbolic links not followed), with each
-/// file's modification time. Not what `forget` still copies: it is in the binding too, or
-/// was cut off, and its time can be that of the copy.
-fn newest_tree(
-    dir: &Path,
-    keep: impl Fn(&str) -> bool,
-) -> std::io::Result<Vec<(SystemTime, PathBuf)>> {
-    let mut found = Vec::new();
-    let mut todo = vec![dir.to_path_buf()];
+/// The newest `most` rollouts under `dir` (symbolic links not followed), newest first, with
+/// each one's modification time; of one time, the last path first. Not what `forget` still
+/// copies: it is in the binding too, or was cut off, and its time can be that of the copy.
+/// Nor is there a rollout among the forgotten marks, or in a binding but in its `sessions`.
+fn newest_rollouts(dir: &Path, most: usize) -> std::io::Result<Vec<(SystemTime, PathBuf)>> {
+    // The oldest of them is on top.
+    let mut newest = BinaryHeap::new();
+    let mut todo = vec![(dir.to_path_buf(), false)];
     if !dir.symlink_metadata()?.is_dir() {
         return Err(std::io::Error::other("invalid sessions directory"));
     }
     std::fs::read_dir(dir)?;
-    while let Some(d) = todo.pop() {
+    while let Some((d, binding)) = todo.pop() {
         let Ok(rd) = std::fs::read_dir(&d) else {
             continue;
         };
+        let top = d == dir;
         for e in rd.flatten() {
             let Ok(t) = e.file_type() else { continue };
+            let name = e.file_name();
+            let Some(name) = name.to_str() else { continue };
             if t.is_dir() {
-                if d != dir || e.file_name() != super::session::ENDING {
-                    todo.push(e.path());
+                let skip = if top {
+                    matches!(name, super::session::ENDING | ".forgotten")
+                } else {
+                    binding && name != "sessions"
+                };
+                if !skip {
+                    todo.push((e.path(), top && super::auth::is_binding_key(name)));
                 }
-            } else if t.is_file() && e.file_name().to_str().is_some_and(&keep) {
-                found.push((mtime(&e.path()), e.path()));
+            } else if t.is_file() && name.starts_with("rollout-") && name.ends_with(".jsonl") {
+                newest.push(Reverse((mtime(&e.path()), e.path())));
+                if newest.len() > most {
+                    newest.pop();
+                }
             }
         }
     }
-    Ok(sorted(found))
+    let newest = newest.into_sorted_vec();
+    Ok(newest.into_iter().map(|Reverse(file)| file).collect())
 }
 
 fn mtime(p: &Path) -> SystemTime {
     std::fs::metadata(p)
         .and_then(|m| m.modified())
         .unwrap_or(SystemTime::UNIX_EPOCH)
-}
-
-fn sorted(mut v: Vec<(SystemTime, PathBuf)>) -> Vec<(SystemTime, PathBuf)> {
-    v.sort_by(|a, b| b.cmp(a));
-    v
 }
 
 /// A window name: `5h`, `week`, or `<minutes>m`.
@@ -575,6 +581,46 @@ mod tests {
         assert_eq!(used(), 40.0);
         turn(3, 50.0, "2026-11-27T14:00:00Z");
         assert_eq!(used(), 50.0);
+    }
+
+    /// hgl-ai#7496: only the newest are held, in the order of a sort of all of them, and only
+    /// directories that can have a rollout are read.
+    #[test]
+    fn the_newest_rollouts_are_found_where_rollouts_are() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        let put = |dir: &str, name: &str, time: &str| {
+            let dir = root.join(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            rollout(&dir, &format!("rollout-{name}.jsonl"), &[], time)
+        };
+        let (old, tie, new) = (
+            "2026-11-27T10:00:00Z",
+            "2026-11-27T11:00:00Z",
+            "2026-11-27T12:00:00Z",
+        );
+        let key = "worker.impl.demo.12.1";
+        let day = format!("{key}/sessions/2026/11/27");
+        let ended = format!(".ended/{key}.20261201T000000000Z");
+        let want = [
+            put(&ended, "a", new),
+            put(&day, "c", tie),
+            put(&day, "b", tie),
+            put("2026/11/27", "d", tie),
+            put(&day, "e", old),
+        ];
+        for other in [
+            ".forgotten".into(),
+            ".ending/x".into(),
+            format!("{key}/captures"),
+        ] {
+            put(&other, "z", "2026-11-28T00:00:00Z");
+        }
+        for most in 0..=want.len() + 1 {
+            let found = newest_rollouts(root, most).unwrap();
+            let found: Vec<_> = found.into_iter().map(|(_, path)| path).collect();
+            assert_eq!(found, want[..most.min(want.len())], "{most}");
+        }
     }
 
     #[test]

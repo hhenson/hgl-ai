@@ -16,7 +16,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use async_nats::jetstream::{consumer::DeliverPolicy, stream::Stream};
+use async_nats::StatusCode;
+use async_nats::jetstream::consumer::{DeliverPolicy, PullConsumer, pull::BatchConfig};
+use async_nats::jetstream::stream::Stream;
 use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt};
 use hgl_ai_kit::hub::cred::Credential;
@@ -636,6 +638,8 @@ enum Fault {
     Drop,
     End,
     CorruptGet,
+    /// Answer the request after a batch that ends with the mark with 503.
+    NoResponder,
 }
 
 /// Drop a delivery, end its pull early, or corrupt a matching raw GET response.
@@ -647,7 +651,7 @@ async fn line(
 ) -> (String, Arc<AtomicBool>) {
     let to = url.strip_prefix("nats://").unwrap().to_owned();
     let mark = match fault {
-        Fault::CorruptGet => mark.as_bytes().to_vec(),
+        Fault::CorruptGet | Fault::NoResponder => mark.as_bytes().to_vec(),
         _ => format!("{mark}\r\n").into_bytes(),
     };
     let lost = Arc::new(AtomicBool::new(false));
@@ -664,6 +668,7 @@ async fn line(
                 let hub = TcpStream::connect(to).await.unwrap();
                 let (from_hub, mut to_hub) = hub.into_split();
                 let mut from_hub = BufReader::new(from_hub);
+                let mut refuse = false;
                 let down = async {
                     loop {
                         let mut frame = Vec::new();
@@ -685,6 +690,21 @@ async fn line(
                             .take_if(|(_, _, text)| has(text.as_bytes()))
                         {
                             assert!(stream.delete_message(seq).await.unwrap());
+                        }
+                        if matches!(fault, Fault::NoResponder) {
+                            if refuse && frame.starts_with(b"HMSG ") {
+                                refuse = false;
+                                seen.store(true, Ordering::SeqCst);
+                                let head = String::from_utf8_lossy(&frame);
+                                let to: Vec<_> = head.split_whitespace().take(3).collect();
+                                let end = "NATS/1.0 503\r\n\r\n";
+                                let (to, size) = (to.join(" "), end.len());
+                                frame = format!("{to} {size} {size}\r\n{end}\r\n").into_bytes();
+                            } else if has(&mark) {
+                                refuse = !seen.load(Ordering::SeqCst);
+                            }
+                            to_client.write_all(&frame).await?;
+                            continue;
                         }
                         if has(&mark) && !seen.swap(true, Ordering::SeqCst) {
                             if matches!(fault, Fault::CorruptGet) {
@@ -876,9 +896,40 @@ async fn a_listing_whose_pull_ends_early_is_whole() {
     assert!(lost.load(Ordering::SeqCst));
 }
 
+#[tokio::test]
+async fn listing_keys_reads_no_bodies_even_with_whole_bucket_rights() {
+    let f = Nats::start().await;
+    let hub = f
+        .hub
+        .connect("shelf", Arc::new(f.clock.clone()))
+        .await
+        .unwrap();
+    let prefix = "doc.shelf.list.";
+    let keys: Vec<_> = (0..300).map(|i| format!("{prefix}{i:03}")).collect();
+    for key in keys.iter().rev() {
+        hub.doc_create(key, json!("x".repeat(4096))).await.unwrap();
+    }
+    assert_eq!(hub.doc_keys(prefix).await.unwrap(), keys);
+    assert_eq!(hub.key_reads(), (keys.len() as u64, 0));
+
+    let limited = hub.with_key_listing_limit(1);
+    assert!(matches!(
+        limited.doc_keys(prefix).await,
+        Err(HubError::Invalid(_))
+    ));
+    assert_eq!(limited.key_reads(), (keys.len() as u64 + 1, 0));
+    assert!(
+        limited
+            .doc_keys("doc.shelf.empty.")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
 /// The end of a direct batch still names its last sequence when that reply was lost.
 #[tokio::test]
-async fn a_listing_whose_direct_batch_loses_its_last_key_is_whole() {
+async fn a_document_list_whose_direct_batch_loses_its_last_key_is_whole() {
     let f = Nats::start().await;
     let direct = f.connect("shelf").await;
     let keys = ["doc.shelf.list.a", "doc.shelf.list.b", "doc.shelf.list.c"];
@@ -890,7 +941,11 @@ async fn a_listing_whose_direct_batch_loses_its_last_key_is_whole() {
     let hub = NatsHub::connect_with(&url, key, Arc::new(f.clock.clone()))
         .await
         .unwrap();
-    assert_eq!(hub.doc_keys("doc.shelf.list.").await.unwrap(), keys);
+    let docs = hub.doc_list("doc.shelf.list.", 4).await.unwrap();
+    assert_eq!(
+        docs.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(),
+        keys
+    );
     let stream = f.hub.admin().get_stream("KV_doc_shelf").await.unwrap();
     assert!(
         starts(&stream).await.is_empty(),
@@ -1845,6 +1900,31 @@ async fn a_lost_revision_is_not_read_as_gone() {
     assert_eq!((read.revision, read.value), (second, value));
 }
 
+/// A batch that goes on after its byte limit and finds no responder is a broken snapshot,
+/// and no refusal of batches: it is read again, and not by a get of each.
+#[tokio::test]
+async fn bounded_rows_survive_no_responder_after_a_byte_split() {
+    let f = Read::start().await;
+    let store = f.hub.admin().get_key_value("doc_whole").await.unwrap();
+    let large = json!("x".repeat(512 * 1024));
+    for i in 0..9 {
+        let value = large.to_string().into();
+        store.put(format!("big.{i}"), value).await.unwrap();
+    }
+    let (url, refused) = line(f.hub.url(), "NATS/1.0 204", None, Fault::NoResponder).await;
+    let clock = Arc::new(f.clock.clone());
+    let whole = NatsHub::connect_with(&url, f.hub.credential("whole"), clock)
+        .await
+        .unwrap();
+    let rows = whole.doc_rows("doc.whole.big.", 16).await.unwrap();
+    assert!(refused.load(Ordering::SeqCst));
+    let names: Vec<_> = rows.map(|r| r.unwrap().name().to_owned()).collect().await;
+    let all: Vec<_> = (0..9).map(|i| format!("doc.whole.big.{i}")).collect();
+    assert_eq!(names, all);
+    let mut stream = f.hub.admin().get_stream("KV_doc_whole").await.unwrap();
+    assert_eq!(stream.info().await.unwrap().state.consumer_count, 0);
+}
+
 /// What a unit's `consumes` lists it reads, in each way that the hub reads (hgl-ai#2479).
 #[tokio::test]
 async fn a_unit_reads_what_its_unit_toml_consumes() {
@@ -1890,6 +1970,10 @@ async fn a_unit_reads_what_its_unit_toml_consumes() {
             reader.doc_list(prefix, 64).await.unwrap(),
             [reader.doc_get(name).await.unwrap().unwrap()]
         );
+        let rows = reader.doc_rows(prefix, 64).await.unwrap();
+        let rows: Vec<_> = rows.map(|row| row.unwrap()).collect().await;
+        let now = reader.doc_get(name).await.unwrap().unwrap();
+        assert_eq!(rows, [hgl_ai_kit::DocRow::Doc(now)]);
         let held = reader.doc_hold(prefix).await.unwrap();
         for value in [2, 3] {
             let docs = held.newest().await.unwrap();
@@ -1962,6 +2046,7 @@ async fn a_unit_is_denied_what_its_unit_toml_does_not_consume() {
     ] {
         refused(reader.doc_keys(prefix).await);
         refused(reader.doc_list(prefix, 64).await);
+        refused(reader.doc_rows(prefix, 64).await.map(drop));
         if prefix.ends_with('.') {
             let held = reader.doc_hold(prefix).await.unwrap();
             refused(held.newest().await);
@@ -3006,6 +3091,51 @@ async fn waits_until(hub: &LaidOut) -> String {
     format!("waits for a message that the former process holds, until {until}")
 }
 
+/// The next pull of the service of `sample`, which health needs to name a former delivery.
+struct NextPull {
+    consumer: PullConsumer,
+    client: async_nats::Client,
+    pulls: async_nats::Subscriber,
+}
+
+impl NextPull {
+    /// From before the service starts. Its consumer is there already.
+    async fn watch(hub: &LaidOut) -> Self {
+        let client = hub.admin_client().clone();
+        let pulls = "$JS.API.CONSUMER.MSG.NEXT.EVT.sample~sample";
+        let pulls = client.subscribe(pulls).await.unwrap();
+        // Answered on the same connection, so the hub has the subscription before it.
+        let events = hub.admin().get_stream("EVT").await.unwrap();
+        let consumer = events.get_consumer("sample~sample").await.unwrap();
+        Self {
+            consumer,
+            client,
+            pulls,
+        }
+    }
+
+    /// Once the pull waits at the hub, where `service` is the service's own connection.
+    ///
+    /// The pull seen here may not be in the consumer's queue yet. The hub reads a connection
+    /// in turn and queues a pull as it reads it, so it is there once the hub has answered
+    /// what the service's connection asked after it. The hub takes that queue in turn too:
+    /// once it has answered a later pull, the service's waits.
+    async fn waits(mut self, service: &dyn Hub) {
+        self.pulls.next().await.expect("the service's pull");
+        service.doc_get("doc.sample.none").await.unwrap();
+        let inbox = async_nats::Subject::from(self.client.new_inbox());
+        let mut answers = self.client.subscribe(inbox.clone()).await.unwrap();
+        let now = BatchConfig {
+            batch: 1,
+            no_wait: true,
+            ..Default::default()
+        };
+        self.consumer.request_batch(now, inbox).await.unwrap();
+        let answer = answers.next().await.expect("the hub's answer");
+        assert!(answer.status.is_some_and(|s| s != StatusCode::OK));
+    }
+}
+
 /// Its message is done at once.
 struct Quick;
 
@@ -3075,7 +3205,9 @@ async fn health_names_a_message_that_a_former_process_holds_until_it_is_back() {
     let place = sample.publish().await;
     let held = former.next().await.unwrap().unwrap();
     drop(former);
+    let pull = NextPull::watch(&sample.laid).await;
     let mut service = sample.start().await;
+    pull.waits(&*sample.hub).await;
     let health = sample.health().await;
     assert_eq!(health["level"], "warn", "{health}");
     assert_eq!(health["detail"], waits_until(&sample.laid).await);
@@ -3233,6 +3365,7 @@ mod stopped {
         let (ended, ()) = tokio::join!(service.wait(), rest);
         assert_eq!(ended.unwrap().success(), !matches!(how, How::Killed));
         if matches!(how, How::Killed) {
+            let pull = NextPull::watch(&hub).await;
             let next = hgl_ai_kit::Service::new("sample", "v1", sample.clone())
                 .boot(clock.now(), None)
                 .host_file(&host)
@@ -3240,6 +3373,7 @@ mod stopped {
                 .start(Quick)
                 .await
                 .unwrap();
+            pull.waits(&*sample).await;
             let health = sample_health(&operator, clock.now()).await;
             assert_eq!(health["detail"], waits_until(&hub).await);
             next.stop_unless(std::future::ready(())).await;

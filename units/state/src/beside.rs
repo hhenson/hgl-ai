@@ -110,7 +110,8 @@ impl Projector {
         } else {
             picture.stored.extend(marks);
         }
-        // The save sets the picture from before aside, so until it is done none is saved.
+        // The writer can remove the picture from before. So until this one is saved, none
+        // is known to be.
         (picture.saved, picture.saved_through) = (0, 0);
         let failed = match saved::save_beside(hub, picture, reading).await {
             Ok(true) => {
@@ -132,20 +133,19 @@ async fn add(
     picture: Picture,
     reading: &Reading,
 ) -> Result<Result<Picture, String>> {
-    let index = places(hub).await?;
-    let covered = index.partition_point(|&seq| seq <= picture.through);
-    if covered as u64 != picture.entries {
+    let past = past::History::list(hub, reading).await?;
+    if past.count(picture.through).await? != picture.entries {
         return Ok(Err(
             "the index has another event before the end of the picture".into(),
         ));
     }
-    saved::follow(hub, picture, &index, None, true, reading).await
+    saved::follow(hub, picture, &past, u64::MAX, None, true, reading).await
 }
 
 /// Whether the writer still has to finish the event at `place`. The end of one that an
 /// unskip gave again begins an epoch.
 async fn unfinished(hub: &dyn Hub, place: u64, reading: &Reading) -> Result<bool> {
-    let entry = Entry::read(hub, place, reading).await?;
+    let entry = past::entry(hub, place, reading).await?;
     Ok(entry.pending || entry.retried.is_some())
 }
 

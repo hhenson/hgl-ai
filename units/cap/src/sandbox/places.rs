@@ -1,7 +1,10 @@
 //! The programs of units that stand in protected places (hgl-ai#7333). `unit_places` in
 //! `[cap]` of the host file names the directory of the places, `PLACES/UNIT`. Of each, a
 //! run may read and execute `bin` and nothing beside it.
-use rustix::fs::{CWD, Dir, Mode, OFlags, ResolveFlags};
+// On macOS an ACL can let others write where the mode does not.
+#[cfg(target_os = "macos")]
+use hgl_ai_kit::acl::has_extended as has_acl;
+use rustix::fs::{CWD, Dir, Mode, OFlags};
 use std::fs::File;
 use std::io;
 use std::os::fd::AsFd;
@@ -14,13 +17,18 @@ use std::path::Path;
 /// (`.new-UNIT`). An error is that `places` itself cannot be used.
 pub(super) fn programs(places: &Path) -> io::Result<Vec<File>> {
     // No link anywhere in the path: NOFOLLOW alone passes a linked parent and `LINK/`.
-    let dir = File::from(rustix::fs::openat2(
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    #[cfg(target_os = "linux")]
+    let dir = rustix::fs::openat2(
         CWD,
         places,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        flags,
         Mode::empty(),
-        ResolveFlags::NO_SYMLINKS,
-    )?);
+        rustix::fs::ResolveFlags::NO_SYMLINKS,
+    )?;
+    #[cfg(target_os = "macos")]
+    let dir = rustix::fs::openat(CWD, places, flags | OFlags::NOFOLLOW_ANY, Mode::empty())?;
+    let dir = File::from(dir);
     if !trusted(&dir)? {
         return Err(io::Error::other(
             "the unit places can be written by another account",
@@ -42,12 +50,31 @@ pub(super) fn programs(places: &Path) -> io::Result<Vec<File>> {
     Ok(found)
 }
 
+/// The paths of `programs`, by which Seatbelt grants them. One that has gone or was replaced
+/// since is left out, and the others stay.
+#[cfg(target_os = "macos")]
+pub(super) fn names(programs: &[File]) -> Vec<std::path::PathBuf> {
+    let name = |dir: &File| -> io::Result<Option<std::path::PathBuf>> {
+        let path = super::root::named(dir)?;
+        // The system can still have the old path of a directory that is gone.
+        let (was, is) = (dir.metadata()?, path.symlink_metadata()?);
+        Ok(((was.dev(), was.ino()) == (is.dev(), is.ino())).then_some(path))
+    };
+    let names = programs.iter().map(name);
+    names.filter_map(|name| name.ok().flatten()).collect()
+}
+
 // Relative to the open parent, so a directory changed meanwhile redirects no grant.
 fn child(parent: impl AsFd, name: &Path) -> io::Result<File> {
+    // A place need not be listable.
+    #[cfg(target_os = "linux")]
+    let search = OFlags::PATH;
+    #[cfg(target_os = "macos")]
+    let search = OFlags::from_bits_retain(libc::O_SEARCH as _);
     let dir = File::from(rustix::fs::openat(
         parent,
         name,
-        OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        search | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )?);
     if trusted(&dir)? {
@@ -61,7 +88,13 @@ fn child(parent: impl AsFd, name: &Path) -> io::Result<File> {
 fn trusted(dir: &File) -> io::Result<bool> {
     let m = dir.metadata()?;
     let own = rustix::process::geteuid().as_raw();
-    Ok((m.uid() == 0 || m.uid() == own) && m.mode() & 0o022 == 0)
+    Ok((m.uid() == 0 || m.uid() == own) && m.mode() & 0o022 == 0 && !has_acl(dir)?)
+}
+
+// On Linux the group bits of the mode bound an ACL.
+#[cfg(target_os = "linux")]
+fn has_acl(_: &File) -> io::Result<bool> {
+    Ok(false)
 }
 
 #[cfg(test)]
@@ -131,4 +164,22 @@ mod tests {
             assert!(programs(&at(refused)).is_err(), "{refused}");
         }
     }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_bin_that_is_gone_since_it_was_found_leaves_the_others() {
+        let tmp = tempfile::tempdir().unwrap();
+        let places = tmp.path().canonicalize().unwrap().join("units");
+        for dir in ["", "tree", "tree/bin", "roles", "roles/bin"] {
+            make(&places.join(dir), 0o755);
+        }
+        let found = programs(&places).unwrap();
+        assert_eq!(names(&found).len(), 2);
+        fs::remove_dir(places.join("roles/bin")).unwrap();
+        assert_eq!(names(&found), [places.join("tree/bin")]);
+        make(&places.join("roles/bin"), 0o755);
+        assert_eq!(names(&found), [places.join("tree/bin")]);
+    }
+
+    crate::integration_items!("src_sandbox_places_tests.rs");
 }

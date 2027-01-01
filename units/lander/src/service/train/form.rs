@@ -1,7 +1,39 @@
 use super::*;
 
+/// The receiver's answer, the history and the judgement of one member.
+type Looked = (Result<Asked, String>, View, Judged);
+
 impl Lander {
-    pub(in super::super) async fn form_train(
+    /// A look with the reads that the members share. The future is made here, out of the
+    /// deep stack of the forming.
+    #[inline(never)]
+    fn previewed<'f>(
+        &'f self,
+        lane: &'f mut Lane,
+        s: &'f Settings,
+        ask: &'f LandAsk,
+        path_failure: Option<(String, anyhow::Error)>,
+        survey: &'f crate::journal::Survey,
+    ) -> futures::future::LocalBoxFuture<'f, Result<Looked>> {
+        let work = self.look(lane, s, ask, path_failure, Some(survey));
+        Box::pin(crate::git::preview(work))
+    }
+
+    /// The future is large. It is made here, not in the frame of the round.
+    #[inline(never)]
+    pub(in super::super) fn form_train<'f>(
+        &'f self,
+        lane: &'f mut Lane,
+        r: &'f Repo,
+        s: &'f Settings,
+        asks: &'f [(LandAsk, (usize, usize))],
+        refused_visits: &'f BTreeSet<u64>,
+        formation: Formation<'f>,
+    ) -> futures::future::LocalBoxFuture<'f, Result<()>> {
+        Box::pin(self.formed(lane, r, s, asks, refused_visits, formation))
+    }
+
+    async fn formed(
         &self,
         lane: &mut Lane,
         r: &Repo,
@@ -66,7 +98,6 @@ impl Lander {
         let mut unchanged = true;
         let mut successor = Train::default();
         let mut plans = Vec::new();
-        let mut can_test_prefix = true;
         let mut candidates: Vec<Candidate<'_>> = Vec::new();
         let pinned = active
             .iter()
@@ -86,44 +117,12 @@ impl Lander {
         ordered.sort_by_key(|(ask, _)| places.get(&ask.request).copied().unwrap_or(usize::MAX));
         reviews.retain(|id| asks.iter().any(|(a, _)| a.request == id));
         let mut queued: Vec<_> = ordered.iter().map(|(ask, _)| ask).collect();
-        let expand = async |lane: &mut Lane,
-                            reviews: &mut crate::journal::ReviewWait,
-                            queued: &[&LandAsk]| {
-            let ws = &lane.remotes.as_ref().context("no Git remotes")?.ws;
-            let repo = &lane.repo;
-            let renew = async || self.keep_lease(repo, r, s).await;
-            let mut scan = review::Scan::new(&mut lane.review_ancestry, queued);
-            let failures = scan
-                .paths(&mut lane.merges, &renew, async |merge: &Merges| {
-                    use crate::evidence::carry;
-                    let (_, mut paths) = carry::comparison(ws, &merge.main, &merge.head).await?;
-                    paths.extend(carry::files(ws, &merge.main, &merge.tree, false).await?);
-                    Ok(paths)
-                })
-                .await?;
-            reviews
-                .extend(
-                    queued,
-                    &order,
-                    &lane.gates,
-                    &mut scan,
-                    renew,
-                    async |a, b, known| {
-                        if known {
-                            ws.known_ancestor(a, b).await
-                        } else {
-                            ws.is_ancestor(a, b).await
-                        }
-                    },
-                )
-                .await?;
-            Ok::<_, anyhow::Error>(failures)
-        };
         let mut path_failures = if reviews.excluded.is_empty() {
             lane.review_ancestry.clear();
             BTreeMap::new()
         } else {
-            expand(lane, &mut reviews, &queued).await?
+            self.extend_reviews(lane, r, s, &order, &mut reviews, &queued)
+                .await?
         };
         let mut removed = BTreeSet::new();
         let mut finish = async |lane: &mut Lane,
@@ -156,7 +155,25 @@ impl Lander {
             .filter(|m| m.recipe_wait.is_some())
             .map(|m| (&m.request, m))
             .collect();
-        for entry in ordered {
+        let selected =
+            |(a, _): &(LandAsk, (usize, usize))| !pinned_first || pinned.contains(&a.request);
+        let pulls = ordered
+            .iter()
+            .copied()
+            .filter(|row| selected(row))
+            .map(|(a, _)| a.pr);
+        let mut survey = crate::journal::Survey::start(self, lane, pulls).await?;
+        let evidence = ordered
+            .iter()
+            .copied()
+            .filter(|row| selected(row))
+            .filter(|(a, _)| {
+                !lane.main_wait.contains_key(&a.request) && !refused_visits.contains(&a.pr)
+            })
+            .map(|(a, _)| (a.pr, a.task(), risk::Issues::new()));
+        Box::pin(survey.select(self, s, &lane.repo, evidence)).await?;
+        let width = s.figures.train_reads as usize;
+        for (index, &entry) in ordered.iter().enumerate() {
             let (ask, place) = entry;
             // Give the pinned gate its landing decision before judging another train.
             if pinned_first && !pinned.contains(&ask.request) {
@@ -164,7 +181,22 @@ impl Lander {
                 continue;
             }
             self.keep_lease(&lane.repo, r, s).await?;
-            self.same_evt().await?;
+            if !survey.answers.contains_key(&ask.pr)
+                && !lane.main_wait.contains_key(&ask.request)
+                && !refused_visits.contains(&ask.pr)
+            {
+                let group = ordered[index..]
+                    .iter()
+                    .copied()
+                    .take(width)
+                    .filter(|row| selected(row))
+                    .filter(|(a, _)| {
+                        !lane.main_wait.contains_key(&a.request) && !refused_visits.contains(&a.pr)
+                    })
+                    .map(|(a, _)| (a.pr, a.task()));
+                survey.read(self, lane, s, group).await?;
+                self.same_evt().await?;
+            }
             if let Some((main, why)) = lane.main_wait.get(&ask.request) {
                 let mut judged = Judged {
                     batch: Some(lane.batch),
@@ -191,7 +223,7 @@ impl Lander {
             let prefix = (active.is_some() && saved_wait.is_some())
                 .then(|| lane.train.replace(Train::default()));
             let looked = self
-                .look(lane, s, ask, path_failures.remove(&ask.request))
+                .previewed(lane, s, ask, path_failures.remove(&ask.request), &survey)
                 .await;
             if let Some(prefix) = prefix {
                 lane.train = prefix;
@@ -208,7 +240,7 @@ impl Lander {
                     && !(cfg.is_some() && judged.prefix_conflict))
             {
                 let prefix = lane.train.replace(Train::default());
-                let standalone = self.look(lane, s, ask, None).await;
+                let standalone = self.previewed(lane, s, ask, None, &survey).await;
                 lane.train = prefix;
                 let (_, fresh, alone) = standalone?;
                 ensure!(alone.main == judged.main, "train base changed");
@@ -241,9 +273,7 @@ impl Lander {
             // needs(5) is a default, not evidence that a gate will protect
             // this head. Keep its dependants out in either queue order.
             let root = on_main.as_ref().unwrap_or(&judged.standing);
-            let waiting = (lane.flow_destination
-                && root.flow.as_ref().is_none_or(|f| f.mark.is_none()))
-                || (!root.needs(5) && !root.holds());
+            let waiting = root.blocks_dependants(lane.flow_destination);
             let flow = judged.standing.flow.as_ref().filter(|f| f.mark.is_some());
             // A test waiver may have ended while this request was held.
             // Its own gate can now run even if a join-only proof is absent.
@@ -264,7 +294,9 @@ impl Lander {
             // No gate starts a review timer here. Exclude a waiting root
             // immediately, together with every ask that could carry it.
             if waiting && reviews.hold_before_gate(&ask.request) {
-                path_failures = expand(lane, &mut reviews, &queued).await?;
+                path_failures = self
+                    .extend_reviews(lane, r, s, &order, &mut reviews, &queued)
+                    .await?;
                 // Admission order can differ from ancestry. Re-form before
                 // sending any work if the closure reaches an earlier member.
                 if ready
@@ -288,7 +320,7 @@ impl Lander {
                 let why = if let Some(reason) = reviews.risk_reason(&ask.request) {
                     reason
                 } else if lane.flow_destination {
-                    "waiting for landing proofs on this change or a predecessor"
+                    review::PREDECESSOR
                 } else {
                     "waiting for review after the green train timed out"
                 };
@@ -316,15 +348,14 @@ impl Lander {
                 }
             }
             if let Some(parked) = &mut solo
-                && !parked
-                    .can_pass(
-                        &lane.remotes.as_ref().context("no Git remotes")?.ws,
-                        &lane.gates,
-                        ask,
-                        judged.change.as_ref(),
-                        eligible,
-                    )
-                    .await?
+                && !crate::git::preview(parked.can_pass(
+                    &lane.remotes.as_ref().context("no Git remotes")?.ws,
+                    &lane.gates,
+                    ask,
+                    judged.change.as_ref(),
+                    eligible,
+                ))
+                .await?
             {
                 let why = if judged
                     .change
@@ -387,39 +418,15 @@ impl Lander {
                     && candidates.first().is_none_or(|c| !c.alone);
                 if train.include(units, ready.len(), candidates.len(), limit)? {
                     let remote = lane.remotes.as_ref().context("no Git remotes")?;
-                    let skip = !judged.standing.needs(5)
-                        && !crate::flow::Flow::gate(
-                            candidates
-                                .iter()
-                                .filter_map(|c| c.flow.as_ref())
-                                .chain(flow),
-                        );
-                    // Isolation can probe any prefix, even one whose own
-                    // members omitted testing. If a prefix has no usable
-                    // plan, land it separately before admitting tested work.
-                    if !skip && (!can_test_prefix || judged.targets[0].platforms.is_empty()) {
-                        judged
-                            .standing
-                            .replace(9, on(9, "waiting for a separate landing before testing"));
-                        statuses.push((ask, *place, judged));
-                        continue;
-                    }
-                    let previous_root = candidates.iter().any(|c| c.unit == plan::REPOSITORY);
-                    let plan =
-                        if skip && (!can_test_prefix || judged.targets[0].platforms.is_empty()) {
-                            can_test_prefix = false;
-                            Tip::new(&judged, ask)
-                        } else {
-                            match train.plan(&remote.ws, &judged, ask, previous_root).await {
-                                Err(_) if skip => {
-                                    can_test_prefix = false;
-                                    Tip::new(&judged, ask)
-                                }
-                                other => other,
-                            }
-                        };
+                    let skip = judged.omits_gate(&candidates);
+                    let plan = train
+                        .next_tip(&remote.ws, &judged, ask, &candidates, &plans)
+                        .await;
                     match plan {
-                        Ok(next) => {
+                        Ok(None) => judged
+                            .standing
+                            .replace(9, on(9, "waiting for a separate landing before testing")),
+                        Ok(Some(next)) => {
                             lane.passed_over.remove(&ask.request);
                             let candidate =
                                 Candidate::new(ask, answered, view, &judged, alone, flow);
@@ -477,7 +484,7 @@ impl Lander {
                             .main
                             .replace(ready[candidates.len() - 1].staged.merge.clone());
                         let previous_root = following.iter().any(|c| c.unit == plan::REPOSITORY);
-                        let next = successor.plan(ws, &judged, ask, previous_root).await;
+                        let next = successor.next_plan(ws, &judged, ask, previous_root).await;
                         judged.main = published;
                         match next {
                             Ok(tip) if tip.platforms == plans[0].platforms => {
@@ -516,7 +523,7 @@ impl Lander {
                 // Line 9 explains why it could not join this prefix.
                 let wait = format!("waiting to join the train on {}: {reason}", member.main);
                 let prefix = lane.train.replace(Train::default());
-                let standalone = self.look(lane, s, ask, None).await;
+                let standalone = self.previewed(lane, s, ask, None, &survey).await;
                 lane.train = prefix;
                 let (_, _, mut alone) = standalone?;
                 ensure!(
@@ -553,6 +560,45 @@ impl Lander {
         let parked =
             solo.and_then(|edit| edit.select(train, &mut ready, &mut plans, &mut candidates));
         let later = matches!(formation, Formation::Later);
+        // The look can have taken minutes, so a group that is not saved yet is read again.
+        let unsaved = !later
+            && !train.plan_only
+            && !candidates.is_empty()
+            && active
+                .as_ref()
+                .is_none_or(|g| g.members[..] != ready[..candidates.len()]);
+        if unsaved {
+            let grouped: Vec<_> = candidates.iter().map(|c| &c.ask.request).collect();
+            let group = recheck::Group {
+                ready: &mut ready,
+                plans: &mut plans,
+                candidates: &mut candidates,
+                statuses: &mut statuses,
+                reviews: &mut reviews,
+                order: &order,
+                queued: &queued,
+            };
+            if let Some(news) = self.recheck_group(lane, r, s, group).await? {
+                // These were planned on a tip that is gone.
+                following.clear();
+                if candidates.is_empty() {
+                    // The next look can say less: why each one left is told here.
+                    for (ask, place, judged) in &statuses {
+                        if grouped.contains(&&ask.request) {
+                            let body = judged.status(ask, *place)?;
+                            self.tell(ask, &body).await?;
+                            lane.told.insert(ask.request.clone(), body);
+                        }
+                    }
+                    // Where the intake is behind that news, it wakes the lane once it has it.
+                    // A look before that would find the same group.
+                    lane.train.as_mut().expect("preview").again =
+                        self.history.lock().await.through() >= news;
+                    return Ok(());
+                }
+            }
+        }
+        let train = lane.train.as_mut().expect("preview");
         let mut gate = plans.last().map(|plan| TrainGate {
             members: ready.iter().take(candidates.len()).cloned().collect(),
             platforms: plan.platforms.clone(),
@@ -634,6 +680,7 @@ impl Lander {
             train.isolating = None;
             train.refused = None;
             train.alarm = None;
+            train.held = None;
             if let Some(batch) = train.live {
                 self.check_train_enabled(&lane.repo, batch)?;
             }
@@ -714,7 +761,9 @@ impl Lander {
             if cfg.is_none() || gate.search.is_some() {
                 let remote = lane.remotes.as_ref().context("no Git remotes")?;
                 (_, train.planned) = tip
-                    .unit_plan(gate, async |files| remote.ws.texts(files).await)
+                    .unit_plan(gate, async |files| {
+                        crate::git::preview(remote.ws.texts(files)).await
+                    })
                     .await?;
             }
             train.targets = gate.whole()?;

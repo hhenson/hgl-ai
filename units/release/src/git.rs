@@ -12,14 +12,18 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     process::{Output, Stdio},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, LazyLock, Mutex, PoisonError},
     time::Duration,
 };
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use async_trait::async_trait;
 use hgl_ai_kit::{Time, hub::is_head};
-use tokio::{io::AsyncWriteExt as _, sync::RwLock};
+use regex::Regex;
+use tokio::{
+    io::AsyncWriteExt as _,
+    sync::{OwnedRwLockWriteGuard, RwLock},
+};
 
 use crate::{
     figures::Live,
@@ -49,6 +53,156 @@ impl std::fmt::Display for Refused {
 }
 
 impl std::error::Error for Refused {}
+
+/// What Git's words for an error say of the copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fault {
+    /// Nothing, as of a full disk, a refusal or a server that is away. A new copy would meet it
+    /// too.
+    No,
+    /// It may be damaged, or what the remote has or sent is. Only the copy itself can tell.
+    Maybe,
+    /// It is locked or damaged, so only a new one can take what the remote has.
+    Yes,
+}
+
+/// A command of Git that ended with an error.
+#[derive(Debug)]
+struct Failed {
+    name: String,
+    /// What Git said, without an address or a credential.
+    why: Option<String>,
+    fault: Fault,
+}
+
+impl Failed {
+    fn new(name: &str, stderr: &[u8], dir: &Path, remote: Option<&Remote>) -> Self {
+        let text = String::from_utf8_lossy(stderr);
+        Self {
+            name: name.to_owned(),
+            why: cause(&text, dir, remote),
+            fault: fault(&text),
+        }
+    }
+}
+
+impl std::fmt::Display for Failed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "git {} failed", self.name)?;
+        self.why.iter().try_for_each(|why| write!(f, ": {why}"))
+    }
+}
+
+impl std::error::Error for Failed {}
+
+/// The most characters of Git's words that are shown.
+const MOST: usize = 400;
+
+/// The last two errors that Git named, or else its last line. Two, since the last one is often
+/// only what came of the one before, such as `invalid index-pack output` after a full disk.
+fn cause(text: &str, dir: &Path, remote: Option<&Remote>) -> Option<String> {
+    let lines = text.split(['\n', '\r']).map(str::trim);
+    let lines: Vec<_> = lines.filter(|line| !line.is_empty()).collect();
+    let errors = lines.iter().filter_map(|line| {
+        let of = |kind| line.strip_prefix(kind);
+        of("fatal: ").or_else(|| of("error: "))
+    });
+    let errors: Vec<_> = errors.collect();
+    let said = match errors.len() {
+        0 => (*lines.last()?).to_owned(),
+        n => errors[n.saturating_sub(2)..].join("; "),
+    };
+    // Cut after the masking: a part of an address would not be known for one.
+    let shown = line(&masked(&said, dir, remote));
+    Some(shown.chars().take(MOST).collect())
+}
+
+/// Without the address of the remote, its host and its credential, nor where the copy is.
+fn masked(said: &str, dir: &Path, remote: Option<&Remote>) -> String {
+    static ADDRESS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"[A-Za-z][A-Za-z0-9+.-]*://[^\s'"]+"#).expect("address pattern")
+    });
+    let mut said = said.to_owned();
+    if let Some(remote) = remote {
+        let secret = remote.authorization.as_deref();
+        let secret = secret.and_then(|value| value.split_whitespace().last());
+        if let Some(secret) = secret {
+            said = said.replace(secret, "[redacted]");
+        }
+    }
+    said = ADDRESS.replace_all(&said, "[address]").into_owned();
+    let host = remote.and_then(|remote| url::Url::parse(&remote.url).ok());
+    let host = host.as_ref().and_then(url::Url::host_str);
+    if let Some(host) = host.map(|host| host.trim_matches(['[', ']'])) {
+        // A name of one word, such as `git`, can also be a part of another.
+        let whole = Regex::new(&format!(r"(?i)\b{}\b", regex::escape(host)));
+        said = match whole {
+            Ok(whole) if !host.contains(':') => whole.replace_all(&said, "[address]").into_owned(),
+            _ => said.replace(host, "[address]"),
+        };
+    }
+    match dir.to_str().filter(|dir| !dir.is_empty()) {
+        Some(dir) => said.replace(dir, "[copy]"),
+        None => said,
+    }
+}
+
+/// What the words of a failed command say of the copy.
+fn fault(text: &str) -> Fault {
+    const ELSEWHERE: [&str; 5] = [
+        "No space left on device",
+        "Disk quota exceeded",
+        "Permission denied",
+        "Read-only file system",
+        "Too many open files",
+    ];
+    // Of a lock, a ref or a file of the copy, which no remote has a part in.
+    const YES: [&str; 9] = [
+        ".lock': File exists",
+        // Git 2.53 says this of a ref whose lock is there, and the next of `a` beside `a/b`.
+        "failed: reference already exists",
+        "failed: refname conflict",
+        "; cannot create 'refs/",
+        "reference broken",
+        "broken ref",
+        "bad object refs/",
+        "does not point to a valid object",
+        // An object, with its file.
+        "(stored in ",
+    ];
+    const MAYBE: [&str; 18] = [
+        "cannot lock ref",
+        "not a git repository",
+        "unexpected line in",
+        "bad config",
+        "bad shallow line",
+        "bad object",
+        "bad ref",
+        "bad tree",
+        "invalid sha1 pointer",
+        "is corrupt",
+        "object corrupt or missing",
+        "loose object",
+        "unable to unpack",
+        "missing blob",
+        "missing tree",
+        "missing commit",
+        "unable to parse object",
+        "did not send all necessary objects",
+    ];
+    // What the server says of itself is not about the copy.
+    let own = || text.lines().filter(|line| !line.starts_with("remote:"));
+    let says = |words: &[&str]| own().any(|line| words.iter().any(|word| line.contains(word)));
+    if says(&ELSEWHERE) {
+        Fault::No
+    } else if says(&YES) {
+        Fault::Yes
+    } else if says(&MAYBE) {
+        Fault::Maybe
+    } else {
+        Fault::No
+    }
+}
 
 /// Where a repository is fetched from, with the value of its `Authorization` header.
 pub struct Remote {
@@ -197,6 +351,9 @@ impl Git for Copies {
     }
 }
 
+/// A writer's hold on a copy, which what it started can share.
+type Alone = Arc<OwnedRwLockWriteGuard<()>>;
+
 /// One copy. Each of its functions takes the lock once, and calls no other that does.
 pub struct Copy {
     dir: PathBuf,
@@ -209,9 +366,9 @@ pub struct Copy {
 impl Copy {
     /// Bring the copy up to the forge: its `main` and its tags.
     pub async fn fetch(&self, remote: &Remote) -> Result<Seen> {
-        let _alone = self.lock.write().await;
+        let alone = self.alone().await;
         let tags = format!("+refs/tags/*:{TAGS}*");
-        let main = self.bring(remote, MAIN, &[&tags]).await?;
+        let main = self.bring(&alone, remote, MAIN, &[&tags]).await?;
         let format = format!("--format=%(refname:lstrip={})", TAGS.matches('/').count());
         let list = ["for-each-ref", &format, TAGS];
         let tags = self.checked(&list, None, None).await?;
@@ -221,25 +378,68 @@ impl Copy {
 
     /// Bring GitHub's `main` into the copy, and nothing of the forge's with it.
     pub async fn fetch_public(&self, remote: &Remote) -> Result<String> {
-        let _alone = self.lock.write().await;
-        self.bring(remote, PUBLIC, &[]).await
+        let alone = self.alone().await;
+        self.bring(&alone, remote, PUBLIC, &[]).await
+    }
+
+    async fn alone(&self) -> Alone {
+        Arc::new(self.lock.clone().write_owned().await)
+    }
+
+    /// Take the copy away. That goes on where the caller is dropped, and nobody else has the copy
+    /// before its end.
+    async fn remove(&self, alone: &Alone) -> Result<()> {
+        let (dir, alone) = (self.dir.clone(), alone.clone());
+        let removed = tokio::task::spawn_blocking(move || {
+            let _alone = alone;
+            std::fs::remove_dir_all(dir)
+        });
+        removed.await?.context("the copy cannot be removed")
     }
 
     /// Bring the remote's `main` to the ref `main`, with `more`, and give its commit. A copy
-    /// that cannot take what the remote has, such as one that a stopped fetch left locked,
-    /// is made anew once; one whose remote does not answer stays. A new copy has nothing of
-    /// the other side: what needs both fails then, and is right after the next look.
-    async fn bring(&self, remote: &Remote, main: &str, more: &[&str]) -> Result<String> {
-        if self.try_fetch(remote, main, more).await.is_err() {
-            self.make().await?;
+    /// that is locked, as a stopped fetch leaves it, or damaged is made anew once, if the remote
+    /// answers. After any other failure, and one that took too long, it stays: to
+    /// fetch everything again would take longer still. A new copy has nothing of the other side:
+    /// what needs both fails then, and is right after the next look.
+    async fn bring(
+        &self,
+        alone: &Alone,
+        remote: &Remote,
+        main: &str,
+        more: &[&str],
+    ) -> Result<String> {
+        if let Err(e) = self.try_fetch(remote, main, more).await {
+            let hurt = match e.downcast_ref::<Failed>().map(|e| e.fault) {
+                Some(Fault::Yes) => true,
+                Some(Fault::Maybe) => self.is_damaged().await,
+                Some(Fault::No) | None => false,
+            };
+            if !hurt {
+                return Err(e);
+            }
+            tracing::warn!(why = %e, "the copy is made anew");
             let ask = ["ls-remote", "--heads", "--", &remote.url];
-            self.checked(&ask, Some(remote), None).await?;
-            tokio::fs::remove_dir_all(&self.dir)
-                .await
-                .context("the copy cannot be removed")?;
+            // Beside the copy: in one that is damaged Git can fail before it asks.
+            let beside = Self {
+                dir: self.dir.parent().context("the copy has no place")?.into(),
+                lock: Arc::default(),
+                wait: self.wait,
+            };
+            beside.checked(&ask, Some(remote), None).await?;
+            self.remove(alone).await?;
             self.try_fetch(remote, main, more).await?;
         }
         self.commit_at(main).await
+    }
+
+    /// Whether something that the copy's own refs need is missing or cannot be read. No remote has
+    /// a part in this. One that takes too long, or ends for another reason, says nothing.
+    async fn is_damaged(&self) -> bool {
+        let walk = ["rev-list", "--objects", "--quiet", "--all"];
+        let walked = self.checked(&walk, None, None).await;
+        let failed = walked.as_ref().err().and_then(|e| e.downcast_ref());
+        failed.is_some_and(|e: &Failed| e.fault != Fault::No)
     }
 
     /// The commit under a tag of the forge, as the last [`Self::fetch`] saw it. `None`: it has no
@@ -547,8 +747,9 @@ impl Copy {
         stdin: Option<&[u8]>,
     ) -> Result<String> {
         let out = self.raw(args, remote, stdin).await?;
-        // Its error output can name the address, so it is left out.
-        ensure!(out.status.success(), "git {} failed", args[0]);
+        if !out.status.success() {
+            return Err(Failed::new(args[0], &out.stderr, &self.dir, remote).into());
+        }
         String::from_utf8(out.stdout).map_err(|_| anyhow!("git produced non-UTF-8 output"))
     }
 
@@ -642,12 +843,15 @@ fn command(dir: &Path, remote: Option<&Remote>) -> Result<tokio::process::Comman
         cmd.env_remove(name);
     }
     cmd.env("GIT_NO_REPLACE_OBJECTS", "1")
+        // Its errors are read, so they are in the words that are looked for.
+        .env("LC_ALL", "C")
+        .env_remove("LANGUAGE")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_ATTR_NOSYSTEM", "1")
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
     if let Some(remote) = remote
         && let Some(authorization) = &remote.authorization
@@ -700,6 +904,7 @@ fn read_batch(out: &[u8], names: &[String]) -> Result<Vec<Option<String>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures::FutureExt as _;
 
     #[test]
     fn who_makes_a_commit_is_one_name_and_one_address() {
@@ -720,6 +925,91 @@ mod tests {
         }
     }
 
+    /// As Git writes them, 2.53 and some before it.
+    #[test]
+    fn an_error_says_its_cause_and_no_address_or_credential() {
+        let remote = Remote {
+            url: "https://forge.example:3000/some/hgraph.git".into(),
+            authorization: Some("token not-a-real-one".into()),
+            main: "main".into(),
+        };
+        let dir = Path::new("/srv/copies/hgraph.git");
+        let said = |text: &str| {
+            let e = Failed::new("fetch", text.as_bytes(), dir, Some(&remote));
+            (e.to_string(), e.fault)
+        };
+        for (text, shown, fault) in [
+            (
+                "fatal: unable to access 'https://forge.example:3000/some/hgraph.git/': Could not \
+                 resolve host: forge.example\n",
+                "unable to access '[address]': Could not resolve host: [address]",
+                Fault::No,
+            ),
+            (
+                "remote: Unauthorized, a bad object\nfatal: Authentication failed for \
+                 'https://forge.example:3000/some/hgraph.git/'\n",
+                "Authentication failed for '[address]'",
+                Fault::No,
+            ),
+            (
+                "fatal: write error: No space left on device\nfatal: fetch-pack: invalid \
+                 index-pack output\n",
+                "write error: No space left on device; fetch-pack: invalid index-pack output",
+                Fault::No,
+            ),
+            (
+                "error: cannot lock ref 'refs/forge/main': Unable to create \
+                 '/srv/copies/hgraph.git/refs/forge/main.lock': File exists.\n\nAnother git \
+                 process seems to be running in this repository.\n",
+                "cannot lock ref 'refs/forge/main': Unable to create \
+                 '[copy]/refs/forge/main.lock': File exists.",
+                Fault::Yes,
+            ),
+            (
+                "error: fetching ref refs/forge/main failed: reference already exists\n",
+                "fetching ref refs/forge/main failed: reference already exists",
+                Fault::Yes,
+            ),
+            (
+                "fatal: bad object refs/forge/main\nerror: \
+                 https://forge.example:3000/some/hgraph.git did not send all necessary objects\n",
+                "bad object refs/forge/main; [address] did not send all necessary objects",
+                Fault::Yes,
+            ),
+            (
+                "error: unable to create file x.lock: No space left on device\nerror: cannot \
+                 lock ref 'refs/forge/main'\n",
+                "unable to create file x.lock: No space left on device; cannot lock ref \
+                 'refs/forge/main'",
+                Fault::No,
+            ),
+            (
+                "error: refs/forge/main does not point to a valid object!\n",
+                "refs/forge/main does not point to a valid object!",
+                Fault::Yes,
+            ),
+            // By these words alone it can be the remote that lacks something.
+            (
+                "error: https://forge.example:3000/some/hgraph.git did not send all necessary \
+                 objects\n",
+                "[address] did not send all necessary objects",
+                Fault::Maybe,
+            ),
+            (
+                "fatal: pack is corrupt (SHA1 mismatch)\nfatal: fetch-pack: invalid index-pack \
+                 output\n",
+                "pack is corrupt (SHA1 mismatch); fetch-pack: invalid index-pack output",
+                Fault::Maybe,
+            ),
+            ("it said not-a-real-one\n", "it said [redacted]", Fault::No),
+        ] {
+            assert_eq!(said(text), (format!("git fetch failed: {shown}"), fault));
+        }
+        assert_eq!(said(""), ("git fetch failed".into(), Fault::No));
+        let long = said(&format!("fatal: {}", "a b ".repeat(500))).0;
+        assert_eq!(long.len(), "git fetch failed: ".len() + MOST);
+    }
+
     #[test]
     fn a_copy_has_one_writer_and_another_copy_does_not_wait_for_it() {
         let wait = chrono::Duration::minutes(1);
@@ -731,6 +1021,22 @@ mod tests {
         let _writes = one.lock.try_write().unwrap();
         assert!(same.lock.try_read().is_err());
         assert!(shelf.copy("b", wait).lock.try_write().is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_copy_that_is_taken_away_is_nobodys_until_it_is_gone() {
+        let dir = hgl_ai_kit::testing::hub_process::OwnedDir::new("release-copy").unwrap();
+        let shelf = Shelf::new(dir.path().into());
+        let copy = shelf.copy("a", chrono::Duration::minutes(1));
+        for i in 0..50 {
+            std::fs::create_dir_all(copy.dir.join(format!("refs/{i}"))).unwrap();
+        }
+        let alone = copy.alone().await;
+        // It is dropped once the removal has begun.
+        drop(copy.remove(&alone).now_or_never());
+        drop(alone);
+        let _next = copy.lock.read().await;
+        assert!(!copy.dir.exists());
     }
 
     #[test]

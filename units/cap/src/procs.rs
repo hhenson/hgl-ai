@@ -99,9 +99,7 @@ impl Process {
     /// The executable and arguments of this process. `ESRCH` when it exited or its pid
     /// moved to another process while they were read.
     pub fn identity(&self) -> io::Result<Identity> {
-        let id = imp::identity(self.pid())?;
-        self.verify()?;
-        Ok(id)
+        self.0.read_checked(imp::identity)
     }
 
     /// Send `sig` to this process. `ESRCH` when it is gone, even if its pid was reused.
@@ -120,9 +118,7 @@ impl Process {
     /// `ESRCH` when it exited or its pid moved to another process while it was read.
     #[cfg(target_os = "linux")]
     pub fn start_token(&self) -> io::Result<u64> {
-        let token = imp::start_token(self.pid())?;
-        self.verify()?;
-        Ok(token)
+        self.0.read_checked(imp::start_token)
     }
 
     /// The Darwin unique ID used by existing takeover records.
@@ -131,21 +127,17 @@ impl Process {
         self.0.start_token()
     }
 
-    fn verify(&self) -> io::Result<()> {
-        self.0.session().map(|_| ())
-    }
-
     /// Whether this process's environment, as it was at its exec, has `key=value`.
     /// macOS withholds another process's environment from a caller that is not root:
     /// there this is `false` for every process but this one. `ESRCH`
     /// when it exited or its pid moved to another process while it was read.
     pub fn carries(&self, key: &str, value: &str) -> io::Result<bool> {
         let want = format!("{key}={value}");
-        let found = imp::environ(self.pid())?
-            .iter()
-            .any(|e| e.as_encoded_bytes() == want.as_bytes());
-        self.verify()?;
-        Ok(found)
+        self.0.read_checked(|pid| {
+            Ok(imp::environ(pid)?
+                .iter()
+                .any(|e| e.as_encoded_bytes() == want.as_bytes()))
+        })
     }
 }
 

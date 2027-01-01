@@ -42,6 +42,8 @@ mod lines;
 mod main_moved;
 #[path = "overridden/mod.rs"]
 mod overridden;
+#[path = "passed/mod.rs"]
+mod passed;
 #[path = "pin/mod.rs"]
 mod pin;
 #[path = "platform/mod.rs"]
@@ -1328,26 +1330,21 @@ fn ready_names_the_oversize_review_diff_before_requesting_a_build() {
 }
 
 #[test]
-fn ready_refuses_unavailable_bridge_review_rules() {
-    for (reply, reason) in [
-        (r#"{"ok":{"missing":true}}"#, "rules document is missing"),
-        (r#"{"error":"rules unavailable"}"#, "rules unavailable"),
-    ] {
-        let f = Fixture::implementor();
-        let result = f.while_held_with(
-            &assign(),
-            &prepared::ARGS,
-            |bridge| {
-                let read = relay::Taken::next(bridge);
-                assert_eq!(read.1["read"], json!({"doc":"doc.rules"}));
-                read.answer(reply);
-                assert!(prepared::serve(bridge, prepared::accept).is_some());
-            },
-            |_| {},
-        );
-        refused_ready(&f, &result, reason);
-        assert!(find(&result, "evt.roles.ready").is_none());
-    }
+fn ready_refuses_missing_review_rules() {
+    let f = Fixture::implementor();
+    let result = f.while_held_with(
+        &assign(),
+        &prepared::ARGS,
+        |bridge| {
+            let read = relay::Taken::next(bridge);
+            assert_eq!(read.1["read"], json!({"doc":"doc.rules"}));
+            read.answer(r#"{"ok":{"missing":true}}"#);
+            assert!(prepared::serve(bridge, prepared::accept).is_some());
+        },
+        |_| {},
+    );
+    refused_ready(&f, &result, "rules document is missing");
+    assert!(find(&result, "evt.roles.ready").is_none());
 }
 
 #[test]
@@ -1461,6 +1458,10 @@ fn only_a_release_pass_at_the_clean_pushed_head_makes_ready_without_a_model() {
         assert!(text.contains(SAID), "{text}");
         assert_eq!(text.lines().nth(2), Some("Sooner."), "{text}");
         assert_eq!(sent["body"]["headline"], "Sooner.");
+        assert_eq!(
+            sent["body"]["tested"],
+            json!({"run":"20261218-164000-5d3e7a","build":build})
+        );
         assert!(ready.get("run").is_none());
     }
     assert_eq!(f.run.runs().len(), 1);

@@ -7,7 +7,7 @@ use kit::{
     Answer, Override, State,
     command::{Done, Usage, WithValue},
     hub::is_id,
-    way::{SKIP, UNSKIP},
+    way::{Record, SKIP, Side, UNSKIP},
 };
 use ways::{DELIVER, DROP, MOVE, READY, SEAT_RENEW, TREE_REMOVE, TREE_SET_BRANCH, TURNS};
 
@@ -180,8 +180,8 @@ pub(super) fn parse(args: &[&str], contracts: &mut Contracts) -> Result<Order> {
     Ok(Order { body, id, v, host })
 }
 
-/// Ask a bridge as `hub`'s identity, and wait for the answer as long as `[bridge.tuning]
-/// override_wait_s` says. The id that it was asked under, and the answer.
+/// Ask a bridge as `hub`'s identity, and wait for the answer as long as `override_wait_s`
+/// says. The id that it was asked under, and the answer.
 pub(super) async fn answer(
     hub: &dyn Hub,
     draft: Draft,
@@ -194,7 +194,7 @@ pub(super) async fn answer(
         Answer::NoAnswer { id } => {
             let wrong = wrong.as_ref().map(|why| format!(", the default: {why}"));
             let why = format!(
-                "no answer to {id} in {} s ([bridge.tuning] override_wait_s{}), so its \
+                "no answer to {id} in {} s ([bridge.tuning] or rules override_wait_s{}), so its \
                  outcome is not known: ask again with --id {id}",
                 tuning.override_wait_s,
                 wrong.unwrap_or_default()
@@ -210,6 +210,16 @@ fn renewal(doc: Option<kit::Doc>, id: &str) -> Value {
     let rows = rows.as_ref().and_then(Value::as_array);
     let row = rows.and_then(|rows| rows.iter().rev().find(|row| row["request"] == id));
     row.cloned().unwrap_or_default()
+}
+
+/// The row that the record of a renewal has, inline or in parts. Null: none can be read.
+async fn recorded(hub: &dyn Hub, record: Value) -> Value {
+    let Ok(record) = serde_json::from_value::<Record>(record) else {
+        return Value::Null;
+    };
+    let after = record.value(hub, "bridge", Side::After).await;
+    let after = after.ok().flatten().unwrap_or_default();
+    after["renewed"].clone()
 }
 
 impl Order {
@@ -249,11 +259,12 @@ impl Order {
                         text += &format!("  {}\n", line.as_str().unwrap_or_default());
                     }
                     value["set_aside"] = json!(bindings::list(&doc.value, "set_aside"));
-                    let mut row = doc.value["after"]["renewed"].clone();
+                    let mut row = recorded(hub, doc.value).await;
                     if row.is_null()
                         && let Some(seat) = named.or_else(|| Seat::from_key(&item).ok())
                     {
-                        // Too large for the record: the seat's document has it.
+                        // An older bridge left a large one out, or it cannot be read:
+                        // the seat's document may have it.
                         let key = seat::document(&seat::key(&seat)?);
                         row = renewal(hub.doc_get(&key).await.ok().flatten(), &id);
                     }

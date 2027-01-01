@@ -132,31 +132,44 @@ pub struct Kept {
     pub time: Option<Duration>,
     /// Why the value in force is not the one written.
     pub bad: Option<String>,
-    last_good: PathBuf,
+    /// Why a good value could not be kept for the next bad one: nothing is deleted by it.
+    pub unsure: Option<String>,
+    /// What the next bad value falls back on, where that is known.
+    last: Option<Duration>,
 }
 
 const KEEP_TRANSCRIPTS: Duration = Duration::from_secs(14 * 86_400);
+/// No account's name begins with a dot.
+const LAST_KEPT: &str = ".keep_transcripts";
 
 impl Kept {
-    fn of(written: &Option<serde_json::Value>, logins: &std::path::Path) -> Self {
-        // No account's name begins with a dot.
-        let last_good = logins.join(".keep_transcripts");
-        let read = |s: &str| hgl_ai_kit::settings::parse_duration(s);
+    /// The value that the file in `logins` holds. The default needs no file.
+    fn last(logins: &Logins) -> Result<Duration, String> {
+        let root = kept::safe_root(logins).ok_or("the logins' directory is not safe")?;
+        match kept::read_checked(&root.join(LAST_KEPT)) {
+            Ok(bytes) => std::str::from_utf8(&bytes)
+                .ok()
+                .and_then(hgl_ai_kit::settings::parse_duration)
+                .ok_or_else(|| "it holds no duration".into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(KEEP_TRANSCRIPTS),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    fn of(written: &Option<serde_json::Value>, logins: &Logins) -> Self {
+        let last = Self::last(logins);
+        let known = last.as_ref().ok().copied();
         let (time, bad) = match written {
             None => (Some(KEEP_TRANSCRIPTS), None),
-            Some(v) => match v.as_str().and_then(read) {
+            Some(v) => match v.as_str().and_then(hgl_ai_kit::settings::parse_duration) {
                 Some(time) => (Some(time), None),
                 None => {
                     let bad = format!("keep_transcripts is not a duration (`14d`): {v}");
-                    let last = match std::fs::read_to_string(&last_good) {
-                        Ok(s) => read(&s).ok_or_else(|| "it holds no duration".to_string()),
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(KEEP_TRANSCRIPTS),
-                        Err(e) => Err(e.to_string()),
-                    };
                     match last {
                         Ok(time) => (Some(time), Some(bad)),
                         Err(e) => {
-                            let file = last_good.display();
+                            let file = logins.root.join(LAST_KEPT);
+                            let file = file.display();
                             (None, Some(format!("{bad}; the last good one, {file}: {e}")))
                         }
                     }
@@ -166,24 +179,37 @@ impl Kept {
         Kept {
             time,
             bad,
-            last_good,
+            unsure: None,
+            last: known,
         }
     }
 
-    /// Note a good value that comes into force.
-    pub fn note(&self) -> std::io::Result<()> {
-        let Some(time) = self.time.filter(|_| self.bad.is_none()) else {
-            return Ok(());
-        };
-        let text = format!("{}s", time.as_secs());
-        if std::fs::read_to_string(&self.last_good).is_ok_and(|last| last == text) {
-            return Ok(());
+    /// The good value in force, where the file does not have it.
+    fn unsaved(&self) -> Option<Duration> {
+        self.time
+            .filter(|time| self.bad.is_none() && self.last != Some(*time))
+    }
+
+    /// Say without a write whether [`Kept::save`] would fail.
+    fn foresee(&mut self, logins: &Logins) {
+        if self.unsaved().is_some()
+            && let Some(why) = kept::obstacle(logins, LAST_KEPT)
+        {
+            self.unsure = Some(format!("keep_transcripts cannot be kept: {why}"));
         }
-        let part = self
-            .last_good
-            .with_extension(format!("{}", std::process::id()));
-        std::fs::write(&part, text)?;
-        std::fs::rename(part, &self.last_good)
+    }
+
+    /// Keep a good value, read under the lock of the settings in `root`.
+    fn save(&mut self, root: &std::path::Path, _lock: &kept::Lock) {
+        use std::io::Write as _;
+        let Some(time) = self.unsaved() else { return };
+        let saved = tempfile::NamedTempFile::new_in(root).and_then(|mut part| {
+            write!(part, "{}s", time.as_secs())?;
+            Ok(part.persist(root.join(LAST_KEPT))?)
+        });
+        if let Err(e) = saved {
+            self.unsure = Some(format!("keep_transcripts cannot be kept: {e}"));
+        }
     }
 }
 
@@ -252,6 +278,10 @@ impl Config {
             Some(p) => expand(p)?,
             None => expand("~")?.join(".config/hgl-ai/seat-codex/logins"),
         };
+        let logins = Logins {
+            root: logins,
+            native: home.as_ref().map(|h| h.join(".codex")),
+        };
         let keep_transcripts = Kept::of(&s.keep_transcripts, &logins);
         let mut limits = Limits::default();
         if let Some(n) = s.max_line {
@@ -272,10 +302,7 @@ impl Config {
         Ok(Config {
             env: LOGIN_ENV.inherited(ctx),
             login_dir: LOGIN_DIR,
-            logins: Logins {
-                root: logins,
-                native: home.as_ref().map(|h| h.join(".codex")),
-            },
+            logins,
             program: match &s.program {
                 Some(p) => expand(p)?,
                 None => PathBuf::from("codex"),
@@ -316,6 +343,7 @@ impl Config {
         let defaults = Self::resolve_kept(&Settings::default());
         let mut seen = Self::resolve(&Self::read(path)?, ctx)?;
         seen.kept.recall(&seen.logins, defaults.good());
+        seen.keep_transcripts.foresee(&seen.logins);
         Ok(seen)
     }
 
@@ -335,10 +363,15 @@ impl Config {
         let defaults = Self::resolve_kept(&Settings::default());
         loop {
             let mut seen = Self::resolve(&read()?, ctx)?;
-            if !seen.kept.recall(&seen.logins, defaults.good()) {
+            let unsaved = seen.keep_transcripts.unsaved().is_some();
+            if !seen.kept.recall(&seen.logins, defaults.good()) && !unsaved {
                 return Ok(seen);
             }
             let Some((root, lock)) = kept::lock(&seen.logins) else {
+                if unsaved {
+                    let why = "keep_transcripts cannot be kept: no lock in the logins' directory";
+                    seen.keep_transcripts.unsure = Some(why.into());
+                }
                 return Ok(seen);
             };
             // What was read before the lock may be older than what another
@@ -350,6 +383,7 @@ impl Config {
             if now.kept.recall(&now.logins, defaults.good()) {
                 now.kept.keep(&root, &lock);
             }
+            now.keep_transcripts.save(&root, &lock);
             return Ok(now);
         }
     }
@@ -478,7 +512,6 @@ mod tests {
             let kept = Config::load(&host, &Ctx::default())
                 .unwrap()
                 .keep_transcripts;
-            kept.note().unwrap();
             (kept.time.map(|t| t.as_secs() / 86_400), kept.bad.is_some())
         };
         for (line, days, bad) in [
@@ -502,7 +535,23 @@ mod tests {
         std::fs::remove_file(&last).unwrap();
         std::fs::create_dir(&last).unwrap();
         assert_eq!(read("keep_transcripts = \"soon\""), (None, true));
+        // A good one that cannot be kept deletes nothing either.
+        let unkept = Config::load_with(&Ctx::default(), || {
+            Ok(Settings {
+                logins: Some(d.path().to_str().unwrap().into()),
+                keep_transcripts: Some("1d".into()),
+                ..Settings::default()
+            })
+        });
+        assert!(unkept.unwrap().keep_transcripts.unsure.is_some());
         std::fs::remove_dir(&last).unwrap();
+        // A FIFO holds no command up, and a good value takes its place.
+        let fifo = std::ffi::CString::new(last.to_str().unwrap()).unwrap();
+        // SAFETY: the name is a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert_eq!(read("keep_transcripts = \"soon\""), (None, true));
+        assert_eq!(read(""), (Some(14), false));
+        assert!(last.is_file());
         assert_eq!(read("keep_transcripts = \"30d\""), (Some(30), false));
         assert_eq!(read("keep_transcripts = \"soon\""), (Some(30), true));
     }
@@ -774,6 +823,39 @@ mod tests {
         assert_eq!((gone(&moved), reads), (12, 4));
         assert_eq!(gone(&load(&at("a", "soon"))), 10);
         assert_eq!(gone(&load(&at("b", "soon"))), 12);
+    }
+
+    /// hgl-ai#7496: nor an older time for the transcripts, which would delete them at the
+    /// next slip in the setting.
+    #[test]
+    fn a_slow_command_shortens_no_newer_time_for_transcripts() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        let ctx = Ctx::default();
+        let keep = |time: &str| Settings {
+            logins: Some(root.to_str().unwrap().into()),
+            keep_transcripts: Some(time.into()),
+            ..Settings::default()
+        };
+        let days = |c: Config| {
+            assert_eq!(c.keep_transcripts.unsure, None);
+            c.keep_transcripts.time.unwrap().as_secs() / 86_400
+        };
+        let load = |time: &str| days(Config::load_with(&ctx, || Ok(keep(time))).unwrap());
+        // As an earlier version left it.
+        std::fs::write(root.join(".keep_transcripts"), "7776000s").unwrap();
+        assert_eq!(load("soon"), 90);
+        let mut reads = 0;
+        let slow = Config::load_with(&ctx, || {
+            reads += 1;
+            if reads > 1 {
+                return Ok(keep("30d"));
+            }
+            assert_eq!(load("30d"), 30);
+            Ok(keep("0d"))
+        });
+        assert_eq!((days(slow.unwrap()), reads), (30, 2));
+        assert_eq!(load("soon"), 30);
     }
 
     /// `look` creates nothing and kept persistence refuses unsafe logins roots.

@@ -3,17 +3,17 @@
 //! clock's, and nothing here sleeps or starts a program.
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     fs,
     sync::{Arc, Mutex},
 };
 
 use async_trait::async_trait;
 use chrono::Duration;
-use futures::StreamExt as _;
+use futures::{FutureExt as _, StreamExt as _};
 use hgl_ai_kit::{
     Draft, Hub, Message, Running, Time,
-    hub::{About, new_id},
+    hub::{About, memory::Gate, new_id},
     way::Level,
 };
 use hgl_ai_release::{
@@ -408,6 +408,49 @@ async fn row_2_every_proof_there_with_owner_asks_and_acts_on_yes_or_not_now() {
     assert!(run.get("approval").is_none());
 }
 
+/// The recheck is held at a fetch. An answer to another question leaves it alone, and the
+/// owner's yes to this one is taken at once. The recheck is then made anew.
+#[tokio::test]
+async fn an_answer_does_not_wait_for_a_long_recheck() {
+    let case = Case::new(Some("owner")).await;
+    case.prepare().await;
+    let run = case.all_pass().await;
+    let qid = run["question"]["id"].as_str().unwrap().to_owned();
+    let unit = case.bench.preparer();
+    let yes = |seq, id: &str| {
+        let body = json!({
+            "id": id, "type": "answer", "user": "github:owner-login", "handle": "owner-a",
+            "choice": "option", "option": "yes", "session": "ses-passkey-1",
+        });
+        answer(&case.bench, seq, "owner", Some("hgraph"), body)
+    };
+    let fetches = case.bench.world.hold_fetches("hgraph");
+    let mut look = Box::pin(unit.advance_all());
+    assert!(look.as_mut().now_or_never().is_none());
+    fetches.came().await;
+    let other = yes(900, "q-00000000");
+    let went = unit.answer(&other).now_or_never();
+    went.expect("it waits for the look").unwrap();
+    // One that began anew would fetch again.
+    assert!(look.as_mut().now_or_never().is_none());
+    assert!(fetches.came().now_or_never().is_none());
+
+    let own = yes(901, &qid);
+    let (_, went) = tokio::join!(look, async {
+        let went = unit.answer(&own).await;
+        let run = case.bench.run("hgraph").await;
+        assert_eq!(
+            (&run["state"], &run["answer"]["choice"]),
+            (&json!("asked"), &json!("yes"))
+        );
+        fetches.came().await;
+        fetches.stay_open();
+        went
+    });
+    went.unwrap();
+    assert_eq!(case.bench.run("hgraph").await["state"], "publishing");
+}
+
 /// Row 3: something is missing -> nothing goes out and nobody is asked; the run waits.
 #[tokio::test]
 async fn row_3_something_missing_waits_without_asking_under_either_setting() {
@@ -421,6 +464,62 @@ async fn row_3_something_missing_waits_without_asking_under_either_setting() {
         assert!(run.get("approval").is_none(), "{mode}");
         assert!(case.questions().is_empty(), "{mode}");
     }
+}
+
+#[tokio::test]
+async fn closed_blocker_still_requires_approval_for_the_waived_step() {
+    let case = Case::new(Some("none")).await;
+    case.open_issue(702, "Startup failure", &["release-blocker"]);
+    case.prepare().await;
+    let run = case.all_pass().await;
+    assert_eq!(step(&run, "blockers")["state"], "open");
+
+    let override_id = new_id();
+    case.bench
+        .change("hgraph", |run| {
+            let blockers = run["steps"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|s| s["name"] == "blockers")
+                .unwrap();
+            *blockers = json!({
+                "name": "blockers", "state": "set_aside",
+                "at": "20261224T060000Z", "override": override_id,
+            });
+            run["override"] = json!(override_id);
+            run["missing"] = json!(["Open release-blocker: hgraph#702 (Startup failure)"]);
+        })
+        .await;
+    case.remove_issue(702);
+    case.issue_event("issue-closed", 702, None, &[]).await;
+    case.bench.clock.advance(Duration::minutes(15));
+
+    let run = case.look().await;
+    assert_eq!(run["state"], "asked");
+    let qs = case.questions();
+    assert_eq!(qs.len(), 1);
+    let release = &qs[0].2["release"];
+    assert_eq!(release["known_bugs"], json!([]));
+    assert_eq!(release["override"], override_id);
+    assert_eq!(
+        release["missing"],
+        json!(["Blockers were set aside by override."])
+    );
+    assert_eq!(run["missing"], release["missing"]);
+    assert_eq!(case.look().await["state"], "asked");
+    assert_eq!(case.questions().len(), 1);
+
+    case.open_issue(702, "Startup failure", &["release-blocker"]);
+    let run = case.look().await;
+    let qs = case.questions();
+    let release = &qs.last().unwrap().2["release"];
+    assert_eq!(release["override"], override_id);
+    assert_eq!(
+        release["missing"],
+        json!(["Open release-blocker: hgraph#702 (Startup failure)"])
+    );
+    assert_eq!(run["missing"], release["missing"]);
 }
 
 /// Row 4: `override publish` with something missing -> one question naming each missing thing,
@@ -754,6 +853,211 @@ async fn a_p1_bug_between_proof_and_recheck_holds_the_release() {
     assert!(run.get("approval").is_none());
     assert_eq!(step(&run, "blockers")["state"], "open");
     assert!(case.questions().is_empty());
+}
+
+const HEARD: &str = "doc.release.heard.hgraph";
+
+/// A run that the next look of a publisher rechecks and tags.
+async fn before_the_tag() -> Case {
+    let case = Case::new(Some("none")).await;
+    case.prepare().await;
+    assert_eq!(case.all_pass().await["state"], "publishing");
+    case
+}
+
+impl Case {
+    /// A look of a publisher, with `meanwhile` once its recheck has read what the run waits for.
+    /// When to look again.
+    async fn recheck<T>(&self, meanwhile: impl AsyncFnOnce(Gate) -> T) -> (Time, T) {
+        let unit = self.bench.publisher();
+        let gate = self.bench.bus.gate("get:doc.release.issues.hgraph");
+        let meanwhile = async {
+            gate.reached().await;
+            meanwhile(gate.clone()).await
+        };
+        tokio::join!(unit.advance_all(), meanwhile)
+    }
+
+    /// Something lands, and a blocker appears and is closed by hand: no list has it any more.
+    async fn late_blocker(&self) -> String {
+        let newer = self.fix(4, Some(5)).await;
+        self.issue_event("issue-labelled", 700, None, &["release-blocker"])
+            .await;
+        self.issue_event("issue-closed", 700, None, &[]).await;
+        newer
+    }
+
+    fn calls(&self) -> Vec<String> {
+        self.bench.world.out("hgraph", |out| out.calls.clone())
+    }
+
+    /// The cut moved to what landed, and nothing was tagged.
+    async fn held_back(&self, newer: &str, what: &str) {
+        self.bench.publisher().advance_all().await;
+        let run = self.bench.run("hgraph").await;
+        assert_eq!(
+            (&run["state"], &run["commit"]),
+            (&json!("preparing"), &json!(newer)),
+            "{what}"
+        );
+        assert!(self.calls().is_empty(), "{what}: {:?}", self.calls());
+    }
+}
+
+/// The recheck before the tag takes its time. A blocker that comes and goes in it still moves the
+/// cut to the landing that came meanwhile.
+#[tokio::test]
+async fn a_blocker_that_came_and_went_during_the_last_recheck_keeps_the_tag_back() {
+    let case = before_the_tag().await;
+    let meanwhile = async |gate: Gate| {
+        let newer = case.late_blocker().await;
+        gate.open();
+        newer
+    };
+    let (_, newer) = case.recheck(meanwhile).await;
+    case.held_back(&newer, "recheck").await;
+}
+
+/// The same where another process, as while the unit is replaced, takes what the forge said during
+/// the recheck. Nothing of it is left for the one that is about to tag.
+#[tokio::test]
+async fn a_blocker_that_another_process_took_during_the_last_recheck_keeps_the_tag_back() {
+    let case = before_the_tag().await;
+    let meanwhile = async |gate: Gate| {
+        let newer = case.late_blocker().await;
+        // It takes them, and goes no further with the run.
+        let before = case.bench.run("hgraph").await;
+        let named = fs::read_to_string(case.bench.file()).unwrap();
+        fs::write(case.bench.file(), "[release.prepare]\nserves = []\n").unwrap();
+        case.bench.preparer().advance_all().await;
+        fs::write(case.bench.file(), named).unwrap();
+        let heard = case.bench.unit().doc_get(HEARD).await.unwrap().unwrap();
+        assert_eq!(heard.value["said"], json!([]));
+        assert_eq!(case.bench.run("hgraph").await, before);
+        gate.open();
+        newer
+    };
+    let (_, newer) = case.recheck(meanwhile).await;
+    case.held_back(&newer, "another process").await;
+}
+
+/// What is taken before the tag takes its time too, also where it is of an issue that matters to
+/// no run. A blocker that comes and goes meanwhile is still there, and is not passed over.
+#[tokio::test]
+async fn a_blocker_that_came_while_another_issue_was_taken_keeps_the_tag_back() {
+    let case = before_the_tag().await;
+    let meanwhile = async |gate: Gate| {
+        case.open_issue(701, "A small thing", &["bug"]);
+        case.issue_event("issue-labelled", 701, None, &["bug"])
+            .await;
+        // It is read twice, and once more to take it off.
+        let reads = [(); 3].map(|()| case.bench.bus.gate(&format!("get:{HEARD}")));
+        reads[0].open();
+        reads[1].open();
+        gate.open();
+        reads[2].reached().await;
+        let newer = case.late_blocker().await;
+        reads[2].open();
+        newer
+    };
+    let (_, newer) = case.recheck(meanwhile).await;
+    case.held_back(&newer, "another issue").await;
+}
+
+/// The queue was empty, and the tag is not let out yet. What is said then is before the tag.
+#[tokio::test]
+async fn a_blocker_that_came_after_the_last_read_keeps_the_tag_back() {
+    for point in [
+        "get:doc.release.waits.hgraph".to_owned(),
+        format!("create:{HEARD}"),
+    ] {
+        let case = before_the_tag().await;
+        let meanwhile = async |gate: Gate| {
+            let last = case.bench.bus.gate(&point);
+            gate.open();
+            last.reached().await;
+            let newer = case.late_blocker().await;
+            last.open();
+            newer
+        };
+        let (_, newer) = case.recheck(meanwhile).await;
+        case.held_back(&newer, &point).await;
+    }
+}
+
+/// Somebody edits other issues without an end. The look ends all the same, so that others have
+/// their turn, and the tag waits for the next one.
+#[tokio::test]
+async fn issues_that_are_edited_without_an_end_do_not_hold_the_look() {
+    let case = before_the_tag().await;
+    let unit = case.bench.publisher();
+    // The one that nothing has reached yet.
+    let last = RefCell::new(Gate::default());
+    let edits = async {
+        loop {
+            let gate = case.bench.bus.gate("get:doc.release.waits.hgraph");
+            last.replace(gate.clone());
+            gate.reached().await;
+            case.issue_event("issue-labelled", 701, None, &["chore"])
+                .await;
+            gate.open();
+        }
+    };
+    let next = tokio::select! {
+        next = unit.advance_all() => next,
+        () = edits => unreachable!(),
+    };
+    assert_eq!(next, case.bench.now() + Duration::minutes(1));
+    assert!(case.calls().is_empty(), "{:?}", case.calls());
+    last.borrow().open();
+    unit.advance_all().await;
+    assert!(case.calls()[0].starts_with("tag "), "{:?}", case.calls());
+}
+
+/// The same where each edit comes right before what was taken is written off. The look gives up
+/// with nothing lost, and the next one takes it all.
+#[tokio::test]
+async fn issues_that_are_edited_while_they_are_taken_off_do_not_hold_the_look() {
+    let case = before_the_tag().await;
+    let unit = case.bench.publisher();
+    let edited = RefCell::new(Vec::new());
+    let edit = async || {
+        case.issue_event("issue-labelled", 701, None, &["chore"])
+            .await;
+        edited.borrow_mut().push(case.seq.get());
+    };
+    let queued = async || {
+        let heard = case.bench.unit().doc_get(HEARD).await.unwrap().unwrap();
+        let said = heard.value["said"].as_array().unwrap().clone();
+        let seqs = said.iter().map(|said| said["seq"].as_u64().unwrap());
+        seqs.collect::<Vec<_>>()
+    };
+    edit().await;
+    let point = format!("put:{HEARD}");
+    // The one that nothing has reached yet.
+    let last = RefCell::new(case.bench.bus.gate(&point));
+    let edits = async {
+        for _ in 0..20 {
+            let gate = last.borrow().clone();
+            gate.reached().await;
+            edit().await;
+            last.replace(case.bench.bus.gate(&point));
+            gate.open();
+        }
+    };
+    let next = tokio::select! {
+        next = unit.advance_all() => next,
+        () = edits => panic!("the look is held as long as the edits come"),
+    };
+    assert_eq!(next, case.bench.now() + Duration::minutes(1));
+    assert!(case.calls().is_empty(), "{:?}", case.calls());
+    // The first, and the one before each try.
+    assert_eq!(edited.borrow().len(), 4);
+    assert_eq!(queued().await, *edited.borrow());
+    last.borrow().open();
+    unit.advance_all().await;
+    assert!(case.calls()[0].starts_with("tag "), "{:?}", case.calls());
+    assert!(queued().await.is_empty());
 }
 
 /// Architect #157826 / #4524 point A: a `release-blocker` appears while `asked` (or while
@@ -2334,18 +2638,19 @@ async fn unreadable_issue_history_is_not_overwritten_and_stops_run() {
         .await
         .unwrap();
 
-    // An incoming issue event must fail rather than overwrite the corrupt document.
+    // An incoming issue event must not overwrite the corrupt document, when it comes or once a
+    // look takes it.
     let mut ev = example("forge/evt.forge.issue.v1.examples/ok/labelled.json");
     ev["env"]["about"] = json!({ "repo": "hgraph" });
     ev["body"]["number"] = json!(760);
     ev["body"]["names"] = json!(["bug"]);
     let msg = case.event(ev, "evt.forge.issue.v1");
-    assert!(case.bench.preparer().issue("hgraph", &msg).await.is_err());
-    let still = case.bench.unit().doc_get(key).await.unwrap().unwrap();
-    assert_eq!(still.value, corrupt);
+    case.bench.preparer().issue("hgraph", &msg).await.unwrap();
 
     // Recheck stops the run cleanly instead of advancing without its issue history.
     let run = case.look().await;
+    let still = case.bench.unit().doc_get(key).await.unwrap().unwrap();
+    assert_eq!(still.value, corrupt);
     assert_eq!(run["stop"]["step"], "recheck");
     assert!(
         run["stop"]["reason"]
@@ -2692,6 +2997,20 @@ async fn waived_proof_passing_clears_historical_override_failure_wording() {
         missing.contains(&"The proof on linux-x86_64 is failed."),
         "{missing:?}"
     );
+
+    // Once Linux passes too, the waiver alone still requires the owner's yes.
+    let run = case.all_pass().await;
+    assert_eq!(run["state"], "asked");
+    assert_eq!(row(&run, "linux-x86_64")["state"], "passed");
+    assert_ne!(run["question"]["id"], qid2);
+    let qs = case.questions();
+    let release = &qs.last().unwrap().2["release"];
+    assert_eq!(release["override"], override_id);
+    assert_eq!(
+        release["missing"],
+        json!(["Proofs were set aside by override."])
+    );
+    assert_eq!(run["missing"], release["missing"]);
 }
 
 /// Under a `blockers` waiver while `release-blocker` is refused and `bug` is readable, an

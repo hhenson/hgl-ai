@@ -250,3 +250,32 @@ fn a_session_is_noted_once_until_it_is_forgotten() {
     let session = json!({"host":"one","account":"a","runtime":"claude"});
     assert_eq!(doc["sessions"], json!([session]));
 }
+
+#[test]
+fn the_manifest_names_the_wake_that_is_read() {
+    let unit = kit::testing::player::UnitToml::load("unit.toml".as_ref()).unwrap();
+    assert!(unit.consumes.contains(&format!("{WAKE}.v1")));
+}
+
+#[test]
+fn a_wake_gives_one_short_line_and_its_issue() {
+    let wake = |title: &str, about: Value| {
+        let mut msg = said(json!({"event":{"title":title}}));
+        msg.env.kind = WAKE.into();
+        msg.env.about = serde_json::from_value(about).unwrap();
+        Wake::of(&msg).unwrap()
+    };
+    let whole = wake(" Rolled\r\nback ", json!({"repo":"demo","issue":12}));
+    assert_eq!(whole.title.as_deref(), Some("Rolled back"));
+    assert_eq!(whole.issue.as_deref(), Some("demo#12"));
+    // Characters, not bytes.
+    let long = wake(&"é".repeat(201), json!({"repo":"demo"}));
+    assert_eq!(long.title, Some("é".repeat(200)));
+    assert_eq!(long.issue, None);
+    let none = Wake {
+        title: None,
+        issue: None,
+    };
+    assert_eq!(wake(" \n", Value::Null), none);
+    assert_eq!(Wake::of(&said(json!({"event":{"title":"x"}}))), None);
+}

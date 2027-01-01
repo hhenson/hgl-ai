@@ -1,0 +1,17 @@
+{
+  "env": {
+    "id": "note-main-failure-d989b7a5ae6585809465fac0a329da4101c39df11f410a08e93e8b9f6c117e4e",
+    "kind": "note.main-failure",
+    "v": 1,
+    "time": "20261231T213001Z",
+    "sender": "coordinator",
+    "about": {
+      "repo": "demo",
+      "head": "1111111111111111111111111111111111111111"
+    },
+    "to": "controller"
+  },
+  "body": {
+    "text": "[coord] Main failed: demo at 1111111111111111111111111111111111111111, unit cli, linux-x86_64, test run 20261231-200000-bb0011.\n- Step unit. Last known pass on 000000000000000000000000000000000000000a.\n  - Test parse::empty_input. Last known pass on 000000000000000000000000000000000000000a.\n  - Test parse::long_line. No earlier pass known.\n"
+  }
+}

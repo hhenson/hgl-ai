@@ -22,7 +22,7 @@ builders take no new work. Work that only a builder in handover could run ends a
 work whose builder is away does (below): its successor is about to start (#3219).
 
 Set `[builder.waits] ready_placement = true` on participating builders to
-place new Ready requests through the coordinator. This live switch defaults
+place new Ready requests and [authors' own builds](#an-authors-own-build) through the coordinator. This live switch defaults
 to false. Enable it only after Bridge and Roles understand Ready alternatives.
 Explicit hosts keep their route. A platform pin limits the candidates.
 Otherwise the default and the other complete pairs offered by Roles are
@@ -85,10 +85,55 @@ its asker, its pair and the fence, however it came into the queue. A retry of it
 needs the same proof, and `again_of` has to lead back to it, from each record to
 the one under that very ID. A link that also has
 an `override` proves nothing.
+
+A fence with `ready_budget` says that the tester refused the run before any
+step, as one step has a larger `memcap_gb` than that host has for steps. A
+report that the run or the pass contradicts is no fence. Before the link one
+builder reads `artifacts/pack/tests.toml` from the host of the pass. Its digest
+has to be the run's `recipe_rev`, and the named step the first with the largest
+limit of its own among those that the plan runs. The file has to be of that
+repository and unit, and the plan one that the tester takes. Rows of the run may
+name only steps that are left out, each as the plan does, and never the refused step, also after the link. While the file cannot be read
+the fence waits. The link proves this check from then on. The rebuild goes only
+to a pair whose tester is live, is not the one that refused, and has an
+`in_force.pool_bytes` of at least `required_bytes`. This holds for the choice,
+for the look before the start, for a takeover and for an `again` of the rebuild.
+An `again` that names a fit host is placed there too, so its tests run there.
+On the host that refused, the rebuild never starts. Without such a pair it
+waits. Builders ask each other for that file, so grant the builder
+`req.builder.artifact` before deploying this, and deploy all builders before a
+tester writes `ready_budget`.
+
 Builders follow tester records from startup and retry missing successors
 at `look_retry` until a live pair can rebuild under the original request. A
 stop or the end of the task ends it. An ask that names a life of its task ends
 with a close after that place in EVT.
+
+### An author's own build
+
+With `ready_placement` on, an `iterate` build that an implementor asks for is accepted and placed as a Ready is (hgl-ai#8069).
+A platform or processor in the ask limits the hosts.
+A named host or tree keeps its route, and so does a build for Windows alone.
+The coordinator ranks the same pairs, with these differences:
+
+- The recipe is that of the commit where this builder knows it, else the one that is installed on the host in question.
+- A host counts only with a TEST slot for the repository (`builder.test_slots.<host>.<repo>`) that its builder has in force.
+  Its builds are counted by all its places or by these slots, whichever are fuller.
+- A host that has compiled this unit of the task before, and still has the files, comes first, the last one before older ones.
+  It gets the build without a question to the coordinator if the expected wait there is at most `waits.warm_wait`.
+  That wait is how many builds have to end first, times the median time of the last 20 builds of the repository there, over the places.
+  Each other build of the task there, which has the one checkout first, adds that time once, and the longer of the two waits counts.
+  One that is known to end for a newer ask of the author adds nothing.
+  Where nothing tells that time, only a host where it starts at once is preferred.
+- A build in a copy of the checkout, and one with an output directory of its own (`cold`, `measurement`, `fresh`), makes no host such a one.
+  Nor does a build of the second kind look for one.
+- Without a pair the build goes its former way, to the author's own host where that can run it.
+  So do a unit that no host has a recipe of yet, and a step that only the commit has where its recipe is not known here.
+
+The record says why in `author_placement`: `ready_placement` is the contract's for a Ready alone.
+A newer ask of the author ends one that has no host yet.
+After `absent_for` such a build is placed again, also where its host was the author's own.
+The tester places the test run by its own order among the hosts of that platform, and does not keep it on the host of the build yet.
 
 While it takes requests, a builder writes `doc.builder.sign.<host>` every
 `waits.alive_every`, and at once when its waits, its remote executor or
@@ -134,7 +179,7 @@ person (hgl-ai#6162):
 - The peer must be up, take work now (no drain) and be able to run the build, by the
   rules for a new request. The build gets the platform and CPU that it had. A
   build whose ask names a host, a checkout or the artifact of a build stays, as does
-  one that a worker asked of the builder beside it by naming no platform. So does a
+  one that a worker asked of the builder beside it by naming no platform and that was not placed by room. So does a
   release until a peer knows its packages and has them all, and one that has chosen its
   packages already. They wait for their builder, or for `override end` ([Past a stall](../README.md#past-a-stall)).
 - It keeps its ID and what was asked, and starts from the beginning. `moved` in its

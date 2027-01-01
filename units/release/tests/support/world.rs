@@ -79,6 +79,8 @@ struct Repo {
     /// The copy is new, and has nothing until the forge is looked at.
     bare: bool,
     gate: Option<Arc<Gate>>,
+    /// Holds each fetch from the forge.
+    fetches: Option<Arc<Gate>>,
     rehearsals: Rehearsals,
     out: Out,
     /// What the public has open on GitHub.
@@ -99,14 +101,23 @@ impl Repo {
     }
 }
 
-/// Holds each push of a sync until it is let on.
+/// Holds each push of a sync, or each fetch, until it is let on.
 pub struct Gate {
     came: Semaphore,
     open: Semaphore,
 }
 
+impl Default for Gate {
+    fn default() -> Self {
+        Self {
+            came: Semaphore::new(0),
+            open: Semaphore::new(0),
+        }
+    }
+}
+
 impl Gate {
-    /// Wait until a push has come, which is then held.
+    /// Wait until one has come, which is then held.
     pub async fn came(&self) {
         self.came.acquire().await.unwrap().forget();
     }
@@ -114,6 +125,17 @@ impl Gate {
     /// Let one push on.
     pub fn open(&self) {
         self.open.add_permits(1);
+    }
+
+    /// Let all on from now on.
+    pub fn stay_open(&self) {
+        self.open.add_permits(Semaphore::MAX_PERMITS / 2);
+    }
+
+    async fn pass(&self) -> anyhow::Result<()> {
+        self.came.add_permits(1);
+        self.open.acquire().await?.forget();
+        Ok(())
     }
 }
 
@@ -467,11 +489,15 @@ impl World {
 
     /// Hold each push of a sync of this repository from now on.
     pub fn gate(&self, repo: &str) -> Arc<Gate> {
-        let gate = Arc::new(Gate {
-            came: Semaphore::new(0),
-            open: Semaphore::new(0),
-        });
+        let gate = Arc::new(Gate::default());
         self.lock().repos.get_mut(repo).unwrap().gate = Some(gate.clone());
+        gate
+    }
+
+    /// Hold each fetch of this repository from the forge from now on.
+    pub fn hold_fetches(&self, repo: &str) -> Arc<Gate> {
+        let gate = Arc::new(Gate::default());
+        self.lock().repos.get_mut(repo).unwrap().fetches = Some(gate.clone());
         gate
     }
 
@@ -560,6 +586,9 @@ impl World {
 #[async_trait]
 impl Forge for World {
     async fn look(&self, repo: &str) -> anyhow::Result<Seen> {
+        if let Some(gate) = self.of(repo, |r| r.fetches.clone())? {
+            gate.pass().await?;
+        }
         let seen = self.of(repo, |r| Seen {
             main: r.line.last().unwrap().landing.commit.clone(),
             tags: r.tags.clone(),
@@ -662,8 +691,7 @@ impl Github for World {
     async fn bring_up(&self, repo: &str, main: &str, _: &str) -> anyhow::Result<String> {
         self.up(repo)?;
         if let Some(gate) = self.of(repo, |r| r.gate.clone())? {
-            gate.came.add_permits(1);
-            gate.open.acquire().await?.forget();
+            gate.pass().await?;
         }
         let mut state = self.lock();
         let of = state.repos.get_mut(repo).unwrap();

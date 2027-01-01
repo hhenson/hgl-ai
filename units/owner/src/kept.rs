@@ -4,11 +4,14 @@
 
 use std::{collections::BTreeSet, sync::Arc};
 
-use hgl_ai_kit::{Doc, Held, HeldDocs, Hub, HubError, Revision, hub};
+use hgl_ai_kit::{Doc, Held, HeldDocs, HeldKeys, Hub, HubError, Revision, hub};
 use serde_json::Value;
 use tokio::sync::OnceCell;
 
-use crate::{gate::PROPOSED, store::THREAD};
+use crate::{
+    gate::{DOING, PROPOSED},
+    store::{PENDING, THREAD},
+};
 
 /// The documents under one prefix, in one copy for all who read them here.
 pub(crate) struct Kept {
@@ -16,10 +19,20 @@ pub(crate) struct Kept {
     held: OnceCell<Held>,
 }
 
-/// The threads' records, and the proposals.
+/// The names of the documents under one prefix, in one copy. Each of these documents goes in the
+/// end, and the hub keeps a marker of it: a list from the hub reads all of these again, and the copy
+/// only what came since the last look.
+pub(crate) struct Names {
+    prefix: &'static str,
+    held: OnceCell<HeldKeys>,
+}
+
+/// The threads' records and the proposals, and the names of the inputs and the acts on their way.
 pub(crate) struct Records {
     pub threads: Kept,
     pub proposals: Kept,
+    inputs: Names,
+    doing: Names,
 }
 
 impl Default for Records {
@@ -28,10 +41,45 @@ impl Default for Records {
             prefix,
             held: OnceCell::new(),
         };
+        let names = |prefix| Names {
+            prefix,
+            held: OnceCell::new(),
+        };
         Self {
             threads: of(THREAD),
             proposals: of(PROPOSED),
+            inputs: names(PENDING),
+            doing: names(DOING),
         }
+    }
+}
+
+impl Records {
+    /// What [`Hub::doc_keys`] gives for `prefix`, from the copy where there is one of it.
+    pub async fn keys(&self, hub: &dyn Hub, prefix: &str) -> hub::Result<Vec<String>> {
+        let kept = [&self.inputs, &self.doing];
+        match kept.into_iter().find(|n| prefix.starts_with(n.prefix)) {
+            Some(names) => names.under(hub, prefix).await,
+            None => hub.doc_keys(prefix).await,
+        }
+    }
+}
+
+impl Names {
+    async fn under(&self, hub: &dyn Hub, prefix: &str) -> hub::Result<Vec<String>> {
+        let held = self.held.get_or_try_init(|| hub.doc_hold_keys(self.prefix));
+        let now = held.await?.newest().await?;
+        let names = now.range(prefix.to_owned()..);
+        let names = names.take_while(|name| name.starts_with(prefix));
+        Ok(names.cloned().collect())
+    }
+}
+
+/// The document `doc` of a copy. One that [`Kept::news`] could only list is read from the hub.
+pub(crate) async fn now(hub: &dyn Hub, doc: &Doc) -> hub::Result<Option<Doc>> {
+    match doc.revision {
+        Revision(0) => hub.doc_get(&doc.name).await,
+        _ => Ok(Some(doc.clone())),
     }
 }
 
