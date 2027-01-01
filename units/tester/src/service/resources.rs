@@ -67,8 +67,9 @@ impl Worker {
         #[cfg(not(unix))]
         let weight = async {};
         let refresh = refresh_progress_rate(self.lane.clone());
+        let repair = repair_pool(self.lane.clone());
         let task = tokio::spawn(async move {
-            tokio::join!(wake, weight, refresh, following.run(h, watch));
+            tokio::join!(wake, weight, refresh, repair, following.run(h, watch));
         });
         if let Some(former) = self.figures.lock().unwrap().replace(task) {
             former.abort();
@@ -85,6 +86,29 @@ async fn refresh_progress_rate(lane: Arc<Lane>) {
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         let lane = lane.clone();
         let _ = tokio::task::spawn_blocking(move || lane.figures()).await;
+    }
+}
+
+/// Write the step pool's record again after a failed write, also once the work is handed
+/// over: the steps of every other tester on the host wait while it is torn (hgl-ai#8360).
+async fn repair_pool(lane: Arc<Lane>) {
+    let Some(pool) = lane.pool() else {
+        return;
+    };
+    let mut failing = false;
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let pool = pool.clone();
+        // The pool's ledger is on disk.
+        match tokio::task::spawn_blocking(move || pool.repair()).await {
+            Ok(Ok(())) => failing = false,
+            Ok(Err(error)) => {
+                if !std::mem::replace(&mut failing, true) {
+                    tracing::warn!(%error, "cannot repair the step pool's record, retrying");
+                }
+            }
+            Err(error) => tracing::error!(%error, "the repair of the step pool's record failed"),
+        }
     }
 }
 
