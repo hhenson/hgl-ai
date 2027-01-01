@@ -128,13 +128,14 @@ impl Parsed {
     }
 
     /// The cases that the output gave, or `None` if it gave none.
-    pub(crate) fn counts(&self) -> Option<crate::build::StepTests> {
+    pub(crate) fn counts(&self) -> Option<crate::build::Tests> {
         let of = |outcome| self.tests.iter().filter(|t| t.outcome == outcome).count() as u64;
         let failed = of(Outcome::Fail) + self.unnamed.1;
-        let counts = crate::build::StepTests {
+        let counts = crate::build::Tests {
             passed: of(Outcome::Pass) + self.unnamed.0,
             failed: failed - u64::from(self.made_up_failure),
             skipped: of(Outcome::Skip) + self.unnamed.2,
+            failures: Vec::new(),
         };
         (counts.passed + counts.failed + counts.skipped > 0).then_some(counts)
     }

@@ -229,6 +229,12 @@ fn a_run_without_names_that_has_no_step_here_blames_no_request() {
         s.reason.as_deref(),
         Some("no matching test plan for this platform")
     );
+
+    // An explicit empty plan is complete, with a known count of zero.
+    build.opts.plan = Some(Vec::new());
+    let s = run(&build);
+    assert_eq!((s.status, s.total_steps), (BuildStatus::Pass, Some(0)));
+    assert!(s.steps.is_empty());
 }
 
 #[test]

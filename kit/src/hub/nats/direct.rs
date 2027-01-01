@@ -142,6 +142,7 @@ struct Page {
 #[derive(Deserialize)]
 struct Subjects {
     last_seq: u64,
+    #[serde(default)]
     subjects: HashMap<String, u64>,
 }
 
@@ -156,13 +157,36 @@ struct Directory {
 
 impl Conn {
     async fn directory(&self, q: &Prefix<'_>, info: &str) -> Result<Directory> {
-        let api = format!("STREAM.INFO.{}", q.stream);
+        self.filtered_directory(&q.stream, &q.filter, info)
+            .await?
+            .ok_or_else(incomplete)
+    }
+
+    pub(super) async fn subject_names(
+        &self,
+        stream: &str,
+        filter: &str,
+    ) -> Result<Option<BTreeSet<String>>> {
+        let info = format!("{API_PREFIX}.STREAM.INFO.{stream}");
+        Ok(self
+            .filtered_directory(stream, filter, &info)
+            .await?
+            .map(|d| d.names))
+    }
+
+    async fn filtered_directory(
+        &self,
+        stream: &str,
+        filter: &str,
+        info: &str,
+    ) -> Result<Option<Directory>> {
+        let api = format!("STREAM.INFO.{stream}");
         let line = connects(self);
         let mut cut = None;
         let mut names = BTreeSet::new();
         loop {
             // STREAM.INFO pages use offsets. They must describe the same state.
-            let request = json!({"subjects_filter": q.filter, "offset": names.len()});
+            let request = json!({"subjects_filter": filter, "offset": names.len()});
             let page: Page = self
                 .guarded(info, async {
                     self.js
@@ -173,20 +197,20 @@ impl Conn {
                 .await?;
             let now = (page.created, page.state.last_seq, page.total);
             if line != connects(self) || cut.replace(now).is_some_and(|was| was != now) {
-                return Err(incomplete());
+                return Ok(None);
             }
             let before = names.len();
             names.extend(page.state.subjects.into_keys());
             if names.len() == page.total && page.state.last_seq != 0 {
-                return Ok(Directory {
+                return Ok(Some(Directory {
                     created: page.created,
                     line,
                     at: page.state.last_seq,
                     names,
-                });
+                }));
             }
             if names.len() <= before || names.len() > page.total {
-                return Err(incomplete());
+                return Ok(None);
             }
         }
     }

@@ -1,5 +1,5 @@
 //! The scheduled digest (hgl-ai#2400, hgl-ai#5319): on an `evt.scheduler.tick` of the
-//! `digest` schedule, reads the events since the last settled digest by place (`event_next`)
+//! `digest` schedule, reads the events since the last settled digest by place (`event_batch`)
 //! — open `p2` questions (v2's `p2_batch` / `p2_prune`), `evt.lander.landed`, `evt.<unit>.override`
 //! records that were not already delivered as urgent items — together with what
 //! `doc.state.unit.*` holds set aside, writes one `doc.notifier.item.<tick id>`, and advances
@@ -18,7 +18,7 @@ use serde_json::{Value, to_value};
 use crate::{
     item::{
         ANSWER, Asked, Item, ItemState, PREFIX, QUESTION, about, resolves_question, shown,
-        thread_closed,
+        thread_closed, walk_events,
     },
     notify::Priority,
     redact::bound,
@@ -72,6 +72,9 @@ fn is_zero_u64(n: &u64) -> bool {
 pub struct Cursor {
     #[serde(default)]
     pub through: u64,
+    /// Latest expired tick still outside the settled window.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub missed: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending: Option<Pending>,
     /// A later valid digest tick that arrived while `pending` was still unsent; materialized
@@ -454,6 +457,9 @@ async fn update(hub: &dyn Hub, mut change: impl FnMut(&mut Cursor) -> bool) -> h
         if !change(&mut cursor) {
             return Ok(cursor);
         }
+        if cursor.through >= cursor.missed {
+            cursor.missed = 0;
+        }
         let value = to_value(&cursor).expect("a cursor is JSON");
         let written = match at {
             Some(at) => hub.doc_update(RECORD, value, at).await,
@@ -465,6 +471,21 @@ async fn update(hub: &dyn Hub, mut change: impl FnMut(&mut Cursor) -> bool) -> h
             Err(e) => return Err(e),
         }
     }
+}
+
+async fn missed_tick(hub: &dyn Hub, seq: u64) -> hub::Result<()> {
+    update(hub, |cursor| {
+        if seq <= cursor.through.max(cursor.missed)
+            || cursor.pending.as_ref().is_some_and(|p| p.through >= seq)
+            || cursor.deferred.as_ref().is_some_and(|d| d.through >= seq)
+        {
+            return false;
+        }
+        cursor.missed = seq;
+        true
+    })
+    .await?;
+    Ok(())
 }
 
 /// Advance `through` for an empty window ONLY if no digest is pending and `through` is still
@@ -810,6 +831,9 @@ pub(crate) async fn prepare_tick(
                     DeferResult::NoPending => continue,
                 }
             }
+            if stale && msg.place.seq > pending.through {
+                missed_tick(hub, msg.place.seq).await?;
+            }
             return Ok(TickPlan::Done { has_item: false });
         }
         if msg.place.seq <= cursor.through {
@@ -843,13 +867,23 @@ pub(crate) async fn prepare_tick(
             }
         }
         if stale {
+            missed_tick(hub, msg.place.seq).await?;
             return Ok(TickPlan::Done { has_item: false });
         }
         let (after, through) = (cursor.through, msg.place.seq);
-        let prepared =
-            assemble_item(hub, after, through, from, &settings.tuning, SUMMARY_BYTES).await?;
+        let prepared = assemble_item(
+            hub,
+            after,
+            through,
+            from,
+            &settings.tuning,
+            queue,
+            SUMMARY_BYTES,
+        )
+        .await?;
         if prepared.meta.summary.is_empty() {
             if advance_empty(hub, cursor.through, msg.place.seq).await? {
+                forget_scan(queue, through);
                 return Ok(TickPlan::Done { has_item: false });
             }
             continue;
@@ -894,6 +928,7 @@ async fn materialize(
         through_seq,
         from,
         &settings.tuning,
+        queue,
         SUMMARY_BYTES,
     )
     .await?;
@@ -902,6 +937,7 @@ async fn materialize(
             waker.take(rules, msg, false, false).await?;
         }
         if advance_empty(hub, after_seq, through_seq).await? {
+            forget_scan(queue, through_seq);
             drop_unsent_item(hub, &item_name).await?;
         }
         waker.finish_hold(tick_id);
@@ -968,6 +1004,7 @@ async fn create_item(
         Some(item) if item.state == ItemState::Unsent => {
             let claim = claim_pending(hub, tick_id, after_seq, through_seq).await?;
             if claim == Claim::Claimed {
+                forget_scan(queue, through_seq);
                 queue.add(&item, now, hold);
                 Ok(true)
             } else {
@@ -1045,7 +1082,7 @@ async fn prepare_send_bounded(
         let mut all = updated.questions.clone();
         all.extend(extra);
         let before = all.len();
-        prune_questions(hub, &mut all, meta.through).await?;
+        prune_questions(hub, &mut all, meta.through, settings.tuning.batch()).await?;
         if all.len() < before {
             updated.questions = all;
             updated.extra_questions = 0;
@@ -1059,10 +1096,18 @@ async fn prepare_send_bounded(
             new_overflow_parts = parts;
         }
     } else {
-        prune_questions(hub, &mut updated.questions, meta.through).await?;
+        prune_questions(
+            hub,
+            &mut updated.questions,
+            meta.through,
+            settings.tuning.batch(),
+        )
+        .await?;
         if updated.extra_questions > 0 {
             // Pre-upgrade item without overflow shards: rescan when the EVT window is intact.
-            let scan = assemble_questions(hub, meta.after, meta.through, from).await?;
+            let scan =
+                assemble_questions(hub, meta.after, meta.through, from, settings.tuning.batch())
+                    .await?;
             if !scan.gapped {
                 updated.questions = scan.open;
                 updated.extra_questions = 0;
@@ -1196,40 +1241,31 @@ async fn prune_pending_bounded(
     }
 }
 
-/// Remove questions resolved by `evt.owner.answer` or matching asker `withdraw` in
-/// `(after_seq, through_seq]`.
+/// Remove questions resolved after the last checked place through the current tail.
 async fn prune_questions_evt(
     hub: &dyn Hub,
     questions: &mut Vec<Question>,
-    after_seq: u64,
-    through_seq: u64,
+    at: &mut u64,
+    limit: std::num::NonZeroUsize,
 ) -> hub::Result<()> {
-    if questions.is_empty() || after_seq >= through_seq {
+    if questions.is_empty() {
         return Ok(());
     }
+    let tail = hub.events_tail().await?.seq;
     let filters = [ANSWER.to_owned(), QUESTION.to_owned()];
-    let mut at = Place::new(EVENTS, after_seq);
-    let tail = Place::new(EVENTS, through_seq);
-    loop {
-        match hub.event_next(&filters, &at, &tail).await? {
-            EventStep::End => break,
-            EventStep::Passed(place) | EventStep::Gap { last: place, .. } => at = place,
-            EventStep::Unread(m) => at = m.place,
-            EventStep::Event(m) => {
-                at = m.place.clone();
-                questions.retain(|q| {
-                    let asked = Asked {
-                        ask: q.id.clone(),
-                        seat: q.seat.clone(),
-                    };
-                    !resolves_question(&m, &asked)
-                });
-                if questions.is_empty() {
-                    break;
-                }
-            }
+    walk_events(hub, &filters, at, tail, limit, |step| {
+        if let EventStep::Event(m) = step {
+            questions.retain(|q| {
+                let asked = Asked {
+                    ask: q.id.clone(),
+                    seat: q.seat.clone(),
+                };
+                !resolves_question(m, &asked)
+            });
         }
-    }
+        questions.is_empty()
+    })
+    .await?;
     Ok(())
 }
 
@@ -1238,7 +1274,8 @@ async fn prune_questions_evt(
 async fn prune_questions(
     hub: &dyn Hub,
     questions: &mut Vec<Question>,
-    after_seq: u64,
+    mut after_seq: u64,
+    limit: std::num::NonZeroUsize,
 ) -> hub::Result<()> {
     let mut open = Vec::with_capacity(questions.len());
     for q in questions.drain(..) {
@@ -1247,11 +1284,7 @@ async fn prune_questions(
         }
     }
     *questions = open;
-    if questions.is_empty() {
-        return Ok(());
-    }
-    let tail = hub.events_tail().await?.seq;
-    prune_questions_evt(hub, questions, after_seq, tail).await
+    prune_questions_evt(hub, questions, &mut after_seq, limit).await
 }
 
 struct QuestionScan {
@@ -1266,30 +1299,23 @@ async fn assemble_questions(
     after_seq: u64,
     through_seq: u64,
     from: Time,
+    limit: std::num::NonZeroUsize,
 ) -> hub::Result<QuestionScan> {
     let filters = [QUESTION.to_owned(), ANSWER.to_owned()];
-    let mut at = Place::new(EVENTS, after_seq);
-    let through = Place::new(EVENTS, through_seq);
+    let mut at = after_seq;
     let mut scan = Scan::default();
     let mut gapped = false;
-    loop {
-        match hub.event_next(&filters, &at, &through).await? {
-            EventStep::End => break,
-            EventStep::Passed(place) => at = place,
-            EventStep::Gap { last: place, .. } => {
-                gapped = true;
-                at = place;
+    walk_events(hub, &filters, &mut at, through_seq, limit, |step| {
+        match step {
+            EventStep::Gap { .. } => gapped = true,
+            EventStep::Event(m) if after_seq != 0 || m.accepted_at().is_none_or(|t| t >= from) => {
+                scan.take(m)
             }
-            EventStep::Unread(m) => at = m.place,
-            EventStep::Event(m) => {
-                at = m.place.clone();
-                if after_seq == 0 && m.accepted_at().is_some_and(|t| t < from) {
-                    continue;
-                }
-                scan.take(&m);
-            }
+            _ => {}
         }
-    }
+        false
+    })
+    .await?;
     let mut questions = Vec::new();
     for id in scan.p2_order {
         let Some((event_id, seat, title)) = scan.p2_map.remove(&id) else {
@@ -1300,11 +1326,56 @@ async fn assemble_questions(
         }
         questions.push(Question { id, seat, title });
     }
-    prune_questions(hub, &mut questions, through_seq).await?;
+    prune_questions(hub, &mut questions, through_seq, limit).await?;
     Ok(QuestionScan {
         open: questions,
         gapped,
     })
+}
+
+/// One in-process prefix, also usable by a later tick if this one expires.
+/// It has no authority to settle an item or advance the durable cursor.
+pub(crate) struct Progress {
+    after: u64,
+    from: Time,
+    at: u64,
+    scan: Scan,
+    suffix: Option<Suffix>,
+}
+
+/// Post-tick answers and withdrawals affect only this tick's candidates.
+/// Keep the surviving questions and their checked place together.
+struct Suffix {
+    at: u64,
+    open: Vec<Question>,
+}
+
+impl Suffix {
+    fn new(scan: &Scan, at: u64) -> Self {
+        let mut candidates = scan.p2_map.clone();
+        let open = scan
+            .p2_order
+            .iter()
+            .filter_map(|id| {
+                let (_, seat, title) = candidates.remove(id)?;
+                Some(Question {
+                    id: id.clone(),
+                    seat,
+                    title,
+                })
+            })
+            .collect();
+        Self { at, open }
+    }
+}
+
+/// Release the accumulated events once the item or empty window is durable.
+fn forget_scan(queue: &Queue, through: u64) {
+    if let Ok(mut saved) = queue.digest_scan.try_lock()
+        && saved.as_ref().is_some_and(|p| p.at <= through)
+    {
+        *saved = None;
+    }
 }
 
 /// Scan `EVT` by place from `(after_seq, through_seq]`, skip events that already had their
@@ -1317,58 +1388,79 @@ async fn assemble_item(
     through_seq: u64,
     from: Time,
     tuning: &Tuning,
+    queue: &Queue,
     max_bytes: usize,
 ) -> hub::Result<PreparedDigest> {
-    let filters: Vec<String> = SCAN_FILTERS.iter().map(|s| (*s).to_owned()).collect();
-    let mut at = Place::new(EVENTS, after_seq);
-    let through = Place::new(EVENTS, through_seq);
-    let mut scan = Scan::default();
+    let filters = SCAN_FILTERS.map(str::to_owned);
+    let mut saved = queue.digest_scan.lock().await;
+    if saved
+        .as_ref()
+        .is_none_or(|p| p.after != after_seq || p.from != from || p.at > through_seq)
+    {
+        *saved = Some(Progress {
+            after: after_seq,
+            from,
+            at: after_seq,
+            scan: Scan::default(),
+            suffix: None,
+        });
+    }
+    let Progress {
+        at, scan, suffix, ..
+    } = saved.as_mut().expect("initialized above");
+    if *at < through_seq {
+        // A later tick must include all event kinds up to its own boundary.
+        *suffix = None;
+    }
+    walk_events(hub, &filters, at, through_seq, tuning.batch(), |step| {
+        if let EventStep::Event(m) = step
+            && (after_seq != 0 || m.accepted_at().is_none_or(|t| t >= from))
+        {
+            scan.take(m);
+        }
+        false
+    })
+    .await?;
 
-    loop {
-        match hub.event_next(&filters, &at, &through).await? {
-            EventStep::End => break,
-            EventStep::Passed(place) | EventStep::Gap { last: place, .. } => at = place,
-            EventStep::Unread(m) => at = m.place,
-            EventStep::Event(m) => {
-                at = m.place.clone();
-                if after_seq == 0 && m.accepted_at().is_some_and(|t| t < from) {
-                    continue;
-                }
-                scan.take(&m);
-            }
+    let suffix = suffix.get_or_insert_with(|| Suffix::new(scan, through_seq));
+    // Recheck live documents on each attempt. Only EVT resolutions are
+    // permanent for this window. An existing item preserves urgent routing.
+    let mut excluded = HashSet::new();
+    for q in &suffix.open {
+        let (event_id, _, _) = &scan.p2_map[&q.id];
+        if has_item(hub, event_id).await? || thread_closed(hub, &q.id).await? {
+            excluded.insert(q.id.clone());
         }
     }
-
-    // Preserve the routing decision made when each event was handled: an event that was
-    // delivered urgently already has `doc.notifier.item.<id>` on the hub, regardless of
-    // later rule changes.
-    let mut questions = Vec::new();
-    for id in scan.p2_order {
-        let Some((event_id, seat, title)) = scan.p2_map.remove(&id) else {
-            continue;
-        };
-        if has_item(hub, &event_id).await? {
-            continue;
-        }
-        questions.push(Question { id, seat, title });
-    }
-    prune_questions(hub, &mut questions, through_seq).await?;
+    let questions = if excluded.len() == suffix.open.len() {
+        Vec::new()
+    } else {
+        prune_questions_evt(hub, &mut suffix.open, &mut suffix.at, tuning.batch()).await?;
+        suffix
+            .open
+            .iter()
+            .filter(|q| !excluded.contains(&q.id))
+            .cloned()
+            .collect()
+    };
 
     let mut landings = Vec::new();
-    for (event_id, line) in scan.landings {
-        if !has_item(hub, &event_id).await? {
-            landings.push(line);
+    for (event_id, line) in &scan.landings {
+        if !has_item(hub, event_id).await? {
+            landings.push(line.clone());
         }
     }
 
     let mut override_counts: BTreeMap<(String, String), (u64, u64)> = BTreeMap::new();
-    for (event_id, unit, way, refused) in scan.overrides {
-        if has_item(hub, &event_id).await? {
+    for (event_id, unit, way, refused) in &scan.overrides {
+        if has_item(hub, event_id).await? {
             continue;
         }
-        let entry = override_counts.entry((unit, way)).or_insert((0, 0));
+        let entry = override_counts
+            .entry((unit.clone(), way.clone()))
+            .or_insert((0, 0));
         entry.0 += 1;
-        if refused {
+        if *refused {
             entry.1 += 1;
         }
     }
@@ -1804,6 +1896,10 @@ pub(crate) async fn check(hub: &dyn Hub) -> Check {
                 let (id, seq) = (&deferred.item, deferred.through);
                 detail += &format!("; {id} deferred through {seq}");
             }
+            if cursor.missed > cursor.through {
+                detail += &format!("; skipped expired tick at {}", cursor.missed);
+                return Check::warn("digest", detail, "check the digest schedule and hub reads");
+            }
             Check::ok("digest", detail)
         }
     }
@@ -1990,7 +2086,16 @@ mod tests {
         now: Time,
         part_bytes: usize,
     ) -> DigestItem {
-        let prepared = assemble_item(hub, 0, through, now, &Tuning::default(), 180).await;
+        let prepared = assemble_item(
+            hub,
+            0,
+            through,
+            now,
+            &Tuning::default(),
+            &Queue::default(),
+            180,
+        )
+        .await;
         let prepared = prepared.unwrap();
         let mut meta = prepared.meta;
         let (oid, parts) = write_overflow(hub, tick_id, &prepared.omitted, part_bytes)
@@ -2001,17 +2106,9 @@ mod tests {
         meta
     }
 
-    #[tokio::test]
-    async fn prepare_send_rescans_when_extra_questions_were_omitted_by_compaction() {
-        use hgl_ai_kit::{About, Clock as _, Draft, hub::memory::MemoryHub};
+    async fn publish_three_questions(bridge: &dyn Hub) -> u64 {
+        use hgl_ai_kit::{About, Draft};
         use serde_json::json;
-
-        let (bus, clock) = MemoryHub::scripted();
-        bus.unit("bridge", "bridge", true);
-        bus.grant("bridge", "evt.roles.>");
-        let bridge = bus.connect("bridge.host-a");
-        let owner = bus.connect("owner");
-        let hub = bus.connect("notifier");
 
         let mut last_seq = 0;
         for (i, id) in [(1, "q-00000001"), (2, "q-00000002"), (3, "q-00000003")] {
@@ -2031,6 +2128,22 @@ mod tests {
                 .from_seat("seat-a", "implementor");
             last_seq = bridge.publish(draft).await.unwrap().place.seq;
         }
+        last_seq
+    }
+
+    #[tokio::test]
+    async fn prepare_send_rescans_when_extra_questions_were_omitted_by_compaction() {
+        use hgl_ai_kit::{Clock as _, Draft, hub::memory::MemoryHub};
+        use serde_json::json;
+
+        let (bus, clock) = MemoryHub::scripted();
+        bus.unit("bridge", "bridge", true);
+        bus.grant("bridge", "evt.roles.>");
+        let bridge = bus.connect("bridge.host-a");
+        let owner = bus.connect("owner");
+        let hub = bus.connect("notifier");
+
+        let last_seq = publish_three_questions(&bridge).await;
 
         // Force ID truncation (`extra_questions > 0`) while retaining the first question.
         let now = clock.now();
@@ -2598,12 +2711,21 @@ mod tests {
     }
 
     struct LostReplyHub {
+        reads: std::sync::Mutex<Vec<u64>>,
+        interrupt_reads: bool,
+        history: std::sync::Mutex<Vec<String>>,
         inner: std::sync::Arc<dyn Hub>,
         drop_create: std::sync::Mutex<Option<String>>,
         drop_update: std::sync::Mutex<Option<String>>,
     }
 
     impl LostReplyHub {
+        fn interrupt(&self, seq: u64) -> bool {
+            let mut reads = self.reads.lock().unwrap();
+            reads.push(seq);
+            self.interrupt_reads && reads.len() == 2
+        }
+
         fn new(
             inner: std::sync::Arc<dyn Hub>,
             drop_create: Option<&str>,
@@ -2611,6 +2733,9 @@ mod tests {
         ) -> Self {
             Self {
                 inner,
+                reads: Default::default(),
+                interrupt_reads: false,
+                history: Default::default(),
                 drop_create: std::sync::Mutex::new(drop_create.map(str::to_owned)),
                 drop_update: std::sync::Mutex::new(drop_update.map(str::to_owned)),
             }
@@ -2724,11 +2849,27 @@ mod tests {
             self.inner.event_next(filters, after, through).await
         }
 
+        async fn event_batch(
+            &self,
+            filters: &[String],
+            after: &Place,
+            through: &Place,
+            limit: std::num::NonZeroUsize,
+        ) -> hub::Result<Vec<EventStep>> {
+            if self.interrupt(after.seq) {
+                return Err(HubError::Invalid("interrupted read".into()));
+            }
+            self.inner.event_batch(filters, after, through, limit).await
+        }
+
         async fn settled(&self, identity: &str, durable: &str, place: &Place) -> hub::Result<bool> {
             self.inner.settled(identity, durable, place).await
         }
 
         async fn doc_get(&self, name: &str) -> hub::Result<Option<hgl_ai_kit::Doc>> {
+            if name.starts_with("doc.builder.build.") || name.starts_with("doc.tester.run.") {
+                self.history.lock().unwrap().push(name.into());
+            }
             self.inner.doc_get(name).await
         }
 
@@ -2787,9 +2928,196 @@ mod tests {
             self.inner.doc_hold(prefix).await
         }
 
+        async fn doc_hold_keys(&self, prefix: &str) -> hub::Result<hgl_ai_kit::HeldKeys> {
+            self.history.lock().unwrap().push(prefix.into());
+            self.inner.doc_hold_keys(prefix).await
+        }
+
         async fn doc_keys(&self, prefix: &str) -> hub::Result<Vec<String>> {
+            if matches!(prefix, "doc.builder.build." | "doc.tester.run.") {
+                self.history.lock().unwrap().push(prefix.into());
+            }
             self.inner.doc_keys(prefix).await
         }
+    }
+
+    #[tokio::test]
+    async fn history_reads_while_waiting_for_a_release() {
+        use crate::build_speed::{History, Windows};
+        use hgl_ai_kit::hub::memory::MemoryHub;
+        use serde_json::json;
+
+        let (bus, _) = MemoryHub::scripted();
+        let hub = LostReplyHub::new(std::sync::Arc::new(bus.connect("notifier")), None, None);
+        let end = parse_stamp("20261218T100000Z").unwrap();
+        let repos = ["demo".to_owned()];
+        for (id, status) in [
+            ("20261218-090000-000001", "pass"),
+            ("20261218-090000-000002", "fail"),
+        ] {
+            bus.connect("builder")
+                .doc_create(
+                    &format!("doc.builder.build.{id}"),
+                    json!({"id":id,"repo":"demo","platform":"linux","host":"a","status":status,
+                "purpose":"gate","ended_at":"20261218T093000Z","wall_ms":100}),
+                )
+                .await
+                .unwrap();
+        }
+        let assert_awaiting = async |history: &mut History| {
+            let target = Tuning::default().target_ms;
+            assert!(
+                history
+                    .read(&hub, Windows::hour(end), end, &repos, target)
+                    .await
+                    .unwrap()
+                    .awaiting()
+            );
+        };
+        let mut history = History::default();
+        for _ in 0..2 {
+            assert_awaiting(&mut history).await;
+        }
+        assert_eq!(hub.history.lock().unwrap().len(), 4);
+        let id = "20261218-094000-000003";
+        let name = format!("doc.tester.run.{id}");
+        let tester = bus.connect("tester");
+        let mut run = json!({"id":id,"repo":"demo","platform":"linux","host":"a","status":"running",
+            "purpose":"gate","kind":"release","build":"20261218-090000-000001"});
+        let rev = tester.doc_create(&name, run.clone()).await.unwrap();
+        assert_awaiting(&mut history).await;
+        run["status"] = json!("pass");
+        run["ended_at"] = json!("20261218T095000Z");
+        run["wall_ms"] = json!(100);
+        tester.doc_update(&name, run, rev).await.unwrap();
+        let report = history
+            .read(&hub, Windows::hour(end), end, &repos, 800_000)
+            .await
+            .unwrap();
+        assert!(!report.awaiting());
+        assert!(report.markdown().contains("| demo | linux | 2 |"));
+        assert!(report.markdown().contains("Target <800000 ms."));
+        assert_eq!(hub.history.lock().unwrap()[4..], [name.clone(), name]);
+    }
+
+    #[tokio::test]
+    async fn interrupted_pruning_resumes_after_the_first_withdrawal() {
+        use hgl_ai_kit::{About, Clock as _, Draft, hub::memory::MemoryHub};
+        use serde_json::json;
+
+        let (bus, clock) = MemoryHub::scripted();
+        bus.unit("bridge", "bridge", true);
+        bus.grant("bridge", "evt.roles.>");
+        let bridge = bus.connect("bridge.host-a");
+        let tick = publish_three_questions(&bridge).await;
+        let mut probe = LostReplyHub::new(std::sync::Arc::new(bus.connect("notifier")), None, None);
+        let queue = Queue::default();
+        let mut s = settings();
+        s.tuning.event_batch = 1;
+        let now = clock.now();
+        // Finish the prefix before injecting a failure in the suffix.
+        assemble_item(&probe, 0, tick, now, &s.tuning, &queue, SUMMARY_BYTES)
+            .await
+            .unwrap();
+        probe.reads.lock().unwrap().clear();
+        probe.interrupt_reads = true;
+        for id in ["q-00000001", "q-00000002"] {
+            let draft = Draft::new(QUESTION, json!({"type":"withdraw","reason":"obsolete"}))
+                .id(format!("withdraw-{id}"))
+                .about(About {
+                    ask: Some(id.into()),
+                    ..About::default()
+                })
+                .from_seat("seat-a", "implementor");
+            bridge.publish(draft).await.unwrap();
+        }
+        let attempt = || assemble_item(&probe, 0, tick, now, &s.tuning, &queue, SUMMARY_BYTES);
+        assert!(attempt().await.is_err());
+        assert_eq!(load(&probe).await.unwrap().0.through, 0);
+        let questions = attempt().await.unwrap().meta.summary.questions;
+        assert_eq!(probe.reads.lock().unwrap()[..], [tick, tick + 1, tick + 1]);
+        assert_eq!(questions.len(), 1);
+        assert_eq!(questions[0].id, "q-00000003");
+        assert_eq!(load(&probe).await.unwrap().0.through, 0);
+    }
+
+    #[tokio::test]
+    async fn interrupted_reads_resume_without_settling() {
+        use hgl_ai_kit::{Clock as _, Draft, hub::memory::MemoryHub};
+        use serde_json::json;
+        use std::sync::Arc;
+        let (bus, clock) = MemoryHub::scripted();
+        bus.unit("bridge", "bridge", true);
+        bus.grant("bridge", "evt.roles.>");
+        let bridge = bus.connect("bridge.host-a");
+
+        let hub: Arc<dyn Hub> = Arc::new(bus.connect("notifier"));
+
+        let last_seq = publish_three_questions(&bridge).await;
+        let now = clock.now();
+
+        let mut probe = LostReplyHub::new(hub, None, None);
+        probe.interrupt_reads = true;
+        let queue = Queue::default();
+        let mut s = settings();
+        s.tuning.event_batch = 1;
+        let attempt = || assemble_item(&probe, 0, last_seq, now, &s.tuning, &queue, SUMMARY_BYTES);
+        assert!(attempt().await.is_err());
+        assert_eq!(load(&probe).await.unwrap().0.through, 0);
+        assert_eq!(attempt().await.unwrap().meta.summary.questions.len(), 3);
+        assert_eq!(probe.reads.lock().unwrap()[..3], [0, 1, 1]);
+        probe.reads.lock().unwrap().clear();
+
+        let asked = Asked {
+            ask: "q-00000001".into(),
+            seat: "seat-a".into(),
+        };
+        let mut at = 1;
+        let check = crate::item::question_resolved;
+        assert!(
+            check(&probe, &asked, &mut at, s.tuning.batch())
+                .await
+                .is_err()
+        );
+        assert!(
+            !check(&probe, &asked, &mut at, s.tuning.batch())
+                .await
+                .unwrap()
+        );
+        assert_eq!(probe.reads.lock().unwrap()[..], [1, 2, 2]);
+        assert_eq!(at, last_seq);
+        assert!(
+            !check(&probe, &asked, &mut at, s.tuning.batch())
+                .await
+                .unwrap()
+        );
+        assert_eq!(probe.reads.lock().unwrap().len(), 3);
+        let body = json!({"id":asked.ask,"type":"answer","user":"github:owner","choice":"accept"});
+        let answer = bus
+            .connect("owner")
+            .publish(Draft::new(ANSWER, body).id("ans-1"))
+            .await
+            .unwrap();
+        assert!(
+            check(&probe, &asked, &mut at, s.tuning.batch())
+                .await
+                .unwrap()
+        );
+        assert_eq!(at, last_seq);
+        let later = assemble_item(
+            &probe,
+            0,
+            answer.place.seq,
+            now,
+            &s.tuning,
+            &queue,
+            SUMMARY_BYTES,
+        )
+        .await
+        .unwrap();
+        assert_eq!(later.meta.summary.questions.len(), 2);
+        assert_eq!(probe.reads.lock().unwrap()[3..], [last_seq, last_seq]);
+        assert_eq!(load(&probe).await.unwrap().0.through, 0);
     }
 
     #[tokio::test]
@@ -2809,28 +3137,19 @@ mod tests {
         let owner = bus.connect("owner");
         let hub: Arc<dyn Hub> = Arc::new(bus.connect("notifier"));
 
-        let mut last_seq = 0;
-        for (i, id) in [(1, "q-00000001"), (2, "q-00000002"), (3, "q-00000003")] {
-            let body = json!({
-                "type": "ask",
-                "title": format!("Question {i}"),
-                "priority": "p2",
-                "question": "Which?",
-            });
-            let about = About {
-                ask: Some(id.into()),
-                ..About::default()
-            };
-            let draft = Draft::new(QUESTION, body)
-                .id(format!("ask-{i}"))
-                .about(about)
-                .from_seat("seat-a", "implementor");
-            last_seq = bridge.publish(draft).await.unwrap().place.seq;
-        }
+        let last_seq = publish_three_questions(&bridge).await;
         let now = clock.now();
-        let prepared = assemble_item(hub.as_ref(), 0, last_seq, now, &Tuning::default(), 180)
-            .await
-            .unwrap();
+        let prepared = assemble_item(
+            hub.as_ref(),
+            0,
+            last_seq,
+            now,
+            &Tuning::default(),
+            &Queue::default(),
+            180,
+        )
+        .await
+        .unwrap();
         assert_eq!(prepared.meta.summary.questions.len(), 1);
         assert_eq!(prepared.meta.summary.extra_questions, 2);
 
@@ -2905,9 +3224,17 @@ mod tests {
             last_seq = bridge.publish(draft).await.unwrap().place.seq;
         }
         let now = clock.now();
-        let prepared = assemble_item(hub.as_ref(), 0, last_seq, now, &Tuning::default(), 180)
-            .await
-            .unwrap();
+        let prepared = assemble_item(
+            hub.as_ref(),
+            0,
+            last_seq,
+            now,
+            &Tuning::default(),
+            &Queue::default(),
+            180,
+        )
+        .await
+        .unwrap();
         assert_eq!(prepared.meta.summary.questions.len(), 1);
         assert_eq!(prepared.meta.summary.extra_questions, 3);
         let queue = Queue::default();

@@ -10,6 +10,7 @@ pub(crate) mod fixed;
 mod kept;
 pub(crate) use kept::{check_pack, check_result, gate_stamp};
 mod rehearsal;
+pub(crate) mod resume;
 
 pub fn selectors(r: &Value) -> Result<Option<Vec<String>>> {
     let ask = &r["asked"];

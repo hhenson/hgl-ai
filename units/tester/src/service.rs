@@ -20,7 +20,9 @@ pub(crate) const PREFIX: &str = "doc.tester.run.";
 const RUN_LIMIT: usize = hgl_ai_kit::hub::nats::MAX_MESSAGE_BYTES - (64 << 10);
 
 /// Keep the outcome, the build's plan and the resources supplied or missing.
-const KEPT: [&str; 7] = [
+const KEPT: [&str; 9] = [
+    "carried_from",
+    "tests",
     "name",
     "status",
     "flaky",
@@ -32,7 +34,7 @@ const KEPT: [&str; 7] = [
 /// What a row keeps beside it while there is room: a restart reserves by these.
 const MEASURED: [&str; 3] = ["jobs", "peak_bytes", "reserved_bytes"];
 /// What the contract of a fixed main needs of a row besides.
-const MAIN: [&str; 2] = ["reason", "tests"];
+const MAIN: &str = "reason";
 
 /// Whether the run fits a message, if need be with only the kept part of its
 /// rows: every suite's identity and outcome, even for verbose recipes.
@@ -46,7 +48,7 @@ fn fit_rows(run: &mut Value) -> Result<bool> {
             if let Some(row) = row.as_object_mut() {
                 row.retain(|k, _| {
                     let k = k.as_str();
-                    KEPT.contains(&k) || more.contains(&k) || (main && MAIN.contains(&k))
+                    KEPT.contains(&k) || more.contains(&k) || (main && k == MAIN)
                 });
             }
         }
@@ -99,6 +101,7 @@ fn fit_result(run: &mut Value) -> Result<()> {
     if !fit_rows(run)? {
         // A partial list cannot substantiate a verdict. Keep the evidence
         // local and report why the result could not be delivered.
+        run["compacted_failure"] = plan::resume::failed(run).into();
         run["steps"] = json!([]);
         run["status"] = "not-run".into();
         run["reason"] = "test result exceeds the hub message limit".into();

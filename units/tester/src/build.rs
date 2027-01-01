@@ -265,24 +265,21 @@ pub struct ResourceUse {
     pub reason: Option<String>,
 }
 
-/// The cases of one step, by outcome.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StepTests {
-    pub passed: u64,
-    pub failed: u64,
-    pub skipped: u64,
-}
-
 /// One step of a run. Status and diagnostics describe the final attempt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepSummary {
+    /// Original execution, even across several automatic retries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub carried_from: Option<String>,
+    /// The executor verified that this prerequisite changed no files.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unchanged: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tests: Option<Tests>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub resources: Vec<ResourceUse>,
     pub name: String,
     pub status: StepStatus,
-    /// The cases that its final attempt counted. Only a run of a fixed main states them.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tests: Option<StepTests>,
     /// Per-attempt timeout from the dispatched command, including file recipes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time_limit_secs: Option<u64>,
@@ -362,10 +359,12 @@ pub const HOST_OOM: &str = "host out of memory";
 impl StepSummary {
     pub fn new(name: impl Into<String>, status: StepStatus) -> Self {
         StepSummary {
+            carried_from: None,
+            unchanged: false,
+            tests: None,
             resources: Vec::new(),
             name: name.into(),
             status,
-            tests: None,
             time_limit_secs: None,
             first_attempt: None,
             flaky: false,

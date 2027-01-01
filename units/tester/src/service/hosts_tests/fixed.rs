@@ -1,6 +1,6 @@
 //! A fixed main: who takes its handoff, and what is said of its one run.
 use super::*;
-use crate::build::{StepSummary, StepTests};
+use crate::build::{StepSummary, Tests};
 
 const BUILD: &str = "20261231-192000-aa0001";
 const RUN: &str = "20261231-193000-bb0001";
@@ -76,10 +76,11 @@ async fn end(h: &Bus, t: &Tester, status: BuildStatus, rows: Vec<StepSummary>) {
 
 fn step(name: &str, status: StepStatus, tests: Option<(u64, u64, u64)>) -> StepSummary {
     let mut row = StepSummary::new(name, status);
-    row.tests = tests.map(|(passed, failed, skipped)| StepTests {
+    row.tests = tests.map(|(passed, failed, skipped)| Tests {
         passed,
         failed,
         skipped,
+        failures: Vec::new(),
     });
     row
 }

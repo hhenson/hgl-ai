@@ -215,7 +215,7 @@ pub(crate) fn settle(r: &mut Value, s: &Summary) -> Result<()> {
             StepStatus::Fail | StepStatus::Stopped => step.start_offset_ms.is_some(),
             _ => false,
         };
-        match step.tests {
+        match &step.tests {
             Some(n) => {
                 passed += n.passed;
                 failed += n.failed;

@@ -7,6 +7,7 @@ pub use crate::build::Trigger;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct StepPlan {
+    pub carried: bool,
     pub omitted: bool,
     /// Not for this platform or processor. Only the plan of a fixed main has such a row.
     pub elsewhere: bool,
