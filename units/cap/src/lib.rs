@@ -1,10 +1,10 @@
-#[cfg(target_os = "linux")]
-pub mod admission;
 pub mod container;
 mod cpu;
 mod draining;
 pub mod dry_run;
 pub mod health;
+#[cfg(target_os = "linux")]
+pub mod host;
 mod lines;
 pub use lines::SoftLimits;
 pub mod nofile;
@@ -2641,7 +2641,7 @@ pub struct Admitted {
 
 /// [`run`] for a cap the host has admitted. The caps inside it take no share of their own,
 /// so their sum must stay within its size: they join a slice of this cap that has its
-/// limit. Without a slice each of them needs a share too (`admission::Nested::Loose`).
+/// limit. Without a slice each of them needs a share too (`host::Nested::Loose`).
 pub fn run_admitted(spec: &CapSpec, argv: &[OsString], share: &Admitted) -> io::Result<i32> {
     run_in(spec, Method::detect(), argv, Some(share))
 }
@@ -2779,7 +2779,7 @@ fn run_prepared(
         (Method::Scope, Some(s)) => Some((s.id.clone(), s.slice_wait)),
         // A cap inside another, or in an admitted step, has a slice only to be recorded.
         #[cfg(target_os = "linux")]
-        (Method::Scope, None) if record.is_some() => Some(admission::unshared()),
+        (Method::Scope, None) if record.is_some() => Some(host::unshared()),
         _ => None,
     };
     if let Some((id, wait)) = own {

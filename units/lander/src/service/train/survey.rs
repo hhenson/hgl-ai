@@ -36,6 +36,22 @@ impl Survey {
         Ok(scan)
     }
 
+    /// Read the evidence that these changes need. Ask for the whole look at once: a page
+    /// can have facts of many changes, and is read again for each later call.
+    pub(in crate::service) async fn select(
+        &mut self,
+        lander: &Lander,
+        s: &Settings,
+        repo: &str,
+        changes: impl Iterator<Item = (u64, u64, risk::Issues)>,
+    ) -> Result<()> {
+        let known = std::mem::take(&mut self.selected);
+        let mut history = lander.history.lock().await;
+        history.configure(&s.figures);
+        self.selected = history.select_changes(known, repo, changes).await;
+        Ok(())
+    }
+
     pub(in crate::service) async fn read(
         &mut self,
         lander: &Lander,
@@ -72,9 +88,7 @@ impl Survey {
             let (issues, _) = risk::subjects(self.risks[&pr].as_ref(), &full, pr);
             (pr, issue, issues)
         });
-        let mut history = lander.history.lock().await;
-        history.configure(&s.figures);
-        self.selected = history.select_changes(&lane.repo, subjects).await?;
-        Ok(())
+        let subjects: Vec<_> = subjects.collect();
+        Box::pin(self.select(lander, s, &lane.repo, subjects.into_iter())).await
     }
 }

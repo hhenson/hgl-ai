@@ -13,6 +13,10 @@ use hgl_ai_kit::{
 };
 use serde_json::json;
 
+use again::ask_again;
+
+#[path = "sample_unit/again.rs"]
+mod again;
 #[path = "../src/testing/data.rs"]
 mod data;
 
@@ -209,8 +213,15 @@ async fn a_way_of_the_unit_is_given_the_request() {
         .await
         .unwrap();
     let body = json!({ "way": "mark", "item": { "id": "x" }, "reason": "why" });
-    let id = player.ask("marker", "override", body).unwrap();
+    let id = player.ask("marker", "override", body.clone()).unwrap();
     running.wait(|s| s.answered.contains(&id)).await;
+    // The reply names what was set aside, also when it is asked again.
+    let marks = json!([format!("{id} from {OPERATOR} for why")]);
+    let done = Reply::value(json!({ "set_aside": marks }));
+    let reply = player.reply(&id).unwrap();
+    assert_eq!(Reply::of(&reply.body).unwrap(), (id.clone(), done.clone()));
+    let again = ask_again(&player, &mut running, "marker", &id, body).await;
+    assert_eq!(again, done.repeated());
     let record = player
         .hub
         .stored()
@@ -220,10 +231,7 @@ async fn a_way_of_the_unit_is_given_the_request() {
         .decode()
         .unwrap()
         .body;
-    assert_eq!(
-        record["set_aside"],
-        json!([format!("{id} from {OPERATOR} for why")])
-    );
+    assert_eq!(record["set_aside"], marks);
     running.stop().await.unwrap();
 }
 

@@ -32,7 +32,6 @@ struct ShareSettings {
     author_cpu_weight: Option<u32>,
 }
 
-#[cfg(target_os = "linux")]
 #[derive(Default, Deserialize)]
 struct PlaceSettings {
     /// The directory with the units' protected places, `PLACES/UNIT/bin/UNIT`.
@@ -48,7 +47,6 @@ fn absolute_places(set: Option<PathBuf>) -> Result<Option<PathBuf>, String> {
 
 /// The `unit_places` that the file has now. A refused file or value names none; `cap
 /// health` says why.
-#[cfg(target_os = "linux")]
 pub(crate) fn unit_places(file: Option<&Path>) -> Option<PathBuf> {
     let set = load::<PlaceSettings>(file).ok()?;
     absolute_places(set.unit_places).ok()?
@@ -490,7 +488,6 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn unit_places_are_an_absolute_path_or_none() {
         let dir = tempfile::tempdir().unwrap();

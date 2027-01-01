@@ -1,0 +1,7 @@
+{
+  "lander": {
+    "group_conflict": {
+      ".demo": "turn"
+    }
+  }
+}

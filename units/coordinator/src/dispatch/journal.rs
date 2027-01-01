@@ -43,10 +43,12 @@ impl Row {
             refused_builds: None,
             unbuilt: None,
             followed: false,
+            waits: Default::default(),
             questions: Vec::new(),
             landed_answers: BTreeMap::new(),
             held: false,
             forge_conflicts: false,
+            member_turn: false,
             saved: None,
         }
     }
@@ -265,6 +267,27 @@ impl Row {
         let now = self.review.visit();
         let head = now.as_ref().map(|v| v.head.as_str());
         self.review.writers.control(head)
+    }
+
+    /// The bridge's document of this worker and its binding in force. None if it has
+    /// none, or while the document cannot be read.
+    pub(super) async fn bound_now(
+        &self,
+        hub: &dyn Hub,
+        worker: &Worker,
+    ) -> Result<Option<(Value, Binding)>> {
+        if unread_worker(hub, worker).await?.is_some() {
+            return Ok(None);
+        }
+        let Some(doc) = closing::worker_doc(hub, worker).await? else {
+            return Ok(None);
+        };
+        let mut seats = Snapshot::default();
+        seats.seat(doc.clone())?;
+        seats.set_aside(&self.task, &self.work.prior, self.reopened());
+        let history = seats.workers.get(worker).filter(|h| !h.cleared);
+        let binding = history.and_then(|h| h.current.clone());
+        Ok(binding.map(|binding| (doc, binding)))
     }
 
     /// Whether an earlier lifetime of the task ended before this one.

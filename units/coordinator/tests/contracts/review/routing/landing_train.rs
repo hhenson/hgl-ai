@@ -1082,3 +1082,293 @@ async fn a_later_train_does_not_discard_an_outstanding_delivery() {
     assert!(saved(&ctx).await.get("train").is_none());
     keeps_contracts(&mut p, &unit);
 }
+
+fn member_ask() -> Message {
+    let mut m = first(42, PREFIX);
+    m.env.id = "member".into();
+    m
+}
+
+fn conflict(seq: u64, request: &Message) -> Message {
+    let mut m = names(refusal(seq, "blocked", "CONFLICT", false), &request.env.id);
+    m.env.about = request.env.about.clone();
+    m.body["blocking_member"] = json!({"pr":41,"head":NEXT,"request":"member"});
+    m.body["line"] = json!("unrelated display text");
+    m
+}
+
+async fn waits_for_member() -> (Player, UnitToml, Ctx, Answering) {
+    let (p, unit, ctx, a) = queued(carries).await;
+    queue(&p, Some(&member_ask())).await;
+    let refused = conflict(43, &asked(&p)[0]);
+    give(&ctx, &refused).await;
+    give(&ctx, &refused).await;
+    assert_eq!(asked(&p).len(), 1);
+    assert!(all(&p, "note.sendback").is_empty());
+    let waits: Vec<_> = decisions(&p, "park")
+        .into_iter()
+        .filter(|m| m.body["rule"] == "group-conflict")
+        .collect();
+    assert_eq!(waits.len(), 1);
+    assert_eq!(
+        waits[0].body["reason"],
+        "waits for demo#41, which is in the landing group"
+    );
+    (p, unit, ctx, a)
+}
+
+#[tokio::test]
+async fn a_landed_member_gets_one_fresh_judgement_before_any_turn() {
+    for real in [true, false] {
+        let (mut p, unit, ctx, _a) = waits_for_member().await;
+        let event = first(44, PREFIX);
+        give(&ctx, &event).await;
+        give(&ctx, &event).await;
+        assert_eq!(asked(&p).len(), 2);
+        assert!(all(&p, "note.sendback").is_empty());
+        if real {
+            queue(&p, None).await;
+            let mut main = re(&p, refusal(45, "blocked", "CONFLICT", false));
+            main.body["main"] = json!(PREFIX);
+            give(&ctx, &main).await;
+            give(&ctx, &main).await;
+            assert_eq!(all(&p, "note.sendback").len(), 1);
+        } else {
+            queue(&p, asked(&p).last()).await;
+            give(&ctx, &re(&p, status(45, PREFIX))).await;
+            assert!(all(&p, "note.sendback").is_empty());
+        }
+        assert_eq!(asked(&p).len(), 2);
+        keeps_contracts(&mut p, &unit);
+    }
+}
+
+#[tokio::test]
+async fn a_closed_unmerged_member_or_a_sendback_releases_the_wait() {
+    for close in [true, false] {
+        let (mut p, unit, ctx, _a) = waits_for_member().await;
+        let mut m = if close {
+            let mut m = pr(44, "merged", NEXT, None);
+            m.body = json!({"kind":"pull-request-closed","closed_at":"2026-12-20T09:00:00Z"});
+            m
+        } else {
+            names(refusal(44, "build_failed", "BLOCKED", false), "member")
+        };
+        m.env.about = member_ask().env.about;
+        m.env.about.as_mut().unwrap().issue = None;
+        give(&ctx, &m).await;
+        give(&ctx, &m).await;
+        assert_eq!(asked(&p).len(), 2);
+        assert!(all(&p, "note.sendback").is_empty());
+        keeps_contracts(&mut p, &unit);
+    }
+}
+
+#[tokio::test]
+async fn a_replaced_admission_alarms_until_the_next_look() {
+    let (mut p, unit, ctx, _a) = waits_for_member().await;
+    let mut replacement = member_ask();
+    replacement.env.id = "replacement".into();
+    queue(&p, Some(&replacement)).await;
+    assert!(
+        lands()
+            .checks(&ctx)
+            .await
+            .iter()
+            .any(|c| c.name == "group-conflict")
+    );
+    p.clock.advance(RETRY);
+    let wakes = silence::watched(&p, &ctx, 1).await;
+    give(&ctx, &wakes[0]).await;
+    assert_eq!(asked(&p).len(), 2);
+    assert!(all(&p, "note.sendback").is_empty());
+    assert!(
+        !lands()
+            .checks(&ctx)
+            .await
+            .iter()
+            .any(|c| c.name == "group-conflict")
+    );
+    keeps_contracts(&mut p, &unit);
+}
+
+#[tokio::test]
+async fn a_live_rule_can_send_the_waiting_head_back() {
+    let (mut p, unit, ctx, _a) = waits_for_member().await;
+    for repo in ["other", "demo"] {
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            r["lander"]["group_conflict"][repo] = json!("turn");
+        })
+        .await;
+        give(&ctx, &changed(if repo == "demo" { 45 } else { 44 })).await;
+        assert_eq!(all(&p, "note.sendback").len(), usize::from(repo == "demo"));
+    }
+    let note = &all(&p, "note.sendback")[0].body;
+    assert!(
+        note["text"]
+            .as_str()
+            .unwrap()
+            .contains("demo#41 in the landing group")
+    );
+    assert!(note.get("conflict").is_none());
+    assert!(!note["text"].as_str().unwrap().contains(MAIN));
+    assert_eq!(asked(&p).len(), 1);
+    keeps_contracts(&mut p, &unit);
+}
+
+#[tokio::test]
+async fn two_waiters_resume_on_the_same_removal() {
+    let (mut p, unit, ctx, _a) = eligible(None).await;
+    give(&ctx, &changed(50)).await;
+    let sent = asked(&p);
+    let mut member = member_ask();
+    member.env.about.as_mut().unwrap().pr = Some(55);
+    member.env.about.as_mut().unwrap().issue = None;
+    queue(&p, Some(&member)).await;
+    for (i, request) in sent.iter().take(2).enumerate() {
+        let mut m = conflict(51 + i as u64, request);
+        m.body["blocking_member"]["pr"] = json!(55);
+        give(&ctx, &m).await;
+    }
+    assert_eq!(asked(&p).len(), 3);
+    let mut m = names(waiting(54), "member");
+    m.env.about = member.env.about;
+    m.body["pr"] = json!(55);
+    m.body["head"] = json!(NEXT);
+    give(&ctx, &names(m.clone(), "other-entry")).await;
+    assert_eq!(asked(&p).len(), 3);
+    m.place.seq = 55;
+    m.env.id = "missing-batch".into();
+    give(&ctx, &m).await;
+    give(&ctx, &m).await;
+    let mut resumed: Vec<_> = asked(&p).iter().skip(3).map(|m| on(m).1.unwrap()).collect();
+    resumed.sort();
+    assert_eq!(resumed, [40, 41]);
+    assert!(all(&p, "note.sendback").is_empty());
+    keeps_contracts(&mut p, &unit);
+}
+
+#[tokio::test]
+async fn staged_member_refusals_wait_only_for_the_latest_admission() {
+    for release in ["older", "other", "missing", "closed"] {
+        let (mut p, unit, ctx) = prepared().await;
+        let _answering = p.answer_requests(&unit).await;
+        queue(&p, Some(&member_ask())).await;
+        for (seq, request) in [(8, "first"), (9, "second")] {
+            let mut ask = status(seq, MAIN);
+            ask.env.id = request.into();
+            give(&ctx, &conflict(seq, &ask)).await;
+        }
+        // The blocker still has the exact queue entry. Its departure
+        // reaches the coordinator before the waiting PR has an owner.
+        let seq = if release == "older" { 7 } else { 10 };
+        let mut event = if release == "closed" {
+            let mut m = pr(seq, "merged", NEXT, None);
+            m.body = json!({"kind":"pull-request-closed","closed_at":"2026-12-20T09:00:00Z"});
+            m
+        } else {
+            let mut m = names(
+                waiting(seq),
+                if release == "other" {
+                    "previous"
+                } else {
+                    "member"
+                },
+            );
+            m.body["pr"] = json!(41);
+            m.body["head"] = json!(NEXT);
+            m
+        };
+        event.env.about = member_ask().env.about;
+        event.env.about.as_mut().unwrap().issue = None;
+        give(&ctx, &event).await;
+        for m in [
+            pr(5, "opened-with-files", HEAD, Some(12)),
+            pr(6, "read", HEAD, None),
+            ready(11, HEAD, Some(40)),
+            changed(12),
+        ] {
+            give(&ctx, &m).await;
+        }
+        assert!(all(&p, "note.sendback").is_empty(), "{release}");
+        let released = matches!(release, "closed" | "missing");
+        assert_eq!(asked(&p).len(), usize::from(released), "{release}");
+        assert_eq!(
+            decisions(&p, "park")
+                .iter()
+                .filter(|m| m.body["rule"] == "group-conflict")
+                .count(),
+            usize::from(!released),
+            "{release}"
+        );
+        keeps_contracts(&mut p, &unit);
+    }
+}
+
+#[tokio::test]
+async fn operator_assign_never_treats_a_member_as_main() {
+    use crate::step::{assign, request, set_aside, take};
+    for renewed in [false, true] {
+        let (mut p, unit, ctx, _a) = waits_for_member().await;
+        if renewed {
+            queue(&p, None).await;
+            give(&ctx, &changed(44)).await;
+            assert_eq!(asked(&p).len(), 2);
+            queue(&p, asked(&p).last()).await;
+            give(&ctx, &re(&p, status(45, MAIN))).await;
+        }
+        let mut ask = request("ov-member", 12, assign());
+        ask.body["item"]["repo"] = json!("demo");
+        set_aside(take(&ctx, &ask).await);
+        assert_eq!(all(&p, "note.assign").len(), 1);
+        assert!(all(&p, "note.sendback").is_empty());
+        keeps_contracts(&mut p, &unit);
+    }
+}
+
+/// The forge's word sent the head back while its land ask was out. The lander's
+/// later answer shows that it merges with `main`.
+#[tokio::test]
+async fn a_member_conflict_withdraws_the_send_back_of_the_forges_word() {
+    for again in [false, true] {
+        let (mut p, unit, ctx, _a) = queued(|r| {
+            carries(r);
+            r["coordinator"] = json!({"forge_conflicts": 1});
+        })
+        .await;
+        queue(&p, Some(&member_ask())).await;
+        let stated = |seq| {
+            let mut m = pr(seq, "opened", HEAD, None);
+            m.body = json!({"kind":"pull-request-opened","mergeable":false});
+            m
+        };
+        give(&ctx, &stated(42)).await;
+        let notes = all(&p, "note.sendback");
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].body["conflict"], json!({"base": MAIN}));
+        give(&ctx, &conflict(43, &asked(&p)[0])).await;
+        assert_eq!(asked(&p).len(), 1);
+        if again {
+            // The forge's newer word counts again, and sends it back anew.
+            give(&ctx, &stated(44)).await;
+        }
+        give(&ctx, &first(45, PREFIX)).await;
+        let sent = (asked(&p).len(), all(&p, "note.sendback").len());
+        assert_eq!(sent, if again { (1, 2) } else { (2, 1) });
+        keeps_contracts(&mut p, &unit);
+    }
+}
+
+#[tokio::test]
+async fn an_operators_land_names_the_member_that_the_head_waits_for() {
+    use super::unrun::{take, wants};
+    let (mut p, unit, ctx, _a) = waits_for_member().await;
+    let why = take(&ctx, &wants("ov-wait", 40, HEAD)).await.unwrap_err();
+    assert_eq!(why, "waits for demo#41, which is in the landing group");
+    assert_eq!(asked(&p).len(), 1);
+    // Once the member has left, the same step goes out.
+    queue(&p, None).await;
+    take(&ctx, &wants("ov-gone", 40, HEAD)).await.unwrap();
+    assert_eq!(asked(&p).len(), 2);
+    keeps_contracts(&mut p, &unit);
+}

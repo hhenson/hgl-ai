@@ -1916,6 +1916,7 @@ impl Pair {
             until: tokio::sync::watch::Sender::default(),
         });
         let mem = MemoryHub::new(waits.clone());
+        mem.unit("bridge", "bridge", true);
         let rules = mem
             .connect("rules")
             .doc_create(
@@ -2660,6 +2661,195 @@ async fn disk_output_uses_the_current_rules_count() {
     assert!(with_default.contains("host-a=small"));
 }
 
+/// `watcher check` of one host with `trees` and `free` GB, with State's `inventory` beside it.
+async fn disk_check(trees: Value, free: u64, inventory: Option<Value>) -> command::WithValue {
+    let (mem, clock) = MemoryHub::scripted();
+    mem.connect("rules")
+        .doc_create(
+            "doc.rules.rules",
+            json!({"stall_limits": {"target_budget_gb": 1}}),
+        )
+        .await
+        .unwrap();
+    let mut host = json!({
+        "host": "host-a", "updated_at": utc_stamp(clock.now()), "free_measured": true,
+        "work_root_free_gb": free, "min_free_gb": 10,
+        "folded": {"place": 1, "id": "h1"}, "trees": trees
+    });
+    if let Some(rows) = inventory {
+        host["tree_inventory"] = rows;
+    }
+    mem.connect("state")
+        .doc_create("doc.state.host.host-a", host)
+        .await
+        .unwrap();
+    cmd::run_check(&mem.connect("watcher"))
+        .await
+        .unwrap_err()
+        .downcast()
+        .unwrap()
+}
+
+/// The text of that check on a full disk.
+async fn disk_lists(trees: Value, inventory: Option<Value>) -> String {
+    let text = disk_check(trees, 1, inventory).await.text;
+    assert!(text.contains("disk critical on host-a"), "{text}");
+    text
+}
+
+#[tokio::test]
+async fn disk_lists_are_of_a_host_whose_document_leaves_no_tree_out() {
+    let main = json!({"kind": "main", "key": "host-a=demo", "repo": "demo",
+        "size_bytes": 4_000_000_000_u64, "build_bytes": 3_000_000_000_u64});
+    let idle = json!({"kind": "task", "key": "host-a=demo=1",
+        "task": {"repo": "demo", "issue": 1}, "review": false,
+        "size_bytes": 9_000_000_000_u64, "build_bytes": 8_000_000_000_u64});
+    let listed = |text: &str| {
+        let lists = ["build output over 1 GB: ", "largest trees: "];
+        lists.map(|list| text.contains(&format!("{list}host-a=demo")))
+    };
+    // An idle main row passes both versions.
+    for id in ["doc.state.host.v1", "doc.state.host.v2"] {
+        let doc = json!({"host": "host-a", "folded": {"place": 1, "id": "h1"}, "trees": [main]});
+        assert!(schema::accepts(id, &doc), "{id}");
+    }
+    let mut built = main.clone();
+    built["user"] = json!("builder");
+    for (what, trees, inventory, lists) in [
+        (
+            "passes both, whole",
+            json!([main]),
+            Some(json!([main])),
+            true,
+        ),
+        (
+            "passes both, one dropped",
+            json!([main]),
+            Some(json!([idle, main])),
+            false,
+        ),
+        ("passes both, no inventory", json!([main]), None, true),
+        ("inventory null", json!([main]), Some(Value::Null), false),
+        (
+            "inventory no list",
+            json!([main]),
+            Some(json!({"rows": 1})),
+            false,
+        ),
+        ("v2 alone", json!([idle, main]), None, true),
+        ("v1 alone", json!([built]), Some(json!([main])), false),
+    ] {
+        let text = disk_lists(trees, inventory).await;
+        assert_eq!(listed(&text), [lists; 2], "{what}: {text}");
+    }
+}
+
+#[tokio::test]
+async fn a_tree_whose_key_names_another_row_is_left_out_and_named() {
+    let row = |key: &str, more: Value| {
+        let mut row = json!({"key": key, "task": {"repo": "demo", "issue": 12},
+            "review": false, "size_bytes": 4_000_000_000_u64, "build_bytes": 3_000_000_000_u64});
+        row.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        row
+    };
+    let main = |key: &str| {
+        let mut row = row(key, json!({"kind": "main", "repo": "demo"}));
+        row.as_object_mut().unwrap().remove("task");
+        row
+    };
+    let good = [
+        row("host-a=demo=12", json!({})),
+        row("host-a=demo=12=gate", json!({"kind": "gate"})),
+        row("host-a.w1.demo-12", json!({"seat": "w1"})),
+        row(
+            "host-a.w1.demo-12-review",
+            json!({"seat": "w1", "review": true}),
+        ),
+        main("host-a=demo"),
+    ];
+    let bad = [
+        row("host-b=demo=12", json!({})),
+        row("host-a=other=12", json!({})),
+        row("host-a=demo=13", json!({})),
+        row("host-b=demo=12=gate", json!({"kind": "gate"})),
+        row("host-a.w2.demo-12", json!({"seat": "w1"})),
+        row("host-a.w1.demo-13", json!({"seat": "w1"})),
+        row("host-a.w3.demo-12-review", json!({"seat": "w3"})),
+        main("host-a=other"),
+        main("host-b=demo"),
+    ];
+    let key = |row: &Value| row["key"].as_str().unwrap().to_owned();
+    let doc = json!({"host": "host-a", "folded": {"place": 1, "id": "h1"},
+        "trees": good.iter().chain(&bad).collect::<Vec<_>>()});
+    // The schema cannot tell them apart.
+    assert!(schema::accepts("doc.state.host.v2", &doc));
+    let (trees, misnamed) = disk::trees_from_host(&doc);
+    let labels: Vec<_> = trees.into_iter().map(|t| t.label).collect();
+    assert_eq!(labels, good.iter().map(key).collect::<Vec<_>>());
+    assert_eq!(misnamed, bad.iter().map(key).collect::<Vec<_>>());
+
+    // The check is incomplete, also where nothing else is wrong, and its disk check goes on.
+    for (free, stalls) in [(1, 1), (100, 0)] {
+        let err = disk_check(json!([good[0], bad[2]]), free, None).await;
+        let fault = "doc.state.host.host-a: tree key host-a=demo=13 names another tree";
+        assert_eq!(err.value["state_errors"], json!([fault]));
+        assert_eq!(err.value["stalls"].as_array().unwrap().len(), stalls);
+        assert!(!err.text.contains("fleet healthy"), "{}", err.text);
+        assert!(!err.text.contains("host-a=demo=13"), "{}", err.text);
+        assert!(err.text.contains("host-a=demo=12"), "{}", err.text);
+    }
+}
+
+#[test]
+fn a_tree_row_is_read_by_the_value_of_its_numbers() {
+    let read = |key: &str, issue: Value| {
+        let doc = json!({"host": "host-a", "folded": {"place": 1, "id": "h1"}, "trees": [
+            {"key": key, "task": {"repo": "demo", "issue": issue}, "review": false,
+             "size_bytes": 4e9, "build_bytes": 3e9}]});
+        assert!(schema::accepts("doc.state.host.v2", &doc), "{doc}");
+        disk::trees_from_host(&doc)
+    };
+    let (trees, misnamed) = read("host-a=demo=12", json!(12.0));
+    assert!(misnamed.is_empty(), "{misnamed:?}");
+    assert_eq!(
+        (trees[0].size_bytes, trees[0].build_bytes),
+        (4_000_000_000, Some(3_000_000_000))
+    );
+    // From 2^53 on a float can stand for another integer of the wire, so it names no row.
+    let wire = |text: &str| serde_json::from_str::<Value>(text).unwrap();
+    for (key, issue, same) in [
+        ("9007199254740991", "9007199254740991.0", true),
+        ("9007199254740992", "9007199254740992.0", false),
+        ("9007199254740992", "9007199254740993.0", false),
+        ("9007199254740993", "9007199254740993", true),
+        ("9007199254740992", "9007199254740993", false),
+    ] {
+        let (trees, misnamed) = read(&format!("host-a=demo={key}"), wire(issue));
+        let counts = (usize::from(same), usize::from(!same));
+        assert_eq!((trees.len(), misnamed.len()), counts, "{key} {issue}");
+    }
+    // A size names nothing, so no size that the schema takes is lost. Nor is a row without a key.
+    for (bytes, read) in [
+        ("9007199254740991.0", (1 << 53) - 1),
+        ("9007199254740992.0", 1 << 53),
+        ("1e30", u64::MAX),
+    ] {
+        let doc = json!({"host": "host-a", "folded": {"place": 1, "id": "h1"}, "trees": [
+            {"seat": "w1", "task": {"repo": "demo", "issue": wire(bytes)}, "review": false,
+             "size_bytes": wire(bytes), "build_bytes": wire(bytes)}]});
+        assert!(schema::accepts("doc.state.host.v2", &doc), "{doc}");
+        let (trees, misnamed) = disk::trees_from_host(&doc);
+        assert!(misnamed.is_empty(), "{misnamed:?}");
+        for list in [largest(&trees, 5), over_budget(&trees, 1, 5)] {
+            assert_eq!(list.len(), 1, "{bytes}");
+            assert_eq!(list[0].1, read, "{bytes}");
+            assert!(list[0].0.starts_with("demo#"), "{list:?}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn health_checks_are_of_the_rules_and_the_ledger() {
     let (mem, clock) = MemoryHub::scripted();
@@ -3024,11 +3214,463 @@ fn state_example(path: &str) -> Value {
 }
 
 impl Pair {
+    async fn turn_limits(&self, limits: Value) {
+        let rules = self.mem.connect("rules");
+        let doc = rules.doc_get("doc.rules.rules").await.unwrap().unwrap();
+        rules
+            .doc_update(&doc.name, json!({"stall_limits": limits}), doc.revision)
+            .await
+            .unwrap();
+    }
+
+    async fn send_turn(
+        &self,
+        event: &str,
+        host: &str,
+        number: u32,
+        version: u32,
+        limit: &str,
+    ) -> Place {
+        let mut body =
+            state_example("bridge/evt.bridge.turn.v3.examples/ok/ended.json")["body"].clone();
+        body["id"] = json!(format!("20261219T083000Z-{host}-impl-demo-12-1-{number}"));
+        body["host"] = json!(host);
+        body["ending"] = json!({"kind":"limit","limit":limit});
+        if version == 3 {
+            body["phase"] = json!("failed");
+            body["outcome"] = json!("failed");
+        }
+        if number == 6 {
+            body["task"]["issue"] = json!(1e20);
+        } else if number == 7 {
+            body["task"]["issue"] = json!(2e20);
+        } else if number == 2 {
+            body["task"]["issue"] = json!(12.0);
+        } else if number == 3 {
+            body.as_object_mut().unwrap().remove("task");
+        } else if number == 5 {
+            body["task"]["issue"] = json!(15);
+        }
+        let draft = Draft::new("evt.bridge.turn", body).v(version).id(event);
+        self.mem
+            .connect("bridge.host-a")
+            .publish(draft)
+            .await
+            .unwrap()
+            .place
+    }
+
+    async fn turn(
+        &self,
+        running: &mut hgl_ai_kit::Running,
+        event: &str,
+        host: &str,
+        number: u32,
+        version: u32,
+        limit: &str,
+    ) {
+        self.send_turn(event, host, number, version, limit).await;
+        handled(running, event).await;
+    }
+
     async fn checked_tick(&self, running: &mut hgl_ai_kit::Running, id: &str) -> Ledger {
         self.tick(id, "watch").await;
         handled(running, id).await;
         self.ledger().await
     }
+
+    async fn skip_original(&self, running: &mut hgl_ai_kit::Running) -> Place {
+        self.mem.cut(LEDGER_KEY, 0);
+        let place = self.send_turn("original", "host-a", 1, 2, "time").await;
+        let status = running.wait(|s| s.stuck.is_some()).await;
+        assert_eq!(status.stuck.unwrap().0, "original");
+        hgl_ai_watcher::way::parse(&["skip", "original", "--reason", "repair"])
+            .unwrap()
+            .send(&self.mem.connect("operator"))
+            .await
+            .unwrap();
+        place
+    }
+}
+
+#[tokio::test]
+async fn upgrade_seeds_turns_before_the_tick_floor_without_reporting_history() {
+    let pair = Pair::new().await;
+    pair.turn_limits(json!({"turns_at_limit":2,"turns_at_limit_period":"1m"}))
+        .await;
+    let hub = pair.mem.connect("watcher");
+    let mut ticks = hub
+        .consume("watcher", &[service::TICK_KIND.to_owned()])
+        .await
+        .unwrap();
+    pair.send_turn("before", "host-a", 1, 2, "time").await;
+    pair.send_turn("older", "host-b", 1, 3, "time").await;
+    pair.send_turn("older-again", "host-b", 2, 3, "time").await;
+    let floor = pair.tick("last-tick", "watch").await;
+    ticks.next().await.unwrap().unwrap().ack().await.unwrap();
+    drop(ticks);
+    assert_eq!(
+        hub.reader_state("watcher", "watcher", "EVT")
+            .await
+            .unwrap()
+            .unwrap()
+            .settled,
+        floor.seq
+    );
+    pair.send_turn("after", "host-a", 2, 3, "time").await;
+    let mut running = pair.start().await;
+    handled(&mut running, "after").await;
+    let events = published(&pair.mem);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].1["host"], "host-a");
+    assert_eq!(events[0].1["tasks"], json!([{"repo":"demo","issue":12}]));
+    running.stop().await.unwrap();
+    pair.clock.advance(TimeDelta::minutes(2));
+    let mut running = pair.start().await;
+    pair.turn(&mut running, "override", "host-a", 1, 3, "time")
+        .await;
+    pair.turn(&mut running, "new", "host-a", 3, 3, "time").await;
+    assert_eq!(published(&pair.mem), events);
+    running.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn upgrade_includes_turns_passed_before_an_outstanding_tick() {
+    let pair = Pair::new().await;
+    pair.turn_limits(json!({"turns_at_limit":2,"turns_at_limit_period":"1m"}))
+        .await;
+    let hub = pair.mem.connect("watcher");
+    let mut ticks = hub
+        .consume("watcher", &[service::TICK_KIND.to_owned()])
+        .await
+        .unwrap();
+    let floor = pair.tick("settled", "watch").await;
+    ticks.next().await.unwrap().unwrap().ack().await.unwrap();
+    pair.send_turn("passed", "host-a", 1, 2, "time").await;
+    let pending = pair.tick("pending", "watch").await;
+    let delivery = ticks.next().await.unwrap().unwrap();
+    assert_eq!(delivery.place(), &pending);
+    drop(delivery);
+    drop(ticks);
+    assert_eq!(
+        hub.reader_state("watcher", "watcher", "EVT")
+            .await
+            .unwrap()
+            .unwrap()
+            .settled,
+        floor.seq
+    );
+    pair.send_turn("live", "host-a", 2, 3, "time").await;
+    let mut running = pair.start().await;
+    handled(&mut running, "pending").await;
+    handled(&mut running, "live").await;
+    let events = published(&pair.mem);
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        events[0].1["turn"],
+        "20261219T083000Z-host-a-impl-demo-12-1-2"
+    );
+    running.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_skipped_first_end_is_not_imported_by_the_history_scan() {
+    let pair = Pair::new().await;
+    pair.mem.only("req.watcher.override", &["operator"]);
+    pair.turn_limits(json!({"turns_at_limit":2,"turns_at_limit_period":"1m"}))
+        .await;
+    let mut running = pair.start().await;
+    pair.skip_original(&mut running).await;
+    pair.turn(&mut running, "second", "host-a", 2, 3, "time")
+        .await;
+    assert!(published(&pair.mem).is_empty());
+    let saved = serde_json::to_value(pair.ledger().await).unwrap();
+    assert_eq!(saved["ends"].as_object().unwrap().len(), 1);
+    pair.turn(&mut running, "third", "host-a", 3, 3, "time")
+        .await;
+    assert_eq!(pair.kinds(), ["turns_at_limit"]);
+    running.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn unskip_restores_the_original_time_without_losing_the_newer_copy() {
+    let pair = Pair::new().await;
+    pair.mem.only("req.watcher.override", &["operator"]);
+    let operator = pair.mem.connect("operator");
+    pair.turn_limits(json!({"turns_at_limit":2,"turns_at_limit_period":"1m"}))
+        .await;
+    let mut running = pair.start().await;
+    let initial = serde_json::to_value(pair.checked_tick(&mut running, "seed").await).unwrap();
+    assert_eq!(initial["turns_seeded"], true);
+    let original_at = pair.clock.now();
+    let original = pair.skip_original(&mut running).await;
+    pair.clock.advance(TimeDelta::minutes(10));
+    pair.turn(&mut running, "copy", "host-a", 1, 3, "time")
+        .await;
+    let id = "20261219T083000Z-host-a-impl-demo-12-1-1";
+    let before = serde_json::to_value(pair.ledger().await).unwrap();
+    assert_eq!(before["ends"][id]["at"], json!(pair.clock.now()));
+    hgl_ai_watcher::way::parse(&["unskip", "original", "--reason", "repaired"])
+        .unwrap()
+        .send(&operator)
+        .await
+        .unwrap();
+    let after = serde_json::to_value(pair.ledger().await).unwrap();
+    assert_eq!(after["ends"][id]["at"], json!(original_at));
+    assert_eq!(after["ends"][id]["last"], before["ends"][id]["last"]);
+    pair.mem.remove(&original);
+    pair.clock.advance(TimeDelta::seconds(30));
+    pair.turn(&mut running, "next", "host-a", 2, 3, "time")
+        .await;
+    pair.turn(&mut running, "copy-again", "host-a", 1, 3, "time")
+        .await;
+    assert!(published(&pair.mem).is_empty());
+    pair.turn(&mut running, "crossing", "host-a", 3, 3, "time")
+        .await;
+    assert_eq!(pair.kinds(), ["turns_at_limit"]);
+    running.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn large_issue_numbers_count_as_turns_without_unreadable_task_references() {
+    let pair = Pair::new().await;
+    pair.turn_limits(json!({"turns_at_limit":3,"turns_at_limit_period":"1m"}))
+        .await;
+    let mut running = pair.start().await;
+    pair.turn(&mut running, "large", "host-a", 6, 2, "time")
+        .await;
+    pair.turn(&mut running, "larger", "host-a", 7, 3, "time")
+        .await;
+    pair.turn(&mut running, "normal", "host-a", 2, 3, "time")
+        .await;
+    let events = published(&pair.mem);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].1["turns"], 3);
+    assert_eq!(events[0].1["tasks"], json!([{"repo":"demo","issue":12}]));
+    running.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn unskip_cannot_count_a_later_end_or_rewind_a_crossing() {
+    let pair = Pair::new().await;
+    pair.mem.only("req.watcher.override", &["operator"]);
+    let operator = pair.mem.connect("operator");
+    pair.turn_limits(json!({"turns_at_limit":2,"turns_at_limit_period":"1m"}))
+        .await;
+    let mut running = pair.start().await;
+    for id in ["old", "older"] {
+        pair.mem.cut(LEDGER_KEY, 0);
+        pair.send_turn(id, "host-a", if id == "old" { 1 } else { 2 }, 2, "time")
+            .await;
+        let status = running
+            .wait(|s| s.stuck.as_ref().is_some_and(|(name, _)| name == id))
+            .await;
+        assert!(status.stuck.is_some());
+        hgl_ai_watcher::way::parse(&["skip", id, "--reason", "repair"])
+            .unwrap()
+            .send(&operator)
+            .await
+            .unwrap();
+    }
+    pair.clock.advance(TimeDelta::minutes(10));
+    pair.turn(&mut running, "later", "host-a", 3, 3, "time")
+        .await;
+    hgl_ai_watcher::way::parse(&["unskip", "old", "--reason", "repaired"])
+        .unwrap()
+        .send(&operator)
+        .await
+        .unwrap();
+    assert!(published(&pair.mem).is_empty());
+    pair.turn(&mut running, "crossing", "host-a", 4, 2, "time")
+        .await;
+    let events = published(&pair.mem);
+    assert_eq!(events.len(), 1);
+    hgl_ai_watcher::way::parse(&["unskip", "older", "--reason", "repaired"])
+        .unwrap()
+        .send(&operator)
+        .await
+        .unwrap();
+    pair.turn(&mut running, "next", "host-a", 5, 2, "time")
+        .await;
+    assert_eq!(published(&pair.mem), events);
+    running.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_pruned_id_can_cross_again_even_if_its_old_incident_is_active() {
+    let pair = Pair::new().await;
+    pair.turn_limits(json!({"turns_at_limit":1,"turns_at_limit_period":"1m"}))
+        .await;
+    let mut running = pair.start().await;
+    let place = pair.send_turn("first", "host-a", 1, 2, "time").await;
+    handled(&mut running, "first").await;
+    pair.mem.remove(&place);
+    pair.clock.advance(TimeDelta::minutes(2));
+    pair.turn(&mut running, "other", "host-b", 1, 3, "time")
+        .await;
+    pair.turn(&mut running, "again", "host-a", 1, 3, "time")
+        .await;
+    let events = published(&pair.mem);
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[0].1["turn"], events[2].1["turn"]);
+    assert_ne!(events[0].0, events[2].0);
+    running.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn the_period_retains_a_dropped_end_while_the_threshold_is_absent() {
+    let pair = Pair::new().await;
+    pair.turn_limits(json!({"turns_at_limit_period":"1m"}))
+        .await;
+    let mut running = pair.start().await;
+    let place = pair.send_turn("first", "host-a", 1, 2, "time").await;
+    handled(&mut running, "first").await;
+    pair.mem.remove(&place);
+    pair.clock.advance(TimeDelta::seconds(30));
+    pair.turn(&mut running, "other", "host-b", 1, 3, "time")
+        .await;
+    pair.turn_limits(json!({"turns_at_limit":1,"turns_at_limit_period":"1m"}))
+        .await;
+    pair.turn(&mut running, "replay", "host-a", 1, 3, "time")
+        .await;
+    assert!(published(&pair.mem).is_empty());
+    running.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn time_limits_cross_per_host_at_the_hub_time_and_rearm_between_ticks() {
+    let pair = Pair::new().await;
+    pair.turn_limits(json!({"turns_at_limit": 3, "turns_at_limit_period":"1m"}))
+        .await;
+    let mut running = pair.start().await;
+    pair.turn(&mut running, "a1", "host-a", 1, 2, "time").await;
+    running.stop().await.unwrap();
+    // Recreate the durable so the already acknowledged event is delivered again.
+    pair.mem.remove_reader("watcher", "watcher", "EVT");
+    let mut running = pair.start().await;
+    handled(&mut running, "a1").await;
+    pair.turn(&mut running, "b1", "host-b", 1, 3, "time").await;
+    pair.turn(&mut running, "memory", "host-a", 9, 3, "memory")
+        .await;
+    pair.turn(&mut running, "a2", "host-a", 2, 3, "time").await;
+    assert!(published(&pair.mem).is_empty());
+    pair.clock.advance(TimeDelta::minutes(1));
+    pair.turn(&mut running, "a3", "host-a", 3, 3, "time").await;
+    let events = published(&pair.mem);
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        events[0].1,
+        json!({
+            "kind":"turns_at_limit", "host":"host-a", "turns":3,
+            "tasks":[{"repo":"demo","issue":12}],
+            "turn":"20261219T083000Z-host-a-impl-demo-12-1-3", "since":"20261220T120100Z",
+            "limit":{"name":"turns_at_limit","turns":3,"seconds":60}
+        })
+    );
+    let stored = pair
+        .mem
+        .stored()
+        .into_iter()
+        .find(|m| m.subject == "evt.watcher.stall")
+        .unwrap();
+    assert_eq!(stored.decode().unwrap().env.v, 6);
+    pair.checked_tick(&mut running, "tick").await;
+    pair.turn(&mut running, "a4", "host-a", 4, 2, "time").await;
+    assert_eq!(published(&pair.mem), events);
+    pair.clock.advance(TimeDelta::seconds(1));
+    pair.turn(&mut running, "b2", "host-b", 2, 2, "time").await;
+    pair.turn(&mut running, "b3", "host-b", 3, 3, "time").await;
+    assert_eq!(published(&pair.mem), events);
+    pair.turn(&mut running, "a5", "host-a", 5, 3, "time").await;
+    pair.turn(&mut running, "b4", "host-b", 4, 2, "time").await;
+    let events = published(&pair.mem);
+    assert_eq!(events.len(), 3);
+    assert_eq!(
+        events[1].1["turn"],
+        "20261219T083000Z-host-a-impl-demo-12-1-5"
+    );
+    assert_eq!(events[2].1["host"], "host-b");
+    assert_eq!(
+        events[1].1["tasks"],
+        json!([
+            {"repo":"demo","issue":12}, {"repo":"demo","issue":15}
+        ])
+    );
+    pair.clock.advance(TimeDelta::minutes(2));
+    for n in 1..=3 {
+        pair.turn(&mut running, &format!("again-{n}"), "host-a", n, 3, "time")
+            .await;
+    }
+    assert_eq!(published(&pair.mem), events);
+    running.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn disabled_checks_record_ids_and_old_replays_stay_silent_after_restart() {
+    let pair = Pair::new().await;
+    let mut running = pair.start().await;
+    for (n, limits) in [
+        json!({"turns_at_limit":1}),
+        json!({"turns_at_limit_period":"1m"}),
+        json!({"turns_at_limit":1,"turns_at_limit_period":"0s"}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        pair.turn_limits(limits).await;
+        pair.turn(
+            &mut running,
+            &format!("off-{n}"),
+            "host-a",
+            n as u32,
+            2,
+            "time",
+        )
+        .await;
+    }
+    assert!(published(&pair.mem).is_empty());
+    running.stop().await.unwrap();
+    pair.clock.advance(TimeDelta::hours(2));
+    pair.turn_limits(json!({"turns_at_limit":1,"turns_at_limit_period":"1m"}))
+        .await;
+    let mut running = pair.start().await;
+    for n in 0..3 {
+        pair.turn(&mut running, &format!("replay-{n}"), "host-a", n, 3, "time")
+            .await;
+    }
+    assert!(published(&pair.mem).is_empty());
+    pair.turn(&mut running, "new", "host-a", 4, 2, "time").await;
+    assert_eq!(pair.kinds(), ["turns_at_limit"]);
+    running.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_dropped_end_stays_on_record_through_the_period() {
+    let pair = Pair::new().await;
+    pair.turn_limits(json!({"turns_at_limit": 2.0, "turns_at_limit_period":"1m"}))
+        .await;
+    let mut running = pair.start().await;
+    pair.turn(&mut running, "first", "host-a", 1, 2, "time")
+        .await;
+    let first = pair
+        .mem
+        .stored()
+        .into_iter()
+        .find(|m| m.subject == "evt.bridge.turn")
+        .unwrap();
+    pair.mem.remove(&first.place);
+    pair.clock.advance(TimeDelta::minutes(1));
+    pair.turn(&mut running, "second", "host-a", 2, 3, "time")
+        .await;
+    assert_eq!(pair.kinds(), ["turns_at_limit"]);
+    pair.clock.advance(TimeDelta::seconds(1));
+    pair.turn(&mut running, "third", "host-a", 3, 3, "time")
+        .await;
+    assert_eq!(pair.kinds(), ["turns_at_limit", "turns_at_limit"]);
+    let (ledger, _) = ledger::load(&pair.mem.connect("watcher")).await.unwrap();
+    let ends = serde_json::to_value(ledger).unwrap();
+    assert_eq!(ends["ends"].as_object().unwrap().len(), 2);
+    running.stop().await.unwrap();
 }
 
 #[tokio::test]

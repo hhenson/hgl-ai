@@ -47,14 +47,58 @@ async fn reused(h: &dyn Hub, from: &Value) -> Result<Option<String>> {
     tested(h, &leader).await
 }
 
-async fn retry_gate(worker: &Worker, h: &dyn Hub, r: &Value, id: &str) -> Result<()> {
+/// The IDs that the retry of the gate run `id` can have, in the order in which they are tried.
+fn retry_ids(id: &str) -> Result<impl Iterator<Item = String>> {
     let (stamp, _) = id.rsplit_once('-').context("invalid run id")?;
     let hash = crate::lane::digest(format!("{id}:withheld-gate").as_bytes());
+    Ok((0..(1 << 24)).map(move |offset| format!("{stamp}-{:06x}", (hash + offset) & 0xffffff)))
+}
+
+/// The retry that an earlier tester queued for its gate run `r`, if it did. That one starts
+/// nothing any more, and its write can come after the start of this one read the runs. It
+/// starts here, unless `r` is closed: then the caller ends both.
+pub(super) async fn take_retry(worker: &Worker, h: &dyn Hub, r: &Value) -> Result<Option<String>> {
+    if r["purpose"] != "gate" {
+        return Ok(None);
+    }
+    let id = field(r, "id")?;
+    for next in retry_ids(id)? {
+        let mut intake = worker.intake.lock().await;
+        let Some(row) = h.doc_get(&key(&next)).await? else {
+            return Ok(None);
+        };
+        if row.value["withheld_gate"] == id {
+            if !closed_before(h, &row.value).await? {
+                worker.register(&mut intake, &next, &row.value);
+            }
+            return Ok(Some(next));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether `r` is the retry of a gate run that is closed. A closure ends the runs that its
+/// tester knows, and an earlier tester can have written this one unseen. So it ends too,
+/// also where the task is open again.
+pub(super) async fn closed_before(h: &dyn Hub, r: &Value) -> Result<bool> {
+    let gate = read(h, PREFIX, &r["withheld_gate"]).await?;
+    Ok(gate["closed"] == true)
+}
+
+/// Refuse to begin such a retry, and record that it is closed.
+pub(super) async fn check_gate(h: &dyn Hub, r: &Value) -> Result<()> {
+    if closed_before(h, r).await? {
+        publish::mark(h, field(r, "id")?, "closed").await?;
+        bail!("ended");
+    }
+    Ok(())
+}
+
+async fn retry_gate(worker: &Worker, h: &dyn Hub, r: &Value, id: &str) -> Result<()> {
     // A successful create both queues the retry and binds its ID to the old run.
     // On recovery, probe in the same order until that record is found. Advance
     // only past a confirmed foreign record, including after a create conflict.
-    for offset in 0..(1 << 24) {
-        let next = format!("{stamp}-{:06x}", (hash + offset) & 0xffffff);
+    for next in retry_ids(id)? {
         let mut retry = plan::repeat(h, &worker.lane.cfg.host, &next, r);
         // This is work from the original build event. The private link identifies
         // recovery without using the stamps reserved for an explicit again request.

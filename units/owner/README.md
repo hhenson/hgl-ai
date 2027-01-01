@@ -27,8 +27,7 @@ recorded on it once, and its seat gets the answer as a note. Conversations too.
    refused. Each message has the id of its request, so the same request is recorded once.
 4. `evt.owner.answer` (or `evt.owner.said`) is published under an id made from the request's,
    its place is the record's `seq`, and the pending document goes. A run that comes again first
-   looks for the event on the hub, from the place kept in `doc.owner.note.<note>`, since the hub
-   knows an id again for 24 hours only. An event past the 14 days of the events is not found, and
+   asks the hub for the event by that id, since the hub takes an id as known for 24 hours only. An event past the 14 days of the events is not found, and
    goes out again.
 5. The unit reads its own event and sends the note under an id made from the event's. It tries
    again until the hub has it.
@@ -76,6 +75,9 @@ comes to either only once the one before is settled.
   texts that a search reads, and the cards that are counted. Of two counts the older one is not
   written over the newer: `doc.owner.acts` is written anew also where only the records under it are
   newer.
+- **The inputs and the acts on their way** are followed by their names, in one copy each. Each of these
+  documents is deleted in the end, and the hub keeps a marker of it, which a list would read again
+  each time. Nothing takes these markers away yet: that is the administrator's to do (hgl-ai#7911).
 - **What the hub no longer has to give** is an input that was answered `accepted`, an act on its way,
   or a count. Each instance looks for these, and goes on with them; it looks again `act_wait_seconds`
   after it is through. How long one takes to finish depends on the hub and on the units asked. Only the
@@ -109,6 +111,9 @@ at its end, and `thread show` reads it whole.
   refused, and no seat speaks in it.
 - **One thread is one version and one commit.** The same asked again changes nothing; another
   under the same id is refused, and so is any once the question is withdrawn or closed.
+- **Refused, as the contract leaves it to the reader:** an ask with no `known_bugs` and no line
+  of `missing` that begins "The known open P1 bugs could not be read", one with
+  `missing` and no `override` or the reverse, and a withdraw with `options` or `release`.
 - **The limit:** the hub and this unit run in the hub's login, and a yes is not signed. A program
   in that login could forge one.
 
@@ -116,7 +121,7 @@ at its end, and `thread show` reads it whole.
 
 - **`projects`:** the repositories of the thread's issue, or of the release that it asks about,
   of each change and of each link of a message, where they are written `repo#n`. None goes
-  again. At its start the unit gives them to each thread that lacks them.
+  again. After its start the unit gives them to each thread that lacks them.
 - **`via`,** on the owner's messages, from the sender that the hub proved: console is `page`,
   slack is `slack`, the operator is `terminal`.
 - **`decisions`:** an answer makes one by itself, `by: owner`: the question's title with the
@@ -132,8 +137,7 @@ at its end, and `thread show` reads it whole.
   The event of a rule that the gate set gives no second one: it has the gate's `request`.
 
 `decide`, `correct` and `strike` go as an answer does, with `evt.owner.decided` in step 4 and no
-note. What the event says, and the last event's place before it, are fixed in the pending document
-before the record is written. An answer has its own event and none of these.
+note. What the event says is fixed in the pending document before the record is written. An answer has its own event and none of these.
 
 ## The gate
 
@@ -284,8 +288,12 @@ nothing: the page may offer a row, and the owner taps.
 ## Search
 
 `req.owner.find` is answered from memory (`src/index.rs`, `src/find.rs`). The unit reads every
-thread whole at its start, and reads a thread again before the next search where its record was
-written since, also by another instance. It follows the days that unit state writes. A plain scan, no search engine.
+thread whole after its start, beside all else that it does, and goes on after
+`days_again_seconds`, or at once for a search, where the hub gives no answer. Until then a search
+waits, no longer than its asker does, an import is refused, and the health check `texts` says so. A
+search writes nothing. The unit reads a thread again before the next search where its record was
+written since, also by another instance. It follows the days that unit state writes. A plain scan, no
+search engine.
 
 - **Words:** each one is in the thread, in any order, also inside a longer word; a phrase in
   quotes. Case, accents and line breaks do not count. Searched are the title, the question with its
@@ -509,10 +517,10 @@ events for 14 days only, and `thread show` puts it together again.
 | `doc.owner.answered.<thread>` | An answer that the record shortened |
 | `doc.owner.decision.<thread>.<decision>` | A decision that the record dropped, and the revision that had it |
 | `doc.owner.change.<thread>.<change>` | A change that the record dropped |
-| `doc.owner.pending.<request>` | An input that is not finished, and for a decision what its event says and the last event's place before it |
-| `doc.owner.note.<note>` | The thread and the message that a note carries, the model chosen, the proposal that passed it on, and the last event's place before the message's own event. An answer to unit release has one too, though no note |
+| `doc.owner.pending.<request>` | An input that is not finished, and for a decision what its event says |
+| `doc.owner.note.<note>` | The thread and the message that a note carries, the model chosen, and the proposal that passed it on. An answer to unit release has one too, though no note |
 | `doc.owner.proposed.<thread>.<proposal>` | A proposal whole, what the rules made of it, its tap, and the taps after which its card was shown again; what its cards are counted by; its last state once the record has dropped it |
-| `doc.owner.doing.<thread>.<proposal>` | An act on its way, as it goes out, the last event's place before a decision's event, and what its events said so far. That of a tapped rule stays after its end until it is known whether it needed the tap, or that got no answer |
+| `doc.owner.doing.<thread>.<proposal>` | An act on its way, as it goes out, and what its events said so far. That of a tapped rule stays after its end until it is known whether it needed the tap, or that got no answer |
 | `doc.owner.gone.<thread>.<proposal>` | The end that a `close` gave to an act whose proposal is gone or cannot be read, so that it is not asked for anew |
 | `doc.owner.closing.<request>` | The record that a `close` writes, the revision that it writes over, and the seat waiting on an open question that it closes |
 | `doc.owner.closed-over.<request>` | The thread's record before that `close`, as the hub had it |
@@ -614,7 +622,7 @@ passkey session for a change of powers on the page.
 | `find_messages` | 20 | 1 to 1000 | The messages on each side of a place, where it names no number, and at most |
 | `find_slow_ms` | 500 | 1 to 60000 | The health check `search` warns from here; it gives the slowest search since the last check |
 | `since_lines` | 20 | 1 to 500 | The lines of `thread since`, where it names no `--limit`; it says how many more there are |
-| `days_again_seconds` | 30 | 1 to 3600 | Until the lines of the day are followed again, where the hub ended that |
+| `days_again_seconds` | 30 | 1 to 3600 | Until the lines of the day are followed again, where the hub ended that, and until the first read of the threads goes on, where the hub gave no answer |
 | `act_wait_seconds` | 60 | 5 to 3600 | The wait for the reply to an act's request, and until it is asked again; the wait between two looks for what another instance left |
 | `touch_seconds` | 60 | 5 to 600 | The age that a touch of the passkey can have, for a change of `powers` |
 | `acts_cards` | 20 | 1 to 500 | The last cards of an act that `doc.owner.acts` counts, and that are enough for an offer; a change shows the next time cards are counted |

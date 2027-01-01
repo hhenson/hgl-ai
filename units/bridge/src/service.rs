@@ -284,7 +284,14 @@ impl Started {
             let (let_go, service) = tokio::join!(given, running.stop_in_time_unless(link.forced()));
             // While a third bridge still ends its turns, the next one stays a standby.
             if let_go.is_ok() && locks.finishing.is_some() {
-                locks.serving = None;
+                // The next one may be of a version that knows only a seat's own lock file.
+                match documents.locks.leave() {
+                    Ok(()) => locks.serving = None,
+                    Err(error) => tracing::warn!(
+                        "bridge.lock stays until the last turn has ended: a seat's file is not \
+                         taken: {error}"
+                    ),
+                }
             }
             let _ = stops.send(Stop::Alone).await;
             if !ended.await.unwrap_or(false) {
@@ -456,18 +463,13 @@ pub(super) async fn start(
         let shutdown = bridge.bus.link.clone().expect("serving bridge");
         let sweep_bus = bridge.bus.clone();
         let sweep_data = bridge.opts.data_dir.clone();
-        let sweep_file = bridge.opts.file.clone();
+        bridge.retune();
+        let sweep_settings = bridge.shown.clone();
         let (stop_sweep, sweep_stopped) = tokio::sync::watch::channel(());
         // Dropping the sender stops the sweep between readers, even if this task is
         // aborted. The sweep still holds the seat lock through an active update.
         let sweep = tokio::spawn(async move {
-            bound::sweep_readers(
-                &sweep_bus,
-                &sweep_data,
-                sweep_file.as_deref(),
-                sweep_stopped,
-            )
-            .await;
+            bound::sweep_readers(&sweep_bus, &sweep_data, &sweep_settings, sweep_stopped).await;
         });
         let serve = async {
             let served = tokio::select! {
@@ -2285,11 +2287,9 @@ pub(super) mod tests {
             .await
             .unwrap();
         lookup.reached().await;
-        assert!(
-            lock::alone(data.path(), &seat::lock(&seat).unwrap())
-                .unwrap()
-                .is_none()
-        );
+        let other = lock::SeatLocks::default();
+        let name = seat::lock(&seat).unwrap();
+        assert!(other.elsewhere(data.path(), &name).unwrap());
         lookup.open();
         rules.open();
         bridge

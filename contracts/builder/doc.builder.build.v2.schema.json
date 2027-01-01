@@ -10,6 +10,12 @@
       "minLength": 1,
       "maxLength": 512
     },
+    "author_placement": {
+      "description": "Added (hgl-ai#8137). Why the builder placed this author's `iterate` build on the recorded host by available room. The tester prefers that host for the build's named tests, so that they use local artifacts. If that tester goes away, the usual takeover by a peer of the same platform applies. It is no Ready evidence: it never stands in for ready_placement, and neither doc.tester.run.v2 ready_rebuild nor replaced.ready_run applies. Absent on other purposes and on an `iterate` build that was not placed by room. The schema does not check the purpose.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+    },
     "note_owed": {
       "description": "Added (hgl-ai#7373): this build ended as `not-run` and the builder owes its asker note.build.v2. The builder writes it in the same write as that end, for no other end, and never takes it off, so it says nothing of whether the note is out. The bridge reads it: while this is the last attempt at the ask in force, a note.assign does not end the wait (doc.bridge.seat.v3 asks). Absent, as from a builder that does not send the note yet: none is owed. evt.builder.not_run does not carry it.",
       "const": true
@@ -123,6 +129,23 @@
       "description": "Added (hgl-ai#4082), only on an artifact build of a landed commit: files of that commit (`head`) that deploy and the hub's rights need, by path from the root of the repository, each with its whole text unchanged. They are the unit's `units/<unit>/unit.toml`, every `contracts/*/hub.toml` and, for the unit `release`, `units/release/release.toml`. The map is complete: a path of these that is not in it is not in the commit. The reader refuses what no schema word can say: a path that is none of these. Absent: the record does not say, as from an older builder.",
       "type": "object",
       "additionalProperties": {"type": "string"}
+    },
+    "kit": {
+      "description": "Added (hgl-ai#7850), only on an artifact build of a landed commit: the kit that `head` has. It is for a person to read, and nothing is decided by it. No event has it. Absent: the record does not say, as from an older builder, and a reader shows that as unknown.",
+      "type": "object",
+      "properties": {
+        "commit": {
+          "description": "The last first-parent commit of `main`, at or before `head`, that changed `kit/`.",
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$"
+        },
+        "time": {
+          "description": "That commit's committer time, UTC, `YYYYMMDDTHHMMSSZ`.",
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$"
+        }
+      },
+      "required": ["commit", "time"]
     },
     "packed": {
       "description": "Added (card): the release unit's packages, each unit's artifact by the build that made it.",

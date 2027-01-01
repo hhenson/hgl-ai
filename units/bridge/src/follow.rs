@@ -20,10 +20,7 @@ async fn closed() -> kit::hub::Result<Doc> {
 // visible after a restart, even before the next recovery pass.
 pub(super) async fn health(bus: &Bus) -> Result<Option<kit::Check>> {
     let mut waiting = Vec::new();
-    for key in bus.hub.doc_keys(FLIGHT).await? {
-        let Some(doc) = bus.hub.doc_get(&key).await? else {
-            continue;
-        };
+    for doc in documents(&*bus.hub, FLIGHT, DOC_READS).await? {
         if doc.value["host"] == bus.host()?
             && doc.value["prepared"] != true
             && doc.value.get("observed").is_none()
@@ -122,10 +119,8 @@ pub(super) async fn blocked(bus: &Bus, seat: &Seat, taking: Option<&str>) -> Res
             }
         }
         Err(kit::HubError::Invalid(_)) => {
-            for name in bus.hub.doc_keys(&prefix).await? {
-                if let Some(doc) = bus.hub.doc_get(&name).await?
-                    && relevant(&doc.value)
-                {
+            for doc in documents(&*bus.hub, &prefix, DOC_READS).await? {
+                if relevant(&doc.value) {
                     rows.push(Arc::new(doc));
                 }
             }
@@ -844,11 +839,11 @@ impl Input {
         let pr = &state.value;
         let mut due = false;
         let prefix = format!("{flight}.");
-        for key in bus.hub.doc_keys(&prefix).await? {
-            let Some(doc) = bus.hub.doc_get(&key).await? else {
-                continue;
-            };
+        let pairs = scan_documents(&*bus.hub, &prefix, DOC_READS).await?;
+        tokio::pin!(pairs);
+        while let Some(doc) = pairs.try_next().await? {
             let input = Self::saved(&doc).context("invalid retained follow pair")?;
+            let key = doc.name;
             if pr_closed(state) || doc.value["turns"] != input.turns(bus).await? {
                 bus.hub.doc_delete(&key, doc.revision).await?;
                 continue;
@@ -1156,13 +1151,13 @@ mod tests {
         let data = tempfile::tempdir()?;
         let locks = lock::SeatLocks::default();
         let tree = "host-a=demo=39";
-        let turn = locks.share(data.path(), tree)?.unwrap();
+        let turn = locks.tree(data.path(), tree)?.unwrap();
         assert!(lock::alone(data.path(), tree)?.is_none());
         drop(turn);
         let follow = lock::alone(data.path(), tree)?.unwrap();
-        assert!(locks.share(data.path(), tree)?.is_none());
+        assert!(locks.tree(data.path(), tree)?.is_none());
         drop(follow);
-        assert!(locks.share(data.path(), tree)?.is_some());
+        assert!(locks.tree(data.path(), tree)?.is_some());
         Ok(())
     }
 
@@ -1339,6 +1334,39 @@ mod tests {
         assert_eq!(armed.value["recheck"], true);
         let retained = format!("{flight}.{}", first.id(false));
         assert!(bus.hub.doc_get(&retained).await?.is_some());
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_batch_still_promotes_a_due_pair_before_a_bad_row() -> Result<()> {
+        let (bus, _, hub) = Bus::test_hub();
+        let input = offers(&bus, &offer(&bus)).pop().unwrap();
+        let flight = "doc.bridge.following.demo.40";
+        let mut pair = offer(&bus);
+        pair.value = json!(input);
+        pair.value["host"] = json!(bus.host()?);
+        input
+            .remember(&bus, flight, &pair, &json!("old"), None)
+            .await?;
+        let bad = format!("{flight}.z");
+        let gone = format!("{flight}.zz");
+        bus.hub.doc_create(&bad, json!({})).await?;
+        let at = bus.hub.doc_create(&gone, json!({})).await?;
+        let listed = hub.gate(&format!("keys:{flight}."));
+        let mut state = offer(&bus);
+        state.value = json!({"head":"new"});
+        let late = input.late(&bus, flight, &state);
+        tokio::pin!(late);
+        tokio::select! {
+            () = listed.reached() => {}
+            _ = &mut late => panic!("missed the retained pair listing"),
+        }
+        bus.hub.doc_delete(&gone, at).await?;
+        listed.open();
+        assert!(late.await?);
+        let promoted = bus.hub.doc_get(flight).await?.unwrap();
+        assert_eq!(Input::saved(&promoted).as_ref(), Some(&input));
+        assert_eq!(promoted.value["recheck"], true);
         Ok(())
     }
 

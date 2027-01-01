@@ -12,7 +12,7 @@ use crate::{
     tier::{LabelHistory, Labels, Seen, has_label},
 };
 use anyhow::{Context, Result, ensure};
-use hgl_ai_kit::{About, Answer, Draft, Hub, Message, Reply, Revision, State, Time, hub};
+use hgl_ai_kit::{About, Answer, Doc, Draft, Hub, Message, Reply, Revision, State, Time, hub};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -139,7 +139,7 @@ pub(crate) async fn issues(
     Ok(subjects(doc.as_ref(), full, pr))
 }
 
-pub(crate) fn subjects(doc: Option<&hub::Doc>, full: &str, pr: u64) -> (Issues, BTreeSet<u64>) {
+pub(crate) fn subjects(doc: Option<&Doc>, full: &str, pr: u64) -> (Issues, BTreeSet<u64>) {
     let value = doc.map_or(&Value::Null, |d| &d.value);
     (named(value), within(&value["read"], full, pr).collect())
 }
@@ -241,19 +241,22 @@ pub(crate) async fn labels(
     read: &Read<'_>,
     proof: Option<&Proof>,
 ) -> Result<(At, Labels)> {
-    let key = key(t.repo, t.pr)?;
-    let doc = hub.doc_get(&key).await?;
+    let doc = document(hub, t.repo, t.pr).await?;
     from_doc(doc.as_ref(), t, full, read, proof)
 }
 
+pub(crate) async fn document(hub: &dyn Hub, repo: &str, pr: u64) -> Result<Option<Doc>> {
+    Ok(hub.doc_get(&key(repo, pr)?).await?)
+}
+
+/// The labels by this one read of the document.
 pub(crate) fn from_doc(
-    doc: Option<&hub::Doc>,
+    doc: Option<&Doc>,
     t: Target<'_>,
     full: &str,
     read: &Read<'_>,
     proof: Option<&Proof>,
 ) -> Result<(At, Labels)> {
-    let key = key(t.repo, t.pr)?;
     let doc = doc.context("the forge has no risk evidence for the pull request")?;
     if let Some(proof) = proof {
         let refresh = &doc.value["read"]["refresh"];
@@ -269,7 +272,7 @@ pub(crate) fn from_doc(
     let labels = judge(&doc.value, t, full, read)?;
     let at = At {
         gap: gap(&doc.value),
-        key,
+        key: key(t.repo, t.pr)?,
         revision: doc.revision,
         issues: within(&doc.value["read"], full, t.pr).collect(),
         others: others(&doc.value["read"], full)?,
@@ -493,11 +496,18 @@ pub(crate) fn judge(doc: &Value, t: Target<'_>, full: &str, now: &Read<'_>) -> R
         let remembered = all().any(high);
         let mut events = names.iter().map(own_events);
         let seen = events.any(|name| now.seen.high.contains(&name));
-        found.insert(id.clone(), subject(s, remembered, seen, left_out)?);
+        let what = match id {
+            id if *id == own => "PR",
+            id if *id == task => "task",
+            _ => "closing issue",
+        };
+        let name = format!("{what} {}", closing::name(full, &id.0, id.1));
+        found.insert(id.clone(), subject(s, &name, remembered, seen, left_out)?);
     }
     let pr = found[&own].clone();
     let issue = found[&task].clone();
     Ok(Labels {
+        task: closing::name(full, &task.0, task.1),
         issue,
         pr,
         closing: found
@@ -555,9 +565,10 @@ fn row<'a>(s: &'a Value, label: &str) -> Option<&'a Value> {
 /// history does not clear it. An unknown history clears nothing either.
 /// Unknown labels can also hide an owner question. `left_out`: the memory is
 /// not whole, so any label may have been seen, and only a removal with at
-/// least this id is later. With no id, none is.
+/// least this id is later. With no id, none is. `name` is for the reason.
 fn subject(
     s: &Value,
+    name: &str,
     remembered: bool,
     seen: bool,
     left_out: Option<Option<u64>>,
@@ -590,7 +601,43 @@ fn subject(
             Some(r) => r["action"] == "removed" && r["actor"]["owner"] == true && later(r),
             None => !seen && left_out.is_none(),
         };
-    let high = has_label(&current, HIGH) || !cleared;
+    let on = has_label(&current, HIGH);
+    let high = (on || !cleared).then(|| {
+        let whole = known(&s["transitions"]);
+        let fact = match (on, whole) {
+            (true, _) => format!("{HIGH} on {name}"),
+            (false, true) => format!("{HIGH} seen or possible earlier on {name}"),
+            (false, false) => format!("unknown label history of {name}"),
+        };
+        if left_out == Some(None) {
+            return format!("{fact}, which no removal clears");
+        }
+        // Each condition of `cleared` that is still to be met.
+        let mut ends = Vec::new();
+        let removal = on || whole || remembered || seen || left_out.is_some();
+        if removal {
+            let by = match (on, whole) {
+                (true, _) => "the owner removes it",
+                (false, true) => "the owner adds it and removes it again",
+                (false, false) => "a removal of risk-high by the owner is on record",
+            };
+            let from = left_out
+                .flatten()
+                .map(|id| format!(" (record {id} or later)"));
+            ends.push(format!("{by}{}", from.unwrap_or_default()));
+        }
+        if !whole {
+            let only = match removal {
+                true => "",
+                false => " with no risk-high that the owner did not remove",
+            };
+            ends.push(format!("the forge reads the history whole{only}"));
+        }
+        if remembered {
+            ends.push("a read accounts for the risk-high that it remembers".into());
+        }
+        format!("{fact}, until {}", ends.join(" and "))
+    });
     Ok(LabelHistory { current, high })
 }
 

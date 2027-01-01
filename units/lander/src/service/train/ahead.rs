@@ -564,7 +564,7 @@ impl Lander {
                 row.jobs = self
                     .prepare_jobs(remote, &prefix, ask, &row.stack, cfg, None)
                     .await?;
-                if (charged && !later) || j.restacking(&ask.request) {
+                if charged && !later {
                     extra += row.jobs.len();
                 }
                 busy += 1;
@@ -685,8 +685,9 @@ impl Lander {
                 && let Some(failure) = failed
                 && !row.jobs.iter().any(|j| j.hold.is_some())
             {
-                if s.figures.red_builds == 0 {
-                    train.stop("compile failed", "Check the failed build");
+                if spent + 1 > s.figures.red_builds as usize {
+                    train.refused = Some(failure.to_string());
+                    train.hold(gate, (spent, 1), s.figures.red_builds);
                 } else {
                     train.failed_compile = Some((i, failure));
                 }
@@ -862,10 +863,8 @@ impl Lander {
             }
             ensure!(expected.next().is_none(), "missing gate job");
             if !failures.is_empty() {
-                if s.figures.red_builds == 0 {
-                    train.stop("the kept gate failed", "check the failed run");
-                    return Ok(Progress::Waiting);
-                }
+                let (more, most) = (gate.unprobed(charged), s.figures.red_builds);
+                let held = most == 0 || (more > 0 && spent + more > most as usize);
                 if row.jobs.iter().any(|j| j.hold.is_some()) {
                     return Ok(Progress::Waiting);
                 }
@@ -873,7 +872,7 @@ impl Lander {
                     let reason = format!("ended: the gate failed on {}", failures[0].platform);
                     let until = self.now() + seconds(s.figures.ask_seconds);
                     j.refresh().await?;
-                    stop_siblings(
+                    let stopped = stop_siblings(
                         self.hub.as_ref(),
                         &row.jobs,
                         &runs,
@@ -881,7 +880,20 @@ impl Lander {
                         &reason,
                         until,
                     )
-                    .await?;
+                    .await;
+                    match stopped {
+                        // The next look tries again. The hold is said all the same.
+                        Err(e) if held => {
+                            let why = crate::redact::redact(&format!("{e:#}"));
+                            tracing::warn!(repo, %why, "could not stop the rest of a failed gate");
+                        }
+                        done => done?,
+                    }
+                }
+                if held {
+                    train.refused = Some(failures[0].to_string());
+                    train.hold(gate, (spent, more), most);
+                    return Ok(Progress::Waiting);
                 }
                 // Every admission without a visible run must be fenced
                 // before isolation. A concurrent admission wins the lock.

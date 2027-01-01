@@ -198,7 +198,10 @@ async fn empty_state_returns_clear_message_and_empty_json() {
 
     let all = blocked::show(&reader, &Asked::default()).await.unwrap();
     assert_eq!(all.text, "no blocked tasks\n");
-    assert_eq!(all.value, json!({ "blocked": [], "errors": [] }));
+    assert_eq!(
+        all.value,
+        json!({ "blocked": [], "waiting": [], "errors": [] })
+    );
 
     let by_repo = blocked::show(
         &reader,
@@ -209,7 +212,10 @@ async fn empty_state_returns_clear_message_and_empty_json() {
     .await
     .unwrap();
     assert_eq!(by_repo.text, "no blocked tasks for hgl-ai\n");
-    assert_eq!(by_repo.value, json!({ "blocked": [], "errors": [] }));
+    assert_eq!(
+        by_repo.value,
+        json!({ "blocked": [], "waiting": [], "errors": [] })
+    );
 }
 
 #[tokio::test]
@@ -290,7 +296,10 @@ async fn multiple_repos_deterministic_order_repo_filtering_and_revisions() {
     )
     .await
     .unwrap();
-    assert_eq!(none.value, json!({ "blocked": [], "errors": [] }));
+    assert_eq!(
+        none.value,
+        json!({ "blocked": [], "waiting": [], "errors": [] })
+    );
     let text = &none.text;
     assert!(text.contains("no blocked tasks for missing"), "{text}");
 }
@@ -698,4 +707,24 @@ fn command_path_selects_text_or_json_and_rejects_raw_duplicates_and_request() {
         .map(str::to_owned)
         .to_vec();
     assert!(!blocked::check_raw(&other).unwrap());
+}
+
+/// As through a turn's relay that allows the one prefix alone.
+#[tokio::test]
+async fn a_reader_with_no_right_to_the_waits_still_gets_the_blocked_tasks() {
+    let (memory, reader) = seeded_hub().await;
+    memory.reads("operator", &["doc.coordinator.blocked.>".into()]);
+    let done = blocked::show(reader.as_ref(), &Asked::default())
+        .await
+        .unwrap();
+    assert_eq!(done.value["blocked"].as_array().unwrap().len(), 4);
+    assert_eq!(done.value["waiting"], json!([]));
+    let errors = done.value["errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0]["key"], "doc.coordinator.waiting.");
+    assert!(
+        done.text.contains("warning: unreadable document"),
+        "{}",
+        done.text
+    );
 }

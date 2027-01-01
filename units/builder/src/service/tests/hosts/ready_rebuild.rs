@@ -2,6 +2,8 @@
 use super::ready_placement::{answer, either, enable, give, offer, setup};
 use super::*;
 
+mod budget;
+
 const RUNS: &str = "doc.tester.run.";
 
 struct Fenced {
