@@ -34,7 +34,7 @@ use std::{collections::HashMap, sync::LazyLock};
 /// | `flags PROGRAM OPTIONS` | Options that take none. |
 /// | `stop PROGRAM OPTIONS` | Options after which the rest is a text or a file. |
 /// | `exec PROGRAM WORDS` | Runs the command from each of these words to `;`, or to `+` after `{}`. |
-/// | `launch PROGRAM WORDS` | Runs the command after these words. |
+/// | `launch PROGRAM WORDS` | Unreadable: it runs a program that the text does not show, such as that of a package. |
 /// | `data PROGRAM WORDS` | Its arguments are never a command. |
 /// | `holds PROGRAM STARTS` | An argument with such a start can hold a command, so it makes the `data` row unreadable. A letter is a short option, also among others. |
 /// | `unclear PROGRAMS` | Unreadable, unless a `data` row has the command. |
@@ -42,7 +42,7 @@ use std::{collections::HashMap, sync::LazyLock};
 /// A `pin` is the SHA-256 of the file's exact bytes. Add the new one before the script
 /// changes, and remove the old one once no published base has it.
 pub const LIST: &str = "\
-rules 13
+rules 14
 command check cargo fmt --check
 command check cargo fmt --all -- --check
 command check cargo fmt --check && rustfmt --edition 2024 --check src/lib.rs
@@ -107,6 +107,15 @@ tests - pytest
 tests - jest
 tests - vitest
 tests - mocha
+tests - yarn jest
+tests - yarn vitest
+tests - yarn mocha
+tests - yarn run jest
+tests - yarn run vitest
+tests - yarn run mocha
+tests - pnpm jest
+tests - pnpm vitest
+tests - pnpm mocha
 target make test
 target make check
 target ninja test
@@ -208,6 +217,7 @@ launch yarn dlx
 launch bun x
 launch bunx
 launch uv run
+launch uv tool run
 launch uvx
 launch poetry run
 launch pipenv run

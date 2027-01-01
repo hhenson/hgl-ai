@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Level: the task's. doc.builder.main-opt-in.<host>.<repo>.<opt_in>, the value: from which place in EVT one named opt-in of this builder's setting counts, each key part in key-token.v1. Only that builder writes it. It creates it only if absent and never moves the place within one EVT. See Automatic main runs after a landing.",
+  "type": "object",
+  "properties": {
+    "host": {
+      "$ref": "main-build.v1.schema.json#/properties/host"
+    },
+    "repo": {
+      "$ref": "main-scope.v1.schema.json#/properties/repo"
+    },
+    "state": {
+      "enum": [
+        "on",
+        "off"
+      ],
+      "description": "Off is final: the builder saw the setting off or with another name."
+    },
+    "evt_created": {
+      "description": "When the hub made the EVT stream. Places of another EVT do not compare.",
+      "$ref": "../lander/evt.lander.landed.v1.schema.json#/properties/train_remaining/properties/created"
+    },
+    "after": {
+      "description": "The last place in EVT when the builder wrote this opt-in. Only a landing after it can start a batch.",
+      "$ref": "../lander/evt.lander.landed.v1.schema.json#/properties/train_remaining/properties/after"
+    },
+    "opt_in": {
+      "description": "The name that the operator gave this opt-in in the setting. Each time the setting is turned on it has a new one.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,62}$"
+    }
+  },
+  "required": [
+    "host",
+    "repo",
+    "opt_in",
+    "state",
+    "evt_created",
+    "after"
+  ]
+}

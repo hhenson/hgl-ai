@@ -112,8 +112,8 @@ impl Seen {
             let depth = depth.checked_sub(1).ok_or(Unreadable)?;
             return self.find(starts, arguments, depth);
         }
-        if self.launch(program, arguments, depth)? {
-            return Ok(());
+        if launches(program, arguments) {
+            return Err(Unreadable);
         }
         if runs_tests(program, arguments, false) {
             self.tests = true;
@@ -125,40 +125,6 @@ impl Seen {
             self.unknown(arguments, depth)?;
         }
         Ok(())
-    }
-
-    /// The command of `npm exec` and the like. It says whether the program runs one.
-    fn launch(
-        &mut self,
-        program: &str,
-        arguments: &[String],
-        depth: usize,
-    ) -> Result<bool, Unreadable> {
-        for row in rows("launch") {
-            let mut row = row.split(' ');
-            if !row.next().is_some_and(|name| is_program(program, name)) {
-                continue;
-            }
-            let action: Vec<_> = row.collect();
-            let after = |sight| after_action(program, arguments, &action, sight);
-            let Some(mut command) = after(Sight::Visible) else {
-                if after(Sight::Possible).is_some() {
-                    return Err(Unreadable);
-                }
-                continue;
-            };
-            if let [end, rest @ ..] = command
-                && end == "--"
-            {
-                command = rest;
-            } else if command.first().is_some_and(|word| word.starts_with('-')) {
-                // It can take the next word, or be a text, as in `npm exec -c TEXT`.
-                return Err(Unreadable);
-            }
-            self.command(command, depth.checked_sub(1).ok_or(Unreadable)?)?;
-            return Ok(true);
-        }
-        Ok(false)
     }
 
     /// The program can be a wrapper that the list does not have. A listed script in its
@@ -185,7 +151,13 @@ impl Seen {
                 let depth = depth.checked_sub(1).ok_or(Unreadable)?;
                 self.shell(sort, rest, depth)?;
             }
-            if rest.is_empty() || self.launch(word, rest, depth)? || !is_runner(word) {
+            if rest.is_empty() {
+                continue;
+            }
+            if launches(word, rest) {
+                return Err(Unreadable);
+            }
+            if !is_runner(word) {
                 continue;
             }
             if runs_tests(word, rest, false) {
@@ -193,28 +165,35 @@ impl Seen {
             } else if runs_tests(word, rest, true) {
                 return Err(Unreadable);
             } else if is_program(word, "cargo") {
-                let action = |row: &str| row.split(' ').next() == Some(&rest[0]);
+                let next = unescaped(&rest[0]);
+                let action = |row: &str| row.split(' ').next() == Some(&next);
                 self.cargo |= rows("cargo").any(action);
             }
         }
         Ok(())
     }
 
-    /// An argument with a space can be a text that the program runs, as in `watch 'cargo
-    /// test'` or `awk 'BEGIN { system("cargo test") }'`. Its language is not known, so a
-    /// Cargo or test command and a listed script count anywhere in it.
+    /// An argument with a space or a quote can be a text that the program runs, as in
+    /// `watch 'cargo test'` or `awk 'BEGIN { system("cargo test") }'`. Its language is not
+    /// known, so a Cargo or test command and a listed script count anywhere in it.
     fn quoted(&mut self, arguments: &[String]) -> Result<(), Unreadable> {
-        let texts = arguments
-            .iter()
-            .filter(|word| word.contains(char::is_whitespace));
-        // A continued line is one command.
-        let texts: Vec<_> = texts.map(|text| text.replace("\\\n", " ")).collect();
-        let parts = texts
-            .iter()
-            .flat_map(|text| text.split([';', '|', '&', '\n']));
-        for part in parts {
+        let is_text = |c: char| c.is_whitespace() || "\"'`(,;|&".contains(c);
+        for text in arguments.iter().filter(|word| word.contains(is_text)) {
+            // Each sign can part two words, as in `["cargo","test"]`.
+            self.scan(text, "._-+$")?;
+            // A shell takes quotes and escapes out of a word, as in `te\st`, and expands it.
+            let joined = text.replace("\\\n", "");
+            let joined = joined.replace(['\\', '\'', '"', '^', '`'], "");
+            self.scan(&joined, "._-+$*?[]{}")?;
+        }
+        Ok(())
+    }
+
+    /// Look at each word of a text. A word has letters, digits and the `signs`.
+    fn scan(&mut self, text: &str, signs: &str) -> Result<(), Unreadable> {
+        for part in text.split([';', '|', '&', '\n']) {
             let words: Vec<_> = part
-                .split(|c: char| !(c.is_alphanumeric() || "._-+$".contains(c)))
+                .split(|c: char| !(c.is_alphanumeric() || signs.contains(c)))
                 .filter(|word| !word.is_empty())
                 .map(str::to_owned)
                 .collect();
@@ -229,7 +208,8 @@ impl Seen {
                     continue;
                 }
                 if runs_tests(word, rest, false) {
-                    self.tests = true;
+                    // `pytest>=7,<8` is the version of a package.
+                    self.tests |= !is_lone(word) || text.contains(char::is_whitespace);
                     continue;
                 }
                 // `--no-run` can be in a comment of the text, or of another command.
@@ -759,6 +739,20 @@ fn is_data(program: &str, arguments: &[String]) -> bool {
         let named = row.next() == Some(program_name(program));
         let action: Vec<_> = row.collect();
         named && after_action(program, &arguments, &action, Sight::Certain).is_some()
+    })
+}
+
+/// Whether a `launch` row has the command, or can have it.
+fn launches(program: &str, arguments: &[String]) -> bool {
+    let mut rows = rows("launch")
+        .map(|row| row.split(' '))
+        .filter_map(|mut row| {
+            let named = row.next().is_some_and(|name| is_program(program, name));
+            named.then(|| row.collect::<Vec<_>>())
+        });
+    rows.any(|action| {
+        let arguments: Vec<_> = arguments.iter().map(|word| unescaped(word)).collect();
+        after_action(program, &arguments, &action, Sight::Possible).is_some()
     })
 }
 

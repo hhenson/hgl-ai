@@ -186,6 +186,15 @@ fn mended(repo: &str, doc: &Doc, id: &str, now: &str) -> Value {
     let mut kept = Vec::new();
     // Another repository's says nothing of this one.
     let other = raw["repo"].as_str().is_some_and(|of| of != repo);
+    // Keep related fields together and read the question before its answer.
+    if !other {
+        let mut with = out.clone();
+        with["missing"] = raw["missing"].clone();
+        with["override"] = raw["override"].clone();
+        if Run::read(with.clone()).is_ok() {
+            out = with;
+        }
+    }
     let mut take = |key: &str, value: Value| {
         let mut with = out.clone();
         with[key] = value;
@@ -195,7 +204,7 @@ fn mended(repo: &str, doc: &Doc, id: &str, now: &str) -> Value {
     };
     for (key, value) in raw.as_object().into_iter().flatten().filter(|_| !other) {
         match (key.as_str(), value.as_array()) {
-            ("repo" | "state", _) => {}
+            ("repo" | "state" | "missing" | "override" | "answer", _) => {}
             ("abandoned", Some(numbers)) => {
                 kept = numbers
                     .iter()
@@ -204,6 +213,9 @@ fn mended(repo: &str, doc: &Doc, id: &str, now: &str) -> Value {
             }
             _ => take(key, value.clone()),
         }
+    }
+    if !other && let Some(answer) = raw.get("answer") {
+        take("answer", answer.clone());
     }
     // Its own, where it was abandoned and the list lost it.
     if !other

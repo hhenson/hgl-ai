@@ -144,6 +144,17 @@ enum Halt {
         /// What the task waits for, if it does not.
         next: Option<String>,
     },
+    /// Its work is pushed, and its Ready was refused at the turn's end (#6701).
+    ReadyRefused {
+        /// The pushed head.
+        head: String,
+        /// How many failed turns had this reason at this head, if it is repeated.
+        times: Option<usize>,
+        /// The request of its worker goes out again.
+        again: bool,
+        /// What the task waits for, if it does not.
+        next: Option<String>,
+    },
     /// A person or the controller ended its turn.
     Settled {
         /// What the task waits for now, if this turn left anything open.
@@ -184,6 +195,19 @@ fn halt(m: &Message) -> Option<(Worker, Halt)> {
         _ => return None,
     };
     Some((serde_json::from_value(b["seat"].clone()).ok()?, halt))
+}
+
+/// Add to `what` whether the request of a turn that gave no Ready goes out again,
+/// and what the task waits for if not.
+fn say_next(what: &mut String, again: bool, next: Option<String>) {
+    *what += if again {
+        ". The worker gets its last request again, with this reason"
+    } else {
+        ", and it is not run again"
+    };
+    if let Some(next) = next {
+        *what += &format!(". Repair the cause first, then {next}");
+    }
 }
 
 /// What a failed turn says of its failure.
@@ -433,21 +457,31 @@ impl Halted {
                 if times > 1 {
                     what += &format!(", {times} times since its last Ready");
                 }
-                what += if again {
-                    ". The worker gets its last request again, with this reason"
-                } else {
-                    ", and it is not run again"
-                };
-                if let Some(next) = next {
-                    what += &format!(". Repair the cause first, then {next}");
-                }
                 head = Some(passed);
+                say_next(&mut what, again, next);
                 let rule = if again {
                     "turn-failed-retrying"
                 } else {
                     "turn-failed"
                 };
                 (rule, what, failure(b))
+            }
+            Halt::ReadyRefused {
+                head: pushed,
+                times,
+                again,
+                next,
+            } => {
+                let mut what = format!(
+                    "the Ready of {pushed} was refused at the end of turn {turn} of {name}: no \
+                     Ready build of that head was asked for"
+                );
+                if let Some(times) = times {
+                    what += &format!(", for the same reason ({times} times)");
+                }
+                head = Some(pushed);
+                say_next(&mut what, again, next);
+                ("turn-failed", what, failed::told_by(m))
             }
             Halt::Unprepared { times, next } => {
                 let outcome = b["outcome"].as_str().unwrap_or_default();
@@ -929,19 +963,34 @@ impl Handling<'_> {
             let last = row.failures.get(&worker.role);
             let unready = match last.and_then(|f| f.unready_at(at)) {
                 Some(times) => {
-                    let head = self.without_ready(hub, row, &m.body, &worker).await?;
+                    let head = self.without_ready(hub, row, m, &worker).await?;
                     head.map(|head| (head, times))
                 }
                 None => None,
             };
-            if again && unready.is_none() {
+            // An end that a later one has overtaken is not told any more.
+            let newest = last.is_some_and(|f| At::of(f.at, f.at_in).is(&at));
+            let refused = failed::end_refusal(m).filter(|_| worker.role == "impl" && newest);
+            if again && unready.is_none() && refused.is_none() {
                 return Ok(());
             }
             *tries = last.map_or(0, |f| f.tries);
-            let repeated = row.repeated(&worker, &m.body);
+            let repeated = row.repeated(&worker, m);
             let prep_again = failed::prep_failed(&m.body)
                 && last.is_some_and(|f| f.unprepared >= failed::UNPREPARED);
-            if let Some((head, times)) = unready {
+            if let Some(refused) = refused {
+                let next = if again || row.in_hand(Some(refused.head)) {
+                    None
+                } else {
+                    row.next_step(hub, &worker, &m.body).await?
+                };
+                halt = Halt::ReadyRefused {
+                    head: refused.head.to_owned(),
+                    times: repeated,
+                    again,
+                    next,
+                };
+            } else if let Some((head, times)) = unready {
                 let next = row.next_step(hub, &worker, &m.body).await?;
                 halt = Halt::Unready {
                     head,
@@ -1043,7 +1092,10 @@ impl Handling<'_> {
                     .await?
                     .is_none();
             // It goes on by itself, so there is no turn for the controller to give.
-            let goes_on = matches!(halt, Halt::Unready { again: true, .. });
+            let goes_on = matches!(
+                halt,
+                Halt::Unready { again: true, .. } | Halt::ReadyRefused { again: true, .. }
+            );
             match to {
                 to if replaced_checkout || goes_on => Decides::Control(to),
                 Some(to) if held.is_some() && served => Decides::Again(to),
