@@ -22,6 +22,10 @@
       "description": "The tip of main observed at the claim.",
       "$ref": "main-build.v1.schema.json#/properties/main_head"
     },
+    "main_place": {
+      "description": "Where head and main_head stand on main's first-parent line, as found at the claim. Each build record of the batch copies it with main_head. It is no place in EVT: that is place. See The place of a tested commit on main.",
+      "$ref": "main-build.v1.schema.json#/properties/main_place"
+    },
     "host": {
       "description": "The builder that made the claim. Its own setting opted the repository in.",
       "$ref": "main-build.v1.schema.json#/properties/host"

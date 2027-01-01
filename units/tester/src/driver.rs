@@ -17,6 +17,7 @@ mod capacity;
 mod failed;
 pub(crate) mod figures;
 pub(crate) mod fixed;
+pub(crate) mod memory;
 pub(crate) mod peaks;
 mod refused;
 mod resident;
