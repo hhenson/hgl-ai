@@ -17,7 +17,7 @@ pub async fn serve(
     limit: Duration,
     stops: impl Stream<Item = ()>,
 ) -> Result<()> {
-    let mut stops = Box::pin(stops);
+    let mut stops = Box::pin(stops.fuse());
     let id = new_id();
     let (mut lease, listener) = match lock_acquire(hub.clone(), OWNER, &id, TTL).await {
         Ok(lease) => (lease, None),
@@ -99,6 +99,13 @@ async fn own(
                 }
                 r = &mut start => { r?; break; }
             }
+        }
+        if !cold {
+            // Stops queued during committed transfer belong to the standby.
+            // A spent Tokio budget must not hide a pending SIGTERM here.
+            while let std::task::Poll::Ready(Some(())) =
+                futures::poll!(tokio::task::unconstrained(stops.next()))
+            {}
         }
         open_listener(hub.as_ref(), &projector, &listener.1).await?;
         let shutdown = async {

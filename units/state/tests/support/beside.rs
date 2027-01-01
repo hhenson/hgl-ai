@@ -860,7 +860,7 @@ async fn a_lost_acceptance_reply_and_listener_failures_do_not_break_transfer() {
     let client = rejection::RejectOnce::new(Arc::new(bus.connect("state")));
     let fail = client.fail_requests();
     let (stop, stops) = mpsc::unbounded();
-    let standby = tokio::spawn(serve(client.clone(), of("new"), limit, stops));
+    let mut standby = tokio::spawn(serve(client.clone(), of("new"), limit, stops));
     reading.reached().await;
     let release = bus.gate("put:doc.state.service");
     let handoff = "doc.state.handoff";
@@ -880,6 +880,7 @@ async fn a_lost_acceptance_reply_and_listener_failures_do_not_break_transfer() {
     let fail_acquire = client.fail_requests();
     fail.send(()).unwrap();
     standby_up(&bus, 3).await;
+    stop.unbounded_send(()).unwrap();
     assert_eq!(get(&c, "handoff").await, accepted);
     let claim = bus.gate("put:doc.state.event.writer");
     let acquire = bus.gate("put:doc.state.service");
@@ -889,13 +890,18 @@ async fn a_lost_acceptance_reply_and_listener_failures_do_not_break_transfer() {
     let fail_claim = client.fail_requests();
     fail_acquire.send(()).unwrap();
     standby_up(&bus, 4).await;
+    stop.unbounded_send(()).unwrap();
     acquire.open();
     claim.reached().await;
     fail_claim.send(()).unwrap();
     standby_up(&bus, 5).await;
     renewals(&c, &clock, 1).await;
+    stop.unbounded_send(()).unwrap();
     claim.open();
-    deliver(&bus, &c, 121).await;
+    tokio::select! {
+        ended = &mut standby => panic!("standby stop retired the new writer: {ended:?}"),
+        _ = deliver(&bus, &c, 121) => {}
+    }
     assert_eq!(saved::health(&bus.connect("operator")).await["level"], "ok");
     assert_eq!(get(&c, "event.writer").await["fold"], "new");
     stop.unbounded_send(()).unwrap();

@@ -486,7 +486,8 @@ With no registered standby the writer stops as usual. With one it waits up to
 misses the deadline, the writer keeps serving. Start a replacement if needed and
 send SIGTERM again. An earlier reply cannot release the writer. A standby told
 to stop withdraws until the writer accepts its reply. Once accepted it stays
-through the transfer, even if asked to stop. `state health` checks the host settings.
+through the transfer, even if asked to stop. To stop the new writer, send
+a fresh SIGTERM after takeover. `state health` checks the host settings.
 
 Once accepted, the running delivery has `[kit] stop_for` to finish. The kit
 then cuts unfinished work and waits for messages to return to the hub.
