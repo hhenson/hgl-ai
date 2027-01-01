@@ -55,7 +55,10 @@ fn main() -> ExitCode {
             unsafe { hgl_ai_kit::service::take_socket() };
             assert!(std::env::var_os("NOTIFY_SOCKET").is_none());
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            raising_the_soft_limit_preserves_the_hard_limit_and_is_idempotent();
+            {
+                raising_the_soft_limit_preserves_the_hard_limit_and_is_idempotent();
+                a_service_raises_its_soft_limit_as_it_starts();
+            }
             return ExitCode::SUCCESS;
         }
         _ => {}
@@ -123,4 +126,43 @@ fn raising_the_soft_limit_preserves_the_hard_limit_and_is_idempotent() {
 
     set(given).unwrap();
     assert_eq!(limits().unwrap(), given);
+}
+
+/// As launchd starts a service: a soft limit of 256.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn a_service_raises_its_soft_limit_as_it_starts() {
+    use hgl_ai_kit::hub::memory::MemoryHub;
+    use hgl_ai_kit::nofile::{Limits, SERVICE, limits, raise_to, set};
+
+    struct Idle;
+    impl hgl_ai_kit::Unit for Idle {}
+
+    let initial = limits().unwrap();
+    let given = Limits {
+        soft: 256,
+        ..initial
+    };
+    set(given).unwrap();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let (bus, _clock) = MemoryHub::scripted();
+            let hub = std::sync::Arc::new(bus.connect("sample"));
+            let running = hgl_ai_kit::Service::new("sample", "v1", hub)
+                .boot(chrono::DateTime::UNIX_EPOCH, None)
+                .start(Idle)
+                .await
+                .unwrap();
+            running.stop().await.unwrap();
+        });
+    let after = limits().unwrap();
+    assert_eq!(after.hard, given.hard);
+    assert!(after.soft > given.soft && after.soft <= SERVICE);
+    // macOS may allow a process fewer.
+    #[cfg(target_os = "linux")]
+    assert_eq!(after.soft, SERVICE.min(given.hard));
+    assert_eq!(raise_to(after, 256).unwrap(), None);
+    assert_eq!(limits().unwrap(), after);
 }
