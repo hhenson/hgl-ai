@@ -34,8 +34,9 @@ pub fn contract(name: &str, value: &Value) -> Option<&'static str> {
     }
 }
 
-/// What a build and its test run must agree on.
-const HANDED: [&str; 13] = [
+/// What a build and its test run must agree on, as the tester has it (`check_build` in
+/// `units/tester/src/plan/fixed.rs`).
+const HANDED: [&str; 15] = [
     "id",
     "batch",
     "repo",
@@ -46,8 +47,10 @@ const HANDED: [&str; 13] = [
     "ask",
     "host",
     "tree",
+    "main_head",
     "recipe_rev",
     "checkout_sha",
+    "packed",
     "handoff",
 ];
 const SCOPE: [&str; 7] = [
@@ -92,6 +95,8 @@ struct Job {
     seen: Option<String>,
     /// Of a build what it hands over, of a run what it took.
     handed: Value,
+    /// The rows of resources in the same. The build's record alone can have more.
+    resources: Value,
     /// Of a build what its request says that the batch should hold.
     matrix: Option<Arc<[Listed]>>,
 }
@@ -145,19 +150,35 @@ fn same(a: &Value, b: &Value, fields: &[&str]) -> bool {
     fields.iter().all(|field| a[*field] == b[*field])
 }
 
+/// An envelope can leave out its repository and its head. What it states is that of `body`.
+fn about_fits(env: &Value, body: &Value) -> bool {
+    let about = &env["about"];
+    (["repo", "head"].iter()).all(|field| about[*field].is_null() || about[*field] == body[*field])
+}
+
+/// Whether the build has each row of resources that its run took.
+fn has_resources(build: &Value, run: &Value) -> bool {
+    let known = build.as_array();
+    (run.as_array().into_iter().flatten()).all(|row| known.is_some_and(|rows| rows.contains(row)))
+}
+
 fn job(name: &str, value: &Value, accepted: bool) -> Option<Job> {
     let build = name.starts_with(BUILD);
     let request = &value["asked"]["request"];
     let (fits, scope, handed) = if build {
         let asked = &request["body"];
-        let fits = asked["id"] == value["id"] && value["id"].as_str() == name.strip_prefix(BUILD);
+        let fits = asked["id"] == value["id"]
+            && value["id"].as_str() == name.strip_prefix(BUILD)
+            && request["env"]["id"] == value["ask"]
+            && about_fits(&request["env"], value);
         (fits, asked, value)
     } else {
         let event = &value["asked"]["event"]["body"];
         let fits = event["id"] == value["build"]
             && event["host"] == value["builder"]
             && event["handoff"]["run"] == value["id"]
-            && same(event, value, &["ask", "tree"]);
+            && same(event, value, &["ask", "tree"])
+            && about_fits(&value["asked"]["event"]["env"], event);
         (fits, event, event)
     };
     // A record that lost a part of its scope still belongs to the batch that it was asked for.
@@ -198,6 +219,7 @@ fn job(name: &str, value: &Value, accepted: bool) -> Option<Job> {
         platform: platform(&text("platform"), &text("arch")),
         came,
         handed: HANDED.iter().map(|field| handed[*field].clone()).collect(),
+        resources: handed["resources"].clone(),
         matrix: matrix(&scope["matrix"]).filter(|_| build),
     })
 }
@@ -360,7 +382,12 @@ impl Mains {
         match self.jobs.get(&format!("{RUN}{run}")) {
             // The tester has not taken it yet.
             None => Came::Open,
-            Some(run) if run.handed == build.handed => run.came,
+            Some(run)
+                if run.handed == build.handed
+                    && has_resources(&build.resources, &run.resources) =>
+            {
+                run.came
+            }
             Some(_) => Came::NotRun,
         }
     }
@@ -446,7 +473,8 @@ fn tested(batches: &BTreeMap<&str, Batch<'_>>, order: &Order<'_>) -> (Value, Val
         let ran: BTreeSet<_> = (units.iter())
             .flat_map(|unit| {
                 let jobs = last[unit][head].jobs.iter();
-                jobs.filter(move |(of, ..)| of == unit)
+                // One without an applicable test ran none.
+                jobs.filter(move |(of, _, came)| of == unit && *came == Came::Pass)
                     .map(|(unit, platform, _)| (*unit, *platform))
             })
             .collect();
@@ -550,7 +578,8 @@ mod tests {
                 value["handoff"] = json!({ "run": test, "test_plan": plan });
             }
             let event = value.clone();
-            value["asked"] = json!({ "request": { "body": scope.clone() } });
+            let env = json!({ "id": value["ask"] });
+            value["asked"] = json!({ "request": { "env": env, "body": scope.clone() } });
             let builds = &mut self.batches.entry(batch.to_owned()).or_default().0;
             builds.push(value);
             self.asked(batch, &scope);
@@ -629,6 +658,9 @@ mod tests {
         assert_eq!(main.row()["newest"][0]["state"], "no-tests");
         main.ran(2, of, MAC, "pass", Some("pass"));
         assert_eq!(main.tested(), [('a', Some(0))]);
+        // The platform without a test is not among those that ran.
+        let ran = json!([{ "unit": "cli", "platform": "macos-arm64" }]);
+        assert_eq!(main.row()["tested"][0]["ran"], ran);
     }
 
     #[test]
@@ -738,6 +770,61 @@ mod tests {
             r["steps"] = json!([]);
         });
         assert_eq!(failed.row()["newest"][0]["state"], "failed");
+    }
+
+    #[test]
+    fn a_run_counts_only_with_what_the_tester_compares_with_its_build() {
+        let wrong: [(&str, Change); 4] = [
+            ("main_head", |r| {
+                r["asked"]["event"]["body"]["main_head"] = json!(sha('b'));
+            }),
+            ("packed", |r| {
+                r["asked"]["event"]["body"]["packed"] = json!(["unit"]);
+            }),
+            ("resources", |r| {
+                r["asked"]["event"]["body"]["resources"] = json!([{ "step": "unit" }]);
+            }),
+            ("another head", |r| {
+                r["asked"]["event"]["env"] = json!({ "about": { "head": sha('b') } });
+            }),
+        ];
+        for (what, change) in wrong {
+            let main = run_with(change);
+            assert!(main.tested().is_empty(), "{what}");
+            assert_eq!(main.row()["newest"][0]["state"], "not-run", "{what}");
+        }
+        // The build's record alone can have rows of resources.
+        let mut main = run_with(|_| ());
+        let mut build = main.batches["one"].0[0].clone();
+        build["resources"] = json!([{ "step": "unit" }]);
+        let name = format!("{BUILD}20270101-010001-aa0000");
+        main.mains.put(&name, &build, |_| true);
+        assert_eq!(main.tested(), [('a', Some(0))]);
+    }
+
+    #[test]
+    fn a_build_counts_only_for_the_request_that_it_answers() {
+        let wrong: [(&str, Change); 4] = [
+            ("another request", |b| {
+                b["asked"]["request"]["env"]["id"] = json!("ask-9");
+            }),
+            ("no ID", |b| b["asked"]["request"]["env"] = Value::Null),
+            ("another head", |b| {
+                b["asked"]["request"]["env"]["about"] = json!({ "head": sha('b') });
+            }),
+            ("another repository", |b| {
+                b["asked"]["request"]["env"]["about"] = json!({ "repo": "other" });
+            }),
+        ];
+        for (what, change) in wrong {
+            let mut main = run_with(|_| ());
+            let mut build = main.batches["one"].0[0].clone();
+            change(&mut build);
+            let name = format!("{BUILD}20270101-010001-aa0000");
+            main.mains.put(&name, &build, |_| true);
+            assert!(main.tested().is_empty(), "{what}");
+            assert_eq!(main.row()["newest"][0]["state"], "not-run", "{what}");
+        }
     }
 
     #[test]
@@ -940,6 +1027,7 @@ mod tests {
                 handed: std::iter::repeat_n(Value::Null, HANDED.len() - 1)
                     .chain([handed[0].clone()])
                     .collect(),
+                resources: Value::Null,
                 matrix: Some(Arc::from([Listed {
                     id: format!("20270101-{n:06}-aa0000"),
                     unit: "cli".into(),

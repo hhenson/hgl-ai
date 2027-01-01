@@ -8,7 +8,8 @@ It stands on `#health`, and in a line under "Builds and tests" on the first scre
 - The `matrix` in the request of each build names every build that the batch should hold, by unit, platform and ID (hgl-ai#8012).
   A batch counts once each of these has its record and passed, and so did the test run of each.
   A platform without an applicable test (`skipped`) holds nothing up, but a batch of such alone proves nothing.
-- A record that is not as its contract has it, a run that took another handoff than its build's, or a second commit in a batch keeps the batch from counting.
+  The page names only the platforms on which a test of the unit passed.
+- A record that is not as its contract has it, a build whose request is not the one that it answers, a run that took another handoff than its build's, or a second commit in a batch keeps the batch from counting.
 - A build of the `matrix` without a record, as after a refused request, is named as missing, and the batch is not complete.
   A build that the `matrix` does not name stands in for none.
   Where a record has no `matrix`, or two differ, nobody knows what the batch should hold, and it never counts.
