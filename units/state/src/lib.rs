@@ -245,6 +245,15 @@ impl<'a> Event<'a> {
             .or_else(|| self.field("pr").as_u64())?;
         Some((repo.into(), pr))
     }
+    // The comment of a forge event, by the number that it is on.
+    fn comment(&self) -> Option<Comment> {
+        if self.kind != "evt.forge.comment" {
+            return None;
+        }
+        let repo = self.about["repo"].as_str()?;
+        let number = self.b["number"].as_u64()?;
+        Some(((repo.into(), number), self.b["comment"].as_u64()?))
+    }
     fn head(&self) -> Option<&str> {
         self.about["head"]
             .as_str()
@@ -695,6 +704,8 @@ impl Recipient {
 }
 
 type TurnKey = (String, String);
+// The repository, the number of the issue or pull request, and the comment.
+type Comment = ((String, u64), u64);
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Picture {
@@ -771,6 +782,9 @@ struct Picture {
     // The seats whose last admission was their task's closure.
     closes: BTreeSet<String>,
     table: pipeline::Table,
+    // The comments of which the first event named no pull request and was no
+    // creation. A later one can show that the number is a pull request's.
+    guesses: BTreeSet<Comment>,
     fleet: fleet::Fleet,
     #[serde(skip)]
     threads: BTreeMap<Task, Arc<thread::Thread>>,
@@ -978,12 +992,10 @@ impl Picture {
         if e.kind != "evt.forge.comment" || !e.about["pr"].is_null() {
             return;
         }
-        if let (Some(repo), Some(number), Some(id)) = (
-            e.about["repo"].as_str(),
-            e.b["number"].as_u64(),
-            e.b["comment"].as_u64(),
-        ) && self.table.has_comment(&(repo.into(), number), id)
+        if let Some((key, id)) = e.comment()
+            && self.table.has_comment(&key, id)
         {
+            let number = key.1;
             if e.about["issue"] == number {
                 remove(&mut e.about, &["issue"]);
             }
@@ -991,20 +1003,28 @@ impl Picture {
         }
     }
     // An edit without the pull request can also come before the event that names
-    // it. Its piece and its history are then those of an issue with that number.
-    fn take_comment(&self, task: &Task, e: &mut Event) {
-        if e.kind == "evt.forge.comment"
-            && let (Some((repo, issue)), Some(id)) = (e.pr(), e.b["comment"].as_u64())
-        {
-            let from = Task { repo, issue };
-            let in_thread = |thread: &Arc<thread::Thread>| thread.comments.contains_key(&id);
-            if from != *task
-                && (self.threads.get(&from).is_some_and(in_thread)
-                    || self.work.get(&from).is_some_and(|w| w.has_comment(id)))
-            {
-                e.moved_comments.push((id, from, task.clone()));
-            }
-        }
+    // it. It was then folded as an issue's with that number, and has to be folded
+    // again. An event of this comment that `table` knows cannot have been.
+    fn finds_comment(&self, e: &Event) -> Option<Comment> {
+        let (key, id) = e.comment().filter(|_| !e.about["pr"].is_null())?;
+        (!self.table.has_comment(&key, id) && self.has_guess(&key, id)).then_some((key, id))
+    }
+    fn has_guess(&self, key: &(String, u64), id: u64) -> bool {
+        let task = Task {
+            repo: key.0.clone(),
+            issue: key.1,
+        };
+        self.guesses.contains(&(key.clone(), id))
+            || self
+                .threads
+                .get(&task)
+                .is_some_and(|thread| thread.comments.contains_key(&id))
+    }
+    // The comment of an edit or a deletion that is the first event of it, and
+    // names no pull request.
+    fn guess(&self, e: &Event) -> Option<Comment> {
+        let (key, id) = e.comment().filter(|_| e.about["pr"].is_null())?;
+        (e.b["kind"] != "comment-created" && !self.has_guess(&key, id)).then_some((key, id))
     }
     // False means earlier evidence invalidated an indexed NOTE event.
     async fn fold(&mut self, hub: &dyn Hub, e: &mut Event<'_>, reading: &Reading) -> Result<bool> {
@@ -1014,6 +1034,7 @@ impl Picture {
         }
         self.find_comment_pr(e);
         self.keep_point(e, reading.policy.points);
+        self.guesses.extend(self.guess(e));
         self.through = e.msg.place.seq;
         self.ids.insert(e.msg.env.id.clone(), self.through);
         let mut changes = BTreeMap::new();
@@ -1089,7 +1110,6 @@ impl Picture {
                 "evt.coordinator.decision" | "evt.bridge.note" | "evt.bridge.turn"
             )
         {
-            self.take_comment(&t, e);
             tasks.insert(t);
         }
         // Progress can identify a waiting task even if the result did
@@ -1212,7 +1232,6 @@ impl Picture {
         // Transfer the whole revision before merging a delayed creation
         // or publishing its parent review. Republish each old thread once.
         let mut sources = BTreeSet::new();
-        let mut emptied = BTreeSet::new();
         for (id, from, to) in &e.moved_comments {
             if let Some(source) = self.threads.get_mut(from)
                 && let Some(piece) = Arc::make_mut(source).comments.remove(id)
@@ -1221,33 +1240,10 @@ impl Picture {
                 let target = self.threads.entry(to.clone()).or_default();
                 Arc::make_mut(target).comments.insert(*id, piece);
             }
-            if let Some(source) = self.work.get_mut(from).filter(|w| w.has_comment(*id)) {
-                let source = Arc::make_mut(source);
-                let rows = source.remove_comment(*id, e);
-                if source.is_empty() {
-                    emptied.insert(from.clone());
-                } else if !e.far {
-                    source.render(from, &mut changes);
-                }
-                let target = Arc::make_mut(self.work.entry(to.clone()).or_default());
-                target.insert_rows(to, rows, e);
-            }
         }
         for t in sources {
             let thread = self.threads.get_mut(&t).unwrap();
             Arc::make_mut(thread).publish(&t, e, &mut changes);
-        }
-        // Only the moved comments made these tasks: no event was of an issue
-        // with that number.
-        for t in emptied {
-            self.work.remove(&t);
-            self.threads.remove(&t);
-            for kind in ["task", "timeline", "thread"] {
-                changes.insert(
-                    format!("doc.state.{kind}.{}", t.key()),
-                    withdrawn(kind, &t.value(), e.folded.clone()),
-                );
-            }
         }
         for t in tasks {
             let work = Arc::make_mut(self.work.entry(t.clone()).or_default());
@@ -2241,6 +2237,7 @@ impl Projector {
             && disposition(msg).is_none()
             && p.fleet.requests.late_source(&event).is_none()
             && !p.table.needs_discovery(&event)
+            && p.finds_comment(&event).is_none()
     }
 
     /// Handle an event that needs more than one fold before the service takes

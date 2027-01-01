@@ -39,7 +39,8 @@ pub struct Table {
     #[serde(with = "saved::pairs")]
     review_tasks: BTreeMap<((String, u64), u64), Task>,
     #[serde(with = "saved::pairs")]
-    comment_tasks: BTreeMap<((String, u64), u64), Task>,
+    // None: it is on the pull request, and no task is known for it.
+    comment_tasks: BTreeMap<((String, u64), u64), Option<Task>>,
     // Findings whose parent review has not yet identified its task.
     #[serde(with = "saved::pairs")]
     pending_findings: BTreeMap<((String, u64), u64), BTreeSet<u64>>,
@@ -375,6 +376,12 @@ impl Table {
     // replay, subject to the same forge head that was known at its place.
     // True: it is new to events that this table has folded already.
     pub fn discover(&mut self, e: &Event, heads: &mut Heads) -> bool {
+        // An edit before this event can leave out the pull request.
+        if let Some(comment) = e.comment()
+            && !e.about["pr"].is_null()
+        {
+            self.comment_tasks.entry(comment).or_default();
+        }
         let unowned = self.unowned(e);
         LateLink::find(e, heads).is_some_and(|link| self.keep_link(link)) && unowned
     }
@@ -467,12 +474,12 @@ impl Table {
                     }
                     self.pending_findings.entry(review).or_default().insert(id);
                 }
-                if let Some(task) = self.comment_tasks.get(&comment) {
+                if let Some(Some(task)) = self.comment_tasks.get(&comment) {
                     return Some(task.clone());
                 }
-                let task = owner()?;
+                let task = owner();
                 self.comment_tasks.insert(comment, task.clone());
-                Some(task)
+                task
             }
             _ => history,
         }
@@ -481,7 +488,10 @@ impl Table {
         self.comment_tasks.contains_key(&(key.clone(), id))
     }
     fn link_comment(&mut self, key: &(String, u64), id: u64, task: &Task, e: &mut Event) {
-        if let Some(old) = self.comment_tasks.insert((key.clone(), id), task.clone())
+        if let Some(old) = self
+            .comment_tasks
+            .insert((key.clone(), id), Some(task.clone()))
+            .flatten()
             && old != *task
         {
             e.moved_comments.push((id, old, task.clone()));

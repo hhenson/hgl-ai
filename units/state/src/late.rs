@@ -1,5 +1,6 @@
 //! A review can precede the PR's task link (hgl-ai#4445), and a copied
-//! Ready result can precede the build that proves what it replaces.
+//! Ready result can precede the build that proves what it replaces. An edit of
+//! a comment can precede the event that says it is on a pull request.
 //! Keep the picture before the first affected event so only events since
 //! then need folding again. The result is that of a full fold.
 use super::*;
@@ -8,6 +9,7 @@ use super::*;
 pub(super) enum Link {
     Pr(String, u64),
     Build(String),
+    Comment(String, u64, u64),
 }
 
 /// The picture before the first event needing `link`, at `place`. It is
@@ -27,6 +29,8 @@ fn point_for(old: &Picture, msg: &Message) -> Option<usize> {
     } else if old.table.needs_discovery(&event) {
         let (repo, number) = event.pr()?;
         Link::Pr(repo, number)
+    } else if let Some(((repo, number), id)) = old.finds_comment(&event) {
+        Link::Comment(repo, number, id)
     } else {
         return None;
     };
@@ -60,7 +64,14 @@ impl Picture {
             self.fleet.requests.defer(id);
             return;
         }
-        if self.far || e.task().is_some() {
+        if self.far {
+            return;
+        }
+        if let Some(((repo, number), id)) = self.guess(e) {
+            self.keep_link(e, Link::Comment(repo, number, id), limit);
+            return;
+        }
+        if e.task().is_some() {
             return;
         }
         let Some(pr) = e.pr() else { return };
@@ -116,6 +127,8 @@ impl Picture {
                 continue;
             } else if self.fleet.requests.late_source(&event).is_some() {
                 "identifies the source of a build copy before this picture"
+            } else if self.finds_comment(&event).is_some() {
+                "shows a comment folded before this picture to be on a pull request"
             } else if self.table.discover(&event, &mut heads) {
                 "links a pull request whose first events are too far back"
             } else {
@@ -149,7 +162,7 @@ pub(super) fn named(msg: &Message) -> String {
     format!("{} {} at {} {}", env.kind, env.id, place.stream, place.seq)
 }
 
-/// Fold a late PR owner or build source from the first event that needs it.
+/// Fold a late PR owner, build source or pull request of a comment from the first event that needs it.
 /// None: there is no copy from before that event,
 /// or it cannot tell every document.
 pub(super) async fn relink(
