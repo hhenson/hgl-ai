@@ -16,6 +16,7 @@ pub mod apple;
 pub mod clock;
 pub mod command;
 pub mod command_path;
+pub mod contract;
 pub mod contract_check;
 #[cfg(any(windows, test))]
 mod drain;
@@ -52,6 +53,7 @@ pub mod way;
 pub mod windows;
 
 pub use clock::{Clock, ScriptedClock, Time, UtcClock};
+pub use contract::{Contract, Refused};
 pub use glob::glob;
 pub use hub::HeldKeys;
 pub use hub::{
