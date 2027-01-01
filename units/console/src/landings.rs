@@ -74,7 +74,8 @@ impl Events for &dyn Hub {
     }
 }
 
-/// Every landing that the hub still has.
+/// Every landing read. One stays when the hub drops its event, until the console starts again or
+/// the stream is made again.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Landings {
     created: Option<Time>,

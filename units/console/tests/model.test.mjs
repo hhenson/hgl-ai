@@ -396,6 +396,14 @@ test("main is tested up to a commit, so many landings ago", () => {
   assert.deepEqual(both.tested.map((t) => [t.brief.split(" on ")[0], t.unordered]), [["4 units", true], ["cli", false]]);
   assert.equal(says(null).later, "landings since not known");
 
+  // A commit that has a row for one unit is still told for the unit that has none for it.
+  const further = (others) => model.mainTests([{ repo: "demo", tested: [{ head, later: 1, ran: ran.slice(2, 3) }], others }])[0];
+  const left = further([{ head, units: ["cli"] }, { head: "1".repeat(40), units: ["cli", "rules"] }, { head: "2".repeat(40), units: ["fmt"] }]);
+  assert.deepEqual(left.others.slice(0, 2), [{ head, units: "cli" }, { head: "1".repeat(40), units: "cli, rules" }]);
+  assert.equal(left.further, "2 for cli and 1 for fmt, rules");
+  assert.equal(further([{ head, units: ["a", "b", "c", "d"] }]).further, "1 for 4 units");
+  assert.equal(further([]).further, "");
+
   const newest = (state, at = head) => model.mainTests([{ repo: "demo", tested: [], newest: { head: at, state, of: ran.slice(0, 1) } }])[0].newest;
   assert.deepEqual(newest("failed"), { mark: "bad", head, says: "0123456789ab failed", of: ["cli on macos-arm64"] });
   assert.equal(newest("running").mark, "work");

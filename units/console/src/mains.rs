@@ -228,7 +228,9 @@ impl Mains {
 
     /// A row for each repository. `tested` has the newest main on which each unit passed, the
     /// newest main first. Where the records do not say which of two is newer both are there,
-    /// each with `unordered`, and `others` has those beyond a few. `newest` is the last batch, where that is not one that passed.
+    /// each with `unordered`. `others` has those beyond a few for a unit, each with the units that
+    /// it was left out for: one can have a row for another unit. `newest` is the last batch, where
+    /// that is not one that passed.
     /// `landings`: `None` while they are not read, and then no row has a count.
     pub fn rows(&self, landings: Option<&Landings>) -> Vec<Value> {
         (self.batches().into_iter())
@@ -259,7 +261,8 @@ impl Mains {
 /// Of the commits of one unit whose order is not known, how many are shown in full.
 const FEW: usize = 3;
 
-/// The rows of the tested commits, and the further commits of which the order is not known.
+/// The rows of the tested commits, and the further commits of which the order is not known, each
+/// with the units that have no row for it.
 fn tested(batches: &BTreeMap<&str, Batch<'_>>, order: &Order<'_>) -> (Value, Value) {
     // Of each unit and commit the last batch.
     let mut last: BTreeMap<&str, BTreeMap<&str, &Batch>> = BTreeMap::new();
@@ -278,7 +281,7 @@ fn tested(batches: &BTreeMap<&str, Batch<'_>>, order: &Order<'_>) -> (Value, Val
     // Of each unit every commit that no other one is known to follow.
     let later = order.tested_later(&heads);
     let mut shown: BTreeMap<(&str, &str), BTreeSet<&str>> = BTreeMap::new();
-    let mut others = BTreeSet::new();
+    let mut others: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for (unit, commits) in &last {
         let mut open: Vec<_> = (commits.iter())
             .filter(|(head, _)| !later.get(*head).is_some_and(|units| units.contains(unit)))
@@ -287,12 +290,13 @@ fn tested(batches: &BTreeMap<&str, Batch<'_>>, order: &Order<'_>) -> (Value, Val
         // First those with a known place, then the last tested.
         open.sort_unstable_by(|a, b| b.cmp(a));
         let more = open.split_off(open.len().min(FEW));
-        others.extend(more.into_iter().map(|(_, _, head)| head));
+        for (_, _, head) in more {
+            others.entry(head).or_default().insert(unit);
+        }
         for (_, made, head) in open {
             shown.entry((made, head)).or_default().insert(unit);
         }
     }
-    others.retain(|head| !shown.keys().any(|(_, of)| of == head));
 
     // The newest main first, and where that is not known the last one tested.
     let mut left: Vec<_> = shown.into_iter().collect();
@@ -325,7 +329,10 @@ fn tested(batches: &BTreeMap<&str, Batch<'_>>, order: &Order<'_>) -> (Value, Val
             "unordered": all.iter().any(open),
         }));
     }
-    (rows.into(), json!(others))
+    let others = (others.into_iter())
+        .map(|(head, units)| json!({ "head": head, "units": units }))
+        .collect();
+    (rows.into(), others)
 }
 
 #[cfg(test)]
@@ -547,8 +554,42 @@ mod tests {
         // The one with a place on main stays, however many were tested since.
         let heads: Vec<_> = main.tested().into_iter().map(|(head, _)| head).collect();
         assert_eq!(heads, ['6', '5', 'b']);
-        let others: Vec<_> = ('1'..='4').map(sha).collect();
+        let others: Vec<_> = ('1'..='4')
+            .map(|head| json!({ "head": sha(head), "units": ["cli"] }))
+            .collect();
         assert_eq!(main.row()["others"], json!(others));
+    }
+
+    #[test]
+    fn a_commit_left_out_for_one_unit_is_told_though_another_unit_shows_it() {
+        let mut main = Main::landed("z");
+        for (n, head) in (1..).zip("4321".chars()) {
+            main.tip = head;
+            let batch = format!("batch-{n}");
+            main.ran(n + 1, (&batch, head, "cli"), LINUX, "pass", Some("pass"));
+            if head == '4' {
+                main.ran(1, (&batch, head, "kit"), LINUX, "pass", Some("pass"));
+            }
+        }
+        let row = main.row();
+        let shown = |unit: &str| -> Vec<_> {
+            let of = |t: &&Value| {
+                t["ran"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r["unit"] == unit)
+            };
+            let rows = row["tested"].as_array().unwrap().iter().filter(of);
+            rows.map(|t| t["head"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        assert_eq!(shown("cli"), ['1', '2', '3'].map(sha));
+        assert_eq!(shown("kit"), [sha('4')]);
+        assert_eq!(
+            row["others"],
+            json!([{ "head": sha('4'), "units": ["cli"] }])
+        );
     }
 
     #[test]
