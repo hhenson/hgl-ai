@@ -390,7 +390,15 @@ pub async fn show(hub: &dyn Hub, filter: &Asked) -> Result<Done> {
     let mut errors = Vec::new();
     let mut rows = listed(hub, PREFIX, filter, &mut errors, decode).await?;
     let read = |_, doc: Doc| Waiting::read(&doc.name, &doc.value);
-    let mut waiting = listed(hub, waits_for::PREFIX, filter, &mut errors, read).await?;
+    // A reader can have the right to the first alone, as through a turn's relay.
+    let waiting = listed(hub, waits_for::PREFIX, filter, &mut errors, read).await;
+    let mut waiting = waiting.unwrap_or_else(|e| {
+        errors.push(DocError {
+            key: waits_for::PREFIX.into(),
+            error: redact::line(&e.to_string()),
+        });
+        Vec::new()
+    });
 
     rows.sort_by(|a, b| a.task.cmp(&b.task));
     waiting.sort_by(|a, b| a.task.cmp(&b.task));

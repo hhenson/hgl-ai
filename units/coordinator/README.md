@@ -240,6 +240,7 @@ with a usage error before reading files, standard input, or the hub.
 
 After these it lists each task that waits for something that its worker named, from `doc.coordinator.waiting.*` (#7240): since when, for what and who said it.
 `--json` has them in `waiting`.
+Where they cannot be listed, as through a relay without that right, a warning says so and the blocked tasks are still shown.
 `why` prints the same line for its task.
 See [What a task waits for](docs/waits.md).
 

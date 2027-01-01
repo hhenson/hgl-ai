@@ -2,6 +2,7 @@
 //! (#7240).
 use super::*;
 use crate::question::{answer, ask};
+use crate::review::routing::closing;
 use crate::step::CutNote;
 
 const DOC: &str = "doc.coordinator.waiting.demo.12";
@@ -26,40 +27,34 @@ fn waits(p: &Player, id: &str, list: Value) -> Message {
     waits_of(p, 12, id, list)
 }
 
-fn landed(p: &Player, id: &str, issue: Option<u64>, pr: Option<u64>) -> Message {
-    let mut m = event("lander/evt.lander.landed.v1.examples/ok/by-rules", 0);
+fn named(p: &Player, id: &str, mut m: Message) -> Message {
     m.env.id = id.into();
-    let about = m.env.about.as_mut().unwrap();
-    about.repo = Some("demo".into());
-    (about.issue, about.pr) = (issue, pr);
-    about.head = Some(HEAD.into());
     inject(p, &mut m);
     m
 }
 
-fn issue(p: &Player, id: &str, issue: u64, kind: &str) -> Message {
-    let mut m = event("forge/evt.forge.issue.v1.examples/ok/closed", 0);
-    m.env.id = id.into();
-    m.env.about.as_mut().unwrap().repo = Some("demo".into());
-    m.body = json!({"kind":kind,"number":issue});
-    if kind == "issue-closed" {
-        m.body["closed_at"] = json!("2026-12-20T09:00:00Z");
-    }
-    inject(p, &mut m);
-    m
+fn landed(p: &Player, id: &str, issue: Option<u64>, pr: Option<u64>) -> Message {
+    named(p, id, closing::landed(0, issue, pr))
+}
+
+fn issue(p: &Player, id: &str, number: u64, kind: &str) -> Message {
+    named(p, id, closing::issue_of(0, number, kind))
 }
 
 fn pull(p: &Player, id: &str, kind: &str) -> Message {
-    let mut m = pr(0, "merged", HEAD, None);
-    m.env.id = id.into();
-    m.env.about.as_mut().unwrap().pr = Some(70);
-    match kind {
-        "pull-request-merged" => (),
-        "pull-request-opened" => m.body = json!({"kind":kind}),
-        _ => m.body = json!({"kind":kind,"closed_at":"2026-12-20T09:00:00Z"}),
+    named(p, id, closing::pull(0, 70, kind))
+}
+
+/// The bridge has an implementor of this other task too.
+async fn bound_too(p: &Player, ctx: &Ctx, issue: u64) {
+    let mut doc = ctx.hub.doc_get(IMPL).await.unwrap().unwrap().value;
+    doc["issue"] = json!(issue);
+    if doc["seat"].is_object() {
+        doc["seat"]["issue"] = json!(issue);
     }
-    inject(p, &mut m);
-    m
+    let key = format!("doc.bridge.seat.worker.impl.demo.{issue}");
+    let bridge = p.connect("bridge.host-a");
+    bridge.doc_create(&key, doc).await.unwrap();
 }
 
 async fn waiting(ctx: &Ctx) -> Option<Value> {
@@ -277,8 +272,9 @@ async fn a_pull_request_is_over_when_it_merges() {
         play(&ctx, &pull(&p, "ended-70", kind)).await;
         assert_eq!(starts(&p).len(), started, "{kind}");
         assert_eq!(told(&p).len(), 1 - started, "{kind}");
+        // The record of the lander corrects a close.
         play(&ctx, &landed(&p, "landed-70", None, Some(70))).await;
-        assert_eq!(starts(&p).len(), started, "{kind}");
+        assert_eq!(starts(&p).len(), 1, "{kind}");
     }
 }
 
@@ -335,14 +331,7 @@ async fn the_answer_to_its_own_question_gives_no_second_start() {
 #[tokio::test]
 async fn two_tasks_that_wait_for_each_other_are_told_once() {
     let (p, _, ctx) = coding().await;
-    let mut doc = ctx.hub.doc_get(IMPL).await.unwrap().unwrap().value;
-    doc["issue"] = json!(41);
-    if doc["seat"].is_object() {
-        doc["seat"]["issue"] = json!(41);
-    }
-    let bridge = p.connect("bridge.host-a");
-    let key = "doc.bridge.seat.worker.impl.demo.41";
-    bridge.doc_create(key, doc).await.unwrap();
+    bound_too(&p, &ctx, 41).await;
 
     let first = waits(&p, "waits-12", json!([on(41)]));
     let second = waits_of(&p, 41, "waits-41", json!([on(12)]));
@@ -445,4 +434,201 @@ async fn the_first_escalation_is_answered_after_the_words_were_said_again() {
     let reply = service().request(&ctx, &request).await;
     assert_eq!(reply.state, hgl_ai_kit::State::Accepted, "{reply:?}");
     assert_eq!(all(&p, "note.assign").len(), 1);
+}
+
+/// The bound reviewer of a request says that it waits for these.
+fn reviewer_waits(p: &Player, id: &str, ask: &Message, list: Value) -> Message {
+    let seat = Some(json!(ask.env.recipient().unwrap()));
+    blocked_with(p, id, seat, |m| {
+        m.env.role = Some("reviewer".into());
+        m.body["waits_for"] = list;
+    })
+}
+
+#[tokio::test]
+async fn a_reviewer_that_waits_gets_its_request_again_when_that_is_over() {
+    let (mut p, unit, ctx, first) = under_review().await;
+    crate::step::over(&p, &first).await;
+    play(
+        &ctx,
+        &reviewer_waits(&p, "waits-1", &first, json!([on(41)])),
+    )
+    .await;
+    play(&ctx, &reviewer_idle(&p, "idle-1", &first)).await;
+    let doc = waiting(&ctx).await.unwrap();
+    assert_eq!(doc["said"]["seat_parts"], json!(first.env.recipient()));
+    assert!(told(&p).is_empty());
+    let landing = landed(&p, "landed-41", Some(41), None);
+    for _ in 0..2 {
+        play(&ctx, &landing).await;
+        assert_eq!(asks(&p).len(), 2);
+    }
+    let second = asks(&p).pop().unwrap();
+    assert_eq!(second.env.recipient(), first.env.recipient());
+    assert_eq!(second.body["review"], first.body["review"]);
+    let want = format!("What it waited for is over: demo#41 has landed as {COMMIT}");
+    assert!(text(&second).contains(&want), "{}", text(&second));
+    let step = decisions(&p, "review").pop().unwrap();
+    assert_eq!(step.body["rule"], "wait-over");
+    assert!(waiting(&ctx).await.is_none() && told(&p).is_empty());
+    assert!(all(&p, "note.assign").is_empty());
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_new_head_ends_the_wait_of_the_reviewer_of_the_old_one() {
+    let (p, unit, ctx, first) = under_review().await;
+    let answering = p.answer_requests(&unit).await;
+    crate::step::over(&p, &first).await;
+    play(
+        &ctx,
+        &reviewer_waits(&p, "waits-1", &first, json!([on(41)])),
+    )
+    .await;
+    assert!(waiting(&ctx).await.is_some());
+    let mut next = ready(0, NEXT, Some(40));
+    next.env.id = "ready-2".into();
+    inject(&p, &mut next);
+    play(&ctx, &next).await;
+    assert!(waiting(&ctx).await.is_none());
+    assert!(answering.findings().is_empty());
+}
+
+/// Nothing proves whose the pull request is, before or after its landing.
+#[tokio::test]
+async fn the_landing_of_a_pull_request_of_no_known_task_is_found() {
+    for (opened, early) in [(false, false), (false, true), (true, false), (true, true)] {
+        let (p, _, ctx) = coding().await;
+        if opened {
+            play(&ctx, &pull(&p, "opened-70", "pull-request-opened")).await;
+        }
+        let said = waits(&p, "waits-1", json!([on(70)]));
+        let landing = landed(&p, "landed-70", None, Some(70));
+        let order = if early {
+            [&landing, &said]
+        } else {
+            [&said, &landing]
+        };
+        for m in order {
+            play(&ctx, m).await;
+        }
+        let notes = starts(&p);
+        assert_eq!(notes.len(), 1, "{opened} {early}");
+        assert!(text(&notes[0]).contains(&format!("demo#70 has landed as {COMMIT}")));
+    }
+}
+
+async fn steps(ctx: &Ctx, id: &str) {
+    let mut ask = crate::step::request(id, 12, crate::step::assign());
+    ask.body["item"]["repo"] = json!("demo");
+    let ov = serde_json::from_value(ask.body.clone()).unwrap();
+    crate::step::set_aside(service().way(ctx, &ask, &ov).await);
+}
+
+/// No other event of the task comes by, as under a hold.
+#[tokio::test]
+async fn work_that_a_person_gives_ends_the_wait_at_once() {
+    for by in ["operator", "controller"] {
+        let (p, _, ctx) = coding().await;
+        play(&ctx, &waits(&p, "waits-1", json!([on(41)]))).await;
+        if by == "operator" {
+            steps(&ctx, "ov-1").await;
+        } else {
+            play(&ctx, &issue(&p, "closed-41", 41, "issue-closed")).await;
+            let request = one_more::again("ask-1", &told(&p)[0].env.id);
+            let reply = service().request(&ctx, &request).await;
+            assert_eq!(reply.state, hgl_ai_kit::State::Accepted, "{reply:?}");
+        }
+        assert_eq!(all(&p, "note.assign").len(), 1, "{by}");
+        assert!(waiting(&ctx).await.is_none(), "{by}");
+        // So it is no link of a ring.
+        bound_too(&p, &ctx, 41).await;
+        let before = told(&p).len();
+        play(&ctx, &waits_of(&p, 41, "waits-41", json!([on(12)]))).await;
+        assert_eq!(told(&p).len(), before, "{by}");
+    }
+}
+
+#[tokio::test]
+async fn an_issue_that_closes_again_after_it_was_opened_is_told_again() {
+    let (p, _, ctx) = coding().await;
+    play(&ctx, &waits(&p, "waits-1", json!([on(41)]))).await;
+    for (n, kind) in [
+        (1, "issue-closed"),
+        (1, "issue-opened"),
+        (2, "issue-closed"),
+        (2, "issue-opened"),
+    ] {
+        play(&ctx, &issue(&p, &format!("{kind}-{n}"), 41, kind)).await;
+        assert_eq!(told(&p).len(), n, "{kind}");
+    }
+}
+
+/// Only later does the forge prove whose the pull request is.
+#[tokio::test]
+async fn a_ring_that_a_later_proof_closes_is_told_once() {
+    let (p, _, ctx) = coding().await;
+    bound_too(&p, &ctx, 41).await;
+    play(&ctx, &waits(&p, "waits-12", json!([on(70)]))).await;
+    play(&ctx, &waits_of(&p, 41, "waits-41", json!([on(12)]))).await;
+    assert!(told(&p).is_empty());
+    let mut proof = pr(0, "opened-with-files", HEAD, Some(41));
+    proof.env.about.as_mut().unwrap().pr = Some(70);
+    let proof = named(&p, "proof-70", proof);
+    for m in [&proof, &proof, &follow_up_tick(&p, "ring")] {
+        play(&ctx, m).await;
+        let said = told(&p);
+        assert_eq!(said.len(), 1, "{}", m.env.id);
+        assert!(reason(&said[0]).contains("demo#41 -> demo#12 -> demo#41"));
+    }
+}
+
+/// The reminder that was saved holds, whatever the setting is by now.
+#[tokio::test]
+async fn words_are_news_again_by_the_reminder_that_was_saved() {
+    for (first, then, after, notes) in [(86_400, 3_600, 2, 1), (3_600, 86_400, 2, 2)] {
+        let file = HostFile::new(&format!("reminder-{first}"));
+        let (p, _, ctx) = coding().await;
+        let d = file.start(service());
+        let say = async |id: &str| {
+            for m in [
+                turn(&p, "started", &format!("turn-{id}"), |_| ()),
+                blocked(&p, &format!("blocked-{id}"), worker()),
+            ] {
+                assert_eq!(d.handle(&ctx, &m).await, Handled::Done);
+            }
+        };
+        file.set(&format!("worker_stop_reminder_seconds = {first}"));
+        say("1").await;
+        file.set(&format!("worker_stop_reminder_seconds = {then}"));
+        p.clock.advance(chrono::Duration::hours(after));
+        say("2").await;
+        assert_eq!(all(&p, "note.escalate").len(), notes, "{first}");
+    }
+}
+
+/// After one more turn at a head, a block is judged only at the end of its turn.
+#[tokio::test]
+async fn the_same_words_at_a_later_head_are_told_once_too() {
+    let (p, _, ctx) = coding().await;
+    play(&ctx, &idle(&p, "stop-1", |_| ())).await;
+    let request = one_more::again("ask-1", &told(&p)[0].env.id);
+    service().request(&ctx, &request).await;
+    let note = all(&p, "note.assign").pop().unwrap();
+    crate::step::over(&p, &note).await;
+    for (n, head) in [(1, HEAD), (2, NEXT)] {
+        let id = format!("turn-{n}");
+        let started = turn(&p, "started", &id, |m| m.body["start_head"] = json!(head));
+        play(&ctx, &started).await;
+        runs(&p, Some(started.body["id"].as_str().unwrap())).await;
+        play(&ctx, &blocked(&p, &format!("blocked-{n}"), worker())).await;
+        runs(&p, None).await;
+        let ended = turn(&p, "ended", &format!("{id}-end"), |m| {
+            m.body["id"] = started.body["id"].clone();
+            m.body["end_head"] = json!(NEXT);
+        });
+        play(&ctx, &ended).await;
+        // The idle stop, and the first block at the new head.
+        assert_eq!(all(&p, "note.escalate").len(), 2, "{n}");
+    }
 }

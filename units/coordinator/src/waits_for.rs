@@ -92,17 +92,28 @@ pub(crate) struct Wait {
     said: Value,
     /// The blocked event.
     pub event: String,
-    /// The last note to the implementor by then. Another one ends the wait.
+    /// The role of the worker that waits.
+    pub role: String,
+    /// The last note that gave it work by then. Another one ends the wait.
     pub prior_note: Option<String>,
     /// The issues of which the controller knows that they closed with no landing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub told: Vec<Task>,
+    /// The ring that the controller was told of by this task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ring: Option<String>,
 }
 
 impl Wait {
     /// The wait that this event gives, after the one that the task had.
-    pub fn of(m: &Message, list: Vec<Value>, before: Option<&Self>, note: Option<String>) -> Self {
-        let same = before.filter(|old| old.waits_for == list);
+    pub fn of(
+        m: &Message,
+        role: &str,
+        list: Vec<Value>,
+        before: Option<&Self>,
+        note: Option<String>,
+    ) -> Self {
+        let same = before.filter(|old| old.role == role && old.waits_for == list);
         let mut said = json!({"event":m.env.id,"sender":m.env.sender});
         if let Some(parts) = &m.env.seat_parts {
             said["seat_parts"] = json!(parts.seat);
@@ -116,6 +127,8 @@ impl Wait {
                 |old| old.since.clone(),
             ),
             told: same.map(|old| old.told.clone()).unwrap_or_default(),
+            ring: same.and_then(|old| old.ring.clone()),
+            role: role.to_owned(),
             waits_for: list,
             said,
             event: m.env.id.clone(),
@@ -139,10 +152,20 @@ pub(crate) struct Said {
     key: String,
     /// The escalation's ID.
     pub id: String,
-    pub at: Time,
+    /// When its reminder is due, and how long that was from the telling. None until it
+    /// is out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<(Time, usize)>,
 }
 
-/// What the row keeps of the waits of its implementor.
+/// The list whose end started a worker.
+#[derive(Serialize, Deserialize)]
+struct Woken {
+    role: String,
+    list: Vec<Value>,
+}
+
+/// What the row keeps of the waits of its workers.
 #[derive(Default, Serialize, Deserialize)]
 pub(crate) struct Waits {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -150,9 +173,9 @@ pub(crate) struct Waits {
     /// The place of the last event that was taken as a wait.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<At>,
-    /// The list whose end started the worker last.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub woke: Vec<Value>,
+    /// The last start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    woke: Option<Woken>,
     /// The event of the wait that the document states.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     document: Option<String>,
@@ -165,21 +188,42 @@ impl Waits {
     pub fn is_empty(&self) -> bool {
         self.now.is_none()
             && self.at.is_none()
-            && self.woke.is_empty()
+            && self.woke.is_none()
             && self.document.is_none()
             && self.said.is_none()
     }
 
-    /// The escalation that told this already, if that was less than `seconds` ago.
-    pub fn told(&self, key: &str, now: Time, seconds: usize) -> Option<&Said> {
-        let until = |s: &Said| s.at + chrono::Duration::seconds(seconds as i64);
-        self.said
-            .as_ref()
-            .filter(|s| s.key == key && now < until(s))
+    /// The escalation that told this already, if its reminder is not due yet.
+    pub fn told(&self, key: &str, now: Time) -> Option<&Said> {
+        let said = self.said.as_ref().filter(|s| s.key == key)?;
+        said.until.is_none_or(|(at, _)| now < at).then_some(said)
     }
 
-    pub fn tell(&mut self, key: String, id: String, at: Time) {
-        self.said = Some(Said { key, id, at });
+    pub fn tell(&mut self, key: String, id: String) {
+        let until = None;
+        self.said = Some(Said { key, id, until });
+    }
+
+    /// The escalation with this ID is out, and its reminder is due then.
+    pub fn reminds(&mut self, id: &str, at: Time, seconds: usize) {
+        if let Some(said) = self.said.as_mut().filter(|s| s.id == id) {
+            said.until = Some((at, seconds));
+        }
+    }
+
+    /// Whether this worker was started last since this list was over.
+    pub fn woken(&self, role: &str, list: &[Value]) -> bool {
+        let woke = self.woke.as_ref();
+        woke.is_some_and(|w| w.role == role && w.list == list)
+    }
+
+    pub fn wake(&mut self, role: String, list: Vec<Value>) {
+        self.woke = Some(Woken { role, list });
+    }
+
+    /// A worker of this role is assigned again.
+    pub fn end_of(&mut self, role: &str) {
+        self.now.take_if(|w| w.role == role);
     }
 
     /// Write or delete the document, if it does not state the row's wait. True if

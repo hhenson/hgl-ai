@@ -86,7 +86,8 @@ A failed turn whose request goes out again after a release pass uses
 `turn-failed-retrying`.
 
 A worker that says it is blocked in the same words, at the same head, gives no second escalation before the reminder of the first is due (#7240).
-That reminder still comes, also if the worker had a turn in between.
+That reminder still comes, at the time that was saved for it, also if the worker had a turn in between.
+A block that is judged at the end of its turn is compared by the head of that end.
 `hgl-ai coordinator again` then answers the first escalation.
 Other words, another head or a passed reminder make it news again, and so does a block that is the owner's to decide.
 

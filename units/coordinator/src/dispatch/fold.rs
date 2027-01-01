@@ -90,6 +90,7 @@ impl Handling<'_> {
             });
         }
         revision = journal.save(hub, Some(revision)).await?;
+        self.state_wait(hub, journal, &mut revision).await?;
         Ok((outcome, revision))
     }
 
@@ -614,7 +615,7 @@ impl Handling<'_> {
             return Ok(result);
         }
         boxed(|| self.route(hub, &task, m.place.seq)).await?;
-        if ended {
+        if ended || opened {
             boxed(|| self.wake_waiting(hub, Some(&task), m.place.seq)).await?;
         }
         // An end without a landing frees the same accounts as one with it. The

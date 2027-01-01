@@ -524,6 +524,10 @@ impl Handling<'_> {
         journal.row.parked = step.choice.as_ref().err().and_then(Refusal::word);
         journal.row.repo_full =
             step.choice.as_ref().err().and_then(|r| r.cause) == Some(crate::Cause::RepoFull);
+        if step.choice.is_ok() {
+            // Also where a note that waits goes with it.
+            journal.row.waits.end_of(&step.worker.role);
+        }
         if let Some(kept) = step.keeps() {
             // Older rows went by the decision that bound the worker, which is
             // another now.

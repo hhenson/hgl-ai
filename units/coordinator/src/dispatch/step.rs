@@ -99,6 +99,13 @@ impl Stepped {
         !self.done
     }
 
+    /// The role of the worker that it gives a turn.
+    pub(super) fn role(&self) -> String {
+        let order = self.review.as_ref();
+        let role = order.and_then(|o| o.reviewer_role());
+        role.unwrap_or("impl").to_owned()
+    }
+
     /// Whether it is open and starts a worker whose wait is over.
     pub(super) fn wakes(&self) -> bool {
         self.open() && self.asked.wait
@@ -1071,7 +1078,9 @@ impl Handling<'_> {
                 ..self.unassigned(at, why, false)
             });
         }
+        j.row.drop_stale_wait();
         rev = j.save(hub, Some(rev)).await?;
+        self.state_wait(hub, j, &mut rev).await?;
         // An earlier publication could be consumed with the bind still open.
         // Keep the timer until the saved refusal's wake is out.
         j.row.renew_wait(hub).await?;

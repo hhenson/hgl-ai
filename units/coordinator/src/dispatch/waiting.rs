@@ -1,7 +1,7 @@
-//! A task that waits sleeps (#7240). Its implementor named what it waits for, so
-//! nobody is told and no turn starts until every entry is over. Then it gets one
-//! more turn, by the same step as an operator's (step.rs), under IDs made from the
-//! blocked event. So a cut start is finished and never made twice.
+//! A task that waits sleeps (#7240). Its implementor or a reviewer named what it
+//! waits for, so nobody is told and no turn starts until every entry is over. Then
+//! that worker gets one more turn, by the same step as an operator's (step.rs), under
+//! IDs made from the blocked event. So a cut start is finished and never made twice.
 //!
 //! The rows of the tasks say what has landed. The coordinator folds a landing before
 //! it looks here, and a wait that is written later finds the row.
@@ -13,16 +13,6 @@ use crate::{
     redact::single_line,
     waits_for::{self, Entry, Thread, Wait},
 };
-
-/// What a blocked event of an implementor comes to.
-pub(super) enum Word {
-    /// It is kept as a wait, and nobody is told.
-    Asleep,
-    /// It is kept, but the tasks of this ring wait for each other.
-    Ring(String),
-    /// It names nothing to wait for.
-    Plain,
-}
 
 /// Where one entry of a wait stands.
 enum Stands {
@@ -45,33 +35,42 @@ async fn saved(hub: &dyn Hub, task: &Task) -> Result<Option<Box<Row>>> {
 
 async fn issue_stands(hub: &dyn Hub, task: &Task) -> Result<Stands> {
     let Task { repo, issue } = task;
+    let landed = |commit: &str| Stands::Over(format!("{repo}#{issue} has landed as {commit}"));
     if let Some(pull) = Observation::seen(hub, (repo, *issue)).await? {
+        if let Some(commit) = &pull.landed {
+            return Ok(landed(commit));
+        }
         let (mut merged, mut gone) = (pull.merged, pull.gone);
         if let Some(owner) = &pull.task
             && let Some(row) = saved(hub, owner).await?
         {
             if let Some(commit) = row.closing.landed_pull(*issue) {
-                return Ok(Stands::Over(format!(
-                    "{repo}#{issue} has landed as {commit}"
-                )));
+                return Ok(landed(commit));
             }
             merged |= row.closing.merged_pull(*issue);
             if let Some(now) = row.review.pull_now(*issue) {
                 (merged, gone) = (merged || now.0, now.1);
             }
         }
-        return Ok(match (merged, gone) {
-            (true, _) => Stands::Over(format!("{repo}#{issue} has merged")),
-            (_, true) => Stands::Closed,
-            _ => Stands::Open,
+        match (merged, gone) {
+            (true, _) => return Ok(Stands::Over(format!("{repo}#{issue} has merged"))),
+            (_, true) => return Ok(Stands::Closed),
+            _ => (),
+        }
+    }
+    // A landing that names the task too ends that, and says nothing here of a pull
+    // request that the forge has not proved to be its.
+    let pull = hub.doc_get(&format!("doc.state.pr.{}", task.key())).await?;
+    if let Some(pull) = pull {
+        return Ok(match pull.value["landed"]["merge"].as_str() {
+            Some(commit) => landed(commit),
+            None => Stands::Open,
         });
     }
     if let Some(row) = saved(hub, task).await? {
         return Ok(match row.ending() {
             None => Stands::Open,
-            Some(closing::Ending::Landed(commit)) => {
-                Stands::Over(format!("{repo}#{issue} has landed as {commit}"))
-            }
+            Some(closing::Ending::Landed(commit)) => landed(commit),
             Some(closing::Ending::Merged(pulls)) => Stands::Over(format!(
                 "{repo}#{issue} is closed, and its change {pulls} has merged"
             )),
@@ -94,10 +93,10 @@ async fn issue_stands(hub: &dyn Hub, task: &Task) -> Result<Stands> {
     let commit = event
         .filter(|m| m.env.kind == "evt.lander.landed" && named(m).contains(task))
         .and_then(|m| Some(m.body["merge"]["merge_commit"].as_str()?.to_owned()));
-    Ok(Stands::Over(match commit {
-        Some(commit) => format!("{repo}#{issue} has landed as {commit}"),
-        None => format!("{repo}#{issue} has landed"),
-    }))
+    Ok(match commit {
+        Some(commit) => landed(&commit),
+        None => Stands::Over(format!("{repo}#{issue} has landed")),
+    })
 }
 
 async fn stands(hub: &dyn Hub, entry: &Entry) -> Result<Stands> {
@@ -115,95 +114,192 @@ async fn stands(hub: &dyn Hub, entry: &Entry) -> Result<Stands> {
     })
 }
 
-/// The tasks that wait for each other through this one, from it and back to it.
-async fn ring(hub: &dyn Hub, task: &Task, entries: Vec<Entry>) -> Result<Option<String>> {
-    let shown = |t: &Task| format!("{}#{}", t.repo, t.issue);
+/// Tasks that wait for each other.
+struct Ring {
+    shown: String,
+    /// Each of its tasks with the time of its wait. A wait that ended and came again
+    /// makes another ring.
+    key: String,
+}
+
+fn shown(task: &Task) -> String {
+    format!("{}#{}", task.repo, task.issue)
+}
+
+/// A ring through this task that nobody was told of. The rows say who waits, since
+/// a document can be behind. What is over or closed is no link.
+async fn ring(hub: &dyn Hub, row: &Row) -> Result<Option<Ring>> {
+    let Some(first) = row.waits.now.clone() else {
+        return Ok(None);
+    };
+    let task = &row.task;
     let mut seen = BTreeSet::new();
-    let mut open = vec![(entries, vec![shown(task)])];
-    while let Some((entries, path)) = open.pop() {
-        for entry in entries {
-            let Entry::Issue(named) = entry else {
+    let mut open = vec![vec![(task.clone(), first)]];
+    while let Some(path) = open.pop() {
+        let Some((_, last)) = path.last() else {
+            continue;
+        };
+        for entry in last.entries() {
+            let Entry::Issue(named) = &entry else {
                 continue;
             };
+            if !matches!(stands(hub, &entry).await?, Stands::Open) {
+                continue;
+            }
             // A pull request stands for its task.
             let owner = Observation::task_of(hub, (&named.repo, named.issue)).await?;
             let next = match owner {
                 Owner::Task(owner) => owner,
-                _ => named,
+                _ => named.clone(),
             };
-            let mut path = path.clone();
-            path.push(shown(&next));
             if next == *task {
-                return Ok(Some(path.join(" -> ")));
+                let mut links: Vec<_> = path
+                    .iter()
+                    .map(|(t, w)| format!("{} {}", shown(t), w.since))
+                    .collect();
+                links.sort();
+                let key = links.join(", ");
+                if path.iter().any(|(_, w)| w.ring.as_ref() == Some(&key)) {
+                    continue;
+                }
+                let tasks = path.iter().map(|(t, _)| t).chain([task]);
+                let shown: Vec<_> = tasks.map(shown).collect();
+                return Ok(Some(Ring {
+                    shown: shown.join(" -> "),
+                    key,
+                }));
             }
             if seen.insert(next.clone())
-                && let Some(Ok(waiting)) = waits_for::of(hub, &next).await?
+                && let Some(row) = saved(hub, &next).await?
+                && let Some(wait) = row.waits.now
             {
-                open.push((waiting.entries(), path));
+                let mut path = path.clone();
+                path.push((next, wait));
+                open.push(path);
             }
         }
     }
     Ok(None)
 }
 
-/// The pull request of an event that can end one.
+/// The pull request that this event is of. Any of them can end it, open it again or
+/// prove whose it is.
 fn pull_named(m: &Message) -> Option<Task> {
-    let ends = match m.env.kind.as_str() {
-        "evt.lander.landed" => true,
-        "evt.forge.pr" => matches!(
-            m.body["kind"].as_str(),
-            Some("pull-request-closed" | "pull-request-merged")
-        ),
-        _ => false,
-    };
-    let about = m.env.about.as_ref().filter(|_| ends)?;
+    let of = matches!(m.env.kind.as_str(), "evt.lander.landed" | "evt.forge.pr");
+    let about = m.env.about.as_ref().filter(|_| of)?;
     Some(Task {
         repo: about.repo.clone()?,
         issue: about.pr?,
     })
 }
 
+impl Row {
+    /// The last note that gave this worker its work. Another one ends its wait. None
+    /// for a reviewer whose request stands no longer.
+    fn work_note(&self, role: &str) -> Option<String> {
+        if crate::worker::review(role) {
+            let worker = self.task.worker(role);
+            return self
+                .requests_of(&worker)
+                .next()
+                .map(routing::Order::note_id);
+        }
+        self.last_note.clone()
+    }
+
+    /// End a wait whose worker was given work since. True if it did.
+    pub(super) fn drop_stale_wait(&mut self) -> bool {
+        let stale = self
+            .waits
+            .now
+            .as_ref()
+            .is_some_and(|w| self.work_note(&w.role) != w.prior_note);
+        if stale {
+            self.waits.now = None;
+        }
+        stale
+    }
+}
+
 impl Handling<'_> {
-    /// Keep what this blocked event of the implementor waits for. The caller saves
-    /// the row.
+    /// Keep what this blocked event of the implementor or a reviewer waits for. False
+    /// if it gives no wait, so that its words count. The caller saves the row, and the
+    /// route that follows looks at the wait.
     pub(super) async fn wait_said(
         &self,
         hub: &dyn Hub,
         row: &mut Row,
-        m: &Message,
+        (worker, m): (&Worker, &Message),
         at: At,
-    ) -> Result<Word> {
+    ) -> Result<bool> {
+        let reviews = crate::worker::review(&worker.role);
+        // Nothing starts a helper again, and a pin updater's block has its own check.
+        if !reviews && worker.role != "impl" {
+            return Ok(false);
+        }
         let Some(list) = waits_for::listed(m) else {
-            return Ok(Word::Plain);
+            return Ok(false);
         };
         if row.waits.at.is_some_and(|last| !at.newer(&last)) {
-            return Ok(Word::Asleep);
+            return Ok(true);
         }
-        let entries = waits_for::entries(&list);
+        let note = row.work_note(&worker.role);
+        // Without a request there is nothing that could start the reviewer.
+        if reviews && note.is_none() {
+            return Ok(false);
+        }
         // It was started for this list and names it again, so its words count: one
         // more start would only give the same answer.
-        if row.waits.woke == list {
+        if row.waits.woken(&worker.role, &list) {
             let mut over = true;
-            for entry in &entries {
+            for entry in &waits_for::entries(&list) {
                 over &= matches!(stands(hub, entry).await?, Stands::Over(_));
             }
             if over {
                 row.waits.now = None;
-                return Ok(Word::Plain);
+                return Ok(false);
             }
         }
-        let wait = Wait::of(m, list, row.waits.now.as_ref(), row.last_note.clone());
+        let wait = Wait::of(m, &worker.role, list, row.waits.now.as_ref(), note);
         row.waits.now = Some(wait);
         row.waits.at = Some(at);
-        Ok(match Box::pin(ring(hub, &row.task, entries)).await? {
-            Some(ring) => Word::Ring(ring),
-            None => Word::Asleep,
-        })
+        Ok(true)
+    }
+
+    /// State the row's wait in its document, or that there is none.
+    pub(super) async fn state_wait(
+        &self,
+        hub: &dyn Hub,
+        j: &mut Journal,
+        rev: &mut Revision,
+    ) -> Result<()> {
+        let row = &mut *j.row;
+        if row.waits.state(hub, &row.task).await? {
+            *rev = j.save(hub, Some(*rev)).await?;
+        }
+        Ok(())
+    }
+
+    /// After a route, which can have given the worker other work. Only a task that
+    /// waits costs more than one read.
+    pub(super) async fn settle_wait(&self, hub: &dyn Hub, task: &Task) -> Result<()> {
+        if waits_for::of(hub, task).await?.is_none() {
+            return Ok(());
+        }
+        let reads = self.tuning.get().history_reads;
+        let (mut j, rev) = Journal::load(hub, &self.reading, task, None, reads).await?;
+        let Some(mut rev) = rev else {
+            return Ok(());
+        };
+        if j.row.drop_stale_wait() {
+            rev = j.save(hub, Some(rev)).await?;
+        }
+        self.state_wait(hub, &mut j, &mut rev).await
     }
 
     /// Look at the wait of this task. Gives the step that starts its worker, once
     /// every entry is over and nothing stands in the way. The controller is told
-    /// once of an issue that closed with no landing.
+    /// once of an issue that closed with no landing, and of a ring.
     pub(super) async fn wait_over(
         &self,
         hub: &dyn Hub,
@@ -219,16 +315,13 @@ impl Handling<'_> {
             let (_, next) = Box::pin(self.resume(hub, j, *rev, Some(trigger))).await?;
             *rev = self.park(hub, j, next).await?;
         }
+        if j.row.drop_stale_wait() {
+            *rev = j.save(hub, Some(*rev)).await?;
+            self.state_wait(hub, j, rev).await?;
+        }
         let Some(wait) = j.row.waits.now.clone() else {
             return Ok(None);
         };
-        if j.row.last_note != wait.prior_note {
-            // Somebody has given it work since.
-            j.row.waits.now = None;
-            *rev = j.save(hub, Some(*rev)).await?;
-            self.tell_controller(hub, j, rev).await?;
-            return Ok(None);
-        }
         let entries = wait.entries();
         let (mut over, mut closed) = (Vec::new(), Vec::new());
         for entry in &entries {
@@ -238,9 +331,12 @@ impl Handling<'_> {
                 _ => (),
             }
         }
-        if closed != wait.told {
-            self.tell_closed(hub, j, rev, trigger, closed).await?;
-        }
+        let worker = j.row.task.worker(&wait.role);
+        let Some((_, binding)) = j.row.bound_now(hub, &worker).await? else {
+            return Ok(None);
+        };
+        self.tell_wait(hub, j, rev, (trigger, &worker, binding.number), closed)
+            .await?;
         if over.len() < entries.len()
             || j.row.pending.is_some()
             || j.row.stepped.as_ref().is_some_and(Stepped::open)
@@ -248,7 +344,6 @@ impl Handling<'_> {
         {
             return Ok(None);
         }
-        let worker = j.row.task.worker("impl");
         let tuning = self.tuning.get();
         let now = hub.clock().now();
         for entry in &entries {
@@ -261,81 +356,88 @@ impl Handling<'_> {
                 }
             }
         }
-        let Some(binding) = self.bound_now(hub, &j.row, &worker).await? else {
-            return Ok(None);
-        };
-        // The end of the turn that runs, or of the note's, comes here again.
-        if at_rest(hub, &j.row, &worker, false).await?.is_err() {
-            return Ok(None);
-        }
-        let aside = held(hub, &worker, &binding).await?.into_iter().collect();
+        let reviews = crate::worker::review(&worker.role);
         let asked = AskedBy {
             request: format!("wait-{}", wait.event),
             reason: single_line(&over.join("; "), tuning.step_reason_bytes),
             seat: None,
             supersedes: None,
             conflict: None,
-            failed: j.row.failed_lead(),
+            failed: j.row.failed_lead().filter(|_| !reviews),
             over: false,
             keeps: None,
             wait: true,
         };
+        let step = if reviews {
+            let Some(order) = j.row.requests_of(&worker).next().cloned() else {
+                return Ok(None);
+            };
+            // Its receipt answers the request, so there is nothing to ask again.
+            if j.row.answered(hub, &order).await? {
+                j.row.waits.now = None;
+                *rev = j.save(hub, Some(*rev)).await?;
+                self.state_wait(hub, j, rev).await?;
+                return Ok(None);
+            }
+            let seats = j.taken(hub).await?;
+            let change = order.change();
+            let again = self.again(hub, &mut j.row, &seats, change, asked.clone());
+            // The end of what stands in the way comes here again.
+            let Ok(order) = Box::pin(again).await? else {
+                return Ok(None);
+            };
+            let aside = order.set_aside().to_vec();
+            Stepped::turn(asked, None, aside, Some(order))
+        } else {
+            // The same: the end of the turn that runs, or of the note's.
+            if at_rest(hub, &j.row, &worker, false).await?.is_err() {
+                return Ok(None);
+            }
+            let aside = held(hub, &worker, &binding).await?.into_iter().collect();
+            Stepped::turn(asked, j.row.work.class, aside, None)
+        };
         // Saved together with the step.
         j.row.waits.now = None;
-        j.row.waits.woke = wait.waits_for;
-        Ok(Some(Stepped::turn(asked, j.row.work.class, aside, None)))
+        j.row.waits.wake(wait.role, wait.waits_for);
+        Ok(Some(step))
     }
 
-    /// The binding in force of this worker. None also while its document cannot be
-    /// read.
-    async fn bound_now(
-        &self,
-        hub: &dyn Hub,
-        row: &Row,
-        worker: &Worker,
-    ) -> Result<Option<Binding>> {
-        if unread_worker(hub, worker).await?.is_some() {
-            return Ok(None);
-        }
-        let Some(doc) = closing::worker_doc(hub, worker).await? else {
-            return Ok(None);
-        };
-        let mut seats = Snapshot::default();
-        seats.seat(doc)?;
-        seats.set_aside(&row.task, &row.work.prior, row.reopened());
-        let bound = seats.workers.get(worker).filter(|h| !h.cleared);
-        Ok(bound.and_then(|h| h.current.clone()))
-    }
-
-    /// Tell the controller once of each of these that it does not know yet. One that
-    /// was opened again is news if it closes again.
-    async fn tell_closed(
+    /// Tell the controller of each closure and of a ring that it does not know yet, in
+    /// one escalation. An issue that was opened again is news if it closes again.
+    async fn tell_wait(
         &self,
         hub: &dyn Hub,
         j: &mut Journal,
         rev: &mut Revision,
-        trigger: u64,
+        (trigger, worker, binding): (u64, &Worker, u64),
         closed: Vec<Task>,
     ) -> Result<()> {
+        let ring = Box::pin(ring(hub, &j.row)).await?;
         let wait = j.row.waits.now.as_ref().context("no wait")?;
-        let new: Vec<_> = closed
-            .iter()
-            .filter(|t| !wait.told.contains(t))
-            .map(|t| format!("{}#{}", t.repo, t.issue))
-            .collect();
+        if closed == wait.told && ring.is_none() {
+            return Ok(());
+        }
+        let new = closed.iter().filter(|t| !wait.told.contains(t));
+        let new: Vec<_> = new.map(shown).collect();
+        let name = worker.seat().written();
+        let mut news = Vec::new();
         if !new.is_empty() {
-            let worker = j.row.task.worker("impl");
-            let Some(binding) = self.bound_now(hub, &j.row, &worker).await? else {
-                return Ok(());
-            };
-            let at = self.place_of(hub, trigger).await?;
-            let what = format!(
-                "{} waits for {}, closed with no landing: it waits until somebody assigns the \
-                 task, or until that is opened again and lands",
-                worker.seat().written(),
+            news.push(format!(
+                "{name} waits for {}, closed with no landing: it waits until somebody gives it \
+                 work, or until that is opened again and lands",
                 new.join(", ")
-            );
-            let of = (worker, binding.number);
+            ));
+        }
+        if let Some(ring) = &ring {
+            news.push(format!(
+                "{name} is blocked, and these wait for each other: {}",
+                ring.shown
+            ));
+        }
+        if !news.is_empty() {
+            let at = self.place_of(hub, trigger).await?;
+            let of = (worker.clone(), binding);
+            let what = news.join("; ");
             if !self.tell_of_wait(hub, &mut j.row, at, of, what).await? {
                 // This event has told something else of the task. The next one does it.
                 return Ok(());
@@ -343,35 +445,71 @@ impl Handling<'_> {
         }
         let wait = j.row.waits.now.as_mut().context("no wait")?;
         wait.told = closed;
+        if let Some(ring) = ring {
+            wait.ring = Some(ring.key);
+        }
         *rev = j.save(hub, Some(*rev)).await?;
         self.tell_controller(hub, j, rev).await
     }
 
-    /// Look again at each task that waits for one of these, which this event has
-    /// ended, or at all of which something is over.
+    /// Start the worker. Where that is refused nothing else starts it, so the
+    /// controller is told.
+    pub(super) async fn start_waiting(
+        &self,
+        hub: &dyn Hub,
+        j: Journal,
+        rev: Revision,
+        step: Stepped,
+        trigger: u64,
+    ) -> Result<()> {
+        let task = j.row.task.clone();
+        let role = step.role();
+        let Err(why) = self.take_up(hub, j, rev, step).await? else {
+            return Ok(());
+        };
+        let reads = self.tuning.get().history_reads;
+        let (mut j, rev) = Journal::load(hub, &self.reading, &task, None, reads).await?;
+        let worker = task.worker(&role);
+        // A request that stands no longer is replaced by the route.
+        if j.row.work.ended || (role != "impl" && j.row.work_note(&role).is_none()) {
+            return Ok(());
+        }
+        if let Some(mut rev) = rev
+            && let Some((_, binding)) = j.row.bound_now(hub, &worker).await?
+        {
+            let at = self.place_of(hub, trigger).await?;
+            let name = worker.seat().written();
+            let what = format!("what {name} waited for is over, but it was not started: {why}");
+            let of = (worker, binding.number);
+            if self.tell_of_wait(hub, &mut j.row, at, of, what).await? {
+                rev = j.save(hub, Some(rev)).await?;
+                self.tell_controller(hub, &mut j, &mut rev).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Look again at each task that waits for this one, which this event ends or
+    /// opens, or at all.
     pub(super) async fn wake_waiting(
         &self,
         hub: &dyn Hub,
-        ended: Option<&Task>,
+        moved: Option<&Task>,
         trigger: u64,
     ) -> Result<()> {
         for waiting in waits_for::all(hub).await? {
-            let entries = waiting.entries();
-            let mut due = false;
-            for entry in &entries {
-                due |= match ended {
-                    Some(ended) => matches!(entry, Entry::Issue(task) if task == ended),
-                    None => !matches!(stands(hub, entry).await?, Stands::Open),
-                };
-            }
-            if due {
+            let names = |moved: &Task| {
+                let mut entries = waiting.entries().into_iter();
+                entries.any(|e| matches!(e, Entry::Issue(task) if task == *moved))
+            };
+            if moved.is_none_or(names) {
                 Box::pin(self.route(hub, &waiting.task, trigger)).await?;
             }
         }
         Ok(())
     }
 
-    /// The same for the pull request that this event ends, if it is of one.
+    /// The same for the pull request that this event is of, if it is of one.
     pub(super) async fn wake_for_pull(&self, hub: &dyn Hub, m: &Message) -> Result<()> {
         match pull_named(m) {
             Some(pull) => Box::pin(self.wake_waiting(hub, Some(&pull), m.place.seq)).await,

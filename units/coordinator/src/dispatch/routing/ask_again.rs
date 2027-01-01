@@ -24,6 +24,9 @@ pub(super) struct Again {
 impl Again {
     /// What the note says after the request's own text.
     pub(super) fn text(&self) -> String {
+        if self.by.wait {
+            return format!(". What it waited for is over: {}", self.by.reason);
+        }
         let who = self.by.who();
         format!(". Asked again, by {who}'s word: {}", self.by.reason)
     }
@@ -58,6 +61,16 @@ impl Order {
         }
     }
 
+    pub(in crate::dispatch) fn reviewer_role(&self) -> Option<&str> {
+        let (worker, _) = self.intent.reviewer.as_ref()?;
+        Some(&worker.role)
+    }
+
+    /// The change that it is for: its PR and head.
+    pub(in crate::dispatch) fn change(&self) -> (u64, &str) {
+        (self.intent.pr, &self.intent.head)
+    }
+
     pub(in crate::dispatch) fn set_aside(&self) -> &[String] {
         self.again.as_ref().map_or(&[], |a| &a.set_aside)
     }
@@ -87,7 +100,7 @@ impl Row {
 
     /// Whether a receipt of its reviewer answers this request, even one that
     /// earns no credit and so leaves the request as it is.
-    pub(super) async fn answered(&self, hub: &dyn Hub, order: &Order) -> Result<bool> {
+    pub(in crate::dispatch) async fn answered(&self, hub: &dyn Hub, order: &Order) -> Result<bool> {
         let Some(seat) = &order.intent.recipient else {
             return Ok(false);
         };
@@ -235,7 +248,9 @@ impl Handling<'_> {
                 return refused(format!("the newest Ready is at another head: {ready}"));
             }
         }
-        let rejection = row.review_rejected().filter(|_| by.seat.is_none());
+        let rejection = row
+            .review_rejected()
+            .filter(|_| by.seat.is_none() && !by.wait);
         if rejection.is_some()
             && row.routing.last_review.is_none()
             && !row
@@ -282,7 +297,7 @@ impl Handling<'_> {
         });
         notes.extend(sent);
         let answers = row.answers(&order.intent, &notes, &worker.seat());
-        if by.seat.is_some() && answers > 0 && row.routing.landed.is_none() {
+        if (by.seat.is_some() || by.wait) && answers > 0 && row.routing.landed.is_none() {
             let rules = rules(hub).await?;
             let candidate = row.review.current(&row.task, &rules, &self.landing);
             if let Some(mut c) = candidate.and_then(|c| c.choice.ok()) {
@@ -420,10 +435,10 @@ impl Handling<'_> {
                 previous = ancestor;
                 continue;
             }
-            let Some(id) = previous.body["supersedes"]
-                .as_str()
-                .filter(|_| previous.body["override"]["request"].is_string())
-            else {
+            let Some(id) = previous.body["supersedes"].as_str().filter(|_| {
+                previous.body["override"]["request"].is_string()
+                    || previous.body["rule"] == crate::waits_for::OVER
+            }) else {
                 break;
             };
             let Some(ancestor) = hub.fetch(id).await? else {

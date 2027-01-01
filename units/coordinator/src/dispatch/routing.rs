@@ -723,7 +723,7 @@ impl Order {
         };
         Some(self.addressed(t, note))
     }
-    fn note_id(&self) -> String {
+    pub(super) fn note_id(&self) -> String {
         format!("note-{}", self.id)
     }
     fn addressed(&self, t: &Task, note: Draft) -> Draft {
@@ -1030,6 +1030,7 @@ impl Handling<'_> {
             // bind has an outcome.
             Err(e) => return self.bind_later(hub, task, trigger, e).await,
         };
+        boxed(|| self.settle_wait(hub, task)).await?;
         crate::again::set(&crate::again::LAND, hub, task, trigger, later).await?;
         self.bind_over(hub, task).await
     }
@@ -1171,7 +1172,7 @@ impl Handling<'_> {
             return Ok(ControlFlow::Break(None));
         }
         if let Some(step) = boxed(|| self.wait_over(hub, &mut j, &mut rev, trigger)).await? {
-            boxed(|| self.take_up(hub, j, rev, step)).await?.ok();
+            boxed(|| self.start_waiting(hub, j, rev, step, trigger)).await?;
             return Ok(ControlFlow::Continue(()));
         }
         boxed(|| self.resume_served(hub, &mut j, &mut rev, trigger)).await?;
