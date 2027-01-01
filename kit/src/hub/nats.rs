@@ -58,11 +58,11 @@ use sha2::Digest;
 use crate::clock::{Clock, Time, whole_second_up};
 use crate::hub::cred::Credential;
 use crate::hub::{
-    Acker, Answer, Deliveries, Delivery, Doc, DocWrite, Draft, EVENTS, EventStep, HOST_PREFIX,
-    Held, Hub, HubError, Malformed, Message, NOTES, NoteInbox, NoteTarget, Place, ReplyTarget,
-    Result, Revision, Revisions, Seat, SendReceipt, StreamState, binding, bucket_made_again,
-    check_durable, check_event_filters, check_inbox_filters, check_kv_key, check_limit,
-    check_message_stream, check_name, control_inbox_filters, covers, event_step,
+    Acker, Answer, Deliveries, Delivery, Doc, DocRow, DocRows, DocWrite, Draft, EVENTS, EventStep,
+    HOST_PREFIX, Held, Hub, HubError, Malformed, Message, NOTES, NoteInbox, NoteTarget, Place,
+    ReplyTarget, Result, Revision, Revisions, Seat, SendReceipt, StreamState, UnreadDoc, binding,
+    bucket_made_again, check_durable, check_event_filters, check_inbox_filters, check_kv_key,
+    check_limit, check_message_stream, check_name, control_inbox_filters, covers, event_step,
     expiring_control_filters, expiring_note_filters, first_after, gap_before, is_host, is_sender,
     is_token, matches, needs_host, reply_kind, returns, stream_and_subject, unit_of,
 };
@@ -131,6 +131,9 @@ const SIGNAL_WAIT: Duration = Duration::from_secs(10);
 /// ends with the failure: a consumer that the hub lost is made again, one that it will
 /// not keep is not hidden.
 const REOPENS: u32 = 3;
+/// How long a watch may be behind the hub. A sweep leaves each marker for twice that, so a
+/// watch is given each deletion or ends.
+const UNREAD: Duration = Duration::from_secs(6 * 3600);
 
 /// The bucket of a unit's documents.
 pub fn bucket(unit: &str) -> String {
@@ -1120,6 +1123,7 @@ impl NatsHub {
 
     /// A reader of the consumer `config` on `stream`, made again where the hub loses it.
     async fn reader(&self, stream: &str, config: pull::Config) -> Result<Reader> {
+        let began = Moment::now();
         let consumer = self.conn.open(stream, config.clone()).await?;
         let durable = config.durable_name.is_some();
         Ok(Reader {
@@ -1131,6 +1135,7 @@ impl NatsHub {
             last: None,
             given: Arc::default(),
             watched: None,
+            caught_up: Arc::new(Mutex::new(began)),
         })
     }
 
@@ -1847,7 +1852,7 @@ impl NatsHub {
         // chase a newer purge marker after a create lost its answer.
         let current = self.entry(&bucket, key, name).await?;
         check_write_line(name, line, connects(conn))?;
-        let revision = match (expected, current) {
+        let mut revision = match (expected, current) {
             (None, None) => 0,
             (None, Some(e)) if e.operation != kv::Operation::Put => e.revision,
             (Some(r), Some(e)) if e.operation == kv::Operation::Put && e.revision == r.0 => r.0,
@@ -1863,24 +1868,43 @@ impl NatsHub {
             DocWrite::Delete(_) => None,
         };
         // Recheck after each pause, before sending the conditional write.
-        conn.document(&subject, || async {
-            if !conn.connected() {
-                return Err(conn.away(format!("disconnected before writing {name}")));
+        loop {
+            let mut attempts = 0;
+            let written = conn
+                .document(&subject, || {
+                    attempts += 1;
+                    async {
+                        if !conn.connected() {
+                            return Err(conn.away(format!("disconnected before writing {name}")));
+                        }
+                        check_write_line(name, line, connects(conn))?;
+                        let written = match &value {
+                            Some(bytes) => store.update(key, bytes.clone().into(), revision).await,
+                            None => store
+                                .purge_expect_revision(key, Some(revision))
+                                .await
+                                .map(|()| 0),
+                        };
+                        written.map(Revision).map_err(|e| match e.kind() {
+                            kv::UpdateErrorKind::WrongLastRevision => conflict(),
+                            _ => conn.failed(&format!("writing {name}"), e),
+                        })
+                    }
+                })
+                .await;
+            // A sweep may have removed the deletion marker. Only a definite
+            // refusal on the first send permits a new condition. Never follow
+            // a newer marker, or change the condition after a lost answer.
+            if expected.is_none()
+                && revision != 0
+                && attempts == 1
+                && matches!(written, Err(HubError::Conflict { .. }))
+            {
+                revision = 0;
+                continue;
             }
-            check_write_line(name, line, connects(conn))?;
-            let written = match &value {
-                Some(bytes) => store.update(key, bytes.clone().into(), revision).await,
-                None => store
-                    .purge_expect_revision(key, Some(revision))
-                    .await
-                    .map(|()| 0),
-            };
-            written.map(Revision).map_err(|e| match e.kind() {
-                kv::UpdateErrorKind::WrongLastRevision => conflict(),
-                _ => conn.failed(&format!("writing {name}"), e),
-            })
-        })
-        .await
+            return written;
+        }
     }
 }
 
@@ -1935,8 +1959,33 @@ struct Reader {
     given: Arc<AtomicU64>,
     /// Document, bucket creation and connection generation at watch creation.
     watched: Option<(String, time::OffsetDateTime, u64)>,
+    /// All that the hub had then was given since, or there was nothing.
+    caught_up: Arc<Mutex<Moment>>,
     /// Of a durable: how long the hub keeps one pull.
     pull_for: Option<PullFor>,
+}
+
+/// A time by the clock of the day, which a host that sleeps does not stop, and by one that
+/// nobody sets back.
+#[derive(Debug, Clone, Copy)]
+struct Moment {
+    wall: Time,
+    steady: std::time::Instant,
+}
+
+impl Moment {
+    fn now() -> Self {
+        Self {
+            wall: chrono::Utc::now(),
+            steady: std::time::Instant::now(),
+        }
+    }
+
+    /// The longer of the two.
+    fn since(self, earlier: Self) -> Duration {
+        let wall = (self.wall - earlier.wall).to_std().unwrap_or_default();
+        wall.max(self.steady.saturating_duration_since(earlier.steady))
+    }
 }
 
 /// `[kit] pull_for` of the host file: a reader of a durable that stops is waited for until
@@ -1984,6 +2033,8 @@ struct Pulling {
     guard: Duration,
     /// Of a durable, whose messages are acknowledged.
     gives_back: bool,
+    /// The hub said that it had nothing to give.
+    none: bool,
 }
 
 impl Pulling {
@@ -2007,7 +2058,10 @@ impl Pulling {
                 message,
                 context: self.conn.js.clone(),
             })),
-            StatusCode::TIMEOUT | StatusCode::NOT_FOUND => Ok(None),
+            StatusCode::TIMEOUT | StatusCode::NOT_FOUND => {
+                self.none = true;
+                Ok(None)
+            }
             // No responders on NEXT can mean the consumer was deleted.
             // A connected reader must reopen and check its bucket generation.
             status => {
@@ -2044,6 +2098,7 @@ impl Drop for Pulling {
                 guard: self.guard,
                 // Once only: a runtime that ends drops the task at once.
                 gives_back: false,
+                none: false,
             };
             returns::begin(rest.give_back());
         }
@@ -2073,6 +2128,7 @@ impl Reader {
             answers: Some(answers.map_err(|e| conn.failed("pulling", e))?),
             guard,
             gives_back: self.pull_for.is_some(),
+            none: false,
         };
         let one = pull::BatchConfig {
             batch: 1,
@@ -2117,6 +2173,7 @@ impl Pull for Reader {
         let name = &self.consumer.cached_info().name;
         let subject = format!("{API_PREFIX}.CONSUMER.MSG.NEXT.{}.{name}", self.stream);
         let conn = self.conn.clone();
+        let began = Moment::now();
         let mut asked = None;
         let next = async { asked.insert(self.ask(window).await?).answer().await };
         let got = conn.guarded(&subject, next).await;
@@ -2125,15 +2182,28 @@ impl Pull for Reader {
             refused.answers = None;
         }
         let got = got?;
+        let mut whole = asked.is_some_and(|a| a.none);
         if let Some(seq) = got.as_ref().and_then(|m| m.info().ok()) {
             self.last = Some(seq.stream_sequence);
             self.given.store(seq.consumer_sequence, Ordering::SeqCst);
+            whole = seq.pending == 0;
+        }
+        // Not where this pull itself was left for too long: `continuity` then ends the watch.
+        if whole && self.watched.is_some() {
+            let mut caught_up = self.caught_up.lock().unwrap();
+            if Moment::now().since(*caught_up) <= UNREAD {
+                *caught_up = began;
+            }
         }
         Ok(got)
     }
 
     fn continuity(&self) -> Result<()> {
-        check_watch(&self.watched, connects(&self.conn))
+        check_watch(
+            &self.watched,
+            connects(&self.conn),
+            *self.caught_up.lock().unwrap(),
+        )
     }
 
     async fn reopen(&mut self) -> Result<()> {
@@ -2244,12 +2314,23 @@ fn pulled<P: Pull>(p: P) -> BoxStream<'static, Result<P::Item>> {
     .boxed()
 }
 
-fn check_watch(watched: &Option<(String, time::OffsetDateTime, u64)>, current: u64) -> Result<()> {
+fn check_watch(
+    watched: &Option<(String, time::OffsetDateTime, u64)>,
+    current: u64,
+    caught_up: Moment,
+) -> Result<()> {
     if let Some((name, _, line)) = watched
         && *line != current
     {
         return Err(HubError::Invalid(format!(
             "the watch of {name} ended: the hub reconnected and its bucket may have changed"
+        )));
+    }
+    if let Some((name, ..)) = watched
+        && Moment::now().since(caught_up) > UNREAD
+    {
+        return Err(HubError::Invalid(format!(
+            "the watch of {name} ended: it was not read to its end for {UNREAD:?}, and a deletion may be gone"
         )));
     }
     Ok(())
@@ -2272,8 +2353,9 @@ fn revisions(reader: Reader, unit: &str, bucket: &str) -> Revisions {
     let (of, stem) = (format!("doc.{unit}."), format!("$KV.{bucket}."));
     let conn = reader.conn.clone();
     let watched = reader.watched.clone();
+    let caught_up = reader.caught_up.clone();
     watch_on(pulled(reader), move || {
-        check_watch(&watched, connects(&conn))
+        check_watch(&watched, connects(&conn), *caught_up.lock().unwrap())
     })
     // doc_delete publishes PURGE. Keep skipping raw DEL and server
     // markers so a watch waiting for a lost row sees its restoration.
@@ -3030,6 +3112,18 @@ fn doc_of(name: &str, bytes: &[u8], revision: u64, created: time::OffsetDateTime
     })
 }
 
+/// [`doc_of`] for a listing, which goes on past a value that is not JSON.
+fn row_of(name: &str, bytes: &[u8], revision: u64, created: time::OffsetDateTime) -> DocRow {
+    match doc_of(name, bytes, revision, created) {
+        Ok(doc) => DocRow::Doc(doc),
+        Err(e) => DocRow::Unread(UnreadDoc {
+            name: name.to_owned(),
+            revision: Some(Revision(revision)),
+            reason: e.to_string(),
+        }),
+    }
+}
+
 /// `doc.<unit>.<key>`: the unit a token, and the key a bucket key, `a/b=c` too.
 pub(super) fn check_doc(name: &str) -> Result<(&str, &str)> {
     let invalid = || HubError::Invalid(format!("{name:?} is not a doc.<unit>.<key>"));
@@ -3410,6 +3504,9 @@ impl Hub for NatsHub {
             subject,
             created,
             last: info.state.last_sequence,
+            keys: info.state.subjects_count,
+            messages: info.state.messages,
+            bytes: info.state.bytes,
         })
     }
 
@@ -3665,56 +3762,12 @@ impl Hub for NatsHub {
         ))
     }
 
-    /// On a reader from the current revision: a watch's push consumer cannot deliver to
-    /// another account.
     async fn doc_watch(&self, name: &str) -> Result<Revisions> {
-        let (unit, key) = check_doc(name)?;
-        let bucket = bucket(unit);
-        // From a sequence, not the last revision: a reader made again before its first pull
-        // starts where this one did, so no revision written meanwhile is passed over.
-        // The bucket is asked first, and not its kept handle, which says what it was once.
-        let stream = format!("KV_{bucket}");
-        let line = connects(&self.conn);
-        let info = self.conn.stream_info(&stream).await?;
-        let current = self.entry(&bucket, key, name).await?;
-        let start_sequence = match current {
-            Some(e) if e.operation == kv::Operation::Put => e.revision,
-            Some(e) => e.revision + 1,
-            None => info.state.last_sequence + 1,
-        };
-        let config = pull::Config {
-            deliver_policy: DeliverPolicy::ByStartSequence { start_sequence },
-            filter_subject: format!("$KV.{bucket}.{key}"),
-            ..Default::default()
-        };
-        let mut reader = self.reader(&stream, config).await?;
-        reader.watched = Some((name.to_owned(), info.created, line));
-        reader.last = Some(start_sequence - 1);
-        reader.check_bucket().await?;
-        Ok(revisions(reader, unit, &bucket))
+        self.watch_since(name, Moment::now()).await
     }
 
     async fn doc_watch_all(&self, prefix: &str) -> Result<Revisions> {
-        let (unit, under) = check_under(prefix)?;
-        let bucket = bucket(unit);
-        let stream = format!("KV_{bucket}");
-        let line = connects(&self.conn);
-        let info = self.conn.stream_info(&stream).await?;
-        let config = pull::Config {
-            deliver_policy: DeliverPolicy::LastPerSubject,
-            filter_subject: format!("$KV.{bucket}.{under}>"),
-            ..Default::default()
-        };
-        // The hub gives the last of each key in the order of the bucket, so a reader made
-        // again goes on after the last that it gave, as with one document. Before the first,
-        // that is where the hub put the new consumer: before the first value that it is to
-        // give, or at the end of the bucket. The last of each key asked for once more would
-        // pass over a revision written since (hgl-ai#4669).
-        let mut reader = self.reader(&stream, config).await?;
-        reader.watched = Some((prefix.to_owned(), info.created, line));
-        reader.last = Some(reader.consumer.cached_info().delivered.stream_sequence);
-        reader.check_bucket().await?;
-        Ok(revisions(reader, unit, &bucket))
+        self.watch_all_since(prefix, Moment::now()).await
     }
 
     async fn doc_hold(&self, prefix: &str) -> Result<Held> {
@@ -3757,9 +3810,84 @@ impl Hub for NatsHub {
             None => super::read_list(self, self.consumer_keys(prefix, &query).await?, reads).await,
         }
     }
+
+    async fn doc_rows<'a>(&'a self, prefix: &str, reads: usize) -> Result<DocRows<'a>> {
+        let query = direct::Prefix::new(prefix)?;
+        if let Some(rows) = self.direct_rows(prefix, &query, reads).await? {
+            return Ok(rows);
+        }
+        let names = self.consumer_keys(prefix, &query).await?;
+        Ok(super::read_rows(names, reads, move |name| async move {
+            let (unit, key) = check_doc(&name)?;
+            match self.entry(&bucket(unit), key, &name).await? {
+                Some(e) if e.operation == kv::Operation::Put => {
+                    Ok(row_of(&name, &e.value, e.revision, e.created))
+                }
+                _ => Err(super::moved(&name)),
+            }
+        }))
+    }
 }
 
 impl NatsHub {
+    /// On a reader from the current revision: a watch's push consumer cannot deliver to
+    /// another account.
+    ///
+    /// `began` is from before the hub is first asked. A deletion since then can be one that the
+    /// watch is to give, however long its making takes.
+    async fn watch_since(&self, name: &str, began: Moment) -> Result<Revisions> {
+        let (unit, key) = check_doc(name)?;
+        let bucket = bucket(unit);
+        // From a sequence, not the last revision: a reader made again before its first pull
+        // starts where this one did, so no revision written meanwhile is passed over.
+        // The bucket is asked first, and not its kept handle, which says what it was once.
+        let stream = format!("KV_{bucket}");
+        let line = connects(&self.conn);
+        let info = self.conn.stream_info(&stream).await?;
+        let current = self.entry(&bucket, key, name).await?;
+        let start_sequence = match current {
+            Some(e) if e.operation == kv::Operation::Put => e.revision,
+            Some(e) => e.revision + 1,
+            None => info.state.last_sequence + 1,
+        };
+        let config = pull::Config {
+            deliver_policy: DeliverPolicy::ByStartSequence { start_sequence },
+            filter_subject: format!("$KV.{bucket}.{key}"),
+            ..Default::default()
+        };
+        let mut reader = self.reader(&stream, config).await?;
+        reader.watched = Some((name.to_owned(), info.created, line));
+        *reader.caught_up.lock().unwrap() = began;
+        reader.last = Some(start_sequence - 1);
+        reader.check_bucket().await?;
+        Ok(revisions(reader, unit, &bucket))
+    }
+
+    /// As [`Self::watch_since`].
+    async fn watch_all_since(&self, prefix: &str, began: Moment) -> Result<Revisions> {
+        let (unit, under) = check_under(prefix)?;
+        let bucket = bucket(unit);
+        let stream = format!("KV_{bucket}");
+        let line = connects(&self.conn);
+        let info = self.conn.stream_info(&stream).await?;
+        let config = pull::Config {
+            deliver_policy: DeliverPolicy::LastPerSubject,
+            filter_subject: format!("$KV.{bucket}.{under}>"),
+            ..Default::default()
+        };
+        // The hub gives the last of each key in the order of the bucket, so a reader made
+        // again goes on after the last that it gave, as with one document. Before the first,
+        // that is where the hub put the new consumer: before the first value that it is to
+        // give, or at the end of the bucket. The last of each key asked for once more would
+        // pass over a revision written since (hgl-ai#4669).
+        let mut reader = self.reader(&stream, config).await?;
+        reader.watched = Some((prefix.to_owned(), info.created, line));
+        *reader.caught_up.lock().unwrap() = began;
+        reader.last = Some(reader.consumer.cached_info().delivered.stream_sequence);
+        reader.check_bucket().await?;
+        Ok(revisions(reader, unit, &bucket))
+    }
+
     async fn consumer_keys(&self, prefix: &str, query: &direct::Prefix<'_>) -> Result<Vec<String>> {
         let (unit, keys) = (query.unit, query.keys);
         let config = pull::Config {
@@ -5068,30 +5196,42 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_watch_discards_a_reply_parked_before_reconnect() {
-        let line = Arc::new(AtomicU64::new(1));
-        let current = line.clone();
-        let watched = Some(("doc.watch.back".into(), time::OffsetDateTime::UNIX_EPOCH, 1));
-        let (send, receive) = tokio::sync::oneshot::channel();
-        let (arrived, parked) = tokio::sync::oneshot::channel();
-        let messages = futures::stream::once(async {
-            let revision = receive.await.unwrap();
-            arrived.send(()).unwrap();
-            Ok(revision)
-        })
-        .boxed();
-        let mut watch = watch_on(messages, move || {
-            check_watch(&watched, current.load(Ordering::SeqCst))
-        });
-        assert!(futures::poll!(watch.next()).is_pending());
-        send.send(Revision(7)).unwrap();
-        parked.await.unwrap();
-        line.store(2, Ordering::SeqCst);
-        assert!(matches!(
-            watch.next().await,
-            Some(Err(HubError::Invalid(_)))
-        ));
-        assert_eq!(watch.next().await, None);
+    async fn a_watch_discards_a_parked_reply_after_reconnect_or_expiry() {
+        for reconnect in [true, false] {
+            let caught_up = Arc::new(Mutex::new(Moment::now()));
+            let last = caught_up.clone();
+            let line = Arc::new(AtomicU64::new(1));
+            let current = line.clone();
+            let watched = Some(("doc.watch.back".into(), time::OffsetDateTime::UNIX_EPOCH, 1));
+            let (send, receive) = tokio::sync::oneshot::channel();
+            let (arrived, parked) = tokio::sync::oneshot::channel();
+            let messages = futures::stream::once(async {
+                let revision = receive.await.unwrap();
+                arrived.send(()).unwrap();
+                Ok(revision)
+            })
+            .boxed();
+            let mut watch = watch_on(messages, move || {
+                check_watch(
+                    &watched,
+                    current.load(Ordering::SeqCst),
+                    *last.lock().unwrap(),
+                )
+            });
+            assert!(futures::poll!(watch.next()).is_pending());
+            send.send(Revision(7)).unwrap();
+            parked.await.unwrap();
+            if reconnect {
+                line.store(2, Ordering::SeqCst);
+            } else {
+                caught_up.lock().unwrap().wall -= UNREAD * 2;
+            }
+            assert!(matches!(
+                watch.next().await,
+                Some(Err(HubError::Invalid(_)))
+            ));
+            assert_eq!(watch.next().await, None);
+        }
     }
 
     #[tokio::test(start_paused = true)]

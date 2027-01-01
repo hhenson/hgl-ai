@@ -4,7 +4,8 @@
 //! row. After the last try the controller is told (report.rs).
 //!
 //! A turn that ended `prep-failed` (#4419) did not run either. It goes out
-//! once more, and the controller is told of the second one in a row.
+//! once more, and the controller is told of the second one in a row. A reviewer's
+//! for a head that is no longer under review is no failure (#8162).
 //!
 //! A failed turn whose stated reason has already occurred since its worker's
 //! last clean turn (#5302) stops at the second one: the controller is told
@@ -108,7 +109,7 @@ const SAME_REASON: usize = 2;
 
 /// Whether this turn was not prepared, so that nothing of it ran. The bridge
 /// states it as `ended`, with no `idle`.
-pub(super) fn prep_failed(b: &Value) -> bool {
+pub(in crate::dispatch) fn prep_failed(b: &Value) -> bool {
     b["outcome"] == "prep-failed"
 }
 
@@ -232,6 +233,55 @@ impl Row {
             return None;
         }
         reason_key(b, Some(b["end_head"].as_str()?))
+    }
+
+    /// Whether this reviewer's turn could not be prepared for heads that are all
+    /// no longer under review. The change is reviewed at its new head, so this is
+    /// no failure. A note that cannot be read proves nothing.
+    pub(in crate::dispatch) async fn superseded_checkout(
+        &self,
+        hub: &dyn Hub,
+        b: &Value,
+        worker: &Worker,
+    ) -> Result<bool> {
+        if !prep_failed(b)
+            || !crate::worker::review(&worker.role)
+            || worker.task != self.task
+            || self.work.ended
+            || self.routing.landed.is_some()
+            || self.review.awaits_record()
+        {
+            return Ok(false);
+        }
+        let pushed = self.review.visit().map(|v| v.head);
+        let ready = self.review.newest_ready().map(|(_, head)| head);
+        let now = [pushed.as_deref(), ready];
+        let mut named = false;
+        for taken in b["notes"].as_array().into_iter().flatten() {
+            let Some(id) = taken["id"].as_str() else {
+                return Ok(false);
+            };
+            let Some(note) = hub.fetch(id).await? else {
+                return Ok(false);
+            };
+            let Some(head) = note.env.about.as_ref().and_then(|a| a.head.as_deref()) else {
+                continue;
+            };
+            if now.into_iter().flatten().all(|now| now == head) {
+                return Ok(false);
+            }
+            named = true;
+        }
+        Ok(named)
+    }
+
+    /// Take this turn's end as judged and count nothing, so that a later delivery
+    /// of it is no failure either, also where its head is under review again.
+    pub(super) fn pass_over(&mut self, worker: &Worker, at: At) {
+        let last = self.failures.entry(worker.role.clone()).or_default();
+        if at.newer(&At::of(last.at, last.at_in)) {
+            (last.at, last.at_in) = (at.seq, at.origin);
+        }
     }
 
     /// How many failed turns of this worker had the same stated reason as `b`

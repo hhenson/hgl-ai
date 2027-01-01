@@ -214,7 +214,7 @@ two kinds of seat.
 | Its role | Controller, triage, architect, designer or deputy. | Implementor, reviewer, debugger or test writer. |
 | It is there | Always. | From the step that first needs it until its task is over. |
 | Its name | Its own, which it keeps: the controller, triage, the architect, the designer, the deputy. | Its role and its task: `impl-hgl-ai#2734`, `review-hgl-ai#2734`, `review-final-hgl-ai#2734`. |
-| Its account, model and host | A row of the rules document names the account and the model. The host is the account's. The deputy has a menu of models in its place, each with its accounts in order: the owner picks the model, for a message or a thread. | Chosen by the coordinator for that task, from the rules and from what each account has left. |
+| Its account, model and host | The coordinator selects a place from the role’s ordered list. See [the places of a standing role](../../contracts/README.md#the-places-of-a-standing-role). The deputy has a menu of models in its place, each with its accounts in order: the owner picks the model, for a message or a thread. | Chosen by the coordinator for that task, from the rules and from what each account has left. |
 | Its state | A session for each topic that it works on, and for a topic that changes files that task's tree ([below](#context-in-layers)). The deputy keeps none. | Of two levels: the task's, which the tree is, and the model's, which the session is ([below](#the-two-levels-of-state)). Both stay in place while the task is open, and both are cleared with it. |
 
 The designer is a control role of its own, with a layer of its own
@@ -251,14 +251,14 @@ and a hold on all seats leaves it out unless the hold names it, as with the cont
    not. A debugger and a test writer are the one exception.
    Each stays bound until its task is over, and counts in the limit only while an ask of
    it is open. A later ask takes its room there again before its note is sent, and waits
-   where there is none. A control seat counts in the limit of its account and takes no
+   where there is none. A standing role uses room at its current place and takes no
    place of N. A task that it works itself, a change to a layer, takes one place only
    while a worker is bound for it, as its reviewer is (hgl-ai#4401).
 3. **The coordinator chooses for each task.** The model comes from the rules: the mix of
    models for the role and the task's class, the family that may review a change, and the
-   model of a final review. The account is one that offers that model, by the account
-   order and by what each account has left. An account is one login on one host
-   ([below](#an-account-is-a-login)), so the account gives the host. Where that leaves
+   model of a final review. The coordinator follows the order of offers, then compares
+   remaining allowance. An offer groups equal accounts for one model, which can occur
+   in several offers. Each login has one host ([below](#an-account-is-a-login)). Where that leaves
    more than one, the coordinator takes first a host where the task has been worked, by
    the bindings of its workers, and then, among those and among the others alike: the host
    of the worker's last binding, the fewest workers bound, the first by name. No account
@@ -352,7 +352,7 @@ says what happens to it when a worker is bound again and when the task is over.
 | --- | --- | --- |
 | What it is | What any model can go on from. | What only one model can use. |
 | Bound to | The task. It moves with the task to every binding. | The worker and its model. It moves to another account of that model, and it is not kept when the model changes. |
-| Named | By the task, `hgl-ai#2734`. A part that is one worker's is named by the worker, `impl-hgl-ai#2734`. | By the model and the worker, `<model>-[impl-hgl-ai#2734]`, or the model and a control seat's topic. No account is in the name. |
+| Named | By the task, `hgl-ai#2734`. A part that is one worker's is named by the worker, `impl-hgl-ai#2734`. | By the model and the worker, `<model>-[impl-hgl-ai#2734]`, or the model and a control seat’s topic or name. No account is in the name. |
 | On a host | The task's place: its trees, their build output, the test output, the logs. | The vendor's session or thread, with its context and what the vendor's CLI caches for it, under the login of the binding's account. |
 | On the forge | The issue, the branch, the pull request, the reviews and their findings. | Nothing. |
 | On the hub | The task's notes, events and records. The task's text, as a document: the issue with its thread, the reviews and their findings. Each worker's document and its handoff record. | Nothing but a session in a handover's bundle, until the handover is over. |
@@ -426,10 +426,9 @@ back. So a session that was kept because the binding after it was never proven d
 outlive its task.
 
 Each binding's record says at which level its session was carried, or that it was not
-kept, and why. A control seat whose account or model is changed in the rules document is
-handed over by the same steps, one topic at a time, and each topic when its next note
-comes: the change of the row starts no turn. Each topic has its own document, bindings,
-session and bundle.
+kept, and why. A standing role can move by rule, on a controller’s request or by an
+operator’s pin. The bridge hands over each topic at its next note. See [the places of a standing role](../../contracts/README.md#the-places-of-a-standing-role).
+Each topic has its own document, bindings, session and bundle.
 
 ### Context in layers
 
@@ -590,7 +589,7 @@ A task is in one state at a time.
 | `BUILDING` | A build of it runs, and no turn. |
 | `TESTING` | A turn of its test writer runs. Or a test run of it runs, and no turn and no build. |
 | `LANDING` | The lander has its merge under way. |
-| `WAITING` | Nothing of it runs. The row says for what: a review, a sign-off, a build or a test run that was not run, its turn in the lander's queue, the owner, a hold, room in the count or in a limit, an allowance, or another change. |
+| `WAITING` | Nothing of it runs. The row says for what: a review, a sign-off, a build or a test run that was not run, its turn in the lander's queue, the owner, a hold, room in the count or in a limit, an allowance, another change, a turn to start, a family that can review or an owed push. |
 | `DONE` | It landed or closed. |
 
 1. **No role writes the row** (V2). **state** derives it from events, as it derives the
