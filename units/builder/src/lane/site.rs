@@ -173,7 +173,11 @@ impl Lane {
     /// What the installed checks program says its version is, if it does.
     pub(super) fn installed_version(&self) -> Option<String> {
         #[cfg(test)]
-        if self.cfg.script.is_some() {
+        if let Some(script) = &self.cfg.script {
+            let wait = script.health.lock().unwrap().take();
+            if let Some(wait) = wait {
+                wait();
+            }
             return None;
         }
         let checks = self.checks().ok()?;
