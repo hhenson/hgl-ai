@@ -2321,25 +2321,43 @@ deploy calls `broken` is another case. Its order is still under way, and an agen
 unit stops at it. Leave the unit in, repair it and end the order first, as units/deploy says
 at `hgl-ai deploy override end`.
 
+**A handoff of state that fails.** systemd sends the stop signal once. If the standby withdraws or
+misses `[state] handoff_seconds`, the old state serves on and its service stays `deactivating`.
+Deploy has recorded the roll as done by then (#8557), and refuses the next one. Look at both slots:
+
+```sh
+systemctl --user show -p Id,ActiveState hgl-v3-state-a.service hgl-v3-state-b.service
+```
+
+- One `deactivating`, the other `active`: a handoff is under way, or it failed and the log of state
+  says `handoff failed; continuing to serve`. After a failure ask again: `systemctl --user kill
+  --signal=SIGTERM --kill-whom=main SERVICE`, with the `deactivating` one. If it cannot succeed, end
+  that one with the SIGKILL above. The other takes over once the lease of two minutes has run out,
+  and reads first what it has not read.
+- One `deactivating`, the other idle: nothing is there to hand over to. End it with the SIGKILL, and
+  start the slot that is enabled.
+- One `active`, the other `inactive` or `failed`: state runs as it should. After a failed roll it can
+  still wait for the standby that is gone, so a stop of it may not end (#8552). As the other slot is
+  idle, the SIGKILL ends that stop and takes nothing from a standby.
+
 **State on a host from before #8528.** Its service has systemd's 90 seconds, and its profile has no
 `hands_over`, so a roll kills the old state before its standby is ready. Both have to change:
 
-1. As the login, with the new installer: take `state` out of the agent's units, restart the agent,
-   then `install pair state --back`.
-2. As root: remove `/opt/hgl-v3/units/state`, and run `install pairs FILE` with a `[unit.state]` of
+1. As the login, with the new installer: take `state` out of the agent's units and restart the agent.
+2. Look at both slots as above. Go on only with one `active` and the other `inactive` or `failed`.
+   Else settle the handoff first: `--back` refuses while the other slot still works.
+3. `install pair state --back`. It waits for the end of the slot before the single service starts.
+   Where the slot has the new limit already and waits for a standby that is gone, that wait has no
+   end: if it takes longer than `[kit] stop_for` and a minute, give the slot the SIGKILL from another
+   shell. The command then goes on by itself.
+4. As root: remove `/opt/hgl-v3/units/state`, and run `install pairs FILE` with a `[unit.state]` of
    the program and release that run now, without `hands_over`.
-3. As the login: `install pair state`, then give it to the agent again.
+5. As the login: `install pair state`, then give it to the agent again.
 
-State is down for a moment in 1 and in 3. `install pair state` alone is not enough: it writes the
-new limit, but the helper still waits for the old state within `manager_seconds`, so a longer
-handoff fails the roll. A Mac runs no state, so its `ExitTimeOut` stays.
-
-systemd sends the stop signal once. If the handoff fails, the old state serves on and its service
-stays `deactivating`. Once a standby runs, ask again: `systemctl --user kill --signal=SIGTERM
---kill-whom=main hgl-v3-state-SLOT.service`.
-The same holds for any stop after a failed roll, as state still waits for the standby that is gone (#8552).
-With nothing to hand over to, end it with the SIGKILL above: the next state starts once the lease
-of two minutes has run out.
+State is down for a moment in 3 and in 5, and for the two minutes of the lease after a SIGKILL.
+`install pair state` alone is not enough: it writes the new limit, but the helper still waits for
+the old state within `manager_seconds`, so a longer handoff fails the roll. A Mac runs no state, so
+its `ExitTimeOut` stays.
 
 **Deploy itself** has a helper and no pair: `serve` and the agent end with status 75 once
 their program is replaced, and systemd starts the new one. If the agent does not get ready
@@ -2358,11 +2376,17 @@ pair`, which also takes its own two, the last ones, from there. Doctor shows the
 | Figure | Default | Of |
 | --- | --- | --- |
 | `start_seconds` | 0, none | How long systemd gives a slot to get ready. The helper has `manager_seconds`. |
-| `stop_seconds` | 0, none | How long bridge, builder, tester or state may take to end its work. For state keep it above `[state] handoff_seconds`. |
+| `stop_seconds` | 0, none | How long bridge, builder, tester or state may take to end its work. Keep it 0 where state is a pair, see below. |
 | `agent_start_seconds` | 300 | How long deploy's agent, or its `serve`, may take to get ready. No helper starts them. |
 | `agent_back_seconds` | 300 | How long putting the agent's version before back may take, and the agent's own end when it is stopped. |
 | `wait_seconds` | 120 | How long `install pair` waits for the slot that it starts. |
 | `unready_seconds` | 3600 | How long a slot that did not get ready may take to end its work. Then `install pair` kills it. |
+
+State needs `stop_seconds = 0`. Its stop takes up to `handoff_seconds`, then the time until the hub
+confirms the acceptance, which has no limit, then `[kit] stop_for` and the return of its messages. A
+finite limit can kill it in any of these: before the acceptance with no standby ready, after it in
+the middle of a good handoff, so that the new state waits for the lease to run out. It also kills an
+old state that serves on after a failed handoff. The figure is one for all four units.
 
 Two things stay as they were staged: the commands that a service has in `.local/bin/v3`, and
 the agent's `reboot` helper. On a Mac root's step places it, see "The deploy agent of a Mac"; on
