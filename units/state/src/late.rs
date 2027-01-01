@@ -275,11 +275,12 @@ pub(super) async fn refold(
     new.saved = old.saved;
     new.saved_through = old.saved_through;
     new.resave = old.resave || old.saved_through >= from;
-    // What is stored is as `old` has it.
+    // A standby has not published its previous rounds. Even unchanged
+    // documents still owed by that picture must reach the hub at takeover.
     let mut dirty: BTreeSet<_> = new
         .docs
         .keys()
-        .filter(|key| !old.docs.contains_key(*key))
+        .filter(|key| old.dirty.contains(*key) || !old.docs.contains_key(*key))
         .cloned()
         .collect();
     let mut gone = Vec::new();

@@ -5,7 +5,7 @@ impl Lander {
     #[cfg(feature = "integration")]
     pub async fn exercise_round(&self, repo: &str) -> Result<()> {
         let mut lane = Lane::new(repo.to_owned());
-        let (_, trouble) = self.round(&mut lane).await?;
+        let (_, trouble) = Box::pin(self.round(&mut lane)).await?;
         ensure!(trouble.is_none(), "train round failed: {trouble:?}");
         Ok(())
     }
@@ -94,7 +94,7 @@ impl Lander {
     pub(super) async fn preview(&self, repo: &str, train: Train) -> Result<Train> {
         let mut lane = Lane::new(repo.to_owned());
         lane.train = Some(train);
-        let (again, trouble) = self.round(&mut lane).await?;
+        let (again, trouble) = Box::pin(self.round(&mut lane)).await?;
         ensure!(
             !again && trouble.is_none(),
             "train needs another look: {trouble:?}"

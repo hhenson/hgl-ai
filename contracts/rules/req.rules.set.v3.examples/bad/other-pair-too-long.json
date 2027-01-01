@@ -1,0 +1,17 @@
+{
+  "env": {
+    "id": "rs-other-pair-too-long",
+    "kind": "req.rules.set",
+    "v": 3,
+    "time": "20261231T190000Z",
+    "sender": "operator",
+    "until": "20261231T190500Z",
+    "reply": "_INBOX.operator.rs-other-pair-too-long"
+  },
+  "body": {
+    "key": "builder.step_jobs.build-host-aaaaaaaaaaaaaaaaaaaaa.demo.lib_rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+    "value": 1,
+    "reason": "a name past its limit",
+    "by": "operator"
+  }
+}

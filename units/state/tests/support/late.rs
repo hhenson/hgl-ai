@@ -409,3 +409,81 @@ async fn a_comment_whose_task_is_settled_takes_no_copy_from_a_late_link() {
         fold_both(name, &events, first, late, late).await;
     }
 }
+
+/// The numbers of the points in the saved picture, and its bytes.
+async fn saved_points(c: &Ctx) -> (Vec<u64>, u64) {
+    let head = get(c, HEAD).await;
+    let sections = head["sections"].as_array().unwrap().iter();
+    let links = sections.filter_map(|s| {
+        let name = s["name"].as_str().unwrap();
+        name.strip_prefix("point/")?.strip_suffix("/link")
+    });
+    let mut points: Vec<_> = links.map(|n| n.parse().unwrap()).collect();
+    points.sort_unstable();
+    let sizes = head["sizes"].as_object().unwrap().values();
+    (points, sizes.map(|n| n.as_u64().unwrap()).sum())
+}
+
+#[tokio::test]
+async fn a_picture_over_its_limit_is_saved_without_its_oldest_points() {
+    let of = |mut v: Value, pr: u64| {
+        v["env"]["about"]["pr"] = json!(pr);
+        v
+    };
+    let mut events = vec![filler(17)];
+    for pr in [18, 20, 22] {
+        events.push(of(unlinked(REVIEW, "changes-with-text"), pr));
+        events.push(filler(100 + pr));
+    }
+    let run = async |p: Projector| {
+        let (_, c, hub) = counted();
+        for (n, event) in events.iter().enumerate() {
+            apply(&p, &c, event.clone(), n as u64 + 1).await;
+        }
+        (c, hub)
+    };
+    let (c, _) = run(Projector::saving_every(1)).await;
+    let (points, bytes) = saved_points(&c).await;
+    assert_eq!(points, [0, 1, 2]);
+
+    let last = events.len() as u64;
+    // Each restart reads what the saved picture has not. The place of the first event of
+    // pull request 18 is 2, and that of 22 is 6.
+    for (pr, first) in [(18, 1), (22, 6)] {
+        let (c, hub) = run(Projector::saving_every(1).within(bytes - 1)).await;
+        let (points, now) = saved_points(&c).await;
+        assert_eq!(points, [1, 2]);
+        assert!(now < bytes, "{now} and {bytes}");
+        entries(&hub);
+        let link = of(opening(), pr);
+        apply(&Projector::default(), &c, link.clone(), last + 1).await;
+        assert_eq!(entries(&hub).into_iter().min(), Some(first), "{pr}");
+        let (_, whole) = context();
+        for (n, event) in events.iter().chain([&link]).enumerate() {
+            let p = Projector::default();
+            apply(&p, &whole, event.clone(), n as u64 + 1).await;
+        }
+        assert_eq!(picture(&c).await, picture(&whole).await, "{pr}");
+    }
+
+    // What does not fit without points is not saved at all, and the last picture stays.
+    let (c, _) = run(Projector::saving_every(1)).await;
+    let before = c.hub.doc_get(&format!("doc.state.{HEAD}")).await.unwrap();
+    let parts = get(&c, saved::FOLDS).await;
+    let p = Projector::saving_every(1).within(1);
+    apply(&p, &c, filler(300), last + 1).await;
+    let after = c.hub.doc_get(&format!("doc.state.{HEAD}")).await.unwrap();
+    assert_eq!(after, before);
+    assert_eq!(get(&c, saved::FOLDS).await, parts);
+    saved::assert_whole(&c, env!("HGL_STATE_FOLD")).await;
+    let checks = p.checks(&c).await;
+    let check = checks
+        .iter()
+        .find(|check| check.name == "saved picture")
+        .unwrap();
+    assert!(
+        check.detail.contains("state.picture_bytes"),
+        "{}",
+        check.detail
+    );
+}

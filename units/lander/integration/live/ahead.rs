@@ -1813,14 +1813,18 @@ mod train {
         Ok(())
     }
 
-    /// Its gate ran on the merge, and a scoped single proves work on the head.
+    /// Its gate ran on the merge, and a scoped single proves work on the head. So it
+    /// keeps v1 where v9 is not written, whatever `write_scoped` says.
     #[tokio::test]
     async fn only_one_ready_member_uses_the_single_landing_contract() -> Result<()> {
-        for scoped in [false, true] {
+        for lines in [
+            "",
+            "write_scoped=true",
+            "write_v9_repositories=['demo']",
+            "write_scoped=true\nwrite_v9_repositories=['other']",
+        ] {
             let (run, _) = repository(&["src/a"], 1).await?;
-            if scoped {
-                run.fleet.scoped()?;
-            }
+            run.fleet.lander(lines)?;
             let (members, _) = run.lander.preview_train_gate("demo").await?;
             pass_tip(&run, &members[0]).await?;
             assert!(run.lander.exercise_train("demo").await?);
@@ -1839,6 +1843,132 @@ mod train {
             assert_eq!(run.fleet.on(MAIN).await?, members[0].merge);
             run.running.stop().await?;
         }
+        Ok(())
+    }
+
+    async fn passed_one() -> Result<(Run, Vec<Staged>)> {
+        let (run, _) = repository(&["src/a"], 1).await?;
+        run.fleet.scoped_one()?;
+        let (members, _) = run.lander.preview_train_gate("demo").await?;
+        assert_eq!(members.len(), 1);
+        pass_tip(&run, &members[0]).await?;
+        Ok((run, members))
+    }
+
+    /// The receiver refuses v9 by such rules, so every further try would fail.
+    #[tokio::test]
+    async fn a_listed_repository_keeps_v1_once_its_rules_withdraw_the_full_gate() -> Result<()> {
+        for (proof, version) in [("compile", 1), ("full", 9)] {
+            let (run, members) = passed_one().await?;
+            let rules = run.fleet.hub("rules");
+            let mut doc = rules.doc_get("doc.rules.rules").await?.unwrap();
+            doc.value["lander"]["group_proof"] = json!({"Demo":proof});
+            rules
+                .doc_update("doc.rules.rules", doc.value, doc.revision)
+                .await?;
+            assert!(run.lander.exercise_train("demo").await?);
+            let sent = attempts(&run.fleet.rig.primary);
+            assert_eq!(sent[0]["v"], version);
+            assert_eq!(run.fleet.on(MAIN).await?, members[0].merge);
+            landed_one(&run, &members[0]);
+            run.running.stop().await?;
+        }
+        Ok(())
+    }
+
+    /// The one event of a repository train of one, and its one push.
+    fn landed_one(run: &Run, member: &Staged) {
+        assert_eq!(attempts(&run.fleet.rig.primary).len(), 1);
+        let events = stated(&run.hub, LANDED);
+        let [event] = &events[..] else {
+            panic!("not one event: {events:?}");
+        };
+        assert_eq!(event.env.about.as_ref().unwrap().pr, Some(member.pr));
+        assert!(event.body.get("train_remaining").is_none());
+        assert_eq!(
+            event.body["merge"],
+            json!({
+                "previous_main":member.main,
+                "merge_commit":member.merge,
+                "resulting_main":member.merge
+            })
+        );
+    }
+
+    /// Cut before its event, it settles after a restart from the saved mark.
+    #[tokio::test]
+    async fn a_scoped_repository_train_of_one_names_its_task_and_lands_once() -> Result<()> {
+        for cut in [false, true] {
+            let (run, members) = passed_one().await?;
+            let member = &members[0];
+            if cut {
+                run.hub.cut(LANDED, 0);
+                assert!(run.lander.exercise_train("demo").await.is_err());
+                assert!(landings(&run.hub).is_empty());
+            } else {
+                assert!(run.lander.exercise_train("demo").await?);
+            }
+            assert_eq!(run.fleet.on(MAIN).await?, member.merge);
+            let sent = attempts(&run.fleet.rig.primary);
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0]["v"], 9);
+            let land = &sent[0]["land"];
+            assert_eq!(land["mode"], "repository");
+            assert_eq!(land["repo"], "demo");
+            assert!(land.get("gate").is_none());
+            assert_eq!(
+                (&land["base"], &land["tip"]),
+                (&json!(member.main), &json!(member.merge))
+            );
+            assert_eq!(land["tree"], member.tree);
+            let [named] = &land["members"].as_array().unwrap()[..] else {
+                panic!("not one member: {land}");
+            };
+            assert_eq!((&named["pr"], &named["issue"]), (&json!(34), &json!(12)));
+            assert_eq!(named["head"], member.head);
+            let saved = run.hub.writes().into_iter().filter(|w| w.name == KEY);
+            let mut marks = saved.filter_map(|w| {
+                let mark = w.value.pointer("/attempt/train/attempt")?;
+                Some(mark.clone())
+            });
+            assert_eq!(marks.next_back().as_ref(), Some(&sent[0]));
+            let run = run.restarted().await?;
+            caught_up(&run).await?;
+            assert!(!run.lander.exercise_train("demo").await?);
+            landed_one(&run, member);
+            assert_eq!(run.fleet.asks().await?, json!([]));
+            run.running.stop().await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn renewal_reads_a_repository_train_of_one_from_its_mark() -> Result<()> {
+        let (run, members) = passed_one().await?;
+        let at = cut_receipt(&run, &members, 9, Value::Null).await?;
+        let mut run = run.restarted().await?;
+        receipt_repaired(&mut run, &members, at).await?;
+        landed_one(&run, &members[0]);
+        run.running.stop().await?;
+        Ok(())
+    }
+
+    /// The operator states the landing where the new primary lacks the mark.
+    #[tokio::test]
+    async fn a_set_aside_states_a_repository_train_of_one_on_another_primary() -> Result<()> {
+        let (run, members) = passed_one().await?;
+        run.hub.cut(LANDED, 0);
+        assert!(run.lander.exercise_train("demo").await.is_err());
+        super::super::queue_renew::edit(&run.fleet, |raw| {
+            raw["attempt"]["state"] = json!("Dispatched");
+        })
+        .await?;
+        let receiver = replace_primary(&run, false).await?;
+        run.fleet.clock.advance(TTL);
+        let mut journal = decide_train(&run, receiver, true).await?;
+        journal.finish(&run.fleet.rig.restart().await?).await?;
+        landed_one(&run, &members[0]);
+        run.running.stop().await?;
         Ok(())
     }
 
@@ -3240,11 +3370,14 @@ mod train {
                 Outcome::Missed
             }),
         };
+        let raw = h.doc_get(KEY).await?.unwrap().value;
+        let members = raw["attempt"]["train"]["attempt"]["land"]["members"].as_array();
+        let members: Vec<_> = members.unwrap().iter().map(|m| m["pr"].clone()).collect();
         let tail = h.stream_state("evt.>").await?;
         let (_, aside) = journal
             .set_aside(by, &item, &tail, &remote, &named, &|| Ok(()))
             .await?;
-        assert_eq!(aside["members"], json!([34, 35, 36]));
+        assert_eq!(aside["members"], json!(members));
         Ok(())
     }
 

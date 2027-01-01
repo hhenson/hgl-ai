@@ -34,6 +34,8 @@ Nightly tests show as switched off until the second step of #5874.
 
 At startup, on leaving a pause and every `progress_seconds` (default 300),
 the coordinator can ask the event consumer to reconsider waiting tasks.
+It asks also while a review is open and no task waits, since this round alone
+looks at each open review (#8273).
 It reads the current queue, bindings, questions and holds through ordinary
 admission. No wait expires a question or authorizes repeating a bind.
 Existing retry timers (#3908) continue to own outstanding requests.

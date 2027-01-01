@@ -321,8 +321,8 @@ async fn answered_now(p: &Player, ctx: &Ctx) -> (usize, usize, usize) {
     let d = revoke("bridge.host-b", 30);
     assert_eq!(d.handle(ctx, &answer).await, Handled::Done);
     let today = ctx.hub.stream_state("evt.forge.pr").await.unwrap().created;
-    let pool = ctx.hub.doc_get("doc.coordinator.pool").await.unwrap();
-    let proofs = pool.unwrap().value["row"]["proofs"].clone();
+    let row = row::saved(ctx).await;
+    let proofs = row["proofs"].clone();
     let seen = &proofs["seen"][answer.env.id.as_str()];
     assert_eq!(seen["origin"]["created"], json!(today));
     let evts = proofs["evts"].as_array().unwrap().len();
@@ -353,7 +353,7 @@ async fn an_evt_that_goes_while_its_event_is_handled_is_known() {
         if between {
             let hub = p.hub.clone();
             let remade = Box::pin(async move { hub.remake_stream("EVT") });
-            let pool: altered::Call = |name, read| name == "doc.coordinator.pool" && read.is_null();
+            let pool: altered::Call = |name, read| name == POOL && read.is_null();
             play(&during(&ctx, pool, remade), &asked).await;
         } else {
             p.hub.remake_stream("EVT");
@@ -433,8 +433,8 @@ async fn an_answer_of_a_later_evt_needs_the_history_of_its_own() {
             play(&ctx, &seat).await;
             if what == "migrated" {
                 // Only what the row keeps of the seat tells of that EVT.
-                revise(&p, "coordinator", "doc.coordinator.pool", |pool| {
-                    let proofs = &mut pool["row"]["proofs"];
+                row::edit(&p, |row| {
+                    let proofs = &mut row["proofs"];
                     let seen = &proofs["observed"]["review-final"]["origin"];
                     assert!(seen["created"].is_string());
                     let proofs = proofs.as_object_mut().unwrap();
@@ -943,8 +943,8 @@ fn signoff_notes(p: &Player) -> Vec<u64> {
 
 /// Whether a signoff is still asked for.
 async fn signoff_due(ctx: &Ctx) -> bool {
-    let pool = ctx.hub.doc_get("doc.coordinator.pool").await.unwrap();
-    !pool.unwrap().value["row"]["routing"]["signoff"].is_null()
+    let row = row::saved(ctx).await;
+    !row["routing"]["signoff"].is_null()
 }
 
 #[tokio::test]
@@ -974,8 +974,8 @@ async fn a_signoff_that_states_its_request_needs_no_history_from_before_it() {
             assert!(!signoff_due(&ctx).await);
         }
         // A row from before the field was read takes it from a redelivery.
-        revise(&p, "coordinator", "doc.coordinator.pool", |v| {
-            let seen = &mut v["row"]["proofs"]["seen"][last.env.id.as_str()];
+        row::edit(&p, |row| {
+            let seen = &mut row["proofs"]["seen"][last.env.id.as_str()];
             let seen = seen.as_object_mut().unwrap();
             assert!(seen.remove("signoff_request").is_some());
         })

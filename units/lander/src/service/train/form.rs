@@ -7,14 +7,14 @@ impl Lander {
     /// A look with the reads that the members share. The future is made here, out of the
     /// deep stack of the forming.
     #[inline(never)]
-    fn previewed<'f>(
+    pub(in super::super) fn previewed<'f>(
         &'f self,
         lane: &'f mut Lane,
         s: &'f Settings,
         ask: &'f LandAsk,
         path_failure: Option<(String, anyhow::Error)>,
         survey: &'f crate::journal::Survey,
-    ) -> futures::future::LocalBoxFuture<'f, Result<Looked>> {
+    ) -> futures::future::BoxFuture<'f, Result<Looked>> {
         let work = self.look(lane, s, ask, path_failure, Some(survey));
         Box::pin(crate::git::preview(work))
     }
@@ -29,7 +29,7 @@ impl Lander {
         asks: &'f [(LandAsk, (usize, usize))],
         refused_visits: &'f BTreeSet<u64>,
         formation: Formation<'f>,
-    ) -> futures::future::LocalBoxFuture<'f, Result<()>> {
+    ) -> futures::future::BoxFuture<'f, Result<()>> {
         Box::pin(self.formed(lane, r, s, asks, refused_visits, formation))
     }
 
@@ -171,7 +171,7 @@ impl Lander {
                 !lane.main_wait.contains_key(&a.request) && !refused_visits.contains(&a.pr)
             })
             .map(|(a, _)| (a.pr, a.task(), risk::Issues::new()));
-        Box::pin(survey.select(self, s, &lane.repo, evidence)).await?;
+        Box::pin(survey.select(self, &lane.repo, evidence)).await?;
         let width = s.figures.train_reads as usize;
         for (index, &entry) in ordered.iter().enumerate() {
             let (ask, place) = entry;
@@ -260,7 +260,8 @@ impl Lander {
             }
             if let Some((end, why)) = judged.standing.end() {
                 ensure!(!lane.unread, "incomplete train history");
-                self.tell(ask, &judged.status(ask, *place)?).await?;
+                let body = Box::pin(self.status_now(ask, &mut judged, *place)).await?;
+                self.tell(ask, &body).await?;
                 if finish(lane, ask, &mut view, &judged, end, &why, &mut reviews).await? {
                     queued.retain(|a| a.request != ask.request);
                     continue;
@@ -583,9 +584,9 @@ impl Lander {
                 following.clear();
                 if candidates.is_empty() {
                     // The next look can say less: why each one left is told here.
-                    for (ask, place, judged) in &statuses {
+                    for (ask, place, judged) in &mut statuses {
                         if grouped.contains(&&ask.request) {
-                            let body = judged.status(ask, *place)?;
+                            let body = Box::pin(self.status_now(ask, judged, *place)).await?;
                             self.tell(ask, &body).await?;
                             lane.told.insert(ask.request.clone(), body);
                         }
@@ -593,7 +594,7 @@ impl Lander {
                     // Where the intake is behind that news, it wakes the lane once it has it.
                     // A look before that would find the same group.
                     lane.train.as_mut().expect("preview").again =
-                        self.history.lock().await.through() >= news;
+                        self.evidence.read().through() >= news;
                     return Ok(());
                 }
             }
@@ -760,11 +761,7 @@ impl Lander {
             // reviewed plan of a unit absent from the comparison base.
             if cfg.is_none() || gate.search.is_some() {
                 let remote = lane.remotes.as_ref().context("no Git remotes")?;
-                (_, train.planned) = tip
-                    .unit_plan(gate, async |files| {
-                        crate::git::preview(remote.ws.texts(files)).await
-                    })
-                    .await?;
+                (_, train.planned) = crate::git::preview(tip.unit_plan(gate, &remote.ws)).await?;
             }
             train.targets = gate.whole()?;
         }
@@ -1009,7 +1006,7 @@ impl Lander {
             if remote.ws.remote_ref(&remote.forge, MAIN).await?.as_ref() != Some(main) {
                 return Ok(());
             }
-            let made = self.history.lock().await.made();
+            let made = self.evidence.read().made();
             let mut slot = r.slot.lock().await;
             let journal = self.journal(&mut slot, &lane.repo, &s.figures).await?;
             let record = failure.evidence(self.hub.as_ref()).await?;
@@ -1148,6 +1145,13 @@ impl Lander {
         }
         let train = lane.train.as_mut().expect("preview");
         train.see_passed_over(asks.iter().map(|(ask, _)| ask), &lane.passed_over);
+        // Here the group is settled and saved, so this look delays neither.
+        for (ask, _, judged) in &mut statuses {
+            if judged.minimum_elsewhere() {
+                self.keep_lease(&lane.repo, r, s).await?;
+                self.minimum_on_main(lane, s, ask, judged, &survey).await;
+            }
+        }
         let train = lane.train.as_ref().expect("preview");
         for (ask, place, mut judged) in statuses {
             train.describe(ask.pr, &mut judged);
@@ -1166,7 +1170,7 @@ impl Lander {
                     .standing
                     .replace(5, on(5, solo::reason(*waited, limits)));
             }
-            let body = judged.status(ask, place)?;
+            let body = Box::pin(self.status_now(ask, &mut judged, place)).await?;
             if lane.told.get(&ask.request) != Some(&body) {
                 if let Some(note) = train.notes.get(&ask.pr) {
                     tracing::info!(repo=%ask.repo,pr=ask.pr,position=?train.members.iter().position(|m|m.staged.pr==ask.pr).map(|i|i+1),work=%note,"stack progress");
