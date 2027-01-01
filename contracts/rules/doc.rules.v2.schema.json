@@ -1363,6 +1363,8 @@
               "alive_for": {"type": "integer", "minimum": 2, "maximum": 3600},
               "ready_ask": {"type": "integer", "minimum": 1, "maximum": 300},
               "warm_wait": {"type": "integer", "minimum": 0, "maximum": 86400, "description": "Added (hgl-ai#8137). The longest expected wait on the host that compiled an author's change before, for which the next build of that change still goes there. Default 300."},
+              "author_wait": {"type": "integer", "minimum": 0, "maximum": 604800, "description": "Added (hgl-ai#8310). How long a build that an author asked for may wait in the queue before it ends with the answer that there is no place. Default 0: off."},
+              "author_late": {"type": "integer", "minimum": 60, "maximum": 604800, "description": "Added (hgl-ai#8310). The wait of the oldest queued build of an author from which the host reports it as late. Default 1800."},
               "reread": {"type": "integer", "minimum": 1, "maximum": 3600},
               "kept_retry": {"type": "integer", "minimum": 1, "maximum": 3600},
               "owner_retry": {"type": "integer", "minimum": 1, "maximum": 3600},
