@@ -113,9 +113,9 @@ seat's.
 - A bind that starts a worker's next life waits until the clearing of the last is stated.
 - The listing of the trees also names a turn that the other bridge runs. To free a claim
   takes the lock that a role needs, so the tree of a task has a lock between the bridges,
-  `DATA/seats/HOST=REPO=ISSUE.lock`. A turn has it from its admission until its command
-  ends, and a claim is freed only under it (`claims.rs`). A turn that finds it taken is
-  not begun, and its note waits. A topic's close does not take it: one that ends busy runs
+  `DATA/seats/HOST=REPO=ISSUE.lock`. A turn has it from its admission until
+  its command has ended and its result is handled, and a claim is freed only under it
+  (`claims.rs`). A turn that finds it taken is not begun, and its note waits. A topic's close does not take it: one that ends busy runs
   again.
 - A request about a turn or a wait of such a seat goes to the host's own mailbox,
   `doc.bridge.run.HOST`. Both read it, and the one that has the lock answers.
@@ -138,16 +138,21 @@ seat's.
   take the seat for a `ready` or a `seat renew`, and both would act for it. So a wait does
   not close it.
 - A turn admitted for a task's tree adds the lock of that tree, from its admission until its
-  command has ended, also between the tries of a start. The other turns there share it. A
-  turn with no such tree has none.
-- A command that runs adds its endpoint with the connections to it, its request file and two
-  pipes. Between the tries of a start none of these is open.
-- A result with a closing message (`last_message`) adds one temporary file for its text
-  (`role_service/output.rs`). It outlives the command: it closes once the turn's end is
-  written, and stays while that write is tried again. An empty text, or one over the limit of
-  the spool, keeps none.
-- A chore that runs a command adds its request file and one pipe, and a `roles follow` the
-  lock of its tree, until its cleanup is done.
+  result is handled and the result's messages are sent, also between the tries of a start. The
+  other turns there share it. A turn with no such tree has none.
+- A turn whose command has started adds the socket of its endpoint and its request file, both
+  until its result is handled, and the connections to the endpoint and two pipes, which close
+  with the command. Between the tries of a start none of these is open.
+- A result can add one temporary file, for the text of its closing message
+  (`role_service/output.rs`). There is none where the text is empty or over the limit, or where
+  the file cannot be made or written, as with no open file left. It closes once the turn's end
+  is written, and stays while that write is tried again.
+- A chore that runs a command, or a follow command, adds a pipe until the output is read or
+  given up, and its request file until the request returns, after the first cleanup at the
+  latest.
+- A follow command also has the lock of its tree alone, from before it starts until its result
+  is handled. Where the first cleanup fails, the lock stays through the retries until one
+  succeeds.
 
 ## The gentle stop
 
@@ -167,7 +172,7 @@ seat's.
 - No time limit of its own ends a turn that hangs: cap ends the model's run, and
   `bridge end turn` the rest. The request goes to the new bridge, which passes it on.
 - From the signal on no turn starts, also in a step that the seat loop is at.
-- A last turn keeps the lock of its tree until its command ends. No free is tried again;
+- A last turn keeps the lock of its tree until its result is handled. No free is tried again;
   one already under way may be interrupted when the bridge exits, and the next bridge
   retries each remaining claim from its recovery and first listing of the trees.
 - An outage of the hub is waited out through one late renewal while a turn runs, and not at all

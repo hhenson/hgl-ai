@@ -23,7 +23,7 @@ pub(super) struct Job {
     /// What the answer is about, where the note asks a designer's topic for a contract
     /// read ([`work::contract_read`]).
     pub read: Option<kit::About>,
-    /// The lock of the task's tree, for as long as the command runs.
+    /// The lock of the task's tree, until the result of the command is handled.
     pub tree: Option<Arc<SeatLock>>,
     /// For the turn to be given back, where its command never runs.
     pub undo: give_back::Undo,
