@@ -974,13 +974,43 @@ pub(crate) fn rows(sys: &dyn System, host: &Host, s: &Settings) -> Vec<Check> {
 /// Doctor's rows of what root's step moved to its own directory from a seat home
 /// (`install mac-pairs`).
 pub(crate) fn seat_rows(sys: &dyn System, host: &Host, s: &Settings) -> Vec<Check> {
-    ["bridge", crate::hub::DEPLOY]
+    let services = ["bridge", crate::hub::DEPLOY]
         .into_iter()
         .filter_map(|app| match handed_over(host, app) {
             Ok(false) => None,
             there => Some(rolled(sys, host, &s.user, app, there).0),
+        });
+    services.chain(command_rows(host, s)).collect()
+}
+
+/// Doctor's rows of the commands that deploy rolls here: whether this login starts them from there.
+pub(crate) fn command_rows(host: &Host, s: &Settings) -> Vec<Check> {
+    let row = |name: &str| -> Result<Option<Check>> {
+        if !handed_over(host, name)? {
+            return Ok(None);
+        }
+        let program = units(&host.home)?.join(name).join("bin").join(name);
+        let title = format!("{name} place");
+        Ok(Some(if crate::pair::in_place(host, s, name, &program)? {
+            Check::ok(
+                title,
+                "deploy rolls it, and this login starts it from there",
+            )
+        } else {
+            Check::warn(
+                title,
+                "deploy rolls it, but this login still starts the staged program",
+                format!("install pair {name}"),
+            )
+        }))
+    };
+    let rows = crate::pair::COMMANDS.into_iter().filter_map(|name| {
+        row(name).unwrap_or_else(|e| {
+            let fix = format!("install pair {name}");
+            Some(Check::fail(format!("{name} place"), format!("{e:#}"), fix))
         })
-        .collect()
+    });
+    rows.collect()
 }
 
 /// The row of a unit that deploy rolls here, and its program if that runs.
@@ -1102,7 +1132,7 @@ pub(super) fn health(sys: &dyn System, host: &Host, app: &str, exe: &Path) -> Ve
 }
 
 #[cfg(test)]
-pub(super) mod home {
+pub(crate) mod home {
     use super::*;
     use hgl_ai_kit::testing::hub_process::OwnedDir;
 

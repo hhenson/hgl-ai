@@ -927,8 +927,9 @@ esac
         cfg.insert(name.into(), table.into());
         // The agent asks a unit without a service for its health with this file, and tree's
         // wants its table. No other of them does.
+        // On a Mac root's step is for the file as the plan has it, so only where tree is rolled.
         if agent
-            && host.role == Role::Hub
+            && (host.role == Role::Hub || served(&p.settings).contains_key("tree"))
             && let Some(tree) = host.tables.get("tree")
         {
             cfg.insert("tree".into(), tree.clone());

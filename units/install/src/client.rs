@@ -1768,8 +1768,13 @@ impl Host {
         // program than its journal has: the unit is `broken` then, and holds every roll.
         for (unit, binary) in &rolled {
             // A Mac's agent is staged with its units before root makes their places. Until then
-            // it can roll none of them.
-            if self.role == Role::Seat && !mac::handed_over(self, unit)? {
+            // it can roll none of them. A command is the login's own until its launchers are
+            // there: what the agent rolls is another file, and `keeps_place` guards those.
+            if self.role == Role::Seat
+                && (!mac::handed_over(self, unit)?
+                    || crate::pair::COMMANDS.contains(&unit.as_str())
+                        && crate::pair::launcher(self, &settings, unit)?.is_none())
+            {
                 continue;
             }
             ensure!(

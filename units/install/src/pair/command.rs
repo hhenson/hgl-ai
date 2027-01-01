@@ -1,6 +1,9 @@
 //! A unit without a service in its protected directory (hgl-ai#7287). Each file of the login
 //! that held its program becomes a launcher of the one that root and deploy's helper alone can
 //! write, so a roll needs nothing of the login: the next call has the new version.
+//!
+//! On a Mac (hgl-ai#7292) root's step fills the place and gives it to deploy's agent at once. So
+//! there only the launchers are left to do, and what the place has is deploy's alone.
 use super::*;
 use crate::{
     client::Settings,
@@ -83,7 +86,8 @@ pub fn in_place(host: &Host, settings: &Settings, name: &str, program: &Path) ->
 
 /// The host file that deploy's agent gives a program which it asks for its health.
 fn host_file(host: &Host) -> PathBuf {
-    let agent = host.base.join(format!("services/{AGENT}.toml"));
+    let app = if host.role == Role::Hub { AGENT } else { ALONE };
+    let agent = host.base.join(format!("services/{app}.toml"));
     if there(agent.clone()) {
         agent
     } else {
@@ -111,15 +115,16 @@ pub(super) fn staged_cap(host: &Host) -> Result<Option<Cmd>> {
 }
 
 /// The profiles of a turn and of a worker's step, each with the host file of its cap. `files` are
-/// the host file and those of the staged workers, or copies with their names.
-pub(super) fn confined_runs(files: &[PathBuf]) -> Result<Vec<(&'static str, &Path)>> {
+/// the host file and those of the staged workers, or copies with their names. The workers of a Mac
+/// have another login, whose cap and commands are its own.
+pub(super) fn confined_runs(role: Role, files: &[PathBuf]) -> Result<Vec<(&'static str, &Path)>> {
     let (host, workers) = files.split_first().context("no host file")?;
     let mut runs = vec![("seat", &**host)];
     for file in workers {
         let tests = file.ends_with("tester.toml");
         runs.push((if tests { "test" } else { "build" }, file));
     }
-    if workers.is_empty() {
+    if workers.is_empty() && role == Role::Hub {
         runs.push(("build", host));
     }
     Ok(runs)
@@ -134,7 +139,7 @@ pub(super) fn start_confined(host: &Host, program: &Path, files: &[PathBuf]) -> 
     let dir = host.base.join(format!(".check-{}", new_id()));
     host.managed.mkdir(&dir)?;
     let run = || -> Result<bool> {
-        for (profile, file) in confined_runs(files)? {
+        for (profile, file) in confined_runs(host.role, files)? {
             let file = file.to_str().context("host file path")?;
             let cmd = cap.clone().env("HGL_AI_HOST_FILE", file).args([
                 "cap",
@@ -323,7 +328,7 @@ fn put_places(unit: &Unit, host: &mut Host, places: Option<Places>) -> Result<()
 /// asked with the places in the files that it reads, which are returned where they lack them.
 fn works(unit: &Unit, host: &Host, io: &impl Io) -> Result<Option<Places>> {
     let name = &unit.name;
-    ready(unit, io, |_| String::new())?;
+    settled(unit, io)?;
     let said = io.health(host, &unit.program);
     said.and_then(|said| healthy(name, &said)).with_context(|| {
         format!(
@@ -334,6 +339,28 @@ fn works(unit: &Unit, host: &Host, io: &impl Io) -> Result<Option<Places>> {
         )
     })?;
     confined_places(unit, host, io)
+}
+
+/// No roll is under way, and the helper vouches for what is in the place.
+fn settled(unit: &Unit, io: &impl Io) -> Result<()> {
+    if unit.served {
+        // Root's step has asked for the rest, and the login has no right to.
+        return unit.installed(io).map(drop);
+    }
+    ready(unit, io, |_| String::new())
+}
+
+/// Deploy alone changes the place from root's step on, so what is there is the newer one. Where the
+/// login has another program, a person names the release that it then starts.
+fn accepted(unit: &Unit, io: &impl Io, release: Option<&str>) -> Result<()> {
+    let (name, now) = (&unit.name, unit.installed(io)?);
+    let same = unit.staged()? == fs::read(&unit.program)?;
+    ensure!(
+        release.map_or(same, |release| release == now),
+        "the place of {name} has {now}, and the staged program is another one. To start {now}: \
+         install pair {name} --release {now}"
+    );
+    Ok(())
 }
 
 /// A pending sign-in has asked the adaptor that is there now what it can do.
@@ -372,7 +399,7 @@ pub(super) fn switch(
              roll {name}@COMMIT --reason TEXT"
         );
         report!("{name} runs from its place already");
-        ready(unit, io, |_| String::new())?;
+        settled(unit, io)?;
         // Such as one that moved while no cap was staged.
         if lacks {
             let places = confined_places(unit, host, io)?;
@@ -385,10 +412,12 @@ pub(super) fn switch(
         "a replacement was interrupted. Repeat its stage first"
     );
     host.whole_beside(&settings, &unit.copies)?;
-    if launched < unit.copies.len() {
+    if launched < unit.copies.len() && !unit.served {
         unit.unserved(host, io, "until it runs from its place")?;
     }
-    if launched == 0 {
+    if launched == 0 && unit.served {
+        accepted(unit, io, release)?;
+    } else if launched == 0 {
         unit.mend(io)?;
         if let Some(newer) = unit.wanted(io, release)? {
             unit.fill(io, &newer)?;
@@ -401,7 +430,11 @@ pub(super) fn switch(
     put_places(unit, host, places)?;
     host.put_launchers(&unit.copies, &text)?;
     report!("{name} runs from {}", unit.program.display());
-    report!("next: give {name} to deploy's agent, in [deploy.agent.units.{name}], and restart it");
+    if !unit.served {
+        report!(
+            "next: give {name} to deploy's agent, in [deploy.agent.units.{name}], and restart it"
+        );
+    }
     Ok(())
 }
 
@@ -417,7 +450,9 @@ pub(super) fn back(unit: &Unit, host: &mut Host, io: &impl Io) -> Result<()> {
             || host.is_moving(&settings, &unit.copies, &text),
         "{name} does not run from its place here"
     );
-    unit.unserved(host, io, "first")?;
+    if !unit.served {
+        unit.unserved(host, io, "first")?;
+    }
     let release = unit.installed(io)?;
     let program = fs::read(&unit.program)?;
     let _held = no_sign_in(host, name)?;

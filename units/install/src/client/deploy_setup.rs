@@ -6,7 +6,8 @@
 //!
 //! A Mac has the agent alone, and it is staged before root makes those directories
 //! (hgl-ai#7306). So its table comes from the staged services of both homes, and the public
-//! half of the key from the hub's host.
+//! half of the key from the hub's host. There `--units` names the commands of the seat home that
+//! the agent rolls too (hgl-ai#7292).
 use super::{
     Host, Role, Settings, digest, image, keep_secret, launch, mac, platform, programs, secret,
 };
@@ -383,12 +384,64 @@ pub(super) fn render(
     }
 }
 
+/// Put the commands that `--units` names into what the agent of a Mac rolls, and no others. Without
+/// it they stay as they are staged. What is staged and left out is said.
+fn mac_commands(
+    host: &Host,
+    settings: &Settings,
+    given: &Given,
+    units: &Path,
+    handed_over: bool,
+    rolled: &mut toml::Table,
+) -> Result<String> {
+    let is_command = |name: &str| pair::COMMANDS.contains(&name);
+    let is_staged = |name: &str| !settings.copies(host, name).is_empty();
+    if let Some(named) = &given.units {
+        for name in named {
+            ensure!(
+                is_command(name),
+                "--units names the commands that deploy rolls on a Mac, and {name} is none of {}. \
+                 Its services come from what is staged",
+                pair::COMMANDS.join(", ")
+            );
+            ensure!(is_staged(name), "{name} is not staged in this home");
+        }
+        let had = rolled.keys().filter(|name| is_command(name));
+        let had: std::collections::BTreeSet<_> = had.cloned().collect();
+        ensure!(
+            !handed_over || had == named.iter().cloned().collect(),
+            "root's step was for the commands {}. For others go back first (install mac-pairs, back)",
+            shown(had.iter())
+        );
+        rolled.retain(|name, _| !is_command(name) || named.iter().any(|n| n == name));
+        for name in named {
+            if !rolled.contains_key(name) {
+                rolled.insert(name.clone(), place(name, &units.join(name))?.into());
+            }
+        }
+    }
+    let left = pair::COMMANDS.into_iter();
+    let left = left.filter(|name| is_staged(name) && !rolled.contains_key(*name));
+    let left: Vec<_> = left.map(String::from).collect();
+    if left.is_empty() {
+        return Ok(String::new());
+    }
+    let back = if handed_over {
+        "go back first (install mac-pairs, back), then "
+    } else {
+        ""
+    };
+    Ok(format!(
+        "# Left out: the commands {}. To have some rolled, {back}name all of those: --units A,B\n",
+        shown(left.iter())
+    ))
+}
+
 /// The agent of a Mac. Its home has no signer and makes no key.
 fn render_mac(host: &Host, settings: &Settings, machine: &str, given: &Given) -> Result<String> {
     ensure!(
-        given.places.is_none() && given.units.is_none() && given.observe.is_none(),
-        "--units, --observe and --places are for the hub's host. On a Mac the units are beside the \
-         home, and root's step decides which"
+        given.places.is_none() && given.observe.is_none(),
+        "--observe and --places are for the hub's host. On a Mac the units are beside the home"
     );
     host.whole(settings)?;
     let units = mac::units(&host.home)?;
@@ -446,6 +499,7 @@ fn render_mac(host: &Host, settings: &Settings, machine: &str, given: &Given) ->
             "# Left out: {name}, {why}. To have it rolled, {back}{stage}run this again{build}.\n"
         );
     }
+    notes += &mac_commands(host, settings, given, &units, handed_over, &mut rolled)?;
     if !handed_over && !rolled.contains_key(DEPLOY) {
         rolled.insert(DEPLOY.into(), place(DEPLOY, &units.join(DEPLOY))?.into());
     }
@@ -1482,6 +1536,93 @@ mod tests {
         p.settings.program.remove("bridge");
         let kept = p.print().unwrap();
         assert!(!kept.contains("# Left out: bridge"), "{kept}");
+    }
+
+    /// hgl-ai#7292
+    #[test]
+    fn a_mac_rolls_the_commands_that_are_named_until_roots_step() {
+        let mut p = Mac::new(&["bridge"]);
+        for name in ["roles", "tree"] {
+            let pin: launch::Pin = toml::from_str("sha='x'\nexecutable=true").unwrap();
+            let at = p.host.home.join("bin").join(name);
+            let at = match name {
+                "roles" => p.host.base.join("services/bin/roles"),
+                _ => at,
+            };
+            let key = at.strip_prefix(&p.host.home).unwrap().to_str().unwrap();
+            p.settings.files.insert(key.into(), pin);
+        }
+        let units = |text: &str| Some(list("--units", text).unwrap());
+        // Nobody gets one without asking: its launchers are a step of their own.
+        let text = p.print().unwrap();
+        assert_eq!(rolled(&text), ["bridge", "deploy"]);
+        let note = "# Left out: the commands roles,tree. To have some rolled, name all";
+        assert!(text.contains(note), "{text}");
+
+        p.given.units = units("tree");
+        let text = p.print().unwrap();
+        assert_eq!(rolled(&text), ["bridge", "deploy", "tree"]);
+        assert!(text.contains("# Left out: the commands roles."), "{text}");
+        let tree = agent_of(&text).settings["agent"]["units"]["tree"].clone();
+        assert_eq!(tree["service"].as_bool(), Some(false));
+        let program = p.units().join("tree/bin/tree");
+        assert_eq!(tree["binary"].as_str(), program.to_str());
+        for (named, part) in [
+            ("bridge", "its services come from what is staged"),
+            ("cap", "cap is not staged in this home"),
+        ] {
+            p.given.units = units(named);
+            let why = p.print().unwrap_err().to_string().to_lowercase();
+            assert!(why.contains(part), "{why}");
+        }
+
+        // They stay without the list, and another list is another set.
+        p.stage(&text);
+        p.given.units = None;
+        assert_eq!(rolled(&p.print().unwrap()), ["bridge", "deploy", "tree"]);
+        p.given.units = units("roles");
+        assert_eq!(rolled(&p.print().unwrap()), ["bridge", "deploy", "roles"]);
+        // Root made the helpers and rights of just these.
+        make(&p.units().join("deploy"));
+        let why = p.print().unwrap_err().to_string();
+        assert!(
+            why.contains("for the commands tree. For others go back first"),
+            "{why}"
+        );
+        p.given.units = units("tree");
+        let text = p.print().unwrap();
+        assert_eq!(rolled(&text), ["bridge", "deploy", "tree"]);
+        assert!(text.contains("rolled, go back first"), "{text}");
+    }
+
+    /// Root's step is for the file as it is printed, so the table is there only for tree's health.
+    #[test]
+    fn the_agents_file_of_a_mac_has_the_table_of_tree_where_it_rolls_tree() {
+        let mut p = Mac::new(&["bridge"]);
+        let tree = toml::Table::from_iter([("host".to_owned(), "one".into())]);
+        p.host.tables.insert("tree".into(), tree.clone().into());
+        let text = p.print().unwrap();
+        let dir = p.units().join("tree");
+        for rolls in [false, true] {
+            let mut stage = parsed(&text);
+            let role = "deploy-agent.one";
+            let program = stage.program.get_mut(role).unwrap();
+            if rolls {
+                let units = program.settings["agent"]["units"].as_table_mut().unwrap();
+                units.insert("tree".into(), place("tree", &dir).unwrap().into());
+            }
+            let mut bundle = launch::Bundle::default();
+            bundle.replacing(true);
+            let program = &stage.program[role];
+            let settings = &mut p.settings;
+            let staged = bundle.service(&p.host, &stage, role, DEPLOY, program, settings);
+            staged.unwrap();
+            let ready = bundle.check(&p.host, settings).unwrap();
+            ready.publish(&p.host).unwrap();
+            let file = launch::reader_settings(&p.host, DEPLOY).unwrap();
+            let has = file.get("tree").and_then(|t| t.as_table());
+            assert_eq!(has, rolls.then_some(&tree));
+        }
     }
 
     #[test]
