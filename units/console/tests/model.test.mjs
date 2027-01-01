@@ -388,7 +388,7 @@ test("main is tested up to a commit, so many landings ago", () => {
   assert.deepEqual([0, 1, 3].map((n) => says(n).later), ["no landing since", "1 landing ago", "3 landings ago"]);
   assert.equal(says(2, true).later, "at least 2 landings ago");
   // None known to be later is no proof that none was.
-  assert.equal(says(0, true).later, "landings since not known");
+  assert.equal(says(0, true).later, "no later landing known");
   // The first screen names a few units and counts more.
   assert.equal(says(1).brief, "cli on linux-x86_64, macos-arm64 and kit, rules on linux-x86_64");
   const many = ["a", "b", "c", "d"].map((unit) => ({ unit, platform: "linux-x86_64" }));

@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use crate::{
     first::{BUILD, RUN, set},
-    landings::{Landings, Order, Seen},
+    landings::{Landings, Order},
 };
 
 /// The contract that a build or a run of a fixed main has in place of its source's.
@@ -72,7 +72,7 @@ struct Job {
     platform: String,
     came: Came,
     /// Of a build that can be relied on: the tip of main that its builder saw.
-    seen: Option<Seen>,
+    seen: Option<String>,
     /// Of a build what it hands over, of a run what it took.
     handed: Value,
 }
@@ -119,18 +119,11 @@ fn job(name: &str, value: &Value, accepted: bool) -> Option<Job> {
     };
     // The records have the wire's name of the processor, the units' platforms the other.
     let arch = text("arch").replace("aarch64", "arm64");
-    let sent = |field: &str| request["env"][field].as_str().map(str::to_owned);
-    let seen = || {
-        Some(Seen {
-            main: value["main_head"].as_str()?.to_owned(),
-            from: sent("time")?,
-            until: sent("until")?,
-        })
-    };
+    let seen = (build && good).then(|| value["main_head"].as_str().map(str::to_owned));
     Some(Job {
         repo,
         batch,
-        seen: (build && good).then(seen).flatten(),
+        seen: seen.flatten(),
         head: text("head"),
         unit: text("unit"),
         platform: format!("{}-{arch}", text("platform")),
@@ -166,10 +159,6 @@ impl Batch<'_> {
         } else {
             "no-tests"
         }
-    }
-
-    fn head(&self) -> &str {
-        self.heads.first().copied().unwrap_or_default()
     }
 
     /// Whether a test of the unit passed. One of another unit says nothing about it.
@@ -239,15 +228,16 @@ impl Mains {
 
     /// A row for each repository. `tested` has the newest main on which each unit passed, the
     /// newest main first. Where the records do not say which of two is newer both are there,
-    /// each with `unordered`. `newest` is the last batch, where that is not one that passed.
+    /// each with `unordered`, and `others` has those beyond a few. `newest` is the last batch, where that is not one that passed.
     /// `landings`: `None` while they are not read, and then no row has a count.
     pub fn rows(&self, landings: Option<&Landings>) -> Vec<Value> {
         (self.batches().into_iter())
             .map(|(repo, batches)| {
                 let builds = self.0.values().filter(|job| job.repo == repo);
-                let seen = builds.filter_map(|job| Some((job.head.as_str(), job.seen.as_ref()?)));
+                let seen = builds.filter_map(|job| Some((job.head.as_str(), job.seen.as_deref()?)));
                 let order = Order::new(repo, landings, seen);
-                let mut row = json!({ "repo": repo, "tested": tested(&batches, &order) });
+                let (tested, others) = tested(&batches, &order);
+                let mut row = json!({ "repo": repo, "tested": tested, "others": others });
                 let newest = batches.values().max_by_key(|b| b.made);
                 if let Some(batch) = newest.filter(|b| b.state() != "passed") {
                     let state = batch.state();
@@ -266,33 +256,49 @@ impl Mains {
     }
 }
 
-fn tested(batches: &BTreeMap<&str, Batch<'_>>, order: &Order<'_>) -> Value {
-    // Of each commit and unit the last batch.
-    let mut last: BTreeMap<(&str, &str), &Batch> = BTreeMap::new();
+/// Of the commits of one unit whose order is not known, how many are shown in full.
+const FEW: usize = 3;
+
+/// The rows of the tested commits, and the further commits of which the order is not known.
+fn tested(batches: &BTreeMap<&str, Batch<'_>>, order: &Order<'_>) -> (Value, Value) {
+    // Of each unit and commit the last batch.
+    let mut last: BTreeMap<&str, BTreeMap<&str, &Batch>> = BTreeMap::new();
+    let mut heads: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for batch in batches.values().filter(|b| b.state() == "passed") {
         let units: BTreeSet<&str> = batch.jobs.iter().map(|(unit, ..)| *unit).collect();
         for unit in units.into_iter().filter(|unit| batch.proves(unit)) {
-            let held = last.entry((unit, batch.head())).or_insert(batch);
+            let head = batch.heads.first().copied().unwrap_or_default();
+            let held = last.entry(unit).or_default().entry(head).or_insert(batch);
             if held.made < batch.made {
                 *held = batch;
             }
+            heads.entry(head).or_default().insert(unit);
         }
     }
-    let heads: BTreeSet<&str> = last.keys().map(|(_, head)| *head).collect();
-    let stands: BTreeMap<_, _> = heads.iter().map(|h| (*h, order.stand(h))).collect();
-    let newer = |a: &str, b: &str| stands[b].is_before(a);
     // Of each unit every commit that no other one is known to follow.
+    let later = order.tested_later(&heads);
     let mut shown: BTreeMap<(&str, &str), BTreeSet<&str>> = BTreeMap::new();
-    for ((unit, head), batch) in &last {
-        let mut others = last.keys().filter(|(of, _)| of == unit);
-        if !others.any(|(_, other)| newer(other, head)) {
-            let units = shown.entry((batch.made, head)).or_default();
-            units.insert(unit);
+    let mut others = BTreeSet::new();
+    for (unit, commits) in &last {
+        let mut open: Vec<_> = (commits.iter())
+            .filter(|(head, _)| !later.get(*head).is_some_and(|units| units.contains(unit)))
+            .map(|(head, batch)| (order.knows(head), batch.made, *head))
+            .collect();
+        // First those with a known place, then the last tested.
+        open.sort_unstable_by(|a, b| b.cmp(a));
+        let more = open.split_off(open.len().min(FEW));
+        others.extend(more.into_iter().map(|(_, _, head)| head));
+        for (_, made, head) in open {
+            shown.entry((made, head)).or_default().insert(unit);
         }
     }
+    others.retain(|head| !shown.keys().any(|(_, of)| of == head));
+
     // The newest main first, and where that is not known the last one tested.
     let mut left: Vec<_> = shown.into_iter().collect();
-    let all: Vec<&str> = left.iter().map(|((_, head), _)| *head).collect();
+    let all: BTreeSet<&str> = left.iter().map(|((_, head), _)| *head).collect();
+    let stands: BTreeMap<_, _> = all.iter().map(|h| (*h, order.stand(h))).collect();
+    let newer = |a: &str, b: &str| stands[b].is_before(a);
     let mut rows = Vec::new();
     while !left.is_empty() {
         let first = |((_, head), _): &((&str, &str), _)| {
@@ -302,12 +308,13 @@ fn tested(batches: &BTreeMap<&str, Batch<'_>>, order: &Order<'_>) -> Value {
         let ((_, head), units) = left.remove(at);
         let ran: BTreeSet<_> = (units.iter())
             .flat_map(|unit| {
-                let jobs = last[&(*unit, head)].jobs.iter();
+                let jobs = last[unit][head].jobs.iter();
                 jobs.filter(move |(of, ..)| of == unit)
                     .map(|(unit, platform, _)| (*unit, *platform))
             })
             .collect();
         let count = stands[head].count();
+        let open = |o: &&str| **o != *head && !newer(o, head) && !newer(head, o);
         rows.push(json!({
             "head": head,
             "ran": ran.into_iter()
@@ -315,10 +322,10 @@ fn tested(batches: &BTreeMap<&str, Batch<'_>>, order: &Order<'_>) -> Value {
                 .collect::<Value>(),
             "later": count.map(|(later, _)| later),
             "more": count.is_some_and(|(_, more)| more),
-            "unordered": all.iter().any(|o| *o != head && !newer(o, head) && !newer(head, o)),
+            "unordered": all.iter().any(open),
         }));
     }
-    rows.into()
+    (rows.into(), json!(others))
 }
 
 #[cfg(test)]
@@ -334,8 +341,6 @@ mod tests {
         landings: Landings,
         /// The main that a builder sees.
         tip: char,
-        /// Each request holds so long that none is over before the next is sent.
-        overlap: bool,
     }
 
     impl Main {
@@ -345,7 +350,6 @@ mod tests {
                 mains: Mains::default(),
                 landings: Landings::chain(commits),
                 tip: commits.chars().last().unwrap(),
-                overlap: false,
             }
         }
 
@@ -376,10 +380,7 @@ mod tests {
                 value["handoff"] = json!({ "run": test, "test_plan": [] });
             }
             let event = value.clone();
-            value["asked"] = json!({ "request": { "body": scope.clone(), "env": {
-                "time": format!("20270101T01{n:02}00Z"),
-                "until": if self.overlap { "20270101T020000Z".into() } else { format!("20270101T01{n:02}30Z") },
-            } } });
+            value["asked"] = json!({ "request": { "body": scope.clone() } });
             self.mains.put(&format!("{BUILD}{id}"), &value, |_| true);
             if let Some(status) = run {
                 let mut value = scope;
@@ -519,21 +520,67 @@ mod tests {
     }
 
     #[test]
-    fn a_tip_that_no_landing_names_wins_where_it_was_seen_later_and_is_else_told_beside() {
-        for overlap in [false, true] {
-            let mut main = Main::landed("ab");
-            main.overlap = overlap;
-            main.ran(1, ("one", 'b', "cli"), LINUX, "pass", Some("pass"));
-            main.tip = 'e';
-            main.ran(2, ("two", 'e', "cli"), LINUX, "pass", Some("pass"));
-            let rows = main.row()["tested"].clone();
-            let heads: Vec<_> = main.tested().into_iter().map(|(head, _)| head).collect();
-            let both = ['e', 'b'];
-            assert_eq!(heads, both[..if overlap { 2 } else { 1 }]);
-            for row in rows.as_array().unwrap() {
-                assert_eq!(row["unordered"], overlap);
-            }
+    fn a_tip_that_no_landing_names_is_told_beside_the_other() {
+        let mut main = Main::landed("ab");
+        main.ran(1, ("one", 'b', "cli"), LINUX, "pass", Some("pass"));
+        main.tip = 'e';
+        main.ran(2, ("two", 'e', "cli"), LINUX, "pass", Some("pass"));
+        assert_eq!(main.tested(), [('e', None), ('b', Some(0))]);
+        for row in main.row()["tested"].as_array().unwrap() {
+            assert_eq!(row["unordered"], true);
         }
+        // Once its landing is told of it has its place.
+        main.landings.land(8, 'e', 'e', Some('b'));
+        assert_eq!(main.tested(), [('e', Some(0))]);
+        assert_eq!(main.row()["tested"][0]["unordered"], false);
+    }
+
+    #[test]
+    fn of_many_commits_without_a_known_order_a_few_are_shown_in_full() {
+        let mut main = Main::landed("ab");
+        main.ran(1, ("one", 'b', "cli"), LINUX, "pass", Some("pass"));
+        for (n, head) in (2..).zip("123456".chars()) {
+            main.tip = head;
+            let batch = format!("batch-{n}");
+            main.ran(n, (&batch, head, "cli"), LINUX, "pass", Some("pass"));
+        }
+        // The one with a place on main stays, however many were tested since.
+        let heads: Vec<_> = main.tested().into_iter().map(|(head, _)| head).collect();
+        assert_eq!(heads, ['6', '5', 'b']);
+        let others: Vec<_> = ('1'..='4').map(sha).collect();
+        assert_eq!(main.row()["others"], json!(others));
+    }
+
+    #[test]
+    fn a_long_history_of_tested_commits_leaves_the_last_one() {
+        let mut main = Main::landed("a");
+        let commit = |n: u32| format!("{n:040x}");
+        for n in 1..=2000 {
+            main.landings.follow(n.into(), &commit(n + 1), &commit(n));
+            let name = format!("{BUILD}20270101-{n:06}-aa0000");
+            let handed = json!([{ "run": n.to_string() }]);
+            let job = |came, handed: &Value| Job {
+                repo: "demo".into(),
+                batch: format!("batch-{n}"),
+                head: commit(n),
+                unit: "cli".into(),
+                platform: "linux-x86_64".into(),
+                came,
+                seen: Some(commit(n)),
+                handed: std::iter::repeat_n(Value::Null, HANDED.len() - 1)
+                    .chain([handed[0].clone()])
+                    .collect(),
+            };
+            main.mains.0.insert(name, job(Came::Pass, &handed));
+            main.mains
+                .0
+                .insert(format!("{RUN}{n}"), job(Came::Pass, &handed));
+        }
+        let row = main.row();
+        assert_eq!(row["tested"].as_array().unwrap().len(), 1);
+        assert_eq!(row["tested"][0]["head"], commit(2000));
+        assert_eq!(row["tested"][0]["later"], 1);
+        assert_eq!(row["others"], json!([]));
     }
 
     #[test]

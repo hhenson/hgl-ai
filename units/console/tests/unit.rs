@@ -743,7 +743,7 @@ async fn the_page_is_told_up_to_which_commit_main_is_tested() {
             Draft::new("evt.lander.landed", body).about(serde_json::from_value(about).unwrap());
         lander.publish(event).await.unwrap();
     };
-    land('0', '1').await;
+    land('a', '1').await;
     land('1', '2').await;
 
     let head = &build["head"];
@@ -751,7 +751,7 @@ async fn the_page_is_told_up_to_which_commit_main_is_tested() {
         json!([{ "repo": "demo", "tested": [{
             "head": head, "later": later, "more": false, "unordered": false,
             "ran": [{ "unit": "cli", "platform": "linux-x86_64" }],
-        }] }])
+        }], "others": [] }])
     };
     let mut reader = page.reader();
     page.beside(async {
@@ -761,7 +761,7 @@ async fn the_page_is_told_up_to_which_commit_main_is_tested() {
         assert_eq!(all["status"]["refused"], json!([]));
         assert_eq!(all["docs"][&tests]["purpose"], "main");
         let running = json!({ "head": head, "state": "running", "of": [] });
-        let going = json!([{ "repo": "demo", "tested": [], "newest": running }]);
+        let going = json!([{ "repo": "demo", "tested": [], "others": [], "newest": running }]);
         assert_eq!(all["main_tests"], going);
 
         tester.doc_update(&tests, run, at).await.unwrap();

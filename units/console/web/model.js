@@ -1275,12 +1275,14 @@ const ranOn = (ran, most = Infinity) => {
  * that was. `rows` are as the console found them; `null`: it has not read all builds yet.
  */
 export function mainTests(rows) {
-  return (rows ?? []).map(({ repo, tested, newest }) => ({
+  return (rows ?? []).map(({ repo, tested, others, newest }) => ({
     repo,
+    others: others ?? [],
     tested: tested.map(({ head, later, more, unordered, ran }) => ({
       head,
       commit: head.slice(0, 12),
-      later: later === null || (more && !later) ? "landings since not known"
+      later: later === null ? "landings since not known"
+        : more && !later ? "no later landing known"
         : more ? `at least ${some(later, "landing")} ago`
           : later ? `${some(later, "landing")} ago` : "no landing since",
       ran: ranOn(ran),

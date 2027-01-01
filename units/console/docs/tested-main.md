@@ -14,11 +14,15 @@ It stands on `#health`, and in a line under "Builds and tests" on the first scre
   So a later batch of one unit does not speak for the others. The first screen names every such commit with its units.
 - Which commit is newer is taken from what the records say, never from the order of the events: the lander can tell late of an older merge.
   A landing follows its `previous_main` and its `resulting_main` is no older than it (`src/landings.rs`).
-  The `main_head` of a build is no older than its `head`, nor than one that was seen for a request that had ended before this one was sent.
+  The `main_head` of a build is no older than its `head`.
+  Two tips that builders saw have no order by that, since the times in a request are by the sender's clock.
 - Where that does not settle which of two commits is newer, both are shown and the page says so.
+  Of each unit that is at most three, first those with a known place and then the last tested. The others are named in a fold on `#health`.
+  A tested commit loses its place when the hub no longer has the events that name it (hgl-ai#8050).
 - Landings are the `evt.lander.landed` events that the hub still has, read by place, and the new ones at each `hub_check_seconds`.
   One landing is a repository, a pull request and a merge: several can share a merge.
 - The count is of those known to come after the commit. It is "at least" so many where another can have: one whose order is open, a later commit that no landing told of made, or an event that cannot be read.
   A push without a pull request, or a merge by hand without `previous_main`, leaves the order to older landings open.
-  Where none is known to come after it and one can have, or no landing has a known order to it, the number is "not known".
+  The hub drops an event after its `max_age`, so once the first is gone the count is always "at least": no record says that a missing landing was not a later one.
+  Where no landing has a known order to the commit, the number is "not known".
 - A newest batch that did not pass is named beside it, with what failed.

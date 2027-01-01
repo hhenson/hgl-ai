@@ -22,7 +22,6 @@ const STEPS: std::num::NonZeroUsize = std::num::NonZeroUsize::new(10_000).unwrap
 /// A landing that the lander told of.
 #[derive(Clone, Debug, PartialEq)]
 struct Landing {
-    place: u64,
     repo: String,
     pr: u64,
     merge: String,
@@ -44,17 +43,12 @@ impl Landing {
             return None;
         }
         Some(Self {
-            place: m.place.seq,
             repo: about.repo.clone()?,
             pr: about.pr?,
             merge: sha("merge_commit")?,
             main: sha("resulting_main")?,
             previous: sha("previous_main"),
         })
-    }
-
-    fn names(&self, commit: &str) -> bool {
-        self.merge == commit || self.main == commit || self.previous.as_deref() == Some(commit)
     }
 }
 
@@ -86,8 +80,9 @@ pub struct Landings {
     created: Option<Time>,
     /// The last place read.
     at: u64,
-    /// The last place at which a landing can be missing.
-    unsure: u64,
+    /// An event is gone or cannot be read, so a landing can be missing. Nothing in the other
+    /// events says that it was not a later one: the lander can have told of them late.
+    missing: bool,
     all: Vec<Landing>,
     /// The repository, pull request and merge of each, which is what one landing is: several
     /// can share a merge, and the event of one can come twice.
@@ -134,7 +129,7 @@ impl Landings {
             EventStep::Event(m) => Landing::of(m),
         };
         match landing {
-            None => self.unsure = step.place().map_or(self.unsure, |p| p.seq),
+            None => self.missing = true,
             Some(new) => self.add(new),
         }
     }
@@ -147,58 +142,42 @@ impl Landings {
     }
 }
 
-/// The tip of main that a builder saw when it took a request: between when that was sent and
-/// until when it held, both by the clock of who asked.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Seen {
-    pub main: String,
-    pub from: String,
-    pub until: String,
-}
-
 /// What the records prove of the order of one repository's main.
 pub struct Order<'a> {
     /// The landings of the repository. `None`: not read.
     landings: Option<Vec<&'a Landing>>,
-    unsure: u64,
+    missing: bool,
+    /// The merges that landings made.
+    made: BTreeSet<&'a str>,
+    /// Each commit with those that a record puts next after it, and next before it.
     after: BTreeMap<&'a str, BTreeSet<&'a str>>,
     before: BTreeMap<&'a str, BTreeSet<&'a str>>,
 }
 
 impl<'a> Order<'a> {
-    /// `seen`: the commit of each build of a fixed main, with the tip that its builder saw.
+    /// `seen`: the commit of each build of a fixed main, with the tip that its builder saw. Two
+    /// tips have no order by that: the times in a request are by the sender's clock.
     pub fn new(
         repo: &str,
         landings: Option<&'a Landings>,
-        seen: impl Iterator<Item = (&'a str, &'a Seen)>,
+        seen: impl Iterator<Item = (&'a str, &'a str)>,
     ) -> Self {
-        let of = |l: &'a Landings| l.all.iter().filter(|l| l.repo == repo).collect();
+        let of = |l: &'a Landings| -> Vec<_> { l.all.iter().filter(|l| l.repo == repo).collect() };
+        let all = landings.map(of);
         let mut order = Self {
-            landings: landings.map(of),
-            unsure: landings.map_or(0, |l| l.unsure),
+            missing: landings.is_some_and(|l| l.missing),
+            made: all.iter().flatten().map(|l| l.merge.as_str()).collect(),
             after: BTreeMap::new(),
             before: BTreeMap::new(),
+            landings: all.clone(),
         };
-        for l in order.landings.clone().into_iter().flatten() {
+        for l in all.into_iter().flatten() {
             if let Some(previous) = &l.previous {
                 order.follows(previous, &l.merge);
             }
             order.follows(&l.merge, &l.main);
         }
-        // Main only goes on. So of two tips the one is not the older that was seen after the
-        // other, which is known where the one request was over before the other was sent.
-        let mut tips: BTreeMap<&str, (&str, &str)> = BTreeMap::new();
-        for (head, at) in seen {
-            order.follows(head, &at.main);
-            let (first, last) = tips.entry(&at.main).or_insert((&at.until, &at.from));
-            *first = (*first).min(&at.until);
-            *last = (*last).max(&at.from);
-        }
-        for (older, (first, _)) in &tips {
-            for (newer, _) in tips.iter().filter(|(_, (_, last))| first < last) {
-                order.follows(older, newer);
-            }
-        }
+        seen.for_each(|(head, tip)| order.follows(head, tip));
         order
     }
 
@@ -209,6 +188,39 @@ impl<'a> Order<'a> {
         }
     }
 
+    /// Whether any record gives the commit a place.
+    pub fn knows(&self, commit: &str) -> bool {
+        let steps = [&self.after, &self.before];
+        self.made.contains(commit) || steps.iter().any(|of| of.contains_key(commit))
+    }
+
+    /// For each commit what was `tested` on later ones. It goes over the history once, from the
+    /// newest commits back. What leads to records that contradict each other is not in it.
+    pub fn tested_later(
+        &self,
+        tested: &BTreeMap<&'a str, BTreeSet<&'a str>>,
+    ) -> BTreeMap<&'a str, BTreeSet<&'a str>> {
+        let mut found: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        let mut left: BTreeMap<_, _> = self.after.iter().map(|(c, of)| (*c, of.len())).collect();
+        let newest = self.before.keys().filter(|c| !left.contains_key(*c));
+        let mut open: Vec<&str> = newest.copied().collect();
+        while let Some(commit) = open.pop() {
+            let mut units = found.get(commit).cloned().unwrap_or_default();
+            units.extend(tested.get(commit).into_iter().flatten());
+            for older in self.before.get(commit).into_iter().flatten() {
+                found.entry(older).or_default().extend(&units);
+                let waits = left.get_mut(older).expect("it has a later one");
+                *waits -= 1;
+                if *waits == 0 {
+                    open.push(older);
+                }
+            }
+        }
+        found.retain(|commit, _| left.get(commit) == Some(&0));
+        found
+    }
+
+    /// It goes over all that is before and after the commit: for the few that are shown.
     pub fn stand(&self, commit: &str) -> Stand<'a> {
         let (up, down) = (reach(&self.after, commit), reach(&self.before, commit));
         // Records that contradict each other prove nothing.
@@ -224,14 +236,8 @@ impl<'a> Order<'a> {
                 return None;
             }
             // A later commit that no landing made can be of one that was not told of.
-            let made: BTreeSet<_> = landings.iter().map(|l| l.merge.as_str()).collect();
-            let first = landings
-                .iter()
-                .find(|l| l.names(commit))
-                .map_or(0, |l| l.place);
-            let more =
-                later + earlier < landings.len() || !after.is_subset(&made) || self.unsure > first;
-            Some((later, more))
+            let open = later + earlier < landings.len() || !after.is_subset(&self.made);
+            Some((later, open || self.missing))
         });
         Stand { after, count }
     }
@@ -284,14 +290,23 @@ pub(crate) mod tests {
     impl Landings {
         /// The next event: pull request `pr` landed by `merge`, with what it says of main.
         pub fn land(&mut self, pr: u64, merge: char, main: char, previous: Option<char>) {
-            self.at += 10;
             self.add(Landing {
-                place: self.at,
                 repo: "demo".into(),
                 pr,
                 merge: sha(merge),
                 main: sha(main),
                 previous: previous.map(sha),
+            });
+        }
+
+        /// A landing of one merge onto another.
+        pub fn follow(&mut self, pr: u64, merge: &str, previous: &str) {
+            self.add(Landing {
+                repo: "demo".into(),
+                pr,
+                merge: merge.into(),
+                main: merge.into(),
+                previous: Some(previous.into()),
             });
         }
 
@@ -323,11 +338,10 @@ pub(crate) mod tests {
         assert_eq!(landings.count('e'), None);
         let other = Order::new("other", Some(&landings), std::iter::empty());
         assert_eq!(other.stand(&sha('a')).count(), None);
-        // A landing that cannot be read can be missing after `c`, which was main
-        // before it, and not after `d`, which came later.
-        landings.unsure = 25;
-        assert_eq!(landings.count('c'), Some((1, true)));
-        assert_eq!(landings.count('d'), Some((0, false)));
+        // One that cannot be read can have come after any of them.
+        landings.missing = true;
+        assert_eq!(landings.count('b'), Some((2, true)));
+        assert_eq!(landings.count('d'), Some((0, true)));
     }
 
     #[test]
@@ -368,28 +382,25 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn of_two_tips_the_one_seen_later_is_the_newer() {
-        let seen = |main, from: &str, until: &str| Seen {
-            main: sha(main),
-            from: from.into(),
-            until: until.into(),
-        };
-        let landings = Landings::chain("ab");
-        let (b, x) = (sha('b'), sha('x'));
-        for (from, known) in [("20270101T010500Z", true), ("20270101T010100Z", false)] {
-            let all = [
-                seen('b', "20270101T010000Z", "20270101T010200Z"),
-                seen('x', from, "20270101T010700Z"),
-            ];
-            let order = Order::new("demo", Some(&landings), [&*b, &*x].into_iter().zip(&all));
-            assert_eq!(order.stand(&b).is_before(&x), known, "{from}");
-            assert!(!order.stand(&x).is_before(&b));
-            let count = known.then_some((0, false));
-            assert_eq!(
-                order.stand(&x).count().map(|(n, _)| n),
-                count.map(|(n, _)| n)
-            );
+    fn what_was_tested_later_is_found_over_the_whole_history() {
+        let landings = Landings::chain("abcd");
+        let commits = ['a', 'b', 'c', 'd', 'x'].map(sha);
+        let [a, b, c, d, x] = commits.each_ref().map(String::as_str);
+        // A builder saw `c` while it was given `x`, which no landing names.
+        let order = Order::new("demo", Some(&landings), [(x, c)].into_iter());
+        let units = |of: &[&'static str]| BTreeSet::from_iter(of.iter().copied());
+        let tested = BTreeMap::from([(b, units(&["cli"])), (d, units(&["kit"]))]);
+        let later = order.tested_later(&tested);
+        assert_eq!(later[a], units(&["cli", "kit"]));
+        for commit in [b, c, x] {
+            assert_eq!(later[commit], units(&["kit"]), "{commit}");
         }
+        assert!(!later.contains_key(d));
+        assert!(order.knows(x) && !order.knows(&sha('e')));
+
+        // `c` is said to be both: nothing before it is known to be older than `d`.
+        let order = Order::new("demo", Some(&landings), [(d, c)].into_iter());
+        assert!(order.tested_later(&tested).is_empty());
     }
 
     fn landed(head: char, merge: char) -> Draft {
@@ -409,11 +420,24 @@ pub(crate) mod tests {
         let hub = MemoryHub::scripted().0;
         let lander = hub.connect("lander");
         lander.publish(landed('1', 'a')).await.unwrap();
-        let bad = lander.publish(landed('0', 'b')).await.unwrap();
+        lander.publish(landed('0', 'b')).await.unwrap();
         let mut landings = Landings::default();
         landings.read(&hub.connect("console")).await.unwrap();
         assert_eq!(landings.all.len(), 1);
-        assert_eq!(landings.unsure, bad.place.seq);
+        assert!(landings.missing);
+    }
+
+    #[tokio::test]
+    async fn a_late_event_does_not_hide_that_one_is_missing() {
+        // `a` landed, then `b`, whose event is gone, and only then `a` is told of.
+        let hub = MemoryHub::scripted().0;
+        let lander = hub.connect("lander");
+        let gone = lander.publish(landed('1', 'b')).await.unwrap();
+        lander.publish(landed('1', 'a')).await.unwrap();
+        hub.remove(&gone.place);
+        let mut landings = Landings::default();
+        landings.read(&hub.connect("console")).await.unwrap();
+        assert_eq!(landings.count('a'), Some((0, true)));
     }
 
     /// A stream that is made again after its first part is read.
