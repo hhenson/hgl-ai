@@ -6,6 +6,7 @@ pub mod command;
 pub mod disk;
 pub mod fleet_health;
 pub mod heartbeat;
+pub mod hub_store;
 pub mod ledger;
 pub mod readers;
 pub mod rules;

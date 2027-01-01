@@ -16,6 +16,8 @@ would publish without publishing any event or writing the ledger.
 
 `hgl-ai watcher health` prints the service's own checks and fails where one does.
 
+Page: [the hub's store](docs/hub-store.md), its figures and the alarm that is being built.
+
 ## Partial state
 
 A live check catches up the held host, seat, task and pull request prefixes before
