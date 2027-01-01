@@ -218,6 +218,10 @@ impl std::ops::Deref for Handling<'_> {
 
 #[derive(Serialize, Deserialize)]
 struct Journal {
+    /// Open tasks outside the pool, committed with the row and reservations.
+    /// Older pools need one complete listing before they can supply this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    open_archives: Option<BTreeSet<Task>>,
     // Until the bridge document is visible, keep the binding that was asked.
     reservations: Vec<(Worker, Binding)>,
     // A later ask reuses a visible binding. Only the ask's own transition
@@ -479,8 +483,11 @@ impl Row {
     /// left are collected where the row is loaded for a change.
     fn look<'b>(hub: &'b dyn Hub, task: &'b Task) -> BoxFuture<'b, Result<Box<Self>>> {
         Box::pin(async move {
-            let saved = beside::<Archive>(hub, &Self::key(task)).await?;
-            Ok(saved.map_or_else(|| Box::new(Self::new(task)), |saved| saved.row))
+            let saved = beside_dated::<Archive>(hub, &Self::key(task)).await?;
+            Ok(saved.map_or_else(
+                || Box::new(Self::new(task)),
+                |(saved, at)| saved.row.saved(at),
+            ))
         })
     }
 
@@ -531,11 +538,17 @@ impl Journal {
             let (mut journal, revision) = match found {
                 Some((mut journal, revision, at)) => {
                     journal.row = journal.row.saved(at);
-                    loaded = reading.loaded(hub, Some((revision, &*journal.row))).await?;
+                    loaded = reading.loaded(hub, Some((revision, &mut journal))).await?;
                     if journal.row.task != *task {
                         // Its copy is saved now, which tells less than the pool's time.
                         journal.row.date(hub).await?;
                         journal.row.archive(hub, revision).await?;
+                        if let Some(open) = &mut journal.open_archives {
+                            if !journal.row.work.ended {
+                                open.insert(journal.row.task.clone());
+                            }
+                            open.remove(task);
+                        }
                         journal.row = Row::read(hub, task).await?;
                     }
                     (journal, Some(revision))
@@ -545,6 +558,7 @@ impl Journal {
                     let row = Row::read(hub, task).await?;
                     (
                         Self {
+                            open_archives: None,
                             reservations: Vec::new(),
                             reserved_asks: Vec::new(),
                             row,

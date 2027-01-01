@@ -344,6 +344,7 @@ struct Judged {
     staged: Option<Staged>,
     /// A conflict with the proposed prefix makes this ask ineligible for its gate.
     prefix_conflict: bool,
+    blocking_member: Option<train::BlockingMember>,
     /// The paths that the change can have.
     scope: Vec<String>,
     /// The owner's rows that chose the unit.

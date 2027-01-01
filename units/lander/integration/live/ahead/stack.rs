@@ -599,7 +599,12 @@ async fn a_saved_base_that_is_no_commit_holds_up_no_ask() -> Result<()> {
 async fn a_confirmed_stack_retries_only_its_original_mirror_refs() -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let run = begun(&SAME[..2], (6, 3), "").await?;
-    run.until(|hub| gates(hub).len() == 2).await?;
+    // The background risk loop also waits for RETRY. Drive the service by
+    // gate and landing events so its timer cannot advance the lease clock.
+    tokio::select! {
+        () = run.hub.until(|hub| gates(hub).len() == 2) => {}
+        ended = run.lander.work() => panic!("{ended:?}"),
+    }
     let mirror = &run.fleet.rig._mirror;
     let prefix = "refs/landing/34";
     let tip = "refs/landing/35";
@@ -613,19 +618,24 @@ async fn a_confirmed_stack_retries_only_its_original_mirror_refs() -> Result<()>
     std::fs::write(&hook, script)?;
     std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755))?;
     end(&run, 35, Work::Pass).await?;
-    run.until_or_refused(|hub| landings(hub).len() == 2).await?;
+    tokio::select! {
+        () = run.hub.until(|hub| landings(hub).len() == 2 || !stated(hub, REFUSED).is_empty()) => {}
+        ended = run.lander.work() => panic!("{ended:?}"),
+    }
     assert_eq!(landings(&run.hub), [34, 35]);
     let events = stated(&run.hub, LANDED);
     assert_ne!(events[0].body["merge"]["merge_commit"], first_merge);
     assert_ne!(events[1].body["merge"]["merge_commit"], last_merge);
 
     // Finish settlement with the mirror still down.
-    let _ = futures::FutureExt::now_or_never(run.idle.notified());
     let run = run.restarted().await?;
-    tokio::select! {
-        () = run.idle.notified() => {}
-        ended = run.lander.work() => panic!("{ended:?}"),
-    }
+    let error = run.lander.exercise_round("demo").await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("the second host lacks the last landing"),
+        "{error:#}"
+    );
     let saved = run.fleet.hub("lander").doc_get(KEY).await?.unwrap().value;
     let owed = saved["unstage"].as_array().unwrap();
     assert_eq!(owed.len(), 2);
@@ -640,13 +650,8 @@ async fn a_confirmed_stack_retries_only_its_original_mirror_refs() -> Result<()>
         .await?;
 
     // Each settlement drains one pair, including a superseded one.
-    for _ in 0..2 {
-        run.fleet.clock.advance(seconds(RETRY));
-        tokio::select! {
-            () = run.idle.notified() => {}
-            ended = run.lander.work() => panic!("{ended:?}"),
-        }
-    }
+    run.lander.exercise_round("demo").await?;
+    run.lander.exercise_round("demo").await?;
     let remote = &run.fleet.rig.remote;
     assert_eq!(remote.ws.remote_ref(&remote.mirror, prefix).await?, None);
     assert_eq!(

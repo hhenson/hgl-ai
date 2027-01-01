@@ -1,0 +1,7 @@
+{
+  "tree": {
+    "stale_after": {
+      "build-a": -1
+    }
+  }
+}

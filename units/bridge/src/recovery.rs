@@ -147,7 +147,7 @@ async fn update(bus: &Bus, seat: &Record, change: Change<'_>) -> Result<Revision
         let mut journal = decode(&old)?;
         let live = bus.hub.doc_get(&seat.name).await?.context("missing seat")?;
         ensure!(
-            Some(live.revision) == seat.revision
+            seat.current(&live).await
                 && journal.owner(&live.value, Some(live.revision)) == Some(host),
             "seat changed"
         );
@@ -263,6 +263,7 @@ mod tests {
             name: key.into(),
             revision: Some(revision),
             value,
+            lease: None,
             writing: None,
         };
         let successor = Bus {

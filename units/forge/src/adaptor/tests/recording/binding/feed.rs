@@ -48,6 +48,30 @@ async fn a_first_push_recorded_after_the_pr_is_its_opening() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn background_history_unblocks_the_first_ready_snapshot() {
+    let (bus, state, ingress) = late(|_| {});
+    let ready = ready_note(&ingress);
+    let target = ("demo".into(), 40);
+    ingress.anchors.put(target.clone());
+    assert!(
+        matches!(apply(&ingress, &ready).await, Handled::Stuck(why) if why.contains("history is pending"))
+    );
+
+    record::anchors::once(&ingress).await;
+    let hub = ingress.hub.as_ref();
+    let repo = ingress.repos.values().next().unwrap();
+    let cursor = hub.doc_get(&open_key()).await.unwrap().unwrap();
+    assert_eq!(cursor.value["progress"]["anchor"]["head"], HEAD);
+    assert!(record::published(hub, repo, 40).await.unwrap().is_none());
+
+    // The next read can already be queued when Ready retries.
+    ingress.anchors.put(target);
+    assert_eq!(apply(&ingress, &ready).await, Handled::Done);
+    assert_eq!(snapshots(&bus).len(), 1);
+    assert_eq!(state.lock().unwrap().posts, 1);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_later_push_before_the_first_binding_is_not_the_opening() {
     // The reply names the opening, but the first Ready cannot read the feed.
     let (bus, state, ingress) = late(|f| f.activity_unavailable = true);
