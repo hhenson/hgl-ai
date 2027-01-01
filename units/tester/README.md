@@ -748,7 +748,8 @@ the lowest one-minute load. Missing readings do not block work.
 A release that selects nothing settles without a slot after the tester verifies
 the packed recipe with the usual artifact retries. A Ready without an explicit
 plan checks for train-only steps after reuse lookup, while its queue entry leaves
-places available to other runs. Landing-group runs take eligible places before
+places available to other runs. Runnable work carries the verified recipe into
+pack preparation while the builder record still matches. Landing-group runs take eligible places before
 Ready, author and nightly runs. Within the gate queue,
 repositories with fewer active gate runs go first, then the oldest run.
 

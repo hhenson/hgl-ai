@@ -1497,9 +1497,9 @@ impl Worker {
         let empty = tokio::select! {
             biased;
             () = cancelled(cancel) => bail!("ended"),
-            result = self.lane.empty_release(h.as_ref(), r, &b, false) => result?,
+            result = self.lane.release_recipe(h.as_ref(), r, &b, false) => result?,
         };
-        if let Some((steps, revision)) = empty {
+        if let lane::ReleaseRecipe::Empty(steps, revision) = empty {
             self.finish_empty(h, r, &b, cancel, begun, (steps, revision))
                 .await?;
             return Ok(());
@@ -1529,7 +1529,7 @@ impl Worker {
         let repo = r["repo"].as_str().unwrap_or_default();
         let check_ready = Lane::needs_ready_recipe(r, &b);
         let mut turn = self.enter_run_checking(id, repo, crate::lane::landing(r), check_ready);
-        if check_ready {
+        let checked = if check_ready {
             // A queued Ready needs this artifact for execution anyway. Keep its
             // entry ineligible until the recipe establishes that it has work.
             let empty = line::beside(
@@ -1537,23 +1537,32 @@ impl Worker {
                     tokio::select! {
                         biased;
                         () = cancelled(cancel) => bail!("ended"),
-                        result = self.lane.empty_release(h.as_ref(), r, &b, true) => result,
+                        result = self.lane.release_recipe(h.as_ref(), r, &b, true) => result,
                     }
                 },
                 self.keep_stated(h.as_ref(), id),
             )
             .await?;
-            if let Some(result) = empty {
-                drop(turn);
-                self.finish_empty(h, r, &b, cancel, begun, result).await?;
-                return Ok(());
+            match empty {
+                lane::ReleaseRecipe::Empty(steps, revision) => {
+                    drop(turn);
+                    self.finish_empty(h, r, &b, cancel, begun, (steps, revision))
+                        .await?;
+                    return Ok(());
+                }
+                lane::ReleaseRecipe::Runnable(recipe) => {
+                    turn.recipe_checked();
+                    Some(*recipe)
+                }
+                lane::ReleaseRecipe::Unchecked => bail!("Ready recipe was not checked"),
             }
-            turn.recipe_checked();
-        }
+        } else {
+            None
+        };
         let follow = admission::follow_gate(self, h.as_ref(), id, r);
         line::beside(
             async {
-                self.wait_for_place(h.as_ref(), r, &b, &turn, cancel)
+                self.wait_for_place(h.as_ref(), r, &b, &turn, cancel, checked.as_ref())
                     .await?;
                 // The newer build can be known before its event has ended this run.
                 replaced::check(h.as_ref(), r, &b).await?;
@@ -1584,7 +1593,7 @@ impl Worker {
                     biased;
                     _ = self.quieted() => None,
                     result = line::beside(
-                        self.lane.prepare(h.as_ref(), r, dir.clone(), &fetch, send),
+                        self.lane.prepare(h.as_ref(), r, dir.clone(), &fetch, send, checked.map(|recipe| (&b, recipe))),
                         progress::fetching(h.as_ref(), id, self.claim(), updates.clone()),
                     ) => Some(result),
                 };

@@ -838,7 +838,7 @@ mod tests {
 
         async fn learns(&self, r: &Value, build: &str) {
             let h = self.site.h.as_ref();
-            self.w.learn_usual(h, r, &Self::build(build)).await;
+            self.w.learn_usual(h, r, &Self::build(build), None).await;
         }
 
         /// The same with its usual time looked up.
@@ -922,7 +922,7 @@ mod tests {
         q.site.h.doc_create(&key(id), r.clone()).await.unwrap();
         // The way that a run goes: it learns its usual time while it waits.
         let build = Queue::build(SAME);
-        q.w.wait_for_place(q.site.h.as_ref(), &r, &build, &turn, &q.cancel)
+        q.w.wait_for_place(q.site.h.as_ref(), &r, &build, &turn, &q.cancel, None)
             .await
             .unwrap();
         let row = q.shown().await;
@@ -1044,7 +1044,7 @@ mod tests {
 
         let (changed, turn) = q.enters(1, "quick", "gate");
         let build = Queue::build(CHANGED);
-        let lookup = q.w.learn_usual(q.site.h.as_ref(), &changed, &build);
+        let lookup = q.w.learn_usual(q.site.h.as_ref(), &changed, &build, None);
         let advance = async {
             let mut seen = BTreeSet::new();
             for _ in 0..3 {

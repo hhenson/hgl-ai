@@ -282,6 +282,21 @@ pub(crate) fn check_version(r: &Value, b: &Value) -> Result<()> {
 }
 
 #[derive(Debug)]
+pub(crate) struct PackedRecipe {
+    pub(crate) recipe: Recipe,
+    pub(crate) revision: u64,
+    bytes: Vec<u8>,
+    mode: u64,
+    taken: Option<String>,
+}
+
+pub(crate) enum ReleaseRecipe {
+    Unchecked,
+    Empty(Vec<crate::build::StepSummary>, u64),
+    Runnable(Box<PackedRecipe>),
+}
+
+#[derive(Debug)]
 enum Part {
     #[cfg(unix)]
     File(local::Source),
@@ -304,6 +319,7 @@ struct Pieces<'a> {
     local_only: bool,
     /// Holds the recipe, which then comes first, to the request before any other file.
     check: Option<RecipeCheck<'a>>,
+    recipe: Option<PackedRecipe>,
     #[cfg(unix)]
     reported: BTreeSet<String>,
 }
@@ -322,6 +338,7 @@ impl<'a> Pieces<'a> {
             once: false,
             local_only: false,
             check: None,
+            recipe: None,
             #[cfg(unix)]
             reported: BTreeSet::new(),
         }
@@ -733,9 +750,20 @@ async fn fetch_paths(
         let mut offer = true;
         let digest = loop {
             ensure!(!cancel.is_cancelled(), "ended");
-            let part = tokio::select! {
-                part = pieces.range(path, offset, offer) => part?,
-                _ = stop.notified() => bail!("ended")
+            let part = match (path, offset) {
+                (TESTS, 0) => pieces
+                    .recipe
+                    .take()
+                    .map(|recipe| Part::Data(recipe.bytes.len() as u64, recipe.mode, recipe.bytes)),
+                _ => None,
+            };
+            let part = if let Some(part) = part {
+                part
+            } else {
+                tokio::select! {
+                    part = pieces.range(path, offset, offer) => part?,
+                    _ = stop.notified() => bail!("ended")
+                }
             };
             offer = false;
             let (size, mode, data) = match part {
@@ -1166,7 +1194,7 @@ impl Lane {
 
     /// A build's own test recipe alone, without the pack around it.
     pub async fn recipe(&self, h: &dyn Hub, b: &Value) -> Result<Recipe> {
-        Ok(self.read_recipe(h, b, false, true).await?.0)
+        Ok(self.read_recipe(h, b, false, true).await?.recipe)
     }
     /// Read the packed recipe using the same placement constraint as execution.
     pub(crate) async fn timing_recipe(
@@ -1175,8 +1203,10 @@ impl Lane {
         r: &Value,
         b: &Value,
     ) -> Result<(Recipe, u64)> {
-        self.read_recipe(h, b, crate::plan::placed_ready(r, b), true)
-            .await
+        let packed = self
+            .read_recipe(h, b, crate::plan::placed_ready(r, b), true)
+            .await?;
+        Ok((packed.recipe, packed.revision))
     }
 
     /// A Ready release may leave every step for the train without a recorded plan.
@@ -1188,15 +1218,15 @@ impl Lane {
     }
 
     /// Verify a release selection without fetching the rest of the pack.
-    pub(crate) async fn empty_release(
+    pub(crate) async fn release_recipe(
         &self,
         h: &dyn Hub,
         r: &Value,
         b: &Value,
         check_ready: bool,
-    ) -> Result<Option<(Vec<crate::build::StepSummary>, u64)>> {
+    ) -> Result<ReleaseRecipe> {
         if r["kind"] != "release" {
-            return Ok(None);
+            return Ok(ReleaseRecipe::Unchecked);
         }
         let opts = run_scope(r, b, crate::plan::selectors(r)?)?;
         if opts.only.is_some()
@@ -1208,31 +1238,28 @@ impl Lane {
                 None => !check_ready,
             }
         {
-            return Ok(None);
+            return Ok(ReleaseRecipe::Unchecked);
         }
-        let (recipe, revision) = self
+        let packed = self
             .read_recipe(h, b, crate::plan::placed_ready(r, b), false)
             .await?;
-        check_run_recipe(&recipe, r)?;
-        self.check_jobs(&recipe)?;
-        crate::plan::check_pack(r, b, &recipe, revision, &opts)?;
+        let recipe = &packed.recipe;
+        check_run_recipe(recipe, r)?;
+        self.check_jobs(recipe)?;
+        crate::plan::check_pack(r, b, recipe, packed.revision, &opts)?;
         let platform = crate::build::Platform::current().context("unknown tester platform")?;
-        let planned = driver::plan(&recipe, platform, &opts)?;
-        Ok(planned
-            .rows
-            .iter()
-            .all(|(_, how)| how.is_skipped())
-            .then(|| {
-                let steps = planned
-                    .rows
-                    .iter()
-                    .enumerate()
-                    .map(|(index, (step, how))| {
-                        driver::skipped_step(index, &step.name, *how, &opts)
-                    })
-                    .collect();
-                (steps, revision)
-            }))
+        let planned = driver::plan(recipe, platform, &opts)?;
+        if planned.rows.iter().all(|(_, how)| how.is_skipped()) {
+            let steps = planned
+                .rows
+                .iter()
+                .enumerate()
+                .map(|(index, (step, how))| driver::skipped_step(index, &step.name, *how, &opts))
+                .collect();
+            Ok(ReleaseRecipe::Empty(steps, packed.revision))
+        } else {
+            Ok(ReleaseRecipe::Runnable(Box::new(packed)))
+        }
     }
 
     async fn read_recipe(
@@ -1241,7 +1268,7 @@ impl Lane {
         b: &Value,
         local_only: bool,
         once: bool,
-    ) -> Result<(Recipe, u64)> {
+    ) -> Result<PackedRecipe> {
         let mut text = Vec::new();
         let mut expected = None;
         let mut pieces = Pieces {
@@ -1255,19 +1282,21 @@ impl Lane {
             let at = text.len() as u64;
             let part = pieces.range(TESTS, at, offer).await?;
             offer = false;
-            let (size, data) = match part {
+            let (size, mode, data) = match part {
                 #[cfg(unix)]
                 Part::File(source) => match source.recipe() {
-                    Ok(data) => (source.size, data),
+                    Ok(data) => (source.size, u64::from(source.mode), data),
                     Err(e) => {
                         pieces.refused(e);
                         continue;
                     }
                 },
-                Part::Data(size, _, data) => (size, data),
+                Part::Data(size, mode, data) => (size, mode, data),
             };
             ensure!(
-                size <= crate::recipe::MAX_BYTES && *expected.get_or_insert(size) == size,
+                size <= crate::recipe::MAX_BYTES
+                    && mode <= 0o777
+                    && *expected.get_or_insert((size, mode)) == (size, mode),
                 "inconsistent or oversized tests.toml"
             );
             text.extend(data);
@@ -1275,7 +1304,13 @@ impl Lane {
                 let recipe = Recipe::parse(std::str::from_utf8(&text)?)?;
                 check_owner(&recipe, b)?;
                 // Nightly selection reads metadata. Prepare validates the execution host.
-                return Ok((recipe, digest(&text)));
+                return Ok(PackedRecipe {
+                    recipe,
+                    revision: digest(&text),
+                    bytes: text,
+                    mode,
+                    taken: pieces.taken,
+                });
             }
         }
     }
@@ -1558,13 +1593,14 @@ impl Lane {
         Ok(())
     }
 
-    pub async fn prepare(
+    pub(crate) async fn prepare(
         &self,
         h: &dyn Hub,
         r: &Value,
         dir: PathBuf,
         cancel: &Cancel,
         progress: tokio::sync::watch::Sender<Value>,
+        checked: Option<(&Value, PackedRecipe)>,
     ) -> Result<Prepared> {
         let b = self.build(h, field(r, "build")?).await?;
         ensure!(
@@ -1583,14 +1619,19 @@ impl Lane {
         crate::plan::same_plan(r, &b)?;
         crate::plan::check_plan(r, &b)?;
         self.in_force(h, &b).await?;
-        self.prepare_pack(h, r, &b, dir, cancel, progress).await
+        // If the builder record changed while we waited, use its current pack.
+        let recipe = checked
+            .filter(|(before, _)| **before == b)
+            .map(|(_, recipe)| recipe);
+        self.prepare_pack(h, r, (&b, recipe), dir, cancel, progress)
+            .await
     }
 
     pub(crate) async fn prepare_pack(
         &self,
         h: &dyn Hub,
         r: &Value,
-        b: &Value,
+        (b, mut recipe): (&Value, Option<PackedRecipe>),
         dir: PathBuf,
         cancel: &Cancel,
         progress: tokio::sync::watch::Sender<Value>,
@@ -1615,6 +1656,8 @@ impl Lane {
             false => crate::plan::selectors(r)?,
         };
         let pieces = Pieces {
+            taken: recipe.as_mut().and_then(|recipe| recipe.taken.take()),
+            recipe,
             local_only: crate::plan::placed_ready(r, b),
             check: named.map(|names| -> RecipeCheck<'_> {
                 Box::new(move |path| check_named(r, b, &names, path))

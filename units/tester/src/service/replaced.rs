@@ -66,7 +66,7 @@ async fn end_queued(owner: &Worker, h: &dyn Hub, id: &str, why: &str) -> Result<
     amend(h, id, |r| {
         let waits = owner.current(r) && r["status"] == "queued";
         if waits {
-            line::clear(r);
+            line::clear_finished(r);
             not_run(
                 r,
                 stop.as_deref().unwrap_or(why),
@@ -428,6 +428,58 @@ mod tests {
         assert!(futures::poll!(std::pin::pin!(ready.acquire(&cancel))).is_pending());
         drop(held.pop());
         ready.acquire(&cancel).await?;
+        drop(ready);
+
+        // The next request after the runnable Ready's recipe must be for the
+        // other artifact. Refuse it so this test never launches the program.
+        let original = get(h.as_ref(), run).await?.value;
+        let mut build = w.lane.build(h.as_ref(), field(&original, "build")?).await?;
+        let build_id = "20261220-020101-ab0001";
+        build["id"] = build_id.into();
+        build["asked"]["request"]["body"]["id"] = build_id.into();
+        let other = "artifacts/pack/required";
+        build["steps"][0]["artifacts"] = json!([path, other]);
+        let run = "20261219-101502-dddddd";
+        let runnable = plan::event(h.as_ref(), "test-a", run, &m, &build)?;
+        builder
+            .doc_create(&format!("{}{build_id}", lane::BUILDS), build)
+            .await?;
+        h.doc_create(&key(run), runnable).await?;
+
+        let answer_pack = async {
+            let d = requests.next().await.unwrap()?;
+            let m = d.message.as_ref().unwrap();
+            assert_eq!(m.body["step"], path);
+            assert_eq!(w.line.borrow().counts(), (9, 1));
+            let recipe = "repo='demo'\nunit='demo'\n[[step]]\nname='suite'\nrun='test'\n";
+            let value = json!({"size":recipe.len(),"mode":0o644,"data":STANDARD.encode(recipe)});
+            builder
+                .answer(m, Reply::value(value).body(&m.env.id))
+                .await?;
+            d.ack().await?;
+
+            for _ in 0..w.lane.figures().artifact_tries {
+                let d = requests.next().await.unwrap()?;
+                let m = d.message.as_ref().unwrap();
+                assert_eq!(m.body["step"], other);
+                assert_eq!(w.line.borrow().counts(), (10, 0));
+                builder
+                    .answer(m, Reply::refused("no such artifact").body(&m.env.id))
+                    .await?;
+                d.ack().await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let begun = AtomicBool::new(false);
+        tokio::try_join!(w.run_job(h.clone(), run, &cancel, &begun), answer_pack)?;
+        let result = get(h.as_ref(), run).await?.value;
+        assert_eq!(result["status"], "not-run");
+        assert!(
+            result["reason"]
+                .as_str()
+                .unwrap()
+                .contains("no such artifact")
+        );
         Ok(())
     }
 

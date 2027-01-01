@@ -446,9 +446,13 @@ impl Worker {
         b: &Value,
         turn: &Turn,
         cancel: &Cancel,
+        checked: Option<&lane::PackedRecipe>,
     ) -> Result<()> {
         let aside = async {
-            tokio::join!(self.keep_stated(h, &turn.id), self.learn_usual(h, r, b));
+            tokio::join!(
+                self.keep_stated(h, &turn.id),
+                self.learn_usual(h, r, b, checked)
+            );
         };
         beside(turn.acquire(cancel), aside).await
     }
@@ -456,11 +460,17 @@ impl Worker {
     /// Tell the line how long the run `r` of the build `b` usually takes here. Those
     /// behind it wait for that, so all of the lookup has one deadline: it ends as
     /// unknown also while the hub is away.
-    pub(super) async fn learn_usual(&self, h: &dyn Hub, r: &Value, b: &Value) {
+    pub(super) async fn learn_usual(
+        &self,
+        h: &dyn Hub,
+        r: &Value,
+        b: &Value,
+        checked: Option<&lane::PackedRecipe>,
+    ) {
         let id = r["id"].as_str().unwrap_or_default();
         let clock = h.clock();
         let end = clock.now() + self.lane.artifact_wait();
-        let found = self.usual(h, id, r, b, end).await;
+        let found = self.usual(h, id, r, b, end, checked).await;
         let usual = match found {
             Ok(ms) => ms.map_or(Usual::Unknown, Usual::Known),
             Err(e) => {
@@ -480,6 +490,7 @@ impl Worker {
         r: &Value,
         b: &Value,
         end: chrono::DateTime<chrono::Utc>,
+        checked: Option<&lane::PackedRecipe>,
     ) -> Result<Option<u64>> {
         let clock = h.clock();
         let current = async {
@@ -488,6 +499,8 @@ impl Worker {
                 .is_empty()
             {
                 None
+            } else if let Some(recipe) = checked {
+                Some((recipe.recipe.clone(), recipe.revision))
             } else {
                 Some(self.lane.timing_recipe(h, r, b).await?)
             };
