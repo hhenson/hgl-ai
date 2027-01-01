@@ -14,6 +14,9 @@ pub(super) struct SavedTrain {
     /// One individual gate proved the stack. There is no shared train job.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stack: bool,
+    /// Original individual merges on the mirror. Older stack records lack these.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mirror_refs: Vec<(u64, String)>,
     pub attempt: attempt::Train,
     pub prefix: Vec<Reviewed>,
     /// Earlier and later PR of each pair that touched the same path.
@@ -46,6 +49,17 @@ impl SavedTrain {
             "inconsistent train version"
         );
         train.check_repo(&record.ask.repo)?;
+        ensure!(
+            self.mirror_refs.is_empty()
+                || self.stack
+                    && self.mirror_refs.len() == train.land.members.len()
+                    && self.mirror_refs.iter().zip(&train.land.members).all(
+                        |((pr, merge), member)| {
+                            *pr == member.pr && crate::git::full_head(merge)
+                        }
+                    ),
+            "invalid saved stack mirror refs"
+        );
         if train.v == 5 {
             ensure!(
                 self.remaining && !self.stack && record.review.revision == train.land.rules_rev,
@@ -368,6 +382,7 @@ impl Journal {
                     repo,
                     members,
                     refused_attempts: part(&doc.value, "train_refusals")?.unwrap_or_default(),
+                    held: part(&doc.value, "train_held").unwrap_or_default(),
                 });
             }
         }
@@ -712,7 +727,8 @@ impl Record {
 /// The passes are for the ordered membership and the exact proposed tip: one for each
 /// unit and platform of the gate, in its order.
 pub(crate) struct TrainWork {
-    pub stack: bool,
+    /// Individual gate stack, with each verified mirror ref in landing order.
+    pub stack: Option<Vec<(u64, String)>>,
     pub gate: TrainGate,
     pub passes: Vec<DispatchPass>,
 }
@@ -764,12 +780,13 @@ fn combined(evidence: Vec<attempt::Evidence>) -> Result<attempt::Bounds> {
 
 impl Kept {
     fn narrow(&mut self, gate: &TrainGate, next: TrainGate) {
+        // One that went back without a probe counts as one, so that a red main ends too.
+        let unprobed = self.refusal.is_some() && !self.spent().1;
         self.replace_gate((self.refusal.is_none() || next.members.len() > 1).then_some(next));
-        // From here on each build is extra, also those of what a refusal leaves.
-        let back = self.refusal.as_ref().map(|r| r.ask.request.clone());
         let red = self.red(gate);
+        red.builds += usize::from(unprobed);
+        // Each build of a probe is extra. Once a refusal is stated, the rest begins anew.
         red.charged = true;
-        red.back = back;
     }
 }
 
@@ -851,7 +868,7 @@ impl Journal {
             !self.outstanding() && self.overriding().is_none(),
             UNSETTLED
         );
-        let current = if work.stack {
+        let current = if work.stack.is_some() {
             self.train_gate().is_none() && members.len() >= 2 && work.gate.unit_train()
         } else if work.passes.is_empty() {
             self.train_gate().is_none() && self.train().starts_with(members)
@@ -962,10 +979,13 @@ impl Journal {
         let nonce = hub::new_id();
         let v5 = decisions.iter().any(|d| d.flow.mark.is_some());
         ensure!(v5 || !proofs.is_empty(), "cannot skip a legacy gate");
-        ensure!(!v5 || !work.stack, "flow landing needs a fresh train");
+        ensure!(
+            !v5 || work.stack.is_none(),
+            "flow landing needs a fresh train"
+        );
         // Individual gate repositories use the v2 atomic push. The v4 receiver
         // requires jobs requested for the batch commit itself.
-        let gate = (work.gate.unit_train() && !work.stack && !proofs.is_empty())
+        let gate = (work.gate.unit_train() && work.stack.is_none() && !proofs.is_empty())
             .then(|| units::mark_rows(&proofs));
         let mode = work.scope().filter(|_| !v5 && last.gate.write_scoped);
         let (train, single) = if !v5 && reviewed.len() == 1 && gate.is_none() {
@@ -1019,7 +1039,8 @@ impl Journal {
                 flow::fill(&mut attempt, &self.repo, &decisions, &mut reviewed, &proofs)?;
             }
             let saved = SavedTrain {
-                stack: work.stack,
+                stack: work.stack.is_some(),
+                mirror_refs: work.stack.clone().unwrap_or_default(),
                 attempt,
                 prefix: reviewed.drain(..reviewed.len() - 1).collect(),
                 overlaps: work.gate.overlaps(),

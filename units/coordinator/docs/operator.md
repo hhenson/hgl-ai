@@ -129,8 +129,9 @@ when the branch returns to the same commit. Use the open PR and its full head
 after the coordinator has seen the push and the lander has seen the visit.
 The step requires a current Ready for a change that needs the read.
 
-The request uses v4 of `req.coordinator.override` with `step: read` and the
-common `override.v2` bounds. The coordinator saves it, sends a new
+The request follows
+[`override.coordinator.v4`](../../../contracts/coordinator/override.coordinator.v4.schema.json),
+with `step: read`. The coordinator saves it, sends a new
 `note.assign` and records a `contract-read` decision that supersedes the old
 one. Its trigger is the last EVT place seen before the note. Retry with the
 same `--id` to finish an interrupted step. The designer must answer the new

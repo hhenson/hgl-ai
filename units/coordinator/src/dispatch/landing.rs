@@ -671,6 +671,11 @@ impl Land {
 
     /// Whether something that this answer lacked has since arrived.
     fn renewed(&self, ask: &Ask<'_>) -> bool {
+        if let Standing::Refused(r) = &self.state
+            && let Some(wait) = ask.group.filter(|w| w.at == r.at())
+        {
+            return wait.released;
+        }
         let (newest, main) = (ask.newest, ask.main);
         // One renewal when the proof that stopped this ask drops out.
         // The replacement saves the effective requirements, including waivers.
@@ -892,6 +897,7 @@ pub(super) fn reviewed(
 
 /// A change eligible to join under the current rules.
 pub(super) struct Ask<'a> {
+    pub group: Option<&'a group::Wait>,
     pub change: &'a Candidate,
     pub join: join::Join,
     /// The Ready that it rests on.
@@ -1369,6 +1375,14 @@ impl Handling<'_> {
         // Our own entry cannot be meant to follow a drop. Say so at once.
         let changed = met.is_some_and(|new| new || (!drops.is_empty() && land.listed_ours()));
         if !land.open() {
+            if let Standing::Refused(r) = &land.state
+                && let Some(wait) = ask.group.filter(|w| w.at == r.at() && !w.released)
+            {
+                return Ok(Asked::Later(
+                    wait.park(hub, &task, self.tuning.get().land_retry_seconds)
+                        .await?,
+                ));
+            }
             if changed || fresh {
                 return Ok(Asked::Changed);
             }
@@ -1477,7 +1491,11 @@ impl Handling<'_> {
                 if faults > 0 {
                     put(hub, j, &land, rev).await?;
                 }
-                Ok(Asked::Later(Later::Record(due())))
+                Ok(Asked::Later(Later::Waiting(
+                    due(),
+                    land.request.clone(),
+                    "late lander reply",
+                )))
             }
             // The fault is the lander's own, and it did not take the ask. It
             // keeps this answer to the id, so the next try has another (#3407).
@@ -1653,13 +1671,16 @@ async fn put(hub: &dyn Hub, j: &mut Journal, land: &Land, rev: Revision) -> Resu
     // Our own request belongs to this visit, however old its trigger is.
     let at = land.trigger_at().or_newer(land.visit_at());
     j.row.refusals.asked(&land.request, at);
+    if !matches!(land.state, Standing::Refused(_)) {
+        j.row.routing.group = None;
+    }
     j.row.routing.land = Some(Box::new(land.clone()));
     j.save(hub, Some(rev)).await
 }
 
 /// What the lander's queue holds for this exact change.
 pub(super) struct Entry {
-    request: String,
+    pub(super) request: String,
     /// The task it was asked for, as REPO#N, if that is not ours.
     task: Option<String>,
 }

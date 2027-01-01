@@ -1,7 +1,7 @@
 # checks
 
 The repository's own rules, by tool (`design/v3/3-contracts.md`, **checks**). A command
-on the kit's command part: `hgl-ai checks change|contracts|units|literals|layers|skills|health`. It
+on the kit's command part: `hgl-ai checks change|contracts|units|settings|literals|layers|skills|health`. It
 builds no unit and runs in seconds. Its contracts are `contracts/checks/cmd.checks.*.v1`:
 a run reads a checkout (`--root DIR`, `--base REV`) or the trees that a request gives,
 and prints findings, each of which names the rule and the file; exit 0 passes, 3 is a
@@ -11,7 +11,7 @@ one at a time and a layer near its cap only calls for a back-test.
 
 `--rule RULE` reports only the findings of that rule, and only they count toward the exit.
 Give it more than once for more rules: `hgl-ai checks units --rule recipe --rule tests`.
-Every command below but `health` takes it. It is for work on one rule: the last line
+The inventory and health commands omit it. It is for work on one rule: the last line
 names the rules (`units (only recipe): pass`), and the exit says nothing of the others, so
 no gate and no caller that selects by the exit passes it. The name is not compared with
 the table: one that the command does not have finds nothing and passes. An empty name is
@@ -21,7 +21,7 @@ exit 2, and with `--request` the option is refused, as `--root` and `--base` are
 | --- | --- |
 | `change` | `one-area`, `unit-name`, `test-sleeps`, `test-time`, `new-copy`, `release-workflow` (removal from the base) |
 | `contracts` | `not-json`, `no-example`, `field-removed`, `required-added`, `stricter`, `closed-list`, `open-list`, `level`, `example-changed`, `version-in-use` |
-| `units` | `unit-toml`, `unknown-contract`, `unprovided`, `recipe`, `tests`, `release-list`, `lock-source`, `lock-lag`, `unit-read`, `release-workflow`, `script` |
+| `units` | `unit-toml`, `unknown-contract`, `unprovided`, `recipe`, `tests`, `release-list`, `lock-source`, `lock-lag`, `unit-read`, `release-workflow`, `script`, `service-setting` |
 | `literals` | `deployment-literal`, with the protocol list in `protocol.tsv` and the repository's list in `ci/v3-literals.tsv` |
 | `layers` | `layer-head`, `layer-form`, `layer-record`, `layer-line`, `layer-glossary`, `layer-cap`, `layer-near-cap` |
 | `skills` | `skill-head`, `skill-size`, `skill-links`, `skill-commands`, `skill-plain`, `skill-keeper`, `skill-mirror` |
@@ -138,6 +138,8 @@ A new `oneOf` that only rules out values with a new field passes, where no calle
 schema can have known that field. That stays open, and the `oneOf` is `stricter`, where there
 is a link under `contracts/`, or where a file without the schema suffix that a schema refers
 to gains a reference that leads to the changed schema.
+Below an existing `oneOf` it passes where nothing that applied to the same object could name
+the field before the change.
 
 `one-area.tsv` lists paths that may change together across areas. The table is empty.
 Each tab-separated row requires a change to its first entry and permits only paths
@@ -151,6 +153,113 @@ The pin of a submodule is a path of its area, also where `.gitmodules` says to i
 `unit-name` refuses the directories `units/kit`, `units/contracts` and
 `units/repository`: those names are targets that are no unit. A change may remove a
 directory with a refused name whole.
+
+## Service settings
+
+Run `hgl-ai checks settings [--root DIR]` to print the sorted inventory
+(#7598, #7700). Each tab-separated row gives the unit, name, default,
+source, live status, reason and reader. The command also accepts a request
+tree. JSON output has a `rows` array of tab-separated lines without the header.
+
+* `yes` means a rules entry. `file` means the reader picks up a file edit on
+  refresh or next invocation, but an administrator still controls the file.
+  `no` means a startup, installation or build input, or a retired key.
+* Service names are relative to the unit table unless the reader has its own
+  file or table. `*` stands for a map key or list member. A shared hub table
+  uses the kit's two fields. A reader such as `builder/waits:Waits` names
+  `units/builder/src/waits.rs` and the type. `@` names a constant key.
+  Flattened fields contribute their children directly. A suffix such as
+  `[kind=email]` limits a reader's requirements to that tagged alternative.
+  Installer `stage` names the staging input and `client` the saved settings.
+* Rules paths start at the root of `doc.rules.v2`. Defaults come from
+  `rules/src/defaults.json` under `units/` and service fallbacks. `absent` means
+  the seed omits the key. `required` applies within the containing row.
+  `type default` uses the member defaults. Constant expressions use Rust units.
+* `move` names the unit issue for an outstanding policy. The shared contract
+  is #7611. `rules` on a service row names its live override. For example,
+  `tester.after_failure` overrides the file. Only the builder has a rule for
+  `step_poll_ms`. Keep keys, hub bootstrap, receiver checks and grants of
+  rights outside the rules writer's control.
+
+`checks units --rule service-setting` uses the same reader walk and validation.
+Give each new field or key a reason (`move`, `rights`, `keys`, `hub`, `receiver`,
+`retired` or `rules` followed by a colon and an explanation). For example,
+
+```rust
+struct Settings {
+    /// setting: rights: local filesystem access
+    root: PathBuf,
+    /// setting: 8 << 30 | no | move: retained source budget #7614
+    source_cache_bytes: Option<u64>,
+    /// setting: 1024 | no | move: cache seed lookup page #7614
+    cxx_history_rows: Option<NonZeroU16>,
+}
+struct Figures {
+    /// setting: 1 | file | move: consecutive event positions saved together #7621
+    evidence_batch: usize,
+}
+```
+
+Use the same doc line on a constant, enum for its tag, or variant for its
+content key. A reason alone uses the inferred values. Serde fields start
+as `required` or `none` for options. Serde defaults use the named function,
+a known type default or `type default`. Field defaults take precedence over
+the container's default function. Fields start with live status `no`.
+Named descriptors and `Every` and `Count` constructors use `file` and their
+default argument where available. Supply runtime fallbacks and refresh
+behavior as `default | live | reason`. Use `-` to retain an inferred value.
+For a shared kit reader, optionally prepend `unit |`. A reason can contain
+pipes, as in `move: read | write mask`.
+
+For calls or a specific use of a shared declaration, put the reader suffix
+and full setting path in the module documentation. These take precedence
+over declaration notes. For example,
+
+```rust
+//! setting Every beat: move: heartbeat interval
+//! setting get host: required | no | rights: destination
+//! setting Limits backup.max: 9 | file | move: backup limit
+```
+
+Each platform declaration needs a reason. If only the defaults differ for
+one reader and path, the inventory shows `varies`. For different refresh
+behavior, units or reasons, give a common module note covering all platforms.
+
+The [shared file](settings.tsv), unit `settings.tsv` files and
+`kit/settings.tsv` supply fallback service metadata during migration.
+Each reader and name pair must be unique across files. A note supersedes
+the fallback. Deleting a field drops its row and leaves any stale file
+entry advisory. Rules, repository and constant rows pass through unchanged.
+
+The check follows typed `settings::load_from` calls with a local record and
+literal table, named wait, count and switch descriptors, and literal or constant keys in
+`Every::new` and `Count::new`. [Service readers](service-readers.tsv) lists
+entry points independently of the settings rows. Register indirect readers
+and ambiguous imports there or in the unit's own `service-readers.tsv`.
+Give the reader and its table prefix separated by a tab. Use `-` for the
+root. Repeat a registration for each prefix. `module:@` covers constant
+keys and `get` or `remove` on `table`. Name another variable explicitly,
+as in `roles/limits:@tree`. An unresolved record or a manual registration
+that matches no key in its module fails the gate.
+
+Append inline modules with `/` and function scopes with `#`. For example,
+`builder/waits#Live#reread:Table` names the local record in `Live::reread`.
+Adjacent tags include the content key in the path. Children inherit the
+variant suffix on the reader.
+
+Each use of a record contributes its full paths, including nested records
+in maps and lists. The check looks in each scope from the inside out.
+Local declarations and explicit imports take precedence over glob imports
+only on platforms where they apply. Each field or call needs reasons for
+the bindings it can reach on its own platforms. A bare key uses lexical bindings.
+`Self::KEY` looks up the associated constant.
+Each platform's reader needs reasons, even when imports share a name.
+The gate uses Cargo manifests to locate crate roots. Child files inherit
+platform conditions from module declarations and literal `include!` calls.
+If multiple parents include a file, their platforms are combined.
+Test-only modules are excluded. Rename colliding function-local readers
+if two blocks use the same name. Review type aliases, dynamic keys,
+effective defaults, refresh behavior and reasons separately.
 
 ## Context layers
 

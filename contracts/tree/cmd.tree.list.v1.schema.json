@@ -118,7 +118,12 @@
               "life": {
                 "type": "integer",
                 "minimum": 0,
-                "description": "Added (hgl-ai#4531): the life of the task that the place is of, as cmd.tree.make `life` numbers it; 0 for the first, or where no request named one. Only the service that carries out an operator's `tree-remove` takes `tree remove --life` from here, once, when it first takes the request. A caller at a task's end never does: the place can be of a later life by then, so it passes the life of the task that it ends, also where there is no row (cmd.tree.remove). A listed life does not prove that this life has ended, nor does it with a closed task in doc.state: neither is a reason to remove the place. The builder verifies the event that ended the task and removes by the `opening` that it saved (cmd.tree.remove `--opening`). Absent: a main tree, v2's, or not stated."
+                "description": "Added (hgl-ai#4531): the life of the task that the place is of, as cmd.tree.make `life` numbers it; 0 for the first, or where no request named one. Only the service that carries out an operator's `tree-remove` takes `tree remove --life` from here, once, when it first takes the request. It passes this life only where it has no opening to pass. A caller at a task's end never does: the place can be of a later life by then, so it passes the life of the task that it ends, also where there is no row (cmd.tree.remove). A listed life does not prove that this life has ended, nor does it with a closed task in doc.state: neither is a reason to remove the place. The builder verifies the event that ended the task and removes by the `opening` that it saved (cmd.tree.remove `--opening`). Absent: a main tree, v2's, or not stated."
+              },
+              "opening": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,160}$",
+                "description": "Added (hgl-ai#7391): the present opening of the task's place, as in cmd.tree.make and cmd.tree.copy. Tree gives the same id on every v3 row of that place when it has one on record. Absent for main, v2 and a place from before openings until its next make or copy. An older tree can also leave it out. Only the service carrying out an operator's `tree-remove` takes `--opening` from this list. It keeps the id for retries and prefers it to a build's saved opening. For `--left` the original listing fixes the opening in the request's `ask` prefix. The builder checks that prefix against a fresh listing before removal (cmd.tree.remove). For a direct request the service takes the opening when it first handles the request. At a task's end the caller uses its saved evidence, never this field."
               },
               "families": {
                 "type": "array",
@@ -282,9 +287,35 @@
                   }
                 ],
                 "description": "Added (card): who has the tree now, a turn, a build or a test run; absent where none has it."
+              },
+              "reads": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "path": {
+                      "type": "string",
+                      "minLength": 1,
+                      "description": "Where the reader's tree is on this host; for this host's use only."
+                    },
+                    "user": {
+                      "$ref": "#/oneOf/0/properties/result/items/properties/user",
+                      "properties": {
+                        "kind": {
+                          "const": "turn"
+                        }
+                      },
+                      "description": "The turn that reads there now, in the shape of the row's `user`. Absent: tree names none."
+                    }
+                  },
+                  "required": [
+                    "path"
+                  ]
+                },
+                "description": "Added (hgl-ai#8146), on the row of a task's tree: the readers' own trees in the place (cmd.tree.make `at`). They have no row and no key, `size_bytes` leaves them out, and they stay until the place is removed. Absent: there is none, or an older tree does not state it."
               }
             },
-            "description": "v2 TreeRecord (crates/proto/src/records.rs), with list's age_secs and stale. Left out of TreeRecord: none. Added: key (#2386), repo, kind, user (card), build_bytes (hgl-ai#3892). v2's `seat` is kept for v2's rows; v3's trees are the task's (#2445).",
+            "description": "v2 TreeRecord (crates/proto/src/records.rs), with list's age_secs and stale. Left out of TreeRecord: none. Added: key (#2386), repo, kind, user (card), build_bytes (hgl-ai#3892), reads (hgl-ai#8146). v2's `seat` is kept for v2's rows; v3's trees are the task's (#2445).",
             "oneOf": [
               {
                 "properties": {

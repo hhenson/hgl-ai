@@ -38,7 +38,26 @@ thread_local! {
 }
 
 #[cfg(test)]
+type Act = Box<dyn FnOnce() -> Result<()>>;
+#[cfg(test)]
+thread_local! {
+    /// What happens once, after so many more files are written.
+    pub static MEANWHILE: RefCell<Option<(usize, Act)>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
 pub fn cut() -> Result<()> {
+    let due = MEANWHILE.with_borrow_mut(|next| {
+        let (left, act) = next.take()?;
+        if left == 0 {
+            return Some(act);
+        }
+        *next = Some((left - 1, act));
+        None
+    });
+    if let Some(act) = due {
+        act()?;
+    }
     if let Some(left) = CUT.get() {
         ensure!(left > 0, "cut off");
         CUT.set(Some(left - 1));

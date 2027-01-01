@@ -7,7 +7,7 @@ use chrono::TimeDelta;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::schema;
+use crate::{readers::Placements, schema};
 
 /// The single rules document key (`doc.rules.rules`).
 pub const RULES_KEY: &str = "doc.rules.rules";
@@ -21,6 +21,8 @@ pub fn parse_duration(raw: &str) -> Option<TimeDelta> {
 pub struct Rules {
     #[serde(default)]
     pub stall_limits: StallLimitsRaw,
+    #[serde(default)]
+    pub watcher: WatcherRules,
     #[serde(default)]
     pub lander: LanderRules,
     #[serde(default)]
@@ -47,6 +49,56 @@ pub struct Rules {
     pub seat: Vec<SeatRule>,
 }
 
+/// Effective operating settings for the watcher.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct WatcherRules {
+    pub placements: Placements,
+    #[serde(deserialize_with = "positive_u32")]
+    pub largest: u32,
+    #[serde(deserialize_with = "positive_u32")]
+    pub reopen_after: u32,
+    #[serde(deserialize_with = "positive_u32")]
+    pub wait: u32,
+}
+
+fn positive_u32<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
+    let value = f64::deserialize(deserializer)?;
+    if (1.0..=f64::from(u32::MAX)).contains(&value) && value.fract() == 0.0 {
+        return Ok(value as u32);
+    }
+    Err(serde::de::Error::custom(
+        "expected a positive 32-bit integer",
+    ))
+}
+
+fn optional_positive_u32<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<u32>, D::Error> {
+    positive_u32(deserializer).map(Some)
+}
+
+impl WatcherRules {
+    pub(crate) fn with_placement_fallback(&mut self, fallback: &Placements) {
+        let live = std::mem::take(&mut self.placements);
+        self.placements = fallback.clone();
+        for (host, units) in live {
+            self.placements.entry(host).or_default().extend(units);
+        }
+    }
+}
+
+impl Default for WatcherRules {
+    fn default() -> Self {
+        Self {
+            placements: Placements::new(),
+            largest: 5,
+            reopen_after: 30,
+            wait: 300,
+        }
+    }
+}
+
 impl Rules {
     pub fn from_value(value: &Value) -> Result<Self, String> {
         if !schema::accepts("doc.rules.v2", value) {
@@ -58,6 +110,7 @@ impl Rules {
             "queued_build",
             "shutdown_requeues",
             "turn_timeout",
+            "turns_at_limit_period",
             "ready_stalled",
             "operator_silent",
             "nightly",
@@ -99,6 +152,8 @@ impl Rules {
             queued_build: dur(&s.queued_build),
             shutdown_requeues: dur(&s.shutdown_requeues),
             turn_timeout: dur(&s.turn_timeout),
+            turns_at_limit: s.turns_at_limit,
+            turns_at_limit_period: dur(&s.turns_at_limit_period),
             ready_stalled: dur(&s.ready_stalled),
             operator_silent: dur(&s.operator_silent),
             nightly: dur(&s.nightly),
@@ -162,6 +217,9 @@ pub struct StallLimitsRaw {
     pub queued_build: Option<String>,
     pub shutdown_requeues: Option<String>,
     pub turn_timeout: Option<String>,
+    #[serde(default, deserialize_with = "optional_positive_u32")]
+    pub turns_at_limit: Option<u32>,
+    pub turns_at_limit_period: Option<String>,
     pub ready_stalled: Option<String>,
     pub operator_silent: Option<String>,
     pub nightly: Option<String>,
@@ -193,6 +251,8 @@ pub struct Limits {
     pub queued_build: Option<TimeDelta>,
     pub shutdown_requeues: Option<TimeDelta>,
     pub turn_timeout: Option<TimeDelta>,
+    pub turns_at_limit: Option<u32>,
+    pub turns_at_limit_period: Option<TimeDelta>,
     pub ready_stalled: Option<TimeDelta>,
     pub operator_silent: Option<TimeDelta>,
     pub nightly: Option<TimeDelta>,
@@ -441,6 +501,18 @@ pub struct SeatRule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn watcher_decodes_whole_valued_numbers() {
+        let value = serde_json::json!({"watcher": {
+            "largest": 5.0, "reopen_after": 30.0, "wait": 4294967295.0
+        }});
+        let settings = Rules::from_value(&value).unwrap().watcher;
+        assert_eq!(
+            (settings.largest, settings.reopen_after, settings.wait),
+            (5, 30, u32::MAX)
+        );
+    }
 
     #[test]
     fn rejects_unrepresentable_configured_limit_by_name() {

@@ -33,6 +33,9 @@ use std::sync::Arc;
 #[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ReviewWait {
     pub since: Option<Time>,
+    /// Requested reads agreed on a gap. Ordinary review success cannot clear it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub risk: BTreeMap<String, crate::risk::Persistent>,
     pub excluded: BTreeMap<String, BTreeSet<String>>,
     /// Roots held before testing. Older records contain only the exclusion
     /// map, so keep their original review requirement on replay.
@@ -86,31 +89,45 @@ impl std::fmt::Display for TrainStatus {
         for pr in &self.members {
             write!(f, " #{pr}")?;
         }
-        write!(f, ", refused attempts: {}", self.refused_attempts)
+        write!(f, ", refused attempts: {}", self.refused_attempts)?;
+        match &self.held {
+            Some(held) => write!(f, ", waits for a person: {held}"),
+            None => Ok(()),
+        }
     }
 }
 
 impl Red {
-    /// Go on to this gate. It follows by itself if nobody joined and nobody left but by a
-    /// refusal. One that waits beside it, as it conflicts with what is left, has not left.
-    fn go_on(&mut self, gate: &TrainGate, queue: &Queue) {
+    /// Go on to this gate. It is a repeat if nobody joined, nobody left and the one before had
+    /// `begun`. What a refusal leaves has no gate yet, so its first one is no extra work. One
+    /// that waits beside it, as it conflicts with what is left, has not left.
+    fn go_on(&mut self, gate: &TrainGate, queue: &Queue, begun: bool) {
         let mut next: BTreeSet<_> = gate.members.iter().map(|m| m.request.clone()).collect();
         let joined = next.iter().any(|new| !self.members.contains(new));
-        let back = self.back.take();
         // Keep prior waiters without treating a later arrival as an old member.
         for ask in queue.asks() {
             if self.members.contains(&ask.request) {
                 next.insert(ask.request.clone());
             }
         }
-        let left = self
-            .members
-            .difference(&next)
-            .any(|old| Some(old) != back.as_ref());
-        self.charged = !joined && !left;
-        self.restack
-            .retain(|id| queue.asks().iter().any(|a| &a.request == id));
+        let left = self.members.difference(&next).next().is_some();
+        self.charged = !joined && !left && (self.charged || begun);
         self.members = next;
+    }
+}
+
+impl Red {
+    /// The saved count. An earlier lander also charged the first gate of what a refusal left,
+    /// and held it back before it sent anything. So its mark stays only beside sent requests.
+    /// It did not say which kept compiles are older than the gate, so they all count as such.
+    fn saved(value: &Value, jobs: &TrainJobs, book: &crate::ahead::Book) -> Result<Option<Self>> {
+        let mut red: Option<Self> = part(value, "train_red")?;
+        let saved = &value["train_red"];
+        if let Some(red) = red.as_mut().filter(|_| saved.get("repeat").is_none()) {
+            red.charged = saved["charged"] == true && !jobs.is_empty();
+            red.older = book.ids();
+        }
+        Ok(red)
     }
 }
 
@@ -188,6 +205,12 @@ impl TrainGate {
         (good..bad.min(self.members.len()))
             .filter(touches)
             .collect()
+    }
+
+    /// What it counts when its failure sends a member back without a probe: with one member
+    /// there is nobody to search for.
+    pub(crate) fn unprobed(&self, charged: bool) -> usize {
+        usize::from(self.members.len() == 1 && self.search.is_none() && !charged)
     }
 
     pub(crate) fn tip(&self) -> &Staged {
@@ -525,17 +548,17 @@ use gates::*;
 #[allow(unused_imports)]
 use lost::*;
 #[allow(unused_imports)]
-pub use trains::TrainStatus;
-#[allow(unused_imports)]
 use trains::*;
 #[allow(unused_imports)]
 pub(crate) use trains::{Admission, Cost, Red, Search, TrainGate, TrainJob, TrainJobs, TrainWait};
+#[allow(unused_imports)]
+pub use trains::{Held, TrainStatus};
 mod gate;
 mod landed;
 mod renew;
 mod train;
 pub use gate::{Asked, Gate, Work, Works};
-pub(crate) use gate::{current_visit, platforms};
+pub(crate) use gate::{Survey, current_visit, platforms};
 pub(crate) use landed::landed_id;
 pub(crate) use renew::{NotRenewed, Renewal, Renewed};
 use train::SavedTrain;
@@ -832,6 +855,8 @@ struct Kept {
     /// Replies are separate from the membership that determines request IDs.
     train_answers: crate::plan::Asked,
     train_red: Option<Red>,
+    /// Only to be shown: each look finds it again.
+    train_held: Option<Held>,
     train_refusals: u64,
     train_wait: Option<TrainWait>,
     review_wait: ReviewWait,
@@ -863,6 +888,7 @@ impl Kept {
             train_jobs: TrainJobs::new(),
             train_answers: BTreeMap::new(),
             train_red: None,
+            train_held: None,
             train_refusals: 0,
             train_wait: None,
             review_wait: ReviewWait::default(),
@@ -926,8 +952,15 @@ impl Kept {
         if let Some(old) = self.train_gate.clone().filter(|_| extra > 0) {
             self.red(&old).builds += extra;
         }
-        if let (Some(red), Some(next)) = (&mut self.train_red, &gate) {
-            red.go_on(next, &self.queue);
+        let begun = self.begun();
+        if let Some(red) = &mut self.train_red {
+            match &gate {
+                Some(next) => {
+                    red.go_on(next, &self.queue, begun);
+                    red.older = self.ahead.ids();
+                }
+                None => red.charged |= begun,
+            }
         }
         let moved =
             |red: &mut Red| matches!(&gate, Some(g) if g.members[0].staged.main != red.main);
@@ -937,6 +970,7 @@ impl Kept {
         }
         self.review_wait.since = None;
         self.train_gate = gate;
+        self.train_held = None;
         self.train_refusals = 0;
         self.train_jobs.clear();
         self.train_answers.clear();
@@ -944,11 +978,25 @@ impl Kept {
 
     /// The same work goes on for fewer members, so its cost stays with this gate.
     fn carry_gate(&mut self, gate: TrainGate) {
+        let begun = self.begun();
         if let Some(red) = &mut self.train_red {
-            red.go_on(&gate, &self.queue);
+            red.go_on(&gate, &self.queue, begun);
         }
+        self.train_held = None;
         self.review_wait.since = None;
         self.train_gate = Some(gate);
+    }
+
+    /// Whether the gate of now was asked for, also as a kept compile of one of its members.
+    /// The book can still have compiles from before this gate, which are no work of its own.
+    fn begun(&self) -> bool {
+        let older = self.train_red.as_ref().map(|red| &red.older);
+        let compiled = self.train_gate.as_ref().is_some_and(|gate| {
+            let own = self.ahead.prefix(&gate.members).flat_map(|row| &row.jobs);
+            own.into_iter()
+                .any(|job| older.is_none_or(|older| !older.contains(&job.id)))
+        });
+        !self.train_jobs.is_empty() || compiled
     }
 
     /// The extra builds before the gate of now, and whether all of its own are. Those of a
@@ -963,7 +1011,6 @@ impl Kept {
     /// The count of this gate's main, begun here if there is none.
     fn red(&mut self, gate: &TrainGate) -> &mut Red {
         self.train_red.get_or_insert_with(|| Red {
-            restack: BTreeSet::new(),
             main: gate.members[0].staged.main.clone(),
             builds: 0,
             charged: false,
@@ -974,7 +1021,7 @@ impl Kept {
                 .map(|m| m.request.clone())
                 .chain(self.queue.asks().iter().map(|a| a.request.clone()))
                 .collect(),
-            back: None,
+            older: BTreeSet::new(),
         })
     }
 
@@ -1028,6 +1075,9 @@ impl Kept {
             }
             if !self.train_answers.is_empty() {
                 value["train_answers"] = json!(self.train_answers);
+            }
+            if let Some(held) = &self.train_held {
+                value["train_held"] = json!(held);
             }
         }
         if let Some(red) = &self.train_red {
@@ -1108,7 +1158,13 @@ impl std::error::Error for PushRefused {}
 
 impl Proving {
     pub async fn wait(&self, gate: &Gate<'_>) -> Result<Proof> {
-        gate.prove(self.hub.as_ref(), &self.ask, self.until).await
+        gate.prove(self.hub.as_ref(), &self.ask, self.until, false)
+            .await
+    }
+
+    pub(crate) async fn train(&self, gate: &Gate<'_>) -> Result<Proof> {
+        gate.prove(self.hub.as_ref(), &self.ask, self.until, true)
+            .await
     }
 }
 
@@ -1325,6 +1381,8 @@ impl Journal {
         if let Some(r) = &refusal {
             in_part("refusal", queue.refusable(&r.ask))?;
         }
+        let ahead = part(value, "compile_ahead")?.unwrap_or_default();
+        let train_red = Red::saved(value, &train_jobs, &ahead)?;
         let drops = match part(value, "drops")? {
             Some(drops) => drops,
             // Saved when only the last one was kept.
@@ -1347,7 +1405,7 @@ impl Journal {
         };
         in_part("untold", named)?;
         Ok(Kept {
-            ahead: part(value, "compile_ahead")?.unwrap_or_default(),
+            ahead,
             queue,
             attempt,
             unstage: part(value, "unstage")?.unwrap_or_default(),
@@ -1364,7 +1422,8 @@ impl Journal {
             train_gate,
             train_jobs,
             train_answers,
-            train_red: part(value, "train_red")?,
+            train_red,
+            train_held: part(value, "train_held").unwrap_or_default(),
             train_refusals: part(value, "train_refusals")?.unwrap_or_default(),
             train_wait: part(value, "train_wait")?,
             review_wait: part(value, "review_wait")?.unwrap_or_default(),

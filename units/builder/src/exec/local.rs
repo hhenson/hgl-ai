@@ -36,6 +36,7 @@ pub struct Local {
     cxx_cache_bytes: u64,
     source_cache_bytes: u64,
     cxx_history_rows: u16,
+    operating: crate::operating::Live,
     sdk: BTreeMap<String, String>,
     sdk_adoption: hgraph_sdk::Adoption,
     git: Git,
@@ -88,6 +89,7 @@ impl Local {
             cxx_cache_bytes: 0,
             source_cache_bytes: 8 << 30,
             cxx_history_rows: 1024,
+            operating: Default::default(),
             sdk,
             sdk_adoption: Default::default(),
             git,
@@ -137,6 +139,11 @@ impl Local {
     #[cfg(test)]
     pub(crate) fn on_platform(mut self, platform: Platform) -> Self {
         self.platform = platform;
+        self
+    }
+
+    pub(crate) fn with_operating(mut self, operating: crate::operating::Live) -> Self {
+        self.operating = operating;
         self
     }
 
@@ -761,7 +768,11 @@ impl Local {
 
     /// The lane's own clones and worktrees are written, and so is a bare repository that
     /// a caller prepares. Tree's checkouts are only read, with the clone they share.
-    fn capture_git(&self, cmd: &Command) -> std::io::Result<std::process::Output> {
+    fn capture_git(
+        &self,
+        cmd: &Command,
+        lines: Option<super::Lines<'_>>,
+    ) -> std::io::Result<std::process::Output> {
         let cwd = cmd.get_current_dir().unwrap_or(Path::new("."));
         let mut writable = self.git_roots().to_vec();
         let mut readable = Vec::new();
@@ -773,9 +784,13 @@ impl Local {
         } else {
             writable = vec![cwd.to_owned()];
         }
-        self.launcher
-            .start("git", &paths(&writable), &paths(&readable))?
-            .capture(cmd)
+        let mut launch = self
+            .launcher
+            .start("git", &paths(&writable), &paths(&readable))?;
+        if let Some(lines) = lines {
+            launch = launch.with_input(lines);
+        }
+        launch.capture(cmd)
     }
 
     /// What a step may write and what else it may read. It reads its source and the
@@ -1155,7 +1170,11 @@ impl Local {
             curl: "/usr/bin/curl".into(),
             tar: "/usr/bin/tar".into(),
             profiled: true,
-            limits: super::source::LIMITS,
+            limits: self
+                .operating
+                .read()
+                .source
+                .unwrap_or(super::source::LIMITS),
         };
         let mut source_runner = |cmd: &Command, log: &Path, run: &Path, phase| {
             let network = phase == super::source::Phase::Download;
@@ -1163,7 +1182,9 @@ impl Local {
                 .launcher
                 .start(if network { "fetch" } else { "source" }, &[run], &[])
             {
-                Ok(recorded) => recorded.run_piped(cmd, fetch_cap(), log, cancel),
+                Ok(recorded) => {
+                    super::source::run_child(recorded, cmd, fetch_cap(), (log, run), phase, cancel)
+                }
                 Err(e) => StepRun {
                     error: Some(format!("Seatbelt fetch: {e}")),
                     ..StepRun::default()
@@ -1240,7 +1261,11 @@ impl Local {
             curl: find_on_path("curl").ok_or("sources: curl is not on PATH")?,
             tar: find_on_path("tar").ok_or("sources: tar is not on PATH")?,
             profiled: false,
-            limits: super::source::LIMITS,
+            limits: self
+                .operating
+                .read()
+                .source
+                .unwrap_or(super::source::LIMITS),
         };
         let archives = super::source::archive_dir(&self.sources_dir())?;
         let base = Path::new(&ws.build).join("hgl-ai-sources");
@@ -1253,7 +1278,9 @@ impl Local {
             &[run],
             &[],
         ) {
-            Ok(recorded) => recorded.run_piped(cmd, fetch_cap(), log, cancel),
+            Ok(recorded) => {
+                super::source::run_child(recorded, cmd, fetch_cap(), (log, run), phase, cancel)
+            }
             Err(e) => StepRun {
                 error: Some(format!("recording a source command: {e}")),
                 ..StepRun::default()
@@ -1328,7 +1355,12 @@ impl Local {
 
     /// A cancelled last reader must leave a trim for the periodic sweep.
     pub(crate) fn reclaim_sources(&self, path: &Path, cancel: &Cancel) {
-        if let Err(error) = super::source::trim(path, self.source_cache_bytes, cancel) {
+        let budget = self
+            .operating
+            .read()
+            .source_cache_bytes
+            .unwrap_or(self.source_cache_bytes);
+        if let Err(error) = super::source::trim(path, budget, cancel) {
             if cancel.is_cancelled() {
                 self.deferred_trims
                     .lock()
@@ -2090,7 +2122,18 @@ impl Executor for Local {
         let cmd = self.git_command(Path::new(cwd), args);
         let fail =
             |e: std::io::Error| HostError::Failed(format!("{}: {e}", self.git.program.display()));
-        self.capture_git(&cmd).map(Out::from).map_err(fail)
+        self.capture_git(&cmd, None).map(Out::from).map_err(fail)
+    }
+
+    fn git_input(
+        &self,
+        cwd: &str,
+        args: &[&str],
+        lines: super::Lines<'_>,
+    ) -> Result<Out, HostError> {
+        self.capture_git(&self.git_command(Path::new(cwd), args), Some(lines))
+            .map(Out::from)
+            .map_err(|e| HostError::Failed(e.to_string()))
     }
 
     fn git_until(&self, cwd: &str, args: &[&str], cancel: &Cancel) -> Result<Out, HostError> {
@@ -2104,24 +2147,29 @@ impl Executor for Local {
     }
 
     fn index_tree(&self, src: &str, repo: &str) -> Result<Out, HostError> {
-        self.proof_tree(Path::new(src), repo, super::INDEX_TREE)
+        self.proof_tree(Path::new(src), repo, super::INDEX_TREE, None)
             .map(Out::from)
             .map_err(|e| HostError::Failed(e.to_string()))
     }
 
-    fn merge_tree(
+    fn merge_tree(&self, src: &str, repo: &str, start: &str, head: &str) -> Result<Out, HostError> {
+        let args = super::merge_args(start, head);
+        self.proof_tree(Path::new(src), repo, &args, None)
+            .map(Out::from)
+            .map_err(|e| HostError::Failed(e.to_string()))
+    }
+
+    fn merge_trees(
         &self,
         src: &str,
         repo: &str,
-        start: &str,
-        head: &str,
-        attributes: Option<&str>,
+        merges: &[(&str, &str)],
     ) -> Result<Out, HostError> {
-        super::with_merge_tree_args(start, head, attributes, |args| {
-            self.proof_tree(Path::new(src), repo, args)
-        })
-        .map(Out::from)
-        .map_err(|e| HostError::Failed(e.to_string()))
+        let lines = super::merge_lines(merges);
+        let lines = Some(super::Lines::Each(&lines));
+        self.proof_tree(Path::new(src), repo, super::MERGES, lines)
+            .map(Out::from)
+            .map_err(|e| HostError::Failed(e.to_string()))
     }
 
     fn conflict_paths(
@@ -2131,9 +2179,14 @@ impl Executor for Local {
         base: &str,
         head: &str,
     ) -> Result<Out, HostError> {
-        self.proof_tree(Path::new(src), repo, &super::conflict_args(base, head))
-            .map(Out::from)
-            .map_err(|e| HostError::Failed(e.to_string()))
+        self.proof_tree(
+            Path::new(src),
+            repo,
+            &super::conflict_args(base, head),
+            None,
+        )
+        .map(Out::from)
+        .map_err(|e| HostError::Failed(e.to_string()))
     }
 
     fn fetch_main(&self, src: &str, repo: &str, cancel: &Cancel) -> Result<(), HostError> {

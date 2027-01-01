@@ -156,7 +156,7 @@ pub fn asked(ctx: &command::Ctx) -> Result<Option<Asked>> {
     body["value"] = value;
     // A landing names its change once that is read.
     let (version, contract) = if *step == "read" {
-        (4, "override.v2")
+        (4, "override.coordinator.v4")
     } else {
         (2, "override.coordinator.v2")
     };

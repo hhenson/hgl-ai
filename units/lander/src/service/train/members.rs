@@ -40,7 +40,7 @@ impl Train {
             .iter()
             .zip(&self.paths)
             .filter(|(_, other)| !other.is_disjoint(&paths))
-            .map(|(m, _)| m.pr)
+            .map(|(m, _)| m.staged.pr)
             .collect();
         let mut targets = Vec::new();
         if let Some(member) = judged.member_paths.take() {
@@ -51,8 +51,7 @@ impl Train {
             }
         }
         self.paths.push(paths);
-        self.members.push(staged.clone());
-        Ok(Admission {
+        let member = Admission {
             request: ask.request.clone(),
             visit,
             after: judged.after,
@@ -61,7 +60,9 @@ impl Train {
             overlaps,
             targets,
             recipe_wait: None,
-        })
+        };
+        self.members.push(member.clone());
+        Ok(member)
     }
 
     /// Judge against the previous merge. Every fetch and ref check must
@@ -74,11 +75,14 @@ impl Train {
         cache: Option<&mut Merges>,
     ) -> Result<Staged> {
         if let Some(first) = self.members.first() {
-            ensure!(first.main == main, "main moved during train formation");
+            ensure!(
+                first.staged.main == main,
+                "main moved during train formation"
+            );
         }
         let pr = ask.pr;
         let head = &ask.head;
-        let parent = self.members.last().map_or(main, |m| &m.merge);
+        let parent = self.members.last().map_or(main, |m| &m.staged.merge);
         if let Some(staged) = cache.as_ref().and_then(|m| m.staged.as_ref())
             && staged.main == parent
             && staged.pr == pr
@@ -102,8 +106,13 @@ impl Train {
                 && (cache.is_some() || ws.batch_tree(main, head).await?.is_some())
             {
                 for member in &self.members {
-                    if ws.batch_tree(&member.merge, head).await?.is_none() {
-                        return Err(PrefixConflict::Merge(member.pr).into());
+                    if ws.batch_tree(&member.staged.merge, head).await?.is_none() {
+                        return Err(PrefixConflict::Merge(BlockingMember {
+                            pr: member.staged.pr,
+                            head: member.staged.head.clone(),
+                            request: member.request.clone(),
+                        })
+                        .into());
                     }
                 }
             }
@@ -175,6 +184,7 @@ impl Train {
         gate: &TrainGate,
         (cost, more): (usize, usize),
         most: u32,
+        command: &str,
     ) -> String {
         let searched = gate.search.as_ref().map(|s| s.failure.to_string());
         // Neither is there where a member went back and the rest is to be built.
@@ -183,19 +193,23 @@ impl Train {
         let main = &gate.members[0].staged.main[..12];
         format!(
             "{cost} extra builds on main {main}, the next step takes {more} more, and \
-             figures.red_builds is {most}. {why}"
+             figures.red_builds is {most}. {command}{why}"
         )
     }
 
     /// The work under way can still end this without a person.
     pub(super) fn wait_past(&mut self, gate: &TrainGate, builds: (usize, usize), most: u32) {
-        let why = self.past(gate, builds, most);
+        let why = self.past(gate, builds, most, "");
         self.isolating = Some(format!("waiting for the work under way: {why}"));
     }
 
     /// Wait for a person, with the reason on line 5 and in the health check.
     pub(super) fn hold(&mut self, gate: &TrainGate, builds: (usize, usize), most: u32) {
-        let why = self.past(gate, builds, most);
+        let held = Held::new(builds.0, builds.1, most);
+        // Before the reason, because a long line loses its end.
+        let command = format!("To go on: {}. ", held.command);
+        let why = self.past(gate, builds, most, &command);
+        self.held = Some(held);
         let then = "Drop the member at fault or raise the figure. If more than one change went \
                     back, look at main and at the builder first";
         self.stop(&why, then);
@@ -221,7 +235,7 @@ impl Train {
 
     pub(super) fn describe(&self, pr: u64, judged: &mut Judged) {
         let standing = &mut judged.standing;
-        let Some(index) = self.members.iter().position(|m| m.pr == pr) else {
+        let Some(index) = self.members.iter().position(|m| m.staged.pr == pr) else {
             let reason = match &judged.staged {
                 Some(m) => format!("waiting to join the train on {}", m.main),
                 None => "waiting to join the train".to_owned(),
@@ -232,7 +246,7 @@ impl Train {
         if index < self.active && !self.targets.is_empty() {
             judged.targets.clone_from(&self.targets);
         }
-        let member = &self.members[index];
+        let member = &self.members[index].staged;
         let (name, start, end) = if self.active == 0 {
             ("train", 0, self.members.len())
         } else if index < self.active {
@@ -240,7 +254,7 @@ impl Train {
         } else {
             ("next train", self.active, self.members.len())
         };
-        let tip = &self.members[end - 1].merge;
+        let tip = &self.members[end - 1].staged.merge;
         let mut waits = if let Some(old) = &self.draining {
             Some(format!("waiting for the earlier gate on {old} to finish"))
         } else if let Some(why) = &self.isolating {

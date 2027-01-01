@@ -1,0 +1,4 @@
+watcher	watcher.largest	5	rules	yes	rules: doc.rules.v2	doc.rules.v2#watcher.largest
+watcher	watcher.placements	host file, else empty	rules	yes	rules: doc.rules.v2	doc.rules.v2#watcher.placements
+watcher	watcher.reopen_after	30s	rules	yes	rules: doc.rules.v2	doc.rules.v2#watcher.reopen_after
+watcher	watcher.wait	300s	rules	yes	rules: doc.rules.v2	doc.rules.v2#watcher.wait

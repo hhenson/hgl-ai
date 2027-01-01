@@ -1,0 +1,11 @@
+{
+  "install": {
+    "client": {
+      "build-a": {
+        "pair": {
+          "wait_seconds": 0
+        }
+      }
+    }
+  }
+}

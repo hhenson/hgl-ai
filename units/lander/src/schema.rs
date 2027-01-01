@@ -78,6 +78,12 @@ pub(crate) fn lander_rules(value: &Value) -> bool {
     accepts_part("doc.rules.v2", "#/properties/lander", value)
 }
 
+pub(crate) fn lander_figure(key: &str) -> bool {
+    FILES["doc.rules.v2"]["properties"]["lander"]["properties"]["figures"]["properties"]
+        .get(key)
+        .is_some()
+}
+
 pub(crate) fn flow_rules(value: &Value) -> bool {
     accepts_part("doc.rules.v2", "#/properties/flow", value)
 }

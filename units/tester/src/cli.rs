@@ -200,7 +200,7 @@ fn stops() -> Result<impl Stream<Item = ()> + Unpin> {
     }))
 }
 /// Serve until the first of `stops`. Then no test starts, and those that run
-/// finish. The second one ends them. While another tester has `tester.lock`,
+/// finish. The second one ends them. While another tester has the work,
 /// this one is a standby. `program` is what this process runs.
 pub(crate) async fn serve(
     h: Arc<dyn Hub>,
@@ -210,7 +210,7 @@ pub(crate) async fn serve(
 ) -> Result<Done> {
     serve_lane(h, cfg, stops, |cfg| Lane::of_service(cfg, program)).await
 }
-/// `serve`, with the lane that `lane` makes of the settings once `tester.lock` was tried.
+/// `serve`, with the lane that `lane` makes of the settings once the locks were tried.
 pub async fn serve_lane(
     h: Arc<dyn Hub>,
     cfg: Settings,
@@ -222,20 +222,20 @@ pub async fn serve_lane(
     let _root = hgl_ai_kit::windows::Directory::open(&cfg.root, true)?;
     #[cfg(unix)]
     std::fs::create_dir_all(&cfg.root)?;
-    let path = cfg.root.join("tester.lock");
-    let mut lock = FileLock::try_lock(&path)?;
-    let mut standby = lock.is_none();
+    let (mut locks, mut lock) = Locks::new(&cfg.root)?;
     let host = cfg.host.clone();
     let worker = Worker::new(lane(cfg)?);
+    // One that is free is no use yet beside runs that this tester cannot leave alone.
+    let mut standby = lock.is_none() || !worker.can_begin().context("runs of an earlier tester")?;
     let served: Result<()> = async {
-        let (hub, open) = if lock.is_some() {
+        let (hub, open) = if !standby {
             // A start waits for a cap that an earlier process left.
             if !begin_unless_stopped(&worker, &h, next_stop(&mut stops)).await? {
                 return Ok(());
             }
             (h.clone(), None)
         } else {
-            tracing::info!("standby: another tester has tester.lock");
+            tracing::info!("standby: another tester has the work, or runs that go on");
             let (hub, open) = worker.standby(h.clone())?;
             (hub, Some(open))
         };
@@ -252,7 +252,7 @@ pub async fn serve_lane(
             biased;
             Some(()) = stops.next() => {
                 worker.quiesce();
-                drain(&worker, next_stop(&mut stops)).await;
+                drain(&worker, h.as_ref(), &mut lock, next_stop(&mut stops)).await;
                 return Ok(());
             }
             up = service.start(Tester::new(contracts, worker.clone())) => up?,
@@ -261,7 +261,7 @@ pub async fn serve_lane(
             let begun = tokio::select! {
                 biased;
                 _ = running.wait(|_| false) => return Ok(running.join().await?),
-                begun = take_over(&worker, &h, &mut stops, &mut lock, FileLock::wait(path)) => begun,
+                begun = take_over(&worker, &h, &mut stops, &mut lock, locks.wait()) => begun,
             };
             match begun {
                 Ok(true) => {
@@ -277,16 +277,17 @@ pub async fn serve_lane(
         }
         tokio::select! {
             biased;
-            Some(()) = stops.next() => finish(&worker, running, &mut stops).await?,
+            Some(()) = stops.next() => finish(&worker, h.as_ref(), &mut lock, running, &mut stops).await?,
             _ = running.wait(|_| false) => running.join().await?,
         }
         Ok(())
     }
     .await;
-    // Keep tester.lock until any work dispatched before the error has ended,
-    // including takeover and scratch cleanup from an interrupted start.
+    // Where the work was not handed over, keep it until any that was dispatched before the
+    // error has ended, including takeover and scratch cleanup from an interrupted start.
     worker.shutdown().await;
     drop(lock);
+    drop(locks);
     if standby {
         use futures::FutureExt;
         // Never wait for a second hub read on exit. An uncleared lease expires.
@@ -300,6 +301,53 @@ pub async fn serve_lane(
     display(json!({"stopped":true}))
 }
 
+/// Who may work in a root. A tester holds `tester.lock` to its end, shared with the others,
+/// and the one that takes work holds `tester.work` too. It gives that up while its last runs
+/// go on (hgl-ai#7288). A tester from before that needs `tester.lock` alone. So it waits
+/// until no other one is left, however those end, and cannot take their runs for dead ones.
+#[cfg(unix)]
+struct Locks {
+    root: std::path::PathBuf,
+    shared: Option<FileLock>,
+}
+
+#[cfg(unix)]
+impl Locks {
+    /// The lock of the work comes too where both are free.
+    fn new(root: &std::path::Path) -> std::io::Result<(Self, Option<FileLock>)> {
+        let shared = FileLock::try_shared(&root.join("tester.lock"))?;
+        let work = match shared {
+            Some(_) => FileLock::try_lock(&root.join("tester.work"))?,
+            None => None,
+        };
+        let root = root.to_owned();
+        Ok((Self { root, shared }, work))
+    }
+    async fn wait(&mut self) -> std::io::Result<FileLock> {
+        if self.shared.is_none() {
+            let path = self.root.join("tester.lock");
+            self.shared = Some(FileLock::wait_shared(path).await?);
+        }
+        FileLock::wait(self.root.join("tester.work")).await
+    }
+}
+
+/// On Windows the work is never given up before the end, so one lock does.
+#[cfg(windows)]
+struct Locks(std::path::PathBuf);
+
+#[cfg(windows)]
+impl Locks {
+    fn new(root: &std::path::Path) -> std::io::Result<(Self, Option<FileLock>)> {
+        let path = root.join("tester.lock");
+        let work = FileLock::try_lock(&path)?;
+        Ok((Self(path), work))
+    }
+    async fn wait(&mut self) -> std::io::Result<FileLock> {
+        FileLock::wait(self.0.clone()).await
+    }
+}
+
 /// A stop can arrive inside the poll that returns the lock or finishes
 /// recovery. Recheck after each, before writing figures or opening dispatch.
 pub(crate) async fn take_over(
@@ -311,10 +359,19 @@ pub(crate) async fn take_over(
 ) -> Result<bool> {
     let stop = next_stop(stops);
     tokio::pin!(stop);
+    // It is held already where only runs of an earlier tester are in the way.
+    if lock.is_none() {
+        tokio::select! {
+            biased;
+            () = &mut stop => return Ok(false),
+            guard = grant => *lock = Some(guard?),
+            () = resources::waiting(h.as_ref(), &worker.lane) => unreachable!(),
+        }
+    }
     tokio::select! {
         biased;
         () = &mut stop => return Ok(false),
-        guard = grant => *lock = Some(guard?),
+        () = worker.fit(h.as_ref()) => {}
         () = resources::waiting(h.as_ref(), &worker.lane) => unreachable!(),
     }
     tokio::select! {
@@ -328,7 +385,7 @@ pub(crate) async fn take_over(
     }
     let active = begin_unless_stopped(worker, h, stop).await?;
     if active {
-        tracing::info!("the other tester has ended: taking work");
+        tracing::info!("the other tester has let go: taking work");
     }
     Ok(active)
 }
@@ -358,7 +415,7 @@ pub(crate) async fn begin(worker: &Worker, h: &Arc<dyn Hub>) -> Result<()> {
     Ok(())
 }
 
-/// Take work, with `tester.lock` held. The step figures come first, however long the hub
+/// Take work, with its lock held. The step figures come first, however long the hub
 /// takes to give them, so that no queued run starts under those of the host file alone.
 async fn prepare<'a>(worker: &'a Worker, h: &Arc<dyn Hub>) -> Result<impl FnOnce() + 'a> {
     // Before the host's row is written, which may be another host's.
@@ -369,6 +426,8 @@ async fn prepare<'a>(worker: &'a Worker, h: &Arc<dyn Hub>) -> Result<impl FnOnce
 /// Take no more messages and begin no more runs, and wait for those that run.
 async fn finish(
     worker: &Worker,
+    h: &dyn Hub,
+    lock: &mut Option<FileLock>,
     running: Running,
     stops: &mut (impl Stream<Item = ()> + Unpin),
 ) -> Result<()> {
@@ -384,19 +443,52 @@ async fn finish(
     if let Err(error) = &stopped {
         tracing::error!(%error, "the service failed as it stopped");
     }
-    drain(worker, again).await;
+    drain(worker, h, lock, again).await;
     Ok(stopped?)
 }
 
-async fn drain(worker: &Worker, again: impl Future<Output = ()>) {
+/// Wait for the runs. `lock`, which is of the work, goes to a tester that waits for it as
+/// soon as only runs past their preparation are left, which that one leaves alone.
+async fn drain(
+    worker: &Worker,
+    h: &dyn Hub,
+    lock: &mut Option<FileLock>,
+    again: impl Future<Output = ()>,
+) {
+    const FORCED: &str = "stopped again: ending what still runs";
     let left = worker.at_work();
     if !left.is_empty() {
         tracing::info!(runs = %left.join(" "), "the exit waits for these");
     }
+    tokio::pin!(again);
+    tokio::select! {
+        biased;
+        () = worker.drained() => return,
+        () = &mut again => return tracing::warn!("{FORCED}"),
+        () = worker.can_hand_over(h) => {}
+    }
+    // Once begun this is not cut short: the lock must not go before it.
+    let handing = worker.hand_over();
+    tokio::pin!(handing);
+    let forced = tokio::select! {
+        biased;
+        () = &mut handing => false,
+        () = &mut again => {
+            tracing::warn!("{FORCED}");
+            worker.cancel_runs();
+            handing.await;
+            true
+        }
+    };
+    drop(lock.take());
+    tracing::info!("another tester can take work now");
+    if forced {
+        return;
+    }
     tokio::select! {
         biased;
         () = worker.drained() => {}
-        () = again => tracing::warn!("stopped again: ending what still runs"),
+        () = again => tracing::warn!("{FORCED}"),
     }
 }
 
@@ -2221,8 +2313,8 @@ mod flakes_and_resources {
             "in_force":{"figures":{"slots":2,"short_slots":1,"short_minutes":6,"step_jobs":8},
             "pool_bytes":null},"refused":null,"unknown":[]});
         h.doc_create(&format!("{IN_FORCE}test-c"), c).await.unwrap();
-        let extra = ask(&h, "resources", &["test-c"]).await;
-        let line = format!("test-c 2 2 3 1/1 6 8 - - - - ok; in extra slots: {id}");
-        assert_eq!(cells(&extra.text), [line]);
+        let reserved = ask(&h, "resources", &["test-c"]).await;
+        let line = format!("test-c 2 2 3 1/1 6 8 - - - - ok; in extra short slots: {id}");
+        assert_eq!(cells(&reserved.text), [line]);
     }
 }

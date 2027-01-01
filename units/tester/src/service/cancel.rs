@@ -42,6 +42,10 @@ impl Worker {
                 reason(h, &d.value).await?.as_deref() == Some(field(&m.body, "reason")?),
                 "no matching cancellation"
             );
+            // An earlier tester that still runs it reads the saved reason at its end.
+            if self.is_beside(id) {
+                return Ok(Reply::accepted());
+            }
             // The job may already have committed its own result. Either outcome stands.
             self.end(h, id).await?;
         }

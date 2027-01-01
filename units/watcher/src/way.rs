@@ -12,8 +12,9 @@ use hgl_ai_kit::{
 };
 use serde_json::{Value, json};
 
+use crate::rules::{RULES_KEY, Rules};
+
 const WAYS: [&str; 2] = [SKIP, UNSKIP];
-const WAIT: Duration = Duration::minutes(5);
 
 const TEXT: &str = "usage: hgl-ai watcher override <skip|unskip> MESSAGE \
 --reason REASON [--thread ID] [--id ID]";
@@ -97,7 +98,11 @@ impl Order {
         if let Some(id) = &self.id {
             draft = draft.id(id);
         }
-        let until = hub.clock().now() + WAIT;
+        let rules = match hub.doc_get(RULES_KEY).await? {
+            Some(doc) => Rules::from_value(&doc.value).map_err(anyhow::Error::msg)?,
+            None => Rules::default(),
+        };
+        let until = hub.clock().now() + Duration::seconds(rules.watcher.wait.into());
         let (id, reply) = match hub.request(draft, until).await? {
             Answer::Reply(m) => Reply::of(&m.body).context("invalid reply")?,
             Answer::NoAnswer { id } => {
@@ -119,5 +124,56 @@ impl Order {
             value,
             format!("{way} {message} {state} ({id})\n"),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hgl_ai_kit::{Clock, hub::memory::MemoryHub};
+
+    #[tokio::test]
+    async fn each_override_uses_current_validated_wait() {
+        let (mem, clock) = MemoryHub::scripted();
+        mem.only("req.watcher.override", &["operator"]);
+        let writer = mem.connect("rules");
+        let operator = mem.connect("operator");
+        let order = parse(&["skip", "message", "--reason", "maintenance"]).unwrap();
+        let mut revision = writer
+            .doc_create(RULES_KEY, json!({"watcher": {"wait": 42}}))
+            .await
+            .unwrap();
+
+        for (count, seconds) in [(1, 42), (2, 300)] {
+            let messages = || {
+                mem.stored()
+                    .iter()
+                    .filter_map(|m| m.decode().ok())
+                    .filter(|m| m.env.kind == "req.watcher.override")
+                    .collect::<Vec<_>>()
+            };
+            tokio::select! {
+                result = order.send(&operator) => panic!("override ended before observation: {result:?}"),
+                () = mem.until(|_| messages().len() == count) => {}
+            }
+            assert_eq!(
+                messages()[count - 1].env.until,
+                Some(clock.now() + Duration::seconds(seconds))
+            );
+            if count == 1 {
+                revision = writer
+                    .doc_update(RULES_KEY, json!({}), revision)
+                    .await
+                    .unwrap();
+            }
+        }
+
+        writer
+            .doc_update(RULES_KEY, json!({"watcher": {"wait": 0}}), revision)
+            .await
+            .unwrap();
+        mem.cut("req.watcher.override", 0);
+        let error = order.send(&operator).await.unwrap_err();
+        assert!(error.to_string().contains("not doc.rules.v2"));
     }
 }

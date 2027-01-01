@@ -22,6 +22,7 @@ pub(crate) mod compile;
 mod faults;
 mod files;
 pub(crate) mod gates;
+pub(crate) mod named;
 pub(crate) mod pins;
 mod placement;
 pub(crate) mod ready;
@@ -54,6 +55,7 @@ pub(crate) use reviewed::WrongTarget;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+pub(crate) use site::CHECKS_EACH;
 use std::{
     collections::BTreeMap,
     fs,
@@ -61,6 +63,9 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
+
+/// Gets the part of the preparation that begins, as the phase of the build's record.
+pub(crate) type Told<'a> = &'a dyn Fn(&str);
 
 /// Older Ready passes screened batch tips only at home. A non-full repository
 /// plan already has a separate key and cannot answer a full unit train.
@@ -222,6 +227,7 @@ pub struct Lane {
     /// See [`Lane::free_at`].
     releases: releases::Releases,
     gates: gates::Gates,
+    gate_targets: reviewed::Shared,
     /// Original owner to last reader, until the worker retires the owner's claim.
     /// The release can finish after its async waiter has expired.
     returned: std::sync::Mutex<BTreeMap<String, String>>,
@@ -238,6 +244,7 @@ pub struct Lane {
     unproven: std::sync::Mutex<Option<bool>>,
     pub(crate) resource_limit: crate::exec::ArtifactLimit,
     pub(crate) artifact_limit: crate::exec::ArtifactLimit,
+    pub(crate) operating: crate::operating::Live,
 }
 
 pub fn field<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
@@ -339,6 +346,7 @@ impl Lane {
         cfg: &Settings,
         shell: bool,
         admission: &mut Option<Arc<driver::admission::Host>>,
+        operating: crate::operating::Live,
     ) -> Result<Arc<dyn Executor>> {
         #[cfg(test)]
         if let Some(script) = &cfg.script {
@@ -353,6 +361,7 @@ impl Lane {
         let local = Local::new(cfg.root.clone(), cfg.sdk.clone(), Default::default())
             .cxx_cache_gib(8)
             .cache_limits(cfg.source_cache_bytes, cfg.cxx_history_rows)
+            .with_operating(operating)
             .with_waits(cfg.waits.clone())
             .on_host(&cfg.host)
             .rust_default(cfg.rust_default.clone())
@@ -404,6 +413,7 @@ impl Lane {
         fs::create_dir_all(&cfg.root)?;
         let mut arch = std::env::consts::ARCH.to_owned();
         let mut admission = None;
+        let operating = crate::operating::Live::default();
         let artifacts = driver::figures::artifacts(&cfg.resources).map_err(anyhow::Error::msg)?;
         let exec: Arc<dyn Executor> = if let Some(remote) = &cfg.remote {
             let dialect = Dialect::parse(&remote.dialect).context("unknown remote shell")?;
@@ -430,10 +440,10 @@ impl Lane {
                 dialect,
             )?;
             remote.lan.validate().map_err(anyhow::Error::msg)?;
-            let router = Arc::new(crate::exec::route::Router::new(
-                remote.lan.clone(),
-                remote.ssh.clone(),
-            ));
+            let router = Arc::new(
+                crate::exec::route::Router::new(remote.lan.clone(), remote.ssh.clone())
+                    .with_operating(operating.clone()),
+            );
             conn.route_via(router.clone());
             arch = remote.arch.clone();
             let lane = Ssh::new(
@@ -466,7 +476,7 @@ impl Lane {
             ssh = Some(lane.clone());
             lane
         } else {
-            Self::local(&cfg, shell, &mut admission)?
+            Self::local(&cfg, shell, &mut admission, operating.clone())?
         };
         let mut lane = Self {
             workspaces: Default::default(),
@@ -475,6 +485,7 @@ impl Lane {
             fences: Default::default(),
             releases: Default::default(),
             gates: Default::default(),
+            gate_targets: Default::default(),
             returned: Default::default(),
             ssh,
             connection: std::sync::Mutex::new(connection),
@@ -487,6 +498,7 @@ impl Lane {
             exec,
             arch,
             admission,
+            operating,
             refuses: Default::default(),
             looking: Default::default(),
             unproven: Default::default(),
@@ -556,16 +568,21 @@ impl Lane {
 
     /// This lane as the proxy of an executor that is not connected.
     #[cfg(test)]
-    pub(crate) fn cut_off(mut self) -> Self {
+    pub(crate) fn cut_off(self) -> Self {
         let root = &self.cfg.root;
         let conn = Conn::direct("cut-off", "cut-off", "ssh".into(), root, Dialect::Posix);
-        self.ssh = Some(Arc::new(Ssh::new(
+        self.proxy_of(Arc::new(Ssh::new(
             Platform::Linux,
             Dialect::Posix,
             "/unused",
             Default::default(),
             conn.unwrap(),
-        )));
+        )))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn proxy_of(mut self, ssh: Arc<Ssh>) -> Self {
+        self.ssh = Some(ssh);
         self
     }
 

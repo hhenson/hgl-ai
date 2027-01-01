@@ -9,12 +9,18 @@ mod recipe;
 #[cfg(test)]
 mod tests;
 
-pub(in crate::service) fn conflict(enabled: bool, why: &str) -> anyhow::Error {
-    if enabled {
-        gone("CONFLICT", why)
-    } else {
-        on(6, why)
-    }
+pub(in crate::service) fn conflict(judged: &mut Judged, enabled: bool, conflict: &PrefixConflict) {
+    judged.prefix_conflict = true;
+    let why = conflict.to_string();
+    let decision = match conflict {
+        PrefixConflict::Merge(member) if enabled => {
+            judged.blocking_member = Some(member.clone());
+            gone("CONFLICT", why)
+        }
+        // An included ancestor still needs its own flow judgement.
+        _ => on(6, why),
+    };
+    judged.standing.take::<()>(6, Err(decision));
 }
 
 impl Job {
@@ -558,7 +564,7 @@ impl Lander {
                 row.jobs = self
                     .prepare_jobs(remote, &prefix, ask, &row.stack, cfg, None)
                     .await?;
-                if (charged && !later) || j.restacking(&ask.request) {
+                if charged && !later {
                     extra += row.jobs.len();
                 }
                 busy += 1;
@@ -679,8 +685,9 @@ impl Lander {
                 && let Some(failure) = failed
                 && !row.jobs.iter().any(|j| j.hold.is_some())
             {
-                if s.figures.red_builds == 0 {
-                    train.stop("compile failed", "Check the failed build");
+                if spent + 1 > s.figures.red_builds as usize {
+                    train.refused = Some(failure.to_string());
+                    train.hold(gate, (spent, 1), s.figures.red_builds);
                 } else {
                     train.failed_compile = Some((i, failure));
                 }
@@ -856,10 +863,8 @@ impl Lander {
             }
             ensure!(expected.next().is_none(), "missing gate job");
             if !failures.is_empty() {
-                if s.figures.red_builds == 0 {
-                    train.stop("the kept gate failed", "check the failed run");
-                    return Ok(Progress::Waiting);
-                }
+                let (more, most) = (gate.unprobed(charged), s.figures.red_builds);
+                let held = most == 0 || (more > 0 && spent + more > most as usize);
                 if row.jobs.iter().any(|j| j.hold.is_some()) {
                     return Ok(Progress::Waiting);
                 }
@@ -867,7 +872,7 @@ impl Lander {
                     let reason = format!("ended: the gate failed on {}", failures[0].platform);
                     let until = self.now() + seconds(s.figures.ask_seconds);
                     j.refresh().await?;
-                    stop_siblings(
+                    let stopped = stop_siblings(
                         self.hub.as_ref(),
                         &row.jobs,
                         &runs,
@@ -875,7 +880,20 @@ impl Lander {
                         &reason,
                         until,
                     )
-                    .await?;
+                    .await;
+                    match stopped {
+                        // The next look tries again. The hold is said all the same.
+                        Err(e) if held => {
+                            let why = crate::redact::redact(&format!("{e:#}"));
+                            tracing::warn!(repo, %why, "could not stop the rest of a failed gate");
+                        }
+                        done => done?,
+                    }
+                }
+                if held {
+                    train.refused = Some(failures[0].to_string());
+                    train.hold(gate, (spent, more), most);
+                    return Ok(Progress::Waiting);
                 }
                 // Every admission without a visible run must be fenced
                 // before isolation. A concurrent admission wins the lock.
@@ -997,7 +1015,7 @@ impl Lander {
         if !later && ready && tip.compiled && passes.len() + failures.len() == tip.jobs.len() {
             return Ok(Progress::Passed(Box::new(TrainWork {
                 gate: gate.clone(),
-                stack: false,
+                stack: None,
                 passes,
             })));
         }

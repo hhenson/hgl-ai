@@ -115,6 +115,13 @@ impl Asking {
     }
 }
 
+/// End the turn `req`. More than a pipe holds: the write ends once the role has read the end.
+fn end_is_read(stdin: &mut ChildStdin, req: &Value) {
+    let end = json!({"turn":req["turn_id"],"decision":{"action":"end"},"reason":"stuck"});
+    let lines = format!("{end}\n{}", "\n".repeat(1 << 20));
+    stdin.write_all(lines.as_bytes()).unwrap();
+}
+
 pub fn accept(p: &Value) -> Option<String> {
     let mut yes = p.clone();
     yes.as_object_mut().unwrap().remove("checkpoint");
@@ -262,6 +269,33 @@ impl Fixture {
     ) -> (Value, Option<Value>) {
         let (output, prepared) = self.asked(req, |p, _| reply(p));
         (self.checked(req, &ARGS, output), prepared)
+    }
+
+    /// Run `req` and end it while it waits for a read of the bridge. `meet` plays the bridge
+    /// up to that read, which is then answered with `reply`. Returns the bridge too.
+    pub fn ended_in_a_read(
+        &self,
+        req: &Value,
+        args: &[&str],
+        meet: impl FnOnce(&TcpListener) -> super::relay::Taken,
+        reply: &Value,
+    ) -> (Value, TcpListener) {
+        let bridge = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut role = self
+            .bridged(req, &bridge, args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let taken = meet(&bridge);
+        let mut stdin = role.stdin.take().unwrap();
+        end_is_read(&mut stdin, req);
+        taken.answer(&reply.to_string());
+        let r = self.checked(req, args, role.wait_with_output().unwrap());
+        assert_eq!(r["outcome"], "failed", "{r}");
+        assert_eq!(r["failure"]["ending"]["kind"], "controller-ended", "{r}");
+        (r, bridge)
     }
 
     fn accepted(&self, req: &Value) -> (Value, Value) {
@@ -969,11 +1003,8 @@ fn an_end_during_the_exchange_waits_for_the_answer_and_launches_nothing() {
     for yes in [true, false] {
         let f = Fixture::new();
         let req = turn(FIRST, None);
-        let end = json!({"turn":FIRST,"decision":{"action":"end"},"reason":"stuck"});
         let (output, _) = f.asked(&req, |p, role| {
-            // More than a pipe holds: the write ends once the role has read the end.
-            let lines = format!("{end}\n{}", "\n".repeat(1 << 20));
-            role.stdin.write_all(lines.as_bytes()).unwrap();
+            end_is_read(&mut role.stdin, &req);
             accept(p).filter(|_| yes)
         });
         let r = f.checked(&req, &ARGS, output);
@@ -1064,7 +1095,9 @@ fn a_ready_pass_states_what_it_reads_and_the_debt_that_it_paid() {
     f.open();
     let owed = json!({"turn":"evt-first","committed":h1});
     let handoff = json!({"role":{"turn":FIRST,"head":h1}});
-    let mut j = f.ready_pass(&handoff, &json!("20261219-085000-4c2a19"));
+    let build = json!({"id":"20261219-085000-4c2a19"});
+    f.built_as(&build, json!({}));
+    let mut j = f.ready_pass(&handoff, &build["id"]);
     j["owed"] = owed;
     let (r, _) = f.bound(&j, |_| None);
     f.held_back(&r, 1);

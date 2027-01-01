@@ -30,7 +30,8 @@ impl Projector {
     /// instance then handles claims it, and begins at the saved picture.
     pub async fn read_beside(&self, hub: &dyn Hub) -> Result<Round> {
         let mut slot = self.0.slot.lock().await;
-        let reading = &self.0.reading;
+        let reading = self.limits(hub, true).await;
+        let reading = &reading;
         ensure!(
             slot.as_ref().is_none_or(|p| p.writer == 0),
             "this instance is the writer, and reads nothing beside itself"
@@ -46,7 +47,8 @@ impl Projector {
             Some(picture) if picture.epoch != epoch => {
                 Err("a skip, an unskip or a rebuild came after the picture".into())
             }
-            Some(picture) => {
+            Some(mut picture) => {
+                picture.trim_points(reading.policy.points);
                 if let Some(place) = picture.unsettled {
                     if unfinished(hub, place, reading).await? {
                         let round = picture.round(0);
@@ -64,7 +66,7 @@ impl Projector {
                 .await?
                 .map(|picture| (picture.saved, picture)),
         };
-        let (before, mut picture) = match known {
+        let (mut before, mut picture) = match known {
             Ok(known) => known,
             Err(why) => {
                 reading.whole(&why, None);
@@ -80,17 +82,20 @@ impl Projector {
             }
         };
         picture.epoch = epoch;
+        // Save marks only for documents this fold would publish.
+        if timeline::retain(hub, &mut picture, reading, None, None).await? {
+            before = 0;
+        }
         if picture.unsettled.is_none() {
             picture.unsettled = given_again(hub, &picture, reading).await?;
         }
-        self.save_beside(hub, &mut picture).await;
+        self.save_beside(hub, &mut picture, reading).await;
         let round = picture.round(picture.entries - before);
         *slot = Some(picture);
         Ok(round)
     }
 
-    async fn save_beside(&self, hub: &dyn Hub, picture: &mut Picture) {
-        let reading = &self.0.reading;
+    async fn save_beside(&self, hub: &dyn Hub, picture: &mut Picture, reading: &Reading) {
         let first = picture.saved == 0 && picture.entries > 0;
         let due = first || picture.resave || picture.entries >= picture.saved + self.0.every.0;
         reading.unsettled(picture.unsettled);
@@ -105,7 +110,8 @@ impl Projector {
         } else {
             picture.stored.extend(marks);
         }
-        // The save sets the picture from before aside, so until it is done none is saved.
+        // The writer can remove the picture from before. So until this one is saved, none
+        // is known to be.
         (picture.saved, picture.saved_through) = (0, 0);
         let failed = match saved::save_beside(hub, picture, reading).await {
             Ok(true) => {
