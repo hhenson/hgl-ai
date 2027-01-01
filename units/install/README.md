@@ -313,7 +313,10 @@ the command line.
    `settings = ["account", "usage"]` of its `unit.toml`, and stage refuses every other key.
    One that declares none takes none. `seat-agy` takes `account` also without a declaration.
    A given setting replaces the one of the same key, and one left out stays.
-   `logins` and `host` are stage's own. Kimi needs both of its settings before the sign-in:
+   `logins` and `host` are stage's own. Stage takes any `seat-<runtime>`, without a list of them.
+   Kimi needs both of its settings before the sign-in.
+   The manifest that is staged with it has to declare them, `settings = ["account", "usage"]`.
+   One from before hgl-ai#8095 does not, and stage says "unexpected program settings":
 
    ```toml
    [program.seat-kimi.settings]

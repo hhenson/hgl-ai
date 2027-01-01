@@ -1615,6 +1615,9 @@ esac
         "{said}"
     );
     assert!(said.contains("Enter ABCD-EFGH\n"), "{said}");
+    for text in [&out.stdout, &out.stderr] {
+        assert!(!String::from_utf8_lossy(text).contains("secret-on-stderr"));
+    }
     let row: toml::Table =
         hgl_ai_kit::settings::load_from(&f.registered("kimi-1"), "login").unwrap();
     assert_eq!(row["runtime"].as_str(), Some("kimi"));
@@ -1623,6 +1626,42 @@ esac
     for file in [&f.file, &f.registered("kimi-1")] {
         assert!(!fs::read_to_string(file).unwrap().contains("ABCD-EFGH"));
     }
+}
+
+// Install names this seat nowhere, and the layout has no row for it.
+#[test]
+fn a_seat_that_install_does_not_know_is_staged_with_its_settings() {
+    let f = Fixture::new();
+    let table = f.stage("seat-next", "#!/bin/sh\nexit 0\n");
+    let manifest = f.home.join("manifest");
+    let bare = fs::read_to_string(&manifest).unwrap();
+    write(&manifest, &format!("{bare}settings=['region']\n"));
+    let stage = |settings: &str| {
+        let text = format!("{table}[program.seat-next.settings]\n{settings}\n");
+        run(&f.home, &["install", "stage"], &text)
+    };
+    let out = stage("other='x'");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && stderr.contains("declares no setting \"other\""),
+        "{stderr}"
+    );
+    ok(&stage("region='one'"));
+    let own = &f.host_tables()["seat-next"];
+    assert_eq!(own["region"].as_str(), Some("one"));
+    assert_eq!(own["host"].as_str(), Some("one"));
+    assert!(f.home.join(".local/bin/v3/bin/seat-next").is_file());
+    // Any other unit has to be in the layout.
+    let out = run(
+        &f.home,
+        &["install", "stage"],
+        &f.stage("next", "#!/bin/sh\nexit 0\n"),
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && stderr.contains("unknown unit"),
+        "{stderr}"
+    );
 }
 
 #[test]

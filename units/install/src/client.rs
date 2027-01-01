@@ -703,6 +703,13 @@ pub fn own_manifest(name: &str, text: &str) -> Result<()> {
 /// Its manifests from before they declared settings say nothing of its account.
 const AGY: &str = "seat-agy";
 
+/// Whether a unit is the adaptor of a runtime, `seat-<runtime>`. It has no identity on the
+/// hub, so no layout names it: a new one needs no change here.
+fn is_seat(name: &str) -> bool {
+    name.strip_prefix("seat-")
+        .is_some_and(hgl_ai_kit::adaptor::binding::account_ok)
+}
+
 /// The settings of its own table of the host file that the manifest of a seat declares:
 /// `settings = ["account", "usage"]`.
 fn declared(name: &str, manifest: &str) -> Result<Vec<String>> {
@@ -1535,12 +1542,7 @@ impl Host {
             );
             let account = layout.units.iter().find(|u| u.unit == name);
             ensure!(
-                account.is_some()
-                    || name == "install"
-                    || matches!(
-                        name,
-                        "seat-claude" | "seat-agy" | "seat-codex" | "seat-kimi"
-                    ),
+                account.is_some() || name == "install" || is_seat(name),
                 "unknown unit"
             );
             ensure!(
@@ -1675,7 +1677,7 @@ impl Host {
                     bridge.insert("hub".into(), hub.into());
                 }
             }
-            if name.starts_with("seat-") {
+            if is_seat(name) {
                 let own = seat_settings(name, &manifest, &input.settings, self.tables.get(name))?;
                 bundle.program(self.commands().join("bin").join(name), input)?;
                 let t = self
@@ -2139,6 +2141,23 @@ mod tests {
             ] {
                 assert!(ask(bad, None).is_err(), "{bad}");
             }
+        }
+    }
+
+    #[test]
+    fn a_seat_is_known_by_the_form_of_its_name() {
+        for name in ["seat-agy", "seat-kimi", "seat-next"] {
+            assert!(is_seat(name), "{name}");
+        }
+        for name in [
+            "seat",
+            "seat-",
+            "seats-next",
+            "next",
+            "my-seat-next",
+            "seat-../x",
+        ] {
+            assert!(!is_seat(name), "{name}");
         }
     }
 
