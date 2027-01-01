@@ -3,9 +3,8 @@
 Every boundary of v3 as a schema with examples (`design/v3/3-contracts.md`,
 **contracts**). This file holds the conventions; `units/README.md` the rules while v3
 is built. A contract only grows inside a major version, and an example is never
-changed. A version that proves wrong gets the next number: its schema and examples move to
-`v<N+1>` and change there. The old version's files go in that change where no
-`unit.toml` names it; where one does, they stay until none does.
+changed. A version that proves wrong gets the next number, and the old one goes as
+[the version rule](#when-a-version-goes) says.
 
 ## A contract's id
 
@@ -15,7 +14,7 @@ Its name on the hub, with its major version:
 | --- | --- | --- |
 | Event | `evt.<unit>.<name>.v<N>` | `evt.builder.built.v1` |
 | Request | `req.<unit>.<name>.v<N>` | `req.rules.set.v1` |
-| Document | `doc.<unit>.<name>.v<N>`; a document's key is left out | `doc.tester.run.v1`, `doc.rules.v1` |
+| Document | `doc.<unit>.<name>.v<N>`; a document's key is left out | `doc.tester.run.v1`, `doc.rules.v2` |
 | Note | `note.<kind>.v<N>` | `note.assign.v1` |
 | A unit's ways out | `override.<unit>.v<N>` | `override.lander.v1` |
 | Command | `cmd.<unit>.<name>.v<N>` | `cmd.tree.list.v1` |
@@ -25,6 +24,27 @@ A shape shared by every unit has a bare name in `common/`: `envelope.v1`, `reply
 `override.v1`, `override.v2`, `override-record.v1`, `override-part.v1`, `aside.v1`, `health.v1`, `up.v1`, `alive.v1`, `file.unit.v1`,
 `file.hub.v1`, `binding.v1`, `key-token.v1`, `progress.v1`, `work-pass.v1`. A `unit.toml` names ids. The example names of page 5, such as
 `bridge.seat.v1`, are read as ids: `evt.bridge.seat.v1`.
+
+## When a version goes
+
+1. A unit writes one version of each event and document, and accepts at most two of a
+   request, command or override. No version is chosen by content.
+2. A new version stands alone: no `$ref` to another version of its own id.
+3. A change-over is four landings, each alone:
+   1. Contracts add `v<N+1>`, with its own examples.
+   2. Every reader takes `v<N>` and `v<N+1>`.
+   3. The writer writes `v<N+1>`, once every reader that takes both is installed.
+   4. Each reader drops `v<N>` once the hub holds none. For an event that is at most the
+      stream's age; documents the writer rewrites at its roll. A unit's tests that load
+      `v<N>` by its id go then too.
+4. The next contracts change deletes `v<N>`. Across all `unit.toml` an id never has more
+   than two versions named.
+
+Contracts older than this rule may break 1, 2 and 4; their next change-over brings them
+in line. Of this rule `checks contracts` refuses one thing today, `version-in-use`: a
+deleted version that a `unit.toml` names or a schema refers to. It does not see a test
+that loads an id, so search `units/` and `kit/` for the id before deleting it. Review
+covers the rest.
 
 ## Its files
 
