@@ -596,6 +596,11 @@ async fn a_failure_is_told_also_where_the_release_is_ready_with_it() -> Result<(
     Ok(())
 }
 
+#[cfg(unix)]
+mod counts;
+#[cfg(unix)]
+mod forward;
+
 #[tokio::test(start_paused = true)]
 async fn quiet_risk_recovery_retries_an_unknown_visit_without_holding_the_slot() -> Result<()> {
     let roll = Roll::begin().await?;

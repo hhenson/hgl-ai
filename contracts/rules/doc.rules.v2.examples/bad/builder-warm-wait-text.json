@@ -1,0 +1,9 @@
+{
+  "builder": {
+    "waits": {
+      "build-a": {
+        "warm_wait": "5m"
+      }
+    }
+  }
+}

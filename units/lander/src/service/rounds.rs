@@ -1,5 +1,12 @@
 use super::*;
 
+#[cfg(feature = "integration")]
+tokio::task_local! {
+    /// Set while the timer of [Lander::recheck_risk] waits. It runs beside the rounds, so a
+    /// scripted clock must not take its wait for the end of one.
+    pub static RISK_RETRY: ();
+}
+
 impl Lander {
     /// It ends only with an error, as where EVT was made again: this run holds
     /// places of the old one in many hands. The two are polled side by side: a
@@ -97,10 +104,11 @@ impl Lander {
         let mut last = String::new();
         loop {
             let figures = self.settings.current().figures;
-            self.hub
-                .clock()
-                .until(self.now() + seconds(figures.retry_seconds))
-                .await;
+            let clock = self.hub.clock();
+            let retry = clock.until(self.now() + seconds(figures.retry_seconds));
+            #[cfg(feature = "integration")]
+            let retry = RISK_RETRY.scope((), retry);
+            retry.await;
             let (ask, stay, until) = {
                 let slot = repo.slot.lock().await;
                 let Some(journal) = slot.journal.as_ref() else {
@@ -627,8 +635,12 @@ impl Lander {
                 }
             }
             let alarm = lane.train.as_mut().and_then(|t| t.alarm.take());
+            let held = lane.train.as_mut().and_then(|t| t.held.take());
             let again = live && lane.train.take().is_some_and(|t| t.passed || t.again);
             result?;
+            if live && !again {
+                self.save_held(&lane.repo, &r, &s, held).await?;
+            }
             let trouble = match (alarm, behind) {
                 (Some(why), Some(behind)) => Some(beside(&why, &behind)),
                 (why, behind) => why.or(behind),

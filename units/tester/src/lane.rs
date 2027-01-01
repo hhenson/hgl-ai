@@ -40,23 +40,10 @@ pub(crate) mod reuse;
 pub(crate) mod scratch;
 use followed::{Followed, InForce};
 
-fn reuse_seconds() -> u64 {
-    7 * 24 * 3600
-}
-
-fn queue_stall_seconds() -> u32 {
-    180
-}
-
 #[derive(Deserialize)]
 pub struct Settings {
     pub host: String,
     pub root: PathBuf,
-    /// Alert when a queued test has free capacity but no step starts.
-    #[serde(default = "queue_stall_seconds")]
-    pub queue_stall_seconds: u32,
-    #[serde(default = "reuse_seconds")]
-    pub reuse_seconds: u64,
     /// The local builder's service root, set independently of any file offer.
     pub builder_root: Option<PathBuf>,
     #[serde(flatten)]
@@ -69,18 +56,9 @@ pub struct Settings {
     #[serde(default)]
     pub resources: crate::config::Builder,
     /// The directory in which a run's scratch lives. Without it that is inside `root`.
-    /// A restart applies a change of this and the next two.
+    /// Changing the directory requires restart.
     #[serde(default)]
     pub scratch: Option<PathBuf>,
-    /// What must be free there when a run starts. 0: no limit.
-    #[serde(default = "scratch_free_gib")]
-    pub scratch_free_gib: u32,
-    /// How much of the host's memory `scratch` can take. 0: it is not in memory.
-    #[serde(default)]
-    pub scratch_memory_gib: u32,
-}
-fn scratch_free_gib() -> u32 {
-    2
 }
 impl Settings {
     #[cfg(unix)]
@@ -111,14 +89,13 @@ impl Settings {
             _ => Ok(()),
         }
     }
-    /// The memory that is for scratch and not for steps, in bytes.
-    fn scratch_memory(&self) -> u64 {
-        match self.scratch {
-            Some(_) => u64::from(self.scratch_memory_gib) << 30,
-            None => 0,
-        }
-    }
 }
+#[cfg(test)]
+pub(crate) type Play = Arc<
+    dyn Fn(Value) -> futures::future::BoxFuture<'static, Result<crate::build::Summary>>
+        + Send
+        + Sync,
+>;
 pub struct Lane {
     pub cfg: Settings,
     /// The root as set and as the system names it.
@@ -126,6 +103,9 @@ pub struct Lane {
     scratch: Option<scratch::Scratch>,
     #[cfg(all(test, feature = "integration"))]
     pub(crate) before_startup_clear: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Stands for the preparation and the steps of a run.
+    #[cfg(test)]
+    pub(crate) play: Mutex<Option<Play>>,
     pub launcher: Launcher,
     /// Held while a run's directory is made, and while a task's empty one is removed.
     task_dirs: Mutex<()>,
@@ -914,8 +894,16 @@ impl Lane {
             let figures = followed.clone();
             launcher.following_weight(move || figures.read().figures.cpu_weight)
         };
+        // Not its size in memory: that is a figure, and each tester takes its own off the pool.
+        let shared = (cfg.scratch.as_deref())
+            .map(|dir| format!("{:016x}", digest(dir.as_os_str().as_encoded_bytes())));
+        let beside = format!(
+            "1 pool={} scratch={}",
+            admission.is_some(),
+            shared.as_deref().unwrap_or("none")
+        );
         Ok(Self {
-            live: Live::new(&logs),
+            live: Live::stating(&logs, beside),
             here: Peer::here(),
             launcher,
             task_dirs: Mutex::default(),
@@ -928,12 +916,21 @@ impl Lane {
             scratch,
             #[cfg(all(test, feature = "integration"))]
             before_startup_clear: Mutex::default(),
+            #[cfg(test)]
+            play: Mutex::default(),
             cfg,
             admission,
             step_times: Arc::new(Mutex::new(driver::times::StepTimes::default())),
             contracts: Mutex::new(build_contracts()?),
             packs: Default::default(),
         })
+    }
+    /// What two testers must have in common to work side by side in a roll: how they mark
+    /// their runs, whether a pool counts the steps, and where the scratch is. A change of any of
+    /// them waits until the earlier tester has ended. Without a pool the number of places
+    /// does not matter: no run starts beside one that is held (`Line::held_back`).
+    pub(crate) fn beside(&self) -> &str {
+        self.live.stated()
     }
     /// Only after takeover. Even the write probe makes a temporary file.
     pub(crate) fn prepare_scratch(&self) {
@@ -945,13 +942,19 @@ impl Lane {
     }
     /// Where the scratch of the runs is, if that is set.
     pub(crate) fn scratch_check(&self) -> Option<hgl_ai_kit::Check> {
-        self.scratch.as_ref().map(scratch::Scratch::check)
+        self.scratch
+            .as_ref()
+            .map(|scratch| scratch.check(self.in_force_now().figures.scratch_free_gib))
     }
     /// The place of a run's scratch outside `root`, made anew. An error is why the run
     /// cannot start.
     pub(crate) fn place(&self, id: &str) -> Result<Option<scratch::Place>> {
         match &self.scratch {
-            Some(scratch) => scratch.place(id, &self.cfg.root.canonicalize()?),
+            Some(scratch) => scratch.place(
+                id,
+                &self.cfg.root.canonicalize()?,
+                self.figures().scratch_free_gib,
+            ),
             None => Ok(None),
         }
     }
@@ -1035,6 +1038,7 @@ impl Lane {
     pub(crate) fn step_figures(&self) -> (Value, Option<u64>) {
         let now = self.in_force_now();
         let mut report = now.rules.report();
+        driver::figures::report_figures(&now.figures, &mut report);
         report["after_failure"] = json!(now.figures.after_failure);
         report["after_failure_minutes"] = json!(now.figures.after_failure_minutes);
         let pool = self.admission.as_ref().map(|_| now.rules.total);
@@ -1056,7 +1060,11 @@ impl Lane {
     pub(crate) fn weight_check(&self) -> hgl_ai_kit::Check {
         self.launcher.share().check(self.figures().cpu_weight)
     }
-    /// Told when the host file changed a step figure or the CPU weight.
+    #[cfg(unix)]
+    pub(crate) fn cpu_weight_changes(&self) -> tokio::sync::watch::Receiver<u32> {
+        self.followed.cpu_weight()
+    }
+    /// Told when a host-file edit changes the effective figures.
     pub(crate) fn step_figure_changes(&self) -> tokio::sync::watch::Receiver<()> {
         self.followed.changes()
     }
@@ -1801,6 +1809,7 @@ impl Lane {
         let after_failure = Some(self.after_failure(r));
         let step_usual_ms = self.step_usual_ms(r, &recipe, &build_only, scope.times);
         let opts = driver::Options {
+            resume: crate::plan::resume::load(h, r, digest(text.as_bytes())).await?,
             program_ids: diagnostic.then_some(program_ids),
             admission: self
                 .admission
@@ -1827,7 +1836,7 @@ impl Lane {
             let mut opts = opts;
             opts.reuse = Some(reuse::Store::new(
                 &self.cfg.root,
-                self.cfg.reuse_seconds,
+                figures.reuse_seconds,
                 &recipe.repo,
                 r,
                 b,

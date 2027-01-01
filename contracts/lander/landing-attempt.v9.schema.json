@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Level: the task's. One rules train of exactly one member (#7149). Keep the v7 repository mark parent, atomic push, locks and evidence checks. Require the full gate on the staged merge as specified in contracts/README.md under Scoped landing marks.",
+  "type": "object",
+  "properties": {
+    "v": {"const": 9},
+    "receiver": {"$ref": "landing-attempt.v2.schema.json#/properties/receiver"},
+    "nonce": {"$ref": "landing-attempt.v2.schema.json#/properties/nonce"},
+    "land": {
+      "$ref": "landing-attempt.v7.schema.json#/properties/land",
+      "description": "Apply the v7 repository checks with exactly one member in place of the v7 minimum of two.",
+      "properties": {"mode": {"const": "repository"}},
+      "oneOf": [{}, {"required": ["group_proof"]}, {"required": ["rules_rev"]}]
+    }
+  },
+  "required": ["v", "receiver", "nonce", "land"]
+}

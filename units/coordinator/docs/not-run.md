@@ -214,6 +214,12 @@ in a row gives the escalation, with the turn's `error`, and no further try. With
 this count back, and so does a turn that failed in another way. Until then each
 further `prep-failed` turn is told at once.
 
+A reviewer's `prep-failed` turn is superseded, and no failure, if each head that
+its notes name differs from the pull request's head or from the newest Ready's
+(#8162). Nothing is counted or told, also when the event comes again. The change
+is reviewed at its new head. A note that cannot be read proves nothing, so the
+failure stays. So does one of a change that has merged or landed.
+
 The way out: repair the cause, then start the worker again. The escalation names
 the command: `hgl-ai coordinator override step REPO#N assign --reason TEXT` for
 an implementor, the step `review` for a review that is still owed. A note to the
