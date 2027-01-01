@@ -874,14 +874,19 @@ struct DocError {
 }
 
 fn validate_host(key: &str, value: &Value) -> Result<String, String> {
-    if !schema::accepts("doc.state.host.v1", value) {
-        return Err("does not match doc.state.host.v1".into());
+    let v2 = schema::accepts("doc.state.host.v2", value);
+    if !v2 && !schema::accepts("doc.state.host.v1", value) {
+        return Err("matches neither doc.state.host.v1 nor v2".into());
     }
     let Some(host) = value["host"].as_str() else {
         return Err("missing host field".into());
     };
     if key.strip_prefix("doc.state.host.") != Some(token(host).as_str()) {
         return Err("host field does not match document key".into());
+    }
+    // v2 leaves this check to its reader. In v1 a copy has a key of another form.
+    if v2 && !rows(&value["trees"]).iter().all(|t| valid_tree(host, t)) {
+        return Err("a tree's key does not match its host, task or repository".into());
     }
     Ok(host.to_owned())
 }
