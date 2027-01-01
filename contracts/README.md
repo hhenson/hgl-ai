@@ -168,6 +168,87 @@ in tests, so the running receiver does not need to reject incoming answers. The
 typed replay drops `moved` and fails the new examples until the receiver change
 in hgl-ai#6881 adds and validates the field.
 
+## Placed Ready recovery
+
+Keep `doc.tester.run.v2` and `doc.builder.build.v2`. The optional
+`ready_budget` adds evidence to the existing `ready_rebuild: true`
+fence. With no such object, use the absence rule after peer grace
+and the ordinary recovery candidates. Never infer a budget from reason
+text or treat a malformed object as absence.
+
+Only the placed tester may report a budget refusal. Before any step
+starts, check the frozen release plan and its recipe revision. Among
+selected runnable steps with an explicit `memcap_gb`, take the largest
+limit and convert it to bytes with checked arithmetic. If it exceeds
+the total pool, report that step and limit. For ties use the first in
+plan order. A default limit, a skipped step or temporary contention
+cannot trigger this fence. Record the refusing host, step, required
+bytes and total pool in force at refusal. Write the report, flag and
+`not-run` end together at the current run revision. Keep the original
+event and ask. A lost revision requires a fresh check. A result, newer
+claim, cancellation, closure or replacement defeats the write.
+
+This refusal is an exception to the result-row rule in
+`file.tester.tests.v2`. For a planned repository Ready, copy the
+complete build `test_plan`, including runnable and skipped entries.
+The run may have empty `steps` or only the plan's skipped rows.
+The runnable entries have no results.
+
+Builder checks the run against the placed pass, including the event,
+original ask, recipient, head, test plan, task life and absence of a
+result or cancellation. For a budget report require `ready_rebuild: true`,
+`status: not-run`, `ended_at` and a reason. Reject a run with `tests`
+or a row in `steps` for any step that ran. Only skipped rows may appear.
+Reject a replacement, reused result or note owed on the run. Require
+the refusing tester to match the run host, builder and placed host.
+The recorded limit must exceed the pool. Before writing `replaced.by`
+and `ready_run`, read the placed build's `artifacts/pack/tests.toml`.
+For a remote pack, send `req.builder.artifact` to the placed host
+with the build id and that path. Hash the exact file bytes with SHA-256.
+Read the first eight digest bytes as an unsigned big-endian integer
+and shift right one bit. Compare with the run's `recipe_rev`. The
+build's revision covers its own recipe serialized as JSON.
+
+Apply the frozen plan and the same selection and tie rule as Tester.
+Require `ready_budget.step` and `required_bytes` to match the recomputed
+step and limit. Reject mismatches. Only an unlinked fence waits for
+the exact recipe. The durable link proves this check to every Builder,
+including after restart. Recheck the fence, source, task and candidate
+pair without reading the recipe again. The report stays fixed across
+restarts and later pool changes.
+
+Use `replaced.ready_run` and the single winning `replaced.by` under the
+original ask for either cause. For a budget refusal, filter the ordinary
+live pairs before ranking and recheck the chosen pair before accepting
+the rebuild. Exclude the refusing tester even if its pool grows. Require
+the candidate tester to be live by its `alive.v1`. Read the current
+`doc.tester.resources.v1` for that host. Require a matching `host` and
+`in_force.pool_bytes >= ready_budget.required_bytes`. A missing row,
+null `in_force` or null pool cannot qualify. Ignore the age of the row
+and of `in_force.since`. If the pair stops qualifying, choose again.
+When none fits, keep the same obligation pending. Recheck the fence,
+source and task before starting. Rebuild locally with the same request
+and a backlink. Only the live successor can answer the ask.
+
+In `doc.tester.run.v2.examples/ok/ready-fenced-after-budget.json`,
+host-b refuses 32 GiB on 24 GiB. Another eligible host with exactly
+32 GiB qualifies. If its pool drops to 24 GiB before acceptance, wait
+for a qualifying pair. In `ok/ready-budget-repository.json` the plan
+selects `unit` at 32 GiB and `integration` at 48 GiB. Report 48 GiB
+so the rebuild can serve both. Reject the 32 GiB report in
+`reader-bad/ready-budget-smaller-step.json` against that same recipe.
+In both examples `recipe_rev` 7 stands for the test recipe digest.
+Reader tests substitute the digest of their own packed recipe.
+
+Grant Builder the `req.builder.artifact` right before deploying the
+Builder reader. Deploy all readers before enabling Tester to write
+`ready_budget`.
+Every Builder that can select, accept or recover the work must enforce
+the filter and preserve the fence. Readers following the ask must
+recognize both causes. Keep the writer disabled while any older Builder
+can recover the run, since it would ignore the added field. Keep those
+readers in service through recovery of outstanding budget fences.
+
 ## Compiling a gate and running named programs
 
 Use `req.builder.run.v3` only once the builder and readers understand the new
