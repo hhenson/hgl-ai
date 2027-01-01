@@ -362,6 +362,9 @@ past their preparation. It keeps the file of each such run, `logs.live/<run>` be
   hub can be away, and a result on it can be of another host that took the run over.
   Without a memory pool no run starts beside one of these, whatever the places. The new
   tester also writes that row from then on;
+- looks before each start of a run and of a step, and each second while such a run has
+  steps, whether the old tester lost one of its commands: a cap that ended without its
+  result. Then no test starts here either, as below. The step that finds it is refused;
 - leaves each of them alone and serves its log. When the old tester lets one go, also by
   its death, the new one ends the commands that were left, frees the place, and ends the
   run or finishes its sends as after a restart. It also starts the retry of a gate that the
@@ -379,10 +382,12 @@ The old tester keeps the lock to its end, as before, where one of these is so:
 
 - there is no memory pool (`resources.concurrency` is 0) and more than one run at a time
   is allowed, `short_slots` included. The pool counts the steps of both testers;
-- no standby waits that says that it can do this. An older version does not, nor does one
+- no standby waits that says that it can do this. An older version does not, also one from
+  before hgl-ai#8186, which does not say in turn that it lost a command. Nor does one
   with another `scratch` directory, or with a pool where this one has none. Another
-  `scratch_memory_gib` keeps nothing: the new tester takes its own off the pool at once, and
-  a Mac makes a disk that is not there yet at the next start that finds no such run;
+  `scratch_memory_gib` keeps nothing: the new tester takes its own off the pool at once, or
+  the size of the disk in memory that is mounted there if that is larger, and a Mac makes a
+  disk that is not there yet at the next start that finds no such run;
 - a request for [named programs](#named-programs-for-stack-diagnosis) still runs;
 - on Windows.
 
@@ -1040,6 +1045,11 @@ no effect.
   Other unmounted paths or a failed setup give a warning and the usual checks still apply.
   Rules only change admission accounting. On macOS the reservation stays at
   least as large as the startup setting while that disk can still occupy memory.
+  With a step pool it is also at least the size of the disk image that is mounted at the
+  path, or that holds it, when the tester takes the work, also an earlier tester's or one in
+  a file. To make
+  it smaller, unmount the disk while no tester runs. The tester does not start if that size
+  cannot be read or leaves no memory for steps.
 - **Together with `step_pool_gib`.** `scratch_memory_gib` is taken off the pool, after
   `step_pool_gib` and `step_reserve_gib` have set its size. Set it to the size of the disk,
   and `step_pool_gib` to what steps and scratch may take together: with 96 and 32 the steps
