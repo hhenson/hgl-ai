@@ -91,11 +91,14 @@ step, as one step has a larger `memcap_gb` than that host has for steps. A
 report that the run or the pass contradicts is no fence. Before the link one
 builder reads `artifacts/pack/tests.toml` from the host of the pass. Its digest
 has to be the run's `recipe_rev`, and the named step the first with the largest
-limit of its own among those that the plan runs. While the file cannot be read
+limit of its own among those that the plan runs. The file has to be of that
+repository and unit, and the plan one that the tester takes. Rows of the run may
+name only steps that are left out, each as the plan does. While the file cannot be read
 the fence waits. The link proves this check from then on. The rebuild goes only
 to a pair whose tester is live, is not the one that refused, and has an
 `in_force.pool_bytes` of at least `required_bytes`. This holds for the choice,
 for the look before the start, for a takeover and for an `again` of the rebuild.
+An `again` that names a fit host is placed there too, so its tests run there.
 On the host that refused, the rebuild never starts. Without such a pair it
 waits. Builders ask each other for that file, so grant the builder
 `req.builder.artifact` before deploying this, and deploy all builders before a

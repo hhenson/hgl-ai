@@ -1,7 +1,7 @@
 //! The tester of a placed Ready refused it for its step budget. The pass and its run are on
 //! LINUX, and MAC is the other pair, unless a test says otherwise.
 use super::*;
-use crate::service::routing::ready::For;
+use crate::service::{budget::Budget, routing::ready::For};
 
 const GIB: u64 = 1 << 30;
 
@@ -171,7 +171,7 @@ async fn a_pool_that_shrinks_after_the_choice_holds_the_rebuild_up() {
 /// absence either.
 #[tokio::test(start_paused = true)]
 async fn a_report_that_is_not_borne_out_replaces_nothing() {
-    let cases: [(&str, Change); 18] = [
+    let cases: [(&str, Change); 21] = [
         ("no flag", |_, run| {
             run.as_object_mut().unwrap().remove("ready_rebuild");
         }),
@@ -216,6 +216,19 @@ async fn a_report_that_is_not_borne_out_replaces_nothing() {
         ("a smaller step", |_, run| {
             run["ready_budget"] = json!({"tester":LINUX,"step":"small",
                 "required_bytes":8 * GIB,"pool_bytes":4 * GIB})
+        }),
+        ("a row for a step that has none", |_, run| {
+            run["steps"] = json!([{"name":"night","status":"skipped",
+                "trigger_skip":"trigger-mismatch"}])
+        }),
+        ("a row without its train", |_, run| {
+            run["steps"] = json!([{"name":"train","status":"skipped",
+                "trigger_skip":"trigger-mismatch"}])
+        }),
+        ("a row twice", |_, run| {
+            let row = json!({"name":"train","status":"skipped",
+                "trigger_skip":"trigger-mismatch","left_for":"train"});
+            run["steps"] = json!([row, row]);
         }),
         ("a step of the night", |_, run| {
             run["ready_budget"]["step"] = "night".into();
@@ -338,6 +351,99 @@ async fn the_plan_of_a_repository_decides_which_limit_counts() {
     }
 }
 
+/// What the tester refuses in a plan hides no limit, and a pass of other steps has none.
+#[tokio::test(start_paused = true)]
+async fn a_plan_or_a_recipe_that_the_tester_refuses_links_nothing() {
+    let other = json!({"name":"other","trigger_skip":"trigger-mismatch"});
+    let train = json!({"name":"other","trigger_skip":"trigger-mismatch","left_for":"train"});
+    let path = json!({"name":"other","selection":"unrelated","left_for":"train"});
+    let word = json!({"name":"other","trigger_skip":"main-only","left_for":"train"});
+    let release = "[release]\npaths=['docs/releases']\nsteps=['test']\n";
+    for (on, more, row, counts) in [
+        ("", "", &other, false),
+        ("on=['pull-request','nightly']", "", &other, false),
+        ("on=['nightly']", "", &other, true),
+        ("on=['nightly']", "", &train, false),
+        ("on=['train']", "", &train, true),
+        ("on=['train']", "", &other, false),
+        ("on=['train']", "", &path, false),
+        ("on=['train']", "", &word, false),
+        ("on=['train']", release, &other, true),
+        ("on=['train','nightly']", release, &other, false),
+    ] {
+        let text = format!(
+            "repo='demo'\nunit='repository'
+[[step]]\nname='test'\nrun='true'\nmemcap_gb=32
+[[step]]\nname='other'\nrun='true'\nmemcap_gb=64\n{on}\n{more}"
+        );
+        let f = Fenced::new(|old, run| {
+            refused_here(old, run);
+            planned(old, run);
+            for r in [old, &mut *run] {
+                r["test_plan"] = json!([{"name":"test"}, row]);
+            }
+            run["full"] = row["selection"].is_null().into();
+            run["recipe_rev"] = crate::lane::digest(text.as_bytes()).into();
+            run["ready_budget"]["step"] = "test".into();
+        })
+        .await;
+        pack(&f.site, id(&f.old), &text);
+        if counts {
+            f.link().await;
+            continue;
+        }
+        assert!(f.rebuild(&f.run).await.unwrap(), "{on} {row}");
+        assert_eq!(f.now(id(&f.old)).await, f.old, "{on} {row}");
+    }
+    for (from, to, counts) in [
+        ("repo='demo'", "repo='other'", false),
+        ("unit='demo'", "unit='other'", false),
+        ("unit='demo'\n", "", true),
+    ] {
+        let text = TESTS.replacen(from, to, 1);
+        let f = refused(|_, run| {
+            run["recipe_rev"] = crate::lane::digest(text.as_bytes()).into();
+        })
+        .await;
+        pack(&f.site, id(&f.old), &text);
+        if counts {
+            f.link().await;
+            continue;
+        }
+        assert!(f.rebuild(&f.run).await.unwrap(), "{to}");
+        assert_eq!(f.now(id(&f.old)).await, f.old, "{to}");
+    }
+}
+
+/// A tester with the pool and no slots, and then with slots and a smaller pool, was never fit.
+#[tokio::test(start_paused = true)]
+async fn a_pair_is_judged_by_one_record_of_its_tester() {
+    let f = refused(|_, _| {}).await;
+    f.link().await;
+    let (mac, _busy) = mac(&f).await;
+    both(&f).await;
+    let tester = f.memory.connect("tester.host-b");
+    let name = format!("doc.tester.resources.{MAC}");
+    let slots = async |slots: u32, gib: u64| {
+        let mut row = tester.doc_get(&name).await.unwrap().unwrap().value;
+        row["in_force"] = json!({"figures":{"slots":slots},"pool_bytes":gib * GIB});
+        owner::replace(&tester, &name, row).await.unwrap();
+    };
+    slots(0, 32).await;
+    let gate = f.memory.gate(&format!("get:doc.builder.resources.{MAC}"));
+    let changes = async {
+        gate.reached().await;
+        slots(6, 24).await;
+        gate.open();
+    };
+    let ask = either();
+    let budget = Budget::of(&f.run).unwrap();
+    let (h, none) = (mac.h.as_ref(), Value::Null);
+    let found = (mac.worker).candidates(h, &ask.body, &none, For::Recovery, budget.as_ref());
+    let (found, ()) = tokio::join!(found, changes);
+    assert!(found.unwrap().is_empty());
+}
+
 /// The rebuild `by` of `f.old` on `host`.
 fn next_of(f: &Fenced, by: &str, host: &str, status: &str) -> Value {
     let mut next = f.old.clone();
@@ -383,6 +489,20 @@ async fn a_retry_of_the_rebuild_keeps_the_budget() {
     );
 
     pool(&f.memory, MAC, json!(32)).await;
+    // One that names a fit host stays there, for the builder and for the tester. A delivery
+    // that comes again changes nothing.
+    pinned.env.host = Some(MAC.into());
+    for _ in 0..2 {
+        let reply = mac.worker.request(mac.h.clone(), &pinned).await.unwrap();
+        let made = reply.value.unwrap()["id"].as_str().unwrap().to_owned();
+        let mut row = f.now(&made).await;
+        assert_eq!(row["host"], MAC);
+        assert_eq!(row["platform"], "macos");
+        assert_eq!(row["again_of"], *by);
+        assert!(row["ready_placement"].is_string());
+        let why = mac.worker.stopped(mac.h.as_ref(), &mut row).await.unwrap();
+        assert!(why.is_none(), "{why:?}");
+    }
     let reply = worker.request(h.clone(), &again).await.unwrap();
     let retry = reply.value.unwrap()["id"].as_str().unwrap().to_owned();
     let name = key(&retry);

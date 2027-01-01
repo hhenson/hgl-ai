@@ -3,7 +3,7 @@
 //! rebuild goes to a pair whose tester has that much, and never back to the one that refused.
 use super::*;
 use crate::{
-    build::Platform,
+    build::{Platform, Trigger},
     recipe::{Recipe, Step, StepTrigger},
 };
 
@@ -38,16 +38,12 @@ impl Budget {
         r["host"] == *self.tester
     }
 
-    /// Whether the tester of `host` can take the step, by the pool that it has in force now.
-    pub(super) async fn fits(&self, h: &dyn Hub, host: &str) -> Result<bool> {
-        if host == self.tester {
-            return Ok(false);
-        }
-        let row = h.doc_get(&format!("doc.tester.resources.{host}")).await?;
-        Ok(row.is_some_and(|d| {
-            let pool = d.value["in_force"]["pool_bytes"].as_u64();
-            d.value["host"] == host && pool.is_some_and(|pool| pool >= self.bytes)
-        }))
+    /// Whether the tester of `host` can take the step, by the pool in force in its `resources`.
+    pub(super) fn fits(&self, resources: &Value, host: &str) -> bool {
+        let pool = resources["in_force"]["pool_bytes"].as_u64();
+        host != self.tester
+            && resources["host"] == host
+            && pool.is_some_and(|pool| pool >= self.bytes)
     }
 }
 
@@ -62,21 +58,13 @@ pub(super) fn is_sound(run: &Value, old: &Value) -> bool {
     let Some(report) = run.get("ready_budget") else {
         return true;
     };
-    let plan = old["test_plan"].as_array();
-    let skipped = |row: &Value| {
-        row["status"] == "skipped"
-            && plan.is_none_or(|plan| {
-                let mut plan = plan.iter();
-                plan.any(|planned| planned["name"] == row["name"] && left_out(planned))
-            })
-    };
     let (required, pool) = (&report["required_bytes"], &report["pool_bytes"]);
     run["ended_at"].is_string()
         && run["reason"].as_str().is_some_and(|s| !s.trim().is_empty())
         && run["note_owed"].is_null()
         && run["steps"]
             .as_array()
-            .is_some_and(|rows| rows.iter().all(skipped))
+            .is_some_and(|rows| rows.iter().all(|row| row["status"] == "skipped"))
         && [&run["host"], &run["builder"], &old["host"]]
             .iter()
             .all(|host| **host == report["tester"])
@@ -86,14 +74,40 @@ pub(super) fn is_sound(run: &Value, old: &Value) -> bool {
             .is_some_and(|(required, pool)| required > pool)
 }
 
-/// Whether the release tests of a Ready without a plan run `step` (`file.tester.tests.v2`).
-fn runs_unplanned(step: &Step) -> bool {
-    let on = step.on.as_ref();
-    !step.train_only()
-        && on.is_none_or(|on| {
-            let other = |t: &StepTrigger| !matches!(t, StepTrigger::Nightly | StepTrigger::Train);
-            on.iter().any(other)
-        })
+/// The row of `step` in the release tests of a Ready without a plan (`file.tester.tests.v2`).
+/// `None`: it has none.
+fn unplanned(step: &Step) -> Option<Value> {
+    if step.train_only() {
+        return Some(json!({"name":step.name,"trigger_skip":"trigger-mismatch",
+            "left_for":"train"}));
+    }
+    let other = |t: &StepTrigger| !matches!(t, StepTrigger::Nightly | StepTrigger::Train);
+    let runs = step.on.as_ref().is_none_or(|on| on.iter().any(other));
+    runs.then(|| json!({"name":step.name}))
+}
+
+/// Whether the plan of a Ready can have `row` for `step`, as the tester checks it. `cut`: the
+/// recipe has release paths, so the plan can be that of the night.
+fn can_plan(step: &Step, row: &Value, cut: bool) -> bool {
+    let night = step.trigger_skip(&Trigger::Nightly);
+    let pull_request = Trigger::PullRequest {
+        base: None,
+        full: false,
+    };
+    if row["trigger_skip"].is_null() {
+        return row["left_for"].is_null();
+    }
+    if night.is_none() && step.trigger_skip(&pull_request).is_none() {
+        return false;
+    }
+    if !row["left_for"].is_null() {
+        return step.train_only()
+            && row["left_for"] == "train"
+            && row["trigger_skip"] == "trigger-mismatch"
+            && row["selection"].is_null();
+    }
+    // A train step without `left_for` needs a release cut, whose night leaves it out too.
+    !step.train_only() || cut && night.is_some()
 }
 
 /// Whether the packed recipe `bytes` of the pass `old` bears out the refusal in `run`: it is
@@ -105,28 +119,49 @@ fn reported(run: &Value, old: &Value, bytes: &[u8]) -> Result<()> {
         "another tests.toml"
     );
     let recipe = Recipe::test_plan(std::str::from_utf8(bytes)?).map_err(|e| e.told())?;
+    ensure!(
+        old["repo"] == recipe.repo && recipe.unit.as_ref().is_none_or(|u| old["unit"] == **u),
+        "tests.toml names another unit or repository"
+    );
     let platform: Platform = serde_json::from_value(old["platform"].clone())?;
     let arch = field(old, "arch")?;
     let here: Vec<_> = (recipe.steps.iter())
         .filter(|s| s.applies(platform) && s.on_arch(Some(arch)))
         .collect();
-    let plan = old["test_plan"].as_array();
-    let row = |step: &Step| plan?.iter().find(|row| row["name"] == *step.name);
-    ensure!(
-        plan.is_none_or(|plan| plan.len() == here.len() && here.iter().all(|s| row(s).is_some())),
-        "tests.toml has other steps than the plan"
-    );
-    let runs = |step: &Step| match row(step) {
-        Some(row) => !left_out(row),
-        None => runs_unplanned(step),
+    let rows: Vec<(&Step, Value)> = match old["test_plan"].as_array() {
+        None => (here.iter())
+            .filter_map(|s| Some((*s, unplanned(s)?)))
+            .collect(),
+        Some(plan) => {
+            let row = |s: &Step| plan.iter().find(|row| row["name"] == *s.name).cloned();
+            let rows: Vec<_> = here.iter().filter_map(|s| Some((*s, row(s)?))).collect();
+            ensure!(
+                plan.len() == here.len() && rows.len() == here.len(),
+                "tests.toml has other steps than the plan"
+            );
+            let cut = recipe.release.is_some();
+            ensure!(
+                rows.iter().all(|(step, row)| can_plan(step, row, cut)),
+                "tests.toml gives no reason to leave out a step as the plan does"
+            );
+            rows
+        }
     };
-    let mut rows = run["steps"].as_array().into_iter().flatten();
-    ensure!(
-        rows.all(|row| here.iter().any(|s| row["name"] == *s.name && !runs(s))),
-        "a step that runs has a row"
-    );
+    let mut told = BTreeSet::new();
+    for row in run["steps"].as_array().into_iter().flatten() {
+        let same = |planned: &Value| {
+            ["name", "selection", "trigger_skip", "left_for"]
+                .iter()
+                .all(|k| planned[k] == row[k])
+        };
+        ensure!(
+            rows.iter().any(|(_, row)| left_out(row) && same(row))
+                && told.insert(row["name"].as_str()),
+            "a row is not of a step that is left out"
+        );
+    }
     let mut largest: Option<(&str, u64)> = None;
-    for step in here.into_iter().filter(|s| runs(s)) {
+    for (step, _) in rows.iter().filter(|(_, row)| !left_out(row)) {
         let Some(gb) = step.memcap_gb else { continue };
         let limit = gb.checked_mul(1 << 30).context("memcap_gb is too large")?;
         if largest.is_none_or(|(_, most)| limit > most) {

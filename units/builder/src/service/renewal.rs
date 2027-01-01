@@ -295,15 +295,16 @@ impl Worker {
             self.verify_ready(h.as_ref(), b, &Value::Null, same, budget.as_ref())
                 .await?;
             r["ready_placement"] = "fresh build on the original artifact host".into();
+        } else if way == "again"
+            && let Some(budget) = self.budget_for(h.as_ref(), &r).await?
+        {
+            // However the retry came here, this pair must be one for the rebuild. The tester
+            // beside it runs the tests, as of every placed Ready.
+            let (b, same) = (asked_body(&r["asked"]), ready::For::Same);
+            self.verify_ready(h.as_ref(), b, &Value::Null, same, Some(&budget))
+                .await?;
+            r["ready_placement"] = "retry of the rebuild on this host".into();
         } else {
-            // However the retry came here, this pair must be one for the rebuild.
-            if way == "again"
-                && let Some(budget) = self.budget_for(h.as_ref(), &r).await?
-            {
-                let (b, same) = (asked_body(&r["asked"]), ready::For::Same);
-                self.verify_ready(h.as_ref(), b, &Value::Null, same, Some(&budget))
-                    .await?;
-            }
             // Only a new placement elects a host. A pass to the saved host
             // says nothing about which builders can serve the original ask.
             let retry = (anew && m.env.kind == "req.builder.again").then_some(m);

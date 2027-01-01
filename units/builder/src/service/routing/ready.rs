@@ -53,20 +53,23 @@ pub(in crate::service) async fn pinned(h: &dyn Hub, request: &Value) -> Result<b
     Ok(!route.is_some_and(|d| d.value["passed"] == true && d.value["host"] == host))
 }
 
-async fn counts(h: &dyn Hub, unit: &str, host: &str, owner: Option<i64>) -> Result<Option<Value>> {
-    let Some(d) = h.doc_get(&format!("doc.{unit}.resources.{host}")).await? else {
-        return Ok(None);
-    };
-    let r = d.value;
+/// What `unit` of `host` says of its resources, or null.
+async fn resources(h: &dyn Hub, unit: &str, host: &str) -> Result<Value> {
+    let d = h.doc_get(&format!("doc.{unit}.resources.{host}")).await?;
+    Ok(d.map_or(Value::Null, |d| d.value))
+}
+
+/// The places and the queue in the resources `r` of `host`.
+fn counts(r: &Value, host: &str, owner: Option<i64>) -> Option<Value> {
     let slots = &r["in_force"]["figures"]["slots"];
     let valid = |v: &Value| v.as_u64().is_some_and(|n| u32::try_from(n).is_ok());
-    Ok((r["host"] == host
+    (r["host"] == host
         && owner.is_none_or(|epoch| r["owner"] == epoch)
         && valid(slots)
         && slots != 0
         && valid(&r["used"])
         && valid(&r["waiting"]))
-    .then(|| json!({"slots":slots,"used":r["used"],"waiting":r["waiting"]})))
+    .then(|| json!({"slots":slots,"used":r["used"],"waiting":r["waiting"]}))
 }
 
 /// The start of the builder of `host`, if its sign holds and lists `repo`.
@@ -82,12 +85,6 @@ async fn live_owner(h: &dyn Hub, host: &str, repo: &Value, now: Time) -> Result<
             .as_array()
             .is_some_and(|repos| repos.contains(repo));
     Ok(s["owner"].as_i64().filter(|_| lives))
-}
-
-/// Whether the tester of `host` begins no run any more.
-async fn tester_drains(h: &dyn Hub, host: &str) -> Result<bool> {
-    let resources = h.doc_get(&format!("doc.tester.resources.{host}")).await?;
-    Ok(resources.is_some_and(|d| d.value["draining"] == true))
 }
 
 /// Whether the Ready `b` is for Windows alone. A tester there cannot read the files of a
@@ -182,17 +179,18 @@ impl Worker {
             {
                 continue;
             }
-            if let Some(budget) = budget
-                && !budget.fits(h, host).await?
-            {
+            // One record of the tester answers for its pool, its places and its drain.
+            let tester = resources(h, "tester", host).await?;
+            if budget.is_some_and(|budget| !budget.fits(&tester, host)) {
                 continue;
             }
+            let builder = resources(h, "builder", host).await?;
             if let (Some(build), Some(test)) = (
-                counts(h, "builder", host, Some(epoch)).await?,
-                counts(h, "tester", host, None).await?,
+                counts(&builder, host, Some(epoch)),
+                counts(&tester, host, None),
             ) {
                 let pair = json!({"host":host,"platform":os,"build":build,"test":test});
-                let active = row.state == "active" && !tester_drains(h, host).await?;
+                let active = row.state == "active" && tester["draining"] != true;
                 found.push((active, reserved, pair));
             }
         }
