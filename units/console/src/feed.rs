@@ -34,6 +34,9 @@ const PROBE: &str = "doc.state.task.>";
 pub struct Source {
     pub of: &'static str,
     pub contract: &'static str,
+    /// The version before it, where a unit can still write that one. A document does not
+    /// say its version.
+    pub before: Option<&'static str>,
     /// The only fields that the page is given, where it does not need the whole. A dot
     /// goes into an object. A document with none of them is not shown.
     fields: &'static [&'static str],
@@ -48,6 +51,7 @@ const fn all(of: &'static str, contract: &'static str, fields: &'static [&'stati
     Source {
         of,
         contract,
+        before: None,
         fields,
         without: &[],
         until_ended,
@@ -123,7 +127,11 @@ const SOURCES: [Source; 19] = [
     ),
     // Of a worker its present turn alone, which is there only while it runs.
     all("doc.state.seat.worker.", "doc.state.seat.v2", &["turn"]),
-    all("doc.state.host.", "doc.state.host.v1", &["host", "units"]),
+    // State's setting `host_version` says which of the two it writes.
+    Source {
+        before: Some("doc.state.host.v1"),
+        ..all("doc.state.host.", "doc.state.host.v2", &["host", "units"])
+    },
     // How long each step of a task usually takes, by repository.
     all("doc.state.usual.", "doc.state.usual.v1", &["rows"]),
     all("doc.deploy.host.", "doc.deploy.host.v1", &["units"]),
@@ -243,7 +251,8 @@ impl Source {
         if self.until_ended && value["status"].as_str().is_some_and(|s| !live.contains(&s)) {
             return Ok(None);
         }
-        if !validate(self.contract, &mut value) {
+        let mut versions = [Some(self.contract), self.before].into_iter().flatten();
+        if !versions.any(|id| validate(id, &mut value)) {
             return Err(format!("not {}", self.contract));
         }
         let mut value = match self.fields {
