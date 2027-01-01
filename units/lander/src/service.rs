@@ -50,6 +50,8 @@ mod gates;
 mod intake;
 mod judge;
 mod rounds;
+#[cfg(feature = "integration")]
+pub use rounds::RISK_RETRY;
 mod told;
 mod ways;
 #[allow(unused_imports)]
@@ -67,12 +69,6 @@ mod cancel;
 mod merge;
 mod train;
 use batch::Batch;
-
-#[cfg(feature = "integration")]
-tokio::task_local! {
-    /// The scripted clock distinguishes risk retries from landing round waits.
-    pub static RISK_RECHECK: ();
-}
 
 /// Seconds that a stop waits for the writes in work, after the `[kit] stop_for` of the message
 /// in hand. The service manager has to give a stop at least the sum of both: 80 with the default

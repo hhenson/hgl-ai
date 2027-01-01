@@ -1,5 +1,12 @@
 use super::*;
 
+#[cfg(feature = "integration")]
+tokio::task_local! {
+    /// Set while the timer of [Lander::recheck_risk] waits. It runs beside the rounds, so a
+    /// scripted clock must not take its wait for the end of one.
+    pub static RISK_RETRY: ();
+}
+
 impl Lander {
     /// No worker may outlive the run whose EVT places it holds.
     pub async fn work(self: &Arc<Self>) -> Result<()> {
@@ -105,12 +112,9 @@ impl Lander {
 
     async fn keep(&self, name: String, rounds: Arc<Rounds>) {
         let repo = self.repo(&name);
-        let risk = self.recheck_risk(&repo);
-        #[cfg(feature = "integration")]
-        let risk = RISK_RECHECK.scope((), risk);
         tokio::select! {
             () = self.rounds(name, &rounds, &repo) => {}
-            () = risk => {}
+            () = self.recheck_risk(&repo) => {}
         }
     }
 
@@ -120,10 +124,11 @@ impl Lander {
         let mut last = String::new();
         loop {
             let figures = self.settings.current().figures;
-            self.hub
-                .clock()
-                .until(self.now() + seconds(figures.retry_seconds))
-                .await;
+            let clock = self.hub.clock();
+            let retry = clock.until(self.now() + seconds(figures.retry_seconds));
+            #[cfg(feature = "integration")]
+            let retry = RISK_RETRY.scope((), retry);
+            retry.await;
             let (ask, stay, until) = {
                 let slot = repo.slot.lock().await;
                 let Some(journal) = slot.journal.as_ref() else {
