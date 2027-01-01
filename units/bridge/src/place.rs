@@ -339,8 +339,8 @@ mod tests {
             other.open();
             read.await.unwrap();
         }
-        assert_eq!(bridge.state.places.number("a"), Some(1));
-        assert_eq!(bridge.state.places.number("b"), Some(2));
+        assert_eq!(bridge.state.places.number(&first.name), Some(1));
+        assert_eq!(bridge.state.places.number(&second.name), Some(2));
     }
 
     /// The key of a document is the seat's token. An older revision, as a watch can give
