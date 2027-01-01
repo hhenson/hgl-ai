@@ -14,13 +14,14 @@ pub struct RejectOnce {
     reads: Arc<Mutex<Vec<String>>>,
     removal: Mutex<Option<(String, Arc<Held>)>>,
     write: Mutex<Option<(String, Arc<Held>)>>,
+    read: Mutex<Option<(String, Arc<Held>)>>,
     always: Mutex<Option<String>>,
     part: Mutex<Option<(usize, bool)>>,
     /// The next write of this document is made, and its answer lost.
     unanswered: Mutex<Option<String>>,
 }
 
-/// A removal or a write that is held until it is let go.
+/// A removal, a write or a read that is held until it is let go.
 #[derive(Default)]
 pub struct Held {
     pub reached: tokio::sync::Notify,
@@ -35,6 +36,7 @@ impl RejectOnce {
             reads: Arc::default(),
             removal: Mutex::default(),
             write: Mutex::default(),
+            read: Mutex::default(),
             always: Mutex::default(),
             part: Mutex::default(),
             unanswered: Mutex::default(),
@@ -52,6 +54,13 @@ impl RejectOnce {
     pub fn hold_write(&self, name: &str) -> Arc<Held> {
         let held = Arc::<Held>::default();
         *self.write.lock().unwrap() = Some((name.into(), held.clone()));
+        held
+    }
+
+    /// Hold the next read of the document `name`.
+    pub fn hold_read(&self, name: &str) -> Arc<Held> {
+        let held = Arc::<Held>::default();
+        *self.read.lock().unwrap() = Some((name.into(), held.clone()));
         held
     }
 
@@ -180,6 +189,7 @@ impl Hub for RejectOnce {
     }
     async fn doc_get(&self, name: &str) -> Result<Option<Doc>> {
         self.reads.lock().unwrap().push(name.into());
+        self.wait(&self.read, name).await;
         self.hub.doc_get(name).await
     }
     async fn doc_get_at(&self, name: &str, revision: Revision) -> Result<Option<Doc>> {
@@ -191,7 +201,8 @@ impl Hub for RejectOnce {
         let fails = self.fails(name);
         if fails != Some(false) {
             let made = self.hub.doc_create(name, value).await;
-            if fails.is_none() {
+            let lost = self.unanswered.lock().unwrap().take_if(|of| of == name);
+            if fails.is_none() && lost.is_none() {
                 return made;
             }
         }

@@ -2,7 +2,9 @@
 use super::*;
 use hgl_ai_kit::clock::ScriptedClock;
 use hgl_ai_state::{BesideReads, Round, Shown};
-use saved::{FOLDS, entries, example_events, issue, lists, overwrite, saved_folds, usable};
+use saved::{
+    FOLDS, an_hour, entries, example_events, issue, lists, overwrite, saved_folds, timed, usable,
+};
 use std::collections::BTreeSet;
 
 /// The writer, and one that reads beside it on a connection of its own name.
@@ -368,47 +370,114 @@ async fn a_save_beside_the_writer_makes_it_list_nothing() {
     assert_eq!(lists(&counted), [""; 0]);
 }
 
-// Of the other folds' pictures only the furthest stays. The writer removes one as it is
-// saved, and its last part comes after that.
-#[tokio::test]
-async fn a_part_that_a_dropped_picture_got_later_is_removed() {
-    let (_, old, new, counted) = pair();
-    let (first, second) = (of("old"), of("new"));
-    apply(&first, &old, issue(101), 1).await;
-    round(&second, &new).await;
-    let mut far = get(&old, "picture.head.old").await;
+const NEW: &str = "doc.state.picture.head.new";
+const ALL: &str = "doc.state.picture.folds";
+
+/// A picture of `new`, which the writer drops with its next save: of the other folds'
+/// pictures only the furthest stays. The next round has an event more. Gives the next
+/// slot of `new` to be used.
+async fn to_be_dropped(old: &Ctx, new: &Ctx, first: &Projector, second: &Projector) -> String {
+    apply(first, old, issue(101), 1).await;
+    round(second, new).await;
+    let mut far = get(old, "picture.head.old").await;
     far["through"] = json!(100);
     far["sections"] = json!([]);
     let key = "doc.state.picture.head.far";
     old.hub.doc_create(key, far).await.unwrap();
-    let mut folds = get(&old, FOLDS).await;
+    let mut folds = get(old, FOLDS).await;
     folds["slots"]["far"] = json!(0);
-    // The next slot to be used.
     let next = folds["slots"]["new"].as_u64().unwrap();
-    overwrite(&old, FOLDS, folds).await;
-    let next = format!("doc.state.picture.new.{next}");
-
+    overwrite(old, FOLDS, folds).await;
     // An entry of the index that the writer has not folded.
     let entry = json!({"message":msg(issue(104), 4).to_json(),"at":"20261231T000000Z"});
     let index = "doc.state.event.00000000000000000004";
     old.hub.doc_create(index, entry).await.unwrap();
-    let write = counted.hold_write(&next);
-    tokio::join!(
-        async {
-            let found = round(&second, &new).await;
-            assert_eq!((found.through, found.saved), (4, None));
-        },
-        async {
-            write.reached.notified().await;
-            apply(&first, &old, issue(102), 2).await;
-            let head = old.hub.doc_get("doc.state.picture.head.new").await;
-            assert!(head.unwrap().is_none());
-            write.open.notify_one();
+    format!("doc.state.picture.new.{next}")
+}
+
+async fn slots_of_new(c: &Ctx) -> Vec<String> {
+    c.hub.doc_keys("doc.state.picture.new.").await.unwrap()
+}
+
+// The writer removes a picture as it is saved, and its last part comes after that.
+#[tokio::test]
+async fn a_part_that_a_dropped_picture_got_later_is_removed() {
+    // The part comes before the writer notes the removal, or after that. And the save
+    // beside it ends as its head is gone, or as an epoch began.
+    for (before, epoch) in [(false, false), (true, false), (true, true)] {
+        let (bus, old, clock) = timed();
+        let (new, counted) = standby(&bus);
+        let writing = rejection::RejectOnce::new(old.hub.clone());
+        let held = Ctx {
+            unit: "state".into(),
+            hub: writing.clone(),
+        };
+        let (first, second) = (of("old"), of("new"));
+        let next = to_be_dropped(&old, &new, &first, &second).await;
+        let write = counted.hold_write(&next);
+        let removal = writing.hold_removal(NEW);
+        let mut beside = Box::pin(round(&second, &new));
+        tokio::select! {
+            _ = &mut beside => panic!("it wrote no part"),
+            () = write.reached.notified() => {}
         }
-    );
-    assert!(old.hub.doc_get(&next).await.unwrap().is_some());
-    apply(&first, &old, issue(103), 3).await;
-    assert!(old.hub.doc_get(&next).await.unwrap().is_none());
+        let mut saving = Box::pin(apply(&first, &held, issue(102), 2));
+        tokio::select! {
+            () = &mut saving => panic!("it removed no head"),
+            () = removal.reached.notified() => {}
+        }
+        // It has looked for the slots by then.
+        let noted = writing.hold_write(ALL);
+        removal.open.notify_one();
+        tokio::select! {
+            () = &mut saving => panic!("it noted nothing"),
+            () = noted.reached.notified() => {}
+        }
+        if epoch {
+            let mut writer = get(&old, "event.writer").await;
+            writer["epoch"] = json!("another");
+            overwrite(&old, "event.writer", writer).await;
+        }
+        write.open.notify_one();
+        let found = if before {
+            let found = beside.await;
+            noted.open.notify_one();
+            saving.await;
+            found
+        } else {
+            noted.open.notify_one();
+            saving.await;
+            beside.await
+        };
+        assert_eq!((found.through, found.saved), (4, None));
+        assert!(slots_of_new(&old).await.contains(&next));
+        clock.advance(an_hour());
+        apply(&first, &old, issue(103), 3).await;
+        assert_eq!(slots_of_new(&old).await, [""; 0], "{before} {epoch}");
+        assert!(get(&old, FOLDS).await["slots"]["new"].is_null());
+        saved_folds(&old).await;
+    }
+}
+
+// The whole save beside the writer comes as that one has read how many slots there are.
+#[tokio::test]
+async fn slots_that_a_dropped_picture_got_since_they_were_counted_are_removed() {
+    let (_, old, new, _) = pair();
+    let writing = rejection::RejectOnce::new(old.hub.clone());
+    let held = Ctx {
+        unit: "state".into(),
+        hub: writing.clone(),
+    };
+    let (first, second) = (of("old"), of("new"));
+    let next = to_be_dropped(&old, &new, &first, &second).await;
+    let counting = writing.hold_read(NEW);
+    tokio::join!(apply(&first, &held, issue(102), 2), async {
+        counting.reached.notified().await;
+        assert_eq!(round(&second, &new).await.saved, Some(4));
+        assert!(slots_of_new(&old).await.contains(&next));
+        counting.open.notify_one();
+    });
+    assert_eq!(slots_of_new(&old).await, [""; 0]);
     assert_eq!(saved_folds(&old).await, ["far", "old"]);
 }
 
