@@ -10,8 +10,8 @@
 //! note in.
 //!
 //! Edits that the designer asks for go to the author by the send-back
-//! (`sendback.rs`), once that turn is over. A person gets a read that could not
-//! be made, and a refusal after the author has answered an earlier one.
+//! (`sendback.rs`), once that turn is over. The coordinator escalates after the
+//! configured number of author rounds or when the designer needs a person.
 use super::*;
 use crate::{events::Said, review_judge::Held};
 use hgl_ai_kit::{Place, hub};
@@ -30,6 +30,29 @@ static UNREAD: LazyLock<Regex> = LazyLock::new(|| {
     ))
     .expect("unread pattern")
 });
+
+/// Both roles use these openings to ask for operator intervention.
+static NEEDS_DECISION: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)\A[^\w\[(]*(?:\[[^\]\n]*\]\s*)?(?:\([^)\n]*\)\s*)?",
+        r"\W*(?:needs? (?:a |an )?(?:human|owner|operator|person)(?:'s)? decision|",
+        r"needs? a decision (?:by|from) (?:a person|the owner|the operator))\b",
+    ))
+    .expect("decision pattern")
+});
+
+pub(super) fn needs_operator(text: &str) -> bool {
+    UNREAD.is_match(text) || NEEDS_DECISION.is_match(text)
+}
+
+pub(super) fn round_count(rounds: usize) -> String {
+    let suffix = if rounds == 1 { "" } else { "s" };
+    format!("{rounds} author round{suffix}")
+}
+
+pub(super) fn read_event(seq: u64) -> String {
+    format!("`nats stream get {} {seq}`", hub::EVENTS)
+}
 
 /// One escape of [`single_line`]. A backslash of the text itself is doubled there,
 /// so that the letter after it is no escape.
@@ -64,10 +87,16 @@ pub(super) struct Read {
     /// The author has the edits that this read asks for.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     returned: bool,
-    /// The author had those of an earlier read of this pull request, and none
-    /// has held since.
+    /// Author rounds before this read.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    rounds: usize,
+    /// Older rows used a boolean for the earlier round.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     again: bool,
+}
+
+fn is_zero(rounds: &usize) -> bool {
+    *rounds == 0
 }
 
 #[derive(Serialize, Deserialize)]
@@ -83,6 +112,8 @@ struct Word {
     /// before #6151 do not have it until [`Word::classify`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     unread: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    decision: Option<bool>,
     /// Older rows used an ellipsis as their only truncation marker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cut: Option<bool>,
@@ -112,18 +143,29 @@ impl Word {
     /// Judge an objection of an older row by its event, or where EVT no longer
     /// has that by the bounded line that is left. False if it was judged before.
     async fn classify(&mut self, hub: &dyn Hub) -> Result<bool> {
-        if self.unread.is_some() {
+        if self.unread.is_some() && self.decision.is_some() {
             return Ok(false);
         }
         let source = hub.read_at(&Place::new(hub::EVENTS, self.seq)).await?;
         let source = source.filter(|m| m.env.id == self.id);
         let whole = source.as_ref().and_then(|m| m.body["text"].as_str());
-        self.unread = Some(whole.map_or_else(|| self.line_unread(), |t| UNREAD.is_match(t)));
+        let line;
+        let text = match whole {
+            Some(text) => text,
+            None => {
+                line = self.decoded_line();
+                &line
+            }
+        };
+        let unread = UNREAD.is_match(text);
+        let decision = NEEDS_DECISION.is_match(text);
+        self.unread.get_or_insert(unread);
+        self.decision.get_or_insert(decision);
         Ok(true)
     }
 
-    fn line_unread(&self) -> bool {
-        let text = ESCAPE.replace_all(&self.text, |found: &Captures<'_>| match &found[1] {
+    fn decoded_line(&self) -> std::borrow::Cow<'_, str> {
+        ESCAPE.replace_all(&self.text, |found: &Captures<'_>| match &found[1] {
             "n" => "\n".to_owned(),
             "r" => "\r".to_owned(),
             "t" => "\t".to_owned(),
@@ -135,8 +177,7 @@ impl Word {
                 // A backslash or a quote stands for itself.
                 shown.map_or_else(|| other.to_owned(), String::from)
             }
-        });
-        UNREAD.is_match(&text)
+        })
     }
 }
 
@@ -243,7 +284,7 @@ pub(super) fn claim_gate(
     candidate: &Candidate,
     rules: &Rules,
     landing: &crate::LandingSettings,
-    reason_bytes: usize,
+    tuning: &Tuning,
 ) -> Option<Gate> {
     if !candidate.area.needs_read() {
         return None;
@@ -263,7 +304,7 @@ pub(super) fn claim_gate(
                 landing,
                 subject(candidate),
                 row.proofs.last_request(),
-                reason_bytes,
+                tuning,
             )
         });
     Some(gate)
@@ -312,6 +353,7 @@ impl Read {
             end: None,
             through: None,
             returned: false,
+            rounds: 0,
             again: false,
         }
     }
@@ -334,8 +376,17 @@ impl Read {
 
     /// Whether a new request for this pull request comes after a round of its
     /// author.
-    fn answered(&self, pr: u64) -> bool {
-        self.order.intent.pr == pr && self.through.is_none() && (self.returned || self.again)
+    fn answered(&self, pr: u64) -> usize {
+        if self.order.intent.pr == pr && self.through.is_none() {
+            self.earlier_rounds()
+                .saturating_add(usize::from(self.returned))
+        } else {
+            0
+        }
+    }
+
+    fn earlier_rounds(&self) -> usize {
+        self.rounds.max(usize::from(self.again))
     }
 
     /// Whether these words name this request, and nothing else. A done has to
@@ -357,9 +408,9 @@ impl Read {
         landing: &crate::LandingSettings,
         what: &str,
         newest: u64,
-        reason_bytes: usize,
+        tuning: &Tuning,
     ) -> Gate {
-        match self.holds(landing, what, reason_bytes) {
+        match self.holds(landing, what, tuning) {
             Ok(true) => Gate::Open(self.through.unwrap_or(newest)),
             Ok(false) => Gate::Waits,
             Err(gate) => gate,
@@ -371,7 +422,7 @@ impl Read {
         &self,
         landing: &crate::LandingSettings,
         what: &str,
-        reason_bytes: usize,
+        tuning: &Tuning,
     ) -> Result<bool, Gate> {
         // Until the turn is over a later done of it can lift what it said.
         let Some(end) = &self.end else {
@@ -389,19 +440,21 @@ impl Read {
         // Like the lander, let one stand whoever sent it.
         let objection = self.objection.as_ref();
         let objection = objection.filter(|o| done.is_none_or(|d| o.at().newer(&d.at())));
+        let rounds = self.earlier_rounds();
         let refused = |why: String| {
+            let count = round_count(self.answered(self.order.intent.pr));
             Err(Gate::Refused(match objection {
                 Some(o) => {
-                    let text = format!("{}{why}: {}", whole_at(o.seq), o.text);
+                    let text = format!("{count}; {}{why}: {}", whole_at(o.seq), o.text);
                     if o.cut.unwrap_or_else(|| o.text.ends_with('…'))
-                        || crate::redact::line(&text).len() > reason_bytes
+                        || crate::redact::line(&text).len() > tuning.escalation_bytes
                     {
-                        format!("Excerpt: {text}")
+                        format!("{count}; Excerpt: EVT {}: {why}: {}", o.seq, o.text)
                     } else {
                         text
                     }
                 }
-                None => why,
+                None => format!("{count}; {why}"),
             }))
         };
         if !counts(&end.sender, end.seq) {
@@ -420,10 +473,13 @@ impl Read {
             if o.unread == Some(true) {
                 return refused(format!("the designer could not read this {what}"));
             }
-            if self.again {
+            if o.decision == Some(true) {
                 return refused(format!(
-                    "the designer does not pass this {what} after a round of the author"
+                    "the designer needs a human decision on this {what}"
                 ));
+            }
+            if !self.returned && rounds >= tuning.contract_rounds {
+                return refused(format!("the designer requests more edits to this {what}"));
             }
             return Err(Gate::Edits(Edits {
                 id: o.id.clone(),
@@ -476,6 +532,7 @@ impl Routing {
             let line = crate::redact::line(&s.text);
             *kept = Some(Word {
                 unread: Some(UNREAD.is_match(&s.text)),
+                decision: Some(NEEDS_DECISION.is_match(&s.text)),
                 cut: Some(line.len() > max_bytes),
                 text: crate::redact::bound(line, max_bytes),
                 id: s.id,
@@ -493,8 +550,7 @@ impl Routing {
         back.is_some_and(|o| o.intent.edits != Some(edits.seq))
     }
 
-    /// The author has this send-back's note. If that has the designer's edits
-    /// whole, the next refusal is a person's.
+    /// The author has the complete edits from this read.
     pub(super) fn returned(&mut self, back: &Order) {
         let i = &back.intent;
         if i.edits.is_some()
@@ -502,6 +558,10 @@ impl Routing {
             && let Some(read) = &mut self.read
             && read.order.intent.pr == i.pr
             && read.order.intent.head == i.head
+            && read
+                .objection
+                .as_ref()
+                .is_some_and(|word| Some(word.seq) == i.edits)
         {
             read.returned = true;
         }
@@ -616,9 +676,8 @@ impl Handling<'_> {
                 }
             };
             let earlier = j.row.routing.read.as_ref();
-            let again = earlier.is_some_and(|r| r.answered(c.pr));
             let mut read = Read::new(order.clone());
-            read.again = again;
+            read.rounds = earlier.map_or(0, |r| r.answered(c.pr));
             j.row.routing.read = Some(Box::new(read));
             *rev = j.save(hub, Some(*rev)).await?;
             Box::pin(self.deliver(hub, j, &order, rev, (at, &inputs::Step::Designer), false))
@@ -634,12 +693,7 @@ impl Handling<'_> {
             None => false,
         };
         let before = read.through;
-        let gate = read.judge(
-            &self.landing,
-            subject(c),
-            newest,
-            self.tuning.get().escalation_bytes,
-        );
+        let gate = read.judge(&self.landing, subject(c), newest, &self.tuning.get());
         read.through = gate.through();
         if judged || read.through != before {
             *rev = j.save(hub, Some(*rev)).await?;
@@ -692,7 +746,8 @@ fn request(
          issue, pr, head, step and ask above; `ask` is the ID of this note. If it is not, send \
          `evt.roles.blocked` with the same `about` and each edit that it needs: the author gets \
          your text. If you cannot read it, send that too, but begin the text with `could not \
-         read` and the reason: a person gets it. The last review waits for this. No other text \
+         read` and the reason. If you need a person to decide, begin with `needs a human decision`. \
+         The last review waits for this. No other text \
          or done counts.",
         c.pr,
         c.head,
@@ -726,7 +781,7 @@ mod tests {
             "\u{feff}\0could not read it",
         ] {
             assert!(UNREAD.is_match(unread), "{unread:?}");
-            assert!(old(unread).line_unread(), "{unread:?}");
+            assert!(UNREAD.is_match(&old(unread).decoded_line()), "{unread:?}");
         }
         for edits in [
             "",
@@ -744,7 +799,7 @@ mod tests {
             "could not\u{1b}read",
         ] {
             assert!(!UNREAD.is_match(edits), "{edits:?}");
-            assert!(!old(edits).line_unread(), "{edits:?}");
+            assert!(!UNREAD.is_match(&old(edits).decoded_line()), "{edits:?}");
         }
     }
 }
