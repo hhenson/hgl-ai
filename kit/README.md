@@ -501,9 +501,12 @@ and seat and control inboxes remain uncapped with their existing 300 s wait.
 `NatsHub::connect_waiting` lets a unit set its own timeout for reading or
 writing one document. It replaces the usual 5 s write and 10 s read timeouts.
 A longer wait can save work when the hub stalls, but delays detection of an
-outage. With this connection, the caller controls retries for
-single-document reads and writes. After `HubError::Unreachable` the write
-may have succeeded, so read the document before writing at its revision.
+outage. The caller controls retries for single-document reads and writes,
+including reads by revision. Each request for a document gets the configured
+wait even if it exceeds `hub_away`. Event publishes keep their usual
+acknowledgement timeout and retry with the same message ID.
+After `HubError::Unreachable` a write may have succeeded, so read the
+document before writing at its revision.
 
 ## Opening a reader
 

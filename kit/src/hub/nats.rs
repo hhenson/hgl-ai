@@ -390,7 +390,7 @@ impl std::fmt::Debug for NatsHub {
 /// identity, and its watch for permissions violations.
 struct Conn {
     recovery: Recovery,
-    single_doc_attempt: bool,
+    doc_wait: Option<Duration>,
     client: async_nats::Client,
     js: jetstream::Context,
     create_for: Mutex<Every>,
@@ -490,7 +490,19 @@ impl Conn {
         mut attempt: impl FnMut() -> F,
     ) -> Result<T> {
         self.recovery
-            .run(&self.url, subject, || self.guarded(subject, attempt()))
+            .run(&self.url, subject, || {
+                let call = Box::pin(attempt());
+                self.guarded(subject, async {
+                    // Client::request also carries the document wait. Keep other
+                    // requests within the usual client timeout on this connection.
+                    if self.doc_wait.is_some() {
+                        return tokio::time::timeout(Duration::from_secs(10), call)
+                            .await
+                            .map_err(|_| self.away(format!("{subject}: no answer")))?;
+                    }
+                    call.await
+                })
+            })
             .await
     }
 
@@ -500,8 +512,13 @@ impl Conn {
         subject: &str,
         mut call: impl FnMut() -> F,
     ) -> Result<T> {
-        if self.single_doc_attempt {
-            self.guarded(subject, call()).await
+        if let Some(wait) = self.doc_wait {
+            self.guarded(subject, async {
+                tokio::time::timeout(wait, Box::pin(call()))
+                    .await
+                    .map_err(|_| self.away(format!("{subject}: no answer in {wait:?}")))?
+            })
+            .await
         } else {
             self.retry(subject, call).await
         }
@@ -791,23 +808,7 @@ impl Conn {
     ) -> Result<PullConsumer> {
         let strict = config.durable_name.is_some()
             && (stream == EVENTS || (stream == NOTES && config.max_ack_pending == UNCAPPED));
-        let config = match config.durable_name {
-            Some(_) => config,
-            None => pull::Config {
-                name: Some(crate::hub::new_id()),
-                ack_policy: AckPolicy::None,
-                inactive_threshold: READER_IDLE,
-                memory_storage: true,
-                ..config
-            },
-        };
-        let name = config.durable_name.clone().or(config.name.clone());
-        let filter = match config.filter_subject.as_str() {
-            "" => String::new(),
-            f => format!(".{f}"),
-        };
-        let name = name.unwrap_or_default();
-        let subject = format!("{API_PREFIX}.CONSUMER.CREATE.{stream}.{name}{filter}");
+        let (config, name, subject) = named_consumer(stream, config);
         let mut backoff = self.recovery.begin();
         loop {
             let attempt = self.guarded(&subject, async {
@@ -959,8 +960,8 @@ impl NatsHub {
         }
         let conn = Conn {
             recovery,
-            single_doc_attempt: wait.is_some(),
-            js: context(&client, wait),
+            doc_wait: wait,
+            js: context(&client, None),
             create_for: Mutex::new(create_setting(settings::process_path().ok())),
             client,
             identity: known,
@@ -1387,7 +1388,10 @@ impl NatsHub {
         let subject = format!("{API_PREFIX}.STREAM.INFO.KV_{bucket}");
         let conn = &self.conn;
         let store = conn.document(&subject, || async {
-            let store = conn.js.get_key_value(bucket).await;
+            // Only the KV store inherits the custom publish acknowledgement wait.
+            let store = context(&conn.client, conn.doc_wait)
+                .get_key_value(bucket)
+                .await;
             store.map_err(|e| conn.failed(&format!("opening bucket {bucket}"), e))
         });
         let store = store.await?;
@@ -1406,6 +1410,53 @@ impl NatsHub {
             entry.map_err(|e| conn.failed(&format!("reading {name}"), e))
         });
         entry.await
+    }
+
+    // A restricted identity needs a filtered consumer even for one revision.
+    // With a caller-selected wait, issue one CREATE and at most one NEXT.
+    async fn filtered_once(
+        &self,
+        store: &kv::Store,
+        config: pull::Config,
+        what: &str,
+    ) -> Result<Option<jetstream::Message>> {
+        let conn = &self.conn;
+        let stream = &store.stream_name;
+        let (config, name, subject) = named_consumer(stream, config);
+        let reader = conn
+            .document(&subject, || async {
+                store
+                    .stream
+                    .create_consumer(config.clone())
+                    .await
+                    .map_err(|e| conn.failed(what, e))
+            })
+            .await?;
+        if reader.cached_info().num_pending == 0 {
+            return Ok(None);
+        }
+        let subject = format!("{API_PREFIX}.CONSUMER.MSG.NEXT.{stream}.{name}");
+        conn.document(&subject, || async {
+            let mut batch = reader
+                .fetch()
+                .max_messages(1)
+                .messages()
+                .await
+                .map_err(|e| conn.failed(what, e))?;
+            let message = batch
+                .next()
+                .await
+                .ok_or_else(|| conn.away(format!("{what}: missing revision reply")))?
+                .map_err(|e| conn.failed(what, e))?;
+            let info = message
+                .info()
+                .map_err(|e| HubError::Invalid(e.to_string()))?;
+            if info.consumer_sequence != 1 {
+                return Err(conn.away(format!("{what}: first delivery missing")));
+            }
+            Ok(Some(message))
+        })
+        .await
     }
 
     /// Read the reader `reader` of `stream` until the last message says that none is left,
@@ -1638,16 +1689,23 @@ impl NatsHub {
         let conn = &self.conn;
         let from = conn.stream(stream).await?;
         let subject = format!("{API_PREFIX}.STREAM.MSG.GET.{stream}");
-        let read = || async {
-            match from.get_raw_message(seq).await {
-                Ok(raw) => Ok(Some(raw)),
-                Err(e) if e.kind() == jetstream::stream::RawMessageErrorKind::NoMessageFound => {
-                    Ok(None)
-                }
-                Err(e) => Err(conn.failed(&format!("reading {stream}/{seq}"), e)),
+        conn.retry(&subject, || self.raw_once(&from, stream, seq))
+            .await
+    }
+
+    async fn raw_once<T: Sync>(
+        &self,
+        from: &jetstream::stream::Stream<T>,
+        stream: &str,
+        seq: u64,
+    ) -> Result<Option<StreamMessage>> {
+        match from.get_raw_message(seq).await {
+            Ok(raw) => Ok(Some(raw)),
+            Err(e) if e.kind() == jetstream::stream::RawMessageErrorKind::NoMessageFound => {
+                Ok(None)
             }
-        };
-        conn.retry(&subject, read).await
+            Err(e) => Err(self.conn.failed(&format!("reading {stream}/{seq}"), e)),
+        }
     }
 
     /// Read the headers of `stream` that came after those in `ids`, through its last one.
@@ -2758,6 +2816,27 @@ fn context(client: &async_nats::Client, wait: Option<Duration>) -> jetstream::Co
     js
 }
 
+fn named_consumer(stream: &str, config: pull::Config) -> (pull::Config, String, String) {
+    let config = match config.durable_name {
+        Some(_) => config,
+        None => pull::Config {
+            name: Some(crate::hub::new_id()),
+            ack_policy: AckPolicy::None,
+            inactive_threshold: READER_IDLE,
+            memory_storage: true,
+            ..config
+        },
+    };
+    let name = config.durable_name.clone().or(config.name.clone());
+    let filter = match config.filter_subject.as_str() {
+        "" => String::new(),
+        f => format!(".{f}"),
+    };
+    let name = name.unwrap_or_default();
+    let subject = format!("{API_PREFIX}.CONSUMER.CREATE.{stream}.{name}{filter}");
+    (config, name, subject)
+}
+
 fn create_setting(file: Option<PathBuf>) -> Every {
     Every::new(file, "create_for", 60, 600)
 }
@@ -3457,6 +3536,15 @@ impl Hub for NatsHub {
                 filter_subject: format!("$KV.{bucket}.{key}"),
                 ..Default::default()
             };
+            let at_revision = |m: &jetstream::Message| {
+                let i = m.info().ok().filter(|i| i.stream_sequence == revision.0)?;
+                is_put(m.headers.as_ref())
+                    .then(|| doc_of(name, &m.payload, revision.0, i.published))
+            };
+            if conn.doc_wait.is_some() {
+                let first = self.filtered_once(&store, config, &what).await?;
+                return first.as_ref().and_then(at_revision).transpose();
+            }
             let mut backoff = conn.recovery.begin();
             let mut incomplete = 0;
             while incomplete <= REOPENS {
@@ -3466,12 +3554,7 @@ impl Hub for NatsHub {
                 let mut found = None;
                 // The first that comes is the revision, or a later one where it is gone.
                 let whole = self.read_to_end(&reader, &stream, &what, &mut backoff, |m| {
-                    let at = m.info().ok().filter(|i| i.stream_sequence == revision.0);
-                    if let Some(i) = at
-                        && is_put(m.headers.as_ref())
-                    {
-                        found = Some(doc_of(name, &m.payload, revision.0, i.published));
-                    }
+                    found = at_revision(m);
                     true
                 });
                 match whole.await {
@@ -3484,7 +3567,7 @@ impl Hub for NatsHub {
         }
         // Not the store's own get by revision, which prints where the subject differs.
         let subject = format!("{API_PREFIX}.DIRECT.GET.{stream}");
-        let got = conn.retry(&subject, || async {
+        let got = conn.document(&subject, || async {
             match store.stream.direct_get(revision.0).await {
                 Ok(m) => Ok(Some(m)),
                 Err(e) if e.kind() == jetstream::stream::DirectGetErrorKind::NotFound => Ok(None),
@@ -3492,7 +3575,13 @@ impl Hub for NatsHub {
             }
         });
         let message = if canary {
-            self.raw(&stream, revision.0).await?
+            #[cfg(feature = "integration")]
+            self.body_reads.fetch_add(1, Ordering::Relaxed);
+            let subject = format!("{API_PREFIX}.STREAM.MSG.GET.{stream}");
+            conn.document(&subject, || {
+                self.raw_once(&store.stream, &stream, revision.0)
+            })
+            .await?
         } else {
             got.await?
         };
@@ -4012,8 +4101,8 @@ mod tests {
         let setting = Every::new(None, "create_for", 6, 600);
         Conn {
             recovery: Recovery::read(None),
-            single_doc_attempt: wait.is_some(),
-            js: context(&client, wait),
+            doc_wait: wait,
+            js: context(&client, None),
             client,
             create_for: Mutex::new(setting),
             identity: "reader".into(),
@@ -4043,6 +4132,18 @@ mod tests {
                 assert_eq!(calls, 2);
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_document_wait_can_exceed_the_outage_limit() {
+        let wait = Duration::from_secs(90);
+        let conn = silent_conn(Some(wait)).await;
+        let start = tokio::time::Instant::now();
+        let result = conn
+            .document("doc", std::future::pending::<Result<()>>)
+            .await;
+        assert!(matches!(result, Err(HubError::Unreachable { .. })));
+        assert_eq!(start.elapsed(), wait);
     }
 
     #[tokio::test(start_paused = true)]

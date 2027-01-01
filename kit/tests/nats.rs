@@ -1831,6 +1831,10 @@ impl Read {
             unit("keeper", ""),
             unit("whole", ""),
             unit("reader", ""),
+            unit(
+                "probe",
+                &row(r#"kind = "canary", bucket = "doc_keeper""#, "r"),
+            ),
             unit("noted", ""),
             unit("sender", &writes),
             unit("receiver", &events),
@@ -1848,12 +1852,13 @@ impl Read {
                     "doc.whole.v1",
                 ],
             ),
+            unit_toml("probe", &[]),
             unit_toml("noted", &["note.assign.v1"]),
             unit_toml("sender", &[]),
         ])
         .expect("the units' reads");
         let ids = [
-            "feed", "keeper", "whole", "reader", "noted", "sender", "receiver", "operator",
+            "feed", "keeper", "whole", "reader", "probe", "noted", "sender", "receiver", "operator",
         ];
         let hub = LaidOut::start(&layout, &ids).await;
         let clock = ScriptedClock::at_epoch();
@@ -1897,6 +1902,84 @@ fn refused<T>(r: Result<T, HubError>) {
         Err(e) => panic!("not a refusal: {e:?}"),
         Ok(_) => panic!("read"),
     }
+}
+
+async fn waiting_with_lost_reply(
+    hub: &LaidOut,
+    id: &str,
+    mark: &str,
+    seconds: u64,
+) -> (NatsHub, Arc<AtomicBool>) {
+    let dir = OwnedDir::new("kit-wait").unwrap();
+    let seed = dir.path().join("seed");
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.create_new(true).write(true).open(&seed).unwrap();
+    std::io::Write::write_all(&mut file, hub.credential(id).render().as_bytes()).unwrap();
+    let (url, lost) = line(hub.url(), mark, None, Fault::LoseReply(Arc::default())).await;
+    let client = NatsHub::connect_waiting(
+        &url,
+        &seed,
+        Arc::new(ScriptedClock::at_epoch()),
+        Duration::from_secs(seconds),
+    )
+    .await
+    .unwrap();
+    (client, lost)
+}
+
+#[tokio::test]
+async fn state_retries_a_lost_event_ack_with_the_same_id() {
+    let f = Nats::start().await;
+    let (state, lost) = waiting_with_lost_reply(&f.hub, "state", r#""stream":"EVT""#, 60).await;
+    let event = Draft::new("evt.state.up", json!({})).id("state-up");
+    let receipt = state.publish(event).await.unwrap();
+    assert!(lost.load(Ordering::SeqCst));
+    assert!(receipt.duplicate);
+    assert_eq!(receipt.id, "state-up");
+    assert_eq!(
+        f.hub
+            .admin()
+            .get_stream("EVT")
+            .await
+            .unwrap()
+            .cached_info()
+            .state
+            .messages,
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_custom_wait_returns_a_lost_revision_reply_to_the_caller() {
+    let f = Read::start().await;
+    let name = "doc.keeper.shelf.a";
+    let first = f
+        .connect("keeper")
+        .await
+        .doc_get(name)
+        .await
+        .unwrap()
+        .unwrap();
+    let check = async |id: &str, mark: &str| {
+        let (hub, lost) = waiting_with_lost_reply(&f.hub, id, mark, 6).await;
+        let got = hub.doc_get_at(name, first.revision).await;
+        assert!(lost.load(Ordering::SeqCst), "{id}: {got:?}");
+        assert!(
+            matches!(got, Err(HubError::Unreachable { .. })),
+            "{id}: {got:?}"
+        );
+        assert_eq!(
+            hub.doc_get_at(name, first.revision).await.unwrap().as_ref(),
+            Some(&first)
+        );
+    };
+    tokio::join!(
+        check("keeper", "Nats-Subject: $KV.doc_keeper.shelf.a"),
+        check("probe", r#""subject":"$KV.doc_keeper.shelf.a""#),
+        check("reader", r#""doc.keeper.shelf.a""#),
+    );
 }
 
 /// A read of a revision that was lost on its way does not say that it is gone, also where a
