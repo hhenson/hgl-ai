@@ -24,7 +24,7 @@ A package of its own: the root workspace does not see it, and it links no crate 
 | `settings` | `[<unit>]` of `hgl-ai/host.toml`, or `HGL_AI_HOST_FILE`; `[kit]`, the kit's own in every unit. |
 | `login_file` | `logins/<account>.toml`, for the bridge and install: `Entry::decode` reads and checks it, `Entry::text` is what install writes. An error names the key and no value. |
 | `tuning` | `[bridge.tuning]` of the host file, for the bridge and install: the defaults, the rules and their constants. `Tuning::from_table` reads and checks it; an error names the key and no value. |
-| `service` | `up`, `health` with the `id` of the process's `up`, `override` with `skip` and `unskip` at each version the unit provides (`override_versions`, v1 by default), the aside documents; an override's claim and record; `alive`, the sign that it runs; `READY=1` to systemd; an orderly stop at SIGTERM. |
+| `service` | `up`, `health` with the `id` of the process's `up`, `override` with `skip` and `unskip` at each version the unit provides (`override_versions`, v1 by default), the aside documents; an override's claim and record; `alive`, the sign that it runs; `READY=1` to systemd; an orderly stop at SIGTERM; the limit on open files. |
 | `command` | `--json`, `--request FILE`, `health`, exit codes 0, 1, 2, 3, 10; `command::hub`, the hub of a command. In a stamped build its JSON health states `running_commit`, as a service's does. |
 | `command_path` | Lexical slash paths for comparing command words with tracked or packed files. |
 | `contract_check` | Checks a value, or a part of one by its place, against the contracts that a program was built with. Yes or no: `testing::schema` gives the reasons. |
@@ -412,6 +412,18 @@ silent_after = 3      # the default; from 2 to 100 beats
   identity per host has one, and so no sign of the kit's.
 - A unit that consumes `alive.v1` reads `doc.*.alive.>`: these keys of each unit's bucket and
   no other. The harness gives it the examples under the names that their values have.
+
+## Open files
+
+`Service::start` first raises the process's soft limit on open files to 65,536 (`nofile::SERVICE`), since launchd gives a service 256 (hgl-ai#7997).
+Where the hard limit or, on macOS, `kern.maxfilesperproc` is lower, it takes that.
+A higher soft limit stays, and the hard limit is never changed.
+The check `open-files` of health has the limit in force, and warns where the raise or the read failed; the service goes on.
+
+A program that the service starts inherits the raised limit.
+A unit whose children must not have it reads `nofile::limits` before `start`, and sets that between fork and exec with `nofile::set`, as the bridge does for its turns.
+A command starts no `Service`, so it keeps the limit of its caller unless it calls `nofile::raise_to` itself; `tree` is to do so (hgl-ai#8044).
+Windows has no such limit, and no such check.
 
 ## How much a unit's bucket holds
 
