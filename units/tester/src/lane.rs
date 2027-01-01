@@ -90,6 +90,12 @@ impl Settings {
         }
     }
 }
+#[cfg(test)]
+pub(crate) type Play = Arc<
+    dyn Fn(Value) -> futures::future::BoxFuture<'static, Result<crate::build::Summary>>
+        + Send
+        + Sync,
+>;
 pub struct Lane {
     pub cfg: Settings,
     /// The root as set and as the system names it.
@@ -97,6 +103,9 @@ pub struct Lane {
     scratch: Option<scratch::Scratch>,
     #[cfg(all(test, feature = "integration"))]
     pub(crate) before_startup_clear: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Stands for the preparation and the steps of a run.
+    #[cfg(test)]
+    pub(crate) play: Mutex<Option<Play>>,
     pub launcher: Launcher,
     /// Held while a run's directory is made, and while a task's empty one is removed.
     task_dirs: Mutex<()>,
@@ -899,8 +908,16 @@ impl Lane {
             let figures = followed.clone();
             launcher.following_weight(move || figures.read().figures.cpu_weight)
         };
+        // Not its size in memory: that is a figure, and each tester takes its own off the pool.
+        let shared = (cfg.scratch.as_deref())
+            .map(|dir| format!("{:016x}", digest(dir.as_os_str().as_encoded_bytes())));
+        let beside = format!(
+            "1 pool={} scratch={}",
+            admission.is_some(),
+            shared.as_deref().unwrap_or("none")
+        );
         Ok(Self {
-            live: Live::new(&logs),
+            live: Live::stating(&logs, beside),
             here: Peer::here(),
             launcher,
             task_dirs: Mutex::default(),
@@ -913,12 +930,21 @@ impl Lane {
             scratch,
             #[cfg(all(test, feature = "integration"))]
             before_startup_clear: Mutex::default(),
+            #[cfg(test)]
+            play: Mutex::default(),
             cfg,
             admission,
             step_times: Arc::new(Mutex::new(driver::times::StepTimes::default())),
             contracts: Mutex::new(build_contracts()?),
             packs: Default::default(),
         })
+    }
+    /// What two testers must have in common to work side by side in a roll: how they mark
+    /// their runs, whether a pool counts the steps, and where the scratch is. A change of any of
+    /// them waits until the earlier tester has ended. Without a pool the number of places
+    /// does not matter: no run starts beside one that is held (`Line::held_back`).
+    pub(crate) fn beside(&self) -> &str {
+        self.live.stated()
     }
     /// Only after takeover. Even the write probe makes a temporary file.
     pub(crate) fn prepare_scratch(&self) {

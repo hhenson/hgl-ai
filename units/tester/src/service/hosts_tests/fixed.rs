@@ -330,7 +330,8 @@ async fn an_empty_plan_ends_as_skipped() {
     save(&two, &pair.0).await;
     take(&h, &t, &pair.1).await;
     let (cancel, begun) = (Cancel::default(), AtomicBool::new(false));
-    let job = t.jobs.run_job(h.clone(), RUN, &cancel, &begun);
+    let mut held = None;
+    let job = t.jobs.run_job(h.clone(), RUN, &cancel, &begun, &mut held);
     job.await.unwrap();
     let r = saved(&h).await;
     check_record(&mut two, &r);
@@ -358,7 +359,8 @@ async fn empty_plan_of(recipe: &str) -> Value {
     let builder = two.p.connect("builder");
     let mut requests = builder.requests("builder").await.unwrap();
     let (cancel, begun) = (Cancel::default(), AtomicBool::new(false));
-    let job = t.jobs.run_job(h.clone(), RUN, &cancel, &begun);
+    let mut held = None;
+    let job = t.jobs.run_job(h.clone(), RUN, &cancel, &begun, &mut held);
     let answer = async {
         let d = requests.next().await.unwrap().unwrap();
         let m = d.message.as_ref().unwrap();
@@ -440,7 +442,9 @@ async fn a_started_run_of_a_lost_tester_is_never_run_again() {
 
         let worker = second.jobs.for_run(&moved);
         let (cancel, begun) = (Cancel::default(), AtomicBool::new(false));
-        let done = worker.run_job(b.clone(), RUN, &cancel, &begun).await;
+        let done = worker
+            .run_job(b.clone(), RUN, &cancel, &begun, &mut None)
+            .await;
         assert_eq!(begun.load(Ordering::Relaxed), !running);
         if let Err(why) = done {
             worker.finish(b.as_ref(), RUN, &Err(why)).await.unwrap();
@@ -507,7 +511,8 @@ async fn a_platform_without_a_tester_gets_one_notice() {
     save(&two, &build).await;
     take(&h, &t, &event).await;
     let (cancel, begun) = (Cancel::default(), AtomicBool::new(false));
-    let job = t.jobs.run_job(h.clone(), RUN, &cancel, &begun);
+    let mut held = None;
+    let job = t.jobs.run_job(h.clone(), RUN, &cancel, &begun, &mut held);
     let why = job.await.unwrap_err();
     t.jobs.finish(h.as_ref(), RUN, &Err(why)).await.unwrap();
     let r = saved(&h).await;
