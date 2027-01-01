@@ -1,4 +1,4 @@
-//! The built front with an isolated install root. No hub or other unit is linked.
+//! The built front with an isolated install root and a live JetStream health case.
 
 mod closed_stdout;
 mod non_utf8_args;
@@ -244,5 +244,58 @@ fn unreachable_hub_is_status_10() {
         let err = String::from_utf8_lossy(&o.stderr);
         assert_eq!(o.status.code(), Some(10), "{err}");
         assert!(err.contains("hub unreachable"), "{err}");
+    }
+}
+
+#[tokio::test]
+async fn operator_health_counts_retained_jetstream_events() {
+    use std::sync::Arc;
+
+    use hgl_ai_kit::testing::layout::{LaidOut, Layout};
+    use hgl_ai_kit::{Draft, Hub, UtcClock};
+
+    let layout = Layout::built().unwrap();
+    let live = LaidOut::start(&layout, &["builder.test", "operator"]).await;
+    let writer = live
+        .connect("builder.test", Arc::new(UtcClock))
+        .await
+        .unwrap();
+    for kind in [
+        "evt.builder.progress",
+        "evt.builder.built",
+        "evt.builder.progress",
+    ] {
+        writer.publish(Draft::new(kind, json!({}))).await.unwrap();
+    }
+    let root = tempfile::tempdir().unwrap();
+    let credential = root.path().join("operator.cred");
+    fs::write(&credential, live.credential("operator").render()).unwrap();
+    let settings = root.path().join("operator.toml");
+    fs::write(
+        &settings,
+        toml::to_string(&json!({
+            "hub": {"url": live.url(), "credential": credential}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let output = cli(root.path())
+        .env("HGL_AI_HOST_FILE", settings)
+        .env_remove("HGL_AI_NOTE_ENDPOINT")
+        .args(["health", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["checks"][1]["level"], "ok", "{report}");
+    let minutes = report["events_per_minute"].as_array().unwrap();
+    assert_eq!(minutes.len(), 10);
+    for (kind, expected) in [("evt.builder.progress", 2), ("evt.builder.built", 1)] {
+        let count: u64 = minutes
+            .iter()
+            .filter_map(|minute| minute["counts"][kind].as_u64())
+            .sum();
+        assert_eq!(count, expected);
     }
 }
