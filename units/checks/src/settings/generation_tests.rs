@@ -225,3 +225,47 @@ fn reasons_keep_pipes_after_each_supported_prefix() {
         );
     }
 }
+
+#[test]
+fn qualified_default_is_not_a_reason_tag() {
+    let source = "struct Settings {\n/// setting: rules::DEFAULT_LIMIT | file | move: read | write quota\nlimit: u32 }";
+    assert_eq!(
+        generated(settings_tree(source)),
+        [
+            "demo\tlimit\trules::DEFAULT_LIMIT\tservice\tfile\tmove: read | write quota\tdemo/main:Settings"
+        ]
+    );
+    let head = settings_tree(&source.replace("read | write quota", ""));
+    let mut out = Report::new("units");
+    check(&head, &head.paths().unwrap(), &mut out).unwrap();
+    assert_eq!(out.findings().len(), 1);
+    assert!(
+        out.findings()[0]
+            .message
+            .contains("field limit needs a valid setting reason")
+    );
+    assert!(!out.findings()[0].advisory);
+}
+
+#[test]
+fn platform_comparison_ignores_legacy_padding_and_preserves_the_row() {
+    let source = "#[cfg(unix)] struct Settings { limit: u32 }
+        #[cfg(windows)] struct Settings {
+            /// setting: 4 | no | move: quota
+            limit: u32
+        }";
+    let legacy = "demo\tlimit\t4 \tservice\t no\tmove: quota \tdemo/main:Settings";
+    let tree = |row| {
+        Mem::new([
+            ("units/demo/service-readers.tsv", "demo/main:Settings\t-"),
+            ("units/demo/src/main.rs", source),
+            (LIST, row),
+        ])
+    };
+    assert_eq!(generated(tree(legacy)), [legacy]);
+    let different = legacy.replace("4 ", "9 ");
+    assert_eq!(
+        generated(tree(&different)),
+        ["demo\tlimit\tvaries\tservice\tno\tmove: quota\tdemo/main:Settings"]
+    );
+}

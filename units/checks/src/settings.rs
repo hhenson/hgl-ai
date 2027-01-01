@@ -202,8 +202,12 @@ fn valid_reason(reason: &str) -> bool {
     })
 }
 
+fn row_columns(line: &str) -> Vec<&str> {
+    line.split('\t').map(str::trim).collect()
+}
+
 fn parse_row(line: &str) -> Result<(Key, bool), &'static str> {
-    let columns: Vec<_> = line.split('\t').map(str::trim).collect();
+    let columns = row_columns(line);
     let [unit, name, _, source, live, reason, reader] = columns.as_slice() else {
         return Err("expected seven tab-separated columns");
     };
@@ -283,23 +287,29 @@ fn service_row(
         };
         lines.insert(line);
     }
-    let first = lines
-        .pop_first()
+    // Keep the original TSV spelling when a fallback and a note agree.
+    let first = legacy
+        .and_then(|line| lines.take(line))
+        .or_else(|| lines.pop_first())
         .expect("at least one declaration per path");
     if lines.is_empty() {
         return Ok(first);
     }
     // Only the default column admits "varies". Other differences need an
     // explicit path note so the inventory never picks one platform's policy.
-    let mut columns: Vec<_> = first.split('\t').collect();
-    columns[2] = "varies";
+    let mut columns = row_columns(&first);
+    let mut varies = false;
     for line in lines {
-        let mut other: Vec<_> = line.split('\t').collect();
-        other[2] = "varies";
-        if columns != other {
+        let other = row_columns(&line);
+        if columns[..2] != other[..2] || columns[3..] != other[3..] {
             return Err("has conflicting metadata, give a common module setting note");
         }
+        varies |= columns[2] != other[2];
     }
+    if !varies {
+        return Ok(first);
+    }
+    columns[2] = "varies";
     Ok(columns.join("\t"))
 }
 

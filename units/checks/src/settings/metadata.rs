@@ -96,7 +96,11 @@ impl Setting {
         let owner = reader.split_once('/').unwrap().0;
         // Only the optional prefix is delimited. The explanation is free text.
         let mut parts = note.splitn(3, '|').map(str::trim);
-        let (unit, default, live, reason) = if super::valid_reason(note) {
+        // A default such as rules::LIMIT starts with a path separator, not a tag.
+        let qualified = note
+            .split_once(':')
+            .is_some_and(|(_, tail)| tail.starts_with(':'));
+        let (unit, default, live, reason) = if !qualified && super::valid_reason(note) {
             (owner, "-", "-", note)
         } else if let (Some(first), Some(second), Some(rest)) =
             (parts.next(), parts.next(), parts.next())
