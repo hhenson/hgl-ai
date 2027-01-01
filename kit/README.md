@@ -81,8 +81,15 @@ test `MemoryHub::remake_stream` does that, and `cut("stream:<stream>", n)` fails
 
 Use `Hub::doc_list(prefix, reads)` for current documents with revisions and creation
 times, in the same name order as `Hub::doc_keys(prefix)`. Both omit deletions.
+On NATS, `doc_keys` uses a filtered, headers-only consumer for the last
+message of each subject. It pulls at most 256 headers at a time. If the
+server refuses the size, it halves the request on the same consumer.
+Each listing has a 256 MiB budget for retained names, counting each string's
+capacity and four string slots for the set and result. Set it in bytes with
+`NatsHub::with_key_listing_limit`. Exceeding it fails the listing.
+
 On NATS 2.11 and later (ADR-31, multi-subject requests)
-they ask once on `$JS.API.DIRECT.GET.KV_<bucket>` (imported as
+`doc_list` asks once on `$JS.API.DIRECT.GET.KV_<bucket>` (imported as
 `JS.HUB.API.DIRECT.GET.KV_<bucket>`). This needs a streaming reply and whole-bucket
 read rights. A narrower grant keeps its filtered reader.
 

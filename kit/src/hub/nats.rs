@@ -118,6 +118,8 @@ const MAX_PULL: Duration = Duration::from_secs(30);
 const PULL_FOR: u64 = 2;
 /// Largest batch one stream read asks for.
 const READ_BATCH: usize = 256;
+/// Budget for retained names in one document key listing.
+pub const DEFAULT_KEY_LISTING_BYTES: usize = 256 << 20;
 /// How long an ephemeral reader outlives its last use: no unit may delete a consumer.
 const READER_IDLE: Duration = Duration::from_secs(5);
 /// Pauses, in milliseconds, between attempts to open a reader at the consumer limit.
@@ -195,10 +197,13 @@ pub struct NatsHub {
     /// API subjects refused on this connection, each reported once.
     fallback: Mutex<BTreeSet<String>>,
     stores: tokio::sync::Mutex<HashMap<String, kv::Store>>,
+    key_listing_bytes: usize,
     #[cfg(feature = "integration")]
     subject_reads: AtomicU64,
     #[cfg(feature = "integration")]
     header_reads: [AtomicU64; 2],
+    #[cfg(feature = "integration")]
+    key_reads: [AtomicU64; 2],
     #[cfg(feature = "integration")]
     body_reads: AtomicU64,
     #[cfg(feature = "integration")]
@@ -793,16 +798,35 @@ impl NatsHub {
             clock,
             fallback: Mutex::default(),
             stores: tokio::sync::Mutex::default(),
+            key_listing_bytes: DEFAULT_KEY_LISTING_BYTES,
             #[cfg(feature = "integration")]
             subject_reads: Default::default(),
             #[cfg(feature = "integration")]
             header_reads: Default::default(),
+            #[cfg(feature = "integration")]
+            key_reads: Default::default(),
             #[cfg(feature = "integration")]
             body_reads: Default::default(),
             #[cfg(feature = "integration")]
             deletion_reads: Default::default(),
             ids: Default::default(),
         })
+    }
+
+    /// Limit the retained names of each key listing, including the listing on
+    /// a consumer fallback of `doc_list`. Exceeding the budget fails the read.
+    pub fn with_key_listing_limit(mut self, bytes: usize) -> Self {
+        self.key_listing_bytes = bytes;
+        self
+    }
+
+    /// Key listing deliveries and how many carried a body.
+    #[cfg(feature = "integration")]
+    pub fn key_reads(&self) -> (u64, u64) {
+        (
+            self.key_reads[0].load(Ordering::Relaxed),
+            self.key_reads[1].load(Ordering::Relaxed),
+        )
     }
 
     /// Raw subject requests, EVT headers and NOTE headers read on this connection.
@@ -1202,7 +1226,7 @@ impl NatsHub {
         reader: &PullConsumer,
         stream: &str,
         what: &str,
-        mut visit: impl FnMut(&jetstream::Message) -> bool,
+        mut visit: impl FnMut(&jetstream::Message) -> Result<bool>,
     ) -> Result<bool> {
         let info = reader.cached_info();
         let mut batches = Batches::new(info.num_pending);
@@ -1211,18 +1235,58 @@ impl NatsHub {
         let read = async {
             while let Some(count) = batches.next() {
                 let batch = async {
-                    let batch = reader.fetch().max_messages(count).messages();
-                    let mut batch = batch.await.map_err(|e| conn.failed(what, e))?;
-                    while let Some(m) = batch.next().await {
-                        let m = m.map_err(|e| conn.failed(what, e))?;
+                    // Keep the status and description of a rejected pull. The
+                    // fetch iterator turns them into a single error string.
+                    let inbox = async_nats::Subject::from(conn.client.new_inbox());
+                    let mut replies = conn
+                        .client
+                        .subscribe(inbox.clone())
+                        .await
+                        .map_err(|e| conn.failed(what, e))?;
+                    let request = pull::BatchConfig {
+                        batch: count,
+                        no_wait: true,
+                        ..Default::default()
+                    };
+                    reader
+                        .request_batch(request, inbox)
+                        .await
+                        .map_err(|e| conn.failed(what, e))?;
+                    for index in 0..count {
+                        let Some(message) = replies.next().await else {
+                            break;
+                        };
+                        match message.status.unwrap_or(StatusCode::OK) {
+                            StatusCode::OK => {}
+                            StatusCode::NOT_FOUND | StatusCode::TIMEOUT => break,
+                            status
+                                if index == 0
+                                    && count > 1
+                                    && batch_too_large(status, message.description.as_deref()) =>
+                            {
+                                batches.limit = count / 2;
+                                return Ok(false);
+                            }
+                            status => {
+                                return Err(HubError::Invalid(format!(
+                                    "{what}: {status} {:?}",
+                                    message.description
+                                )));
+                            }
+                        }
+                        let m = jetstream::Message {
+                            message,
+                            context: conn.js.clone(),
+                        };
                         let info = m.info().map_err(|e| HubError::Invalid(e.to_string()))?;
                         if !batches.given(info.consumer_sequence, info.pending) {
                             return Err(conn.away(format!("{what}: a message was lost")));
                         }
-                        if visit(&m) {
+                        if visit(&m)? {
                             return Ok(true);
                         }
                     }
+                    batches.pulled();
                     Ok(false)
                 };
                 let late = |_| conn.away(format!("{what}: no answer in {CONNECT_TIMEOUT:?}"));
@@ -1230,7 +1294,6 @@ impl NatsHub {
                 if batch.map_err(late)?? {
                     return Ok(true);
                 }
-                batches.pulled();
             }
             Ok(batches.whole())
         };
@@ -1463,16 +1526,16 @@ impl NatsHub {
                     read += 1;
                     #[cfg(feature = "integration")]
                     self.header_reads[usize::from(stream == NOTES)].fetch_add(1, Ordering::Relaxed);
-                    return ids.header(
+                    return Ok(ids.header(
                         last,
                         i.stream_sequence,
                         i.published.unix_timestamp_nanos(),
                         m.headers.as_ref().and_then(msg_id),
-                    );
+                    ));
                 }
                 _ => lost = true,
             }
-            lost
+            Ok(lost)
         })
         .await?;
         match lost {
@@ -2311,11 +2374,18 @@ fn msg_id(headers: &async_nats::HeaderMap) -> Option<&str> {
     Some(id.as_str())
 }
 
+fn batch_too_large(status: StatusCode, description: Option<&str>) -> bool {
+    status.as_u16() == 413
+        || (status.as_u16() == 409
+            && description.is_some_and(|s| s.starts_with("Exceeded MaxRequestBatch of ")))
+}
+
 /// How far a read of a reader is. The hub ends a pull before it is full where a message
 /// that it was to give is gone, as when a key is written again, or where the connection is
 /// made again. So neither a short pull nor the count is the end: only a message that says
 /// that none is left after it.
 struct Batches {
+    limit: usize,
     due: u64,
     seen: u64,
     /// How many the hub had left after the last message that came.
@@ -2329,6 +2399,7 @@ struct Batches {
 impl Batches {
     fn new(due: u64) -> Self {
         Self {
+            limit: READ_BATCH,
             due,
             seen: 0,
             left: due,
@@ -2340,7 +2411,7 @@ impl Batches {
     /// The size of the next pull, or none where the read is whole or given up.
     fn next(&self) -> Option<usize> {
         let goes_on = self.left > 0 && self.empty <= REOPENS && self.beyond <= REOPENS;
-        goes_on.then(|| self.left.min(READ_BATCH as u64) as usize)
+        goes_on.then(|| self.left.min(self.limit as u64) as usize)
     }
     /// The delivery numbered `sequence` came, with `left` after it. False where one before
     /// it did not come.
@@ -2905,7 +2976,7 @@ impl Hub for NatsHub {
                     {
                         found = Some(doc_of(name, &m.payload, revision.0, i.published));
                     }
-                    true
+                    Ok(true)
                 });
                 if whole.await? {
                     return found.transpose();
@@ -3034,10 +3105,7 @@ impl Hub for NatsHub {
 
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
         let query = direct::Prefix::new(prefix)?;
-        match self.direct(&query, |name, _| Ok(name)).await? {
-            Some(keys) => Ok(keys),
-            None => self.consumer_keys(prefix, &query).await,
-        }
+        self.consumer_keys(prefix, &query).await
     }
 
     async fn doc_list(&self, prefix: &str, reads: usize) -> Result<Vec<Doc>> {
@@ -3069,23 +3137,64 @@ impl NatsHub {
         for _ in 0..=REOPENS {
             let reader = self.conn.open(stream, config.clone()).await?;
             // A key can come again, as what was done to it since.
-            let mut out = BTreeSet::new();
+            let mut out = KeyListing::new(self.key_listing_bytes);
             let whole = self.read_to_end(&reader, stream, &what, |m| {
+                #[cfg(feature = "integration")]
+                self.key_reads[0].fetch_add(1, Ordering::Relaxed);
+                if !m.payload.is_empty() {
+                    #[cfg(feature = "integration")]
+                    self.key_reads[1].fetch_add(1, Ordering::Relaxed);
+                    return Err(HubError::Invalid(format!("{what}: expected headers only")));
+                }
                 let key = m.subject.as_str().strip_prefix(stem).unwrap_or_default();
                 if key.starts_with(keys) {
                     let name = format!("doc.{unit}.{key}");
-                    match is_put(m.headers.as_ref()) {
-                        true => out.insert(name),
-                        false => out.remove(&name),
-                    };
+                    out.update(name, is_put(m.headers.as_ref()))?;
                 }
-                false
+                Ok(false)
             });
             if whole.await? {
-                return Ok(out.into_iter().collect());
+                return Ok(out.names.into_iter().collect());
             }
         }
         Err(self.conn.away(format!("{what}: no read of it was whole")))
+    }
+}
+
+struct KeyListing {
+    names: BTreeSet<String>,
+    remaining: usize,
+}
+
+impl KeyListing {
+    fn new(bytes: usize) -> Self {
+        Self {
+            names: BTreeSet::new(),
+            remaining: bytes,
+        }
+    }
+
+    // Allow for the tree's nodes and spare slots as well as the output
+    // vector while moving the names out of the tree.
+    fn charge(capacity: usize) -> usize {
+        capacity + 4 * size_of::<String>()
+    }
+
+    fn update(&mut self, name: String, put: bool) -> Result<()> {
+        if !put {
+            if let Some(old) = self.names.take(&name) {
+                self.remaining += Self::charge(old.capacity());
+            }
+        } else if !self.names.contains(&name) {
+            self.remaining = self
+                .remaining
+                .checked_sub(Self::charge(name.capacity()))
+                .ok_or_else(|| {
+                    HubError::Invalid("document key listing exceeds memory limit".into())
+                })?;
+            self.names.insert(name);
+        }
+        Ok(())
     }
 }
 
@@ -3093,6 +3202,55 @@ impl NatsHub {
 mod tests {
     use super::*;
     use futures::FutureExt;
+
+    #[test]
+    fn key_budget_tracks_only_retained_names() {
+        let name = String::from("doc.state.event.1");
+        let mut keys = KeyListing::new(KeyListing::charge(name.capacity()));
+        keys.update(name.clone(), true).unwrap();
+        keys.update(name.clone(), true).unwrap();
+        assert!(keys.update("doc.state.event.2".into(), true).is_err());
+        keys.update(name.clone(), false).unwrap();
+        keys.update(name, true).unwrap();
+        assert_eq!(keys.remaining, 0);
+    }
+
+    #[cfg(feature = "integration")]
+    #[tokio::test]
+    async fn a_rejected_page_is_read_in_smaller_pulls_on_the_same_consumer() {
+        use crate::testing::layout::{LaidOut, Layout};
+        let layout = Layout::read(&crate::testing::data::contracts()).unwrap();
+        let server = LaidOut::start(&layout, &["state"]).await;
+        let hub = server
+            .connect("state", Arc::new(crate::ScriptedClock::at_epoch()))
+            .await
+            .unwrap();
+        let query = direct::Prefix::new("doc.state.rows.").unwrap();
+        for i in 0..7 {
+            hub.doc_create(&format!("doc.state.rows.{i}"), serde_json::json!(i))
+                .await
+                .unwrap();
+        }
+        let config = pull::Config {
+            deliver_policy: DeliverPolicy::LastPerSubject,
+            filter_subject: query.filter,
+            headers_only: true,
+            max_batch: 2,
+            ..Default::default()
+        };
+        let reader = hub.conn.open(&query.stream, config).await.unwrap();
+        let mut count = 0;
+        let whole = hub
+            .read_to_end(&reader, &query.stream, "listing rows", |m| {
+                assert!(m.payload.is_empty());
+                count += 1;
+                Ok(false)
+            })
+            .await
+            .unwrap();
+        assert!(whole);
+        assert_eq!(count, 7);
+    }
 
     /// Read `due` where the hub gives in turn `pulls`, each so many messages and how many
     /// are left then, and nothing after them: what came, whether it is whole, and in how
