@@ -31,13 +31,13 @@ fn output(tool: &str, args: &[&str]) -> Result<String> {
 }
 
 /// Refuse a `file_mib` that the store's disk cannot hold, by the bytes that the store uses
-/// and those that are free beside it. Nothing counts as used while the hub does not run.
+/// and those that are free beside it.
 pub(crate) fn store_fits(profile: &Profile, used: u64, free: u64) -> Result<()> {
     let most = used.saturating_add(free);
     ensure!(
         profile.file_bytes() <= most,
         "file_mib is {} and may be at most {} on the store's disk: the store uses {} MiB now \
-         (counted only while the hub runs) and {} MiB are free",
+         and {} MiB are free",
         profile.file_mib,
         most >> 20,
         used >> 20,
@@ -615,7 +615,7 @@ LISTEN 0 64 127.0.0.1:18003 *:* users:((\"nats-server\",pid=72,fd=5))";
         assert_eq!(
             why.to_string(),
             "file_mib is 4001 and may be at most 4000 on the store's disk: the store uses \
-             1000 MiB now (counted only while the hub runs) and 3000 MiB are free"
+             1000 MiB now and 3000 MiB are free"
         );
     }
 

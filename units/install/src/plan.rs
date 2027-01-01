@@ -1308,8 +1308,8 @@ async fn carry_out(
     }
     let pid = host.inspect(paths, false)?;
     let name = hub::checked_name(&plan.conf)?;
-    // Only authenticated JetStream usage counts toward the ceiling. When
-    // stopped, require space for the entire budget even on an existing store.
+    // What the store uses counts toward its ceiling: by the hub's own authenticated
+    // figure, or while it is stopped by the files of its streams.
     let (before, memory, storage) = if pid.is_some() {
         let (running, js) = plan.keys.admin(&host.url()).await?;
         plan.accepts(&running)?;
@@ -1336,7 +1336,7 @@ async fn carry_out(
             plan.retiring.is_empty() || !plan.config_changed,
             "start the existing hub to check deliveries before removing a host"
         );
-        (None, 0, 0)
+        (None, 0, paths.managed.check_store(&paths.root)?)
     };
     let reload = plan.reloads(before.as_deref(), &name);
     let current = before.as_ref() == Some(&name) && !reload;

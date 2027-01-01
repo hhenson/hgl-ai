@@ -410,6 +410,35 @@ async fn a_store_that_the_disk_cannot_hold_is_refused_before_anything_is_written
     live.untouched(1).await
 }
 
+/// hgl-ai#8401
+#[tokio::test]
+async fn the_store_of_a_stopped_hub_counts_toward_what_its_disk_can_hold() -> Result<()> {
+    let layout = hub::contracts()?;
+    let mut live = Live::start(layout.clone()).await?;
+    let state = live.connect("state").await?;
+    let text = "x".repeat(32 << 10);
+    let body = serde_json::json!({ "text": text });
+    state.doc_create("doc.state.kept", body).await?;
+    live.manager.busy.replace(vec![]);
+    live.manager.hub.take().unwrap().stop_graceful();
+    let used = live.paths.managed.check_store(&live.paths.root)?;
+    assert!(used >= 32 << 10 && used < 1 << 20, "{used}");
+    for p in [&mut live.p, &mut live.manager.profile] {
+        p.file_mib = 131_072;
+    }
+    let files = live.files()?;
+    let free = live.p.file_bytes() - used;
+    for mode in [Mode::Prepare, Mode::Apply] {
+        live.manager.free.set(Some(free - 1));
+        let why = live.run(mode, &layout).await.unwrap_err().to_string();
+        assert!(why.contains("may be at most 131071"), "{why}");
+        assert!(live.files()? == files);
+        live.manager.free.set(Some(free));
+        live.run(mode, &layout).await?;
+    }
+    live.run(Mode::Verify, &layout).await
+}
+
 /// The hub keeps its name when it takes more. So the way back must not have the name that
 /// the hub still runs under, or nothing would tell it to give the right up.
 #[tokio::test]

@@ -255,11 +255,12 @@ impl Managed {
         Ok(())
     }
 
-    pub fn check_store(&self, root: &Path) -> Result<()> {
+    /// Returns the bytes in the files of the hub's streams. No other file counts.
+    pub fn check_store(&self, root: &Path) -> Result<u64> {
         let parent = self.dir(root)?;
         let dir = match openat(&parent, "store", DIRECTORY, Mode::empty()) {
             Ok(fd) => File::from(fd),
-            Err(Errno::NOENT) => return Ok(()),
+            Err(Errno::NOENT) => return Ok(0),
             Err(e) => return Err(e.into()),
         };
         self.check(&root.join("store"), &dir)?;
@@ -273,15 +274,17 @@ impl Managed {
     }
 }
 
+const STREAMS: &str = "jetstream/HUB/streams";
+
 // JetStream creates missing directories. A regular file in their place
 // passes nats-server -t but prevents startup or stream recovery.
 fn requires_directory(path: &Path) -> bool {
-    for dir in ["jetstream", "jetstream/HUB", "jetstream/HUB/streams"] {
+    for dir in ["jetstream", "jetstream/HUB", STREAMS] {
         if path == Path::new(dir) {
             return true;
         }
     }
-    let Ok(stream) = path.strip_prefix("jetstream/HUB/streams") else {
+    let Ok(stream) = path.strip_prefix(STREAMS) else {
         return false;
     };
     let mut parts = stream.iter().skip(1);
@@ -302,10 +305,13 @@ pub(crate) fn check_snapshot(dir: &File) -> Result<()> {
         dir.metadata()?.dev(),
         Path::new(""),
         Access::READ_OK,
-    )
+    )?;
+    Ok(())
 }
 
-fn check_tree(dir: &File, uid: u32, device: u64, relative: &Path, access: Access) -> Result<()> {
+/// Returns the bytes in the files below [`STREAMS`].
+fn check_tree(dir: &File, uid: u32, device: u64, relative: &Path, access: Access) -> Result<u64> {
+    let mut used = 0;
     let m = dir.metadata()?;
     ensure!(
         relative.components().count() < 64
@@ -331,16 +337,60 @@ fn check_tree(dir: &File, uid: u32, device: u64, relative: &Path, access: Access
         match FileType::from_raw_mode(stat.st_mode) {
             FileType::Directory => {
                 let child = File::from(openat(dir, name, DIRECTORY, Mode::empty())?);
-                check_tree(&child, uid, device, &path, access)?;
+                used += check_tree(&child, uid, device, &path, access)?;
             }
             FileType::RegularFile if stat.st_nlink == 1 => {
                 ensure!(
                     !requires_directory(&path),
                     "file in place of JetStream directory"
                 );
+                if path.starts_with(STREAMS) {
+                    // By length, as the hub counts. Some filesystems state the blocks of a
+                    // file only a while after it was written.
+                    used += stat.st_size as u64;
+                }
             }
             _ => anyhow::bail!("redirected or special store entry"),
         }
     }
-    Ok(())
+    Ok(used)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_dirs::private_dir;
+    use hgl_ai_kit::testing::hub_process::OwnedDir;
+
+    /// hgl-ai#8401
+    #[test]
+    fn the_store_uses_what_its_streams_hold_and_nothing_beside_them() -> Result<()> {
+        let dir = OwnedDir::new("store-use")?;
+        let home = dir.path().join("service");
+        let root = home.join("nats");
+        for path in [&home, &root] {
+            private_dir(path)?;
+        }
+        let managed = Managed::new(&home, home.metadata()?.uid());
+        assert_eq!(managed.check_store(&root)?, 0);
+        let mut at = root.join("store");
+        private_dir(&at)?;
+        for part in ["jetstream", "HUB", "streams", "EVT", "msgs"] {
+            at.push(part);
+            private_dir(&at)?;
+        }
+        let put = |path: PathBuf, bytes: usize| -> Result<()> {
+            let mut file = File::create(&path)?;
+            file.write_all(&vec![7; bytes])?;
+            file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+            Ok(())
+        };
+        put(root.join("store/copy.bak"), 100)?;
+        put(root.join("store/jetstream/copy.bak"), 100)?;
+        assert_eq!(managed.check_store(&root)?, 0);
+        put(at.join("1.blk"), 3000)?;
+        put(at.join("2.blk"), 500)?;
+        assert_eq!(managed.check_store(&root)?, 3500);
+        Ok(())
+    }
 }

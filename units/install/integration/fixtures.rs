@@ -762,7 +762,9 @@ async fn only_authenticated_jetstream_storage_reduces_required_space() -> Result
     assert_eq!(manager.credit.get(), expected);
     manager.hub.take().unwrap().stop_graceful();
     run(&p, &manager, Mode::Prepare).await?;
-    assert_eq!(manager.credit.get(), 0);
+    // A stopped hub states no figure, so the files of its streams count.
+    let held = manager.credit.get();
+    assert!(held >= expected && held < 2 << 20, "{held}");
     assert_eq!(other.metadata()?.len(), 2 << 20);
     Ok(())
 }
