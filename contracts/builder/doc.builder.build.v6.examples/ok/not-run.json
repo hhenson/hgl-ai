@@ -1,0 +1,33 @@
+{
+  "purpose": "main",
+  "batch": "merged-4f1d2c3b4a5968778695a4b3",
+  "repo": "demo",
+  "head": "4444444444444444444444444444444444444444",
+  "unit": "cli",
+  "platform": "linux",
+  "arch": "aarch64",
+  "id": "20261231-210000-cc0003",
+  "host": "build-a",
+  "ask": "merged-4f1d2c3b4a5968778695a4b3",
+  "main_head": "4444444444444444444444444444444444444444",
+  "steps": [],
+  "status": "not-run",
+  "reason": "no builder for the platform",
+  "not_run_cause": "no-builder",
+  "asked": {
+    "event": {
+      "kind": "evt.lander.landed",
+      "id": "merged-4f1d2c3b4a5968778695a4b3",
+      "body": {
+        "purpose": "main",
+        "batch": "merged-4f1d2c3b4a5968778695a4b3",
+        "repo": "demo",
+        "head": "4444444444444444444444444444444444444444",
+        "unit": "cli",
+        "platform": "linux",
+        "arch": "aarch64",
+        "id": "20261231-210000-cc0003"
+      }
+    }
+  }
+}

@@ -923,6 +923,20 @@ async fn the_command_asks_once_for_one_id_and_says_what_came_of_it() {
         "{said}"
     );
 
+    let read = format!("override step hgl-ai#999 read --pr 3 --head {head} --reason now");
+    let (code, said) = ask(&format!("{read} --id ov-read")).await;
+    assert_eq!(code, 1);
+    assert!(
+        said.contains("refused ov-read: state has no such task"),
+        "{said}"
+    );
+    let sent = sent(&p, "req.coordinator.override");
+    let read = sent.iter().find(|m| m.env.id == "ov-read").unwrap();
+    assert_eq!(read.env.v, 4);
+    assert_eq!(read.body["value"]["step"], "read");
+    assert_eq!(read.body["item"]["pr"], 3);
+    assert_eq!(read.body["item"]["head"], head);
+
     let (code, said) = ask("override step hgl-ai#77 closed --reason now --id ov-4").await;
     assert_eq!(code, 1);
     assert!(said.contains("close it first"), "{said}");
@@ -935,10 +949,25 @@ async fn the_command_asks_once_for_one_id_and_says_what_came_of_it() {
     }
 
     let before = p.hub.stored().len();
+    for (option, limit) in [("reason", 4096), ("thread", 128)] {
+        let text = "é".repeat(limit + 1);
+        let args = format!("override step hgl-ai#66 read --pr 3 --head {head} --{option} {text}");
+        let args = if option == "thread" {
+            format!("{args} --reason now")
+        } else {
+            args
+        };
+        let (code, said) = ask(&args).await;
+        assert_eq!(code, 2, "{said}");
+        assert!(said.contains(&format!("read --{option}")), "{said}");
+        assert!(said.contains(&limit.to_string()), "{said}");
+    }
     let on_an_account = format!("{review} --account codex-b");
     for args in [
         on_an_account.as_str(),
         "override step hgl-ai#66 review --reason r",
+        "override step hgl-ai#66 read --reason r",
+        "override step hgl-ai#66 read --pr 3 --head abc --reason r",
         "override step hgl-ai#66 review --pr 3 --head abc --reason r",
         "override step hgl-ai#66 assign --pr 3 --reason r",
         "override",
