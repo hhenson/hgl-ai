@@ -125,6 +125,12 @@ The two services have the same account, settings and root of the worker (#6347).
 
 A service with another program, an account that differs or a shared process is refused.
 
+The pair command uses local waits. Each invocation opens the hub for its own
+work and has no saved effective rules values to reuse after a refusal.
+`healthy_seconds` bounds ordinary service stop and the wait for a healthy
+start. The command polls once per second and uses 60 seconds for the wait
+after a kill, file replacement retries, and the diagnostic hub tail probe.
+
 ## Build and test on Windows
 
 Windows is no platform of this unit, so its gate does not build the program there.
@@ -138,16 +144,6 @@ cargo build --release --locked --bin hgl-ai-deploy-windows
 ```
 
 The library of deploy is of Unix. The program takes `image.rs`, `pair.rs`, `slots.rs` and `windows.rs` by their paths, with their tests.
-Each command reads `deploy.windows.HOST` in `doc.rules.rules` when its
-credential already has read access. Use `healthy_seconds` and `ask_seconds`
-to override the local waits. Use `look_seconds` (default 1) for service polling,
-`soon_seconds` (60) for stop, file and hub waits, `asks` (10) for health
-attempts, and `grace_seconds` (2) for a late answer. Removing a field restores
-the local setting or default on the next command. A refused row is reported on
-standard error and the command uses its local waits. The JSON result includes
-the effective `limits`. The rules leave credentials, service names, program
-paths and installation authority under local control.
-
 The tests play the service manager and the hub. Only `src/windows/native.rs` calls Windows. Its test reads its own process, and none asks the service manager.
 
 ## The trial

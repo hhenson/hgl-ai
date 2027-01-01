@@ -34,11 +34,4 @@ deploy	deploy.limits.retire	local value or 0.375	rules	yes	rules: doc.rules.v2	d
 deploy	deploy.limits.rights_seconds	local value or 120	rules	yes	rules: doc.rules.v2	doc.rules.v2#deploy.limits.rights_seconds
 deploy	deploy.limits.signed	local value or 1024	rules	yes	rules: doc.rules.v2	doc.rules.v2#deploy.limits.signed
 deploy	deploy.limits.warn	local value or 0.5	rules	yes	rules: doc.rules.v2	doc.rules.v2#deploy.limits.warn
-deploy	deploy.windows	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#deploy.windows
-deploy	deploy.windows.*	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#deploy.windows.*
-deploy	deploy.windows.*.ask_seconds	local value or 10	rules	yes	rules: doc.rules.v2	doc.rules.v2#deploy.windows.*.ask_seconds
-deploy	deploy.windows.*.asks	10	rules	yes	rules: doc.rules.v2	doc.rules.v2#deploy.windows.*.asks
-deploy	deploy.windows.*.grace_seconds	Duration::from_secs(2)	rules	yes	rules: doc.rules.v2	doc.rules.v2#deploy.windows.*.grace_seconds
-deploy	deploy.windows.*.healthy_seconds	local value or 300	rules	yes	rules: doc.rules.v2	doc.rules.v2#deploy.windows.*.healthy_seconds
-deploy	deploy.windows.*.look_seconds	Duration::from_secs(1)	rules	yes	rules: doc.rules.v2	doc.rules.v2#deploy.windows.*.look_seconds
-deploy	deploy.windows.*.soon_seconds	Duration::from_secs(60)	rules	yes	rules: doc.rules.v2	doc.rules.v2#deploy.windows.*.soon_seconds
+# Windows pair waits remain local. See docs/windows.md.
