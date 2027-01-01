@@ -3,6 +3,7 @@
 //! proven cut are in `prove.rs`.
 
 use chrono::Duration;
+use futures::FutureExt as _;
 use hgl_ai_kit::service::Status;
 use hgl_ai_kit::{
     Answer, Draft, Hub, Reply,
@@ -26,6 +27,7 @@ mod world;
 use world::{Bench, step};
 
 const RUN: &str = "doc.release.run.hgraph";
+const HEARD: &str = "doc.release.heard.hgraph";
 const ACTED: &str = "doc.release.acted.act-1";
 
 /// hgraph with 0.9.41 out and a landing since.
@@ -1335,6 +1337,106 @@ async fn the_commands_take_a_run_past_its_stop() {
     assert!(refused.contains("the last one is abandoned"), "{refused}");
 }
 
+/// The forge says something of an issue of hgraph.
+async fn forge_says(bench: &Bench, id: &str, body: Value) {
+    let mut draft = Draft::new("evt.forge.issue", body).id(id);
+    draft.about = serde_json::from_value(json!({ "repo": "hgraph" })).unwrap();
+    bench.bus.connect("forge").publish(draft).await.unwrap();
+}
+
+/// Until so many events of issues are kept and not taken yet, after the first `past` writes.
+async fn heard(bench: &Bench, past: usize, count: usize) {
+    let is_it = |value: &Value| value["said"].as_array().is_some_and(|s| s.len() == count);
+    let until = bench.bus.until(|hub| {
+        let writes = hub.writes();
+        let mut heard = writes.iter().filter(|w| w.name == HEARD).skip(past);
+        heard.any(|w| is_it(&w.value))
+    });
+    until.await;
+}
+
+/// A look that is held at a fetch: an event of an issue is kept, what the operator asks for after
+/// it is done, and so is what comes after that.
+#[tokio::test]
+async fn a_withdrawal_and_health_do_not_wait_for_a_long_look() {
+    let bench = hgraph();
+    let unit = bench.preparer();
+    unit.start("hgraph", "ask-1", None).await.unwrap();
+    let fetches = bench.world.hold_fetches("hgraph");
+    let _running = bench.start().await;
+    fetches.came().await;
+    let body = json!({
+        "kind": "issue-labelled", "number": 700, "created_at": "2026-12-24T05:00:00Z",
+        "updated_at": "2026-12-24T06:00:00Z", "labels": [1], "names": ["release-blocker"],
+    });
+    forge_says(&bench, "issue-1", body).await;
+    heard(&bench, 0, 1).await;
+    // It gave up no look.
+    assert!(fetches.came().now_or_never().is_none());
+    let operator = bench.bus.connect("operator");
+    let wait = Duration::minutes(5);
+    let ends = command::Act {
+        action: "withdraw",
+        repo: "hgraph".into(),
+        version: None,
+        reason: None,
+        wait,
+    };
+    command::act(&operator, &ends).await.unwrap();
+    assert_eq!(bench.run("hgraph").await["state"], "withdrawn");
+    let health = Draft::new("req.release.health", json!({}));
+    let health = operator.request(health, bench.now() + wait).await.unwrap();
+    assert!(matches!(health, Answer::Reply(_)));
+}
+
+/// What the forge said is taken between two looks too. That holds up no command either, and is
+/// done after it.
+#[tokio::test]
+async fn a_withdrawal_does_not_wait_for_what_the_forge_said_to_be_taken() {
+    let bench = stopped().await;
+    let _running = bench.start().await;
+    let closed = |n: u64| json!({ "kind": "issue-closed", "number": n, "closed_at": "2026-12-24T06:00:00Z" });
+    forge_says(&bench, "issue-1", closed(700)).await;
+    heard(&bench, 0, 1).await;
+    heard(&bench, 1, 0).await;
+    // The look at the start is over, and a run that has stopped gets no other.
+    let gate = bench.bus.gate("get:doc.release.issues.hgraph");
+    forge_says(&bench, "issue-2", closed(701)).await;
+    gate.reached().await;
+    let operator = bench.bus.connect("operator");
+    let ends = command::Act {
+        action: "withdraw",
+        repo: "hgraph".into(),
+        version: None,
+        reason: None,
+        wait: Duration::minutes(5),
+    };
+    command::act(&operator, &ends).await.unwrap();
+    assert_eq!(bench.run("hgraph").await["state"], "withdrawn");
+    heard(&bench, 3, 0).await;
+}
+
+#[tokio::test]
+async fn a_look_at_one_repository_goes_on_while_another_is_started() {
+    let bench = hgraph();
+    bench.world.land("hgl_std", "First", &[]);
+    let unit = bench.preparer();
+    unit.start("hgraph", "ask-1", None).await.unwrap();
+    let fetches = bench.world.hold_fetches("hgraph");
+    let mut look = Box::pin(unit.advance(bench.list.release("hgraph").unwrap()));
+    assert!(look.as_mut().now_or_never().is_none());
+    fetches.came().await;
+    let started = unit.start("hgl_std", "ask-2", None).now_or_never();
+    let started = started.expect("it waits for the look");
+    assert_eq!(started.unwrap(), Started::Yes);
+    // One that began anew would fetch again.
+    assert!(look.as_mut().now_or_never().is_none());
+    assert!(fetches.came().now_or_never().is_none());
+    fetches.stay_open();
+    look.await;
+    assert_eq!(bench.run("hgl_std").await["id"], "ask-2");
+}
+
 /// A message that holds the others is set aside by the command, at the version that the
 /// contract has, and given again once it can be acted on. An id can be a word that the kit
 /// takes for its own option.
@@ -1581,8 +1683,17 @@ fn the_words_of_the_ways() {
             .to_string();
         assert!(refused.contains(why), "{refused}");
     }
-    let later = parse("override publish hgraph 0123 --reason late");
-    assert!(later.unwrap_err().to_string().contains("hgl-ai#4357"));
+    assert!(parse("override publish hgraph 0123 --reason late").is_err());
+    for step in [
+        "tag",
+        "question",
+        "recheck",
+        "workflow",
+        "forge-tag",
+        "check-",
+    ] {
+        assert!(parse(&format!("override settle hgraph {step} --reason late")).is_err());
+    }
     for bad in [
         "again",
         "again a b",
@@ -1602,4 +1713,25 @@ fn the_words_of_the_ways() {
     ] {
         assert!(parse(bad).is_err(), "{bad}");
     }
+}
+
+#[tokio::test]
+async fn a_reader_refusal_can_still_be_ended_with_its_history() {
+    let bench = stopped().await;
+    let mut bad = bench.run("hgraph").await;
+    bad["missing"] = json!(["a proof"]);
+    bad["override"] = json!("publish-1");
+    bad["proofs"] = json!([{"platform":"linux-x86_64","state":"passed"}]);
+    spoil(&bench, RUN, bad).await;
+    assert!(
+        refuses(&bench, &asked("retry", Act::Again))
+            .await
+            .contains("cannot be read")
+    );
+    does(&bench, "end", Act::Withdraw).await;
+    let ended = bench.run("hgraph").await;
+    assert_eq!(ended["state"], "withdrawn");
+    assert_eq!(ended["override"], "publish-1");
+    assert_eq!(ended["missing"], json!(["a proof"]));
+    assert!(ended.get("proofs").is_none());
 }

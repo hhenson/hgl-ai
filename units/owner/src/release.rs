@@ -10,6 +10,10 @@ use crate::event::{Ask, Refused, refuse};
 pub const RELEASE: &str = "release";
 /// The option that lets a release out.
 pub const YES: &str = "yes";
+/// How the line of `missing` begins that says so where `known_bugs` is absent, as the contract's
+/// example `bugs-not-read` and unit release have it. A looser match would take the title of an
+/// issue, which other lines quote.
+const UNREAD_BUGS: &str = "The known open P1 bugs could not be read";
 
 /// The version and the commit that a question is about: an answer counts for no other.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,7 +99,8 @@ impl Release {
         let release: Self = serde_json::from_value(body["release"].clone())
             .map_err(|e| refuse(format!("its release cannot be read: {e}")))?;
         let missing = !release.missing.is_empty();
-        if release.known_bugs.is_none() && !missing {
+        let unread = |line: &String| line.trim_start().starts_with(UNREAD_BUGS);
+        if release.known_bugs.is_none() && !release.missing.iter().any(unread) {
             return Err(refuse(
                 "its release has no known_bugs, and missing does not say so",
             ));

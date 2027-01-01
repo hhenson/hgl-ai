@@ -63,6 +63,7 @@ mod seats;
 mod status;
 mod step;
 mod triage;
+mod waiting;
 use closing::Lands;
 pub(crate) use held::Questions;
 pub use reading::Kept;
@@ -372,6 +373,9 @@ struct Row {
     // Once they serve it, the next route takes it up (#3110).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     followed: bool,
+    // What the implementor waits for, and what was told of its blocks (#7240).
+    #[serde(default, skip_serializing_if = "crate::waits_for::Waits::is_empty")]
+    waits: Box<crate::waits_for::Waits>,
     // The open questions to the owner that the last decision on them names.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     questions: Vec<crate::question::Question>,
@@ -866,8 +870,8 @@ impl Dispatch {
             )
             .ways(&[&step::WAYS[..], &crate::place::WAYS].concat())
             // The kit's own ways come at v1 too, as they did before the step. Those of a
-            // standing role are of v3.
-            .override_versions(&[1, 2, 3])
+            // standing role are of v3. The designer's read is a v4 step.
+            .override_versions(&[1, 2, 3, 4])
             .start(self)
             .await
     }
@@ -1153,10 +1157,12 @@ impl Unit for Dispatch {
     async fn handle(&self, ctx: &Ctx, m: &Message) -> Handled {
         let hub = ctx.hub.as_ref();
         let seat = m.env.kind == "evt.bridge.seat";
+        let mut seconds = 0;
         if seat {
             // Use the overlay from rules changes for the repeat filter. A
-            // duplicate or irrelevant statement needs no extra document read.
-            self.tuning.refresh();
+            // duplicate or irrelevant statement needs no extra document read,
+            // but for the first one after a start.
+            seconds = self.tuning.seat_repeat(hub).await;
         } else if m.env.kind == "evt.rules.changed" {
             self.tuning.rules_changed(hub).await;
         } else {
@@ -1171,7 +1177,6 @@ impl Unit for Dispatch {
         } else {
             None
         };
-        let seconds = self.tuning.get().seat_repeat_s;
         let now = match seats::says_now(hub, m, seconds, evt).await {
             Ok(now) => now,
             Err(e) => return Handled::Stuck(e.to_string()),

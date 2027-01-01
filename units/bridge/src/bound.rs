@@ -589,7 +589,7 @@ impl Admission {
         if let Some(data) = &self.data
             && let Some(key) = seat::task_tree(&self.task, &self.host)
         {
-            match bus.bound.locks.share(data, &key) {
+            match bus.bound.locks.tree(data, &key) {
                 Ok(Some(lock)) => tree = Some(lock),
                 Ok(None) => return None,
                 Err(error) => {
@@ -835,7 +835,7 @@ async fn sweep_reader(
 ) -> Result<()> {
     let host = bus.host()?;
     let name = seat::key(parts)?;
-    let Some(_lock) = lock::alone(data, &seat::lock(parts)?)? else {
+    let Some(_lock) = bus.bound.locks.sole(data, &seat::lock(parts)?)? else {
         return Ok(());
     };
     let key = seat::document(&name);
@@ -4009,6 +4009,43 @@ mod tests {
         release.send(()).unwrap();
         bridge.beat_bound(beat + tuning::beat()).await;
         assert!(bridge.bound[name].serves(&bridge.opts.host));
+        Ok(())
+    }
+
+    /// A reader that was open before the live limit came keeps the one that it has.
+    #[tokio::test(start_paused = true)]
+    async fn a_reader_has_the_live_limit_of_when_it_was_opened() -> Result<()> {
+        let (mut bridge, p) = service::tests::maintenance().await;
+        let dir = tempfile::tempdir()?;
+        bridge.opts.data_dir = dir.path().into();
+        let host = bridge.opts.host.clone();
+        let hub = bridge.bus.hub.clone();
+        let (old, new) = ("worker.pin.demo.12", "worker.pin.demo.13");
+        for (name, issue) in [(old, 12), (new, 13)] {
+            let doc = json!({"seat":seat::parts(name)?,"repo":"demo","issue":issue,
+                "bindings":[{"number":1,"host":host,"proven":true,"step":"dec-pin"}]});
+            hub.doc_create(&seat::document(name), doc).await?;
+            bridge.beat_bound(hub.clock().now() + tuning::beat()).await;
+            assert!(bridge.bound[name].inbox.is_some(), "{name}");
+            let value = json!({"bridge":{"note_reader_idle_s":{&host:28 * 86_400}}});
+            let (name, revision, created) = (RULES.into(), Revision(issue), hub.clock().now());
+            let rules = Doc {
+                name,
+                value,
+                revision,
+                created,
+            };
+            bridge.reload(rules).await?;
+        }
+        // Nothing pulls from either any more.
+        bridge.bound.clear();
+        for (days, left) in [(13, vec![old, new]), (2, vec![new]), (14, vec![])] {
+            p.clock.advance(chrono::Duration::days(days));
+            let readers = hub.note_readers().await?;
+            let readers: std::collections::BTreeSet<_> =
+                readers.into_iter().map(|(name, _)| name).collect();
+            assert_eq!(readers, left.into_iter().map(durable).collect());
+        }
         Ok(())
     }
 

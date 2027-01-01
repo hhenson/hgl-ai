@@ -217,6 +217,7 @@ fn cleanup_session(
             }
             let mut delivered = Vec::new();
             let result = census(
+                PASSES,
                 sid,
                 &mut known,
                 imp::lists(),
@@ -256,6 +257,28 @@ struct Entry {
     zombie: bool,
     #[cfg(any(target_os = "macos", test))]
     before: Option<u128>,
+}
+
+impl Entry {
+    fn unidentified(pid: u32) -> Self {
+        Self {
+            pid,
+            identity: None,
+            zombie: false,
+            #[cfg(any(target_os = "macos", test))]
+            before: None,
+        }
+    }
+}
+
+/// The entries of one pass. Each is produced after the one before it was
+/// inspected, so that few exit in between.
+struct Listing<'a>(Box<dyn Iterator<Item = io::Result<Entry>> + 'a>);
+
+impl From<Vec<Entry>> for Listing<'_> {
+    fn from(entries: Vec<Entry>) -> Self {
+        Self(Box::new(entries.into_iter().map(Ok)))
+    }
 }
 
 enum Seen<P> {
@@ -343,10 +366,19 @@ fn member(
     )
 }
 
-fn census<P>(
+// On a busy host an unrelated process can exit between its listing and its
+// inspection. Nothing then tells it from a member that forked and exited, so
+// list again. On Linux at 8,000 forks a second about every other list needed
+// that. An exit in each later pass leaves the sweep inconclusive.
+const PASSES: usize = 16;
+
+// Two passes at least. Each further one only replaces a pass that could not
+// tell the session of some new process.
+fn census<'a, P, L: Into<Listing<'a>>>(
+    passes: usize,
     sid: u32,
     known: &mut HashSet<u32>,
-    mut list: impl FnMut() -> io::Result<Vec<Entry>>,
+    mut list: impl FnMut() -> io::Result<L>,
     mut bind: impl FnMut(Entry, bool) -> io::Result<Seen<P>>,
     held: impl FnOnce() -> io::Result<()>,
     mut send: impl FnMut(P) -> io::Result<()>,
@@ -357,68 +389,82 @@ fn census<P>(
     // A dead process cannot fork. A process outside cannot join the pinned
     // session. Both facts cover the next listing only for the same identity.
     let mut settled = HashMap::new();
-    for verifying in [false, true] {
-        let mut ids = list()?;
-        if !ids.iter().any(|entry| entry.pid == sid) {
-            return Err(io::Error::other("session leader missing from process list"));
-        }
+    for pass in 1..=passes {
+        let verifying = pass > 1;
+        let mut handoff = None;
+        let Listing(entries) = list()?.into();
         // Also check members omitted by the listing. Never trust a cached PID.
-        for entry in &ids {
-            known.remove(&entry.pid);
-        }
-        let listed = ids.len();
-        ids.extend(known.drain().map(|pid| Entry {
-            pid,
-            identity: None,
-            zombie: false,
-            #[cfg(any(target_os = "macos", test))]
-            before: None,
-        }));
-        for (index, entry) in ids.into_iter().enumerate() {
+        let mut omitted = std::mem::take(known);
+        let mut leader = false;
+        let mut inspect = |entry: Entry, listed: bool| {
             let Entry { pid, identity, .. } = entry;
             if verifying && identity.is_some() && settled.get(&pid) == identity.as_ref() {
-                continue;
+                return;
             }
-            match bind(entry, verifying) {
+            let seen = match bind(entry, verifying) {
                 Ok(Seen::Live(p)) => {
                     known.insert(pid);
                     members.push(p);
+                    return;
                 }
                 Ok(Seen::Delivered) => {
                     known.insert(pid);
                     delivered = true;
+                    return;
                 }
-                Ok(Seen::Outside | Seen::NewlyDead | Seen::Inherited) if !verifying => {
-                    if let Some(id) = identity {
-                        settled.insert(pid, id);
-                    }
-                }
-                Ok(Seen::Inherited) => {}
-                Ok(Seen::Outside) => {
-                    gap = Some(io::Error::other(if identity.is_none() {
-                        "outside process identity unavailable during verification"
-                    } else {
-                        "outside process appeared or changed during verification"
-                    }));
-                }
-                Ok(Seen::Missing) if index >= listed => {}
-                Ok(Seen::Missing | Seen::NewlyDead) => {
-                    // A listed process may have forked after enumeration.
-                    // The first pass has another list to resolve that race.
-                    // A second handoff needs a fresh sweep within the budget.
-                    if verifying {
-                        gap = Some(io::Error::other(
-                            "process exited during session verification",
-                        ));
-                    }
-                }
+                Ok(seen) => seen,
                 Err(e) => {
                     known.insert(pid);
                     gap = Some(e);
+                    return;
+                }
+            };
+            if !matches!(seen, Seen::Missing)
+                && let Some(id) = identity
+            {
+                settled.insert(pid, id);
+            }
+            // A listed process may have forked after enumeration. Only
+            // another list can resolve that race, so a handoff in the last
+            // pass needs a fresh sweep within the budget.
+            let reason = match seen {
+                _ if !verifying => return,
+                Seen::Missing if !listed => return,
+                Seen::Missing | Seen::NewlyDead => "process exited during session verification",
+                Seen::Outside if identity.is_none() => {
+                    "outside process identity unavailable during verification"
+                }
+                Seen::Outside => "outside process appeared or changed during verification",
+                _ => return,
+            };
+            handoff = Some(io::Error::other(reason));
+        };
+        let mut failed = None;
+        for entry in entries {
+            match entry {
+                Ok(entry) => {
+                    leader |= entry.pid == sid;
+                    omitted.remove(&entry.pid);
+                    inspect(entry, true);
+                }
+                Err(e) => {
+                    failed = Some(e);
+                    break;
                 }
             }
         }
-        if delivered || !members.is_empty() || gap.is_some() {
+        for pid in omitted {
+            inspect(Entry::unidentified(pid), false);
+        }
+        if !leader && failed.is_none() {
+            return Err(io::Error::other("session leader missing from process list"));
+        }
+        gap = failed.or(gap);
+        if delivered || !members.is_empty() || gap.is_some() || pass == passes {
+            gap = gap.or(handoff);
+            break;
+        }
+        if verifying && handoff.is_none() {
             break;
         }
     }
@@ -520,7 +566,7 @@ mod tests {
     use super::*;
     use std::cell::Cell;
 
-    fn entries(ids: &[u32]) -> Vec<Entry> {
+    pub(super) fn entries(ids: &[u32]) -> Vec<Entry> {
         ids.iter()
             .map(|&pid| Entry {
                 pid,
@@ -541,6 +587,7 @@ mod tests {
     fn reused_leader_invalidates_every_target_before_delivery() {
         let generation = Cell::new(1);
         let result = census(
+            2,
             7,
             &mut HashSet::new(),
             || Ok(entries(&[7, 8])),
@@ -566,6 +613,7 @@ mod tests {
     fn failed_binding_cannot_hide_a_survivor_or_spare_known_members() {
         let mut sent = Vec::new();
         let result = census(
+            2,
             7,
             &mut HashSet::new(),
             || Ok(entries(&[7, 8])),
@@ -587,6 +635,7 @@ mod tests {
     fn a_member_omitted_from_the_next_list_is_checked_again() {
         let mut known = HashSet::from([8]);
         let empty = census(
+            2,
             7,
             &mut known,
             || Ok(entries(&[7])),
@@ -610,6 +659,7 @@ mod tests {
         let mut child = false;
         let mut sent = Vec::new();
         let empty = census(
+            2,
             7,
             &mut HashSet::new(),
             || Ok(lists.next().unwrap()),
@@ -644,6 +694,7 @@ mod tests {
         let mut lists = [vec![7, 8], vec![7, 9]].into_iter();
         let mut checked = Vec::new();
         let empty = census(
+            2,
             7,
             &mut HashSet::new(),
             || Ok(entries(&lists.next().unwrap())),
@@ -657,6 +708,118 @@ mod tests {
         .unwrap();
         assert!(empty);
         assert_eq!(checked, [7, 8, 9]);
+    }
+
+    // A census of session 7 over `lists`, and the PIDs that it inspected and signalled.
+    fn sweep(
+        lists: &[&[u32]],
+        mut inspect: impl FnMut(u32) -> Seen<u32>,
+    ) -> (io::Result<bool>, Vec<u32>, Vec<u32>) {
+        let (mut checked, mut sent) = (Vec::new(), Vec::new());
+        let mut next = lists.iter();
+        let result = census(
+            lists.len(),
+            7,
+            &mut HashSet::new(),
+            || Ok(entries(next.next().unwrap())),
+            |Entry { pid, .. }, _| {
+                if pid == 7 {
+                    return Ok(Seen::NewlyDead);
+                }
+                checked.push(pid);
+                Ok(inspect(pid))
+            },
+            || Ok(()),
+            |pid| {
+                sent.push(pid);
+                Ok(())
+            },
+        );
+        (result, checked, sent)
+    }
+
+    #[test]
+    fn an_unrelated_exit_in_a_second_pass_only_needs_another_list() {
+        // 10 and 11 exit before their inspection. 12 leads its own session
+        // and 13 is a zombie: both can have forked, but only before the next
+        // list. That one has nothing new, so the last is not read.
+        let lists: [&[u32]; 5] = [
+            &[7, 9],
+            &[7, 9, 10],
+            &[7, 9, 11, 12, 13],
+            &[7, 9, 12, 13],
+            &[],
+        ];
+        let (empty, checked, sent) = sweep(&lists, |pid| match pid {
+            10 | 11 => Seen::Missing,
+            13 => Seen::NewlyDead,
+            _ => Seen::Outside,
+        });
+        assert!(empty.unwrap());
+        assert_eq!(checked, [9, 10, 11, 12, 13]);
+        assert!(sent.is_empty());
+    }
+
+    #[test]
+    fn an_unrelated_exit_in_every_second_pass_leaves_the_sweep_to_be_repeated() {
+        // A member can fork and exit at each of these PIDs just the same, so
+        // the sweep proves nothing. The next one within the budget can.
+        let fresh: Vec<[u32; 2]> = (100..115).map(|pid| [7, pid]).collect();
+        let mut spoiled: Vec<&[u32]> = vec![&[7]];
+        spoiled.extend(fresh.iter().map(|pids| &pids[..]));
+        for (wait, clean) in [(0, false), (1, true)] {
+            let now = Cell::new(Duration::ZERO);
+            let mut sweeps = 0;
+            let result = drain(
+                Duration::ZERO,
+                Duration::from_secs(wait),
+                |_| {
+                    sweeps += 1;
+                    let lists: &[&[u32]] = if sweeps < 3 { &spoiled } else { &[&[7], &[7]] };
+                    sweep(lists, |_| Seen::Missing).0
+                },
+                || now.get(),
+                |d| now.set(now.get() + d),
+            );
+            if clean {
+                result.unwrap();
+                assert_eq!(sweeps, 3);
+            } else {
+                let error = result.unwrap_err().to_string();
+                assert_eq!(error, "process exited during session verification");
+            }
+        }
+    }
+
+    #[test]
+    fn a_handoff_at_any_pid_is_followed_or_leaves_a_gap() {
+        let chains: [&[&[u32]]; 4] = [
+            // 1000 was reserved before the first list and visible after it.
+            &[&[7, 9], &[7, 1000]],
+            // 500 was chosen with set_tid.
+            &[&[7, 9], &[7, 500]],
+            // 301 follows a wrap that failed launches hide from the cursor.
+            &[&[7, 3999], &[7, 301]],
+            // 2000 comes from either, and forks 1003 after its listing.
+            &[&[7, 9], &[7, 1001], &[7, 2000], &[7, 1003]],
+        ];
+        for lists in chains {
+            let last = lists.last().unwrap()[1];
+            for left in [|| Seen::Missing, || Seen::NewlyDead, || Seen::Outside] {
+                let (empty, _, sent) =
+                    sweep(
+                        lists,
+                        |pid| {
+                            if pid == last { Seen::Live(pid) } else { left() }
+                        },
+                    );
+                assert!(!empty.unwrap());
+                assert_eq!(sent, [last]);
+                let (empty, _, sent) = sweep(lists, |_| left());
+                assert!(empty.is_err());
+                assert!(sent.is_empty());
+            }
+        }
     }
 
     #[test]
@@ -674,6 +837,7 @@ mod tests {
                             return Ok(false);
                         }
                         census(
+                            2,
                             7,
                             &mut HashSet::new(),
                             || Ok(lists.next().unwrap()),
@@ -714,6 +878,7 @@ mod tests {
             let mut lists = [entries(&[7, 10, 9]), replacement(10)].into_iter();
             let mut live = 9;
             let result = census(
+                2,
                 7,
                 &mut HashSet::new(),
                 || Ok(lists.next().unwrap()),
@@ -760,6 +925,7 @@ mod tests {
         };
         let mut lists = 0;
         let empty = census(
+            2,
             7,
             &mut HashSet::new(),
             || {
@@ -785,6 +951,7 @@ mod tests {
             let mut available = 3 - sent.len();
             let mut delivered = Vec::new();
             let result = census(
+                2,
                 7,
                 &mut known,
                 || Ok(entries(&[7, 8, 9])),
@@ -837,6 +1004,7 @@ mod tests {
                 round += 1;
                 let mut delivered = Vec::new();
                 let result = census(
+                    2,
                     7,
                     &mut known,
                     || {

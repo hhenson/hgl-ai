@@ -375,7 +375,7 @@ async fn a_cut_at_each_write_of_a_wait_and_its_end_gives_one_ask() {
     assert!(cuts >= 6, "{cuts}");
 }
 
-fn wants(id: &str, pr: u64, head: &str) -> Message {
+pub(super) fn wants(id: &str, pr: u64, head: &str) -> Message {
     let e = json!({
         "env":{"id":id,"kind":"req.coordinator.override","v":2,"time":"20261218T170000Z",
             "sender":"operator","until":"20261218T170500Z"},
@@ -391,7 +391,7 @@ async fn aside(ctx: &Ctx, m: &Message) -> Result<Vec<String>, String> {
         WayOutcome::Refused(why) => Err(why),
     }
 }
-async fn take(ctx: &Ctx, m: &Message) -> Result<(), String> {
+pub(super) async fn take(ctx: &Ctx, m: &Message) -> Result<(), String> {
     let aside = aside(ctx, m).await?;
     assert!(aside.is_empty(), "{aside:?}");
     Ok(())

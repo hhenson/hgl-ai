@@ -73,7 +73,10 @@ impl Lane {
     // (hgl-ai#2688), from answering a gate. The base pins a reviewed plan.
     // `checks`: see `checks_choice`.
     pub(crate) fn ready_key(&self, b: &Value, base: &str, checks: &Value) -> Option<String> {
-        let policy = if b["repo"] != crate::unit::HOME && ready_can_answer_full_gate(b) {
+        // A pass from before #7961 can lack the integration lint of the checked-out unit.
+        let policy = if b["unit"] != crate::unit::REPOSITORY {
+            "ready.v7"
+        } else if b["repo"] != crate::unit::HOME && ready_can_answer_full_gate(b) {
             "ready.v6"
         } else {
             "ready.v5"
@@ -285,6 +288,12 @@ impl Lane {
         let files = (purpose == "artifact")
             .then(|| self.landed_files(&ws.src, unit, head))
             .transpose()?;
+        // Of the artifacts that are compiled with this repository's kit. It is no input of the
+        // work: a person reads it.
+        let kit = stamped(repo, purpose)
+            .then(|| crate::history::kit_at(head, |args| self.git(&ws.src, args)))
+            .transpose()?
+            .flatten();
         let package = crate::unit::package(unit);
         let reviewed = if self.planned_by_main(&ws.src, repo, unit, main)? {
             let plan = self.reviewed(&ws.src, repo, unit, main, true)?;
@@ -447,6 +456,29 @@ impl Lane {
                 compile::invalid("compile step omitted")
             );
         }
+        // One `ls-tree` reads the kit for the key and finds the marker of integration tests.
+        // The kit and the contracts have no marker, and a path in `kit` would hide its tree.
+        let marker = (proof
+            && unit != crate::unit::REPOSITORY
+            && !crate::unit::is_area(unit)
+            && b["steps"].is_null())
+        .then(|| crate::unit::path(package, "integration.toml"));
+        let mut list = vec!["ls-tree", "HEAD", "--", "kit"];
+        list.extend(marker.as_deref());
+        let listed = self.git(&ws.src, &list)?;
+        let entry = |path: &str| {
+            let found = |line: &&str| line.split_once('\t').is_some_and(|(_, at)| at == path);
+            listed.lines().find(found)
+        };
+        let kit_tree = entry("kit").unwrap_or_default();
+        let marked = marker.as_deref().and_then(entry).is_some();
+        let mut integration_lint = None;
+        if marked && !recipe.steps.is_empty() {
+            integration_lint = compile::add_integration_lint(&mut recipe, platform, b)?;
+            if let Some(lint) = &mut integration_lint {
+                lint.cwd = crate::unit::dir(package);
+            }
+        }
         let without = record["without"].as_str();
         let custom = purpose == "custom";
         for step in &mut recipe.steps {
@@ -468,7 +500,10 @@ impl Lane {
         // merges of independent changes to the kit.
         let mut inputs = json!({"tree":tree,"left_out":left_out,"recipe":recipe_rev,
             "checks":judge.as_ref().map(|j| &j.identity),
-            "kit":self.git(&ws.src,&["ls-tree","HEAD","--","kit"])?});
+            "kit":kit_tree});
+        if let Some(lint) = &integration_lint {
+            inputs["integration_lint"] = json!(lint);
+        }
         // checks change judges the merge chain, even a member undone at the tip.
         if compiling {
             inputs["compile_only"] = json!({"planner":if kept_full {4} else {3},"base_sha":meta.base_sha,"quick_steps":b["compile_only"]["quick_steps"]});
@@ -638,6 +673,7 @@ impl Lane {
             only.as_deref(),
         );
         let opts = Options {
+            integration_lint,
             serial_sdk_jobs,
             left_out,
             without: without.map(str::to_owned),
@@ -680,6 +716,7 @@ impl Lane {
             version,
             stamp,
             files,
+            kit,
             packed,
             whole,
             reviewed,

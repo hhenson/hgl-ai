@@ -75,16 +75,17 @@ impl Standby {
         checks
     }
 
-    /// `given` with health alone until it is open, and then all of it.
+    /// `given` with health, and what cannot be read, alone until it is open. Then all of it.
     pub(super) fn requests(&self, unit: &str, given: Deliveries) -> Deliveries {
         let (this, health) = (self.clone(), format!("req.{unit}.health"));
         let mine = given.filter_map(move |d| {
-            let health = |d: &crate::Delivery| {
+            // One that the kit cannot read is no work for either: the runner settles it.
+            let own = |d: &crate::Delivery| {
                 let m = d.message.as_ref();
-                m.is_ok_and(|m| m.env.kind == health)
+                m.map_or(true, |m| m.env.kind == health)
             };
             let back = match d {
-                Ok(d) if !this.is_open() && !health(&d) => Err((d, this.after().0)),
+                Ok(d) if !this.is_open() && !own(&d) => Err((d, this.after().0)),
                 d => Ok(d),
             };
             async move {
@@ -379,6 +380,18 @@ mod tests {
         let status = running.wait(done).await;
         assert!(status.deferred.is_empty());
         assert_eq!(bench.reply("health")["checks"][1]["name"], "standby");
+        running.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_request_that_cannot_be_read_is_settled_and_not_given_back() {
+        let bench = Bench::new();
+        let open = watch::Sender::new(false);
+        let mut running = bench.start(&open).await;
+        let bad = bench.hub.inject("req.worker.work", b"no envelope".to_vec());
+        running.wait(|s| s.unread.contains(&bad)).await;
+        bench.hub.until(|h| !h.events(&bad).is_empty()).await;
+        assert_eq!(bench.hub.events(&bad), [Ev::Ack]);
         running.stop().await.unwrap();
     }
 
