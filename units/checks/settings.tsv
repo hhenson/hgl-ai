@@ -1185,6 +1185,7 @@ install	limits.lock_seconds	30	service	no	move: installation limits #7620	instal
 install	limits.retry_seconds	1	service	no	move: installation limits #7620	install/limits:Limits
 install	login.MAX_REASON	300	constant	no	rights: input or resource ceiling	install/login:MAX_REASON
 install	login.PIECE	8	constant	no	move: operating limit #7620	install/login:PIECE
+install	logins.LIMIT	16 * 1024	constant	no	move: operating limit #7620	install/logins:LIMIT
 install	managed.READ_LIMIT	16 * 1024 * 1024	constant	no	rights: input or resource ceiling	install/managed:READ_LIMIT
 install	owner.account	required	service	no	rights: local account or filesystem access	install/owner:Plan
 install	owner.forge	type default	service	no	rights: administrator provisioning	install/owner:Plan
