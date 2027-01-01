@@ -187,14 +187,19 @@ objection by its EVT place and quotes it, with the author's text of that Ready. 
 signoff moves the change on. An objection again goes back once more, and then only a
 new head enters review again.
 
-The objection comes first in the send-back's note, in up to half of
-`sendback_note_bytes`, so that long findings do not push it out. Only the objection
+The objection comes first in the send-back note. The note can exceed the ordinary
+evidence budget to carry complete architect and designer feedback. If the architect’s
+feedback is excerpted, the note names its EVT position and gives a retrieval command.
+The coordinator saves masked architect feedback separately from the task row before
+recording the objection, so new objections survive EVT expiry. Only the objection
 that the note states can be disputed: some of its own text has to be there, and a
 heading or the notice of a cut is not enough. So one with no text waits for a new
 head, or for the architect's signoff. While a reviewer has a dispute to answer, such
 an objection does not go back alone: the reviewer is asked first, and it goes back
-once that answer is there. A later one, also after other findings were sent back,
-goes to the author at the next Ready there, and only a Ready after that disputes it.
+once that answer is there. An objection received after review findings went back
+is added in a replacement note. A newer objection to a head whose author already
+has an objection goes back at the next Ready unless it answers the current sign-off request.
+A valid sign-off resets the architect’s correction count.
 If the architect signs without being asked, that signoff counts, but a send-back that
 is out stays until the next Ready or head. A signoff that the lander does not count
 leaves the objection standing, so the next request names it too.

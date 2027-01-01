@@ -208,6 +208,14 @@ impl RunState {
     }
 }
 
+pub(super) fn holds(value: &Value) -> Result<Vec<Hold>> {
+    let holds = value["dispatch_hold"]
+        .get("holds")
+        .cloned()
+        .unwrap_or(json!([]));
+    Ok(serde_json::from_value(holds)?)
+}
+
 impl Bridge {
     pub(super) fn read_rules(&self, value: &Value) -> Result<(Vec<SeatConfig>, Vec<Hold>)> {
         self.seats_from_rules(value, &self.state.model_pins)
@@ -239,11 +247,7 @@ impl Bridge {
             }
         }
         seats.extend(deputy::config(value, &self.opts.host));
-        let holds = value["dispatch_hold"]
-            .get("holds")
-            .cloned()
-            .unwrap_or(json!([]));
-        Ok((seats, serde_json::from_value(holds)?))
+        Ok((seats, holds(value)?))
     }
 
     pub(super) async fn reload(&mut self, doc: Doc) -> Result<()> {

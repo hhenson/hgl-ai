@@ -256,9 +256,11 @@ impl Lander {
             let may_join = judged.standing.can_join()
                 && (reviews.before_gate.contains(&ask.request)
                     || judged.standing.review_wait().is_none());
-            if !waiting && (alone || may_join) {
-                reviews.release(&ask.request);
-            }
+            reviews.reconsider(
+                &ask.request,
+                root.risk_complete,
+                !waiting && (alone || may_join),
+            );
             // No gate starts a review timer here. Exclude a waiting root
             // immediately, together with every ask that could carry it.
             if waiting && reviews.hold_before_gate(&ask.request) {
@@ -283,7 +285,9 @@ impl Lander {
                 }
             }
             if reviews.excluded.contains_key(&ask.request) {
-                let why = if lane.flow_destination {
+                let why = if let Some(reason) = reviews.risk_reason(&ask.request) {
+                    reason
+                } else if lane.flow_destination {
                     "waiting for landing proofs on this change or a predecessor"
                 } else {
                     "waiting for review after the green train timed out"
@@ -718,7 +722,8 @@ impl Lander {
         if let Some(first) = train.members.first() {
             let remote = lane.remotes.as_ref().context("no Git remotes")?;
             ensure!(
-                remote.ws.remote_ref(&remote.forge, MAIN).await?.as_ref() == Some(&first.main),
+                remote.ws.remote_ref(&remote.forge, MAIN).await?.as_ref()
+                    == Some(&first.staged.main),
                 "main moved during train formation"
             );
         }
@@ -739,7 +744,7 @@ impl Lander {
             "train queue changed"
         );
         if train.live.is_some() && active.is_none() && (gate.is_some() || recheck.is_some()) {
-            let current = self.settings.current();
+            let current = self.settings.for_repo(&lane.repo);
             ensure!(
                 (current.train_repositories.contains(&lane.repo)
                     || (current.write_v5 && lane.batch.single()))
@@ -793,12 +798,12 @@ impl Lander {
                 || (without_gate.is_some() && active.is_none() && !later);
             let mut enabled = self.check_train_enabled(&lane.repo, batch);
             if enabled.is_ok() && (replacing || (active.is_none() && recheck.is_some())) {
-                let current =
-                    Batch::for_repo(self.hub.as_ref(), &lane.repo, &self.settings.current())
-                        .await?;
+                let rules = self.settings.refresh_rules(self.hub.as_ref()).await;
+                let settings = self.settings.for_repo(&lane.repo);
+                let current = Batch::for_repo(rules, &lane.repo, &settings)?;
                 if current != (batch, lane.flow_destination)
-                    || (active.is_none()
-                        && self.settings.current().recipe_limits(&lane.repo) != limits)
+                    || self.check_train_enabled(&lane.repo, batch).is_err()
+                    || (active.is_none() && settings.recipe_limits(&lane.repo) != limits)
                 {
                     enabled = Err(anyhow::anyhow!("train admission changed"));
                 }
@@ -1003,7 +1008,7 @@ impl Lander {
         let mut passed = without_gate.filter(|_| dispatch_free).map(|group| {
             train.active = group.members.len();
             Box::new(TrainWork {
-                stack: false,
+                stack: None,
                 gate: group,
                 passes: vec![],
             })
@@ -1115,7 +1120,7 @@ impl Lander {
             let body = judged.status(ask, place)?;
             if lane.told.get(&ask.request) != Some(&body) {
                 if let Some(note) = train.notes.get(&ask.pr) {
-                    tracing::info!(repo=%ask.repo,pr=ask.pr,position=?train.members.iter().position(|m|m.pr==ask.pr).map(|i|i+1),work=%note,"stack progress");
+                    tracing::info!(repo=%ask.repo,pr=ask.pr,position=?train.members.iter().position(|m|m.staged.pr==ask.pr).map(|i|i+1),work=%note,"stack progress");
                 }
                 self.tell(ask, &body).await?;
                 lane.told.insert(ask.request.clone(), body);

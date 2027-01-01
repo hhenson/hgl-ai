@@ -338,7 +338,7 @@ async fn a_repeated_statement_wakes_a_task_that_waits_for_the_seat() {
     assert!(answering.findings().is_empty());
 }
 
-/// The first message reads the row of every task, with none waiting for the one before.
+/// Migrating a legacy pool reads its archives concurrently.
 #[tokio::test]
 async fn the_rows_are_read_side_by_side() {
     // As many as the host file allows, or the default of 64.
@@ -348,6 +348,10 @@ async fn the_rows_are_read_side_by_side() {
         let (p, unit, ctx, m) = setup_route(14, false, false).await;
         let answering = p.answer_requests(&unit).await;
         let own = p.connect("coordinator");
+        revise(&p, "coordinator", "doc.coordinator.pool", |pool| {
+            pool.as_object_mut().unwrap().remove("open_archives");
+        })
+        .await;
         for issue in 100..140 {
             let row = json!({"task":{"repo":"demo","issue":issue},
                 "work":{"class":null,"writers":[],"asks":{},"ended":true},

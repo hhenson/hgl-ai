@@ -25,7 +25,7 @@ use crate::{
     release, schema,
     sender::Queue,
     service::RULES,
-    settings::Settings,
+    settings::{Settings, Tuning},
     wake::{self, Hold, Waker},
 };
 
@@ -38,12 +38,11 @@ pub(crate) const LANDED: &str = "evt.lander.landed";
 const OVERRIDES: &str = "evt.*.override";
 const STATE_UNIT_PREFIX: &str = "doc.state.unit.";
 
+/// Default number of open p2 questions shown before counting the rest.
+pub const QUESTIONS: usize = 8;
+
 /// How many times a multi-part `doc.state.unit.<unit>` read retries if `state` is mid-write.
 const MAX_UNIT_RETRIES: usize = 3;
-/// Open `p2` questions shown before counting the rest (v2's `crates/owner/src/digest.rs`).
-pub const QUESTIONS: usize = 8;
-/// Landings, override groups and set-aside items shown before counting the rest.
-const LISTED: usize = 10;
 /// Characters to which parts are cut before items are left out.
 const LEAST_CHARS: usize = 100;
 /// Bytes of a digest link; longer addresses are omitted rather than broken (as in `release`).
@@ -184,35 +183,49 @@ impl Summary {
     /// Compact as [`Self::compact`], returning any omitted open `p2` questions in order so the
     /// caller can persist them in sharded overflow documents.
     pub fn compact_overflow(&mut self, title_chars: usize, max_bytes: usize) -> Vec<Question> {
-        if self.landings.len() > LISTED {
-            self.extra_landings += self.landings.len() - LISTED;
-            self.landings.truncate(LISTED);
-        }
-        for line in &mut self.landings {
-            *line = shown(line, title_chars);
+        self.compact_with(title_chars, &Tuning::default(), max_bytes)
+    }
+
+    fn limit_lists(&mut self, listed: usize) {
+        if self.landings.len() > listed {
+            self.extra_landings += self.landings.len() - listed;
+            self.landings.truncate(listed);
         }
 
-        if self.overrides.len() > LISTED {
-            for ov in self.overrides.drain(LISTED..) {
+        if self.overrides.len() > listed {
+            for ov in self.overrides.drain(listed..) {
                 self.extra_override_groups += 1;
                 self.extra_override_count += ov.count;
             }
         }
+
+        if self.aside.len() > listed {
+            self.extra_aside += self.aside.len() - listed;
+            self.aside.truncate(listed);
+        }
+    }
+
+    fn compact_with(
+        &mut self,
+        title_chars: usize,
+        tuning: &Tuning,
+        max_bytes: usize,
+    ) -> Vec<Question> {
+        let mut listed = tuning.digest_listed as usize;
+        let questions = tuning.digest_questions as usize;
+        self.limit_lists(listed);
+        for line in &mut self.landings {
+            *line = shown(line, title_chars);
+        }
         for ov in &mut self.overrides {
             ov.unit = shown(&ov.unit, title_chars);
             ov.way = shown(&ov.way, title_chars);
-        }
-
-        if self.aside.len() > LISTED {
-            self.extra_aside += self.aside.len() - LISTED;
-            self.aside.truncate(LISTED);
         }
         for a in &mut self.aside {
             a.unit = shown(&a.unit, title_chars);
             a.id = shown(&a.id, title_chars);
             a.kind = shown(&a.kind, title_chars);
         }
-
         for q in &mut self.questions {
             q.title = shown(&q.title, title_chars);
         }
@@ -225,10 +238,19 @@ impl Summary {
         if json_bytes(self) <= max_bytes {
             return Vec::new();
         }
-        // Keep `id` and `seat` on every question beyond `QUESTIONS` so pruning stays exact.
-        for q in self.questions.iter_mut().skip(QUESTIONS) {
+        // Keep `id` and `seat` on every question beyond the display limit so pruning stays exact.
+        for q in self.questions.iter_mut().skip(questions) {
             q.title.clear();
         }
+        // Reserve space for the questions that can be shown before spilling any.
+        let overflow_candidates = self
+            .questions
+            .split_off(questions.min(self.questions.len()));
+        while json_bytes(self) > max_bytes && listed > 0 {
+            listed /= 2;
+            self.limit_lists(listed);
+        }
+        self.questions.extend(overflow_candidates);
         let mut omitted = Vec::new();
         while json_bytes(self) > max_bytes && !self.questions.is_empty() {
             let drop_n = (self.questions.len() / 8).max(1);
@@ -823,9 +845,9 @@ pub(crate) async fn prepare_tick(
         if stale {
             return Ok(TickPlan::Done { has_item: false });
         }
-        let chars = settings.tuning.title_chars as usize;
         let (after, through) = (cursor.through, msg.place.seq);
-        let prepared = assemble_item(hub, after, through, from, chars, SUMMARY_BYTES).await?;
+        let prepared =
+            assemble_item(hub, after, through, from, &settings.tuning, SUMMARY_BYTES).await?;
         if prepared.meta.summary.is_empty() {
             if advance_empty(hub, cursor.through, msg.place.seq).await? {
                 return Ok(TickPlan::Done { has_item: false });
@@ -866,8 +888,15 @@ async fn materialize(
         .read_at(&Place::new(EVENTS, through_seq))
         .await?
         .filter(|m| m.env.id == tick_id);
-    let chars = settings.tuning.title_chars as usize;
-    let prepared = assemble_item(hub, after_seq, through_seq, from, chars, SUMMARY_BYTES).await?;
+    let prepared = assemble_item(
+        hub,
+        after_seq,
+        through_seq,
+        from,
+        &settings.tuning,
+        SUMMARY_BYTES,
+    )
+    .await?;
     if prepared.meta.summary.is_empty() {
         if let (Some(rules), Some(msg)) = (rules.as_ref(), tick_msg.as_ref()) {
             waker.take(rules, msg, false, false).await?;
@@ -1020,7 +1049,7 @@ async fn prepare_send_bounded(
         if all.len() < before {
             updated.questions = all;
             updated.extra_questions = 0;
-            let omitted = updated.compact_overflow(chars, max_bytes);
+            let omitted = updated.compact_with(chars, &settings.tuning, max_bytes);
             let (oid, parts) = write_overflow(hub, &item.id, &omitted, part_bytes).await?;
             swap.old = Some((meta.overflow_id.clone(), meta.overflow_parts));
             if parts > 0 {
@@ -1037,7 +1066,7 @@ async fn prepare_send_bounded(
             if !scan.gapped {
                 updated.questions = scan.open;
                 updated.extra_questions = 0;
-                let omitted = updated.compact_overflow(chars, max_bytes);
+                let omitted = updated.compact_with(chars, &settings.tuning, max_bytes);
                 let (oid, parts) = write_overflow(hub, &item.id, &omitted, part_bytes).await?;
                 if parts > 0 {
                     swap.new = Some((oid.clone(), parts));
@@ -1287,7 +1316,7 @@ async fn assemble_item(
     after_seq: u64,
     through_seq: u64,
     from: Time,
-    title_chars: usize,
+    tuning: &Tuning,
     max_bytes: usize,
 ) -> hub::Result<PreparedDigest> {
     let filters: Vec<String> = SCAN_FILTERS.iter().map(|s| (*s).to_owned()).collect();
@@ -1363,7 +1392,7 @@ async fn assemble_item(
     let omitted = if summary.is_empty() {
         Vec::new()
     } else {
-        summary.compact_overflow(title_chars, max_bytes)
+        summary.compact_with(tuning.title_chars as usize, tuning, max_bytes)
     };
     let meta = DigestItem {
         after: after_seq,
@@ -1585,9 +1614,9 @@ impl Limits {
         if self.chars > LEAST_CHARS {
             self.chars = (self.chars / 2).max(LEAST_CHARS);
         } else if self.questions > 1 {
-            self.questions -= 1;
+            self.questions -= (self.questions / 16).max(1);
         } else if self.listed > 1 {
-            self.listed -= 1;
+            self.listed -= (self.listed / 16).max(1);
         } else {
             return false;
         }
@@ -1631,8 +1660,18 @@ pub fn render(summary: &Summary, settings: &Settings) -> (String, Priority, Stri
     }
     let mut limits = Limits {
         chars: settings.tuning.title_chars as usize,
-        questions: QUESTIONS,
-        listed: LISTED,
+        questions: (settings.tuning.digest_questions as usize)
+            .min(summary.questions.len())
+            .min(release::MOST_BYTES),
+        listed: (settings.tuning.digest_listed as usize)
+            .min(
+                summary
+                    .landings
+                    .len()
+                    .max(summary.overrides.len())
+                    .max(summary.aside.len()),
+            )
+            .min(release::MOST_BYTES),
     };
     let mut text = loop {
         let text = within(&limits, summary, single_question);
@@ -1907,12 +1946,41 @@ mod tests {
         summary.compact(200, SUMMARY_BYTES);
         assert!(json_bytes(&summary) <= SUMMARY_BYTES);
         assert_eq!(summary.questions.len() + summary.extra_questions, 1500);
-        assert_eq!(summary.landings.len(), LISTED);
+        assert_eq!(
+            summary.landings.len(),
+            Tuning::default().digest_listed as usize
+        );
         assert_eq!(summary.extra_landings, 15);
         let (title, priority, link) = render(&summary, &settings());
         assert_eq!(priority, Priority::High);
         assert!(title.starts_with("Digest: 1500 p2 questions, 25 landed\n"));
         assert!(title.len() + link.len() <= release::MOST_BYTES);
+    }
+
+    #[test]
+    fn oversized_lists_leave_room_for_displayable_questions() {
+        let tuning = Tuning {
+            digest_listed: 100,
+            digest_questions: 2,
+            ..Tuning::default()
+        };
+        let mut summary = Summary {
+            questions: (0..4)
+                .map(|id| Question {
+                    id: id.to_string(),
+                    seat: "seat-a".into(),
+                    title: format!("Question {id}"),
+                })
+                .collect(),
+            landings: vec!["x".repeat(100); 100],
+            ..Summary::default()
+        };
+        let omitted = summary.compact_with(200, &tuning, 512);
+        assert!(json_bytes(&summary) <= 512);
+        assert_eq!(summary.questions.len() + omitted.len(), 4);
+        assert_eq!(summary.questions[0].title, "Question 0");
+        assert_eq!(summary.questions[1].title, "Question 1");
+        assert_eq!(summary.landings.len() + summary.extra_landings, 100);
     }
 
     async fn compact_item(
@@ -1922,7 +1990,7 @@ mod tests {
         now: Time,
         part_bytes: usize,
     ) -> DigestItem {
-        let prepared = assemble_item(hub, 0, through, now, 200, 180).await;
+        let prepared = assemble_item(hub, 0, through, now, &Tuning::default(), 180).await;
         let prepared = prepared.unwrap();
         let mut meta = prepared.meta;
         let (oid, parts) = write_overflow(hub, tick_id, &prepared.omitted, part_bytes)
@@ -2760,7 +2828,7 @@ mod tests {
             last_seq = bridge.publish(draft).await.unwrap().place.seq;
         }
         let now = clock.now();
-        let prepared = assemble_item(hub.as_ref(), 0, last_seq, now, 200, 180)
+        let prepared = assemble_item(hub.as_ref(), 0, last_seq, now, &Tuning::default(), 180)
             .await
             .unwrap();
         assert_eq!(prepared.meta.summary.questions.len(), 1);
@@ -2837,7 +2905,7 @@ mod tests {
             last_seq = bridge.publish(draft).await.unwrap().place.seq;
         }
         let now = clock.now();
-        let prepared = assemble_item(hub.as_ref(), 0, last_seq, now, 200, 180)
+        let prepared = assemble_item(hub.as_ref(), 0, last_seq, now, &Tuning::default(), 180)
             .await
             .unwrap();
         assert_eq!(prepared.meta.summary.questions.len(), 1);

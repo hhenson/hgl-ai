@@ -65,7 +65,11 @@ struct Standby {
 #[async_trait::async_trait]
 impl Unit for Standby {
     async fn checks(&self, _: &Ctx) -> Vec<Check> {
-        vec![self.state(), self.figures()]
+        vec![
+            self.state(),
+            self.figures(),
+            self.ingress.rules.check(&self.ingress.subscriptions),
+        ]
     }
 }
 

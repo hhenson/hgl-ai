@@ -13,6 +13,15 @@ pub(super) fn beat() -> chrono::Duration {
     chrono::Duration::seconds(BEAT_S.into())
 }
 
+/// In both serving and shutdown, offer ready events one poll after a
+/// beat overran. The next selection gives renewal priority again.
+pub(super) async fn wait_beat(clock: &dyn kit::Clock, at: Time, after_beat: bool) {
+    if after_beat && clock.now() >= at {
+        tokio::task::yield_now().await;
+    }
+    clock.until(at).await;
+}
+
 /// How many readers one minute of the background sweep may inspect.
 #[derive(Clone, Copy, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -100,50 +109,15 @@ pub(super) fn number(value: &Value, key: &str, max: u32) -> Result<Option<u32>> 
         .with_context(|| format!("invalid rules setting {key}"))
 }
 
-fn figures(mut local: Tuning, rules: &Value, host: &str) -> Result<Tuning> {
-    macro_rules! overlay {
-        ($($field:ident),+ $(,)?) => {
-            $(
-                let key = stringify!($field);
-                if let Some(value) = number(&rules["bridge"][key][host], key, u32::MAX)? {
-                    local.$field = value;
-                }
-            )+
-        };
-    }
-    // override_wait_s is local to the command. note_reader_idle_s is local
-    // because parked readers keep the inactivity threshold set on opening.
-    overlay!(
-        close_again_s,
-        debt_retry_s,
-        quiet_beats,
-        state_beats,
-        seat_alive_s,
-        late_note_s,
-        hub_retry_s,
-        seat_lease_s,
-        usage_every_s,
-        usage_min_s,
-        usage_limit_s,
-        usage_age_s,
-        return_after_s,
-        load_every_s,
-        load_history_every_s,
-        load_history_s,
-        load_history_rows,
-        load_volumes,
-        load_silent_after,
-        host_every_s,
-        hub_store_wait_s,
-        hub_store_answer_bytes,
-        volume_wait_s,
-        helper_report_s,
-        repositories_every_s,
-        repositories_wait_s,
-        tree_limit_s,
-        wait_receipts,
-    );
-    Ok(local.valid()?)
+fn figures(local: Tuning, rules: &Value, host: &str) -> Result<Tuning> {
+    Ok(local.with_overrides(|key| match key {
+        // The operator command reads its own wait. Parked readers keep the
+        // inactivity threshold configured when they were opened.
+        "override_wait_s" | "note_reader_idle_s" => None,
+        _ => rules["bridge"][key][host]
+            .as_u64()
+            .and_then(|value| u32::try_from(value).ok()),
+    })?)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -381,7 +355,7 @@ impl Bridge {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     thread_local! {
@@ -402,17 +376,26 @@ mod tests {
         }
     }
 
+    pub(crate) fn capture() {
+        static START: std::sync::Once = std::sync::Once::new();
+        START.call_once(|| {
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(|| ThreadLog)
+                .with_ansi(false)
+                .finish();
+            tracing::subscriber::set_global_default(subscriber).unwrap();
+        });
+        LOG.with(|log| log.borrow_mut().clear());
+    }
+    pub(crate) fn captured() -> String {
+        LOG.with(|log| String::from_utf8(log.borrow().clone()).unwrap())
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_retune_error_shows_no_text_of_the_host_file() {
         use kit::testing::player::{PLAYED_HOST, Player};
         const MARKER: &str = "marker-0b1e";
-        // For the whole process: a scoped one can miss the lines of a call that
-        // another test's thread made first. No other test here sets one.
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(|| ThreadLog)
-            .with_ansi(false)
-            .finish();
-        tracing::subscriber::set_global_default(subscriber).unwrap();
+        capture();
 
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("host.toml");

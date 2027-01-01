@@ -8,6 +8,7 @@ mod delivery;
 mod fleet;
 mod late;
 mod pipeline;
+mod policy;
 pub mod program;
 mod reading;
 mod rebuild;
@@ -17,6 +18,7 @@ mod saved;
 mod schema;
 mod tasks;
 mod thread;
+mod timeline;
 mod usual;
 
 use anyhow::{Context, Result, ensure};
@@ -25,6 +27,7 @@ use hgl_ai_kit::{
     Changed, Check, Ctx, Delivery, Doc, Handled, Hub, HubError, Message, Override, Place, Service,
     Unit, WayOutcome, clock::utc_stamp, hub::EVENTS,
 };
+use policy::Policy;
 pub use reading::BesideReads;
 use reading::Reading;
 use serde::{Deserialize, Serialize};
@@ -743,6 +746,7 @@ struct Picture {
     far: bool,
     #[serde(skip)]
     work: BTreeMap<Task, Arc<tasks::Work>>,
+    timelines: timeline::Retention,
     note_tasks: BTreeMap<String, Task>,
     note_places: BTreeMap<u64, String>,
     inbox: BTreeMap<String, (TurnKey, tasks::NoteEvidence)>,
@@ -768,6 +772,8 @@ struct Picture {
     // time of each end and the build, in the order of the ends.
     over_at: BTreeMap<u64, BTreeSet<(String, String)>>,
     usual: usual::Usual,
+    #[serde(skip)]
+    usual_limits: Option<(Shown, usize)>,
     #[serde(skip)]
     days: days::Days,
 }
@@ -958,7 +964,7 @@ impl Picture {
             self.through = e.msg.place.seq;
             return Ok(true);
         }
-        self.keep_point(e);
+        self.keep_point(e, reading.policy.points);
         self.through = e.msg.place.seq;
         self.ids.insert(e.msg.env.id.clone(), self.through);
         let mut changes = BTreeMap::new();
@@ -1221,18 +1227,21 @@ impl Picture {
                 schema::accepts(&format!("doc.state.{kind}.v{version}"), &doc),
                 "invalid {kind} projection"
             );
+            if kind == "timeline" && doc.get("part").is_none() {
+                self.timelines.fold(&key, &doc);
+            }
             self.publish(key, doc)
         }
         Ok(true)
     }
     // After a live event, and once at the end of a replay.
-    fn publish_summaries(&mut self, shown: Shown) -> Result<()> {
+    fn publish_summaries(&mut self, policy: Policy) -> Result<()> {
         let usual = self
             .usual
-            .documents(shown)
+            .documents(policy.shown, policy.usual_bytes)
             .into_iter()
             .map(|d| ("usual", d));
-        let days = self.days.documents().into_iter().map(|d| ("day", d));
+        let days = self.days.documents(policy).into_iter().map(|d| ("day", d));
         for (kind, (key, doc)) in usual.chain(days) {
             ensure!(
                 schema::accepts(&format!("doc.state.{kind}.v1"), &doc),
@@ -1244,8 +1253,8 @@ impl Picture {
     }
     // Those that `docs` has. It must not get one more: a late link reads
     // everything where a document is in the later picture alone.
-    fn show_usual_again(&mut self, shown: Shown) {
-        for (key, doc) in self.usual.all(shown) {
+    fn show_usual_again(&mut self, policy: Policy) {
+        for (key, doc) in self.usual.all(policy.shown, policy.usual_bytes) {
             if self.docs.contains_key(&key) {
                 self.publish(key, doc);
             }
@@ -1254,12 +1263,12 @@ impl Picture {
     // Have the next `publish` compare every usual document with the stored one,
     // which can be of another `usual_durations`. Gives the keys that `docs` had
     // not, for the caller to take out again.
-    fn compare_usual(&mut self, shown: Shown) -> Vec<String> {
+    fn compare_usual(&mut self, policy: Policy) -> Vec<String> {
+        self.usual_limits = Some((policy.shown, policy.usual_bytes));
         let mut added = Vec::new();
-        for (key, doc) in self.usual.all(shown) {
+        for (key, doc) in self.usual.all(policy.shown, policy.usual_bytes) {
             self.dirty.insert(key.clone());
-            if !self.docs.contains_key(&key) {
-                self.docs.insert(key.clone(), Arc::new(doc));
+            if self.docs.insert(key.clone(), Arc::new(doc)).is_none() {
                 added.push(key);
             }
         }
@@ -1417,7 +1426,6 @@ impl Entry {
         })
     }
 }
-const INDEX_READS: usize = 64;
 
 fn read_named_doc<'a, T: Send + 'a>(
     hub: &'a dyn Hub,
@@ -1445,7 +1453,7 @@ fn index_reads<'a>(
             seq
         })
         .map(move |seq| Entry::admitted(hub, seq))
-        .buffered(INDEX_READS)
+        .buffered(reading.policy.index_reads)
         .boxed()
 }
 
@@ -1615,7 +1623,7 @@ async fn replay(
         let mut rediscover = false;
         for (n, (at, msg, applied, _)) in history.iter_mut().enumerate() {
             reading.step("events folded", n, total).await;
-            picture.far = total - n > late::NEAR;
+            picture.far = total - n > reading.policy.near;
             picture.entries += 1;
             if *applied {
                 let mut event = Event::new(msg, at.clone());
@@ -1684,7 +1692,7 @@ async fn replay(
         .values()
         .max_by_key(|v| v["place"].as_u64())
         .cloned();
-    picture.publish_summaries(reading.shown)?;
+    picture.publish_summaries(reading.policy)?;
     if before.is_none() {
         repair_partial(hub, picture, &excluded, reading).await?;
     }
@@ -1716,11 +1724,11 @@ async fn repair_partial(
             .filter(|(_, key)| {
                 !(picture.dirty.contains(key)
                     || picture.whole && picture.docs.contains_key(key)
-                    || days::past(key, hub.clock().now()))
+                    || days::past(key, hub.clock().now(), reading.policy.event_keep_days))
             })
             .collect::<Vec<_>>();
         let parallel = if picture.pending_tail.is_some() {
-            INDEX_READS
+            reading.policy.index_reads
         } else {
             1
         };
@@ -1771,7 +1779,11 @@ async fn mend_other(
 ) -> Result<Option<String>> {
     use futures::{StreamExt, stream};
 
-    let mut usual: BTreeMap<_, _> = picture.usual.all(reading.shown).into_iter().collect();
+    let mut usual: BTreeMap<_, _> = picture
+        .usual
+        .all(reading.policy.shown, reading.policy.usual_bytes)
+        .into_iter()
+        .collect();
     for kind in KINDS {
         let prefix = format!("doc.state.{kind}.");
         let mut keys = hub.doc_keys(&prefix).await?;
@@ -1793,14 +1805,23 @@ async fn mend_other(
             }
             picture.dirty.insert(key);
         }
-        // The later events give the dirty ones.
-        keys.retain(|key| !picture.dirty.contains(key) && !days::past(key, hub.clock().now()));
+        // A later reopen and close can make an expired root dirty again.
+        // Record every stored part before skipping keys the later events give.
+        if kind == "timeline" {
+            keys.retain(|key| !picture.timelines.still_stored(key));
+        }
+        keys.retain(|key| {
+            !picture.dirty.contains(key)
+                && !days::past(key, hub.clock().now(), reading.policy.event_keep_days)
+        });
         let (what, total) = (format!("{kind} documents compared"), keys.len());
         let requests = keys
             .into_iter()
             .enumerate()
             .map(|(n, key)| read_named_doc(hub, key, n));
-        let mut reads = stream::iter(requests).buffered(INDEX_READS).boxed();
+        let mut reads = stream::iter(requests)
+            .buffered(reading.policy.index_reads)
+            .boxed();
         while let Some(row) = reads.next().await {
             let (n, key, found) = row?;
             reading.step(&what, n, total).await;
@@ -1912,7 +1933,14 @@ async fn newer_fold(hub: &dyn Hub, old: &Value, through: u64) -> Result<bool> {
 
 // v2 tasks::keep and coord::publish. Publish the timeline before its task,
 // and parts before their count. A restart repairs any interrupted prefix.
-async fn publish(hub: &dyn Hub, picture: &mut Picture, reading: &Reading) -> Result<()> {
+async fn publish(
+    hub: &dyn Hub,
+    picture: &mut Picture,
+    reading: &Reading,
+    delivering: Option<u64>,
+    cause: Option<&Message>,
+) -> Result<()> {
+    timeline::retain(hub, picture, reading, delivering, cause).await?;
     let mut keys: Vec<_> = picture.dirty.iter().collect();
     keys.sort_by_key(|k| {
         (
@@ -1931,7 +1959,7 @@ async fn publish(hub: &dyn Hub, picture: &mut Picture, reading: &Reading) -> Res
             Some(old) if old.value == **new => {}
             // Its events can be gone. Only one that is new to it changes it.
             Some(old)
-                if days::past(k, hub.clock().now())
+                if days::past(k, hub.clock().now(), reading.policy.event_keep_days)
                     && old.value["folded"]["place"].as_u64() >= new["folded"]["place"].as_u64() =>
             {
                 mark = saved::mark(&old.value);
@@ -1962,7 +1990,7 @@ struct Inner {
     slot: Mutex<Option<Picture>>,
     reading: Reading,
     every: saved::Every,
-    attempts: rebuild::Attempts,
+    policy: std::sync::Mutex<(Option<Policy>, bool)>,
     // What came of the event that was handled before the service took it.
     ahead: std::sync::Mutex<Option<(Place, String, Handled)>>,
 }
@@ -1990,16 +2018,18 @@ impl Projector {
     pub fn configured(durations: Shown, beside: BesideReads) -> Self {
         Self::configured_with_attempts(durations, beside, rebuild::Attempts::default())
     }
+
     fn configured_with_attempts(
         durations: Shown,
         beside: BesideReads,
         attempts: rebuild::Attempts,
     ) -> Self {
         let mut reading = Reading::showing(durations);
+        reading.policy.beside = beside;
+        reading.policy.attempts = attempts;
         reading.beside_reads = Some(beside);
         Self(Arc::new(Inner {
             reading,
-            attempts,
             ..Default::default()
         }))
     }
@@ -2013,29 +2043,86 @@ impl Projector {
         }))
     }
 
-    async fn load(&self, hub: &dyn Hub) -> Result<()> {
-        let mut slot = self.0.slot.lock().await;
-        let reading = &self.0.reading;
-        let mut picture = restore(hub, None, None, reading).await?;
-        let added = picture.compare_usual(reading.shown);
-        publish(hub, &mut picture, reading).await?;
+    // One snapshot for the operation, including its replay, publication and save.
+    // Call with the picture lock held so an older read cannot replace a newer one.
+    async fn limits(&self, hub: &dyn Hub, refresh: bool) -> Reading {
+        let mut reading = self.0.reading.clone();
+        let (cached, retry) = *self
+            .0
+            .policy
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let previous = cached.unwrap_or(reading.policy);
+        let policy = if refresh || retry || cached.is_none() {
+            let (policy, retry) = match Policy::read(hub, reading.policy).await {
+                Ok(policy) => {
+                    reading.rules_problem(None);
+                    (policy, false)
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "keeping previous state operating rules");
+                    reading.rules_problem(Some(redact::single_line(&error.to_string(), 256)));
+                    (previous, error.is::<HubError>())
+                }
+            };
+            *self
+                .0
+                .policy
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = (Some(policy), retry);
+            policy
+        } else {
+            previous
+        };
+        if reading.beside_reads.is_some() || policy.beside != reading.policy.beside {
+            reading.beside_reads = Some(policy.beside);
+        }
+        reading.policy = policy;
+        reading
+    }
+
+    async fn publish_picture(
+        hub: &dyn Hub,
+        picture: &mut Picture,
+        reading: &Reading,
+        delivering: Option<u64>,
+        cause: Option<&Message>,
+    ) -> Result<()> {
+        picture.days.refresh(reading.policy, hub.clock().now());
+        picture.publish_summaries(reading.policy)?;
+        let added =
+            if picture.usual_limits != Some((reading.policy.shown, reading.policy.usual_bytes)) {
+                picture.compare_usual(reading.policy)
+            } else {
+                Vec::new()
+            };
+        publish(hub, picture, reading, delivering, cause).await?;
         for key in added {
             picture.docs.remove(&key);
         }
+        Ok(())
+    }
+
+    async fn load(&self, hub: &dyn Hub) -> Result<()> {
+        let mut slot = self.0.slot.lock().await;
+        let reading = self.limits(hub, true).await;
+        let reading = &reading;
+        let mut picture = restore(hub, None, None, reading).await?;
+        Self::publish_picture(hub, &mut picture, reading, None, None).await?;
         picture.resave |= picture.through > picture.saved_through;
-        self.save(hub, &mut picture).await;
+        self.save(hub, &mut picture, reading).await;
         *slot = Some(picture);
         Ok(())
     }
 
     // A picture that is not saved costs time at the next start, and no more.
-    async fn save(&self, hub: &dyn Hub, picture: &mut Picture) {
+    async fn save(&self, hub: &dyn Hub, picture: &mut Picture, reading: &Reading) {
         let due = picture.resave || picture.entries >= picture.saved + self.0.every.0;
         self.0.reading.unsettled(picture.unsettled.filter(|_| due));
         if !due || picture.unsettled.is_some() {
             return;
         }
-        let failed = saved::save(hub, picture, &self.0.reading).await.err();
+        let failed = saved::save(hub, picture, reading).await.err();
         // Also after a failure: the next try is as many events later.
         picture.saved = picture.entries;
         if failed.is_none() {
@@ -2046,17 +2133,15 @@ impl Projector {
     }
 
     // Whether the event is folded onto the picture as it is, with no more read.
-    fn follows(slot: Option<&Picture>, msg: &Message) -> bool {
-        slot.is_some_and(|p| {
-            let event = Event::new(msg, String::new());
-            msg.place.seq > p.through
-                && p.pending_tail
-                    .as_ref()
-                    .is_none_or(|(seq, _)| *seq == msg.place.seq)
-                && disposition(msg).is_none()
-                && p.fleet.requests.late_source(&event).is_none()
-                && !p.table.needs_discovery(&event)
-        })
+    fn follows(p: &Picture, msg: &Message) -> bool {
+        let event = Event::new(msg, String::new());
+        msg.place.seq > p.through
+            && p.pending_tail
+                .as_ref()
+                .is_none_or(|(seq, _)| *seq == msg.place.seq)
+            && disposition(msg).is_none()
+            && p.fleet.requests.late_source(&event).is_none()
+            && !p.table.needs_discovery(&event)
     }
 
     /// Handle an event that needs more than one fold before the service takes
@@ -2069,7 +2154,22 @@ impl Projector {
         }
         // One that lost the writer is left to the kit. Ahead, this instance
         // would take a rebuild and put it off, which the other can do now.
-        if Self::follows(self.0.slot.lock().await.as_ref(), msg) {
+        let writer = {
+            let slot = self.0.slot.lock().await;
+            if let Some(p) = slot.as_ref().filter(|p| Self::follows(p, msg)) {
+                // Even an ordinary heartbeat can see extended retention.
+                // Decide under hold, using the same rules read as publication.
+                if !p.timelines.has_expired() {
+                    return;
+                }
+                Some(p.writer)
+            } else {
+                None
+            }
+        };
+        if let Some(writer) = writer
+            && !matches!(owns(hub, writer).await, Ok(true))
+        {
             return;
         }
         // The kit can have set it aside, and decides on it first.
@@ -2126,8 +2226,12 @@ impl Projector {
     }
 
     async fn apply(&self, hub: &dyn Hub, msg: &Message) -> Result<Handled> {
-        let reading = &self.0.reading;
         let mut slot = self.0.slot.lock().await;
+        let reading = self.limits(hub, msg.env.kind == "evt.rules.changed").await;
+        let reading = &reading;
+        if let Some(picture) = slot.as_mut() {
+            picture.trim_points(reading.policy.points);
+        }
         if has_note_evidence(msg) {
             let e = Event::new(msg, String::new());
             let mut prefix = Picture::default();
@@ -2205,14 +2309,13 @@ impl Projector {
             None => created,
         };
         let next = match slot.take() {
-            Some(mut p) if appends(&p) && Self::follows(Some(&p), msg) => {
+            Some(mut p) if appends(&p) && Self::follows(&p, msg) => {
                 p.pending_tail = None;
                 ensure!(
                     p.fold(hub, &mut e, reading).await?,
                     "NOTE evidence changed after validation"
                 );
                 p.entries += 1;
-                p.publish_summaries(reading.shown)?;
                 Some(p)
             }
             Some(p) if appends(&p) && msg.place.seq > p.through && disposition(msg).is_none() => {
@@ -2224,7 +2327,7 @@ impl Projector {
             Some(p) => p,
             None => restore(hub, Some(msg.place.seq), Some(msg), reading).await?,
         };
-        publish(hub, &mut picture, reading).await?;
+        Self::publish_picture(hub, &mut picture, reading, Some(msg.place.seq), Some(msg)).await?;
         let retry = picture.retry_after.take();
         // It changes what earlier events mean, in each fold.
         let unfit = retry.is_some() || disposition(msg).is_some();
@@ -2253,17 +2356,25 @@ impl Projector {
             if unfit {
                 rebuild::begin_epoch(hub, &reading.fold, &mut picture).await?;
             }
-            publish(hub, &mut picture, reading).await?;
+            Self::publish_picture(
+                hub,
+                &mut picture,
+                reading,
+                retry.map(|_| msg.place.seq),
+                Some(msg),
+            )
+            .await?;
             check_writer(hub, picture.writer).await?;
         }
-        self.save(hub, &mut picture).await;
+        self.save(hub, &mut picture, reading).await;
         *slot = Some(picture);
         Ok(Handled::Done)
     }
     async fn rebuild(&self, hub: &dyn Hub, req: &Message, ov: &Override) -> Result<Changed> {
         let mut guard = self.0.slot.lock().await;
         *guard = None;
-        rebuild::run(hub, req, ov, self.0.attempts).await
+        let reading = self.limits(hub, true).await;
+        rebuild::run(hub, req, ov, reading.policy).await
     }
 }
 #[async_trait::async_trait]

@@ -456,18 +456,38 @@ async fn override_keeps_the_aside_at_its_original_place_until_unskip() {
     assert!(u.get("aside").is_none());
 }
 
-#[tokio::test]
-async fn expiry_uses_the_hub_clock() {
+struct Expiry {
+    bus: MemoryHub,
+    clock: hgl_ai_kit::clock::ScriptedClock,
+    c: Ctx,
+    rules: hgl_ai_kit::hub::memory::MemoryClient,
+    rev: hgl_ai_kit::Revision,
+}
+
+async fn expiry() -> Expiry {
     use hgl_ai_kit::Hub;
     let (bus, clock) = MemoryHub::scripted();
     let c = Ctx {
         unit: "state".into(),
         hub: Arc::new(bus.connect("state")),
     };
-    bus.connect("rules")
+    let rules = bus.connect("rules");
+    let rev = rules
         .doc_create("doc.rules.rules", json!({"timeline_kept":"5m"}))
         .await
         .unwrap();
+    Expiry {
+        bus,
+        clock,
+        c,
+        rules,
+        rev,
+    }
+}
+
+#[tokio::test]
+async fn expiry_uses_the_hub_clock() {
+    let Expiry { c, clock, .. } = expiry().await;
     apply(
         &Projector::default(),
         &c,
@@ -10249,16 +10269,7 @@ async fn state_list_leaves_out_withdrawn_documents_and_later_parts() {
 
 #[tokio::test]
 async fn state_list_leaves_out_a_timeline_that_state_get_refuses() {
-    use hgl_ai_kit::Hub;
-    let (bus, clock) = MemoryHub::scripted();
-    let c = Ctx {
-        unit: "state".into(),
-        hub: Arc::new(bus.connect("state")),
-    };
-    bus.connect("rules")
-        .doc_create("doc.rules.rules", json!({"timeline_kept":"5m"}))
-        .await
-        .unwrap();
+    let Expiry { c, clock, .. } = expiry().await;
     let closed = example("evt.forge.issue.v1", "closed");
     apply(&Projector::default(), &c, closed, 1).await;
     let key = "timeline.hgl-ai.2385\n";
@@ -11398,5 +11409,98 @@ async fn an_override_refused_at_publication_has_no_retry_id() {
         assert!(bus.stored().is_empty());
         bus.only("req.*.override", &["operator"]);
         bus.answered_by(&[]);
+    }
+}
+
+#[tokio::test]
+async fn closed_tree_stops_at_close_and_expires_on_replay() {
+    use hgl_ai_kit::Hub;
+    let Expiry {
+        c,
+        clock,
+        rules,
+        rev,
+        ..
+    } = expiry().await;
+    let p = Projector::default();
+    let host = example("evt.bridge.host.v1", "host");
+    let mut closed = example("evt.forge.issue.v1", "closed");
+    closed["env"]["about"]["repo"] = json!("demo");
+    closed["body"]["number"] = json!(7);
+    apply(&p, &c, host.clone(), 1).await;
+    apply(&p, &c, closed, 2).await;
+    let key = "timeline.demo.7";
+    let end = get(&c, key).await;
+    assert_eq!(end["rows"][1]["state"], "DONE");
+    apply(&p, &c, host.clone(), 3).await;
+    assert_eq!(get(&c, key).await, end);
+    clock.advance(chrono::Duration::minutes(5));
+    // A different fold has no saved picture and reads the whole index.
+    let restarted = Projector::saving_as("replay", 1);
+    for (projector, n) in [(&p, 4), (&restarted, 5)] {
+        apply(projector, &c, host.clone(), n).await;
+        assert!(
+            c.hub
+                .doc_get("doc.state.timeline.demo.7")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let shown = status(&c, &["demo#7"]).await.unwrap();
+        assert_eq!(shown.value["task"]["folded"]["place"], n);
+        let error = command::run(c.hub.as_ref(), &["get".into(), key.into()])
+            .await
+            .unwrap_err();
+        assert_eq!(shown.value["why"], error.to_string());
+    }
+    rules
+        .doc_update("doc.rules.rules", json!({"timeline_kept":"1h"}), rev)
+        .await
+        .unwrap();
+    apply(&restarted, &c, host, 6).await;
+    assert_eq!(get(&c, key).await, end);
+}
+
+#[tokio::test]
+async fn repository_reads_use_whole_tokens_before_limiting() {
+    let (_, mut c) = context();
+    let hub = rejection::RejectOnce::new(c.hub.clone());
+    c.hub = hub.clone();
+    for n in [10, 2] {
+        store(
+            &c,
+            &format!("task.a_2eb.{n}"),
+            json!({"repo":"a.b","issue":n}),
+        )
+        .await;
+        store(&c, &format!("pr.demo.{n}"), json!({})).await;
+    }
+    store(&c, "task.other.3", json!({"repo":"other","issue":3})).await;
+    hub.take_reads();
+    let result = status(&c, &["--repo", "a.b", "--limit", "1"])
+        .await
+        .unwrap();
+    assert!(result.text.contains("a.b#2"));
+    let reads = hub.take_reads();
+    assert!(
+        reads.contains(&"list:doc.state.task.a_2eb.".into()),
+        "{reads:?}"
+    );
+    assert!(!reads.contains(&"doc.state.task.other.3".into()));
+    for (prefix, under, expected) in [
+        ("demo.", "demo.", "pr.demo.10\n"),
+        ("demo.2", "demo.", "pr.demo.2\n"),
+        ("dem", "", "pr.demo.10\n"),
+        ("demo.*.", "demo.", ""),
+        ("*.demo.", "", ""),
+    ] {
+        let result = listed(&c, &["pr", "--prefix", prefix, "--limit", "1"])
+            .await
+            .unwrap();
+        assert_eq!(result.text, expected);
+        assert!(
+            hub.take_reads()
+                .contains(&format!("list:doc.state.pr.{under}"))
+        );
     }
 }

@@ -1101,8 +1101,8 @@ fn relay_reply(request: &Value, result: Result<Value>) -> Value {
     json!({"error":refusal(&error)})
 }
 
-/// Why the bridge refused, in one line. Only its own words are given: an error
-/// of the hub, or of a library, shows no detail.
+/// Why the bridge refused, on one line. Only its own words are given:
+/// an error of the hub, or of a library, shows no detail.
 fn refusal(error: &anyhow::Error) -> String {
     if error.chain().any(|e| e.is::<kit::HubError>()) {
         return "the hub did not carry out the command".into();
@@ -1116,7 +1116,11 @@ fn refusal(error: &anyhow::Error) -> String {
         .or_else(|| error.downcast_ref::<&'static str>().copied());
     own.map_or_else(
         || "command refused for this turn".into(),
-        |why| redact::single_line(why, 1024),
+        |why| {
+            // The client prints the decoded value as plain text.
+            let escaped = redact::escape(&redact::redact(why));
+            redact::cut(escaped.replace(r"\'", "'"), 1024)
+        },
     )
 }
 
@@ -1387,6 +1391,7 @@ mod relay_tests {
         let doc = Arc::new(tokio::sync::Mutex::new(Record {
             name: "doc.bridge.seat.control.desk".into(),
             revision: None,
+            lease: None,
             writing: None,
             value: json!({"seat":cfg.seat(),"serving":kit::testing::player::PLAYED_HOST,"turn":{"id":turn,"end_id":"end","notes":["one"],"started_at":"20261219T120000Z"}}),
         }));
@@ -1431,6 +1436,7 @@ mod relay_tests {
         let doc = Arc::new(tokio::sync::Mutex::new(Record {
             name: key,
             revision: None,
+            lease: None,
             writing: None,
             value: Value::Null,
         }));
@@ -2220,6 +2226,7 @@ mod relay_tests {
         *handler.doc.lock().await = Record {
             name: key,
             revision: Some(written.unwrap()),
+            lease: None,
             writing: None,
             value,
         };
@@ -2716,6 +2723,7 @@ mod relay_tests {
             let doc = Arc::new(tokio::sync::Mutex::new(Record {
                 name: seat::document("desk"),
                 revision: None,
+                lease: None,
                 writing: None,
                 value: json!({"seat": cfg.seat(), "serving": host, "turn": job.turn}),
             }));
@@ -2863,6 +2871,7 @@ mod relay_tests {
             let doc = Arc::new(tokio::sync::Mutex::new(Record {
                 name: key,
                 revision: Some(rev),
+                lease: None,
                 writing: None,
                 value: seat_doc,
             }));
@@ -2873,6 +2882,7 @@ mod relay_tests {
                     unread: Default::default(),
                     ends: Default::default(),
                     held: None,
+                    keeper: None,
                     renewed: false,
                     done: None,
                     known: Default::default(),
@@ -3195,6 +3205,7 @@ mod relay_tests {
             let doc = Arc::new(tokio::sync::Mutex::new(Record {
                 name: key,
                 revision: Some(rev),
+                lease: None,
                 writing: None,
                 value: seat_doc,
             }));
@@ -3261,6 +3272,7 @@ mod relay_tests {
                     unread: Default::default(),
                     ends: Default::default(),
                     held: None,
+                    keeper: None,
                     renewed: false,
                     done: None,
                     known: Default::default(),
@@ -3938,6 +3950,7 @@ mod relay_tests {
             unread: Default::default(),
             ends: Default::default(),
             held: None,
+            keeper: None,
             renewed: false,
             done: None,
             known: Default::default(),
@@ -4057,6 +4070,7 @@ mod relay_tests {
             unread: Default::default(),
             ends: Default::default(),
             held: None,
+            keeper: None,
             renewed: false,
             done: None,
             known: Default::default(),
@@ -4269,6 +4283,7 @@ mod relay_tests {
                     unread: Default::default(),
                     ends: Default::default(),
                     held: None,
+                    keeper: None,
                     renewed: false,
                     done: None,
                     known: Default::default(),

@@ -1,0 +1,30 @@
+{
+  "env": {
+    "id": "check-flow",
+    "kind": "req.lander.check-rules",
+    "v": 1,
+    "time": "20261231T202000Z",
+    "sender": "rules",
+    "until": "20261231T202100Z",
+    "reply": "_INBOX.rules.check-flow"
+  },
+  "body": {
+    "current": {
+      "flow": []
+    },
+    "proposed": {
+      "flow": [
+        {
+          "id": "all",
+          "steps": {
+            "land": {
+              "needs": [
+                "tested"
+              ]
+            }
+          }
+        }
+      ]
+    }
+  }
+}

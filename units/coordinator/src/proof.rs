@@ -74,6 +74,10 @@ pub(crate) struct Withheld {
     pr: Option<u64>,
     head: String,
     text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive: Option<String>,
 }
 
 impl Withheld {
@@ -106,10 +110,41 @@ impl Withheld {
             repo,
             pr: about.pr,
             head: about.head.clone().filter(|h| commit(h))?,
+            step: about.step.clone(),
+            archive: None,
             // Blanks before the text would use up its bound.
             text: line(m.body["text"].as_str().unwrap_or_default().trim_start()),
         };
         Some((task, said))
+    }
+
+    /// Save the masked objection before the task row can outlive its EVT.
+    pub async fn retain(&mut self, hub: &dyn Hub, m: &Message) -> anyhow::Result<()> {
+        let Some(text) = m.body["text"]
+            .as_str()
+            .filter(|text| !text.trim().is_empty())
+        else {
+            return Ok(());
+        };
+        let text = crate::redact::multiline(text);
+        let identity = json!([m.env.id, text]);
+        let key = format!(
+            "doc.coordinator.objection.{:x}",
+            Sha256::digest(identity.to_string())
+        );
+        if hub.doc_get(&key).await?.is_none() {
+            match crate::evidence::save(hub, &key, None, json!({"text": text})).await {
+                Ok(_) => {}
+                Err(err)
+                    if matches!(
+                        err.downcast_ref(),
+                        Some(hgl_ai_kit::HubError::Conflict { .. })
+                    ) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        self.archive = Some(key);
+        Ok(())
     }
 
     /// Its EVT place.
@@ -182,8 +217,21 @@ impl Withheld {
             role: ARCHITECT.into(),
             model: String::new(),
             summary: self.text.clone(),
+            archive: self.archive.clone(),
         }
     }
+}
+
+pub(crate) async fn objection_text(
+    hub: &dyn Hub,
+    key: Option<&str>,
+) -> anyhow::Result<Option<String>> {
+    let Some(key) = key else { return Ok(None) };
+    let Some(doc) = hub.doc_get(key).await? else {
+        return Ok(None);
+    };
+    let mut value: Value = crate::evidence::decode(hub, doc.value).await?;
+    Ok(value["text"].take().as_str().map(str::to_owned))
 }
 
 /// Every place through this one was read, and this task's proofs folded.
@@ -397,6 +445,7 @@ pub(crate) struct Objection {
     /// Empty for an architect's objection, which names none.
     pub model: String,
     pub summary: String,
+    pub archive: Option<String>,
     pub named: Named,
 }
 
@@ -431,6 +480,7 @@ impl Seen {
                 .unwrap_or_default(),
             role: self.role().unwrap_or_default().to_owned(),
             model: single_line(&self.model, model_bytes),
+            archive: None,
             summary: self.evidence.clone(),
         }
     }

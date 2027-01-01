@@ -221,6 +221,7 @@ impl command::Command for Land {
                         Ok(command::Done::new(serde_json::Value::Null, ""))
                     }
                     Action::UpgradeDecisions => {
+                        let figures = figures.for_command(&hub).await;
                         History::upgrade_decisions(Arc::new(hub), &figures).await?;
                         Ok(command::Done::new(
                             serde_json::json!({"writer_decisions": true}),
@@ -228,7 +229,8 @@ impl command::Command for Land {
                         ))
                     }
                     Action::Override(draft) => {
-                        let wait = seconds(figures.override_request_seconds);
+                        let wait =
+                            seconds(figures.for_command(&hub).await.override_request_seconds);
                         overrides::send(&hub, *draft, wait).await
                     }
                     Action::Status(repo) => {
@@ -244,7 +246,8 @@ impl command::Command for Land {
                         Ok(command::Done::new(serde_json::to_value(rows)?, text))
                     }
                     Action::Pending(filter) => {
-                        run_pending(&hub, &filter, figures.overdue_seconds).await
+                        let overdue = figures.for_command(&hub).await.overdue_seconds;
+                        run_pending(&hub, &filter, overdue).await
                     }
                 }
             })

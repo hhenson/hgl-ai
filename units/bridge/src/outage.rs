@@ -1,7 +1,6 @@
 //! The hub as the seat loop has it for its control seats. A call that the hub
-//! does not answer is made again until it is answered: the loop's own lease
-//! deadline ends the wait. So no caller sees half of a step, and a finished
-//! turn, a delivery or an admission is never dropped for a short outage.
+//! does not answer is made again while the seats are served. A short
+//! outage never drops a finished turn, a delivery or an admission.
 //!
 //! Work that has its own answer to a failure keeps the hub itself
 //! ([`Bus::direct`]): a worker's seat, a turn's relay, a chore, a replay.
@@ -12,6 +11,52 @@ use kit::{
 };
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::sync::watch;
+
+/// The loop and the renewals wait independently. A slow step is never
+/// restarted halfway through a delivery or an admission.
+pub(super) struct Step(Arc<Mutex<&'static str>>);
+
+impl Step {
+    pub fn new(link: &Link) -> Self {
+        let step = Self(link.phase.clone());
+        step.at("waiting for an event");
+        step
+    }
+
+    pub fn at(&self, phase: &'static str) {
+        *self.0.lock().unwrap() = phase;
+    }
+
+    pub async fn run<T>(
+        &self,
+        link: &Link,
+        step: impl Future<Output = anyhow::Result<T>>,
+    ) -> anyhow::Result<T> {
+        let clock = link.hub.clock();
+        let phase = || *self.0.lock().unwrap();
+        let half = clock.now() + activity::GAP / 2;
+        let watch = async {
+            clock.until(half).await;
+            let waiting = phase();
+            tracing::warn!(step = waiting, "seat loop step has taken half a lease");
+            std::future::pending::<()>().await;
+        };
+        tokio::select! {
+            biased;
+            why = link.ended() => {
+                tracing::error!(step = phase(), %why, "seat loop interrupted");
+                Err(why.into())
+            }
+            () = watch => unreachable!(),
+            done = step => {
+                if clock.now() >= half {
+                    tracing::info!(step = phase(), "slow seat loop step ended");
+                }
+                done
+            }
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 enum SeatLoop {
@@ -32,8 +77,10 @@ pub(super) struct Link {
     stopping: Arc<watch::Sender<bool>>,
     /// The seat loop has a turn. A stop lets it end, so its seat outlives an outage.
     runs: Arc<AtomicBool>,
+    renewing: Arc<watch::Sender<usize>>,
+    phase: Arc<Mutex<&'static str>>,
     /// Set by the second stop, which waits for no turn.
-    cut: Arc<AtomicBool>,
+    cut: Arc<watch::Sender<bool>>,
     /// A call was given up for a stop, of the seat loop or in [`Link::beside`] of the service.
     gave_up: Arc<AtomicBool>,
     /// Why the call that waits now was not answered: of the seat loop, or in
@@ -123,6 +170,8 @@ impl Link {
             seats: Arc::new(watch::Sender::new(SeatLoop::Starts)),
             stopping: Arc::new(watch::Sender::new(false)),
             runs: Default::default(),
+            renewing: Default::default(),
+            phase: Arc::new(Mutex::new("starting")),
             cut: Default::default(),
             gave_up: Default::default(),
             fault: Default::default(),
@@ -172,6 +221,13 @@ impl Link {
         }
     }
 
+    pub fn for_renewal(&self) -> Self {
+        Self {
+            fault: Default::default(),
+            ..self.clone()
+        }
+    }
+
     pub fn serving(&self) -> Serving {
         Serving(self.clone())
     }
@@ -190,7 +246,13 @@ impl Link {
 
     /// The loop is to end now, whatever runs.
     pub fn cut(&self) {
-        self.cut.store(true, Ordering::Relaxed);
+        self.cut.send_replace(true);
+    }
+
+    /// A second signal interrupts even a call that never returns an error.
+    pub async fn forced(&self) {
+        let mut cut = self.cut.subscribe();
+        let _ = cut.wait_for(|cut| *cut).await;
     }
 
     /// Whether the seat loop has a turn.
@@ -206,12 +268,19 @@ impl Link {
 
     fn gives_up(&self) -> bool {
         let set = |flag: &AtomicBool| flag.load(Ordering::Relaxed);
-        set(&self.cut) || (*self.stopping.borrow() && !set(&self.runs))
+        *self.cut.borrow() || (*self.stopping.borrow() && !set(&self.runs))
     }
 
     /// From here on seats are held, and an outage is waited out.
     pub fn serves(&self) {
-        self.seats.send_replace(SeatLoop::Serves);
+        self.seats.send_if_modified(|state| {
+            if matches!(state, SeatLoop::Starts) {
+                *state = SeatLoop::Serves;
+                true
+            } else {
+                false
+            }
+        });
     }
 
     /// The loop has ended. The first reason stands.
@@ -223,6 +292,45 @@ impl Link {
             }
             first
         });
+    }
+
+    pub fn renewals(&self) -> &watch::Sender<usize> {
+        &self.renewing
+    }
+
+    /// Only a late renewal can end the loop. Check for a running turn
+    /// at the ordinary deadline, including a turn admitted during the wait.
+    pub async fn renewal<T>(
+        &self,
+        name: &str,
+        last: Time,
+        write: impl Future<Output = anyhow::Result<T>>,
+    ) -> anyhow::Result<T> {
+        let clock = self.hub.clock();
+        let by = last + activity::GAP - tuning::beat();
+        let deadline = async {
+            clock.until(last + activity::GAP / 2).await;
+            let step = *self.phase.lock().unwrap();
+            tracing::warn!(seat = name, step, "waiting for seat renewal at half lease");
+            clock.until(by).await;
+            if self.runs.load(Ordering::Relaxed) {
+                clock.until(by + activity::GAP).await;
+            }
+            let step = *self.phase.lock().unwrap();
+            tracing::error!(seat = name, step, "seat lease refresh overdue");
+            self.overdue()
+        };
+        tokio::select! {
+            biased;
+            why = deadline => Err(why.into()),
+            result = write => {
+                if clock.now() - last >= activity::GAP / 2 {
+                    let step = *self.phase.lock().unwrap();
+                    tracing::info!(seat = name, step, "slow seat renewal ended");
+                }
+                result
+            }
+        }
     }
 
     /// Why the seats were not refreshed in time.
@@ -500,5 +608,30 @@ impl Hub for Link {
     }
     async fn doc_delete(&self, name: &str, revision: Revision) -> Result<()> {
         self.hub.doc_delete(name, revision).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_turn_admitted_after_the_warning_gets_the_extension() {
+        let player = kit::testing::player::Player::new(&["../../contracts".into()]).unwrap();
+        let link = Link::new(player.connect("bridge.first"), Default::default());
+        let clock = player.clock;
+        let last = clock.now();
+        let (send, receive) = oneshot::channel();
+        let write = async { receive.await.map_err(Into::into) };
+        let renewal = link.renewal("desk", last, write);
+        tokio::pin!(renewal);
+        assert!(futures::poll!(&mut renewal).is_pending());
+        clock.advance(activity::GAP / 2);
+        assert!(futures::poll!(&mut renewal).is_pending());
+        link.runs(true);
+        clock.advance(tuning::beat());
+        assert!(futures::poll!(&mut renewal).is_pending());
+        send.send(()).unwrap();
+        renewal.await.unwrap();
     }
 }

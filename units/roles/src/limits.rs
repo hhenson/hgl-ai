@@ -14,6 +14,8 @@ use std::{
     time::Duration,
 };
 
+pub(crate) mod live;
+
 const KEPT: &str = "settings.json";
 const LOCK: &str = "settings.lock";
 
@@ -327,6 +329,12 @@ pub struct Limits {
 
 impl Limits {
     pub fn read(env: &Env) -> Self {
+        let mut limits = Self::read_host(env);
+        live::apply(&mut limits);
+        limits
+    }
+
+    fn read_host(env: &Env) -> Self {
         let kept = crate::turn::state_dir(env)
             .map_err(io::Error::other)
             .and_then(Kept::open)

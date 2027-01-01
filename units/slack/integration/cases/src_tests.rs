@@ -1140,7 +1140,14 @@ async fn startup_retry_logs_and_persists_error_then_clears_it() {
         .err()
         .expect("design channel must be readable at startup");
     let logs = LogCapture::start();
-    startup_failure(slack.as_ref(), &health, &mut Backoff::default(), &error).await;
+    startup_failure(
+        slack.as_ref(),
+        &health,
+        &mut Backoff::default(),
+        &error,
+        None,
+    )
+    .await;
     let logged = logs.text();
     assert!(
         logged.contains(

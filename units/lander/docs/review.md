@@ -26,13 +26,15 @@ coordinator asks for it at this visit of the head: its newest `forward` decision
 rule `contract-read` for the PR and head names the designer and the note. Until the read
 holds, line 1 is `missing` and no gate is asked for. Each check asks all of this again:
 
-- The decision is of this visit, and so is its `trigger`: no earlier than the newest push
-  that the events show, also one to the same commit, and later than the place where the
-  lander saw the receiver name another visit than before. The receiver names no push, so
-  one that was told of before that place proves nothing. Of the first visit that the lander
-  saw, the events alone decide. One that puts an older note on record does not count, and
-  line 1 names both places. The coordinator does not ask again yet (#4305), so such a change
-  waits until it sees another visit, or until the operator's `merge`.
+- The designer's request, turn and answer, the final review request and turn, and the
+  receipt use the [receiver move time and EVT bounds](attempt.md#attempt). A late
+  observation does not disqualify a Ready or opening stored after the move. A new
+  push to the same commit starts another visit. The designer's request can record
+  an older note, so a fact stored after the move must also prove its trigger was
+  in this visit. The push itself can be that trigger.
+- With an older receiver that gives no time, the designer's request can predate
+  the first observation. On a later visit its trigger must follow the observation.
+  A repeated Ready does not renew the read (see #7703).
 - The designer is the only one that `doc.rules` names now.
 - That designer's topic of the task sent `evt.roles.done` with the PR, the head, the
   decision's ID as `about.step` and the note's ID as `about.ask`. A helper's completion
@@ -40,6 +42,13 @@ holds, line 1 is `missing` and no gate is asked for. Each check asks all of this
 - It came between the start and the clean end of one turn, on one bridge, that took the
   note in and could not write (`can_write` false).
 - That bridge is not revoked, or only through a place before the `trigger`.
+
+After `figures.not_ready_seconds`, `landing` names each PR still blocked by
+the same rejected read, stale review or stale sign-off, even when needed only
+to join a train. A designer who wrote the change or whose turn ended without
+a passing read needs attention. Waiting for a turn to finish or a replacement
+build to pass starts no timer. Following another lander clears
+the local warnings and timers.
 
 A later `evt.roles.blocked` or a turn of the designer that could write undoes it.
 
@@ -108,10 +117,10 @@ document shows its removal by the owner of the pull request's repository.
 
 - A moved issue counts under every name that the document gives it: for a
   `risk-high` once seen, for owner questions and for its events.
-- Before each attempt the lander sends one `req.forge.refresh-risk` under
+- Before each attempt the lander sends `req.forge.refresh-risk` under
   its lease, with a new ID. It takes other requests and events while it waits, and a `drop`
   then ends the attempt before it begins. Both checks of the attempt need the document of that
-  answer, at that revision, for this head and this stay at it. Its revision is
+  final answer, at that revision, for this head and this stay at it. Its revision is
   the last thing read from the hub before the push. A retry or a restart
   before the push asks again. Recovery after a push does not.
 - An event about the change that is delivered after the last read of the EVT
@@ -122,7 +131,16 @@ document shows its removal by the owner of the pull request's repository.
   unknown labels leave line 1 `missing`, and the ask waits. So does an event
   after the document's `through` that makes the forge read again. A comment or
   a review on the pull request is one: its text can name a closing issue.
-- An unknown history keeps the floor at tier 3. It holds up nothing else.
+- An unknown history keeps the floor at tier 3. For a train member with
+  incomplete history the lander asks again. Each request has its own
+  `risk_seconds` window within the lease. Two reads with the same gap
+  keep the member and its dependants queued while the rest get a new gate.
+  Line 9 names the PR and remembered labels, including those of unknown order.
+  The lander revisits held roots in rotation, even without an event.
+  It waits `retry_seconds` after each attempt before trying the next root.
+  If a retry cannot determine the visit, the next request still names the
+  stay saved with the hold. A complete read clears the risk hold. Dispatch
+  still asks for fresh evidence.
 - A label in the document's own memory (`seen`) is not cleared, also not by
   the owner's removal, which can be older than the sighting. Where the memory
   is not whole, any label may have been seen: only a removal by the owner with

@@ -492,6 +492,7 @@ impl Lander {
             schema::accepts("evt.lander.status.v1", &body),
             "invalid land status"
         );
+        let body = Report::new(body, &standing);
         if lane.told.get(id) != Some(&body) {
             if let Err(e) = self.tell(&ask, &body).await {
                 let why = redact(&e.to_string());
