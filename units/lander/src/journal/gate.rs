@@ -21,7 +21,7 @@ use crate::{
     review_judge::{Judgement, Limits, Outcome, judge_early, judge_with},
     review_policy::PolicyDoc,
     risk,
-    standing::{Broken, Standing, Status, ends, fails, on},
+    standing::{Broken, Minimum, Standing, Status, ends, fails, on},
 };
 use anyhow::{Context, Result, ensure};
 use futures::future::LocalBoxFuture;
@@ -754,6 +754,17 @@ impl Gate<'_> {
             ),
             _ => None,
         };
+        let mut minimum = None;
+        let tier = tier.map(|read| {
+            let (assessed, text, questions) = read?;
+            if let Err(e) = &assessed
+                && text == settings
+            {
+                let gap = e.downcast_ref::<crate::tier::Shortfall>();
+                minimum = gap.map(|gap| gap.minimum);
+            }
+            anyhow::Ok((assessed?, text, questions))
+        });
         // Where the tier is unknown, the review is required.
         let waived = match &tier {
             Some(Ok((tier, read, _))) if !tier.review_receipt && *read == settings => {
@@ -929,10 +940,17 @@ impl Gate<'_> {
             );
             Ok(())
         };
-        st.take(6, merge.await);
+        let unmoved = st.take(6, merge.await).is_some();
         let same = std::fs::read_to_string(self.settings).is_ok_and(|s| s == settings);
         if !same {
             st.take::<()>(1, Err(anyhow::anyhow!("landing settings changed")));
+        }
+        if let (Some(tier), Some((at, _)), true) = (minimum, &risk, unmoved && same) {
+            st.minimum = Some(Minimum {
+                tier,
+                main: staged.main.clone(),
+                risk: at.clone(),
+            });
         }
         let asked = self.asked.map_err(|why| anyhow::anyhow!("{why}"));
         if let (Some(asked), Some((risk, _))) = (st.take(6, asked), &risk) {

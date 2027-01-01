@@ -279,6 +279,7 @@ impl Lander {
         let mut judged =
             Box::pin(self.judge(lane, s, ask, said, (&view, task), path_failure, survey)).await?;
         judged.batch = Some(lane.batch);
+        judged.onward = judged.standing.minimum.is_some().then(|| view.onward());
         Ok((asked, view, judged))
     }
 
@@ -500,7 +501,7 @@ impl Lander {
                 judged.stands = false;
             }
         }
-        let body = judged.status(ask, place)?;
+        let body = Box::pin(self.status_now(ask, &mut judged, place)).await?;
         let end = judged.standing.end();
         let waits = end.is_none() && !judged.standing.holds();
         let news = lane.told.get(&ask.request) != Some(&body);

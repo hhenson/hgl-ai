@@ -223,6 +223,8 @@ impl Lander {
                 let standing = &mut group.judged(ask)?.standing;
                 standing.replace(item, why);
                 standing.replace(9, on(9, line));
+                // It was of the change before, and a moved head leaves no event here.
+                standing.minimum = None;
                 found.left = true;
             }
             all.push(found);
@@ -349,6 +351,7 @@ impl Lander {
             .judge_again(lane, s, ask, &answered, &view, path_failure)
             .await?;
         judged.batch = Some(lane.batch);
+        judged.onward = judged.standing.minimum.is_some().then(|| view.onward());
         judged.standing.word = lane.words.get(&ask.request).cloned();
         let flow = judged.standing.flow.clone().filter(|f| f.mark.is_some());
         let eligible = judged.stands

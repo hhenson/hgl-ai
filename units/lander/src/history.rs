@@ -1807,6 +1807,19 @@ impl View {
         concerns(m, &self.repo, self.issue, self.pr) || names_one(m, &self.issues)
     }
 
+    /// The same change with no facts yet, for what comes after this view.
+    pub(crate) fn onward(&self) -> Self {
+        Self {
+            repo: self.repo.clone(),
+            issues: self.issues.clone(),
+            events: Vec::new(),
+            passed: Vec::new(),
+            unproved: None,
+            stored: self.stored.clone(),
+            ..*self
+        }
+    }
+
     /// Read each place up to `place`, in order, without a consumer. `true`: a
     /// fact about this change arrived. `Err`: a place holds nothing readable.
     pub async fn extend(&mut self, hub: &dyn Hub, place: u64) -> Result<bool> {
