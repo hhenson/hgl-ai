@@ -16,6 +16,33 @@ use tokio::sync::watch;
 /// The check of `health.v1` that says how far the reading is.
 const CHECK: &str = "picture";
 
+/// How far the counted step in work is, and since when.
+struct Far {
+    what: String,
+    done: usize,
+    total: usize,
+    /// The step at two times, a minute or more apart once it has run that long. The rate
+    /// counts from the first, so it is that of the last one to two minutes.
+    marks: [(Time, usize); 2],
+}
+impl Far {
+    fn told(&self, now: Time) -> String {
+        let (since, before) = self.marks[0];
+        let left = self.total.saturating_sub(self.done);
+        let seconds = (now - since).as_seconds_f64();
+        let mut told = format!("{} of {} {}, {left} left", self.done, self.total, self.what);
+        if seconds >= 1.0 {
+            let rate = (self.done - before) as f64 / seconds;
+            told += &format!(", {rate:.1} a second");
+            if rate > 0.0 {
+                let minutes = (left as f64 / rate / 60.0).ceil();
+                told += &format!(", {minutes} min to go at that");
+            }
+        }
+        told
+    }
+}
+
 #[derive(Default)]
 struct Now {
     /// No event and no way is taken now.
@@ -36,9 +63,50 @@ struct Now {
     beside: bool,
     /// The pace of the last rules that were read, which a round in work takes too.
     pace: Option<BesideReads>,
+    /// That of the service, from its start on.
+    clock: Option<Arc<dyn Clock>>,
+    /// Of the round beside the writer that is in work.
+    far: Option<Far>,
     /// When the next entry's turn is. It outlasts a round, so that short ones do not
     /// each begin with a read at once.
     turn: Option<Time>,
+}
+
+impl Now {
+    fn count(&mut self, what: &str, done: usize, total: usize) {
+        self.step = format!("{done} of {total} {what}");
+        let Some(clock) = self.clock.as_ref().filter(|_| self.beside) else {
+            return;
+        };
+        let mark = (clock.now(), done);
+        match &mut self.far {
+            Some(far) if far.what == what && far.done <= done => {
+                (far.done, far.total) = (done, total);
+                if mark.0 - far.marks[1].0 >= Duration::minutes(1) {
+                    far.marks = [far.marks[1], mark];
+                }
+            }
+            far => {
+                *far = Some(Far {
+                    what: what.into(),
+                    done,
+                    total,
+                    marks: [mark; 2],
+                });
+            }
+        }
+    }
+    /// With the real rate beside the one allowed, so that a slow hub shows (hgl-ai#8079).
+    fn standby_told(&self) -> String {
+        let mut told = "standby: reading".to_owned();
+        if let (Some(far), Some(clock)) = (&self.far, &self.clock) {
+            told += &format!(", {}", far.told(clock.now()));
+            if let Some(pace) = self.pace {
+                told += &format!("; beside_reads_per_second is {}", pace.0);
+            }
+        }
+        told
+    }
 }
 
 /// How many entries of the index a second a reading beside the writer takes at most:
@@ -111,7 +179,9 @@ impl Reading {
     }
     /// The entries are read beside the writer, at the pace of the setting. Until the drop.
     pub fn beside(&self) -> Beside<'_> {
-        self.now().beside = true;
+        let mut now = self.now();
+        (now.beside, now.far) = (true, None);
+        drop(now);
         Beside(self)
     }
     /// Wait until the next entry of the index may be read. The turn is taken only as it
@@ -142,8 +212,9 @@ impl Reading {
     fn now(&self) -> MutexGuard<'_, Now> {
         self.now.lock().unwrap_or_else(PoisonError::into_inner)
     }
-    pub fn begin(&self, standby: bool) {
+    pub fn begin(&self, clock: Arc<dyn Clock>, standby: bool) {
         let mut now = self.now();
+        now.clock = Some(clock);
         now.standby = standby;
         now.busy = true;
         now.starting = true;
@@ -201,7 +272,7 @@ impl Reading {
     /// `done` of `total` are done. The fold itself waits for nothing, so this
     /// also lets the service answer.
     pub async fn step(&self, what: &str, done: usize, total: usize) {
-        self.now().step = format!("{done} of {total} {what}");
+        self.now().count(what, done, total);
         if done % self.policy.turn == self.policy.turn - 1 {
             tokio::task::yield_now().await;
         }
@@ -218,7 +289,7 @@ impl Reading {
             why.unwrap_or_default()
         );
         let mut checks = vec![if now.standby {
-            Check::ok(CHECK, "standby: reading")
+            Check::ok(CHECK, now.standby_told())
         } else if now.starting {
             // Deploy asks once it has the `up`, which comes after this.
             Check::fail(CHECK, far, wait)
@@ -276,7 +347,7 @@ pub(super) struct Beside<'a>(&'a Reading);
 impl Drop for Beside<'_> {
     fn drop(&mut self) {
         let mut now = self.0.now();
-        now.beside = false;
+        (now.beside, now.far) = (false, None);
         now.whole = None;
     }
 }
@@ -503,6 +574,34 @@ mod tests {
     use hgl_ai_kit::{Ctx, Handled, Service, Unit, hub::memory::MemoryHub};
     use serde_json::json;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[tokio::test]
+    async fn a_standby_tells_its_real_rate_and_what_is_left() {
+        let (_, clock) = MemoryHub::scripted();
+        let reading = Reading::default();
+        let told = || reading.checks()[0].detail.clone();
+        reading.begin(Arc::new(clock.clone()), true);
+        reading.pace(BesideReads::default());
+        let beside = reading.beside();
+        assert_eq!(told(), "standby: reading");
+        // A quick minute, then a hub that gives a tenth of what the rule allows.
+        for (done, seconds) in [(0, 60), (60_000, 60), (66_000, 60), (72_000, 0)] {
+            reading.step("events read", done, 100_000).await;
+            clock.advance(Duration::seconds(seconds));
+        }
+        assert_eq!(
+            told(),
+            "standby: reading, 72000 of 100000 events read, 28000 left, 100.0 a second, \
+             5 min to go at that; beside_reads_per_second is 1000"
+        );
+        // One that gives nothing more shows too.
+        clock.advance(Duration::minutes(9));
+        assert!(told().contains(" 10.0 a second"), "{}", told());
+        reading.step("events folded", 0, 100_000).await;
+        assert!(told().contains("100000 left;"), "{}", told());
+        drop(beside);
+        assert_eq!(told(), "standby: reading");
+    }
 
     #[derive(Default)]
     struct Recovers(AtomicBool);

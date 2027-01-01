@@ -2649,7 +2649,7 @@ async fn listen(
     projector: &Projector,
     standby: bool,
 ) -> hgl_ai_kit::hub::Result<(hgl_ai_kit::Running, reading::Gate)> {
-    projector.0.reading.begin(standby);
+    projector.0.reading.begin(hub.clock(), standby);
     let (gated, gate) = reading::gate(hub, projector.clone(), standby);
     let running = Service::new("state", env!("CARGO_PKG_VERSION"), gated)
         .consume(&schema::events())

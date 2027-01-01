@@ -560,7 +560,10 @@ can make the saved head exceed the hub document limit.
 ### Beside a running state
 
 When two versions that support handoff overlap, the second publishes `up` at once.
-Its `picture` check is OK with `standby: reading`. It answers health, returns
+Its `picture` check is OK with `standby: reading`. In a round it adds how far the step is,
+what is left, the real rate of the last one to two minutes and the rule, as
+`412000 of 1540000 events read, 1128000 left, 640.0 a second, 30 min to go at that;
+beside_reads_per_second is 1000`. The fold and the save count on their own. It answers health, returns
 other requests and leaves the event consumer to the writer. It folds the history
 beside the writer. Each round adds what came since the previous one.
 
@@ -606,8 +609,10 @@ Lease loss ends the drain immediately.
 - It reads at most `beside_reads_per_second` entries of the index a second, from 1 to
   10,000, with a default of 1,000. The limit holds across rounds. At the default 1.54
   million entries take 26 minutes, and the fold comes after that. A full read with no limit
-  did 1,250 a second with its fold and save, on a copy of the hub and with no writer beside
-  it (hgl-ai#7968). What the live hub bears is not measured.
+  did 1,250 a second with its fold and save, on a copy of the hub with nothing else running
+  (hgl-ai#7968). So 1,000 is no measurement of a live hub. Watch `picture` in the health of
+  the standby at a roll-out. Where its rate stays well below the rule, or the writer falls
+  behind, lower `beside_reads_per_second`: the round in work takes it within a minute.
   Pacing applies to the beside reader's index entries. A part of old events counts as one.
 - It saves after the first round, and then as often as the writer. A standby that
   is cut short in a full read has saved nothing of it. If its fold has no picture from

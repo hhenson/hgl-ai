@@ -787,7 +787,8 @@ async fn a_stop_waits_for_the_reader_and_only_the_successor_takes_the_tail() {
         2
     );
     let check = standby.checks(&c).await;
-    assert_eq!(check[0].detail, "standby: reading");
+    let far = "standby: reading, 0 of ";
+    assert!(check[0].detail.starts_with(far), "{}", check[0].detail);
     assert_eq!(check[0].level, hgl_ai_kit::Level::Ok);
     let (mut tickets, asked) = ask_to_stop(&c, &first).await;
     // A full lease passes while the reader is behind. The same owner
@@ -951,10 +952,9 @@ async fn standby_up(bus: &MemoryHub, count: usize) {
             == count
     })
     .await;
-    assert_eq!(
-        saved::health(&bus.connect("operator")).await["detail"],
-        "standby: reading"
-    );
+    let check = saved::health(&bus.connect("operator")).await;
+    let detail = check["detail"].as_str().unwrap();
+    assert!(detail.starts_with("standby: reading"), "{detail}");
 }
 
 #[tokio::test]
@@ -1438,13 +1438,26 @@ async fn the_writer_waits_past_two_hours_for_a_slow_read_that_new_rules_speed_up
     let slow = json!({"state":{"beside_reads_per_second":1}});
     let slow = rules.doc_create(name, slow).await.unwrap();
     let began = clock.now();
-    let standby = serve(counted.clone(), paced(), None, futures::stream::pending());
+    let fold = paced();
+    let standby = serve(
+        counted.clone(),
+        fold.clone(),
+        None,
+        futures::stream::pending(),
+    );
     let new = tokio::spawn(passing(clock.clone(), Duration::milliseconds(500), standby));
     let _asked = ask_to_stop(&c, &first).await;
     clock.until(began + Duration::minutes(130)).await;
     let read = entries(&counted).len();
     assert!((7_000..=7_810).contains(&read), "{read}");
     assert!(!old.is_finished());
+    // Its health has the rule in force and the rate that comes of it.
+    let told = fold.checks(&c).await[0].detail.clone();
+    assert!(told.ends_with("; beside_reads_per_second is 1"), "{told}");
+    assert!(
+        told.contains(", 1.0 a second") || told.contains(", 0.9 a second"),
+        "{told}"
+    );
     // The same round takes the new pace.
     let fast = json!({"state":{"beside_reads_per_second":10_000}});
     rules.doc_update(name, fast, slow).await.unwrap();
