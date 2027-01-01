@@ -423,8 +423,15 @@ has no bridge.
 ## The free room and the trees of the host
 
 `src/host.rs` publishes `evt.bridge.host` at the start and then `host_every_s`
-after each one (#3893). It has a task of its own, with one listing at a time, so a
-slow one delays no turn.
+after each one (#3893). It has a task of its own, with one listing for it at a time,
+so a slow one delays no turn.
+
+No decision of the bridge needs a tree's size: only this event has them, for the
+watcher's disk check. What the bridge itself needs is who has each tree, to free those
+of turns that were cut short. So a start first asks `tree list --local --no-size --json`,
+which walks no tree, and again at each beat of 30 s until a listing was good (#8586).
+The listing with the sizes starts after the first answer, and runs beside any retry. It
+takes minutes on a host with many trees.
 
 - `trees` is `hgl-ai tree list --local --json`, by the front on the PATH as `roles`
   calls it, without the paths and what the event has no field for.
@@ -437,8 +444,8 @@ slow one delays no turn.
   listing until it is `host_every_s` old. One that the contract or the hub refuses
   waits for `host_every_s`.
 - A listing has no limit. Health's `host` warns once it takes longer than
-  `host_every_s`, and otherwise shows the last failure and when the hub last took
-  an event.
+  `host_every_s`, and otherwise shows the last failure, when the hub last took
+  an event, and when the listing that measured its sizes began.
 - Not stated: `memcap_gb`, `min_free_gb` (`doc.rules` has it), `bridge`
   (`evt.bridge.up`), power and accounts.
 

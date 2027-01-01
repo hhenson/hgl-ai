@@ -132,8 +132,8 @@ esac
 "#;
 
 /// The front, as the bridge finds it on the PATH: `tree list` of a host with one
-/// tree. It waits while the pipe `trees` is there and not written to. The file `user`
-/// has the user of the tree. The pipe `freed` is given what `tree free` is asked.
+/// tree. With the sizes it waits while the pipe `trees` is there and not written to. The
+/// file `user` has the user of the tree. The pipe `freed` is given what `tree free` is asked.
 const FRONT: &str = r#"#!/usr/bin/env bash
 if [ "$1 $2 $3" = "tree free --request" ]; then
   request=$(cat "$4")
@@ -143,11 +143,16 @@ if [ "$1 $2 $3" = "tree free --request" ]; then
   printf '{"key":"%s","freed":true}\n' "$key"
   exit
 fi
-[ "$*" = "tree list --local --json" ] || exit 2
-if [ -p "DIR/trees" ]; then read -r _ < "DIR/trees"; fi
+case "$*" in
+"tree list --local --no-size --json") sizes= ;;
+"tree list --local --json")
+  if [ -p "DIR/trees" ]; then read -r _ < "DIR/trees"; fi
+  sizes='"size_bytes":912,"build_bytes":null,' ;;
+*) exit 2 ;;
+esac
 user=
 if [ -f "DIR/user" ]; then user="\"user\":$(cat "DIR/user"),"; fi
-echo '[{'"$user"'"host":"HOST","key":"HOST=demo=12","kind":"task","task":{"repo":"demo","issue":12},"path":"DIR/work/demo-12","branch":null,"created_at":"20261217T000000Z","size_bytes":912,"build_bytes":null,"age_secs":60}]'
+echo '[{'"$user"'"host":"HOST","key":"HOST=demo=12","kind":"task","task":{"repo":"demo","issue":12},"path":"DIR/work/demo-12","branch":null,"created_at":"20261217T000000Z",'"$sizes"'"age_secs":60}]'
 "#;
 
 /// The pack's program, one level above this test, else the one that Cargo
@@ -978,10 +983,14 @@ async fn a_listing_that_does_not_end_delays_no_turn() {
 }
 
 /// No document names the turn that has the tree any more: the first listing does
-/// (hgl-ai#5032).
+/// (hgl-ai#5032). It does not wait for the sizes, nor does the next turn in that tree
+/// (hgl-ai#8586).
 #[tokio::test]
 async fn a_start_frees_the_tree_of_a_turn_that_only_the_listing_names() {
     let rig = Rig::new().await;
+    let trees = rig.pipe("trees");
+    let mut turns = rig.events("turns", "evt.bridge.turn").await;
+    let mut rooms = rig.events("rooms", "evt.bridge.host").await;
     let user = json!({"kind":"turn","seat":worker(),
         "turn":format!("20261216T220800Z-{HOST}-impl-demo-12-1-1")});
     fs::write(rig.dir.path().join("user"), user.to_string()).unwrap();
@@ -990,6 +999,14 @@ async fn a_start_frees_the_tree_of_a_turn_that_only_the_listing_names() {
     let running = Program::start(&rig);
     let asked: Value = serde_json::from_str(&freed.await.unwrap()).unwrap();
     assert_eq!(asked, json!({"key":format!("{HOST}=demo=12"),"user":user}));
+    rig.bind().await;
+    rig.note("first", "note.assign").await;
+    let ended = next(&mut turns, |b| b["phase"] == "ended").await;
+    assert_eq!(ended.body["outcome"], "clean", "{}", ended.body);
+    assert!(rig.published("evt.bridge.host").await.is_empty());
+    fs::write(&trees, "go\n").unwrap();
+    let room = next(&mut rooms, |_| true).await;
+    assert_eq!(room.body["trees"][0]["size_bytes"], 912);
     rig.bind().await;
     assert!(running.stop().success());
 }

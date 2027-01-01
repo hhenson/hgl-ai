@@ -51,7 +51,7 @@ pub(super) enum Freed {
 }
 
 pub(super) enum Step {
-    /// The users in the first listing, each with the key of its tree.
+    /// The users in the first good listing, each with the key of its tree.
     Listed(Vec<Value>),
     Freed(Claim, Freed),
 }
@@ -76,7 +76,7 @@ impl Shown {
             NAME,
             rows.into_iter().collect::<Vec<_>>().join("; "),
             "it is tried again every 30 s; if it stays, look at the processes of that task \
-             and at `hgl-ai tree list --local --json` on the host",
+             and at `hgl-ai tree list --local --no-size --json` on the host",
         )
     }
 }
