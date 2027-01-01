@@ -1026,23 +1026,38 @@ is a kind of its own, `note.main-failure.v1`, and `note.escalate.v1` stays as it
 The action is not `escalate`: the note of an applied `escalate` is `note.escalate`, and
 `req.coordinator.again` answers one.
 
+The ids in the examples come from these outcome ids, hashed as UTF-8 with no newline:
+
+| Example of the note, and of the decision with `main-failure-` before it | `env.id` of the outcome |
+| --- | --- |
+| `tests` | `demo-main-linux-tests-01` |
+| `build` | `demo-main-macos-build-01` |
+| `test-in-failing-step` | `demo-main-linux-tests-02` |
+
 **What counts.** The outcomes are `evt.builder.built.v5` and `evt.tester.verdict.v3`.
 
 - A streak is of a step or of a test. Its key is the repository, the unit, the platform pair,
   `build` or `test` for the kind of outcome, the step's name and, for a test, its name in
   `tests.failures`. No id of a run, a build or a batch is in it, so it is the same for each
   main. Each step that fails has its streak, and each test that is named has its own.
+- An entry of `tests.failures` whose name is its step's is the step's failure: the tester
+  could read no failed test. It names no test, so it has no streak of its own and no test
+  line in the text, and it does not count as a name below.
 - It starts with the first `fail` and ends with the next known pass of the same key. Each
   outcome counts once, by its `env.id`.
 - A step passed where its row says `pass`.
-- A test passed where the outcome proves it. The step's row has counts, `tests.failures`
-  names as many tests of the step as its `failed`, this test is not among them, and either
-  `skipped` is 0 or the step's `cases.names` has the test. A test that is gone from a step
-  with nothing skipped counts as passed.
-- Anything else leaves a test unknown: no counts, or a test that may have been skipped. Its
-  streak stays open and its last known pass stays as it was. If it fails again, that is the
-  same streak. The step's own streak does not rest on this: once the step passed, its next
-  failure is told.
+- A test passed only where the outcome proves it. The step's row has counts,
+  `tests.failures` names as many tests of the step as its `failed`, this test is not among
+  them, and one of these holds:
+  - The row says `pass` and `skipped` is 0. Only here does a test that is gone count as
+    passed.
+  - The step's `cases.names` has the test, in the same spelling as in `tests.failures`.
+    Today the tester adds the program to a failure's name and not to a case's. Another
+    spelling proves nothing.
+- Anything else leaves a test unknown: no counts, a test that may have been skipped, or one
+  that a failed step may not have reached. Its streak stays open and its last known pass
+  stays as it was. If it fails again, that is the same streak. The step's own streak does
+  not rest on this: once the step passed, its next failure is told.
 - Skipped, not-run and stopped work neither starts nor ends a streak. Nor does an outcome of
   an older main than the newest one counted for the same unit and pair.
 - One decision has every streak that starts with one outcome. A later main that fails in
@@ -1053,10 +1068,14 @@ skipped, and no names. The step's streak ends and A is unknown. If A fails on ma
 step starts a new streak, and the one decision names the step. A is listed there with its
 last known pass, from before main 1.
 
+If instead the step fails on main 2 in another test B and ends before it reaches A, B is
+told and A is unknown, also with `skipped` 0. If A then fails on main 3, nothing is told.
+
 **The text.** An entry for each step that failed and has a new streak, its own or a test's,
 and under it its tests: each with a new streak and, where the step's is new, each other that
 failed. Every entry has its own last known pass, since a test can pass while its step still
-fails: see `test-in-failing-step` in the examples.
+fails. In the example `test-in-failing-step`, `parse::tabs` passed on a main where the step
+failed. That rests on `cases.names` of that main's outcome.
 
 **Order and replay.** The coordinator keeps a record of each decision: its id, text and
 recipient, its streaks, and for the decision and the note each `pending` or `confirmed`.
