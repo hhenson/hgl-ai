@@ -64,7 +64,7 @@ impl Lander {
         r: &'f Repo,
         s: &'f Settings,
         group: Group<'f, 'a>,
-    ) -> futures::future::LocalBoxFuture<'f, Result<Option<u64>>> {
+    ) -> futures::future::BoxFuture<'f, Result<Option<u64>>> {
         Box::pin(self.recheck_all(lane, r, s, group))
     }
 
@@ -324,7 +324,7 @@ impl Lander {
         answered: &'f Asked,
         view: &'f View,
         path_failure: Option<(String, anyhow::Error)>,
-    ) -> futures::future::LocalBoxFuture<'f, Result<Judged>> {
+    ) -> futures::future::BoxFuture<'f, Result<Judged>> {
         let pull = crate::history::task_through(&view.events, &ask.repo, ask.pr, view.through);
         let seen = (view, pull.visit_task());
         let work = self.judge(lane, s, ask, Ok(answered), seen, path_failure, None);
