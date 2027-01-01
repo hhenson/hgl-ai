@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "Level: the task's. Main test lifecycle, whoever started the run. By is who started its batch: operator where the build record has asked.request, builder where it has asked.event (reader check). Ended follows a verdict, with passed true only for a passing verdict and false for fail or skipped. A skipped run has zero passed and failed tests. Work that could not run or was stopped publishes evt.tester.not_run instead of ended.",
+  "description": "Level: the task's. Main test lifecycle. Carries every run of main and no other, whoever started it. By is who started its batch: operator where the build record has asked.request, builder where it has asked.event (reader check). Ended follows a verdict, with passed true only for a passing verdict and false for fail or skipped. A skipped run has zero passed and failed tests. Work that could not run or was stopped publishes evt.tester.not_run instead of ended.",
   "type": "object",
   "properties": {
     "run": {

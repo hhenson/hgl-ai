@@ -44,7 +44,13 @@ A shape shared by every unit has a bare name in `common/`: `envelope.v1`, `reply
    than two versions named.
 
 Contracts older than this rule may break 1, 2 and 4; their next change-over brings them
-in line.
+in line. The operator allowed these exceptions, and a further one is asked for again:
+
+- `doc.builder.build` and `evt.tester.run`: work of main has a version of its own, v7 and
+  v4, and other builds and runs keep theirs. hgl-ai#8517 ends it.
+- `evt.watcher.stall` may stand in four versions until the old ones are gone from the hub.
+  The last one leaves the stream 14 days after the watcher writes v9 alone. hgl-ai#8518
+  ends it, and holds the date.
 
 Enforced today:
 
@@ -1181,13 +1187,16 @@ the new kind beside it.
 v9 replaces v7 and v8, which no unit writes. The notifier reads v8 (hgl-ai#8100) and v8
 refers to v7, so both stay until no reader names v8.
 
-1. State and the notifier read v9 beside v2, v4 and v6 (hgl-ai#8452). One that reads v7 or
+1. State and the notifier read v9 beside v2, v4 and v6 (hgl-ai#8452): four versions, by the
+   exception in [when a version goes](#when-a-version-goes). One that reads v7 or
    v8 takes v9 in its place, in the same landing: the watcher provides v2, v4 and v6 alone,
    so the hub holds neither. The next change of the contracts then deletes v7 and v8.
 2. With its first `train_held` or `bucket_size` the watcher writes v9 for every kind, and
-   v2, v4 and v6 no more.
-3. State and the notifier drop v2, v4 and v6 once the hub holds none, and the next change of
-   the contracts deletes them.
+   v2, v4 and v6 no more. It keeps those in `provides` while a reader consumes them, since
+   deploy holds its roll else.
+3. 14 days after step 2 runs everywhere the stream holds no v2, v4 or v6. Then State and the
+   notifier drop them, the watcher takes them out of `provides`, and a change of the
+   contracts deletes them (hgl-ai#8518).
 
 ## Full runs of a fixed main
 
@@ -1416,16 +1425,20 @@ every main run, and after its step below the new one for every main run.
 
 1. Every reader of main builds takes `doc.builder.build.v7` beside v5: the builder, the
    tester and the console. Every reader of main runs takes `evt.tester.run.v4` beside v2;
-   today no unit reads v2. A reader tells the two starts apart by `asked`, not by the version.
+   today no unit reads v2. A reader takes the version from the message: `v` of the record
+   or `env.v` of the event, never from the other content. A record without `v` is older than
+   v7. The two starts are told apart by `asked`, not by the version.
 2. The builder writes v7 and the tester v4, each for the operator's runs too. An open v5
-   record is finished as v5.
+   record is finished as v5. Each keeps the old version in `provides` while a unit consumes it.
 3. Only then may `builder.main_after_landing` be turned on. Before it no version that is
    written can hold such a build.
 4. Each reader drops v5 and v2 once the hub holds none, and the next change of the contracts
    deletes them.
 
 They replace build v6 and run v3, which held a landing's runs alone and which no unit named.
-Builds and runs that are not of main keep their own versions.
+Builds and runs that are not of main keep their own versions, by the exception in
+[when a version goes](#when-a-version-goes), until hgl-ai#8517 brings all to one.
+Each version's description says which builds or runs carry it.
 
 ### The controller's note of a failure
 
