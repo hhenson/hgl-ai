@@ -220,6 +220,9 @@ pub struct Envelope {
     /// Set only by the hub on delivery from the unit's private pass subject.
     #[serde(skip)]
     pub(crate) passed: bool,
+    /// Original REQ sequence carried privately on a pass. An older program passes none.
+    #[serde(skip)]
+    pub(crate) origin: Option<u64>,
     /// Of a request that is passed: how often its choice of host was changed. Each choice
     /// has a copy of its own at the hub, which stores one pass once. Never sent.
     #[serde(skip)]
@@ -611,11 +614,52 @@ pub struct ReplyTarget {
     pub(crate) id: String,
     pub(crate) subject: String,
     pub(crate) binding: String,
+    /// Original REQ sequence. `None` where an older program passed the request or saved
+    /// this target: the reply then goes without one, and is heard by its binding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) origin: Option<u64>,
     pub(crate) place: Place,
     pub(crate) about: Option<About>,
 }
 
+#[derive(Clone, Copy)]
+enum ReplyWrite {
+    Replace,
+    IfEmpty,
+    Once,
+}
+
+impl ReplyWrite {
+    fn for_body(self, body: &Value) -> Self {
+        if crate::way::is_late(body) {
+            Self::IfEmpty
+        } else {
+            self
+        }
+    }
+}
+
 impl ReplyTarget {
+    /// Whether [`Hub::answer_once`] leaves the reply that is there, to the request `seq`
+    /// and stored `at`. Where an older program wrote no sequence on either side, only the
+    /// times are there to go by: a reply since this record was stored is to it or a later.
+    fn answered_by(&self, seq: Option<u64>, at: Option<Time>) -> bool {
+        match (self.origin, seq) {
+            (Some(own), Some(seq)) => seq >= own,
+            _ => self.place.accepted_at.is_some_and(|own| at >= Some(own)),
+        }
+    }
+
+    /// Whether this is `held`, also as an older program saved it, without the sequence.
+    fn is_of(&self, held: &Self) -> bool {
+        let origin = self.origin.and(held.origin);
+        *self
+            == Self {
+                origin,
+                ..held.clone()
+            }
+    }
+
     pub fn id(&self) -> &str {
         &self.id
     }
@@ -649,6 +693,11 @@ impl ReplyTarget {
     }
 }
 
+/// The refusal of an ask under an id whose reply is bound to other content.
+fn another_request(id: &str, kind: &str) -> HubError {
+    HubError::Invalid(format!("{id} names another request to {kind}"))
+}
+
 /// The form on the hub: the place is the hub's and is not in the bytes. A message is
 /// exactly `env` and `body` (`contracts/README.md`).
 #[derive(Serialize, Deserialize)]
@@ -673,6 +722,12 @@ pub(crate) fn binding(msg: &Message) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Whether a reply that carries `tag` is to the request record `seq`. One of an older
+/// program carries none and is heard by its binding alone.
+fn is_reply_to(tag: Option<u64>, seq: u64) -> bool {
+    tag.is_none_or(|n| n == seq)
+}
+
 enum NoteTarget<'a> {
     Legacy(&'a str),
     Seat(&'a Seat),
@@ -691,6 +746,10 @@ impl Message {
             id: self.env.id.clone(),
             subject,
             binding: binding(self),
+            origin: self
+                .env
+                .origin
+                .or_else(|| (!self.env.passed).then_some(self.place.seq)),
             place: self.place.clone(),
             about: self.env.about.clone().map(|mut about| {
                 about.extra.clear();
@@ -755,8 +814,17 @@ impl Message {
         Ok(m)
     }
 
+    /// A delayed pass can still be in the duplicate window when another
+    /// request under this id arrives. Include the original REQ sequence.
+    fn pass_id(&self) -> String {
+        format!(
+            "pass-{}-{}:{}:{}",
+            self.place.seq, self.env.moves, self.env.kind, self.env.id
+        )
+    }
+
     /// Only an unaddressed request of the unit itself can be passed.
-    fn to_host(&self, host: &str) -> Result<Self> {
+    pub(crate) fn to_host(&self, host: &str) -> Result<Self> {
         check_name("req", &self.env.kind)?;
         if self.env.host.is_some()
             || !is_host(host)
@@ -773,6 +841,7 @@ impl Message {
         let mut m = self.clone();
         m.env.host = Some(host.to_owned());
         m.env.passed = true;
+        m.env.origin = Some(self.place.seq);
         Ok(m)
     }
 
@@ -1016,6 +1085,7 @@ impl Draft {
             role: self.role,
             host: self.host,
             passed: false,
+            origin: None,
             moves: 0,
             until: None,
             reply: None,
@@ -1431,7 +1501,7 @@ pub trait Hub: Send + Sync {
     }
 
     /// Give an unaddressed request to one instance of this same unit, once for
-    /// its kind and id, and again where the kit moved it from an instance that is away.
+    /// each original request record and again for each move from an absent instance.
     /// The caller settles the original after this succeeds.
     async fn pass(&self, request: &Message, host: &str) -> Result<SendReceipt>;
 
@@ -1439,6 +1509,15 @@ pub trait Hub: Send + Sync {
     /// is `contracts/common/reply.v1`. It replaces the reply that the subject holds.
     /// The kit's own late refusal uses the same condition as [`Self::answer_if_empty`].
     async fn answer(&self, request: &Message, body: Value) -> Result<()>;
+
+    /// Keep the first reply to this request record. A later record under
+    /// the same id can supersede it. Redelivery cannot undo that later reply.
+    /// As with [`Self::answer`], a refusal as late replaces nothing.
+    async fn answer_once(&self, _request: &Message, _body: Value) -> Result<()> {
+        Err(HubError::Invalid(
+            "per-record replies are unsupported".into(),
+        ))
+    }
 
     /// Answer only if the subject still holds no reply when the hub applies the write.
     /// If a reply is already there, leave it in place and return success.
@@ -2216,6 +2295,10 @@ mod tests {
         let wire = Message::decode(&passed.encode(), passed.place.clone()).unwrap();
         assert_eq!(saved.binding, binding(&original));
         assert_eq!(saved.place, passed.place);
+        assert_eq!(saved.origin, Some(original.place.seq));
+        // An older program passes no sequence: that of the copy is not the asker's.
+        passed.env.origin = None;
+        assert_eq!(passed.reply_target().unwrap().origin, None);
         assert_ne!(saved.binding, binding(&wire));
     }
 
