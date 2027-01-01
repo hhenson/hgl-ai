@@ -4,6 +4,8 @@
 //! The kit holds no type of a unit's contract. A unit has its own and states the contract
 //! of each ([`Contract`]).
 
+use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex, PoisonError};
 
 use serde::Serialize;
@@ -28,7 +30,7 @@ pub trait Contract: Serialize + DeserializeOwned {
 }
 
 /// A record that is not of the contract `id`. Each fault is a path and the rule broken
-/// there. None has a value of the record, but a map's key is part of a path.
+/// there, and holds nothing of the record: no value, and `*` for a map's key.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("not {id}: {}", .faults.join("; "))]
 pub struct Refused {
@@ -37,18 +39,26 @@ pub struct Refused {
 }
 
 /// One for the process: it keeps each schema and pattern that it has read.
-static SCHEMAS: LazyLock<Mutex<Schemas>> = LazyLock::new(|| Mutex::new(Schemas::built()));
+static SCHEMAS: LazyLock<Mutex<Schemas>> =
+    LazyLock::new(|| Mutex::new(Schemas::built().hiding_keys()));
+
+/// The path of each schema by its contract's id, or why there is no telling.
+static IDS: LazyLock<Result<BTreeMap<String, PathBuf>, String>> =
+    LazyLock::new(|| built::by_id(built::schemas()));
 
 /// Read a document's value or a message's body: the schema check first, then the type.
 pub fn read<T: Contract>(value: &Value) -> Result<T, Refused> {
     let refused = |faults| Refused { id: T::ID, faults };
-    let Some((_, file)) = built::schemas().find(|(id, _)| *id == T::ID) else {
-        return Err(refused(vec!["no such contract in this program".into()]));
+    let file = match &*IDS {
+        Ok(ids) => ids
+            .get(T::ID)
+            .ok_or_else(|| refused(vec!["no such contract in this program".into()]))?,
+        Err(e) => return Err(refused(vec![e.clone()])),
     };
     let faults = SCHEMAS
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .validate(file.as_ref(), value);
+        .validate(file, value);
     if !faults.is_empty() {
         return Err(refused(faults));
     }
@@ -106,6 +116,7 @@ mod tests {
     use super::*;
     use crate::hub::{EVENTS, Place, Revision};
     use crate::testing::data;
+    use crate::testing::hub_process::OwnedDir;
     use crate::testing::player::Contracts;
 
     #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -197,6 +208,46 @@ mod tests {
         let refused = read::<Up>(&body).unwrap_err();
         assert_eq!(refused.faults.len(), 1, "{refused}");
         assert!(!refused.to_string().contains("54321"), "{refused}");
+    }
+
+    /// A map's key is of the record. The schema check by itself still tells it.
+    #[test]
+    fn a_refusal_hides_the_keys_of_a_map() {
+        let root = OwnedDir::new("kit-contract").unwrap();
+        let file = root.path().join("m.schema.json");
+        let schema = json!({"properties": {"named": {"type": "object",
+            "additionalProperties": {"properties": {"n": {"type": "integer"}}}}}});
+        std::fs::write(&file, schema.to_string()).unwrap();
+        let value = json!({"named": {"private\nkey": {"n": "x"}}});
+        let schemas = || Schemas::new(&[root.path().to_owned()]);
+        let hidden = schemas().hiding_keys().validate(&file, &value);
+        assert_eq!(hidden, ["/named/*/n: not of type \"integer\""]);
+        let told = schemas().validate(&file, &value);
+        assert_eq!(told, ["/named/private\nkey/n: not of type \"integer\""]);
+    }
+
+    /// `read` itself, on a contract with a map.
+    #[test]
+    fn read_hides_the_keys_of_a_map() {
+        #[derive(Debug, Serialize, Deserialize)]
+        struct Any {}
+        impl Contract for Any {
+            const ID: &'static str = "doc.deploy.host.v1";
+            const KIND: &'static str = "doc.deploy.host";
+            const V: u32 = 1;
+        }
+        let refused = read::<Any>(&json!({"active": {"private\nkey": []}})).unwrap_err();
+        let text = refused.to_string();
+        assert!(text.contains("/active/*: "), "{text}");
+        assert!(!text.contains("private"), "{text}");
+    }
+
+    #[test]
+    fn an_id_in_two_places_is_refused() {
+        let at = |dir: &str| ("x.v1".to_owned(), PathBuf::from(dir));
+        let refused = built::by_id([at("a"), at("b")]).unwrap_err();
+        assert_eq!(refused, "x.v1 is in a and b");
+        assert!(IDS.is_ok());
     }
 
     #[test]

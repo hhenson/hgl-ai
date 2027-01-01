@@ -1,9 +1,9 @@
 //! Checks a JSON value against a schema in the words that `contracts/README.md` allows:
 //! `type`, `properties`, `required`, `items`, `enum`, `const`, `pattern`, `minimum`,
 //! `maximum`, `minLength`, `maxLength`, `oneOf`, `$ref` to a file under `contracts/`,
-//! `description`, `default`, and `additionalProperties` with a schema, for a map.
-//! `$schema`, `description` and `default` are notes: a value is not checked against them,
-//! and no default is filled in. Nothing else is a word: a schema that uses one is refused,
+//! `description`, and `additionalProperties` with a schema, for a map. `$schema` is a
+//! note. The kit takes one word more, `default`, also a note: no value is checked against
+//! it and none is filled in. Nothing else is a word: a schema that uses one is refused,
 //! and so is `additionalProperties: false`, since a reader ignores what it does not know.
 //! No third-party validator.
 
@@ -55,6 +55,8 @@ pub struct Schemas {
     /// file could not be read, or that leads through a link is looked up again.
     names: HashMap<OsString, PathBuf>,
     patterns: HashMap<String, Result<regex::Regex, String>>,
+    /// Whether an error's path has `*` for a key that the schema does not name.
+    hide_keys: bool,
 }
 
 impl Schemas {
@@ -64,6 +66,16 @@ impl Schemas {
             files: HashMap::new(),
             names: HashMap::new(),
             patterns: HashMap::new(),
+            hide_keys: false,
+        }
+    }
+
+    /// With `*` in an error's path for each key of a map: such a key is of the value, and
+    /// the schema does not name it.
+    pub(crate) fn hiding_keys(self) -> Self {
+        Self {
+            hide_keys: true,
+            ..self
         }
     }
 
@@ -367,11 +379,12 @@ impl Schemas {
             }
             let props = map.get("properties").and_then(Value::as_object);
             for (name, field) in obj {
-                let sub = match props.and_then(|p| p.get(name)) {
-                    Some(sub) => sub,
+                let (sub, name) = match props.and_then(|p| p.get(name)) {
+                    Some(sub) => (sub, name.as_str()),
                     // A map: each value of a key that `properties` does not name.
                     None => match map.get("additionalProperties") {
-                        Some(sub) if sub.is_object() => sub,
+                        Some(sub) if sub.is_object() && self.hide_keys => (sub, "*"),
+                        Some(sub) if sub.is_object() => (sub, name.as_str()),
                         _ => continue,
                     },
                 };

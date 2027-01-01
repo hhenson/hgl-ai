@@ -3,6 +3,7 @@
 //! `Layout::built` open them. So an old and a new version of a unit on one host each read
 //! their own.
 
+use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
 /// Each file by its path from the root of the tree, `contracts/<unit>/<file>`, in order.
@@ -14,11 +15,28 @@ pub(crate) fn files() -> impl Iterator<Item = (&'static str, &'static str)> {
 }
 
 /// Each schema: its contract's id and its path in the tree.
-pub(crate) fn schemas() -> impl Iterator<Item = (&'static str, &'static str)> {
+pub(crate) fn schemas() -> impl Iterator<Item = (String, PathBuf)> {
     files().filter_map(|(path, _)| {
         let id = path.strip_suffix(".schema.json")?.rsplit('/').next()?;
-        Some((id, path))
+        Some((id.to_owned(), path.into()))
     })
+}
+
+/// The schemas by their contract's id. An id is in one place only.
+pub(crate) fn by_id(
+    schemas: impl IntoIterator<Item = (String, PathBuf)>,
+) -> Result<BTreeMap<String, PathBuf>, String> {
+    let mut ids = BTreeMap::new();
+    for (id, path) in schemas {
+        if let Some(first) = ids.insert(id.clone(), path.clone()) {
+            return Err(format!(
+                "{id} is in {} and {}",
+                first.display(),
+                path.display()
+            ));
+        }
+    }
+    Ok(ids)
 }
 
 /// The path of the file that `path` names, with its `..` taken out: the one key of a file.
