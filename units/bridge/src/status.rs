@@ -100,7 +100,7 @@ const UNENDED: &str = "the check `seat-documents` of `hgl-ai doctor` names the w
 
 /// The documents under `prefix` by the host that each names.
 async fn by_host(hub: &dyn Hub, prefix: &str) -> Result<BTreeMap<String, Value>> {
-    let docs = hub.doc_list(prefix, DOC_READS).await?.into_iter();
+    let docs = documents(hub, prefix).await?.into_iter();
     let named = |doc: Doc| Some((doc.value["host"].as_str()?.to_owned(), doc.value));
     Ok(docs.filter_map(named).collect())
 }
@@ -333,8 +333,8 @@ impl View {
             }
             docs
         } else {
-            places = hub.doc_list(place::PLACES, DOC_READS).await?;
-            hub.doc_list(seat::SEATS, DOC_READS).await?
+            places = documents(hub, place::PLACES).await?;
+            documents(hub, seat::SEATS).await?
         };
         for doc in docs {
             let name = seat::name_of(&doc.name).to_owned();

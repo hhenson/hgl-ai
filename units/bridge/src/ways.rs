@@ -325,7 +325,7 @@ async fn open_pulls(bus: &Bus, repo: &str, issue: u64) -> Result<Vec<(u64, Strin
     let token = kit::hub::key_token(repo).map_err(anyhow::Error::msg)?;
     let mut open = Vec::new();
     let prefix = format!("doc.state.pr.{token}.");
-    for doc in bus.hub.doc_list(&prefix, DOC_READS).await? {
+    for doc in documents(&*bus.hub, &prefix).await? {
         let pr = doc.value;
         let of = pr["task"]["repo"] == repo && pr["task"]["issue"] == issue;
         if of && pr["closed"] != true && pr.get("landed").is_none() {

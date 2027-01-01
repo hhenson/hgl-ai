@@ -270,7 +270,7 @@ impl SeatRt {
 impl Bridge {
     /// Read every place document before the first seat is taken. The watch is open by then.
     pub(super) async fn read_places(&mut self) -> Result<()> {
-        for doc in self.bus.hub.doc_list(PLACES, DOC_READS).await? {
+        for doc in documents(&*self.bus.hub, PLACES).await? {
             self.state.places.take(&self.bus, &doc);
         }
         Ok(())
@@ -341,6 +341,36 @@ mod tests {
         }
         assert_eq!(bridge.state.places.number(&first.name), Some(1));
         assert_eq!(bridge.state.places.number(&second.name), Some(2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn startup_skips_a_place_deleted_after_listing() {
+        let (mut bridge, player) = service::tests::maintenance().await;
+        let coordinator = player.connect("coordinator");
+        let gone = doc("a", 1, 1);
+        let kept = doc("b", 2, 2);
+        let at = coordinator
+            .doc_create(&gone.name, gone.value)
+            .await
+            .unwrap();
+        coordinator
+            .doc_create(&kept.name, kept.value)
+            .await
+            .unwrap();
+        let listed = player.hub.gate(&format!("keys:{PLACES}"));
+        {
+            let read = bridge.read_places();
+            tokio::pin!(read);
+            tokio::select! {
+                () = listed.reached() => {}
+                _ = &mut read => panic!("missed the place listing"),
+            }
+            coordinator.doc_delete(&gone.name, at).await.unwrap();
+            listed.open();
+            read.await.unwrap();
+        }
+        assert!(bridge.state.places.of("a").is_none());
+        assert_eq!(bridge.state.places.number(&kept.name), Some(2));
     }
 
     /// The key of a document is the seat's token. An older revision, as a watch can give

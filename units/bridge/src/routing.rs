@@ -131,11 +131,10 @@ async fn scan(bus: &Bus, id: &str) -> Result<Option<Doc>> {
         Ok(docs) => Ok(docs
             .into_iter()
             .find(|doc| ids(&doc.value).any(|i| i == id))),
-        Err(kit::HubError::Invalid(_)) => {
+        Err(_) => {
             let keys = bus.hub.doc_keys(seat::SEATS).await?;
             scan_keys(bus, id, keys).await
         }
-        Err(error) => Err(error.into()),
     }
 }
 
