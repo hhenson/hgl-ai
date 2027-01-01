@@ -204,7 +204,7 @@
         "at": {
           "type": "string",
           "pattern": "^[0-9a-f]{40}$",
-          "description": "Added (card), for a reviewer's turn: the head that the turn names. The tree is given only clean and at this head: on a host where the task is not worked tree puts it there. Added (hgl-ai#8146): where the task's tree is a writer's, or another user has it, the reader (a reviewer or a topic) gets a tree of its own in the task's place, at this head. The writer's tree is neither moved nor claimed, wherever it stands. `not-at-head` stays for a user that writes, and for a build."
+          "description": "Added (card), for a reader, a reviewer's or a topic's turn: the head that the turn names. The tree is given only clean and at this head: on a host where the task is not worked tree puts it there. Added (hgl-ai#8146): where the task's tree is a writer's, or another user has it, the reader (a reviewer or a topic) gets a tree of its own in the task's place, at this head. The writer's tree is neither moved nor claimed, wherever it stands. `not-at-head` stays for a user that writes, and for a build."
         },
         "merge": {
           "type": "object",
@@ -660,7 +660,7 @@
             "code": {
               "type": "string",
               "minLength": 1,
-              "description": "A short stable reason: `in-use` (another user has the checkout asked for, named in `error`; with `recover`, one that is not the turn it names), `not-at-head` (for a user that writes, or a build: the tree stands elsewhere; a tree from before hgl-ai#8146 also gives it to a reader on the host where the task is worked), `not-clean` (also where `create.branch` is not a kept writer's tree's own branch), `removed` (the place was removed at its task's end: tree makes no place for the life that ended, nor for one before it)."
+              "description": "A short stable reason: `in-use` (another user has the checkout asked for, named in `error`; with `recover`, one that is not the turn it names), `not-at-head` (for a user that writes, or a build: the tree stands elsewhere; a version of this command from before hgl-ai#8146 also answers a reader so, on the host where the task is worked), `not-clean` (also where `create.branch` is not a kept writer's tree's own branch), `removed` (the place was removed at its task's end: tree makes no place for the life that ended, nor for one before it)."
             },
             "id": {
               "type": "string",
