@@ -12,13 +12,9 @@ pub struct Rank {
     /// The task's priority.
     #[serde(default)]
     pub priority: bool,
-    /// When it was asked, in JSON a compact stamp of whole seconds. Without it an entry
-    /// never goes first by age.
-    #[serde(
-        default,
-        with = "crate::clock::compact::option",
-        skip_serializing_if = "Option::is_none"
-    )]
+    /// When it was asked, in JSON as RFC 3339 with its fraction of a second, which `key`
+    /// compares too. Without it an entry never goes first by age.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asked: Option<Time>,
 }
 
@@ -266,7 +262,7 @@ mod tests {
         let value = serde_json::to_value(&full).unwrap();
         assert_eq!(
             value,
-            json!({"class": "ready", "priority": true, "asked": "20270101T120000Z"})
+            json!({"class": "ready", "priority": true, "asked": "2027-01-01T12:00:00Z"})
         );
         assert_eq!(serde_json::from_value::<Rank>(value).unwrap(), full);
 
@@ -282,5 +278,28 @@ mod tests {
             serde_json::from_value::<Rank>(json!({"class": "gate"})).unwrap(),
             bare
         );
+    }
+
+    #[test]
+    fn a_fraction_of_a_second_keeps_its_turn_through_json() {
+        let setting = setting(&["ready", "iterate"]);
+        let limit = now() - Duration::minutes(WAIT.into());
+        let at = |nanos| Rank {
+            asked: Some(limit + Duration::nanoseconds(nanos)),
+            ..rank("iterate", false, 0)
+        };
+        let back = |rank: &Rank| -> Rank {
+            serde_json::from_str(&serde_json::to_string(rank).unwrap()).unwrap()
+        };
+        let turn = |rank: &Rank| key(rank, &setting, now(), None);
+        // Just short of the limit, at it, and two within one second past it.
+        let line = [at(1), at(0), at(-1), at(-2)];
+        for rank in &line {
+            assert_eq!(back(rank), *rank);
+            assert_eq!(turn(&back(rank)), turn(rank));
+        }
+        assert!(turn(&back(&line[0])) > turn(&rank("ready", true, 0)));
+        assert!(turn(&back(&line[1])) < turn(&rank("ready", true, 0)));
+        assert!(turn(&back(&line[3])) < turn(&back(&line[2])));
     }
 }
