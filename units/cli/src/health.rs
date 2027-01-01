@@ -257,7 +257,11 @@ fn render(
     let failed = way::any_fail(&checks);
     let stdout = if json {
         let mut value = way::health(UNIT, version, &checks);
-        // An unstamped build states no commit.
+        // The kit states the commit built into this program. The argument decides here, and
+        // without one no commit is stated.
+        if let Some(fields) = value.as_object_mut() {
+            fields.remove("running_commit");
+        }
         if let Some(commit) = commit {
             value["running_commit"] = json!(commit);
         }

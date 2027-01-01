@@ -152,10 +152,6 @@ pub struct Held {
     touched: BTreeSet<String>,
     /// The one of them that is read now. It is still here where that was given up in the middle.
     reading: Option<String>,
-    /// Every thread was read since the start.
-    whole: bool,
-    /// Why that is not so yet, where the last try failed.
-    late: Option<String>,
     /// The records as they were at the last [`Index::refresh`].
     seen: HeldDocs,
     /// The threads and days that cannot be read, with why.
@@ -175,6 +171,11 @@ pub struct Index {
     one: tokio::sync::Mutex<()>,
     /// Whether the days were looked for since the start, found or not.
     looked: tokio::sync::watch::Sender<bool>,
+    /// Whether every thread was read since the start, and why not yet where the last try failed.
+    whole: tokio::sync::watch::Sender<bool>,
+    late: tokio::sync::watch::Sender<Option<String>>,
+    /// A search waits for that.
+    wanted: tokio::sync::Notify,
     /// The cards of the same threads, which are read for themselves.
     pub(crate) acts: Acts,
     /// The days read so far, for a test to wait on.
@@ -194,6 +195,9 @@ impl Index {
             records,
             one: tokio::sync::Mutex::default(),
             looked: tokio::sync::watch::Sender::new(false),
+            whole: tokio::sync::watch::Sender::new(false),
+            late: tokio::sync::watch::Sender::default(),
+            wanted: tokio::sync::Notify::new(),
             days: tokio::sync::watch::Sender::new(0),
         }
     }
@@ -221,42 +225,68 @@ impl Index {
     }
 
     /// Read again each thread that was written since, by whichever instance of the unit. Where this
-    /// fails or is given up, the next goes on with those that are left. The first after a start reads
-    /// every thread, whoever asks for it, and gives each that lacks them its projects.
+    /// fails or is given up, the next goes on with those that are left. It writes nothing.
     pub async fn refresh(&self, hub: &dyn Hub) -> store::Result<()> {
         let _one = self.one.lock().await;
-        let mut seen = self.look(hub).await?;
-        if !self.is_whole() {
-            store::find_projects(hub, &seen).await?;
-            // With what that wrote.
-            seen = self.look(hub).await?;
-        }
-        self.read_touched(hub, Some(&seen)).await?;
-        self.held().whole = true;
-        Ok(())
+        let seen = self.look(hub).await?;
+        self.read_touched(hub, Some(&seen)).await
     }
 
-    /// Read every thread after the start, again and again until it is done.
-    pub(crate) async fn read_threads(&self, hub: &dyn Hub, live: &Live) {
-        while let Err(e) = self.refresh(hub).await {
+    /// The first read of every thread. Each that lacks its projects gets them before.
+    async fn first(&self, hub: &dyn Hub) -> store::Result<()> {
+        let seen = {
+            let _one = self.one.lock().await;
+            self.look(hub).await?
+        };
+        store::find_projects(hub, &seen).await?;
+        // With what that wrote.
+        self.refresh(hub).await
+    }
+
+    /// Read every thread after the start, again and again until it is done: after a while, or at once
+    /// where a search waits for it. This task alone writes for it.
+    pub async fn read_threads(&self, hub: &dyn Hub, live: &Live) {
+        while let Err(e) = self.first(hub).await {
             tracing::warn!("not every thread is read yet: {e}");
-            self.held().late = Some(e.to_string());
+            self.late.send_replace(Some(e.to_string()));
             let clock = hub.clock();
-            clock.until(clock.now() + live.refresh().days_again()).await;
+            let wait = live.effective(hub).await.days_again();
+            tokio::select! {
+                () = clock.until(clock.now() + wait) => {}
+                () = self.wanted.notified() => {}
+            }
         }
-        self.held().late = None;
+        self.late.send_replace(None);
+        self.whole.send_replace(true);
     }
 
     /// Whether every thread was read since the start.
     pub(crate) fn is_whole(&self) -> bool {
-        self.held().whole
+        *self.whole.borrow()
     }
 
-    /// Bring all that a search reads up to date. After a start this waits for the first read of it.
-    pub(crate) async fn ready(&self, hub: &dyn Hub) -> store::Result<()> {
-        let mut looked = self.looked.subscribe();
+    /// Why the last try to read every thread failed, until one is done.
+    pub(crate) fn late(&self) -> Option<String> {
+        self.late.borrow().clone()
+    }
+
+    /// Wait until a try to read every thread has failed.
+    pub async fn failed(&self) {
+        let mut late = self.late.subscribe();
         // The sender is this index's own.
-        let _ = looked.wait_for(|looked| *looked).await;
+        let _ = late.wait_for(Option::is_some).await;
+    }
+
+    /// Bring all that a search reads up to date. After a start this waits for the first read of it,
+    /// which [`Self::read_threads`] does.
+    pub async fn ready(&self, hub: &dyn Hub) -> store::Result<()> {
+        if !self.is_whole() {
+            self.wanted.notify_one();
+        }
+        for done in [&self.looked, &self.whole] {
+            // The sender is this index's own.
+            let _ = done.subscribe().wait_for(|done| *done).await;
+        }
         self.refresh(hub).await
     }
 
@@ -373,7 +403,8 @@ impl Index {
             tracing::warn!(%why, "the lines of the day are not followed");
             self.held().lost = Some(why);
             let clock = hub.clock();
-            clock.until(clock.now() + live.refresh().days_again()).await;
+            let wait = live.effective(hub).await.days_again();
+            clock.until(clock.now() + wait).await;
         }
     }
 
@@ -405,7 +436,7 @@ impl Index {
                     false => Check::warn(
                         "search",
                         said,
-                        "report a search that stays slow, or raise find_slow_ms in [owner.tuning]",
+                        "report a search that stays slow, or raise owner.find_slow_ms in the rules",
                     ),
                 }
             }
@@ -417,9 +448,9 @@ impl Index {
             held.days.len()
         );
         let mut wrong = Vec::new();
-        if !held.whole {
+        if !self.is_whole() {
             let left = held.touched.len() + usize::from(held.reading.is_some());
-            match &held.late {
+            match self.late() {
                 None => said.push_str("; the threads are still being read after the start"),
                 Some(why) => {
                     wrong.push(format!("not every thread is read yet, {left} left: {why}"))

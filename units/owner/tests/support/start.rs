@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use futures::future::join;
 use hgl_ai_kit::hub::{Result, memory::MemoryClient};
 use hgl_ai_owner::{
+    find::find,
     index::Index,
     over::{Layer, Over},
 };
@@ -207,9 +208,10 @@ async fn all_but_a_search_goes_on_while_the_threads_are_read() {
 }
 
 /// A thread from before the projects were recorded is found by its project, also where the hub did not
-/// take that write at first and the search comes before the next try.
+/// take that write at first and the search comes before the next try. The search has the task go on,
+/// and writes nothing itself.
 #[tokio::test]
-async fn a_search_gives_the_projects_that_the_start_could_not() {
+async fn a_search_wakes_the_first_read_and_waits_for_it() {
     let (fleet, _) = stopped().await;
     let name = format!("doc.owner.thread.{Q}");
     let owner = fleet.owner();
@@ -218,12 +220,30 @@ async fn a_search_gives_the_projects_that_the_start_could_not() {
     old.as_object_mut().unwrap().remove("projects");
     owner.doc_update(&name, old, doc.revision).await.unwrap();
     fleet.bus.cut(&name, 0);
-    let _up = fleet.start().await;
-    let (level, detail) = fleet.check("h-1", "texts").await;
-    assert_eq!(level, Level::Warn, "{detail}");
-    assert!(detail.contains("not every thread is read yet"), "{detail}");
-    let found = fleet.finds(json!({ "projects": ["demo"] })).await;
-    assert_eq!(ids(&found), [Q]);
+    let (index, live) = (Index::new(fleet.clock.now()), Live::default());
+    let tuning = Tuning::default();
+    // It may not write what is the unit's.
+    let reader = fleet.bus.connect("bridge.host-a");
+    let search = async {
+        index.failed().await;
+        let texts = index.checks(tuning.slow())[1].clone();
+        assert_eq!(texts.level, Level::Warn, "{}", texts.detail);
+        assert!(texts.detail.contains("not every thread is read yet"));
+        index.ready(&reader).await.unwrap();
+        let body = json!({ "projects": ["demo"] });
+        let v = find(&index.held(), &index.boot, &body, &tuning.found()).unwrap();
+        assert_eq!(ids(&v), [Q]);
+        let texts = index.checks(tuning.slow())[1].clone();
+        assert_eq!(texts.level, Level::Ok, "{}", texts.detail);
+    };
+    let beside = join(
+        index.read_threads(owner.as_ref(), &live),
+        index.follow_days(owner.as_ref(), &live),
+    );
+    tokio::select! {
+        _ = beside => unreachable!(),
+        () = search => {}
+    }
     assert_eq!(fleet.thread(Q).await["projects"], json!(["demo"]));
 }
 

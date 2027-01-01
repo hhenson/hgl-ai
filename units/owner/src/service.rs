@@ -102,7 +102,7 @@ async fn take_over(hub: &dyn Hub, live: &Live, index: &Arc<Index>, work: &Work, 
     let clock = hub.clock();
     loop {
         clock.until(at).await;
-        let tuning = live.refresh();
+        let tuning = live.effective(hub).await;
         let done = store::resume(hub, &tuning.limits(), live.console().as_deref()).await;
         if let Err(e) = done {
             tracing::warn!("an input is not finished: {e}");
@@ -113,8 +113,8 @@ async fn take_over(hub: &dyn Hub, live: &Live, index: &Arc<Index>, work: &Work, 
     }
 }
 
-/// A task beside the service: the one that reads every thread after the start, the one that follows the lines of the day, the one that
-/// sends the acts, the one that counts their cards, and the one that takes over what is left.
+/// A task beside the service: the one that reads every thread after the start, the one that
+/// follows the lines of the day, the one that sends the acts, the one that counts their cards, and the one that takes over what is left.
 struct Following(tokio::task::JoinHandle<()>);
 
 impl Drop for Following {
@@ -125,7 +125,7 @@ impl Drop for Following {
 
 pub async fn start(hub: Arc<dyn Hub>, live: Arc<Live>) -> hub::Result<Running> {
     let index = Arc::new(Index::new(hub.clock().now()));
-    let limits = live.refresh().limits();
+    let limits = live.effective(hub.as_ref()).await.limits();
     let resumed = {
         let hub = &Noted::over(hub.as_ref(), &index);
         store::resume(hub, &limits, live.console().as_deref()).await
@@ -163,7 +163,8 @@ pub async fn start(hub: Arc<dyn Hub>, live: Arc<Live>) -> hub::Result<Running> {
     };
     let left = {
         let (hub, live, index, work) = (hub.clone(), live.clone(), index.clone(), work.clone());
-        let at = hub.clock().now() + live.refresh().act_wait();
+        let wait = live.effective(hub.as_ref()).await.act_wait();
+        let at = hub.clock().now() + wait;
         tokio::spawn(async move { take_over(hub.as_ref(), &live, &index, &work, at).await })
     };
     let unit = Owner {
@@ -194,7 +195,7 @@ impl Owner {
 
     async fn resume(&self, hub: &dyn Hub) -> store::Result<()> {
         if self.unfinished.load(Ordering::Relaxed) {
-            let limits = self.live.refresh().limits();
+            let limits = self.live.effective(hub).await.limits();
             let done = store::resume(hub, &limits, self.live.console().as_deref()).await;
             // A tap among them has put its act on its way, also where a later input failed.
             self.work.wake();
@@ -214,7 +215,7 @@ impl Owner {
                 "the threads are still being read after a start, bring it in again in a while",
             );
         }
-        let limits = self.live.refresh().limits();
+        let limits = self.live.effective(hub).await.limits();
         let done = async {
             // The texts say which thread has a decision.
             self.index.refresh(hub).await?;
@@ -245,12 +246,16 @@ impl Owner {
             biased;
             read = self.index.ready(hub) => read,
             () = over => {
-                return Reply::refused("the threads were not read in time, ask again in a while");
+                let why = self.index.late().map(|why| format!(": {why}"));
+                return Reply::refused(format!(
+                    "the threads were not read in time, ask again in a while{}",
+                    why.unwrap_or_default()
+                ));
             }
         };
         let reply = match read {
             Ok(()) => {
-                let bounds = self.live.refresh().found();
+                let bounds = self.live.effective(hub).await.found();
                 find::find(&self.index.held(), &self.index.boot, &msg.body, &bounds)
                     .map_or_else(|why| Reply::refused(why.0), Reply::value)
             }
@@ -308,7 +313,8 @@ impl Unit for Owner {
             // The task beside the service is at it, and the check says so.
             false => Ok(()),
         };
-        let [search, mut texts] = self.index.checks(self.live.refresh().slow());
+        let (tuning, settings) = self.live.check_effective(hub).await;
+        let [search, mut texts] = self.index.checks(tuning.slow());
         if let Err(e) = read {
             texts = Check::warn(
                 "texts",
@@ -318,7 +324,7 @@ impl Unit for Owner {
         }
         let acts = self.work.check(hub).await;
         let cards = self.index.acts.check();
-        vec![self.live.check(), inputs, seat, acts, cards, search, texts]
+        vec![settings, inputs, seat, acts, cards, search, texts]
     }
 
     async fn handle(&self, ctx: &Ctx, msg: &Message) -> Handled {
@@ -329,11 +335,14 @@ impl Unit for Owner {
         if msg.env.v != 1 || !schema::accepts(&format!("{kind}.v1"), &msg.body) {
             return Handled::Refused(format!("not {kind}.v1"));
         }
+        if kind == RULES_CHANGED {
+            self.index.acts.wake();
+        }
         let hub = &self.noted(ctx);
         if let Err(e) = self.resume(hub).await {
             return Handled::Stuck(e.to_string());
         }
-        let limits = self.live.refresh().limits();
+        let limits = self.live.effective(hub).await.limits();
         let done = match kind {
             QUESTION | RELEASE_QUESTION => store::question(hub, msg, &limits).await,
             NOTE => store::ended(hub, msg).await,
@@ -398,7 +407,7 @@ impl Unit for Owner {
         if let Err(e) = self.resume(hub).await {
             return Reply::refused(format!("the hub does not answer, {again}: {e}"));
         }
-        let limits = self.live.refresh().limits();
+        let limits = self.live.effective(hub).await.limits();
         let taken = store::take(hub, msg, &limits, self.live.console().as_deref()).await;
         self.work.wake();
         match taken {
@@ -436,8 +445,8 @@ impl Unit for Owner {
                 mended: false,
             },
         };
-        let limits = self.live.refresh().limits();
         let hub = &self.noted(ctx);
+        let limits = self.live.effective(hub).await.limits();
         Some(match store::close_thread(hub, &ev, &limits).await {
             Ok(r) => {
                 // The task that sends the acts does it too, once it comes to them.
