@@ -239,7 +239,7 @@ impl<B: Bucket> Following<B> {
         if counted == self.keys.len() as u64 {
             return Ok(Some(still));
         }
-        if self.only_markers_went().await? {
+        if self.only_markers_went(copy).await? {
             return Ok(Some(false));
         }
         // Fewer than it knew: one was taken out. One that is new may have come since the count.
@@ -251,10 +251,22 @@ impl<B: Bucket> Following<B> {
 
     /// Whether the hub has each key that the copy knows but for markers, and no other. A
     /// sweep takes old markers out all through a read, and no document goes with them.
-    async fn only_markers_went(&mut self) -> Result<bool> {
+    ///
+    /// A name can be of a document made since the copy was read, and the copy have an older
+    /// one of that name. So nothing may be written from before the last look for messages
+    /// that the copy lacks until the names are there.
+    async fn only_markers_went(&mut self, copy: &mut HeldCopy) -> Result<bool> {
+        let before = self.bucket.state().await?;
+        if self.life != Some(before.life) || !self.tail(copy).await? {
+            return Ok(false);
+        }
         let Some(names) = self.bucket.directory().await? else {
             return Ok(false);
         };
+        let after = self.bucket.state().await?;
+        if (after.life, after.last) != (before.life, before.last) {
+            return Ok(false);
+        }
         if !names.is_subset(&self.keys)
             || self.keys.difference(&names).any(|k| !self.dead.contains(k))
         {
@@ -606,6 +618,8 @@ mod tests {
         /// Written at each pull.
         flood: bool,
         moving_directory: bool,
+        /// Done as the names are asked for.
+        at_directory: Option<Hook>,
         /// The delivery of this place does not come, and the reader has missed one.
         lost: Option<u64>,
         missed: bool,
@@ -732,6 +746,9 @@ mod tests {
 
         async fn directory(&mut self) -> Result<Option<HashSet<String>>> {
             Ok(self.on(|s| {
+                if let Some(hook) = s.at_directory.take() {
+                    hook(s);
+                }
                 if s.moving_directory {
                     s.put("z", Some(json!(2)));
                     return None;
@@ -1023,6 +1040,44 @@ mod tests {
         });
         fake.put("z", 2);
         assert_eq!(values(&held.newest().await.unwrap()), [("z", 2)]);
+    }
+
+    /// A document is deleted and its marker swept, and it is made again in the read, at
+    /// each point of it: the copy does not give the one that was gone as the read began.
+    #[tokio::test]
+    async fn a_name_made_again_is_not_the_document_that_was_swept() {
+        for n in 0..16 {
+            let fake = Fake::default();
+            let held = fake.held();
+            fake.put("a", 1);
+            fake.put("z", 1);
+            held.newest().await.unwrap();
+            fake.on(|s| {
+                s.put("a", None);
+                s.purge("a");
+            });
+            fake.put("z", 2);
+            let again = |s: &mut Stream| {
+                s.put("a", Some(json!(2)));
+            };
+            match n {
+                0 => fake.on(|s| s.at_directory = Some(Box::new(again))),
+                n => fake.at(n - 1, again),
+            }
+            let docs = held.newest().await.unwrap();
+            let is = values(&docs);
+            assert!(
+                is == [("a", 2), ("z", 2)] || is == [("z", 2)],
+                "{n}: {is:?}"
+            );
+            fake.on(|s| s.hooks.clear());
+            let want = if fake.on(|s| s.messages.values().any(|m| m.1 == "a")) {
+                vec![("a", 2), ("z", 2)]
+            } else {
+                vec![("z", 2)]
+            };
+            assert_eq!(values(&held.newest().await.unwrap()), want, "{n}");
+        }
     }
 
     /// One revision taken out by hand, with nothing written since: the one before it counts.

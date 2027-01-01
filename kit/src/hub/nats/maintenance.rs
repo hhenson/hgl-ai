@@ -15,7 +15,7 @@ use super::{bucket, consumer_name, is_put};
 use crate::hub::{EVENTS, NOTES, check_kv_key, is_token, new_id};
 
 mod sweep;
-pub use sweep::{Busy, Family, Resume, Sweep, Swept};
+pub use sweep::{Busy, Family, Holder, Resume, Sweep, Swept};
 
 /// A separate persistent stream excludes replacement even if maintenance
 /// disconnects with a purge in flight. Never expire or steal this lock.

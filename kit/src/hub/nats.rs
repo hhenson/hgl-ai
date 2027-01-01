@@ -129,6 +129,9 @@ const SIGNAL_WAIT: Duration = Duration::from_secs(10);
 /// ends with the failure: a consumer that the hub lost is made again, one that it will
 /// not keep is not hidden.
 const REOPENS: u32 = 3;
+/// How long a watch may be behind the hub. A sweep leaves each marker for twice that, so a
+/// watch is given each deletion or ends.
+const UNREAD: Duration = Duration::from_secs(6 * 3600);
 /// The pause before a reader pulls again while the hub is away.
 const AWAY_PAUSE: Duration = Duration::from_secs(1);
 
@@ -971,6 +974,7 @@ impl NatsHub {
             last: None,
             given: Arc::default(),
             watched: None,
+            caught_up: Moment::now(),
         })
     }
 
@@ -1657,8 +1661,33 @@ struct Reader {
     given: Arc<AtomicU64>,
     /// Document, bucket creation and connection generation at watch creation.
     watched: Option<(String, time::OffsetDateTime, u64)>,
+    /// All that the hub had then was given since, or there was nothing.
+    caught_up: Moment,
     /// Of a durable: how long the hub keeps one pull.
     pull_for: Option<PullFor>,
+}
+
+/// A time by the clock of the day, which a host that sleeps does not stop, and by one that
+/// nobody sets back.
+#[derive(Debug, Clone, Copy)]
+struct Moment {
+    wall: Time,
+    steady: std::time::Instant,
+}
+
+impl Moment {
+    fn now() -> Self {
+        Self {
+            wall: chrono::Utc::now(),
+            steady: std::time::Instant::now(),
+        }
+    }
+
+    /// The longer of the two.
+    fn since(self, earlier: Self) -> Duration {
+        let wall = (self.wall - earlier.wall).to_std().unwrap_or_default();
+        wall.max(self.steady.saturating_duration_since(earlier.steady))
+    }
 }
 
 /// `[kit] pull_for` of the host file: a reader of a durable that stops is waited for until
@@ -1706,6 +1735,8 @@ struct Pulling {
     kept: Duration,
     /// Of a durable, whose messages are acknowledged.
     gives_back: bool,
+    /// The hub said that it had nothing to give.
+    none: bool,
 }
 
 impl Pulling {
@@ -1727,7 +1758,10 @@ impl Pulling {
                 message,
                 context: self.conn.js.clone(),
             })),
-            StatusCode::TIMEOUT | StatusCode::NOT_FOUND => Ok(None),
+            StatusCode::TIMEOUT | StatusCode::NOT_FOUND => {
+                self.none = true;
+                Ok(None)
+            }
             status => {
                 let why = message.description.unwrap_or_default();
                 let why = std::io::Error::other(format!("{status} {why}"));
@@ -1762,6 +1796,7 @@ impl Drop for Pulling {
                 kept: self.kept,
                 // Once only: a runtime that ends drops the task at once.
                 gives_back: false,
+                none: false,
             };
             returns::begin(rest.give_back());
         }
@@ -1783,6 +1818,7 @@ impl Reader {
             answers: Some(answers.map_err(|e| conn.failed("pulling", e))?),
             kept,
             gives_back: self.pull_for.is_some(),
+            none: false,
         };
         let one = pull::BatchConfig {
             batch: 1,
@@ -1827,6 +1863,7 @@ impl Pull for Reader {
         let name = &self.consumer.cached_info().name;
         let subject = format!("{API_PREFIX}.CONSUMER.MSG.NEXT.{}.{name}", self.stream);
         let conn = self.conn.clone();
+        let began = Moment::now();
         let mut asked = None;
         let next = async { asked.insert(self.ask().await?).answer().await };
         let got = conn.guarded(&subject, next).await;
@@ -1835,9 +1872,15 @@ impl Pull for Reader {
             refused.answers = None;
         }
         let got = got?;
+        let mut whole = asked.is_some_and(|a| a.none);
         if let Some(seq) = got.as_ref().and_then(|m| m.info().ok()) {
             self.last = Some(seq.stream_sequence);
             self.given.store(seq.consumer_sequence, Ordering::SeqCst);
+            whole = seq.pending == 0;
+        }
+        // Not where this pull itself was left for too long: `continuity` then ends the watch.
+        if whole && Moment::now().since(self.caught_up) <= UNREAD {
+            self.caught_up = began;
         }
         Ok(got)
     }
@@ -1848,6 +1891,13 @@ impl Pull for Reader {
         {
             return Err(HubError::Invalid(format!(
                 "the watch of {name} ended: the hub reconnected and its bucket may have changed"
+            )));
+        }
+        if let Some((name, ..)) = &self.watched
+            && Moment::now().since(self.caught_up) > UNREAD
+        {
+            return Err(HubError::Invalid(format!(
+                "the watch of {name} ended: it was not read to its end for {UNREAD:?}, and a deletion may be gone"
             )));
         }
         Ok(())

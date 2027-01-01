@@ -614,15 +614,26 @@ call reads only what came since. Keep `records` small and pause between calls, a
 services wait in the same line. `families` counts what was read by the first word of the
 key, live records too.
 
-A day is enough for all who read a marker: a watch and a held copy read it within one pull.
-A held copy that missed one finds the key gone by its count (`hub/nats/held.rs`).
+A marker stays for twelve hours at least, whatever age the caller gives; a day is usual.
+A watch that was not read to its end for six hours ends with an error, as it does after a
+reconnect, and its unit watches and reads again. So it is given each deletion or knows that
+it may lack one. A held copy that missed a marker finds the key gone by the hub's count
+(`hub/nats/held.rs`), at any age.
 
-The sweep's lock is `MAINT_doc_<unit>` too, and says that it is a sweep's. Left by a sweep
-that was interrupted or got no answer to a purge, it still keeps replacement out. The next
-sweep takes it over once it has not been claimed for `recover_after`, a minute at least,
-and no person has to do anything. Before that, and where another holder has the lock, the
-call gives `Busy`. A sweep never takes a lock of `acquire`, which a replacement, a restore,
-`reclaim` and older versions hold: that one is recovered by hand, as above.
+The sweep's lock is `MAINT_doc_<unit>` too, and says that it is a sweep's. A sweep never
+takes a lock of `acquire`, which a replacement, a restore, `reclaim` and older versions
+hold: that one is recovered by hand, as above. Of a sweep that was interrupted:
+
+| It stopped | The next sweep | Replacement |
+| --- | --- | --- |
+| before its purges | takes the lock over after `recover_after`, a minute at least, and releases it | can follow |
+| in its purges, or one had no answer | takes the lock over after that time, and each later one goes on at once. None releases it (`Swept::lock_kept`) | needs the lock recovered by hand |
+| as it released the lock | gives `Busy` with `Holder::Releasing` | needs the lock recovered by hand |
+
+The hub carries out a purge or the deletion of a stream whenever it comes, so nobody else
+can tell that one which was sent is over. By hand it is as above: stop the sweeps, exclude
+the holder, drain what is outstanding, then delete the lock. Until that time, and where
+another holder has the lock, the call gives `Busy`.
 
 The one-call harness holds the unit to what its `unit.toml` consumes: it reads the events
 and documents named there, a note, and its own unit's names, and a read beyond that is
