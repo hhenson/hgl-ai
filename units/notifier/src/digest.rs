@@ -2964,21 +2964,19 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let mut history = History::default();
-        for _ in 0..2 {
+        let assert_awaiting = async |history: &mut History| {
+            let target = Tuning::default().target_ms;
             assert!(
                 history
-                    .read(
-                        &hub,
-                        Windows::hour(end),
-                        end,
-                        &repos,
-                        Tuning::default().target_ms
-                    )
+                    .read(&hub, Windows::hour(end), end, &repos, target)
                     .await
                     .unwrap()
                     .awaiting()
             );
+        };
+        let mut history = History::default();
+        for _ in 0..2 {
+            assert_awaiting(&mut history).await;
         }
         assert_eq!(hub.history.lock().unwrap().len(), 4);
         let id = "20261218-094000-000003";
@@ -2987,19 +2985,7 @@ mod tests {
         let mut run = json!({"id":id,"repo":"demo","platform":"linux","host":"a","status":"running",
             "purpose":"gate","kind":"release","build":"20261218-090000-000001"});
         let rev = tester.doc_create(&name, run.clone()).await.unwrap();
-        assert!(
-            history
-                .read(
-                    &hub,
-                    Windows::hour(end),
-                    end,
-                    &repos,
-                    Tuning::default().target_ms
-                )
-                .await
-                .unwrap()
-                .awaiting()
-        );
+        assert_awaiting(&mut history).await;
         run["status"] = json!("pass");
         run["ended_at"] = json!("20261218T095000Z");
         run["wall_ms"] = json!(100);
