@@ -1,6 +1,6 @@
 //! The kit in each installed build, for deploy status. Display only: nothing is decided by it.
 use super::*;
-use futures::future::join_all;
+use futures::{StreamExt, stream};
 use hgl_ai_kit::{clock::parse_stamp, hub::is_head};
 
 /// Build records read at once.
@@ -14,8 +14,7 @@ pub(crate) async fn installed(h: &dyn Hub, hosts: &Value) -> Value {
         .filter_map(|(_, _, rec)| rec["build"].as_str())
         .filter(|id| build_id(id))
         .collect();
-    let ids: Vec<&str> = ids.into_iter().collect();
-    let records = read(&ids, |id| async move {
+    let records = read(ids, |id| async move {
         let key = format!("doc.builder.build.{id}");
         h.doc_get(&key).await.map(|d| d.map(|d| d.value))
     })
@@ -28,8 +27,7 @@ pub(crate) async fn installed(h: &dyn Hub, hosts: &Value) -> Value {
             Some(Ok(Some(record))) => of_record(record, id, unit, &rec["installed"]),
             Some(Ok(None)) => Err(format!("no record of build {id}")),
             Some(Err(why)) => Err(why.clone()),
-            None if !build_id(id) => Err("the host names no build".into()),
-            None => Err("not read, as the hub answered none of the reads just before".into()),
+            None => Err("the host names no build".into()),
         };
         let kit = match kit {
             Ok((commit, time)) => json!({
@@ -45,30 +43,23 @@ pub(crate) async fn installed(h: &dyn Hub, hosts: &Value) -> Value {
     json!(kits)
 }
 
-/// Each record that was read, or why it could not be. The hub can refuse one document and
-/// give the next, so a refusal is of its own build alone. Only where it answers none of the
-/// reads made at once are the later ones left out, as each would wait as long.
+/// Each record, or why it could not be read. A failure is of its own read alone: the hub can
+/// refuse one document and give the next, and can be back for the next after it was away.
 async fn read<'a, F>(
-    ids: &[&'a str],
+    ids: Set<&'a str>,
     get: impl Fn(&'a str) -> F,
 ) -> Map<&'a str, Result<Option<Value>, String>>
 where
     F: Future<Output = Result<Option<Value>, HubError>>,
 {
-    let mut records = Map::new();
-    for some in ids.chunks(READS) {
-        let reads = join_all(some.iter().map(|id| get(id))).await;
-        let away = |r: &Result<_, HubError>| matches!(r, Err(HubError::Unreachable { .. }));
-        let silent = reads.iter().all(away);
-        for (id, read) in some.iter().zip(reads) {
-            let read = read.map_err(|e| format!("cannot read the record of build {id}: {e}"));
-            records.insert(*id, read);
+    let reads = ids.into_iter().map(|id| {
+        let read = get(id);
+        async move {
+            let why = |e| format!("cannot read the record of build {id}: {e}");
+            (id, read.await.map_err(why))
         }
-        if silent {
-            break;
-        }
-    }
-    records
+    });
+    stream::iter(reads).buffer_unordered(READS).collect().await
 }
 
 /// Each installed unit: its host, its name and its record there.
@@ -273,24 +264,28 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn only_a_hub_that_answers_nothing_ends_the_reads() {
+    async fn a_hub_that_was_away_for_the_first_reads_is_asked_for_the_rest() {
         let ids: Vec<String> = (10..30).map(|n| n.to_string()).collect();
-        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
-        let away = || HubError::Unreachable {
-            url: "demo".into(),
-            reason: "no answer".into(),
-        };
-        let none = read(&ids, |_| async { Err(away()) }).await;
-        assert_eq!(none.len(), READS);
-        let one = read(&ids, |id| async move {
-            match id {
-                "10" => Err(away()),
-                _ => Ok(None),
+        let (away, _) = ids.split_at(READS);
+        let all = ids.iter().map(String::as_str).collect();
+        let records = read(all, |id| async move {
+            if away.iter().any(|a| a == id) {
+                return Err(HubError::Unreachable {
+                    url: "demo".into(),
+                    reason: "no answer".into(),
+                });
             }
+            Ok(Some(json!(id)))
         });
-        let one = one.await;
-        assert_eq!(one.len(), ids.len());
-        assert_eq!(one.values().filter(|r| r.is_err()).count(), 1);
+        let records = records.await;
+        assert_eq!(records.len(), ids.len());
+        for id in &ids {
+            let record = &records[id.as_str()];
+            match away.contains(id) {
+                true => assert!(record.as_ref().unwrap_err().contains(id)),
+                false => assert_eq!(*record, Ok(Some(json!(id)))),
+            }
+        }
     }
 
     #[test]
