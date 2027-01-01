@@ -761,6 +761,7 @@ mod train {
 
     mod flow;
     mod live;
+    mod recheck;
     mod red;
     mod replay;
     mod solo;

@@ -66,7 +66,6 @@ impl Lander {
         let mut unchanged = true;
         let mut successor = Train::default();
         let mut plans = Vec::new();
-        let mut can_test_prefix = true;
         let mut candidates: Vec<Candidate<'_>> = Vec::new();
         let pinned = active
             .iter()
@@ -387,39 +386,15 @@ impl Lander {
                     && candidates.first().is_none_or(|c| !c.alone);
                 if train.include(units, ready.len(), candidates.len(), limit)? {
                     let remote = lane.remotes.as_ref().context("no Git remotes")?;
-                    let skip = !judged.standing.needs(5)
-                        && !crate::flow::Flow::gate(
-                            candidates
-                                .iter()
-                                .filter_map(|c| c.flow.as_ref())
-                                .chain(flow),
-                        );
-                    // Isolation can probe any prefix, even one whose own
-                    // members omitted testing. If a prefix has no usable
-                    // plan, land it separately before admitting tested work.
-                    if !skip && (!can_test_prefix || judged.targets[0].platforms.is_empty()) {
-                        judged
-                            .standing
-                            .replace(9, on(9, "waiting for a separate landing before testing"));
-                        statuses.push((ask, *place, judged));
-                        continue;
-                    }
-                    let previous_root = candidates.iter().any(|c| c.unit == plan::REPOSITORY);
-                    let plan =
-                        if skip && (!can_test_prefix || judged.targets[0].platforms.is_empty()) {
-                            can_test_prefix = false;
-                            Tip::new(&judged, ask)
-                        } else {
-                            match train.plan(&remote.ws, &judged, ask, previous_root).await {
-                                Err(_) if skip => {
-                                    can_test_prefix = false;
-                                    Tip::new(&judged, ask)
-                                }
-                                other => other,
-                            }
-                        };
+                    let skip = judged.omits_gate(&candidates);
+                    let plan = train
+                        .next_tip(&remote.ws, &judged, ask, &candidates, &plans)
+                        .await;
                     match plan {
-                        Ok(next) => {
+                        Ok(None) => judged
+                            .standing
+                            .replace(9, on(9, "waiting for a separate landing before testing")),
+                        Ok(Some(next)) => {
                             lane.passed_over.remove(&ask.request);
                             let candidate =
                                 Candidate::new(ask, answered, view, &judged, alone, flow);
@@ -553,6 +528,30 @@ impl Lander {
         let parked =
             solo.and_then(|edit| edit.select(train, &mut ready, &mut plans, &mut candidates));
         let later = matches!(formation, Formation::Later);
+        // The look can have taken minutes, so a group that is not saved yet is read again.
+        let unsaved = !later
+            && !train.plan_only
+            && !candidates.is_empty()
+            && active
+                .as_ref()
+                .is_none_or(|g| g.members[..] != ready[..candidates.len()]);
+        if unsaved {
+            let group = recheck::Group {
+                ready: &mut ready,
+                plans: &mut plans,
+                candidates: &mut candidates,
+                statuses: &mut statuses,
+            };
+            if Box::pin(self.recheck_group(lane, r, s, group)).await? {
+                // These were planned on a tip that is gone.
+                following.clear();
+                if candidates.is_empty() {
+                    lane.train.as_mut().expect("preview").again = true;
+                    return Ok(());
+                }
+            }
+        }
+        let train = lane.train.as_mut().expect("preview");
         let mut gate = plans.last().map(|plan| TrainGate {
             members: ready.iter().take(candidates.len()).cloned().collect(),
             platforms: plan.platforms.clone(),

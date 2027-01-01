@@ -359,6 +359,11 @@ impl Standing {
         self.flow.as_ref().is_none_or(|f| f.land(item))
     }
 
+    /// Whether the item counts for joining a train or for landing.
+    pub(crate) fn heeds(&self, item: usize) -> bool {
+        self.needs(item) || self.flow.as_ref().is_some_and(|f| f.join(item))
+    }
+
     pub(crate) fn can_join(&self) -> bool {
         !self.join_failed
             && (1..=7).all(|i| self.rows.contains_key(&i))

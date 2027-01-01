@@ -20,6 +20,8 @@ pub(super) struct Tip {
     pub(super) root: Option<(Change, u64)>,
     // Empty for unit trains. Their platforms belong to the admissions.
     pub(super) platforms: Vec<String>,
+    /// No tests can be planned on this prefix, so it lands before tested work.
+    pub(super) untestable: bool,
 }
 
 impl Train {
@@ -121,6 +123,46 @@ impl Train {
         }
         Ok(tip)
     }
+
+    /// The plan with this ask behind `candidates`, whose plans are `plans`. `None`: it waits
+    /// until they have landed.
+    ///
+    /// Isolation can probe any prefix, even one whose own members omitted testing. If a
+    /// prefix has no usable plan, land it separately before admitting tested work.
+    pub(super) async fn next_tip(
+        &self,
+        ws: &GitWorkspace,
+        judged: &Judged,
+        ask: &LandAsk,
+        candidates: &[Candidate<'_>],
+        plans: &[Tip],
+    ) -> Result<Option<Tip>> {
+        let skip = judged.omits_gate(candidates);
+        let untestable =
+            plans.iter().any(|tip| tip.untestable) || judged.targets[0].platforms.is_empty();
+        let without = || {
+            let mut tip = Tip::new(judged, ask)?;
+            tip.untestable = true;
+            Ok(Some(tip))
+        };
+        if untestable {
+            return if skip { without() } else { Ok(None) };
+        }
+        let previous_root = candidates.iter().any(|c| c.unit == plan::REPOSITORY);
+        match self.plan(ws, judged, ask, previous_root).await {
+            Err(_) if skip => without(),
+            other => other.map(Some),
+        }
+    }
+}
+
+impl Judged {
+    /// Neither this ask nor one of those before it needs tests.
+    pub(super) fn omits_gate(&self, candidates: &[Candidate<'_>]) -> bool {
+        let own = self.standing.flow.as_ref().filter(|f| f.mark.is_some());
+        let flows = candidates.iter().filter_map(|c| c.flow.as_ref());
+        !self.standing.needs(5) && !crate::flow::Flow::gate(flows.chain(own))
+    }
 }
 
 impl Tip {
@@ -145,6 +187,7 @@ impl Tip {
             } else {
                 Vec::new()
             },
+            untestable: false,
         })
     }
 

@@ -59,6 +59,24 @@ join rules allow it. An expired review wait still requires the review.
 Visits to unqueued pull requests can wait. A skipped visit stays unknown until
 a later look can ask about the open pull request.
 
+#### A member that changes (#7897)
+
+- **Before the group is saved** and its first build is asked for, the lander reads each
+  member once more: its head on the forge, whether it is open, and its hold labels. One that
+  changed is left out, and line 9 says why. Those behind it are judged again on the shorter
+  prefix, without a new question to the receiver, and the rest forms the group in the same
+  pass. That takes time too, so the group is read again until nothing changed. While Forge
+  reads the labels again, the last label event counts. If nobody is left, the next look
+  follows at once.
+- **A new head, or a close, while the group builds** ends the group: it cannot land any
+  more. Its builds and tests that still run are stopped, and the rest gets a new gate.
+- **A hold while the group builds** stops no build, as the label can go again. If it goes
+  before they end, the group goes on. Else the group ends with them, and the rest gets a new
+  gate. Only [a search](trains-red.md#a-red-train) ends at once, with its builds.
+- **Before the push** there is no further read: the [landing](../README.md#service) has Forge
+  read the labels of each member again, and the receiver compares the heads itself.
+- A compile ahead for the next train reads only the head again before it is sent.
+
 Within one workspace the lander keeps the fetched history and merge tree
 for an unchanged head and published base, and the staged commit for the
 same first parent. It checks the live refs again. It asks the receiver again

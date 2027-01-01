@@ -225,7 +225,7 @@ fn require_unfrozen(rules: &PolicyDoc, repo: &str, now: hgl_ai_kit::Time) -> Res
 /// v2's `holds_status`, by the labels of the document that gives the tier. Its
 /// revision is read again last before the push, so a label put on until then
 /// stops it.
-fn require_unheld(pr: &[String], holds: &[String]) -> Result<()> {
+pub(crate) fn require_unheld(pr: &[String], holds: &[String]) -> Result<()> {
     ensure!(
         !holds.is_empty() && holds.iter().all(|label| !label.trim().is_empty()),
         "no-hold requires nonempty hold_labels"

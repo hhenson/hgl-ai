@@ -646,13 +646,18 @@ impl GitWorkspace {
         endpoint: &GitEndpoint,
         pattern: &str,
     ) -> Result<Vec<(String, String)>> {
-        let ls = self
-            .run_checked(
-                &["ls-remote", "--", &endpoint.url, pattern],
-                Some(endpoint),
-                None,
-            )
-            .await?;
+        self.remote_refs_of(endpoint, &[pattern]).await
+    }
+
+    /// The same for several patterns in one question.
+    pub async fn remote_refs_of(
+        &self,
+        endpoint: &GitEndpoint,
+        patterns: &[&str],
+    ) -> Result<Vec<(String, String)>> {
+        let mut args = vec!["ls-remote", "--", &endpoint.url];
+        args.extend(patterns);
+        let ls = self.run_checked(&args, Some(endpoint), None).await?;
         let mut out = Vec::new();
         for line in ls.lines() {
             let Some((sha, name)) = line.trim().split_once('\t') else {
