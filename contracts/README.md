@@ -43,7 +43,11 @@ A shape shared by every unit has a bare name in `common/`: `envelope.v1`, `reply
    than two versions named.
 
 Contracts older than this rule may break 1, 2 and 4; their next change-over brings them
-in line.
+in line. One exception, by the operator's ruling on hgl-ai#8414 (q-0b1599e3):
+`evt.watcher.stall`, and no other id, may stand in four versions, v2, v4, v6 and v9, until
+the hub holds none of the first three. That day is 14 days, the age of the stream `EVT`, after
+the watcher that writes v9 alone is installed. hgl-ai#8518 records the date, deletes the old
+versions and then removes this exception.
 
 Enforced today:
 
@@ -1537,27 +1541,24 @@ examples show each.
 
 **The version.** v9 stands alone, as [the version rule](#when-a-version-goes) asks: it has
 each kind of v8, with the same fields, meaning and reader checks (the three sections on v6, v7
-and v8 above), and refers to no older version. No `unit.toml` names v7 or v8, and none has to:
-where the rollouts above have a unit read or write v7 or v8, it takes v9, in the order below.
+and v8 above), and refers to no older version. No unit writes v7 or v8, so the hub holds
+neither: where the rollouts above have a unit read or write one of them, it takes v9, in the
+order below.
 
-**Rollout.** The watcher writes v2, v4 and v6 today, one more than the rule allows. v6 has
-every kind of v2 and v4, so those two go first. After step 3 no more than two versions are
-named in all `unit.toml`, and before it no fourth one is. Each step is landed and installed
-before the next one lands.
+**Rollout.** v2, v4, v6 and v9 stand side by side for a time, by the exception beside the
+version rule. Each step is installed before the next one lands.
 
-1. The watcher writes each kind that it reports as v6. Its `provides` keeps v2 and v4, since
-   the hub still holds such events and the readers consume them.
-2. Once the hub holds no event of v2 or v4, at most the stream's age after step 1, State and
-   the notifier drop both from `consumes`.
-3. The watcher drops both from `provides`. v6 alone is left.
-4. State (hgl-ai#8426) and the notifier (hgl-ai#8415) read v6 and v9, v9 with the reader checks
-   of every kind.
-5. The watcher writes v9 and no other version, and reports `hub_store` (hgl-ai#8402). Its
-   `provides` has v6 and v9. A kind whose own rollout is not done is not reported yet.
-6. Once the hub holds no event of v6, the readers drop it, and then the watcher. The next
-   contracts change deletes each version that no `unit.toml` names.
+1. State (hgl-ai#8426) and the notifier (hgl-ai#8415) read v9, with the reader checks of every
+   kind, beside v2, v4 and v6, which the hub still holds. A reader that names v7 or v8 drops it
+   in the same landing.
+2. The watcher writes v9 and no other version (hgl-ai#8452), also for a stall recovered from
+   its outbox, and reports `hub_store` (hgl-ai#8402). Its `provides` has v9 and keeps v2, v4
+   and v6. A kind whose own rollout is not done is not reported yet.
+3. 14 days after step 2 the last v2, v4 and v6 have left the stream. Then, by hgl-ai#8518,
+   State and the notifier drop them from `consumes`, after them the watcher from `provides`,
+   and the next contracts change deletes each version that no `unit.toml` names.
 
-Before step 5 too:
+Before step 2 too:
 
 - The watcher's card (`design/v3/3-contracts.md`) lists the monitor port under Reads and this
   stall under Guarantees, and its Never allows the defaults above (hgl-ai#8417).
@@ -1568,13 +1569,13 @@ Before step 5 too:
 What deploy makes of this order:
 
 - It holds a watcher that drops a version from `provides` while an installed or kept reader
-  consumes it. So `provides` loses a version after the readers do, and the roll of step 3 or 6
-  can wait until no reader keeps a version from before.
-- No version of the watcher may provide v9 before step 4 is installed on every host. Once one
+  consumes it. So in step 3 `provides` loses a version after the readers do, and that roll can
+  wait until no reader keeps a version from before.
+- No version of the watcher may provide v9 before step 1 is installed on every host. Once one
   that does is wanted, deploy holds each reader of v9 until that watcher is installed, and the
   watcher would go first. Until then nobody provides v9, which holds no reader.
-- To go back from step 5, a new version of the watcher writes v6 again and keeps v9 in
-  `provides`.
+- To go back from step 2, a new version of the watcher writes the older versions again and
+  keeps v9 in `provides`. The 14 days start again once v9 alone is written.
 
 ## Programs of landed main in a turn
 
