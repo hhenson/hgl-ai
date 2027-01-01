@@ -449,7 +449,8 @@ It names `host`, the `roles` program and `data_dir` for the local seat lock
 and activity. `adaptors`
 names the seat program of a runtime where it is not `seat-<runtime>`.
 No host file can set `played`, which answers a test's readings of a login in place
-of that program, `played_tree`, which answers for `hgl-ai tree`, or `tree`, a test's contracts directory in place of the built-in ones.
+of that program, `played_tree`, which answers for `hgl-ai tree`, `played_command`, which answers
+for each other command that the bridge starts, `played_user`, the user that it runs as, or `tree`, a test's contracts directory in place of the built-in ones.
 `[bridge.tuning]` sets these figures, none of them 0:
 `close_again_s` (30), `debt_retry_s` (3600), `quiet_beats` (10), `state_beats` (20),
 `seat_alive_s` (600),
