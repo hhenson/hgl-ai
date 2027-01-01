@@ -160,11 +160,14 @@ coordinator's, not the author's, and says so:
 - `evt.tester.verdict` of a passing Ready release run of a worker is kept in the task's
   row by its EVT place, the newest eight. It moves nothing: the Ready does.
 - The record is of the run that the selected Ready names, the one whose text is quoted.
-  The bridge writes that run under the author's text (`stamp_ready` in
-  `units/roles/src/note_send.rs`), and only a verdict that the coordinator kept proves it.
-- A Ready by override, by a rule whose `needs` lacks `tested-alone`, or of another role than
-  the implementor names no run, whatever its text says: the bridge may have added nothing,
-  so a result in it can be the author's quote.
+  Roles states that run and its build in `tested` (`stamp_ready` in
+  `units/roles/src/note_send.rs`, #7206), by whatever rule the Ready goes. Only a verdict
+  that the coordinator kept, on that run with that build, proves it.
+- An older Ready has no `tested`. Its run is read from what the bridge wrote under the
+  author's text, but not by a rule whose `needs` lacks `tested-alone`, or of another role
+  than the implementor: the bridge may have added nothing, so a result in it can be the
+  author's quote.
+- A Ready by override names no run, whatever it says.
 - A Ready that names none gets the newest pass at its head from before it. The record then
   says that nothing ties the two. A verdict from after the Ready is never taken.
 - It has head, tree, base, run and build with their hosts and what they reuse, each test

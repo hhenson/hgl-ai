@@ -34,20 +34,44 @@ pub(in crate::dispatch) fn keep(runs: &mut Vec<Tested>, run: Tested) -> bool {
     true
 }
 
-/// The run that the bridge wrote under the author's text, where a pass made the
-/// Ready (`stamp_ready` in units/roles/src/note_send.rs). It is a pointer alone:
-/// what counts is the tester's own verdict on it.
+/// The run that made a Ready, with the build that it tested where that is stated.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Pointer<'a> {
+    run: &'a str,
+    build: Option<&'a str>,
+}
+
+/// The run that made this Ready (`stamp_ready` in units/roles/src/note_send.rs).
+/// It is a pointer alone: what counts is the tester's own verdict on it.
+///
+/// Roles states it in `tested`, whatever the rule needs by now: the pass can be of
+/// an earlier wait. Only an override sets that aside.
+fn named(ready: &Message) -> Option<Pointer<'_>> {
+    if ready.body.get("override").is_some() {
+        return None;
+    }
+    let Some(tested) = ready.body.get("tested") else {
+        let run = written(ready)?;
+        return Some(Pointer { run, build: None });
+    };
+    let id = |key: &str| tested[key].as_str().filter(|id| is_id(id));
+    Some(Pointer {
+        run: id("run")?,
+        build: Some(id("build")?),
+    })
+}
+
+/// The run in the text of a Ready from before `tested`, under the author's words.
 ///
 /// Where the bridge may have added none, the text can be the author's to its
-/// end, and what looks like the bridge's part may be a quote: a Ready by
-/// override, by a rule that does not wait for `tested-alone`, or of another role.
-fn named(ready: &Message) -> Option<&str> {
+/// end, and what looks like the bridge's part may be a quote: a Ready by a rule
+/// that does not wait for `tested-alone`, or of another role.
+fn written(ready: &Message) -> Option<&str> {
     let waits = ready.body.get("rule").is_none_or(|rule| {
         let needs = rule["needs"].as_array();
         needs.is_some_and(|needs| needs.iter().any(|need| need == "tested-alone"))
     });
-    let by_pass = waits && ready.body.get("override").is_none();
-    if !by_pass || ready.env.role.as_deref() != Some("implementor") {
+    if !waits || ready.env.role.as_deref() != Some("implementor") {
         return None;
     }
     let text = ready.body["text"].as_str()?;
@@ -88,15 +112,17 @@ async fn record(hub: &dyn Hub, runs: &[Tested], ready: At, head: &str) -> Result
         .iter()
         .rev()
         .filter(before)
-        .partition(|r| Some(r.run.as_str()) == named);
+        .partition(|r| named.is_some_and(|named| r.run == named.run));
     let mut lost = String::new();
-    if let Some(run) = named {
+    if let Some(named) = named {
         for own in own {
-            if let Some((run, build)) = Box::pin(in_force(hub, own)).await? {
+            if let Some((run, build)) = Box::pin(in_force(hub, own)).await?
+                && named.build.is_none_or(|id| run["build"] == id)
+            {
                 return Ok(render("", &run, build.as_ref(), true));
             }
         }
-        lost = lost_run(run);
+        lost = lost_run(named.run);
     }
     for other in others {
         if let Some((run, build)) = Box::pin(in_force(hub, other)).await? {
@@ -467,6 +493,9 @@ mod tests {
             "../../../../../contracts/roles/evt.roles.ready.v1.examples/ok/first-issue-branch.json"
         );
         let mut ready = Message::decode(text.as_bytes(), Place::new("EVT", 1)).unwrap();
+        fn named(ready: &Message) -> Option<&str> {
+            super::named(ready).map(|named| named.run)
+        }
         assert_eq!(named(&ready), None);
         let added = "The bridge added this result after the author's text above.";
         let text = format!("Ready\n\n{added}\n\nTest run {RUN} (pass) on linux/x86_64.");
@@ -488,6 +517,35 @@ mod tests {
             assert_eq!(named(&ready).is_some(), by_pass, "{needs}");
         }
         ready.body["override"] = json!("request-1");
+        assert_eq!(named(&ready), None);
+    }
+
+    #[test]
+    fn a_stated_run_counts_by_any_rule_and_goes_before_the_text() {
+        const RUN: &str = "20261220-020200-ab0001";
+        const BUILD: &str = "20261220-020100-ab0002";
+        let text = include_str!(
+            "../../../../../contracts/roles/evt.roles.ready.v1.examples/ok/first-issue-branch.json"
+        );
+        let mut ready = Message::decode(text.as_bytes(), Place::new("EVT", 1)).unwrap();
+        let other = "Test run 20261220-030200-ab0003 (pass) on linux/x86_64.";
+        let text = format!("Ready\n\nThe bridge added this result.\n\n{other}");
+        ready.body["text"] = json!(text);
+        ready.body["tested"] = json!({"run":RUN,"build":BUILD});
+        let stated = Some(Pointer {
+            run: RUN,
+            build: Some(BUILD),
+        });
+        assert_eq!(named(&ready), stated);
+        for needs in [json!([]), json!(["other"]), json!(["tested-alone"])] {
+            ready.body["rule"] = json!({"id":"compiler","rev":812,"needs":needs});
+            assert_eq!(named(&ready), stated, "{needs}");
+        }
+        ready.body["override"] = json!("request-1");
+        assert_eq!(named(&ready), None);
+        ready.body.as_object_mut().unwrap().remove("override");
+        // One that cannot be read is no reason to take the text's.
+        ready.body["tested"] = json!({"run":RUN});
         assert_eq!(named(&ready), None);
     }
 

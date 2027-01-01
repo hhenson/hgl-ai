@@ -320,12 +320,62 @@ async fn the_answer_to_its_own_question_gives_no_second_start() {
         t["answer"] = json!({"text":"yes","at":now});
     })
     .await;
+    revise(&p, "bridge.host-a", IMPL, |d| {
+        d["asks"] = json!([{"id":Q,"kind":"question"}]);
+    })
+    .await;
     play(&ctx, &follow_up_tick(&p, "answered")).await;
     assert!(starts(&p).is_empty());
+    revise(&p, "bridge.host-a", IMPL, |d| d["asks"] = json!([])).await;
     play(&ctx, &turn(&p, "started", "answer", |_| ())).await;
     assert!(waiting(&ctx).await.is_none());
     play(&ctx, &follow_up_tick(&p, "taken")).await;
     assert!(starts(&p).is_empty() && told(&p).is_empty());
+}
+
+/// The written name of a seat can name two. Only the one that asked gets the answer.
+#[tokio::test]
+async fn the_answer_to_a_seat_of_the_same_name_does_not_delay_the_start() {
+    let (p, _, ctx) = coding().await;
+    ask(&p, Q, Some("demo#99")).await;
+    play(&ctx, &waits(&p, "waits-1", json!([{"thread":Q}]))).await;
+    let now = hgl_ai_kit::clock::utc_stamp(p.clock.now());
+    revise(&p, "owner", &format!("doc.owner.thread.{Q}"), |t| {
+        t["seat"] = json!("impl-demo#12");
+        t["state"] = json!("answered");
+        t["updated_at"] = json!(now);
+        t["answer"] = json!({"text":"yes","at":now});
+    })
+    .await;
+    // The bridge's document of this worker has no such question.
+    play(&ctx, &follow_up_tick(&p, "answered")).await;
+    assert_eq!(starts(&p).len(), 1);
+}
+
+/// The document is read back as its contract says: only a worker waits.
+#[tokio::test]
+async fn a_saved_wait_of_a_control_seat_wakes_nothing() {
+    for (seat, woken) in [
+        (worker().unwrap(), 1),
+        (json!({"kind":"control","name":"triage"}), 0),
+    ] {
+        let (p, _, ctx) = coding().await;
+        ask(&p, Q, Some("demo#99")).await;
+        let doc = json!({"task":{"repo":"demo","issue":12},"waits_for":[{"thread":Q}],
+            "since":"20261220T100000Z",
+            "said":{"event":"waits-1","sender":"bridge.host-a","seat_parts":seat}});
+        ctx.hub.doc_create(DOC, doc).await.unwrap();
+        answer(&p, Q, "answered").await;
+        hgl_ai_coordinator::wakes(ctx.hub.as_ref()).await.unwrap();
+        let mut over = decisions(&p, "again");
+        over.retain(|m| m.body["rule"] == "wait-thread-over");
+        assert_eq!(over.len(), woken, "{seat}");
+        let shown = hgl_ai_coordinator::blocked::show(ctx.hub.as_ref(), &Default::default())
+            .await
+            .unwrap();
+        let count = |key: &str| shown.value[key].as_array().unwrap().len();
+        assert_eq!((count("waiting"), count("errors")), (woken, 1 - woken));
+    }
 }
 
 #[tokio::test]
