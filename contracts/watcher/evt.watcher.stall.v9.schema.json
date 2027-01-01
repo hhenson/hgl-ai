@@ -1,0 +1,204 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "evt.watcher.stall: one thing past its limit. Version 9 (hgl-ai#8414) takes v8 whole by reference, with its reader checks, and adds hub_store. Level: the task's.",
+  "oneOf": [
+    {
+      "$ref": "evt.watcher.stall.v8.schema.json",
+      "description": "Each kind of v8, unchanged."
+    },
+    {
+      "type": "object",
+      "description": "Added in version 9 (hgl-ai#8414): the hub's file store or memory store as a whole is past a share of its limit, or is full soon at its present growth. Source: `/jsz` on the hub's monitor port. The key is store and level, so a store has at most two incidents. Each is reported once and not repeated while it holds, also where its figures or the row in `limit` change. `high` is over when the store is below hub_store_percent. `critical` is over when it is below hub_store_critical_percent and no longer full within hub_store_full_within. Figures that cannot be read end nothing.",
+      "properties": {
+        "kind": {
+          "const": "hub_store"
+        },
+        "store": {
+          "enum": [
+            "file",
+            "memory"
+          ],
+          "description": "Which store of the hub."
+        },
+        "level": {
+          "enum": [
+            "high",
+            "critical"
+          ],
+          "description": "`high`: at hub_store_percent or more. `critical`: at hub_store_critical_percent or more, or full in less than hub_store_full_within. `critical` can come without `high`, where a store below the first share grows fast."
+        },
+        "used_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "What the store holds. It can be more than limit_bytes, where the limit was made smaller."
+        },
+        "limit_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The store's limit in the hub's configuration. A store without one is not judged."
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "When the watcher first saw the store at this level."
+        },
+        "growth_bytes_per_hour": {
+          "type": "integer",
+          "description": "The change of used_bytes over the last hub_store_growth_over, as bytes in an hour. Negative: the store shrinks. Absent: not measured yet."
+        },
+        "hours_left": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Whole hours, rounded down, until the store is full at growth_bytes_per_hour. 0: less than one hour, or full. Only where the store grows."
+        },
+        "largest": {
+          "type": "array",
+          "description": "The largest streams of this store, largest first, at most three (reader check). Empty: none is known.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "stream": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 255,
+                "pattern": "^[^\\s.*>/\\\\]+$",
+                "description": "The stream's name on the hub. A bucket is the stream `KV_<bucket>`."
+              },
+              "bytes": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "What the stream holds in the store."
+              }
+            },
+            "required": [
+              "stream",
+              "bytes"
+            ]
+          }
+        },
+        "limit": {
+          "$ref": "evt.watcher.stall.v2.schema.json#/oneOf/0/properties/limit",
+          "properties": {
+            "name": {
+              "enum": [
+                "hub_store_percent",
+                "hub_store_critical_percent",
+                "hub_store_full_within"
+              ],
+              "description": "The row of stall_limits that was passed, also where its default holds. Where both rows of `critical` are passed: hub_store_critical_percent."
+            },
+            "seconds": {
+              "enum": [],
+              "description": "Absent: there is no wait before the report (no value passes an empty enum)."
+            }
+          },
+          "required": [
+            "name"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "store",
+        "level",
+        "used_bytes",
+        "limit_bytes",
+        "since",
+        "largest",
+        "limit"
+      ],
+      "oneOf": [
+        {
+          "description": "Without the hours: `high` by the first share, or `critical` by the second.",
+          "properties": {
+            "hours_left": {
+              "enum": [],
+              "description": "Absent (no value passes an empty enum)."
+            }
+          },
+          "oneOf": [
+            {
+              "properties": {
+                "level": {
+                  "const": "high"
+                },
+                "limit": {
+                  "properties": {
+                    "name": {
+                      "enum": [
+                        "hub_store_percent"
+                      ]
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "properties": {
+                "level": {
+                  "const": "critical"
+                },
+                "limit": {
+                  "properties": {
+                    "name": {
+                      "enum": [
+                        "hub_store_critical_percent"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        },
+        {
+          "description": "With the hours, so the store grows: the same, or `critical` by the hours.",
+          "properties": {
+            "growth_bytes_per_hour": {
+              "minimum": 1
+            }
+          },
+          "required": [
+            "growth_bytes_per_hour",
+            "hours_left"
+          ],
+          "oneOf": [
+            {
+              "properties": {
+                "level": {
+                  "const": "high"
+                },
+                "limit": {
+                  "properties": {
+                    "name": {
+                      "enum": [
+                        "hub_store_percent"
+                      ]
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "properties": {
+                "level": {
+                  "const": "critical"
+                },
+                "limit": {
+                  "properties": {
+                    "name": {
+                      "enum": [
+                        "hub_store_critical_percent",
+                        "hub_store_full_within"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

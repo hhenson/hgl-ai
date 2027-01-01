@@ -1,0 +1,28 @@
+{
+  "env": {
+    "id": "stall-hub-store-stream-name-with-a-dot",
+    "kind": "evt.watcher.stall",
+    "v": 9,
+    "time": "20270101T163900Z",
+    "sender": "watcher"
+  },
+  "body": {
+    "kind": "hub_store",
+    "store": "file",
+    "level": "high",
+    "used_bytes": 48318382080,
+    "limit_bytes": 68719476736,
+    "since": "20270101T163900Z",
+    "growth_bytes_per_hour": 2147483648,
+    "hours_left": 9,
+    "largest": [
+      {
+        "stream": "doc.state",
+        "bytes": 1073741824
+      }
+    ],
+    "limit": {
+      "name": "hub_store_percent"
+    }
+  }
+}

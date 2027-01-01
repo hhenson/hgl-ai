@@ -1246,6 +1246,60 @@ tree, no round end, and a new session. The note gives the controller no new righ
 3. The coordinator publishes the decision and sends the note (hgl-ai#7984). Until then it
    does neither, since a note sent earlier would only fail its turn.
 
+## The hub's store as a whole
+
+A full store refuses every write, so all units stop at once. `hub_store` of
+`evt.watcher.stall.v9` says so early, for the file store and the memory store each
+(hgl-ai#8414).
+
+**Source.** `/jsz` on the hub's monitor port, at the address `[hub_store] monitor` of the
+host file. It gives the use and the limit of each store and the size of each stream. The
+watcher runs on the hub's host and needs no right on the hub. A store without a limit is not
+judged.
+
+| Level | Reported when | Over when |
+| --- | --- | --- |
+| `high` | the store is at `hub_store_percent` or more | it is below that share |
+| `critical` | it is at `hub_store_critical_percent` or more, or full in less than `hub_store_full_within` | it is below that share and no longer full within that time |
+
+`critical` can come without `high`, where a store below the first share grows fast. The key is
+store and level, so a store has at most two incidents. Each is reported once and not repeated
+while it holds, also where its figures or the row in `limit` change. No event says that it is
+over: after that, a new crossing is a new event.
+
+The rows are in `stall_limits` of `doc.rules.v2`. Where one is absent, its default holds:
+
+| Row | Default |
+| --- | --- |
+| `hub_store_percent` | 70 |
+| `hub_store_critical_percent`, above the first | 90 |
+| `hub_store_full_within`; zero: the time left is not judged | 6h |
+| `hub_store_growth_over`, more than zero | 30m |
+
+Growth is the change of the use over the last `hub_store_growth_over`, as bytes in an hour.
+Until the watcher has figures for that long, also after a restart, `growth_bytes_per_hour` is
+absent, and the time left raises no alarm and ends none. Figures that cannot be read also
+do neither. `hours_left` is there only where the store grows, in whole hours rounded down: 0
+is less than an hour. The time limit is judged before the rounding.
+
+The schema cannot say these, so the reader checks them: `largest` has at most three streams,
+largest first, and the second share is above the first, with the default for an absent row. A
+watcher that finds rules with shares in another order takes both defaults. The `reader-bad`
+examples show each. v9 takes v8 whole by reference, so its other reader checks are v8's, and
+v8's schema stays as long as v9 does.
+
+**Rollout.** In order:
+
+1. The watcher's card (`design/v3/3-contracts.md`) lists the monitor port under Reads and this
+   stall under Guarantees, and its Never allows the defaults above (hgl-ai#8417).
+2. State and the notifier read v9, with its reader checks (hgl-ai#8415).
+3. A row of `urgent` in `doc.rules` names `hub_store` with the level `critical`, in the
+   defaults and in the rules in force (hgl-ai#8416). Without it the alarm goes to the digest
+   alone.
+4. The watcher reports `hub_store` as v9 (hgl-ai#8402). Its other kinds keep their versions.
+
+To go back, stop the watcher's v9 first. The readers stay while the hub holds such an event.
+
 ## Rights follow the names
 
 A unit publishes `evt.<unit>.>`, writes `doc.<unit>.>`, and nothing else.
