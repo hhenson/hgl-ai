@@ -69,12 +69,14 @@ pub(super) async fn documents(hub: &dyn Hub, keys: Vec<String>, reads: usize) ->
 }
 
 pub(crate) async fn rules(hub: &dyn Hub) -> Result<Rules> {
-    Ok(serde_json::from_value(
-        hub.doc_get(RULES)
-            .await?
-            .context("no rules document")?
-            .value,
-    )?)
+    rules_of(&hub.doc_get(RULES).await?.context("no rules document")?)
+}
+
+/// The rules of this document, which know its revision.
+pub(super) fn rules_of(doc: &Doc) -> Result<Rules> {
+    let mut rules: Rules = serde_json::from_value(doc.value.clone())?;
+    rules.at = Some((doc.revision, doc.created));
+    Ok(rules)
 }
 
 #[derive(PartialEq)]

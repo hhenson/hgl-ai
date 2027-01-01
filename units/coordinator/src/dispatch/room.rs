@@ -34,7 +34,7 @@ impl Handling<'_> {
         *j.row = Row::new(&first.task);
         let mut places = j.taken(hub).await?;
         self.reading.slots(hub, &mut places).await?;
-        let rules = serde_json::from_value(doc.value.clone())?;
+        let rules = rules_of(doc)?;
         let accounts = self.accounts(hub, rules, first, &mut places).await?;
         places.tasks.remove(&j.row.task);
         let full = accounts
@@ -648,7 +648,7 @@ impl Handling<'_> {
     )> {
         self.kept.judges(|j| j.picked += 1);
         let doc = hub.doc_get(RULES).await?.context("no rules document")?;
-        let rules = serde_json::from_value::<Rules>(doc.value)?;
+        let rules = rules_of(&doc)?;
         self.reading
             .restore(
                 hub,
@@ -875,7 +875,7 @@ impl Handling<'_> {
             .filter_map(|r| Some((r.task.clone(), r.stopped_for_usage()?.clone())));
         let kept: Vec<_> = kept.collect();
         let doc = hub.doc_get(RULES).await?.context("no rules document")?;
-        let rules: Rules = serde_json::from_value(doc.value.clone())?;
+        let rules = rules_of(&doc)?;
         // What the tasks tried here wait for. It is the whole list, written
         // once at the end: every task that an allowance can help is tried,
         // unless N is full.

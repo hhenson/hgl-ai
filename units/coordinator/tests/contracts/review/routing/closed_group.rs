@@ -44,6 +44,12 @@ impl Open {
     /// Each of these tasks but the last has its review out, and that one waits for a
     /// place of its reviewer. This many more wait in the queue, and N is full.
     async fn new(reviews: u64, queue: u64) -> Self {
+        Self::staffed(reviews, queue, reviews).await
+    }
+
+    /// The same, where only so many of the reviews are of a task in hand. The implementor
+    /// of the others was cleared, and no pick keeps a place for them.
+    async fn staffed(reviews: u64, queue: u64, staffed: u64) -> Self {
         let (p, unit, ctx, m) = setup_route(19, true, false).await;
         let answering = p.answer_requests(&unit).await;
         counts(&p, 1).await;
@@ -87,7 +93,9 @@ impl Open {
             own.doc_create(&format!("{ROWS}{n}"), row).await.unwrap();
             let key = format!("doc.coordinator.pull.demo.{}", n + PULLS);
             own.doc_create(&key, copy(&pull, n)).await.unwrap();
-            implementor(&p, n).await;
+            if n > last - staffed {
+                implementor(&p, n).await;
+            }
         }
         revise(&p, "coordinator", "doc.coordinator.pool", |pool| {
             let open = pool["open_archives"].as_array_mut().unwrap();
@@ -95,7 +103,7 @@ impl Open {
         })
         .await;
         revise(&p, "rules", "doc.rules.rules", |r| {
-            r["tasks_in_hand"] = json!(reviews + 1);
+            r["tasks_in_hand"] = json!(staffed + 1);
         })
         .await;
         let (ctx, calls) = counted(&ctx);
@@ -189,9 +197,9 @@ async fn forty_closed_items_are_one_look_at_the_tasks_that_wait_for_them() {
     let [planned, routed, picked, claimed] = open.judged();
     assert!(planned <= 1 && routed <= 3, "{planned} {routed}");
     assert!(picked as u64 <= 3 * CLOSED + 1, "{picked} picks");
-    // Each place given works out the claims of the 100 in hand for its picks, and what
-    // stays in the queue adds none.
-    assert!(claimed as u64 <= (3 * CLOSED + 3) * 100, "{claimed} claims");
+    // The claims of the 100 in hand are known from the events before, so each place given
+    // adds only those of the task that takes it (#8334).
+    assert!(claimed as u64 <= 2 * CLOSED, "{claimed} claims");
     // It gives the places to the next in the queue and lets the review go out that
     // waited. It loads no other review.
     let next: Vec<_> = (QUEUED..QUEUED + CLOSED).collect();
@@ -214,7 +222,7 @@ async fn an_end_by_itself_gives_its_place_at_once() {
             let (reads, rows) = open.handled(&m).await;
             let [planned, routed, picked, claimed] = open.judged();
             assert!(planned <= 1 && routed <= 3 && picked <= 4, "{n}");
-            assert!(claimed <= 6 * 21, "{n}: {claimed} claims");
+            assert!(claimed <= 3, "{n}: {claimed} claims");
             assert!(rows.len() <= 4, "{n}: {rows:?}");
             let other = rows.range(FIRST..FIRST + 19).find(|row| **row != FIRST + n);
             assert_eq!(other, None, "{n}");
@@ -283,14 +291,14 @@ async fn a_rule_about_places_looks_at_the_tasks_that_wait_for_one() {
     // Each in the queue says once that it waits for the hold now.
     let (_, rows) = open.handled(&rule(1000, "dispatch_hold.1")).await;
     // One pick finds that the word is another, and one goes on record.
-    assert_eq!(open.judged(), [1, 1, 2 * 31, 1322]);
+    assert_eq!(open.judged(), [1, 1, 2 * 31, 21]);
     let reviews = |rows: &BTreeSet<u64>| rows.range(FIRST..QUEUED).copied().collect::<Vec<_>>();
     assert!(reviews(&rows).iter().all(|n| *n == waits), "{rows:?}");
     // After that, a rule that frees none of them loads none.
     for (seq, key) in [(1001, "dispatch_hold.2"), (1002, "fleet.open_prs.other")] {
         let (_, rows) = open.handled(&rule(seq, key)).await;
         // Of the queue one pick stands for all, since they are alike.
-        assert_eq!(open.judged(), [1, 1, 1, 41], "{key}");
+        assert_eq!(open.judged(), [1, 1, 1, 0], "{key}");
         // The pool held one more, which is saved beside it.
         assert!(
             rows.iter().filter(|n| **n != waits).count() <= 1,
@@ -303,15 +311,15 @@ async fn a_rule_about_places_looks_at_the_tasks_that_wait_for_one() {
     })
     .await;
     open.handled(&rule(1003, "dispatch_hold.1")).await;
-    assert_eq!(open.judged(), [1, 1, 2 * 31, 1322]);
+    assert_eq!(open.judged(), [1, 1, 2 * 31, 21]);
     let (_, rows) = open.handled(&rule(1004, "dispatch_hold.1")).await;
-    assert_eq!(open.judged(), [0, 0, 1, 21]);
+    assert_eq!(open.judged(), [0, 0, 1, 0]);
     assert!(rows.is_empty(), "{rows:?}");
     let (_, rows) = open.handled(&rule(1005, "review")).await;
     assert_eq!(reviews(&rows), (FIRST..=waits).collect::<Vec<_>>());
     // The pool held one of them, which is saved beside it.
     assert!(rows.range(QUEUED..).count() <= 1, "{rows:?}");
-    assert_eq!(open.judged(), [21, 21, 1, 441]);
+    assert_eq!(open.judged(), [21, 21, 1, 0]);
 }
 
 /// The last end is delivered twice. Its copy has a later place, and is no end to come.
@@ -390,4 +398,175 @@ async fn the_regular_round_looks_at_each_open_review_once() {
     let (_, rows) = open.handled(&round[0]).await;
     let reviews: Vec<_> = rows.range(FIRST..QUEUED).copied().collect();
     assert_eq!(reviews, (FIRST..FIRST + 10).collect::<Vec<_>>());
+}
+
+/// The regular round comes. Gives its reads, and the reviews whose rows it loaded.
+async fn round(open: &Open, seq: u64) -> (usize, Vec<u64>) {
+    let mut wake = event(
+        "coordinator/evt.coordinator.decision.v2.examples/ok/assign",
+        seq,
+    );
+    wake.env.about = None;
+    wake.body = json!({"trigger":0,"rule":"recheck-queue","action":"again",
+        "state":"not-acted","to":null,"candidates":[],"reason":"recheck"});
+    let (reads, rows) = open.handled(&wake).await;
+    (reads, rows.range(FIRST..QUEUED).copied().collect())
+}
+
+/// The bridge clears the reviewer of this task while its request is out.
+async fn cleared(open: &Open, n: u64) {
+    let key = format!("doc.bridge.seat.worker.review.demo.{n}");
+    revise(&open.p, "bridge.host-b", &key, |seat| {
+        seat["cleared"] = json!(true);
+    })
+    .await;
+}
+
+/// A round over 400 open reviews costs what has changed, and not what is open (#8287).
+#[tokio::test]
+async fn a_round_passes_over_the_reviews_that_nothing_changed_for() {
+    const REVIEWS: u64 = 400;
+    let open = Open::staffed(REVIEWS, 20, 20).await;
+    // The first round of a process routes each of them, and that of task 12. The one that
+    // waited is judged twice, since it goes out by a fresh reading, and once more by the
+    // next round, since that saved its row.
+    let (_, rows) = round(&open, 3000).await;
+    assert_eq!(rows.len() as u64, REVIEWS);
+    assert_eq!(open.judged()[1] as u64, REVIEWS + 2);
+    round(&open, 3001).await;
+    assert_eq!(open.judged()[..2], [1, 1]);
+
+    let (reads, rows) = round(&open, 3002).await;
+    assert!(rows.is_empty(), "{rows:?}");
+    // No review is planned or routed, so none has a pick either. One pick stands for the
+    // queue, and no claim is worked out.
+    assert_eq!(open.judged(), [0, 0, 1, 0]);
+    assert!(reads <= 40, "{reads} reads");
+
+    // One that has changed is still looked at, and it alone.
+    cleared(&open, FIRST + 7).await;
+    let (more, rows) = round(&open, 3003).await;
+    assert_eq!(open.judged()[..2], [1, 1]);
+    assert!(rows.contains(&(FIRST + 7)), "{rows:?}");
+    assert!(more <= reads + 40, "{more} reads");
+    // Its request had nobody left to answer it, which the controller is told.
+    assert_eq!(open.of_kind("note.escalate"), [FIRST + 7]);
+}
+
+/// Each thing that the route of a review goes by has the next round route it again.
+#[tokio::test]
+async fn a_round_routes_a_review_again_once_what_it_goes_by_has_changed() {
+    const REVIEWS: usize = 5;
+    let open = Open::new(REVIEWS as u64, 1).await;
+    let mut seq = 3000;
+    // How many reviews each of two rounds routes.
+    let mut rounds = async || {
+        let mut routed = [0; 2];
+        for n in &mut routed {
+            round(&open, seq).await;
+            *n = open.judged()[1];
+            seq += 1;
+        }
+        routed
+    };
+    let all = REVIEWS + 1;
+    // The one that waited goes out, which judges it twice and saves its row.
+    assert_eq!(rounds().await, [all + 1, 1]);
+    assert_eq!(rounds().await, [0, 0]);
+
+    let seat = format!("doc.bridge.seat.worker.review.demo.{FIRST}");
+    revise(&open.p, "bridge.host-b", &seat, |seat| {
+        seat["asks"] = json!([]);
+    })
+    .await;
+    assert_eq!(rounds().await, [1, 0], "a seat");
+
+    let queue = "doc.lander.queue.demo";
+    let ask = json!({"repo":"demo","pr":FIRST + 1 + PULLS,"head":HEAD,"issue":FIRST + 1,
+        "request":"ask-1","asked_at":"20261222T090000Z","revision":1});
+    let asks = json!({"repo":"demo","asks":[ask]});
+    let lander = open.p.connect("lander");
+    lander.doc_create(queue, asks).await.unwrap();
+    assert_eq!(rounds().await, [1, 0], "the lander's queue");
+
+    let main = "doc.coordinator.main.demo";
+    let own = open.p.connect("coordinator");
+    let tip = |at: u64, main: &str| json!({"at":at,"main":main});
+    let old = own.doc_get(main).await.unwrap();
+    if let Some(d) = old {
+        own.doc_update(main, tip(7, MAIN), d.revision)
+            .await
+            .unwrap();
+    } else {
+        own.doc_create(main, tip(7, MAIN)).await.unwrap();
+    }
+    rounds().await;
+    revise(&open.p, "coordinator", main, |d| *d = tip(8, MAIN)).await;
+    assert_eq!(rounds().await, [0, 0], "the same main at a newer place");
+    revise(&open.p, "coordinator", main, |d| {
+        *d = tip(9, &"b".repeat(40));
+    })
+    .await;
+    assert_eq!(rounds().await, [all, 0], "main");
+
+    revise(&open.p, "rules", "doc.rules.rules", |r| {
+        r["tasks_in_hand"] = json!(REVIEWS + 2);
+    })
+    .await;
+    assert_eq!(rounds().await[0], all, "the rules");
+    rounds().await;
+
+    // Its own event saves the row, which is another one then.
+    let mut m = pr(2000, "merged", HEAD, None);
+    m.env.about.as_mut().unwrap().pr = Some(FIRST + 2 + PULLS);
+    m.body = json!({"kind":"pull-request-closed","closed_at":"2026-12-20T09:00:00Z"});
+    open.handled(&m).await;
+    round(&open, 2001).await;
+    assert_eq!(open.judged()[1], 1, "its row");
+}
+
+/// An account that can no longer serve has each round look for another reviewer. Nothing
+/// of the task says so.
+#[tokio::test]
+async fn a_round_routes_a_review_whose_account_is_spent() {
+    let open = Open::new(5, 1).await;
+    for seq in 3000..3003 {
+        round(&open, seq).await;
+    }
+    assert_eq!(open.judged()[1], 0);
+    let (key, _) = super::report::quota::reading(&open.ctx, "codex-b").await;
+    revise(&open.p, "usage", &key, |r| {
+        r["limit_reached"] = json!("primary");
+    })
+    .await;
+    round(&open, 3003).await;
+    assert!(open.judged()[1] >= 6);
+}
+
+/// The claims of a task are worked out again when something of it has changed, and those
+/// of all when the rules have (#8334).
+#[tokio::test]
+async fn a_pick_works_out_only_the_claims_that_changed() {
+    const REVIEWS: usize = 20;
+    let open = Open::new(REVIEWS as u64, 30).await;
+    let rule = |seq: u64| {
+        let mut m = changed(seq);
+        m.body["keys"] = json!(["tasks_in_hand"]);
+        m
+    };
+    let claimed = async |seq: u64| {
+        open.handled(&rule(seq)).await;
+        open.judged()[3]
+    };
+    claimed(1000).await;
+    assert_eq!(claimed(1001).await, 0);
+    cleared(&open, FIRST + 7).await;
+    assert_eq!(claimed(1002).await, 1);
+    assert_eq!(claimed(1003).await, 0);
+    revise(&open.p, "rules", "doc.rules.rules", |r| {
+        r["queue_priority"] = json!(["demo"]);
+    })
+    .await;
+    assert_eq!(claimed(1004).await, REVIEWS + 1);
+    assert_eq!(claimed(1005).await, 0);
 }

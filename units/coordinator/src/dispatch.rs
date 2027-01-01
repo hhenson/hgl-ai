@@ -32,6 +32,7 @@ use std::{
 };
 
 mod asks;
+mod claims;
 mod documents;
 mod ends;
 mod fold;
@@ -63,6 +64,7 @@ mod seat_failures;
 mod seats;
 mod status;
 mod step;
+mod still;
 mod triage;
 mod waiting;
 use closing::Lands;
@@ -835,7 +837,10 @@ impl Dispatch {
     /// The review inputs of every task. Routing fences the bind separately.
     pub async fn review_inputs(&self, hub: &dyn Hub) -> Result<Vec<crate::ReviewDecision>> {
         self.tuning.refresh_from(hub).await;
-        Handling::new(self).review_inputs(hub, &Look::all()).await
+        let none = BTreeSet::new();
+        Handling::new(self)
+            .review_inputs(hub, &Look::all(), &none)
+            .await
     }
 
     /// Reserve a later ask before sending its note. No bridge bind is needed.
@@ -884,6 +889,7 @@ impl Handling<'_> {
         &self,
         hub: &dyn Hub,
         look: &Look,
+        still: &BTreeSet<Task>,
     ) -> Result<Vec<crate::ReviewDecision>> {
         let Some((rows, revision)) = self.reading.rows(hub).await? else {
             return Ok(Vec::new());
@@ -894,7 +900,7 @@ impl Handling<'_> {
         for row in &rows {
             // A queued start without a review step cannot contribute an
             // input. Recover its writers when the task itself needs them.
-            if row.review.step.is_none() {
+            if row.review.step.is_none() || still.contains(&row.task) {
                 continue;
             }
             // One that is due with nothing out has no order that says what it waits for.
@@ -999,7 +1005,8 @@ impl Handling<'_> {
     }
 
     /// Route the reviews that `look` covers, but not `past`. One whose bind had no
-    /// answer waits for its next try, unless this event is its `own`.
+    /// answer waits for its next try, unless this event is its `own`. A look at each
+    /// passes over those whose request is out and that nothing has changed for.
     async fn route_reviews(
         &self,
         hub: &dyn Hub,
@@ -1008,8 +1015,13 @@ impl Handling<'_> {
         past: Option<&Task>,
         own: Option<&Task>,
     ) -> Result<()> {
-        let inputs = self.review_inputs(hub, &look).await?;
-        let mut tasks: Vec<_> = inputs.into_iter().map(|input| input.task).collect();
+        let (still, mut inputs) = if look.each() {
+            self.still(hub, own).await?
+        } else {
+            Default::default()
+        };
+        let due = self.review_inputs(hub, &look, &still).await?;
+        let mut tasks: Vec<_> = due.into_iter().map(|input| input.task).collect();
         // A pushed pin can wait for the same account before it has any
         // review inputs. Offer it room before admitting a new task.
         if let Some((rows, _)) = self.reading.rows(hub).await? {
@@ -1027,7 +1039,10 @@ impl Handling<'_> {
             if own != Some(task) && again::held(&BIND, hub).await?.contains(task) {
                 continue;
             }
-            Box::pin(self.route(hub, task, trigger)).await?;
+            let whole = Box::pin(self.route_whole(hub, task, trigger)).await?;
+            if let Some(inputs) = inputs.remove(task).filter(|_| whole) {
+                self.rests(hub, task, inputs).await?;
+            }
         }
         Ok(())
     }

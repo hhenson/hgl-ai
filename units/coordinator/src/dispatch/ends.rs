@@ -68,6 +68,11 @@ impl Look {
         self
     }
 
+    /// Whether it is for each open review.
+    pub(super) fn each(&self) -> bool {
+        self.all
+    }
+
     pub(super) fn covers(&self, row: &Row) -> bool {
         self.all
             || self.repos.contains(&row.task.repo)

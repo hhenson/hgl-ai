@@ -12,13 +12,14 @@
 //!   document is seen to differ.
 //! - New work goes out only by a reading that began after its task's journal was
 //!   loaded, whether or not it takes a place. Else the task is judged again.
+use super::claims::{Claimed, Claims, Offers};
 use super::held::{Pulls, Questions, Seats, Sets, Tasks};
 use super::*;
 use hgl_ai_kit::HeldDocs;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tokio::sync::OnceCell;
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(super) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -30,6 +31,10 @@ pub struct Kept {
     pub(super) ends: Arc<tokio::sync::Mutex<super::ends::Ends>>,
     judged: Arc<Mutex<Judged>>,
     rows: Arc<Mutex<Rows>>,
+    /// What the reviews of the tasks in hand claim.
+    claims: Arc<Mutex<Claims>>,
+    /// The reviews that are out, with what each was last routed by.
+    pub(super) still: Arc<Mutex<BTreeMap<Task, super::still::Inputs>>>,
     /// The documents of the other units.
     pub(super) sets: Arc<Sets>,
     /// The EVT that the row of each task is known to have on record,
@@ -256,6 +261,12 @@ impl Seated {
     pub fn of(&self, task: &Task) -> impl Iterator<Item = (&String, &Value)> {
         let keys = self.seats.keys(task);
         keys.filter_map(move |key| Some((key, &self.docs.get(key)?.value)))
+    }
+
+    /// The same documents, each as it is held until it changes.
+    pub fn held(&self, task: &Task) -> Vec<Arc<Doc>> {
+        let keys = self.seats.keys(task);
+        keys.filter_map(|key| self.docs.get(key).cloned()).collect()
     }
 }
 
@@ -651,15 +662,20 @@ impl Reading {
         if let Some((landing, tuning)) = review.filter(|_| rules.review.is_some()) {
             let once = self.once();
             let mut mains = BTreeMap::new();
+            // Nobody waits for them meanwhile: another pick works out its own.
+            let mut claims = std::mem::take(&mut *lock(&self.kept.claims));
+            claims.by(rules, landing, tuning);
             for task in s.in_hand().into_iter().filter(|task| task != current) {
                 let row = &ends[&task];
-                self.kept.judges(|j| j.claimed += 1);
-                let Some(candidate) = row
-                    .review
-                    .current(&task, rules, landing)
-                    .and_then(|step| step.choice.ok())
-                    .filter(|candidate| candidate.assessment.review_receipt)
-                else {
+                let known = claims.of.remove(&task);
+                let known = known.filter(|known| Arc::ptr_eq(&known.row, row));
+                let mut judged = known.is_none();
+                let known = known.unwrap_or_else(|| Claimed::new(row, rules, landing));
+                let known = claims.of.entry(task.clone()).or_insert(known);
+                let Some(candidate) = &known.candidate else {
+                    if judged {
+                        self.kept.judges(|j| j.claimed += 1);
+                    }
                     continue;
                 };
                 // Claims and the pick must use the same policy, even across
@@ -685,15 +701,30 @@ impl Reading {
                 let main = mains[&task.repo]
                     .as_ref()
                     .and_then(|d| d.value["main"].as_str());
-                let offers = routing::review_claim_offers(
-                    row,
-                    candidate,
-                    s,
-                    (rules, landing, tuning),
-                    doc,
-                    main,
-                );
+                let same = |o: &&Offers| o.hold(doc, main, s, &task);
+                let offers = if let Some(kept) = known.offers.as_ref().filter(same) {
+                    kept.offers.clone()
+                } else {
+                    judged = true;
+                    // It gets no more of the snapshot than what it is kept by.
+                    let own = s.alone(&task);
+                    let by = (rules, landing, tuning);
+                    let offers =
+                        routing::review_claim_offers(row, candidate.clone(), &own, by, doc, main);
+                    known.offers = Offers::new(doc, main, own, &offers);
+                    offers
+                };
+                if judged {
+                    self.kept.judges(|j| j.claimed += 1);
+                }
                 s.review_offers.insert(task, offers);
+            }
+            claims
+                .of
+                .retain(|task, _| task == current || ends.contains_key(task));
+            // By rules with no revision nothing is kept.
+            if rules.at.is_some() {
+                *lock(&self.kept.claims) = claims;
             }
         }
         let task_links: BTreeMap<_, _> = s
