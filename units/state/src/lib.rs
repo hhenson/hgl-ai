@@ -991,17 +991,16 @@ impl Picture {
         }
     }
     // An edit without the pull request can also come before the event that names
-    // it. Its piece is then in the thread of an issue with that number.
+    // it. Its piece and its history are then those of an issue with that number.
     fn take_comment(&self, task: &Task, e: &mut Event) {
         if e.kind == "evt.forge.comment"
             && let (Some((repo, issue)), Some(id)) = (e.pr(), e.b["comment"].as_u64())
         {
             let from = Task { repo, issue };
+            let in_thread = |thread: &Arc<thread::Thread>| thread.comments.contains_key(&id);
             if from != *task
-                && self
-                    .threads
-                    .get(&from)
-                    .is_some_and(|thread| thread.comments.contains_key(&id))
+                && (self.threads.get(&from).is_some_and(in_thread)
+                    || self.work.get(&from).is_some_and(|w| w.has_comment(id)))
             {
                 e.moved_comments.push((id, from, task.clone()));
             }
@@ -1213,6 +1212,7 @@ impl Picture {
         // Transfer the whole revision before merging a delayed creation
         // or publishing its parent review. Republish each old thread once.
         let mut sources = BTreeSet::new();
+        let mut emptied = BTreeSet::new();
         for (id, from, to) in &e.moved_comments {
             if let Some(source) = self.threads.get_mut(from)
                 && let Some(piece) = Arc::make_mut(source).comments.remove(id)
@@ -1221,10 +1221,33 @@ impl Picture {
                 let target = self.threads.entry(to.clone()).or_default();
                 Arc::make_mut(target).comments.insert(*id, piece);
             }
+            if let Some(source) = self.work.get_mut(from).filter(|w| w.has_comment(*id)) {
+                let source = Arc::make_mut(source);
+                let rows = source.remove_comment(*id, e);
+                if source.is_empty() {
+                    emptied.insert(from.clone());
+                } else if !e.far {
+                    source.render(from, &mut changes);
+                }
+                let target = Arc::make_mut(self.work.entry(to.clone()).or_default());
+                target.insert_rows(to, rows, e);
+            }
         }
         for t in sources {
             let thread = self.threads.get_mut(&t).unwrap();
             Arc::make_mut(thread).publish(&t, e, &mut changes);
+        }
+        // Only the moved comments made these tasks: no event was of an issue
+        // with that number.
+        for t in emptied {
+            self.work.remove(&t);
+            self.threads.remove(&t);
+            for kind in ["task", "timeline", "thread"] {
+                changes.insert(
+                    format!("doc.state.{kind}.{}", t.key()),
+                    withdrawn(kind, &t.value(), e.folded.clone()),
+                );
+            }
         }
         for t in tasks {
             let work = Arc::make_mut(self.work.entry(t.clone()).or_default());
@@ -1939,10 +1962,11 @@ impl Picture {
     }
 
     // A more precise PR link can move a review and its comments even
-    // when no event was skipped. Retire obsolete parts in the same pass.
+    // when no event was skipped. Retire obsolete parts in the same pass, and the
+    // task that an edit without the pull request had made.
     // A late event can likewise leave a repository with no duration.
     fn retires(&self, kind: &str) -> bool {
-        self.last_excluded.is_some() || matches!(kind, "thread" | "timeline" | "usual")
+        self.last_excluded.is_some() || matches!(kind, "task" | "thread" | "timeline" | "usual")
     }
     fn withdraw(&mut self, key: String, kind: &str, old: &Value, excluded: Option<&Value>) {
         let folded = excluded

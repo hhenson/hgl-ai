@@ -372,6 +372,12 @@ pub(super) struct Work {
     question_from: u64,
     // The units that the issue's labels name.
     units: BTreeSet<String>,
+    // The places of the comment events that named no pull request, by comment.
+    // A later event can show that the number is a pull request's. Only those
+    // from the last part of the timeline, which `timeline` holds.
+    comments: BTreeMap<u64, BTreeSet<u64>>,
+    // Another event was of this task, or its timeline has more than one part.
+    confirmed: bool,
     timeline: Vec<Value>,
     // What changed since `render`: the task, and its timeline.
     #[serde(skip)]
@@ -1903,6 +1909,12 @@ impl Work {
         if self.row.is_null() {
             self.row = t.value();
         }
+        match e.b["comment"].as_u64() {
+            Some(id) if e.kind == "evt.forge.comment" && e.about["pr"].is_null() => {
+                self.comments.entry(id).or_default().insert(e.msg.place.seq);
+            }
+            _ => self.confirmed = true,
+        }
         if e.kind == "evt.roles.ready" && e.task().is_none_or(|named| named == *t) {
             // Also one that waits for the forge to confirm its head.
             self.ready_at = self.ready_at.max(Some(e.msg.place.seq));
@@ -2088,6 +2100,61 @@ impl Work {
         }
         ended
     }
+    pub fn has_comment(&self, id: u64) -> bool {
+        self.comments.contains_key(&id)
+    }
+    /// Whether no event is left that was of this task.
+    pub fn is_empty(&self) -> bool {
+        !self.confirmed && self.comments.is_empty()
+    }
+    /// Take out the timeline rows of a comment that `e` shows to be another task's.
+    pub fn remove_comment(&mut self, id: u64, e: &Event) -> Vec<Value> {
+        let places = self.comments.remove(&id).unwrap_or_default();
+        let (moved, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.timeline)
+            .into_iter()
+            .partition(|row| row["place"].as_u64().is_some_and(|p| places.contains(&p)));
+        self.timeline = kept;
+        self.bytes -= moved.iter().map(row_bytes).sum::<usize>();
+        self.row["folded"] = e.folded.clone();
+        self.first["folded"] = e.folded.clone();
+        self.due = true;
+        self.due_rows = true;
+        moved
+    }
+    /// Put rows from another task's timeline at their places in this one. What is
+    /// older than the last part goes to its start. The fold of `e` renders them.
+    pub fn insert_rows(&mut self, t: &Task, mut rows: Vec<Value>, e: &Event) {
+        // As in `publish`: nothing follows the row that closed the task.
+        if self.first.get("done_at").is_some() {
+            let end = self.timeline.last().and_then(|row| row["place"].as_u64());
+            rows.retain(|row| row["place"].as_u64() < end);
+        }
+        if rows.is_empty() {
+            return;
+        }
+        for mut row in rows {
+            let place = row["place"].as_u64();
+            let at = self
+                .timeline
+                .partition_point(|r| r["place"].as_u64() < place);
+            // The state that this task had then. A comment changes none.
+            row["state"] = match (self.timeline.get(at), self.timeline.last()) {
+                (Some(next), _) => next["change"].get("from").unwrap_or(&next["state"]).clone(),
+                (None, Some(last)) => last["state"].clone(),
+                (None, None) => json!("QUEUED"),
+            };
+            remove(&mut row, &["change", "paused"]);
+            self.bytes += row_bytes(&row);
+            self.timeline.insert(at, row);
+        }
+        if self.first.is_null() {
+            self.first = t.value();
+        }
+        self.first["parts"] = json!(self.part + 1);
+        self.first["folded"] = e.folded.clone();
+        self.due = true;
+        self.due_rows = true;
+    }
     pub fn is_due(&self) -> bool {
         self.due
     }
@@ -2118,12 +2185,14 @@ impl Work {
         out.insert(format!("doc.state.timeline.{}.{n}", t.key()), tail);
     }
     fn append(&mut self, t: &Task, e: &Event, row: Value, out: &mut BTreeMap<String, Value>) {
-        let size = serde_json::to_vec(&row).unwrap().len() + 1;
+        let size = row_bytes(&row);
         if self.bytes + size > thread::PART_BYTES {
             if self.due_rows {
                 self.render_part(t, out);
             }
             self.timeline.clear();
+            self.comments.clear();
+            self.confirmed = true;
             self.bytes = 0;
             self.part += 1;
         }
@@ -2143,6 +2212,10 @@ impl Work {
             remove(&mut self.first, &["done_at"]);
         }
     }
+}
+
+fn row_bytes(row: &Value) -> usize {
+    serde_json::to_vec(row).unwrap().len() + 1
 }
 
 // The question that the operator closed with no answer (hgl-ai#3853).

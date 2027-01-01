@@ -143,6 +143,16 @@ async fn an_edit_that_leaves_out_the_pull_request_follows_its_comment() {
             assert_eq!(comments[0]["author"], "sam", "{name} {about}");
             assert_eq!(comments[0]["pr"], 18, "{name} {about}");
             for state in &states[2..] {
+                for kind in ["task", "timeline"] {
+                    let doc = state.get(&format!("doc.state.{kind}.demo.18"));
+                    assert!(
+                        doc.is_none_or(|doc| doc["withdrawn"] == true),
+                        "{name} {about} {kind}"
+                    );
+                }
+                let rows = state["doc.state.timeline.demo.17"]["rows"].as_array();
+                let places: Vec<_> = rows.unwrap().iter().map(|row| &row["place"]).collect();
+                assert_eq!(places[..3], [1, 2, 3], "{name} {about}");
                 if let Some(other) = state.get("doc.state.thread.demo.18") {
                     assert!(other.get("comments").is_none(), "{name} {about}");
                 }
@@ -151,6 +161,36 @@ async fn an_edit_that_leaves_out_the_pull_request_follows_its_comment() {
             assert!(thread.get("comments").is_none(), "{name} {about}");
         }
     }
+}
+
+#[tokio::test]
+async fn a_moved_comment_leaves_the_history_of_the_others() {
+    let comment = |name: &str, id: u64, about: Value| {
+        let mut event = example("evt.forge.comment.v1", name);
+        event["env"]["about"] = about;
+        event["env"]["id"] = json!(format!("{name}-{id}"));
+        event["body"]["number"] = json!(18);
+        event["body"]["comment"] = json!(id);
+        event
+    };
+    let edit = |id| comment("edited-reply", id, json!({"repo":"demo"}));
+    let create = |id| comment("created-with-text", id, json!({"repo":"demo","pr":18}));
+    let link = ready_for(17, &"a".repeat(40));
+    let states = replay_steps(&[edit(501), edit(502), link, create(501), create(502)]).await;
+    let places = |state: &BTreeMap<String, Value>, issue: u64| -> Vec<u64> {
+        let rows = &state[&format!("doc.state.timeline.demo.{issue}")]["rows"];
+        let rows = rows.as_array().unwrap().iter();
+        rows.map(|row| row["place"].as_u64().unwrap()).collect()
+    };
+    assert_eq!(places(&states[3], 18), [2]);
+    assert!(
+        states[3]["doc.state.task.demo.18"]
+            .get("withdrawn")
+            .is_none()
+    );
+    assert_eq!(places(&states[3], 17), [1, 3, 4]);
+    assert_eq!(states[4]["doc.state.task.demo.18"]["withdrawn"], true);
+    assert_eq!(places(&states[4], 17), [1, 2, 3, 4, 5]);
 }
 
 #[tokio::test]
