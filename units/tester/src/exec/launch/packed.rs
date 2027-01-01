@@ -221,7 +221,7 @@ struct Prefix {
 
 impl Prefix {
     fn reopen(&self, path: &Path) -> io::Result<OwnedFd> {
-        use rustix::fs::{Mode, fstat, open, openat};
+        use rustix::fs::{Mode, open, openat};
 
         let chain: Vec<_> =
             std::iter::successors(Some(self), |&prefix| prefix.parent.as_deref()).collect();
