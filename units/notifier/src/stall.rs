@@ -479,9 +479,9 @@ pub(crate) fn reader_check(msg: &Message) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// A count that was reached is no state that lasts: it is told once for its key, and has no
-/// reminder. The watcher reports it again after it was below the number, mostly under another
-/// key ([`told_id`]).
+/// A count that was reached is no state that lasts: each crossing is told once, and has no
+/// reminder. The watcher reports the next one after the count was below the number, mostly
+/// under another key ([`told_id`]).
 pub(crate) fn is_told_once(b: &Value) -> bool {
     text(b, "kind") == "turns_at_limit"
 }
@@ -503,6 +503,17 @@ fn told_name(b: &Value) -> String {
 /// this, and a record has to outlast only those that came before ([`prune_told`]).
 fn is_late(b: &Value, at: Time) -> bool {
     parse_stamp(text(b, "since")).is_none_or(|since| at - since > Duration::days(HUB_DAYS))
+}
+
+/// Whether the crossing was told. An earlier version named its record by the key alone and wrote
+/// no `since`. Such a record is of this crossing unless the hub took the end after it was told.
+async fn was_told(hub: &dyn Hub, b: &Value) -> hub::Result<bool> {
+    if hub.doc_get(&told_name(b)).await?.is_some() {
+        return Ok(true);
+    }
+    let by_key = &sha256_hex(key(b).as_bytes())[..16];
+    let old = hub.doc_get(&format!("{TOLD_PREFIX}{by_key}")).await?;
+    Ok(old.is_some_and(|doc| parse_stamp(text(b, "since")) <= parse_stamp(text(&doc.value, "at"))))
 }
 
 async fn record_told(hub: &dyn Hub, key: &str, body: &Value) -> hub::Result<()> {
@@ -569,9 +580,7 @@ pub(crate) async fn decide(
 ) -> hub::Result<(Decision, Observation)> {
     let (ledger, _) = load(hub).await?;
     let observation = ledger.observation(msg, urgent);
-    if is_told_once(&msg.body)
-        && (is_late(&msg.body, at) || hub.doc_get(&told_name(&msg.body)).await?.is_some())
-    {
+    if is_told_once(&msg.body) && (is_late(&msg.body, at) || was_told(hub, &msg.body).await?) {
         return Ok((Decision::Duplicate, observation));
     }
     if ledger.seen_events.contains(&msg.env.id) {
