@@ -216,6 +216,17 @@ async fn an_early_verdict_counts_after_the_build_that_an_ask_waits_for() {
 }
 
 #[tokio::test]
+async fn the_build_of_an_ended_ask_opens_no_wait_after_an_early_verdict() {
+    let [pass, verdict] = merged();
+    let [start, _] = assign_turn_seven();
+    for early in mismatches(&verdict).into_iter().skip(1).chain([verdict]) {
+        let events = [seat(&pass), early, start.clone(), pass.clone()];
+        let states = replay_steps(&events).await;
+        assert!(states[3][IMPL]["waits"].is_null());
+    }
+}
+
+#[tokio::test]
 async fn a_verdict_of_the_head_alone_ends_its_wait_and_not_that_of_a_merged_ready() {
     let alone = example("evt.builder.built.v4", "ready-head-alone");
     let mut with_tree = alone.clone();

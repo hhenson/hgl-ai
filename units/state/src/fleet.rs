@@ -946,6 +946,55 @@ mod tests {
     }
 
     #[test]
+    fn a_verdict_that_waits_for_its_build_goes_with_its_ask() {
+        let verdict: Value = serde_json::from_str(include_str!(
+            "../../../contracts/tester/evt.tester.verdict.v2.examples/ok/ready-merged.json"
+        ))
+        .unwrap();
+        let built: Value = serde_json::from_str(include_str!(
+            "../../../contracts/builder/evt.builder.built.v4.examples/ok/ready-merged.json"
+        ))
+        .unwrap();
+        let held = |fleet: &Fleet| {
+            let requests = serde_json::to_value(&fleet.requests).unwrap();
+            rows(&requests["early"]).len()
+        };
+        let worker = address(&verdict["body"]["notify_parts"]);
+        let (mut stopped, _) = builder_results();
+        stopped["env"]["about"] = verdict["env"]["about"].clone();
+        for (waits, end) in [
+            (false, "assign"),
+            (true, "assign"),
+            (false, "idle"),
+            (true, "idle"),
+            (false, "built"),
+            (true, "built"),
+        ] {
+            let mut fleet = Fleet::default();
+            let mut docs = BTreeMap::new();
+            fold(&mut fleet, &mut docs, &worker_seat(), 1);
+            fleet.requests.turn(&worker, "first", true);
+            if waits {
+                fold(&mut fleet, &mut docs, &stopped, 2);
+            }
+            fold(&mut fleet, &mut docs, &verdict, 3);
+            assert_eq!(held(&fleet), 1);
+            // Another worker's turn and build leave it.
+            fleet.requests.turn("worker.impl.demo.8", "other", true);
+            let mut other = built.clone();
+            other["env"]["about"]["ask"] = json!("another-ask");
+            fold(&mut fleet, &mut docs, &other, 4);
+            assert_eq!(held(&fleet), 1);
+            match end {
+                "assign" => fleet.requests.turn(&worker, "second", true),
+                "idle" => fleet.requests.stated(&worker, "idle"),
+                _ => fold(&mut fleet, &mut docs, &built, 5),
+            }
+            assert_eq!(held(&fleet), 0, "{waits} {end}");
+        }
+    }
+
+    #[test]
     fn late_not_run_does_not_restore_retry_after_clear() {
         let (blocked, _) = builder_results();
         for (seat, key) in [(worker_seat(), WORKER), (topic_seat(), TOPIC)] {

@@ -92,8 +92,6 @@ struct Build {
 /// A verdict that waits for its build.
 #[derive(Clone, Serialize, Deserialize)]
 struct Early {
-    request: Request,
-    build: String,
     message: Value,
     place: Place,
 }
@@ -451,8 +449,10 @@ pub(super) struct Requests {
     // The Ready builds seen for each ask, by ID.
     #[serde(with = "saved::nested")]
     sources: BTreeMap<Request, BTreeMap<String, Source>>,
-    // The verdicts that came before the build that they have to match.
-    early: Vec<Early>,
+    // The verdicts that came before the build that they have to match, by the
+    // ID of that build. The end of the ask drops them.
+    #[serde(with = "saved::nested")]
+    early: BTreeMap<Request, BTreeMap<String, Vec<Early>>>,
     test_notes: BTreeMap<String, TestRun>,
     admissions: BTreeMap<String, TestAdmission>,
     // The workers that had a turn that an `assign` began.
@@ -510,10 +510,13 @@ impl Requests {
         let Some((request, id)) = ready_build(e) else {
             return Vec::new();
         };
-        let (now, early) = std::mem::take(&mut self.early)
-            .into_iter()
-            .partition::<Vec<_>, _>(|v| v.request == request && v.build == id);
-        self.early = early;
+        let mut now = Vec::new();
+        if let Some(builds) = self.early.get_mut(&request) {
+            now = builds.remove(id).unwrap_or_default();
+            if builds.is_empty() {
+                self.early.remove(&request);
+            }
+        }
         let builds = self.sources.entry(request).or_default();
         builds.entry(id.into()).or_insert_with(|| Source::read(e.b));
         now.into_iter()
@@ -581,6 +584,14 @@ impl Requests {
         for pending in self.by_seat.remove(seat).unwrap_or_default() {
             self.attempts.entry(pending.request).or_default().over = true;
         }
+        // An ask can have a verdict that waits for its build, and no wait yet.
+        self.early.retain(|request, _| {
+            let ended = request.seat == seat;
+            if ended {
+                self.attempts.entry(request.clone()).or_default().over = true;
+            }
+            !ended
+        });
     }
 
     /// The turn `id` of `worker` started. The bridge admits an `assign` to a
@@ -746,9 +757,8 @@ impl Requests {
                 Some(source) if source.tested_by(b) => {}
                 Some(_) => return false,
                 None => {
-                    self.early.push(Early {
-                        request,
-                        build: build.into(),
+                    let builds = self.early.entry(request).or_default();
+                    builds.entry(build.into()).or_default().push(Early {
                         message: e.msg.to_json(),
                         place: e.msg.place.clone(),
                     });

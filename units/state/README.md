@@ -251,10 +251,10 @@ State reads built v1 to v4 and verdicts v1 and v2. A v2 verdict of a Ready
 counts only once State has seen the build that it names, for the same ask, and
 only if its `head`, `base_sha` and `tree` are those of that build. A verdict
 with neither `base_sha` nor `tree`, of a head alone, is not compared by tree.
-One that comes before its build takes effect right after the build
-(hgl-ai#7392). A name selects a control seat. Worker and topic results use the
-kit's seat parts. Only the request envelope ID correlates a result with its ask,
-within that seat and task.
+One that comes before its build takes effect right after the build, unless its
+ask has ended by then (hgl-ai#7392). A name selects a control seat. Worker and
+topic results use the kit's seat parts. Only the request envelope ID correlates
+a result with its ask, within that seat and task.
 A result of any version ends the progress of its build, also progress that is
 delivered after it. A compile-only v3 that passed is `compiled` in the timeline
 and no test verdict. When a pull request closes, builder progress that names it
