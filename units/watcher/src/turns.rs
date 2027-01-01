@@ -1,5 +1,5 @@
 //! Count time-limited ends in delivery order, using the hub's acceptance times.
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
 
 use chrono::TimeDelta;
@@ -7,7 +7,7 @@ use hgl_ai_kit::clock::utc_stamp;
 use hgl_ai_kit::hub::{EVENTS, EventStep, Place, is_host};
 use hgl_ai_kit::{Hub, HubError, Message, Time};
 use serde::{Deserialize, Serialize};
-use serde_json::{Number, Value, json};
+use serde_json::{Value, json};
 
 use crate::ledger::{self, Ledger};
 use crate::rules::{RULES_KEY, Rules};
@@ -26,22 +26,22 @@ pub(crate) struct End {
     task: Option<Task>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 struct Task {
     repo: String,
-    issue: Number,
+    issue: u64,
 }
 
 impl Task {
     fn read(value: &Value) -> Option<Self> {
         let repo = value["repo"].as_str()?.to_owned();
-        let number = value["issue"].as_number()?;
-        // JSON Schema accepts 12.0 as an integer. Keep exact integers exact,
-        // including those outside the precision of a double.
-        let issue = match number.as_f64() {
-            Some(n) if number.is_f64() && n < u64::MAX as f64 => Number::from(n as u64),
-            _ => number.clone(),
-        };
+        // JSON Schema accepts 12.0 as an integer. State and Notifier need
+        // a u64 reference. A larger issue still contributes its turn.
+        let number = &value["issue"];
+        let issue = number.as_u64().or_else(|| {
+            let n = number.as_f64()?;
+            (n < u64::MAX as f64).then_some(n as u64)
+        })?;
         Some(Self { repo, issue })
     }
 }
@@ -67,21 +67,18 @@ fn end(msg: &Message) -> Option<(&str, End)> {
     ))
 }
 
-/// The old tick-only durable has already passed turns before its acknowledgement
-/// floor. Read just that prefix once, before opening it with the new filters.
-/// A fresh durable receives its history normally. Seeding never publishes.
-pub async fn seed(hub: &dyn Hub) -> Result<(), HubError> {
-    let (mut ledger, revision) = ledger::load(hub).await?;
+/// The first delivery bounds the prefix already passed by the old tick-only
+/// reader, including turns before an outstanding tick. The acknowledgement
+/// floor alone misses those turns. Leave the delivery itself for normal handling.
+pub async fn seed(hub: &dyn Hub, ledger: &mut Ledger, delivery: &Place) -> Result<bool, HubError> {
     if ledger.turns_seeded {
-        return Ok(());
+        return Ok(false);
     }
-    let Some(reader) = hub.reader_state(hub.identity(), "watcher", EVENTS).await? else {
-        return Ok(());
-    };
-    if reader.settled == 0 {
-        return Ok(());
+    // An unskip can arrive before the first live delivery.
+    if hub.settled(hub.identity(), "watcher", delivery).await? {
+        return Ok(false);
     }
-    let through = Place::new(EVENTS, reader.settled);
+    let through = Place::new(EVENTS, delivery.seq.saturating_sub(1));
     let mut cursor = Place::new(EVENTS, 0);
     let filters = [KIND.to_owned()];
     while cursor < through {
@@ -106,19 +103,29 @@ pub async fn seed(hub: &dyn Hub) -> Result<(), HubError> {
                 && schema::accepts(contract, &msg.body)
             {
                 if let Some(first) = ledger.ends.get_mut(id) {
-                    first.last = end.last;
+                    first.keep_copy(&end);
                 } else {
-                    ledger.last_end.insert(end.host.clone(), end.last.seq);
+                    let latest = ledger.last_end.entry(end.host.clone()).or_default();
+                    *latest = (*latest).max(end.last.seq);
                     ledger.ends.insert(id.to_owned(), end);
                 }
             }
         }
     }
     ledger.turns_seeded = true;
-    match ledger::save(hub, &ledger, revision).await {
-        Ok(_) => Ok(()),
-        Err(HubError::Conflict { .. }) if ledger::load(hub).await?.0.turns_seeded => Ok(()),
-        Err(e) => Err(e),
+    Ok(true)
+}
+
+impl End {
+    /// A late original corrects the window without shortening retention
+    /// of a newer copy or changing a crossing already reported.
+    fn keep_copy(&mut self, copy: &Self) -> bool {
+        let changed = copy.at < self.at || copy.last > self.last;
+        self.at = self.at.min(copy.at);
+        if copy.last > self.last {
+            self.last = copy.last.clone();
+        }
+        changed
     }
 }
 
@@ -151,15 +158,14 @@ pub async fn record(hub: &dyn Hub, msg: &Message) -> Result<(), HubError> {
         return Ok(());
     };
     let (mut ledger, revision) = ledger::open(hub).await?;
+    let seeded = seed(hub, &mut ledger, &msg.place).await?;
     if let Some(first) = ledger.ends.get_mut(id) {
-        if first.last < msg.place {
-            first.last = msg.place.clone();
+        if first.keep_copy(&end) || seeded {
             ledger::save(hub, &ledger, revision).await?;
         }
         return Ok(());
     }
 
-    ledger.turns_seeded = true;
     let host = &end.host;
     let at = end.at;
     // An unskipped end can supply evidence for a later window, but it
@@ -200,11 +206,10 @@ pub async fn record(hub: &dyn Hub, msg: &Message) -> Result<(), HubError> {
         }
         let count = previous.len() + 1;
         if count >= threshold as usize {
-            let tasks: BTreeMap<_, _> = previous
+            let tasks: BTreeSet<_> = previous
                 .iter()
                 .filter_map(|other| other.task.as_ref())
                 .chain(end.task.as_ref())
-                .map(|task| ((&task.repo, task.issue.to_string()), task))
                 .collect();
             let key = format!("{prefix}{id}");
             // The old end may have expired on another host's round. A new
@@ -215,7 +220,7 @@ pub async fn record(hub: &dyn Hub, msg: &Message) -> Result<(), HubError> {
                 None,
                 json!({
                     "kind": "turns_at_limit", "host": host, "turns": count,
-                    "tasks": tasks.values().collect::<Vec<_>>(), "turn": id, "since": utc_stamp(at),
+                    "tasks": tasks, "turn": id, "since": utc_stamp(at),
                     "limit": {"name": "turns_at_limit", "turns": threshold, "seconds": period.num_seconds()}
                 }),
                 format!(

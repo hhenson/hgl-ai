@@ -270,14 +270,15 @@ struct Watcher {
 }
 
 impl Watcher {
-    async fn run_tick(&self, ctx: &Ctx, body: &Value) -> Result<(), HubError> {
+    async fn run_tick(&self, ctx: &Ctx, msg: &Message) -> Result<(), HubError> {
         let _guard = self.round.lock().await;
+        let body = &msg.body;
         let hub = ctx.hub.as_ref();
         let now = hub.clock().now();
         let schedule = body["schedule"].as_str().unwrap_or("");
         let due_stamp = body["due"].as_str().unwrap_or("");
         let (mut ledger, revision) = ledger::open(hub).await?;
-        let mut meta_changed = false;
+        let mut meta_changed = turns::seed(hub, &mut ledger, &msg.place).await?;
         if !schedule.is_empty() && !due_stamp.is_empty() {
             let prev = ledger.schedules.get(schedule).map(String::as_str);
             if prev.is_none_or(|p| p < due_stamp) {
@@ -434,7 +435,7 @@ impl Unit for Watcher {
                 let _guard = self.round.lock().await;
                 turns::record(ctx.hub.as_ref(), msg).await
             } else {
-                self.run_tick(ctx, &msg.body).await
+                self.run_tick(ctx, msg).await
             };
             return match result {
                 Ok(()) => Handled::Done,
@@ -455,7 +456,6 @@ pub async fn start_with_placements(
     hub: Arc<dyn Hub>,
     placements: Placements,
 ) -> hgl_ai_kit::hub::Result<Running> {
-    turns::seed(hub.as_ref()).await?;
     let round = Arc::new(tokio::sync::Mutex::new(()));
     let watcher = Watcher {
         placements,

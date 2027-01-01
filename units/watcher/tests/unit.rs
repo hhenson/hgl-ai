@@ -3051,7 +3051,11 @@ impl Pair {
             body["phase"] = json!("failed");
             body["outcome"] = json!("failed");
         }
-        if number == 2 {
+        if number == 6 {
+            body["task"]["issue"] = json!(1e20);
+        } else if number == 7 {
+            body["task"]["issue"] = json!(2e20);
+        } else if number == 2 {
             body["task"]["issue"] = json!(12.0);
         } else if number == 3 {
             body.as_object_mut().unwrap().remove("task");
@@ -3125,6 +3129,101 @@ async fn upgrade_seeds_turns_before_the_tick_floor_without_reporting_history() {
         .await;
     pair.turn(&mut running, "new", "host-a", 3, 3, "time").await;
     assert_eq!(published(&pair.mem), events);
+    running.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn upgrade_includes_turns_passed_before_an_outstanding_tick() {
+    let pair = Pair::new().await;
+    pair.turn_limits(json!({"turns_at_limit":2,"turns_at_limit_period":"1m"}))
+        .await;
+    let hub = pair.mem.connect("watcher");
+    let mut ticks = hub
+        .consume("watcher", &[service::TICK_KIND.to_owned()])
+        .await
+        .unwrap();
+    let floor = pair.tick("settled", "watch").await;
+    ticks.next().await.unwrap().unwrap().ack().await.unwrap();
+    pair.send_turn("passed", "host-a", 1, 2, "time").await;
+    let pending = pair.tick("pending", "watch").await;
+    let delivery = ticks.next().await.unwrap().unwrap();
+    assert_eq!(delivery.place(), &pending);
+    drop(delivery);
+    drop(ticks);
+    assert_eq!(
+        hub.reader_state("watcher", "watcher", "EVT")
+            .await
+            .unwrap()
+            .unwrap()
+            .settled,
+        floor.seq
+    );
+    pair.send_turn("live", "host-a", 2, 3, "time").await;
+    let mut running = pair.start().await;
+    handled(&mut running, "pending").await;
+    handled(&mut running, "live").await;
+    let events = published(&pair.mem);
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        events[0].1["turn"],
+        "20261219T083000Z-host-a-impl-demo-12-1-2"
+    );
+    running.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn unskip_restores_the_original_time_without_losing_the_newer_copy() {
+    let pair = Pair::new().await;
+    pair.mem.only("req.watcher.override", &["operator"]);
+    let operator = pair.mem.connect("operator");
+    pair.turn_limits(json!({"turns_at_limit":2,"turns_at_limit_period":"1m"}))
+        .await;
+    let mut running = pair.start().await;
+    pair.mem.cut(LEDGER_KEY, 0);
+    let original = pair.send_turn("original", "host-a", 1, 2, "time").await;
+    running.wait(|s| s.stuck.is_some()).await;
+    hgl_ai_watcher::way::parse(&["skip", "original", "--reason", "repair"])
+        .unwrap()
+        .send(&operator)
+        .await
+        .unwrap();
+    pair.clock.advance(TimeDelta::minutes(10));
+    pair.turn(&mut running, "copy", "host-a", 1, 3, "time")
+        .await;
+    hgl_ai_watcher::way::parse(&["unskip", "original", "--reason", "repaired"])
+        .unwrap()
+        .send(&operator)
+        .await
+        .unwrap();
+    pair.mem.remove(&original);
+    pair.clock.advance(TimeDelta::seconds(30));
+    pair.turn(&mut running, "next", "host-a", 2, 3, "time")
+        .await;
+    pair.turn(&mut running, "copy-again", "host-a", 1, 3, "time")
+        .await;
+    assert!(published(&pair.mem).is_empty());
+    pair.turn(&mut running, "crossing", "host-a", 3, 3, "time")
+        .await;
+    assert_eq!(pair.kinds(), ["turns_at_limit"]);
+    running.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn large_issue_numbers_count_as_turns_without_unreadable_task_references() {
+    let pair = Pair::new().await;
+    pair.turn_limits(json!({"turns_at_limit":3,"turns_at_limit_period":"1m"}))
+        .await;
+    let mut running = pair.start().await;
+    pair.turn(&mut running, "large", "host-a", 6, 2, "time")
+        .await;
+    pair.turn(&mut running, "larger", "host-a", 7, 3, "time")
+        .await;
+    pair.turn(&mut running, "normal", "host-a", 2, 3, "time")
+        .await;
+    let events = published(&pair.mem);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].1["turns"], 3);
+    assert_eq!(events[0].1["tasks"], json!([{"repo":"demo","issue":12}]));
     running.stop().await.unwrap();
 }
 

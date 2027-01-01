@@ -111,10 +111,10 @@ The period still protects ids while the threshold is absent. An older end
 given by `unskip` can contribute to a later window but cannot change a crossing
 already decided for its host.
 
-On upgrade the watcher reads retained turns through the tick reader's
-acknowledgment floor in hub order before adding the turn filter. This seeds
-the ledger once without reporting past crossings. Later deliveries use the
-same durable.
+On upgrade the watcher reads retained turns in hub order before the first
+delivered tick or qualifying end. This includes turns passed before a tick
+that was still outstanding. It seeds the ledger once without reporting past
+crossings. The delivery itself is handled normally on the same durable.
 
 ## The ledger
 
