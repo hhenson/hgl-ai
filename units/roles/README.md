@@ -351,13 +351,16 @@ The role also brings the branch up to date with the tip of origin's `main`
 (#3793):
 
 - At the start of a turn with an assignment, a send-back without
-  `conflict.base`, or the matched failure of a Ready build or its test. The
-  prompt names the commit and the files that both sides changed.
+  `conflict.base` unless it is of a head that the branch has left, or the
+  matched failure of a Ready build or its test. The prompt names the commit
+  and the files that both sides changed.
 - At the round end of a turn that asks for a Ready build, between the
   commit of the work and the push. The build, the Ready and the review are
   then at one head.
 
-No other turn does it: a build or a review can be running at the head.
+No other turn does it: a build or a review can be running at the head. That
+also holds for a send-back of an earlier head, such as a Ready refused as
+`moved` (#7324). If that turn asks for a Ready build, `main` comes in at its end.
 A merge that conflicts at a start stays in the checkout, with its markers, and
 the worker settles it as one that was sent back (#4921). While a marker is left
 the round end is refused, and the next turn has both the merge and the other
@@ -377,7 +380,7 @@ the settled `.gitignore` bares any of that, and a checkpoint leaves it out.
 
 ## Builds that an author asks for
 
-`hgl-ai roles run-build [--unit U] [--platform P] [--tests A,B [--times N]]` in an implementor's turn asks for a build of its change before the work is done (#7356).
+`hgl-ai roles run-build [--unit U] [--platform P] [--steps A,B] [--tests A,B [--times N]]` in an implementor's turn asks for a build of its change before the work is done (#7356).
 The turn ends with it, as with a Ready, and has one of the two.
 After the push the role sends one `req.builder.run` with purpose `iterate` for the pushed head.
 It is no Ready: no Ready follows from its result, and `note.build` or `note.test` starts the next turn of the model.
@@ -385,14 +388,17 @@ It is no Ready: no Ready follows from its result, and `note.build` or `note.test
 - `--unit` and `--platform` choose as for a Ready. Of the platforms one is asked for, without alternatives.
 - `--tests` names steps of the unit's `tests.toml`. A name that is not there, or whose step does not run on the platform and processor asked for, is refused, as the tester would give no result for it.
 - A named step whose `on` lacks `main` is refused too, also beside others that would run: the run of named tests would skip it, and could still pass (#7437). The refusal names each such step, its `on` and whether a Ready or the landing runs it, for the unit `repository` with the limits of its test plan: platform, paths and a release cut.
-- Without `--tests` the request names each step of the unit's `recipe.toml` that runs on the platform: the builder refuses an author's `iterate` build that names nothing. Both files of `kit`, `contracts` and a unit that has none yet are those of its plan, `units/builder/plans/REPO/UNIT/`, as the checkout has it.
-- For the unit `repository` the builder chooses the host. The request names this host's platform where it names build steps or the steps differ by platform, and a processor where they differ by that: the one that alone runs all that is asked for on that platform. Where both do, the builder chooses. A recipe with steps for each processor gets this host's. For another platform it is refused then, as nothing here says which processor a builder there has.
+- `--steps` names steps of the unit's `recipe.toml`, alone or beside `--tests` (#7867). The request has them in `steps`, with `worktree_trigger` `manual`, so the builder runs them whatever else their `on` has, with the steps that they and the named tests need. Use it for a step that only main runs. Refused, as the builder would refuse it: a name that the recipe does not have for the platform and processor, and a named step, or one that it needs there, whose `on` lacks `main`. Where the builder chooses the host, a need is refused only if no host would take the step. A need that a `left_out` decision names there is left to the builder, which knows whether main has the decision; what it needs in turn is still checked.
+- Without `--steps` and `--tests` the request names each step of the unit's `recipe.toml` that runs on the platform: the builder refuses an author's `iterate` build that names nothing. Both files of `kit`, `contracts` and a unit that has none yet are those of its plan, `units/builder/plans/REPO/UNIT/`, as the checkout has it.
+- For the unit `repository` the builder chooses the host. The request names this host's platform where neither option is given, or where the steps that they name differ by platform, and a processor where they differ by that: the one that alone runs all that is asked for on that platform. Where both do, the builder chooses. A recipe with steps for each processor gets this host's. For another platform it is refused then, as nothing here says which processor a builder there has.
 - The command looks in the checkout, so that a wrong name can be corrected, and the round end again at the pushed commit, which decides.
 - A refused push, or a run that failed, asks for nothing.
 - The journal has the last ask in `build`: its ID, head, request and turn and, once a turn brought it, the status. An answer is matched by the turn that asked, since a build that is made again has another ID.
 - A task has one such build at a time. While the seat waits for one, no other is asked for, also not at a new head. To end the older one for the newer is the builder's (#7372).
 - The same ask at the same head is refused once it is answered. Where the seat waits for nothing and no answer came, the builder refused the ask or the wait was ended, so it goes again.
 - Where the rules give no builder a place for the repository (`builder.test_slots.HOST.REPO`), the command is refused, since the build would stay in the queue. The prompt says so. Rules that could not be read refuse nothing.
+
+The prompt shows each failed test of a `note.build` with its step, its message and the file and bytes where that stands, and then the excerpts of the failed steps.
 
 A build that did not run gives no note (`evt.builder.not_run`, note.build.v1), so the author goes on waiting.
 The coordinator asks for it again a number of times, or not at all where the request is invalid, and then tells the controller.
@@ -494,13 +500,33 @@ match, or a Git comparison exceeds 8 MiB of output. A skipped comparison
 leaves independent files and merges eligible for checking. A pin turn that finds definite excess loss reports the pushed head to
 the controller so an implementor can inspect it and submit Ready.
 
+Where the rules cannot be read, the limits of a review are not known and no Ready goes
+out. A turn that could not read them at its start reads them once more at its end, so a
+short gap holds up nothing. If they still cannot be read, that is no failure (#7933): the
+work is pushed, the journal keeps the Ready, and the turn ends `clean` with the reason in
+`why`. What comes next decides:
+
+| The next turn has | The kept Ready |
+| --- | --- |
+| the same order, unchanged and alone | goes out with no run of the model, or stays kept if the rules still cannot be read |
+| any other note, such as the new assignment of `hgl-ai coordinator again` | is dropped. The next prompt that is delivered says that it did not go out, and the model asks again |
+
+The coordinator sends the same order again only after a failed turn. After a clean one the
+controller uses `hgl-ai coordinator again ESCALATION --reason TEXT`. That answers an open
+escalation, and gives one more turn for each role and head. If the rules still cannot be
+read in that turn and the head is the same, a second one is refused: the owner decides, and
+`hgl-ai coordinator override step REPO#N assign --reason TEXT` gives the next turn. A turn
+whose request is not one order alone cannot keep its Ready: it is refused. So is that of a
+release pass.
+
 Where the work is pushed and the round end then refuses the Ready, or cannot ask
 for its build, the turn is `failed` with the ending `crashed`, and
 `failure.ready_refused` has the pushed `head` and the `reason` (#6699). The same
 holds for a turn that brings an order again and cannot ask for the kept Ready's
-build. The journal keeps that Ready until the bridge has accepted the turn, also
-where the role is killed, and drops it before the build is asked for. So no later
-turn sends a Ready that was stated as refused. If it cannot be dropped, nothing
+build. The journal keeps that Ready until the bridge has accepted the turn and given
+the rules, also where the role is killed or the turn is ended by then, and drops it
+before the build is asked for. So no later turn sends a Ready that was stated as
+refused. If it cannot be dropped, nothing
 is asked for: the turn ends `prep-failed` and the Ready stays kept. A run that
 failed itself, a round end that is owed or refused, a pin updater's turn and one
 that takes in a release pass do not state it.

@@ -1,10 +1,10 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "evt.watcher.stall: one thing past its limit. Version 8 (hgl-ai#8072) takes v6 whole by reference, unchanged, and adds bucket_size, a level as disk is, with `since`. Version 7 is the one of hgl-ai#8013 and is no part of this one. What v4 and v6 say of their kinds holds here. Level: the task's.",
+  "description": "evt.watcher.stall: one thing past its limit. Version 8 (hgl-ai#8072) takes v7 whole by reference, with its reader checks, and adds bucket_size, a level as disk is, with `since`. Level: the task's.",
   "oneOf": [
     {
-      "$ref": "evt.watcher.stall.v6.schema.json",
-      "description": "Each kind of v6, unchanged."
+      "$ref": "evt.watcher.stall.v7.schema.json",
+      "description": "Each kind of v7, unchanged."
     },
     {
       "type": "object",

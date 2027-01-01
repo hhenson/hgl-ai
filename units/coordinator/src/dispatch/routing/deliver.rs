@@ -39,7 +39,7 @@ impl Handling<'_> {
         }
         let mut evidence = reconcile((hub, &self.reading), &step, "", &mut None).await?;
         if evidence == Evidence::Unknown {
-            let until = hub.clock().now() + chrono::Duration::seconds(self.bind_seconds.into());
+            let until = hub.clock().now() + chrono::Duration::seconds(self.bind_seconds().into());
             let answer = self.reading.ask(hub, step.void(), until).await?;
             evidence = reconcile((hub, &self.reading), &step, "", &mut None).await?;
             if evidence == Evidence::Unknown && matches!(answer, Answer::NoAnswer { .. }) {
@@ -147,8 +147,8 @@ impl Handling<'_> {
                         if again::waits_for_host(hub, &j.row.task, &b.host).await? {
                             return Err(Unanswered::known(&step).into());
                         }
-                        let until =
-                            hub.clock().now() + chrono::Duration::seconds(self.bind_seconds.into());
+                        let until = hub.clock().now()
+                            + chrono::Duration::seconds(self.bind_seconds().into());
                         let request = step.bind();
                         let id = request.id.clone().unwrap();
                         let answer = self.reading.ask(hub, request, until).await?;

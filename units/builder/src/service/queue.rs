@@ -1443,7 +1443,7 @@ impl Worker {
             }
             waits_no_more(&mut row.doc.value);
             row.doc.value["status"] = "running".into();
-            deadline::progress(h, &mut row.doc.value, "prepare");
+            deadline::progress(h, &mut row.doc.value, deadline::CHECKOUT);
             self.save(h, row.doc).await?;
             let control = h.doc_get(&control).await?;
             let active = control.is_none_or(|v| v.value["state"] == "active");

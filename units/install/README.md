@@ -299,16 +299,34 @@ the command line.
    where the reason has a code, an address, a credential or control characters.
    A retry verifies the registered sign-in with usage. Use `--reauth`
    for an explicit new sign-in. Native logins are limited to one per
-   user and runtime. AGY needs `--pasted`, and its one account selected before
-   the sign-in, by a stage of `seat-agy` with this:
+   user and runtime. AGY needs `--pasted`. AGY and Kimi need their one account selected
+   before the sign-in, AGY's by a stage of `seat-agy` with this:
 
    ```toml
    [program.seat-agy.settings]
    account = "agy-a"
    ```
 
-   No seat program takes another setting. The selection registers nothing, and
-   later stages keep it with or without the table. Another account is refused.
+   The selection registers nothing, and later stages keep it with or without the table.
+   Another account is refused.
+   A seat takes the settings that its manifest declares by the keys of its own table, as in
+   `settings = ["account", "usage"]` of its `unit.toml`, and stage refuses every other key.
+   One that declares none takes none. `seat-agy` takes `account` also without a declaration.
+   A given setting replaces the one of the same key, and one left out stays.
+   `logins` and `host` are stage's own. Stage takes any `seat-<runtime>`, without a list of them.
+   Kimi needs both of its settings before the sign-in.
+   The manifest that is staged with it has to declare them, `settings = ["account", "usage"]`.
+   One from before hgl-ai#8095 does not, and stage says "unexpected program settings":
+
+   ```toml
+   [program.seat-kimi.settings]
+   account = "kimi-1"
+   [program.seat-kimi.settings.usage]
+   managed = "managed:kimi-code"
+   default_region = "mainland"
+   regions = [{ name = "mainland", base = "https://usage.example/v1" }]
+   ```
+
    The host file is
    `bridge/host.toml` on Linux and `host.toml` on Mac. It contains paths,
    never seeds. The bridge supplies account reports and binding checks
@@ -316,7 +334,7 @@ the command line.
 6. The first hosts need no further user: every login there runs under the
    bridge's own. A login of another user is reported and takes no turn yet
    (#2684), so give no worker or control seat to one. It would be needed for a
-   second account of a runtime whose CLI keeps one login per user: AGY.
+   second account of a runtime whose CLI keeps one login per user: AGY and Kimi.
 
    For an existing further user, `install root BRIDGE USER` **prints** the
    owner script. Both dedicated logins must already belong to
@@ -619,8 +637,12 @@ Run `install stage` and `doctor` as the build user, with its `HOME`.
   newer build comes with its own tree and `replace = true`. The older tree
   stays, and may be removed once no file in `services/` names it.
 - Stage makes the work roots `build` and `test`. It makes no other directory of
-  the bootstrap and changes no queue. A worker is not staged for the first time
+  the bootstrap and makes no request. A worker is not staged for the first time
   or replaced while its queue holds a request, since launchd would start it.
+- While stage puts a service of either home in its place, its queue has mode 0500, and
+  `launch-<job>` takes no request. Ask again after the stage. If the stage is cut off, the
+  queue stays so until a stage is complete: repeat it. Doctor has a `<job> queue` row then,
+  also after a first stage, and the bootstrap refuses that queue.
 - The launchers take the Git directory from launchd's `PATH`. The toolchain
   (`toolchain/bin`) and `CARGO_HOME` (`cargo`) are always the home's own.
 - If the tester's settings name `scratch` and a non-zero `scratch_memory_gib`,
