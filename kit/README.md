@@ -36,7 +36,8 @@ A package of its own: the root workspace does not see it, and it links no crate 
 
 The kit reads a message only where its envelope is `envelope.v1`'s and it is exactly
 `env` and `body`; one it cannot read is acknowledged and stops nothing. `Message::from_value`
-reads one that is already JSON, by the same checks as `Message::decode`. The hub in
+reads one that is already JSON, by the same checks as `Message::decode` but for a key
+given twice and the limit on nesting: those are for the parser of the value. The hub in
 memory sends nothing that a reader cannot read. A request's `until` is the whole second
 at or after the one asked, as the envelope carries it: the sender waits to it, and the
 unit reads the request as late from it on. A request row's `roles` hold of a bridge's

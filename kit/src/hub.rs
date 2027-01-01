@@ -756,8 +756,9 @@ impl Message {
     }
 
     /// [`Message::decode`] for a message that is already JSON, such as one from an
-    /// archive. It takes the value and serializes nothing. A key given twice is for the
-    /// parser of the value to refuse: a [`Value`] no longer shows it.
+    /// archive. It takes the value and serializes nothing. Two checks of `decode` are of
+    /// its parser and not made here, so they are the caller's: a key given twice, which a
+    /// [`Value`] no longer shows, and the limit on nesting.
     pub fn from_value(value: Value, place: Place) -> Result<Self, String> {
         Self::from_wire(value.is_object(), || serde_json::from_value(value), place)
     }
@@ -2252,7 +2253,8 @@ mod tests {
         assert!(Message::decode(&three, Place::new(EVENTS, 4)).is_err());
     }
 
-    /// Both ways to read a message take the same ones and give the same message.
+    /// Both ways to read a message take the same ones, but for the nesting, and give the
+    /// same message.
     #[test]
     fn a_message_from_a_value_is_the_one_from_its_bytes() {
         use serde_json::json;
@@ -2319,6 +2321,12 @@ mod tests {
             env.as_object_mut().unwrap().remove(field);
             assert!(read(json!({ "env": env, "body": {} })).is_err(), "{field}");
         }
+        // The limit on nesting is of the parser of bytes alone.
+        let deep = (0..128).fold(Value::Null, |inner, _| Value::Array(vec![inner]));
+        let value = json!({ "env": env, "body": deep });
+        let place = Place::new(EVENTS, 4);
+        assert!(Message::decode(&serde_json::to_vec(&value).unwrap(), place.clone()).is_err());
+        assert_eq!(Message::from_value(value, place).unwrap().body, deep);
     }
 
     /// `envelope.v1`'s examples: each `ok` one is read, and no `bad` one.
