@@ -106,6 +106,8 @@ pub struct Lane {
     /// What this host runs.
     pub(crate) here: Peer,
     admission: Option<Arc<driver::admission::Host>>,
+    /// The last look at the step pool, as the host's row shows it. Null before the first.
+    memory: tokio::sync::watch::Sender<Value>,
     step_times: Arc<Mutex<driver::times::StepTimes>>,
     // Those that this program was built with.
     contracts: Mutex<Contracts>,
@@ -901,6 +903,7 @@ impl Lane {
             before_startup_clear: Mutex::default(),
             cfg,
             admission,
+            memory: tokio::sync::watch::Sender::new(Value::Null),
             step_times: Arc::new(Mutex::new(driver::times::StepTimes::default())),
             contracts: Mutex::new(build_contracts()?),
             packs: Default::default(),
@@ -1006,6 +1009,59 @@ impl Lane {
         if let Some(pool) = &self.admission {
             pool.open();
         }
+    }
+    /// Look at the step pool, and log when its alarm begins and ends. Blocks.
+    pub(crate) fn look_at_memory(&self) {
+        let Some(pool) = &self.admission else {
+            return;
+        };
+        let (now, count_percent) = match pool.memory() {
+            Ok(memory) => (memory.report(&self.cfg.host), memory.rules.count_percent),
+            Err(error) => {
+                tracing::warn!(%error, "the memory of the step pool cannot be shown");
+                (Value::Null, 0)
+            }
+        };
+        if now["reserved_bytes"].as_u64() > Some(0) {
+            // Over time these say what share of the reservations is in use at once.
+            tracing::info!(
+                reserved = %now["reserved_bytes"],
+                in_use = %now["in_use_bytes"],
+                growth = %now["growth_bytes"],
+                waiting = %now["waiting_steps"],
+                count_percent,
+                "step memory"
+            );
+        }
+        let before = self.memory.send_replace(now.clone());
+        match (before["alarm"].is_string(), now["alarm"].as_str()) {
+            (false, Some(alarm)) => tracing::warn!(fix = %now["fix"], "{alarm}"),
+            (true, None) => tracing::info!("the alarm of the step memory is over"),
+            _ => {}
+        }
+    }
+    pub(crate) fn memory(&self) -> tokio::sync::watch::Receiver<Value> {
+        self.memory.subscribe()
+    }
+    /// Whether a step waits too long for memory that is only reserved.
+    pub(crate) fn memory_check(&self) -> Option<hgl_ai_kit::Check> {
+        const NAME: &str = "step memory";
+        let now = self.memory.borrow().clone();
+        let size = |v: &Value| v.as_u64().map_or("-".into(), crate::cap::format_size);
+        now.is_object().then(|| match now["alarm"].as_str() {
+            Some(alarm) => {
+                hgl_ai_kit::Check::warn(NAME, alarm, now["fix"].as_str().unwrap_or_default())
+            }
+            None => hgl_ai_kit::Check::ok(
+                NAME,
+                format!(
+                    "reserved {}, in use {}, waiting steps {}",
+                    size(&now["reserved_bytes"]),
+                    size(&now["in_use_bytes"]),
+                    now["waiting_steps"]
+                ),
+            ),
+        })
     }
     /// The step and failure figures in force by name, and the bytes of the pool, if there
     /// is one.

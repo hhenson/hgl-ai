@@ -2,6 +2,7 @@
 //! ledgers. Only ordinary steps wait for earlier pools' queues (#6308).
 use super::capacity::Capacity;
 use super::figures::Rules;
+use super::memory::{Holder, Memory, Waiter};
 use super::peaks::Peaks;
 use crate::Step;
 use crate::exec::HostError;
@@ -269,6 +270,8 @@ pub struct Host {
     /// Where a test gives no `rss`: the live readings of the host.
     readings: Option<Mutex<super::resident::Readings>>,
     rss: fn(&str) -> Option<u64>,
+    /// Whether the host is short of memory, where it says so.
+    pressure: fn() -> Option<bool>,
     state: Mutex<State>,
     /// What this pool holds beside the lane's other builder processes on the host.
     ledger: Option<Ledger>,
@@ -470,6 +473,7 @@ impl Host {
         let mut pool = Self::with_rules(rules, sample, scopes, Some(Ledger::open(ledger)?));
         let host = Arc::get_mut(&mut pool).expect("new pool");
         host.readings = super::resident::Readings::live().map(Mutex::new);
+        host.pressure = super::memory::pressure;
         host.profiles = profiles;
         #[cfg(target_os = "macos")]
         {
@@ -539,6 +543,7 @@ impl Host {
             clock: None,
             readings: None,
             rss: |_| None,
+            pressure: || None,
             allows_slices,
             state: Mutex::default(),
             ledger,
@@ -678,6 +683,58 @@ impl Host {
             }
         }
         Ok((free, pool, peers))
+    }
+
+    /// What the running steps of every tester on this host hold, and the longest wait here.
+    /// Blocks on the ledger and on a pass over the processes.
+    pub(crate) fn memory(&self) -> std::io::Result<Memory> {
+        let state = self.state.lock().unwrap();
+        let rules = self.rules();
+        let mut running: Vec<_> = state.running.values().cloned().collect();
+        if let Some(ledger) = &self.ledger {
+            let _gate = ledger.gate()?;
+            ledger.peers(&mut running, true)?;
+        }
+        // What a peer charges beyond its steps, for an exclusive one, is no step.
+        running.retain(|r| r.bytes > 0 && r.jobs > 0);
+        let (mut free, mut used) = (None, vec![None; running.len()]);
+        if let Some(readings) = self.readings.as_ref().filter(|_| !running.is_empty()) {
+            let mut readings = readings.lock().unwrap();
+            let reading = readings.get(|| self.now(monotonic), || self.capacity())?;
+            free = Some(reading.free);
+            for (used, r) in used.iter_mut().zip(&running) {
+                // As admission credits it.
+                let (before, after) = reading.of(r.slice.as_deref());
+                *used = Some(before.min(after));
+            }
+        } else if !self.session {
+            free = Some(self.capacity()?);
+        }
+        let mut holders: Vec<_> = (running.into_iter().zip(used))
+            .map(|(r, in_use)| Holder {
+                name: r.holder,
+                reserved: r.bytes.min(rules.total),
+                in_use,
+            })
+            .collect();
+        holders.sort_by_key(|h| std::cmp::Reverse(h.reserved));
+        let now = self.now(monotonic);
+        let waits = state.queue.iter().map(|w| (w.elapsed(now).total(), w));
+        let oldest = waits.max_by_key(|(waited, _)| *waited);
+        Ok(Memory {
+            rules,
+            holders,
+            waiting: state.queue.len(),
+            oldest: oldest.map(|(waited, w)| Waiter {
+                name: match &w.source {
+                    Some((_, step)) => format!("{}/{}", w.run, step.name),
+                    None => w.run.clone(),
+                },
+                seconds: waited.as_secs(),
+            }),
+            available: free.map(|f| f.bytes),
+            pressure: (self.pressure)(),
+        })
     }
 
     /// Whether a waiting build must look again on its own: another process's release
@@ -2904,6 +2961,49 @@ mod tests {
         FREE.store(200, Ordering::SeqCst);
         NOW.store(2_000, Ordering::SeqCst);
         assert!(!asks(11) && asks(10));
+    }
+
+    /// hgl-ai#8091: 48 steps waited beside free memory, and nothing said for what.
+    #[test]
+    fn the_memory_shown_is_reserved_in_use_and_growth_with_the_longest_wait() {
+        use super::super::resident::{Bytes, Readings};
+        const GIB: u64 = 1 << 30;
+        let (mut host, at, free) = sampled(32);
+        free(30);
+        let h = Arc::get_mut(&mut host).unwrap();
+        h.readings = Some(Mutex::new(Readings::by(|| {
+            Bytes::from([("held".into(), 4 * GIB)])
+        })));
+        h.pressure = || Some(false);
+        let work = step("jobs=20\nmemory_per_job_mib=1024");
+        let client = |run| host.build().client(|| {}).for_run(run);
+        let ask = |c: &Client| c.admit_ready(0, "demo", &work).unwrap();
+        let (holder, first, second) = (client("run-a"), client("run-b"), client("run-c"));
+        let held = ask(&holder).unwrap();
+        held.registration()
+            .record_start(Some("held".into()), Duration::ZERO);
+        at(10);
+        assert!(ask(&first).is_none());
+        at(100);
+        assert!(ask(&second).is_none());
+        at(311);
+        // Asking again does not begin the wait anew.
+        assert!(ask(&first).is_none());
+        let row = host.memory().unwrap().report("test-a");
+        let bytes = ["reserved", "in_use", "growth", "available"]
+            .map(|name| row[format!("{name}_bytes")].as_u64().unwrap() / GIB);
+        assert_eq!(bytes, [20, 4, 16, 30]);
+        assert_eq!(row["waiting_steps"], 2);
+        assert_eq!(row["oldest_wait"]["step"], "run-b/compile");
+        assert_eq!(row["oldest_wait"]["seconds"], 301);
+        let alarm = row["alarm"].as_str().unwrap();
+        assert!(alarm.contains("held by run-a/compile (20G)"), "{alarm}");
+
+        drop((first, second, held));
+        let row = host.memory().unwrap().report("test-a");
+        assert_eq!(row["reserved_bytes"], 0);
+        assert_eq!(row["in_use_bytes"], 0);
+        assert!(row["oldest_wait"].is_null() && row["alarm"].is_null());
     }
 
     #[test]

@@ -37,7 +37,10 @@ pub(crate) const FIGURES: [(&str, u32, u32); 14] = [
 ];
 
 /// Figures set only by the tester host file.
-const HOST_FIGURES: [(&str, u32, u32); 1] = [("short_wait_seconds", 0, 86_400)];
+const HOST_FIGURES: [(&str, u32, u32); 2] = [
+    ("short_wait_seconds", 0, 86_400),
+    ("step_memory_wait_minutes", 0, 1440),
+];
 
 fn all() -> impl Iterator<Item = (&'static str, u32, u32)> {
     FIGURES.into_iter().chain(HOST_FIGURES)
@@ -102,6 +105,8 @@ pub(crate) struct Rules {
     pub short_slots: u32,
     pub short_minutes: u32,
     pub short_wait_seconds: u32,
+    /// How long a step may wait for reserved memory before that is an alarm. 0: for ever.
+    pub memory_wait_minutes: u32,
     pub jobs_by_step: std::sync::Arc<std::collections::BTreeMap<String, u32>>,
     pub count_percent: u32,
     pub small: u64,
@@ -130,6 +135,7 @@ impl Rules {
             short_slots: SHORT_SLOTS,
             short_minutes: SHORT_MINUTES,
             short_wait_seconds: SHORT_WAIT_SECONDS,
+            memory_wait_minutes: 5,
             jobs_by_step: Default::default(),
             count_percent: 100,
             small: 1024 << 20,
@@ -169,6 +175,7 @@ impl Rules {
             short_slots: cfg.short_slots.unwrap_or(was.short_slots),
             short_minutes: cfg.short_minutes.unwrap_or(was.short_minutes),
             short_wait_seconds: cfg.short_wait_seconds.unwrap_or(was.short_wait_seconds),
+            memory_wait_minutes: (cfg.step_memory_wait_minutes).unwrap_or(was.memory_wait_minutes),
             jobs: cfg.step_jobs.map_or(was.jobs, |n| n as usize),
             count_percent: cfg.step_count_percent.unwrap_or(was.count_percent),
             small: cfg.step_small_mib.map_or(was.small, |n| u64::from(n) << 20),
@@ -222,6 +229,7 @@ impl Rules {
             "short_slots": self.short_slots,
             "short_minutes": self.short_minutes,
             "short_wait_seconds": self.short_wait_seconds,
+            "step_memory_wait_minutes": self.memory_wait_minutes,
             "step_jobs": self.jobs,
             "step_count_percent": self.count_percent,
             "step_small_mib": self.small >> 20,
@@ -483,7 +491,7 @@ mod tests {
                 "step_pool_gib=0 step_reserve_gib={reserve} step_backfill_seconds=120 \
                  slots=1 short_slots=1 short_minutes=6 step_jobs=8 step_count_percent=100 step_small_mib=1024 step_peak_runs=10 step_peak_margin_percent=10 \
                  step_peak_margin_mib=256 step_unmeasured_gib=32 \
-                 step_poll_ms=1000 short_wait_seconds=180"
+                 step_poll_ms=1000 short_wait_seconds=180 step_memory_wait_minutes=5"
             )
         );
         // A misspelt one is refused, as in the builder's host file.

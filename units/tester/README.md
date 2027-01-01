@@ -906,6 +906,7 @@ status` shows them as `reserved` and `peak`, the latter with the limit.
 | `step_unmeasured_gib` | 32 | 1 to 32 | See above. |
 | `after_failure` | `finish-running` | `finish-running`, `go-on`, `stop` | What a run does after a step fails for good (hgl-ai#5711). Host file: `[tester]`. `finish-running`: running steps finish, and waiting steps start only if their usual passing time on this host is at most `after_failure_minutes`. `go-on`: every step runs. `stop`: running steps stop too. Left-out steps are `not-run` (`not run: STEP failed before it`) and the run fails. A night's run, a release's run, and `test override fresh` always go on. |
 | `after_failure_minutes` | 5 | 0 to 1440 | Longest usual step duration, in minutes, that may start under `after_failure = "finish-running"`. 0: no waiting step starts. Host file: `[tester]`. |
+| `step_memory_wait_minutes` | 5 | 0 to 1440 | The alarm below. Host file only. 0: none. |
 | `step_poll_ms` | 1000 | 100 to 60000 | How often a waiting run looks again for what another process released. |
 
 The ranges are those of the rules document. A host file may give `step_pool_gib` and
@@ -955,6 +956,33 @@ since when and from which revision of the rules, what those `set`, the pool's by
 was refused of the rules and why, and the names there that this version does not know. A row
 that the hub does not take is written again after `rules_retry_seconds`, and the figures
 change all the same. `health` shows the figures too, and whether the host file is refused.
+
+### Steps that wait for memory that is only reserved
+
+Each minute the tester looks at the pool (hgl-ai#8091). `hgl-ai test resources [HOST]` shows:
+
+| Column | `memory` in the JSON | |
+| --- | --- | --- |
+| `RESERVED` | `reserved_bytes` | What the running steps of all testers on the host reserve. |
+| `IN USE` | `in_use_bytes` | What their processes have in memory. |
+| `GROWTH` | `growth_bytes` | What is still kept free for them: for each step what it reserves above its use. |
+| `OLDEST WAIT` | `oldest_wait` | How long the first waiting step of this tester has waited. The JSON names it. |
+
+`holders` has the ten largest reservations. macOS gives no use for each step, so `IN USE` and
+`GROWTH` are `-` there while steps run.
+
+An alarm is raised when a step has waited longer than `step_memory_wait_minutes` while
+steps hold memory and the host is not under memory pressure. Under pressure means, on Linux, that
+`some avg10` in `/proc/pressure/memory` is 1 or more, and on macOS a pressure level above normal.
+The alarm names the steps that hold the reservations and the setting to change, mostly
+`step_count_percent`. It stands in `STATUS`, as `memory.alarm` and `memory.fix` in the JSON, as the
+warning `step memory` of `health`, and once in the log. No notification is sent for it yet.
+
+While steps run, the log line `step memory` has these sums each minute, with the
+`step_count_percent` in force. A run's record has only each step's own peak, which does not
+say what the steps use at the same time. These lines do.
+
+### A step alone in the pool
 
 On Linux less than the pool may be free also when no step runs. A step that is alone in
 the pool therefore waits for no more than comes free (hgl-ai#4604):

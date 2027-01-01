@@ -367,6 +367,7 @@ impl Unit for Tester {
             checks.push(Check::ok("standby", "no work until the other tester ends"));
         } else {
             checks.extend(lane.scratch_check());
+            checks.extend(lane.memory_check());
         }
         if lane.launcher.fenced() {
             let why = "a cap ended without its result, and no test starts";

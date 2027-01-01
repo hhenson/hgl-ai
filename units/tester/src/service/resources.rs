@@ -13,6 +13,9 @@ pub(crate) const IN_FORCE: &str = "doc.tester.resources.";
 
 pub(crate) use hgl_ai_kit::hub::one_minute_load as load;
 
+/// How often the step pool is looked at for the row and the alarm.
+const MEMORY_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
 struct Following {
     line: Arc<tokio::sync::watch::Sender<line::Line>>,
     lane: Arc<Lane>,
@@ -41,6 +44,8 @@ impl Worker {
     pub(crate) async fn follow_figures(&self, h: Bus) {
         let lane = self.lane.clone();
         let mut file = lane.step_figure_changes();
+        // The first row has it, so an idle pool writes no second one.
+        look_at_memory(&lane).await;
         let mut following = Following::new(self);
         let mut watch = following.open(h.as_ref()).await;
         while following.good.is_null() {
@@ -65,8 +70,9 @@ impl Worker {
         #[cfg(not(unix))]
         let weight = async {};
         let refresh = refresh_progress_rate(self.lane.clone());
+        let memory = follow_memory(self.lane.clone());
         let task = tokio::spawn(async move {
-            tokio::join!(wake, weight, refresh, following.run(h, watch));
+            tokio::join!(wake, weight, refresh, memory, following.run(h, watch));
         });
         if let Some(former) = self.figures.lock().unwrap().replace(task) {
             former.abort();
@@ -84,6 +90,22 @@ async fn refresh_progress_rate(lane: Arc<Lane>) {
         let lane = lane.clone();
         let _ = tokio::task::spawn_blocking(move || lane.figures()).await;
     }
+}
+
+/// Keep the row's `memory` and its alarm current, also while no step starts or ends.
+async fn follow_memory(lane: Arc<Lane>) {
+    if lane.pool().is_none() {
+        return;
+    }
+    loop {
+        tokio::time::sleep(MEMORY_EVERY).await;
+        look_at_memory(&lane).await;
+    }
+}
+
+async fn look_at_memory(lane: &Arc<Lane>) {
+    let lane = lane.clone();
+    let _ = tokio::task::spawn_blocking(move || lane.look_at_memory()).await;
 }
 
 /// Give the slice of the steps its weight, if they have one.
@@ -267,6 +289,7 @@ impl Following {
     async fn follow(&mut self, h: &dyn Hub, mut changes: Revisions) -> anyhow::Error {
         let mut file = self.lane.step_figure_changes();
         let mut line = self.line.subscribe();
+        let mut memory = self.lane.memory();
         // The file may have changed since the document was taken.
         self.reread(h).await;
         loop {
@@ -282,6 +305,7 @@ impl Following {
                     }
                 }
                 Ok(()) = line.changed() => self.show(h).await,
+                Ok(()) = memory.changed() => self.show(h).await,
                 Ok(()) = file.changed() => self.reread(h).await,
                 () = self.pause(h), if self.owes() || self.unsure => {
                     if self.unsure && let Err(error) = self.look(h).await {
@@ -447,6 +471,10 @@ impl Following {
             "draining":line.draining, "step_starts":line.starts,
             "queue_stall_seconds":self.good["figures"]["queue_stall_seconds"],
         });
+        let memory = self.lane.memory().borrow().clone();
+        if !memory.is_null() {
+            row["memory"] = memory;
+        }
         if line.waiting_can_use_free_place() {
             row["idle_since"] = self
                 .written
@@ -1284,6 +1312,25 @@ mod tests {
         }
         drop(long);
         w.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_row_shows_the_memory_of_the_steps_once_it_was_looked_at() {
+        let site = Site::new();
+        let w = site.start();
+        let mut figures = Following::new(&w);
+        figures.take(site.h.as_ref(), None).await.unwrap();
+        assert!(site.row().await.get("memory").is_none());
+        assert!(w.lane.memory_check().is_none());
+        let looked = w.lane.memory();
+        w.lane.look_at_memory();
+        assert!(looked.has_changed().unwrap());
+        figures.show(site.h.as_ref()).await;
+        let row = site.row().await;
+        assert_eq!(row["memory"]["reserved_bytes"], 0);
+        assert!(row["memory"]["alarm"].is_null());
+        let check = w.lane.memory_check().unwrap();
+        assert!(check.detail.starts_with("reserved 0,"), "{}", check.detail);
     }
 
     async fn check_idle_interval(site: &Site, figures: &mut Following) {
