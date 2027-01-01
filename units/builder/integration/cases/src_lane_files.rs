@@ -63,4 +63,31 @@ mod tests {
         let link = files("demo", &commit()).unwrap_err();
         assert!(link.to_string().contains("one/hub.toml is no file"));
     }
+
+    /// hgl-ai#7851
+    #[test]
+    fn the_kit_is_that_of_the_commit_and_not_a_later_one() {
+        let place = tempfile::tempdir().unwrap();
+        let src = place.path().canonicalize().unwrap();
+        let commit = |path: &str, text: &str| {
+            fs::create_dir_all(src.join(path).parent().unwrap()).unwrap();
+            fs::write(src.join(path), text).unwrap();
+            git(&src, &["add", "."]);
+            git(&src, &["commit", "-m", text]);
+            git(&src, &["rev-parse", "HEAD"])
+        };
+        git(&src, &["init", "-b", "main"]);
+        let bare = commit("README.md", "no kit");
+        let kit = commit("kit/src/lib.rs", "kit");
+        let head = commit("units/demo/unit.toml", "unit");
+        commit("kit/src/lib.rs", "later");
+        let at = |rev: &str| {
+            crate::history::kit_at(rev, |args| Ok(git(&src, args).trim().to_owned())).unwrap()
+        };
+        assert_eq!(at(&bare), None);
+        let seconds = git(&src, &["show", "-s", "--format=%ct", &kit]);
+        let time = chrono::DateTime::from_timestamp(seconds.trim().parse().unwrap(), 0);
+        let time = hgl_ai_kit::clock::utc_stamp(time.unwrap());
+        assert_eq!(at(&head), Some(json!({"commit":kit,"time":time})));
+    }
 }
