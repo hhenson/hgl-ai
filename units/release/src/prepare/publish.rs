@@ -117,16 +117,19 @@ impl Preparer {
         let Some(publisher) = self.publisher.as_deref() else {
             return Ok(None);
         };
-        // Only branch rehearsals can be waived. A new plan can require a dry run
-        // on the tag under the same step name.
-        if r.rehearsal == Rehearsal::Tag
-            && held
-                .run
-                .step(REHEARSAL)
-                .is_some_and(|s| s.state == StepState::SetAside)
-        {
-            remove_step(&mut held.value, REHEARSAL);
-            self.save(held).await?;
+        // The list can ask for a dry run on the tag after one on the branch passed or was set
+        // aside, under the same step name, or name another workflow since. Only a pass of each on
+        // the tag counts for it.
+        if r.rehearsal == Rehearsal::Tag && held.run.done(REHEARSAL) {
+            match waits::of(self.hub.as_ref(), &held.run).await {
+                Ok(w) if w.waits.is_rehearsed_on_tag(r) => {}
+                Ok(_) => {
+                    remove_step(&mut held.value, REHEARSAL);
+                    self.save(held).await?;
+                }
+                Err(e) if e.is::<HubError>() => return Err(e),
+                Err(e) => return self.failed(held, REHEARSAL, &e, figures).await,
+            }
         }
         let steps = plan::after(r).into_iter().map(|step| step.name);
         let steps: Vec<_> = steps.filter(|step| step != RECHECK).collect();
