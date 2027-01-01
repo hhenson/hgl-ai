@@ -464,14 +464,14 @@ fn settle(cfg: &Config, login: &Path) -> anyhow::Result<()> {
 }
 
 /// Delete the transcripts of ended tasks whose time is up; nothing waits for it.
-fn expire(cfg: &Config, login: &Path, now: chrono::DateTime<chrono::Utc>) {
+pub(crate) fn expire(cfg: &Config, login: &Path, now: chrono::DateTime<chrono::Utc>) {
     let keep = &cfg.keep_transcripts;
     let Some(time) = keep.time else {
-        tracing::warn!("transcript retention is unknown; skipping expiry");
+        let why = keep.bad.as_deref().unwrap_or_default();
+        tracing::warn!("transcript retention is unknown; skipping expiry: {why}");
         return;
     };
-    let gone = keep.note().and_then(|()| session::expire(login, time, now));
-    if let Err(e) = gone {
+    if let Err(e) = session::expire(login, time, now) {
         tracing::warn!("deleting the old transcripts: {e}");
     }
 }
@@ -690,7 +690,9 @@ fn checks(config: anyhow::Result<Config>) -> Vec<Check> {
         Some(bad) => Check::warn(
             "transcripts",
             format!("{time}: {bad}"),
-            format!("correct keep_transcripts in [{UNIT}] of the host file"),
+            format!(
+                "correct keep_transcripts in [{UNIT}] of the host file, or the logins root that it names"
+            ),
         ),
     });
     out.extend(login_checks(&cfg.logins.root));
@@ -1822,10 +1824,10 @@ mod tests {
         ] {
             let d = tempfile::tempdir().unwrap();
             let logins = d.path().join("logins");
-            std::fs::create_dir(&logins).unwrap();
+            hgl_ai_kit::adaptor::login::private_dir(&logins).unwrap();
             let last_good = logins.join(".keep_transcripts");
             match kind {
-                "malformed file" => std::fs::write(&last_good, "invalid").unwrap(),
+                "malformed file" => write_private(&last_good, "invalid", 0o600),
                 "directory" => std::fs::create_dir(&last_good).unwrap(),
                 "dangling symlink" => {
                     std::os::unix::fs::symlink("missing-retention", &last_good).unwrap();
@@ -1856,6 +1858,22 @@ mod tests {
         }
     }
 
+    /// Review of hgl-ai#7905: a good time that cannot be noted deletes nothing, and health
+    /// says so.
+    #[test]
+    fn a_time_that_an_unsafe_root_cannot_note_deletes_nothing() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let d = tempfile::tempdir().unwrap();
+        let logins = d.path().join("logins");
+        hgl_ai_kit::adaptor::login::private_dir(&logins).unwrap();
+        std::fs::set_permissions(&logins, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let check = retention_case(d.path(), "1d", Some("0d"), "20261201T000000000Z", false);
+        assert_eq!(check.level, hgl_ai_kit::way::Level::Warn);
+        assert!(check.detail.contains("expiry is skipped"), "{check:?}");
+        assert!(check.detail.contains("root is not safe"), "{check:?}");
+    }
+
     fn retention_case(
         root: &Path,
         written: &str,
@@ -1869,10 +1887,10 @@ mod tests {
             .join("sessions/.ended")
             .join(format!("worker.impl.demo.12.2.{ended}"))
             .join("projects/transcript.jsonl");
-        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        hgl_ai_kit::adaptor::login::private_dir(transcript.parent().unwrap()).unwrap();
         std::fs::write(&transcript, "{}\n").unwrap();
         if let Some(text) = saved {
-            std::fs::write(logins.join(".keep_transcripts"), text).unwrap();
+            write_private(&logins.join(".keep_transcripts"), text, 0o600);
         }
         let cfg = Config::resolve(
             &crate::claude::Settings {
