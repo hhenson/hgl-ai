@@ -218,7 +218,7 @@ one that runs outside its sandbox and cap. What such an outside service starts i
 outside them too; a server that the run starts itself stays inside with its children.
 That is accepted (hgl-ai#3894) and left to the operator: run no service on such a host
 that starts what a client names. The builder's rule is the case of a compiler cache server
-([Compiler cache](../builder/README.md#compiler-cache)). On macOS the profiles'
+([Compiler cache](../builder/docs/cache.md#compiler-cache)). On macOS the profiles'
 port rules, below, still hold.
 
 `--sockets DIR` gives a sandboxed run on Linux named Unix sockets below that one
