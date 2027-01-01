@@ -188,7 +188,7 @@ fn render_at(s: &Summary, width: usize, shown: usize) -> String {
         None => {}
     }
     if let Some(reason) = &s.slot_reason {
-        let _ = writeln!(o, "  build slot: {}", clean(reason, 160));
+        let _ = writeln!(o, "  build slot: {}", clean(reason, 400));
     }
     if s.worktree {
         o.push_str(
@@ -950,7 +950,7 @@ fn status_meta(out: &mut String, row: &Value, raw_status: Option<&str>) {
         details.push(format!("slot {}", clean(slot, 40)));
     }
     if let Some(reason) = opt_str(row, "slot_reason") {
-        details.push(clean(reason, 160));
+        details.push(clean(reason, 400));
     }
     if let Some(rev) = row.get("recipe_rev").and_then(Value::as_u64) {
         details.push(format!("recipe r{rev}"));

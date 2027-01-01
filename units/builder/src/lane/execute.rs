@@ -37,7 +37,7 @@ impl Lane {
             job,
             staged: None,
         };
-        let (driven, cxx_candidate) = driver::drive_for_pack(
+        let (driven, candidates) = driver::drive_for_pack(
             self.exec.as_ref(),
             &job.ws,
             &job.recipe,
@@ -121,10 +121,13 @@ impl Lane {
                 progress(&running(&summary), false, true);
             }
         }
-        if let Some(candidate) = cxx_candidate {
+        if let Some(candidate) = candidates.cxx {
             summary.cxx_cache_unsaved = candidate.finish(&job.ws, summary.status, cancel);
         } else if summary.status != BuildStatus::Pass {
             summary.cxx_cache_unsaved = None;
+        }
+        if let Some(candidate) = candidates.rust {
+            candidate.finish(&job.ws, &mut summary, cancel);
         }
         self.save_met(job)?;
         crate::store::write_builder_final(&job.opts.log_dir, &summary, 0)?;

@@ -1,3 +1,6 @@
+builder	builder.cargo_incremental	empty	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.cargo_incremental
+builder	builder.cargo_incremental.*	empty	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.cargo_incremental.*
+builder	builder.cargo_incremental.*.*	false	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.cargo_incremental.*.*
 builder	builder.cxx_history_rows	empty	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.cxx_history_rows
 builder	builder.cxx_history_rows.*	1024	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.cxx_history_rows.*
 builder	builder.peer_slots	empty	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.peer_slots
@@ -5,6 +8,9 @@ builder	builder.peer_slots.*	empty	rules	yes	rules: doc.rules.v2	doc.rules.v2#bu
 builder	builder.peer_slots.*.*	0	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.peer_slots.*.*
 builder	builder.probe_ms	empty	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.probe_ms
 builder	builder.probe_ms.*	800	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.probe_ms.*
+builder	builder.rust_seed_gib	empty	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.rust_seed_gib
+builder	builder.rust_seed_gib.*	empty	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.rust_seed_gib.*
+builder	builder.rust_seed_gib.*.*	0	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.rust_seed_gib.*.*
 builder	builder.source	empty	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.source
 builder	builder.source.*	empty	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.source.*
 builder	builder.source.*.bytes	4 << 30	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.source.*.bytes

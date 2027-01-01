@@ -118,6 +118,11 @@ pub struct Options {
     pub cargo: Option<CargoPaths>,
     /// Clone URLs resolved by the caller using the same configuration as checkout.
     pub git_urls: BTreeMap<String, String>,
+    /// A trial: `CARGO_INCREMENTAL=1` in every step, whatever the recipe says.
+    pub incremental: bool,
+    /// A trial: the room in GiB for the repository's Rust seeds. Zero clears their store.
+    /// `None`: this build neither takes nor saves one.
+    pub rust_seed_gib: Option<u32>,
     /// What the artifacts of each step may take.
     pub artifact_limit: crate::exec::ArtifactLimit,
     /// How long their copy is tried again after a fault of the host.
@@ -305,6 +310,43 @@ pub(crate) struct CxxCandidate {
     tracked_profiles: bool,
     build: String,
     repo: String,
+}
+
+/// What a passing build saves for later builds once `pack` has passed too.
+#[derive(Default)]
+pub(crate) struct Candidates {
+    pub cxx: Option<CxxCandidate>,
+    pub rust: Option<RustCandidate>,
+}
+
+pub(crate) struct RustCandidate {
+    seed: crate::exec::RustSeed,
+    tree: String,
+}
+
+impl RustCandidate {
+    /// Save it, and say in the summary why it was not.
+    pub(crate) fn finish(self, ws: &Workspace, summary: &mut Summary, cancel: &Cancel) {
+        if cancel.is_cancelled() || summary.status != BuildStatus::Pass {
+            return;
+        }
+        let why = match self.seed.publish(ws, &self.tree, cancel) {
+            Ok(None) => return,
+            Ok(Some(why)) => why.to_owned(),
+            Err(error) => error.to_string(),
+        };
+        tracing::warn!(build = %summary.id, repo = %summary.repo, why, "no Rust seed candidate");
+        add_slot_reason(summary, &format!("Rust seed not saved: {why}"));
+    }
+}
+
+/// The reader of a build's summary sees there how its folder began.
+fn add_slot_reason(summary: &mut Summary, text: &str) {
+    let text = crate::redact::single_line(text, 160);
+    summary.slot_reason = Some(match summary.slot_reason.take() {
+        Some(before) => format!("{before}; {text}"),
+        None => text,
+    });
 }
 
 impl CxxCandidate {
@@ -810,8 +852,8 @@ pub(crate) fn drive_for_pack(
     resources: Option<&mut crate::exec::resource::Build<'_>>,
     cancel: &Cancel,
     progress: &mut dyn FnMut(&Summary),
-) -> (Driven, Option<CxxCandidate>) {
-    let mut candidate = None;
+) -> (Driven, Candidates) {
+    let mut candidate = Candidates::default();
     let driven = drive_inner::<1>(
         exec,
         ws,
@@ -847,7 +889,7 @@ fn drive_inner<const WIDTH: usize>(
     opts: &Options,
     cancel: &Cancel,
     progress: &mut dyn FnMut(&Summary),
-    deferred: Option<&mut Option<CxxCandidate>>,
+    mut deferred: Option<&mut Candidates>,
     resources: Option<&mut crate::exec::resource::Build<'_>>,
 ) -> Driven {
     let started = Instant::now();
@@ -1230,10 +1272,21 @@ fn drive_inner<const WIDTH: usize>(
             }
         }
     };
+    let bypass = opts.cxx_bypass();
+    let origin = opts.cxx_origin.as_ref();
+    let rust_seed = opts
+        .rust_seed_gib
+        .filter(|_| meta.builder_job && runs_a_step && bypass.is_none() && !cancel.is_cancelled())
+        .and_then(|gib| {
+            let url = origin.and_then(|o| o.url.as_deref());
+            exec.rust_seed(ws, &recipe.repo, url, gib, cancel)
+        });
+    if let Some(note) = rust_seed.as_ref().and_then(|seed| seed.note.as_deref()) {
+        add_slot_reason(&mut s, note);
+    }
     let has_cxx_steps = recipe.steps.iter().any(|s| s.cxx_cache.is_some());
     // A cold comparison and a nightly must not even fetch the optional tool.
     let mut cxx_tools = BTreeMap::new();
-    let bypass = opts.cxx_bypass();
     if meta.builder_job && bypass.is_none() {
         for source in &recipe.sources {
             if !cancel.is_cancelled()
@@ -1288,6 +1341,27 @@ fn drive_inner<const WIDTH: usize>(
     };
     let mut driven = schedule::run(&context, planned, s, started, cancel, progress, WIDTH);
     let tree = context.tree;
+    if opts.incremental
+        && let Some(bytes) = exec.incremental_bytes(ws)
+    {
+        let note = format!("incremental state {} MiB", bytes >> 20);
+        tracing::info!(build = %meta.id, repo = %recipe.repo, bytes, "{note}");
+        add_slot_reason(&mut driven.summary, &note);
+    }
+    if let (Some(seed), Some(tree)) = (rust_seed, &tree)
+        && origin.is_some_and(|o| o.active)
+        && !meta.worktree
+        && !driven.unreachable
+    {
+        let pending = RustCandidate {
+            seed,
+            tree: tree.clone(),
+        };
+        match &mut deferred {
+            Some(slot) => slot.rust = Some(pending),
+            None => pending.finish(ws, &mut driven.summary, cancel),
+        }
+    }
     // Still under the build slot lease. Only a passing build on the active
     // recipe whose selected cache steps all passed can contribute a candidate.
     if has_cxx_steps && let Some(origin) = &opts.cxx_origin {
@@ -1354,8 +1428,8 @@ fn drive_inner<const WIDTH: usize>(
                 build: meta.id.clone(),
                 repo: recipe.repo.clone(),
             };
-            if let Some(slot) = deferred {
-                *slot = Some(pending);
+            if let Some(slot) = &mut deferred {
+                slot.cxx = Some(pending);
             } else {
                 driven.summary.cxx_cache_unsaved =
                     pending.finish(ws, driven.summary.status, cancel);

@@ -154,6 +154,9 @@ impl StepContext<'_> {
             ""
         };
         paths.push(("HGL_AI_CHECKS_PROOF_BASE".into(), proof_base.into()));
+        if self.opts.incremental {
+            paths.push(("CARGO_INCREMENTAL".into(), "1".into()));
+        }
         if exec.platform() == crate::build::Platform::Windows {
             paths.extend([
                 ("TEMP".into(), scratch.clone()),

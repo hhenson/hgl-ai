@@ -2344,6 +2344,21 @@ cargo fetch --offline --locked --target "$host""#;
         self.open_store(ws, repo, url, cancel)
     }
 
+    fn rust_seed(
+        &self,
+        ws: &Workspace,
+        repo: &str,
+        url: Option<&str>,
+        gib: u32,
+        cancel: &Cancel,
+    ) -> Option<super::RustSeed> {
+        self.begin_rust_seed(ws, repo, url, gib, cancel)
+    }
+
+    fn incremental_bytes(&self, ws: &Workspace) -> Option<u64> {
+        Some(ccache::incremental_bytes(Path::new(&ws.build)))
+    }
+
     fn stage_ccache(
         &self,
         ws: &Workspace,

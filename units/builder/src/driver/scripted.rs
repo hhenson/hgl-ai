@@ -863,7 +863,7 @@ async fn gate_cache_candidates_renew_seed_and_log_skip_reasons() {
             &mut |_| {},
         );
         assert_eq!(driven.summary.status, BuildStatus::Pass);
-        let pending = pending.expect("deferred candidate");
+        let pending = pending.cxx.expect("deferred candidate");
         // Not indexed before packing finishes.
         assert!(cache.exists());
         assert!(
@@ -2462,6 +2462,27 @@ fn an_sdk_installation_shows_its_wait_until_it_starts_or_ends() {
             StepStatus::Pass
         };
         assert_eq!(statuses(&result.summary), [end]);
+    }
+}
+
+/// hgl-ai#8244: the recipe of a repository can switch it off for all steps.
+#[test]
+fn the_trial_of_incremental_compiling_is_above_the_recipe() {
+    for on in [false, true] {
+        let mut build = Build::new(&[("compile", &[])]);
+        build.opts.incremental = on;
+        let off = ("CARGO_INCREMENTAL".to_owned(), "0".to_owned());
+        build.recipe.env.extend([off]);
+        let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
+            let set: Vec<_> = (step.env.iter())
+                .filter(|(k, _)| k == "CARGO_INCREMENTAL")
+                .map(|(_, v)| v.as_str())
+                .collect();
+            assert_eq!(set, [if on { "1" } else { "0" }]);
+            pass()
+        });
+        let summary = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+        assert_eq!(summary.status, BuildStatus::Pass);
     }
 }
 

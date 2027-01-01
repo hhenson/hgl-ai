@@ -11,7 +11,7 @@ pub mod local;
 mod memory;
 #[cfg(target_os = "linux")]
 pub(crate) mod mounts;
-pub use local::ccache::CxxStore;
+pub use local::ccache::{CxxStore, RustSeed};
 pub mod record;
 pub(crate) mod resource;
 pub use crate::cap::remote_helper;
@@ -999,6 +999,21 @@ pub trait Executor: Send + Sync {
         _url: &str,
         _cancel: &Cancel,
     ) -> Option<CxxStore> {
+        None
+    }
+    /// The trial of a seed for Rust output. Only a native builder lane has it.
+    fn rust_seed(
+        &self,
+        _ws: &Workspace,
+        _repo: &str,
+        _url: Option<&str>,
+        _gib: u32,
+        _cancel: &Cancel,
+    ) -> Option<RustSeed> {
+        None
+    }
+    /// The bytes that incremental compiling keeps for this build, where they can be seen.
+    fn incremental_bytes(&self, _ws: &Workspace) -> Option<u64> {
         None
     }
     /// Optional compiler cache. Foreground and remote executors default to off.
