@@ -1014,6 +1014,52 @@ async fn issues_that_are_edited_without_an_end_do_not_hold_the_look() {
     assert!(case.calls()[0].starts_with("tag "), "{:?}", case.calls());
 }
 
+/// The same where each edit comes right before what was taken is written off. The look gives up
+/// with nothing lost, and the next one takes it all.
+#[tokio::test]
+async fn issues_that_are_edited_while_they_are_taken_off_do_not_hold_the_look() {
+    let case = before_the_tag().await;
+    let unit = case.bench.publisher();
+    let edited = RefCell::new(Vec::new());
+    let edit = async || {
+        case.issue_event("issue-labelled", 701, None, &["chore"])
+            .await;
+        edited.borrow_mut().push(case.seq.get());
+    };
+    let queued = async || {
+        let heard = case.bench.unit().doc_get(HEARD).await.unwrap().unwrap();
+        let said = heard.value["said"].as_array().unwrap().clone();
+        let seqs = said.iter().map(|said| said["seq"].as_u64().unwrap());
+        seqs.collect::<Vec<_>>()
+    };
+    edit().await;
+    let point = format!("put:{HEARD}");
+    // The one that nothing has reached yet.
+    let last = RefCell::new(case.bench.bus.gate(&point));
+    let edits = async {
+        for _ in 0..20 {
+            let gate = last.borrow().clone();
+            gate.reached().await;
+            edit().await;
+            last.replace(case.bench.bus.gate(&point));
+            gate.open();
+        }
+    };
+    let next = tokio::select! {
+        next = unit.advance_all() => next,
+        () = edits => panic!("the look is held as long as the edits come"),
+    };
+    assert_eq!(next, case.bench.now() + Duration::minutes(1));
+    assert!(case.calls().is_empty(), "{:?}", case.calls());
+    // The first, and the one before each try.
+    assert_eq!(edited.borrow().len(), 4);
+    assert_eq!(queued().await, *edited.borrow());
+    last.borrow().open();
+    unit.advance_all().await;
+    assert!(case.calls()[0].starts_with("tag "), "{:?}", case.calls());
+    assert!(queued().await.is_empty());
+}
+
 /// Architect #157826 / #4524 point A: a `release-blocker` appears while `asked` (or while
 /// `publishing` before `tag`), something lands, and the blocker is closed by hand -> moves the
 /// cut to present `main`, proven from the start! Taking the label off instead leaves the cut.
