@@ -712,6 +712,62 @@ pub(super) fn split_ask(h: &dyn Hub) -> Message {
     ask
 }
 
+/// hgl-ai#7846
+#[tokio::test(start_paused = true)]
+async fn a_named_test_is_placed_by_the_step_that_makes_its_file_or_refused() {
+    const BUILD: &str = "repo='demo'\nunit='demo'\n[[step]]\nname='lint'\nrun='true'\n\
+        [[step]]\nname='programs'\nrun='true'\non=['main']\nneeds=['sdk:maker']\nartifacts=['t.tar']\n";
+    const TESTS: &str = "repo='demo'\nunit='demo'\n\
+        [[step]]\nname='unit'\nrun='tar -xf artifacts/programs/t.tar && tests/unit'\n\
+        [[step]]\nname='lost'\nrun='tar -xf artifacts/gone/u.tar && tests/unit'\n";
+    let (memory, _) = fleet();
+    let site = Site::new(&memory, LINUX).await;
+    let _peer = Site::new(&memory, MAC).await;
+    let mut cfg = site.worker.lane.cfg.clone();
+    let peer = cfg.peers.get_mut(MAC).unwrap();
+    peer.platform = Platform::Linux;
+    peer.arch = "x86_64".into();
+    peer.sdks.insert("maker".into());
+    let dir = cfg.root.join("placement").join("a".repeat(40));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("demo"), BUILD).unwrap();
+    cfg.placement_sources.insert("demo".into(), "source".into());
+    let mut lane = Lane::for_shell(cfg).await.unwrap();
+    lane.exec = Arc::new(crate::selection::tests::FakeExec {
+        placement: Some((BUILD, TESTS)),
+        ..Default::default()
+    });
+    lane.arch = "x86_64".into();
+    let worker = Worker::new(lane);
+    let h = site.h.as_ref();
+    let ask = |more: Value| {
+        let mut ask = role_request(FIRST);
+        ask.body["purpose"] = "iterate".into();
+        ask.body["platform"] = "linux".into();
+        ask.body["arch"] = "x86_64".into();
+        for (key, value) in more.as_object().unwrap() {
+            ask.body[key] = value.clone();
+        }
+        ask
+    };
+    let steps = json!({"steps":["programs"],"worktree_trigger":"manual"});
+    for named in [json!({"test":{"steps":["unit"]}}), steps] {
+        let host = worker.route(h, &ask(named)).await.unwrap();
+        assert_eq!(host.as_deref(), Some(MAC));
+    }
+
+    let lost = ask(json!({"test":{"steps":["lost"]}}));
+    let mut row = worker.initial(h, FIRST, json!({"request":lost.to_json()}));
+    worker.admit_request(h, &lost, &mut row).await.unwrap();
+    assert_eq!(row["status"], "not-run", "{row}");
+    assert_eq!(row["not_run_cause"], "invalid-request");
+    let why = row["reason"].as_str().unwrap();
+    assert!(
+        why.contains("test step lost") && why.contains("artifacts/gone/u.tar"),
+        "{why}"
+    );
+}
+
 fn split_steps(
     recipe: &crate::Recipe,
     trigger: &crate::build::Trigger,

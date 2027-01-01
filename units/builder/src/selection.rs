@@ -441,7 +441,7 @@ pub(crate) mod tests {
                 let text = match args {
                     ["merge-base", base, _] => Some(*base),
                     ["show", file] if file.ends_with(":recipe.toml") => Some(recipe),
-                    ["show", file] if file.ends_with(":tests.toml") => Some(tests),
+                    ["show", file] if file.ends_with("tests.toml") => Some(tests),
                     _ => None,
                 };
                 if let Some(text) = text {

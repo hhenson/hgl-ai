@@ -141,6 +141,13 @@ impl Lane {
         .map_err(anyhow::Error::msg)
     }
 
+    /// Whether `path` of `unit` is a file of the commit `rev`.
+    pub(crate) fn tracked(&self, src: &str, rev: &str, unit: &str, path: &str) -> bool {
+        let path = crate::unit::path(unit, path);
+        let list = ["--literal-pathspecs", "ls-tree", "-z", rev, "--", &path];
+        self.git(src, &list).is_ok_and(|found| !found.is_empty())
+    }
+
     pub(super) fn read_recipe(
         &self,
         ws: &Workspace,
@@ -440,6 +447,32 @@ impl Lane {
         // A marked step's result follows its exact comparison inputs, never
         // the tree alone. The driver decides the skip from the same options.
         let mut planning = compare::planning(b, purpose)?;
+        let sender = record["asked"]["request"]["env"]["sender"].as_str();
+        if let Some(named) = named::Named::of(b, sender) {
+            // The tester says what is wrong with a file that cannot be read.
+            let tests = match &reviewed {
+                _ if !named.has_tests() => None,
+                Some(plan) => Some(plan.tests.clone()),
+                None => {
+                    let path = crate::unit::path(unit, "tests.toml");
+                    self.git(&ws.src, &["show", &format!("HEAD:{path}")]).ok()
+                }
+            };
+            let tests = tests.and_then(|text| Recipe::test_plan(&text).ok());
+            let added = named
+                .select(
+                    &mut recipe,
+                    &mut planning.only,
+                    tests.as_ref(),
+                    (platform, Some(&self.arch)),
+                    &|path| self.tracked(&ws.src, "HEAD", unit, path),
+                )
+                .map_err(InvalidSteps)?;
+            // Other tests can need other steps of the same request.
+            if !added.is_empty() {
+                inputs["added_steps"] = json!(added);
+            }
+        }
         if kept_full {
             planning.compile_only = false;
         }

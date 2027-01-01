@@ -1,6 +1,10 @@
 //! Share immutable placement data at activation and startup. Request
 //! routing only reads these documents and the local installation.
 use super::*;
+use crate::{
+    lane::named::Named,
+    placement::{BuilderRecord, sdk},
+};
 use std::fs;
 
 pub(super) struct PlacementData {
@@ -123,7 +127,83 @@ impl Lane {
     }
 }
 
+/// A role's request that names steps or tests, as the builders of one platform and processor
+/// run it: with the steps that [`Named::select`] adds, or why none of them can.
+pub(super) struct View {
+    platform: crate::build::Platform,
+    arch: Option<String>,
+    pub(super) chosen: std::result::Result<(crate::Recipe, sdk::Plan), String>,
+}
+
+impl View {
+    pub(super) fn is_of(&self, row: &BuilderRecord) -> bool {
+        self.platform == row.platform && self.arch == row.arch
+    }
+}
+
 impl Worker {
+    /// None for any other request. The added steps need their SDKs and tools too, and a
+    /// request that cannot run is refused before a builder takes it. Without a copy of the
+    /// commit here the checkout decides both.
+    pub(super) async fn named_views(
+        &self,
+        b: &Value,
+        sender: Option<&str>,
+        recipe: &crate::Recipe,
+        plan: &sdk::Plan,
+        rows: &[BuilderRecord],
+    ) -> Result<Vec<View>> {
+        let Some(named) = Named::of(b, sender) else {
+            return Ok(Vec::new());
+        };
+        let (repo, unit, head) = (field(b, "repo")?, field(b, "unit")?, field(b, "head")?);
+        crate::check_head(head)?;
+        let source = self.lane.cfg.placement_sources.get(repo).cloned();
+        if source.is_none() && !named.has_steps() {
+            return Ok(Vec::new());
+        }
+        let mut views: Vec<View> = Vec::new();
+        for row in rows {
+            if !views.iter().any(|v| v.is_of(row)) {
+                views.push(View {
+                    platform: row.platform,
+                    arch: row.arch.clone(),
+                    chosen: Ok((recipe.clone(), plan.clone())),
+                });
+            }
+        }
+        let mut paths = vec![format!("{}/tests.toml", crate::unit::plan(repo, unit))];
+        if !crate::unit::is_area(unit) {
+            paths.insert(0, crate::unit::path(unit, "tests.toml"));
+        }
+        let (lane, unit, head) = (self.lane.clone(), unit.to_owned(), head.to_owned());
+        Ok(tokio::task::spawn_blocking(move || {
+            let tests = source
+                .as_ref()
+                .filter(|_| named.has_tests())
+                .and_then(|src| {
+                    let show = |path| lane.git(src, &["show", &format!("{head}:{path}")]).ok();
+                    crate::Recipe::test_plan(&paths.iter().find_map(show)?).ok()
+                });
+            let tracked = |path: &str| {
+                let src = source.as_ref();
+                src.is_some_and(|src| lane.tracked(src, &head, &unit, path))
+            };
+            for view in &mut views {
+                let Ok((recipe, plan)) = &mut view.chosen else {
+                    continue;
+                };
+                let of = (view.platform, view.arch.as_deref());
+                let chosen = named.select(recipe, &mut plan.steps, tests.as_ref(), of, &tracked);
+                if let Err(why) = chosen {
+                    view.chosen = Err(why.to_string());
+                }
+            }
+            views
+        })
+        .await?)
+    }
+
     pub(super) fn has_package(&self, id: &str) -> bool {
         crate::build::check_build_id(id).is_ok()
             && self.lane.cfg.root.join("artifacts").join(id).is_dir()

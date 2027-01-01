@@ -483,8 +483,17 @@ impl Worker {
         } else {
             false
         };
+        let views = match &recipe {
+            Some(recipe) => self.named_views(b, sender, recipe, &plan, &rows).await?,
+            None => Vec::new(),
+        };
+        let view = |row: &BuilderRecord| views.iter().find(|v| v.is_of(row)).map(|v| &v.chosen);
         // An away sibling can still serve the recipe when it comes back.
         let can_serve = |row: &BuilderRecord| {
+            if let Some(chosen) = view(row) {
+                let chosen = chosen.as_ref();
+                return chosen.is_ok_and(|(recipe, plan)| sdk::can_serve(recipe, plan, row));
+            }
             recipe
                 .as_ref()
                 .is_none_or(|recipe| sdk::can_serve(recipe, &plan, row))
@@ -500,12 +509,18 @@ impl Worker {
             pin = Some(own.to_owned());
         }
         if let Some(recipe) = &recipe {
-            if plan.steps.is_some() {
+            if plan.steps.is_some() || !views.is_empty() {
                 // Reject the selection only if no candidate matches it.
                 // An eligible CPU on another host still takes precedence.
                 let errors = rows
                     .iter()
                     .map(|row| {
+                        let (recipe, plan) = match view(row) {
+                            Some(Err(why)) => return Some(why.clone()),
+                            Some(Ok((recipe, plan))) => (recipe, plan),
+                            None => (recipe, &plan),
+                        };
+                        plan.steps.as_ref()?;
                         match plan.declared_steps(recipe, row.platform, row.arch.as_deref()) {
                             Err(e) => Some(e.to_string()),
                             Ok(steps) => steps
