@@ -24,8 +24,10 @@ read fails, the command fails too, and does not take the part for missing.
 
 For each Ready build with a recorded placement, `why` also shows its ID,
 current host and reason. It reads these together from the builder's record
-so that a takeover supersedes the original choice. The command limits
-concurrent build reads by `document_reads` and EVT reads by `history_reads`.
+so that a takeover supersedes the original choice. At most `document_reads`
+build records are read ahead, and `history_reads` limits concurrent EVT reads.
+A build that cannot be read is named and the others are shown. If the listing
+breaks off, a line says that the placements are incomplete.
 
 Two kinds of decision record the rules' revision, as `rules rN:` before the
 reason: the orders of review routing (review, signoff, send-back, escalation

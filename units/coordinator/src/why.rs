@@ -11,7 +11,7 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use futures::StreamExt;
 use hgl_ai_kit::{
-    EventStep, Hub, HubError, Message, Place, Seat,
+    DocRow, EventStep, Hub, HubError, Message, Place, Seat, UnreadDoc,
     clock::utc_stamp,
     command::{self, Done},
     hub::{EVENTS, is_repo},
@@ -399,9 +399,9 @@ async fn ready_placements(
 ) -> Vec<Value> {
     const BUILDS: &str = "doc.builder.build.";
     // Not `doc_list`: it holds every record at once, and nothing bounds how many builds
-    // are kept. Here only the reads in flight and the rows that match are held.
-    let keys = match hub.doc_keys(BUILDS).await {
-        Ok(keys) => keys,
+    // are kept. Here only `reads` of them and the rows that match are held.
+    let mut builds = match hub.doc_rows(BUILDS, reads).await {
+        Ok(builds) => builds,
         Err(e) => {
             beside.push(line(&format!(
                 "cannot list Ready placements under {BUILDS}: {e}"
@@ -409,17 +409,22 @@ async fn ready_placements(
             return Vec::new();
         }
     };
-    let mut builds = futures::stream::iter(keys)
-        .map(|key| async move { hub.doc_get(&key).await.map_err(|e| (key, e)) })
-        .buffered(reads);
     let mut rows = Vec::new();
     while let Some(read) = builds.next().await {
         let doc = match read {
-            Ok(Some(doc)) => doc,
-            Ok(None) => continue,
-            Err((key, e)) => {
-                beside.push(line(&format!("cannot read Ready placement {key}: {e}")));
+            Ok(DocRow::Doc(doc)) => doc,
+            Ok(DocRow::Unread(UnreadDoc { name, reason, .. })) => {
+                beside.push(line(&format!(
+                    "cannot read Ready placement {name}: {reason}"
+                )));
                 continue;
+            }
+            // The last item: the builds after it were not looked at.
+            Err(e) => {
+                beside.push(line(&format!(
+                    "Ready placements under {BUILDS} are incomplete: {e}"
+                )));
+                break;
             }
         };
         let b = &doc.value;
