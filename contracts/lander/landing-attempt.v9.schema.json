@@ -7,19 +7,10 @@
     "receiver": {"$ref": "landing-attempt.v2.schema.json#/properties/receiver"},
     "nonce": {"$ref": "landing-attempt.v2.schema.json#/properties/nonce"},
     "land": {
-      "type": "object",
-      "properties": {
-        "repo": {"$ref": "landing-attempt.v7.schema.json#/properties/land/properties/repo"},
-        "base": {"$ref": "landing-attempt.v7.schema.json#/properties/land/properties/base"},
-        "tip": {"$ref": "landing-attempt.v7.schema.json#/properties/land/properties/tip"},
-        "tree": {"$ref": "landing-attempt.v7.schema.json#/properties/land/properties/tree"},
-        "members": {"$ref": "landing-attempt.v7.schema.json#/properties/land/properties/members"},
-        "evidence": {"$ref": "landing-attempt.v7.schema.json#/properties/land/properties/evidence"},
-        "by": {"const": "rules"},
-        "mode": {"const": "repository"}
-      },
-      "required": ["repo", "base", "tip", "tree", "members", "evidence", "by", "mode"],
-      "oneOf": [{}, {"required": ["gate"]}, {"required": ["waiver"]}, {"required": ["group_proof"]}, {"required": ["rules_rev"]}]
+      "$ref": "landing-attempt.v7.schema.json#/properties/land",
+      "description": "Apply the v7 repository checks with exactly one member in place of the v7 minimum of two.",
+      "properties": {"mode": {"const": "repository"}},
+      "oneOf": [{}, {"required": ["group_proof"]}, {"required": ["rules_rev"]}]
     }
   },
   "required": ["v", "receiver", "nonce", "land"]
