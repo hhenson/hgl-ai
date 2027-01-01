@@ -8,18 +8,19 @@ const TITLES = [
   "read the usage of each account again after a reset", "land two changes that touch different units at once",
   "stop a test that writes nothing", "name the unit of a failed check", "show the owner's answer on its card",
 ];
+const UNITS = ["builder", "state", "lander"];
 const SOURCES = { "doc.state.task.": null };
 
 const task = (issue, name, minutes, more = {}) => ({
   [`doc.state.task.demo.${issue}`]: {
-    repo: "demo", issue, state: { name, since: stamp(minutes), ...(more.for && { for: more.for }) }, round: 1,
+    repo: "demo", issue, labels: [`unit:${UNITS[issue % 3]}`], state: { name, since: stamp(minutes), ...(more.for && { for: more.for }) }, round: 1,
     workers: name === "QUEUED" ? [] : [{ worker: { role: "impl" }, host: "host-a", account: "a" }],
     ...(name === "QUEUED" && { queue: { priority: false, created_at: `2026-12-2${issue % 3}T00:00:00Z` } }),
     ...(name === "DONE" && { landed: { place: issue } }),
   },
 });
 const title = (issue) => ({
-  [`doc.state.thread.demo.${issue}`]: { issue_text: { title: `v3 ${["builder", "state", "lander"][issue % 3]}: ${TITLES[issue % TITLES.length]} (${issue})` } },
+  [`doc.state.thread.demo.${issue}`]: { issue_text: { title: `v3 ${UNITS[issue % 3]}: ${TITLES[issue % TITLES.length]} (${issue})` } },
 });
 const build = (id, issue, status, more = {}) => ({
   [`doc.builder.build.${id}`]: { id, repo: "demo", unit: "state", purpose: "ready", issue, host: "host-a", status, started_at: stamp(9), total_steps: 5, steps: [{ name: "clippy", status: "running" }], ...more },
