@@ -9479,6 +9479,113 @@ async fn a_task_labelled_blocked_says_what_its_last_blocked_note_said() {
     assert_eq!(ended["for"], "review");
 }
 
+/// A worker's block that waits for `waits_for`.
+fn blocked_on(waits_for: Value) -> Value {
+    let mut v = example("evt.roles.blocked.v1", "waits-for");
+    v["body"]["waits_for"] = waits_for;
+    v
+}
+
+#[tokio::test]
+async fn a_worker_that_waits_for_an_issue_does_not_wait_for_the_owner() {
+    let issue = json!({"issue":{"repo":"demo","issue":41}});
+    let second = json!({"issue":{"repo":"other","issue":7}});
+    let thread = json!({"thread":"q-0a1b2c3d"});
+    let operator = json!({"operator":"Sign the build account in on host-b."});
+    let later = json!({"later-kind":{"any":1}});
+    let mut asked = blocked_on(json!([issue]));
+    asked["env"]["about"]["ask"] = json!("q-0123abcd");
+    let mut control = blocked_on(json!([issue]));
+    let env = control["env"].as_object_mut().unwrap();
+    env.remove("seat_parts");
+    env.insert("seat".into(), json!("controller"));
+    let mut topic = blocked_on(json!([issue]));
+    topic["env"]["seat_parts"] = json!({"kind":"topic","name":"designer","repo":"demo","issue":12});
+    let mut two_kinds = issue.clone();
+    two_kinds["thread"] = thread["thread"].clone();
+    let mut refused = example("evt.roles.blocked.v1", "commit-refused");
+    refused["body"]["waits_for"] = json!([issue]);
+    for (event, on, detail) in [
+        (blocked_on(json!([issue])), "change", "demo#41"),
+        (
+            blocked_on(json!([issue, second])),
+            "change",
+            "demo#41, other#7",
+        ),
+        (
+            blocked_on(json!([issue, later])),
+            "change",
+            "demo#41, other",
+        ),
+        // The owner has something to do.
+        (asked, "owner", "blocked"),
+        (blocked_on(json!([issue, thread])), "owner", "blocked"),
+        (blocked_on(json!([operator, issue])), "owner", "blocked"),
+        // Nothing that State can name.
+        (blocked_on(json!([later])), "owner", "blocked"),
+        // The list does not count.
+        (control, "owner", "blocked"),
+        (topic, "owner", "blocked"),
+        (blocked_on(json!([])), "owner", "blocked"),
+        (blocked_on(json!([two_kinds])), "owner", "blocked"),
+        (blocked_on(json!(vec![issue; 9])), "owner", "blocked"),
+        (
+            example("evt.roles.blocked.v1", "blocked"),
+            "owner",
+            "blocked",
+        ),
+    ] {
+        let state = last_state(&[event]).await;
+        assert_eq!(state["name"], "WAITING", "{state}");
+        assert_eq!(state["for"], on, "{state}");
+        assert_eq!(state["detail"], detail, "{state}");
+    }
+    let state = last_state(&[refused]).await;
+    assert_waits(&json!({"state":state}), "change", "commit refused");
+}
+
+#[tokio::test]
+async fn a_wait_for_an_issue_outlasts_its_turn_and_the_label() {
+    let blocked = || blocked_on(json!([{"issue":{"repo":"demo","issue":41}}]));
+    let [taken, start, mut end] = worker_turn("assign", "coordinator");
+    end["body"]["outcome"] = json!("blocked");
+    // Of another worker, so the turn has no report of its own.
+    let mut unmatched = blocked();
+    unmatched["env"]["seat_parts"]["role"] = json!("debug");
+    let mut asks = end.clone();
+    asks["env"]["about"]["ask"] = json!("q-1234abcd");
+    let mut escalate = park();
+    escalate["body"]["action"] = json!("escalate");
+    escalate["body"]["rule"] = json!("worker-blocked");
+    escalate["body"]["trigger"] = json!(1);
+    let mut unblock = park();
+    unblock["body"]["action"] = json!("unblock");
+    let label = || labelled(&["blocked"]);
+    let turn = |said: Value, end: Value| vec![taken.clone(), start.clone(), said, end];
+    for (events, on, detail) in [
+        (turn(blocked(), end.clone()), "change", "demo#41"),
+        (turn(unmatched, end), "change", "demo#41"),
+        (turn(blocked(), asks), "owner", ""),
+        (vec![blocked(), label()], "change", "demo#41"),
+        (
+            vec![blocked(), label(), unblock.clone()],
+            "change",
+            "demo#41",
+        ),
+        (
+            vec![blocked(), escalate],
+            "owner",
+            "waiting for a dependency",
+        ),
+    ] {
+        let state = last_state(&events).await;
+        assert_waits(&json!({"state":state}), on, detail);
+        assert!(on == "owner" || state["detail"] == detail, "{state}");
+    }
+    let ended = last_state(&[blocked(), unblock]).await;
+    assert_eq!(ended["name"], "QUEUED", "{ended}");
+}
+
 #[tokio::test]
 async fn a_task_shows_the_headline_of_its_newest_ready_that_states_one() {
     let (_, c) = context();

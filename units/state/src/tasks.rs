@@ -173,14 +173,16 @@ struct Hold {
     since: String,
 }
 
-// What a blocked note says, and its place.
+// What a blocked note says, its place, and the issues that it waits for where
+// it names them and nothing of the owner's.
 #[derive(Clone, Serialize, Deserialize)]
 struct BlockedNote {
     place: u64,
     text: String,
+    issues: Option<String>,
 }
 
-// The newest blocked turn: the place of its word, and that of the owner's wait
+// The newest blocked turn: the place of its word, and that of the wait
 // that stands for it. An escalation of that word begins a new wait.
 #[derive(Clone, Serialize, Deserialize)]
 struct Stopped {
@@ -1198,11 +1200,11 @@ impl Work {
                         return;
                     }
                     // A park for another cause does not say that the seat
-                    // is blocked.
-                    let blocked = self
-                        .waiting
-                        .iter()
-                        .any(|(key, wait)| matches!(key, Wait::Owner { .. }) && wait.on == "owner");
+                    // is blocked. The seat's own word does, whatever it names.
+                    let blocked = self.waiting.iter().any(|(key, wait)| {
+                        matches!(key, Wait::Owner { .. })
+                            && (wait.on == "owner" || self.stands_for_block(key))
+                    });
                     if !blocked || ask.is_some() {
                         self.block(e, "owner", "", fleet);
                     }
@@ -1359,12 +1361,17 @@ impl Work {
             }
             "evt.roles.blocked" => {
                 let said: Vec<_> = text(&b["text"]).split_whitespace().collect();
+                let issues = awaited_issues(e);
                 self.blocked_note = Some(BlockedNote {
                     place: e.msg.place.seq,
                     text: single_line(&said.join(" "), 200),
+                    issues: issues.clone(),
                 });
-                // The console knows a report that nobody has judged by this word.
-                self.block(e, "owner", "blocked", fleet)
+                match issues {
+                    Some(issues) => self.block(e, "change", &issues, fleet),
+                    // The console knows a report that nobody has judged by this word.
+                    None => self.block(e, "owner", "blocked", fleet),
+                }
             }
             // Helper done closes the helper's assignment. The requester
             // still awaits admission of the corresponding report.
@@ -1617,10 +1624,11 @@ impl Work {
                 && let Some(landing) = self.waiting.get(&Wait::Landing)
             {
                 &landing.detail
-            } else if self.stands_for_block(key)
-                && let Some(said) = self.block_named()
+            } else if wait.on == "owner"
+                && self.stands_for_block(key)
+                && let Some(note) = self.block_named()
             {
-                said
+                &note.text
             } else {
                 &wait.detail
             };
@@ -1632,24 +1640,24 @@ impl Work {
             );
         }
         // The label outlasts the wait that the note began.
-        if let Some(said) = self.block_named() {
-            return ("WAITING", "owner", said, false);
+        if let Some(note) = self.block_named() {
+            return match &note.issues {
+                Some(issues) => ("WAITING", "change", issues, false),
+                None => ("WAITING", "owner", &note.text, false),
+            };
         }
         ("QUEUED", "", "", false)
     }
-    /// Whether this is the owner's wait of the newest blocked turn.
+    /// Whether this is the wait of the newest blocked turn.
     fn stands_for_block(&self, key: &Wait) -> bool {
         let stopped = self.stopped.as_ref();
         matches!(key, Wait::Owner { place, .. } if stopped.is_some_and(|s| s.wait == *place))
     }
-    /// What the last blocked note says, while the issue has the label `blocked`.
-    fn block_named(&self) -> Option<&String> {
+    /// The last blocked note, while the issue has the label `blocked`.
+    fn block_named(&self) -> Option<&BlockedNote> {
         let blocked = |name: &Value| text(name).eq_ignore_ascii_case("blocked");
         let labelled = rows(&self.row["labels"]).iter().any(blocked);
-        self.blocked_note
-            .as_ref()
-            .filter(|_| labelled)
-            .map(|note| &note.text)
+        self.blocked_note.as_ref().filter(|_| labelled)
     }
     /// Whether a note or a binding that the task waits for is the seat's.
     fn awaits(&self, inbox: &str) -> bool {
@@ -2131,6 +2139,40 @@ fn refused_commit(refused: &Value) -> String {
         String::new()
     };
     format!("commit refused{places}: {}", at.join(", "))
+}
+
+// The issues that a worker's block waits for (evt.roles.blocked.v1
+// `waits_for`). None where the owner has something to do as well, or where the
+// list fails a reader check: then the event means what it means without it.
+fn awaited_issues(e: &Event) -> Option<String> {
+    if e.about["ask"].is_string() || e.seat_parts()?["kind"] != "worker" {
+        return None;
+    }
+    let list = rows(&e.b["waits_for"]);
+    if list.len() > 8 {
+        return None;
+    }
+    let (mut issues, mut other) = (Vec::new(), false);
+    for entry in list {
+        let entry = entry.as_object().filter(|entry| entry.len() == 1)?;
+        let (kind, value) = entry.iter().next()?;
+        match kind.as_str() {
+            "issue" => issues.push(format!(
+                "{}#{}",
+                value["repo"].as_str()?,
+                value["issue"].as_u64()?
+            )),
+            "thread" | "operator" => return None,
+            _ => other = true,
+        }
+    }
+    if issues.is_empty() {
+        return None;
+    }
+    if other {
+        issues.push("other".into());
+    }
+    Some(single_line(&issues.join(", "), 200))
 }
 
 // The lander's gate record names the PR blocking a stacked build.
