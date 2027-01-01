@@ -1132,6 +1132,14 @@ mod tests {
         }
     }
 
+    /// No command of roles starts here.
+    fn without_roles() -> (Bus, Arc<dyn Hub>) {
+        let (bus, state) = Bus::test_with_state();
+        let none = |_: &str, _: &Value| Err(std::io::ErrorKind::NotFound.into());
+        bus.bound.sessions.play(Arc::new(none));
+        (bus, state)
+    }
+
     #[test]
     fn follow_check_examples_require_a_complete_pair_and_proof() -> Result<()> {
         let bus = Bus::test_bus();
@@ -1203,7 +1211,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn an_unknown_attempt_stays_visible_until_the_pr_closes() -> Result<()> {
-        let (bus, state) = Bus::test_with_state();
+        let (bus, state) = without_roles();
         let input = offers(&bus, &offer(&bus)).pop().unwrap();
         let flight = "doc.bridge.following.demo.40";
         let activity = ActivityDocs::default();
@@ -1282,7 +1290,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn first_pair_can_check_the_second_after_a_real_head_change() -> Result<()> {
-        let (bus, state) = Bus::test_with_state();
+        let (bus, state) = without_roles();
         let mut first = offers(&bus, &offer(&bus)).pop().unwrap();
         let mut second = first.clone();
         second.main = "f".repeat(40);
