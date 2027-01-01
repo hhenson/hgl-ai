@@ -749,7 +749,7 @@ async fn the_page_is_told_up_to_which_commit_main_is_tested() {
     let head = &build["head"];
     let tested = |later: u64| {
         json!([{ "repo": "demo", "tested": [{
-            "head": head, "later": later, "more": false,
+            "head": head, "later": later, "more": false, "unordered": false,
             "ran": [{ "unit": "cli", "platform": "linux-x86_64" }],
         }] }])
     };

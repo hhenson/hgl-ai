@@ -386,8 +386,14 @@ test("main is tested up to a commit, so many landings ago", () => {
   assert.equal(says(3).commit, "0123456789ab");
   assert.deepEqual(says(3).ran, ["cli on linux-x86_64, macos-arm64", "kit, rules on linux-x86_64"]);
   assert.deepEqual([0, 1, 3].map((n) => says(n).later), ["no landing since", "1 landing ago", "3 landings ago"]);
+  assert.equal(says(2, true).later, "at least 2 landings ago");
   // None known to be later is no proof that none was.
-  assert.equal(says(0, true).later, "at least 0 landings ago");
+  assert.equal(says(0, true).later, "landings since not known");
+  // The first screen names a few units and counts more.
+  assert.equal(says(1).brief, "cli on linux-x86_64, macos-arm64 and kit, rules on linux-x86_64");
+  const many = ["a", "b", "c", "d"].map((unit) => ({ unit, platform: "linux-x86_64" }));
+  const [both] = model.mainTests([{ repo: "demo", tested: [{ head, later: 1, ran: many, unordered: true }, { head, later: 2, ran }] }]);
+  assert.deepEqual(both.tested.map((t) => [t.brief.split(" on ")[0], t.unordered]), [["4 units", true], ["cli", false]]);
   assert.equal(says(null).later, "landings since not known");
 
   const newest = (state, at = head) => model.mainTests([{ repo: "demo", tested: [], newest: { head: at, state, of: ran.slice(0, 1) } }])[0].newest;

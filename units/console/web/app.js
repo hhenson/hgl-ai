@@ -855,11 +855,14 @@ const runItem = (r) => {
       r.usual ? h("small", null, ms > r.usualMs ? `▲ longer than its usual ${r.usual}` : `usually ${r.usual}`) : null));
 };
 
-/** On the first screen: up to where each main is tested, in a line. */
-const mainsNote = () => model.mainTests(state.mains).map(({ repo, tested: [last], newest }) =>
+/** On the first screen: up to where each main is tested, and which units that holds for. */
+const mainsNote = () => model.mainTests(state.mains).map(({ repo, tested, newest }) =>
   h("p", { class: "quiet", "data-row": `main ${repo}` }, `Main of ${repo}: `,
-    last ? [h("span", { title: last.head }, `tested up to ${last.commit}, ${last.later}`)] : "no commit is tested in full",
+    tested.length ? tested.map((t, i) => [i ? "; " : "tested up to ", h("span", { title: `${t.head}: ${t.ran.join("; ")}` }, `${t.commit} (${t.brief}), ${t.later}`)]) : "no commit is tested in full",
+    tested.some((t) => t.unordered) ? `. ${UNORDERED}` : null,
     newest ? h("span", { title: newest.head }, `. ${newest.says}`) : null, ". ", h("a", { href: "#health" }, "More")));
+
+const UNORDERED = "Not all of these commits are known to be newer or older than the others";
 
 function runsView() {
   const runs = model.runs(state.docs, state.status);
@@ -1128,7 +1131,7 @@ function mainTestsView() {
     h("h3", null, "Main tested in full"),
     rows.length ? table(["Repository", "Tested up to", "Newest run"], rows.map((r) =>
       h("tr", { "data-row": `main ${r.repo}` }, cell("", null, r.repo),
-        cell("tested up to", null, r.tested.length ? r.tested.map((t) => h("div", { title: t.head }, h("code", null, t.commit), `, ${t.later}`, each(t.ran))) : "No commit yet"),
+        cell("tested up to", null, r.tested.length ? r.tested.map((t) => h("div", { title: t.head }, h("code", null, t.commit), `, ${t.later}`, each(t.ran), t.unordered ? h("small", null, "not known whether it is the newest here") : null)) : "No commit yet"),
         cell("newest run", { title: r.newest?.head }, r.newest ? [badge(r.newest.mark, r.newest.says), each(r.newest.of)] : r.tested.length ? "Passed" : ""))), "mains")
       : h("p", { class: "empty card" }, state.mains ? "No full run of a main is recorded." : "Not read yet."),
     h("p", { class: "quiet" }, "A commit counts once every build of its run has passed, and the tests of each. Below it stands what that run held: a platform that nobody asked for is in no record, so it is not missed here."),

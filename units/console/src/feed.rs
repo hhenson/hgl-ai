@@ -23,7 +23,8 @@ use tokio::sync::watch;
 
 use crate::{
     first::{self, First, Tests},
-    mains::{self, LANDED, Landings, Mains},
+    landings::{LANDED, Landings},
+    mains::{self, Mains},
     schema,
     settings::{Limits, Live, RULES, Settings},
 };

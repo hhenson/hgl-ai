@@ -1262,12 +1262,12 @@ export function firstTests(rows, now, days = FIRST_TEST_DAYS) {
 
 const MAINS = { failed: "failed", "not-run": "gave no whole result", running: "is being tested", "no-tests": "had no test to run" };
 
-/** Each unit that ran, with its platforms: "cli on linux-x86_64". */
-const ranOn = (ran) => {
+/** Each unit that ran, with its platforms: "cli on linux-x86_64". Of more than `most` units how many. */
+const ranOn = (ran, most = Infinity) => {
   const group = (rows) => rows.reduce((all, [key, value]) => all.set(key, [...(all.get(key) ?? []), value]), new Map());
   const units = group(ran.map((r) => [r.unit, r.platform]));
   const on = group([...units].map(([unit, platforms]) => [platforms.sort(text).join(", "), unit]));
-  return [...on].map(([platforms, of]) => `${of.join(", ")} on ${platforms}`);
+  return [...on].map(([platforms, of]) => `${of.length > most ? some(of.length, "unit") : of.join(", ")} on ${platforms}`);
 };
 
 /**
@@ -1277,13 +1277,15 @@ const ranOn = (ran) => {
 export function mainTests(rows) {
   return (rows ?? []).map(({ repo, tested, newest }) => ({
     repo,
-    tested: tested.map(({ head, later, more, ran }) => ({
+    tested: tested.map(({ head, later, more, unordered, ran }) => ({
       head,
       commit: head.slice(0, 12),
-      later: later === null ? "landings since not known"
+      later: later === null || (more && !later) ? "landings since not known"
         : more ? `at least ${some(later, "landing")} ago`
           : later ? `${some(later, "landing")} ago` : "no landing since",
       ran: ranOn(ran),
+      brief: list(ranOn(ran, 3)),
+      unordered: Boolean(unordered),
     })),
     newest: newest ? {
       mark: newest.state === "failed" ? "bad" : newest.state === "running" ? "work" : "warn",

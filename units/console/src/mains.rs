@@ -6,24 +6,21 @@
 //! A batch counts only as a whole: each of its builds passed and so did the test run of each.
 //! No record lists what a batch should hold, so what it did hold is told with the result.
 
-use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+use std::collections::{BTreeMap, BTreeSet};
 
-use hgl_ai_kit::{EventStep, Hub, HubError, Place, Time, hub::EVENTS};
 use serde_json::{Value, json};
 
 use crate::{
-    first::{BUILD, RUN},
-    schema,
+    first::{BUILD, RUN, set},
+    landings::{Landings, Order, Seen},
 };
-
-pub const LANDED: &str = "evt.lander.landed";
-
-/// Places of the events that one read covers.
-const STEPS: std::num::NonZeroUsize = std::num::NonZeroUsize::new(10_000).unwrap();
 
 /// The contract that a build or a run of a fixed main has in place of its source's.
 pub fn contract(name: &str, value: &Value) -> Option<&'static str> {
-    if value["purpose"] != "main" {
+    // One that lost its own purpose can still have the one that it was asked for.
+    let asked = ["request", "event"].map(|from| &value["asked"][from]["body"]);
+    let main = |of: &Value| of["purpose"] == "main";
+    if !main(value) && !asked.into_iter().any(main) {
         None
     } else if name.starts_with(BUILD) {
         Some("doc.builder.build.v5")
@@ -35,7 +32,7 @@ pub fn contract(name: &str, value: &Value) -> Option<&'static str> {
 }
 
 /// What a build and its test run must agree on.
-const HANDED: [&str; 12] = [
+const HANDED: [&str; 13] = [
     "id",
     "batch",
     "repo",
@@ -47,6 +44,7 @@ const HANDED: [&str; 12] = [
     "host",
     "tree",
     "recipe_rev",
+    "checkout_sha",
     "handoff",
 ];
 const SCOPE: [&str; 7] = [
@@ -73,6 +71,8 @@ struct Job {
     unit: String,
     platform: String,
     came: Came,
+    /// Of a build that can be relied on: the tip of main that its builder saw.
+    seen: Option<Seen>,
     /// Of a build what it hands over, of a run what it took.
     handed: Value,
 }
@@ -82,26 +82,33 @@ fn same(a: &Value, b: &Value, fields: &[&str]) -> bool {
 }
 
 fn job(name: &str, value: &Value, accepted: bool) -> Option<Job> {
-    let text = |field: &str| value[field].as_str().unwrap_or_default().to_owned();
-    // Without these it can be put nowhere.
-    let (repo, batch) = (value["repo"].as_str()?, value["batch"].as_str()?);
     let build = name.starts_with(BUILD);
-    let (asked, handed) = if build {
-        let asked = &value["asked"]["request"]["body"];
-        (asked["id"] == value["id"], value)
+    let request = &value["asked"]["request"];
+    let (fits, scope, handed) = if build {
+        let asked = &request["body"];
+        (asked["id"] == value["id"], asked, value)
     } else {
         let event = &value["asked"]["event"]["body"];
-        let of = event["id"] == value["build"]
+        let fits = event["id"] == value["build"]
             && event["host"] == value["builder"]
             && event["handoff"]["run"] == value["id"]
             && same(event, value, &["ask", "tree"]);
-        (of, event)
+        (fits, event, event)
     };
-    let scope = match build {
-        true => &value["asked"]["request"]["body"],
-        false => handed,
+    // A record that lost a part of its scope still belongs to the batch that it was asked for.
+    let text = |field: &str| {
+        let said = scope[field].as_str().or_else(|| value[field].as_str());
+        said.unwrap_or_default().to_owned()
     };
-    let good = accepted && asked && same(value, scope, &SCOPE);
+    let (repo, batch) = (text("repo"), text("batch"));
+    // Without these a build can be put nowhere. A run is found by its build.
+    if build && (repo.is_empty() || batch.is_empty()) {
+        return None;
+    }
+    // What was built is the commit that was asked for.
+    let checkout = &handed["checkout_sha"];
+    let right = checkout.is_null() || *checkout == handed["head"];
+    let good = accepted && fits && right && same(value, scope, &SCOPE);
     let came = match value["status"].as_str() {
         _ if !good => Came::NotRun,
         Some("queued" | "paused" | "running") => Came::Open,
@@ -112,126 +119,24 @@ fn job(name: &str, value: &Value, accepted: bool) -> Option<Job> {
     };
     // The records have the wire's name of the processor, the units' platforms the other.
     let arch = text("arch").replace("aarch64", "arm64");
+    let sent = |field: &str| request["env"][field].as_str().map(str::to_owned);
+    let seen = || {
+        Some(Seen {
+            main: value["main_head"].as_str()?.to_owned(),
+            from: sent("time")?,
+            until: sent("until")?,
+        })
+    };
     Some(Job {
-        repo: repo.to_owned(),
-        batch: batch.to_owned(),
+        repo,
+        batch,
+        seen: (build && good).then(seen).flatten(),
         head: text("head"),
         unit: text("unit"),
         platform: format!("{}-{arch}", text("platform")),
         came,
         handed: HANDED.iter().map(|field| handed[*field].clone()).collect(),
     })
-}
-
-/// A landing that the lander told of.
-#[derive(Clone, Debug, PartialEq)]
-struct Landing {
-    place: u64,
-    repo: String,
-    merge: String,
-    main: String,
-    previous: Option<String>,
-}
-
-/// Every landing that the hub still has, in its order.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Landings {
-    created: Option<Time>,
-    /// The last place read.
-    at: u64,
-    /// The last place at which a landing can be missing.
-    unsure: u64,
-    all: Vec<Landing>,
-    /// The repository and the merge of each: an event can come twice.
-    told: BTreeSet<(String, String)>,
-}
-
-/// Where a commit stands among the landings of its repository.
-#[derive(Clone, Copy)]
-struct Stand {
-    /// The landings up to it, and those after it.
-    before: usize,
-    after: usize,
-    /// One after it can be missing.
-    unsure: bool,
-}
-
-impl Landings {
-    /// Read on to the last event. It goes on from where a read that failed has stopped.
-    pub async fn read(&mut self, hub: &dyn Hub) -> Result<(), HubError> {
-        let state = hub.stream_state(LANDED).await?;
-        // The stream was made again.
-        if self.created != Some(state.created) || self.at > state.last {
-            *self = Self {
-                created: Some(state.created),
-                ..Self::default()
-            };
-        }
-        let filters = [LANDED.to_owned()];
-        let through = Place::new(EVENTS, state.last);
-        while self.at < state.last {
-            let after = Place::new(EVENTS, self.at);
-            let steps = hub.event_batch(&filters, &after, &through, STEPS).await?;
-            let Some(last) = steps.last().and_then(EventStep::place).map(|p| p.seq) else {
-                return Err(HubError::Invalid(format!("no event after {after}")));
-            };
-            for step in steps {
-                self.take(step);
-            }
-            self.at = last;
-        }
-        Ok(())
-    }
-
-    fn take(&mut self, step: EventStep) {
-        let Some(place) = step.place().map(|p| p.seq) else {
-            return;
-        };
-        let landing = match step {
-            EventStep::Passed(_) | EventStep::End => return,
-            EventStep::Gap { .. } | EventStep::Unread(_) => None,
-            EventStep::Event(m) => {
-                let merge = &m.body["merge"];
-                let sha = |field: &str| merge[field].as_str().map(str::to_owned);
-                let repo = m.env.about.as_ref().and_then(|about| about.repo.clone());
-                schema::accepts(&format!("{LANDED}.v{}", m.env.v), &m.body)
-                    .then(|| {
-                        Some(Landing {
-                            place,
-                            repo: repo?,
-                            merge: sha("merge_commit")?,
-                            main: sha("resulting_main")?,
-                            previous: sha("previous_main"),
-                        })
-                    })
-                    .flatten()
-            }
-        };
-        let Some(new) = landing else {
-            self.unsure = place;
-            return;
-        };
-        if self.told.insert((new.repo.clone(), new.merge.clone())) {
-            self.all.push(new);
-        }
-    }
-
-    fn stand(&self, repo: &str, head: &str) -> Option<Stand> {
-        let of: Vec<_> = self.all.iter().filter(|l| l.repo == repo).collect();
-        // Each member of a train names the main after the last one, so the last one counts.
-        let landed = of.iter().rposition(|l| l.merge == head || l.main == head);
-        // A commit that no landing made has its place before the landing onto it.
-        let onto = || of.iter().position(|l| l.previous.as_deref() == Some(head));
-        let (before, place) = match landed {
-            Some(n) => (n + 1, of[n].place),
-            None => onto().map(|n| (n, of[n].place))?,
-        };
-        Some(Stand {
-            before,
-            after: of.len() - before,
-            unsure: self.unsure > place,
-        })
-    }
 }
 
 /// Every build and run of a fixed main that the hub has, by its document's name.
@@ -263,6 +168,16 @@ impl Batch<'_> {
         }
     }
 
+    fn head(&self) -> &str {
+        self.heads.first().copied().unwrap_or_default()
+    }
+
+    /// Whether a test of the unit passed. One of another unit says nothing about it.
+    fn proves(&self, unit: &str) -> bool {
+        let passed = |(of, _, came): &(&str, &str, Came)| *of == unit && *came == Came::Pass;
+        self.jobs.iter().any(passed)
+    }
+
     fn rows<'b>(&'b self, keep: impl Fn(&str, Came) -> bool + 'b) -> Value {
         let rows: BTreeSet<_> = (self.jobs.iter())
             .filter(|(unit, _, came)| keep(unit, *came))
@@ -280,14 +195,7 @@ impl Mains {
         let new = contract(name, value)
             .filter(|_| value["withdrawn"] != true)
             .and_then(|contract| job(name, value, accepts(contract)));
-        match new {
-            None => self.0.remove(name).is_some(),
-            Some(new) if self.0.get(name) == Some(&new) => false,
-            Some(new) => {
-                self.0.insert(name.to_owned(), new);
-                true
-            }
-        }
+        set(&mut self.0, name, new)
     }
 
     /// Keep of the documents under `of` those with one of these names.
@@ -309,7 +217,9 @@ impl Mains {
             let batch = repos.entry(&build.repo).or_default();
             let batch = batch.entry(&build.batch).or_default();
             batch.made = batch.made.max(id);
-            batch.heads.insert(&build.head);
+            if !build.head.is_empty() {
+                batch.heads.insert(&build.head);
+            }
             batch.jobs.push((&build.unit, &build.platform, came));
         }
         repos
@@ -328,43 +238,16 @@ impl Mains {
     }
 
     /// A row for each repository. `tested` has the newest main on which each unit passed, the
-    /// newest main first. `newest` is the last batch, where that is not one that passed.
+    /// newest main first. Where the records do not say which of two is newer both are there,
+    /// each with `unordered`. `newest` is the last batch, where that is not one that passed.
     /// `landings`: `None` while they are not read, and then no row has a count.
     pub fn rows(&self, landings: Option<&Landings>) -> Vec<Value> {
         (self.batches().into_iter())
             .map(|(repo, batches)| {
-                let mut best: BTreeMap<&str, (usize, &str, &str)> = BTreeMap::new();
-                let passed = batches.iter().filter(|(_, b)| b.state() == "passed");
-                for (&id, batch) in passed {
-                    let head = batch.heads.first().copied().unwrap_or_default();
-                    // By its place on main: an older commit can be tested later.
-                    let stand = landings.and_then(|l| l.stand(repo, head));
-                    let rank = (stand.map_or(0, |s| s.before), batch.made, id);
-                    for (unit, ..) in &batch.jobs {
-                        match best.entry(unit) {
-                            Entry::Vacant(place) => {
-                                place.insert(rank);
-                            }
-                            Entry::Occupied(mut place) if *place.get() < rank => {
-                                place.insert(rank);
-                            }
-                            Entry::Occupied(_) => {}
-                        }
-                    }
-                }
-                let ranks: BTreeSet<_> = best.values().copied().collect();
-                let tested = ranks.iter().rev().map(|rank| {
-                    let batch = &batches[rank.2];
-                    let head = batch.heads.first().copied().unwrap_or_default();
-                    let stand = landings.and_then(|l| l.stand(repo, head));
-                    json!({
-                        "head": head,
-                        "ran": batch.rows(|unit, _| best.get(unit) == Some(rank)),
-                        "later": stand.map(|s| s.after),
-                        "more": stand.is_some_and(|s| s.unsure),
-                    })
-                });
-                let mut row = json!({ "repo": repo, "tested": tested.collect::<Value>() });
+                let builds = self.0.values().filter(|job| job.repo == repo);
+                let seen = builds.filter_map(|job| Some((job.head.as_str(), job.seen.as_ref()?)));
+                let order = Order::new(repo, landings, seen);
+                let mut row = json!({ "repo": repo, "tested": tested(&batches, &order) });
                 let newest = batches.values().max_by_key(|b| b.made);
                 if let Some(batch) = newest.filter(|b| b.state() != "passed") {
                     let state = batch.state();
@@ -383,43 +266,86 @@ impl Mains {
     }
 }
 
+fn tested(batches: &BTreeMap<&str, Batch<'_>>, order: &Order<'_>) -> Value {
+    // Of each commit and unit the last batch.
+    let mut last: BTreeMap<(&str, &str), &Batch> = BTreeMap::new();
+    for batch in batches.values().filter(|b| b.state() == "passed") {
+        let units: BTreeSet<&str> = batch.jobs.iter().map(|(unit, ..)| *unit).collect();
+        for unit in units.into_iter().filter(|unit| batch.proves(unit)) {
+            let held = last.entry((unit, batch.head())).or_insert(batch);
+            if held.made < batch.made {
+                *held = batch;
+            }
+        }
+    }
+    let heads: BTreeSet<&str> = last.keys().map(|(_, head)| *head).collect();
+    let stands: BTreeMap<_, _> = heads.iter().map(|h| (*h, order.stand(h))).collect();
+    let newer = |a: &str, b: &str| stands[b].is_before(a);
+    // Of each unit every commit that no other one is known to follow.
+    let mut shown: BTreeMap<(&str, &str), BTreeSet<&str>> = BTreeMap::new();
+    for ((unit, head), batch) in &last {
+        let mut others = last.keys().filter(|(of, _)| of == unit);
+        if !others.any(|(_, other)| newer(other, head)) {
+            let units = shown.entry((batch.made, head)).or_default();
+            units.insert(unit);
+        }
+    }
+    // The newest main first, and where that is not known the last one tested.
+    let mut left: Vec<_> = shown.into_iter().collect();
+    let all: Vec<&str> = left.iter().map(|((_, head), _)| *head).collect();
+    let mut rows = Vec::new();
+    while !left.is_empty() {
+        let first = |((_, head), _): &((&str, &str), _)| {
+            !left.iter().any(|((_, other), _)| newer(other, head))
+        };
+        let at = left.iter().rposition(first).unwrap_or(left.len() - 1);
+        let ((_, head), units) = left.remove(at);
+        let ran: BTreeSet<_> = (units.iter())
+            .flat_map(|unit| {
+                let jobs = last[&(*unit, head)].jobs.iter();
+                jobs.filter(move |(of, ..)| of == unit)
+                    .map(|(unit, platform, _)| (*unit, *platform))
+            })
+            .collect();
+        let count = stands[head].count();
+        rows.push(json!({
+            "head": head,
+            "ran": ran.into_iter()
+                .map(|(unit, platform)| json!({ "unit": unit, "platform": platform }))
+                .collect::<Value>(),
+            "later": count.map(|(later, _)| later),
+            "more": count.is_some_and(|(_, more)| more),
+            "unordered": all.iter().any(|o| *o != head && !newer(o, head) && !newer(head, o)),
+        }));
+    }
+    rows.into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::landings::tests::sha;
 
     const LINUX: (&str, &str) = ("linux", "x86_64");
     const MAC: (&str, &str) = ("macos", "aarch64");
 
-    fn sha(c: char) -> String {
-        c.to_string().repeat(40)
-    }
-
     struct Main {
         mains: Mains,
         landings: Landings,
+        /// The main that a builder sees.
+        tip: char,
+        /// Each request holds so long that none is over before the next is sent.
+        overlap: bool,
     }
 
     impl Main {
         /// Landings `a`, `b`, `c` and so on, one onto the other.
         fn landed(commits: &str) -> Self {
-            let mut all = Vec::new();
-            let mut previous = sha('0');
-            for (n, c) in commits.chars().enumerate() {
-                all.push(Landing {
-                    place: 10 * (n as u64 + 1),
-                    repo: "demo".into(),
-                    merge: sha(c),
-                    main: sha(c),
-                    previous: Some(std::mem::replace(&mut previous, sha(c))),
-                });
-            }
-            let landings = Landings {
-                all,
-                ..Landings::default()
-            };
             Self {
                 mains: Mains::default(),
-                landings,
+                landings: Landings::chain(commits),
+                tip: commits.chars().last().unwrap(),
+                overlap: false,
             }
         }
 
@@ -444,11 +370,16 @@ mod tests {
             value["ask"] = json!(format!("ask-{n}"));
             value["host"] = json!("build-a");
             value["status"] = json!(build);
+            value["main_head"] = json!(sha(self.tip));
             if build == "pass" {
+                value["checkout_sha"] = json!(sha(head));
                 value["handoff"] = json!({ "run": test, "test_plan": [] });
             }
             let event = value.clone();
-            value["asked"] = json!({ "request": { "body": scope.clone() } });
+            value["asked"] = json!({ "request": { "body": scope.clone(), "env": {
+                "time": format!("20270101T01{n:02}00Z"),
+                "until": if self.overlap { "20270101T020000Z".into() } else { format!("20270101T01{n:02}30Z") },
+            } } });
             self.mains.put(&format!("{BUILD}{id}"), &value, |_| true);
             if let Some(status) = run {
                 let mut value = scope;
@@ -578,20 +509,83 @@ mod tests {
     }
 
     #[test]
-    fn landings_are_counted_from_any_commit_that_they_name() {
-        let mut landings = Main::landed("abcd").landings;
-        // `b` and `c` landed as one train, which ended at `c`.
-        landings.all[1].main = sha('c');
-        let after = |l: &Landings, head| l.stand("demo", &sha(head)).map(|s| (s.after, s.unsure));
-        for (head, later) in [('a', 3), ('b', 2), ('c', 1), ('d', 0), ('0', 4)] {
-            assert_eq!(after(&landings, head), Some((later, false)), "{head}");
+    fn a_later_test_of_an_older_commit_does_not_win_over_one_told_of_first() {
+        let mut main = Main::landed("b");
+        // The older merge, told of after the newer one.
+        main.landings.land(9, 'a', 'b', None);
+        main.ran(1, ("one", 'b', "cli"), LINUX, "pass", Some("pass"));
+        main.ran(2, ("two", 'a', "cli"), LINUX, "pass", Some("pass"));
+        assert_eq!(main.tested(), [('b', Some(0))]);
+    }
+
+    #[test]
+    fn a_tip_that_no_landing_names_wins_where_it_was_seen_later_and_is_else_told_beside() {
+        for overlap in [false, true] {
+            let mut main = Main::landed("ab");
+            main.overlap = overlap;
+            main.ran(1, ("one", 'b', "cli"), LINUX, "pass", Some("pass"));
+            main.tip = 'e';
+            main.ran(2, ("two", 'e', "cli"), LINUX, "pass", Some("pass"));
+            let rows = main.row()["tested"].clone();
+            let heads: Vec<_> = main.tested().into_iter().map(|(head, _)| head).collect();
+            let both = ['e', 'b'];
+            assert_eq!(heads, both[..if overlap { 2 } else { 1 }]);
+            for row in rows.as_array().unwrap() {
+                assert_eq!(row["unordered"], overlap);
+            }
         }
-        assert_eq!(after(&landings, 'e'), None);
-        assert!(landings.stand("other", &sha('a')).is_none());
-        // A landing that cannot be read can be missing after `b` and not after `c`.
-        landings.unsure = 25;
-        assert_eq!(after(&landings, 'b'), Some((2, true)));
-        assert_eq!(after(&landings, 'c'), Some((1, false)));
+    }
+
+    #[test]
+    fn a_unit_without_an_applicable_test_keeps_its_earlier_commit() {
+        let mut main = Main::landed("ab");
+        main.ran(1, ("one", 'a', "kit"), LINUX, "pass", Some("pass"));
+        main.ran(2, ("two", 'b', "cli"), LINUX, "pass", Some("pass"));
+        main.ran(3, ("two", 'b', "kit"), LINUX, "pass", Some("skipped"));
+        assert_eq!(main.tested(), [('b', Some(0)), ('a', Some(1))]);
+        let unit = |n: usize| main.row()["tested"][n]["ran"][0]["unit"].clone();
+        assert_eq!([unit(0), unit(1)], ["cli", "kit"]);
+    }
+
+    /// The record of build 2 of batch `one`, as `change` leaves it, beside build 1 that passed.
+    fn beside(change: impl Fn(&mut Value)) -> Main {
+        let mut main = Main::landed("ab");
+        main.ran(1, ("one", 'a', "cli"), LINUX, "pass", Some("pass"));
+        let scope = json!({
+            "purpose": "main", "batch": "one", "repo": "demo", "head": sha('a'), "unit": "cli",
+            "platform": "macos", "arch": "aarch64", "id": "20270101-010002-aa0000",
+        });
+        let mut value = scope.clone();
+        value["asked"] = json!({ "request": { "body": scope } });
+        value["status"] = json!("pass");
+        value["checkout_sha"] = json!(sha('a'));
+        value["handoff"] = json!({ "run": "20270101-020002-bb0000" });
+        change(&mut value);
+        let name = format!("{BUILD}20270101-010002-aa0000");
+        let whole = SCOPE.iter().all(|field| value[*field].is_string());
+        main.mains.put(&name, &value, |_| whole);
+        main
+    }
+
+    #[test]
+    fn a_build_of_another_commit_or_without_its_scope_spoils_its_batch() {
+        assert_eq!(beside(|_| ()).row()["newest"]["state"], "running");
+        let other = beside(|v| v["checkout_sha"] = json!(sha('b')));
+        assert_eq!(other.row()["newest"]["state"], "not-run");
+        for field in SCOPE {
+            let lost = beside(|v| {
+                v.as_object_mut().unwrap().remove(field);
+            });
+            assert!(lost.tested().is_empty(), "{field}");
+            let newest = &lost.row()["newest"];
+            assert_eq!(newest["state"], "not-run", "{field}");
+            let of = json!([{ "unit": "cli", "platform": "macos-arm64" }]);
+            assert_eq!(
+                (&newest["of"], &newest["head"]),
+                (&of, &json!(sha('a'))),
+                "{field}"
+            );
+        }
     }
 
     #[test]
