@@ -2730,6 +2730,7 @@ async fn a_crossing_at_a_turn_that_counts_again_is_told_once() {
         let id = event["env"]["id"].as_str().unwrap();
         fleet.inject_stall(event);
         assert_eq!(handled(&mut up, id).await, Handled::Done);
+        assert!(fleet.item(id).await.is_some(), "{id} is not told");
         let sent = fleet.attempts.recv().await.unwrap();
         ids.push(sent.title.rsplit(' ').next().unwrap().to_owned());
 
