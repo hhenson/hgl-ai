@@ -643,8 +643,6 @@ async fn a_result_that_moved_while_a_start_was_held_up_is_not_taken_again() {
         b.give(&b.end);
         acknowledge_all(&b.bus, 2).await;
         b.record("pass").await;
-        let empty = past::mark(Vec::new(), Vec::new()).unwrap();
-        hub.doc_create(past::MARK, empty).await.unwrap();
         let gate = b.bus.gate(&if point.starts_with("get") {
             format!("{point}.{}", b.id)
         } else {
@@ -654,24 +652,7 @@ async fn a_result_that_moved_while_a_start_was_held_up_is_not_taken_again() {
         let (held, ()) = tokio::join!(start("held"), async {
             gate.reached().await;
             start("other").await.unwrap().stop().await.unwrap();
-            let mut docs = Vec::new();
-            for n in [1, 2] {
-                docs.push(hub.doc_get(&index_key(n)).await.unwrap().unwrap());
-            }
-            let moved = docs
-                .iter()
-                .map(|doc| past::Moved::of(doc).unwrap().unwrap());
-            let (doc, row) = past::part("1.1", &moved.collect::<Vec<_>>()).unwrap();
-            hub.doc_create(&row.key(), doc).await.unwrap();
-            let old = hub.doc_get(past::MARK).await.unwrap().unwrap();
-            assert_eq!(old.value["alone"], json!([2]), "{point}");
-            let mark = past::mark(vec![row], Vec::new()).unwrap();
-            hub.doc_update(past::MARK, mark, old.revision)
-                .await
-                .unwrap();
-            for doc in docs {
-                hub.doc_delete(&doc.name, doc.revision).await.unwrap();
-            }
+            crate::past::move_in(hub.as_ref(), &[], std::slice::from_ref(&(1..=2)), &[]).await;
             gate.open();
         });
         if let Ok(service) = held {

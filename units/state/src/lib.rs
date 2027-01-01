@@ -2272,7 +2272,8 @@ impl Projector {
         // One that comes again can have moved to a part, and then has no key to conflict
         // with. What came after this picture is still in the index while this is the writer.
         let archive = past::Archive::new(hub, reading);
-        let mut moved = if slot.as_ref().is_none_or(|p| msg.place.seq <= p.through) {
+        let again = slot.as_ref().is_none_or(|p| msg.place.seq <= p.through);
+        let mut moved = if again {
             archive.known(msg.place.seq).await?
         } else {
             None
@@ -2302,10 +2303,11 @@ impl Projector {
         };
         if !writes {
             *slot = None;
-            // Another writer can have moved it before the key was made.
-            if saved.as_ref().is_some_and(|d| d.value["pending"] == true) {
-                moved = archive.known(msg.place.seq).await?;
-            }
+        }
+        // Another writer can have moved it before the key was made, or the last delete of
+        // one before this writer was still to come.
+        if (again || !writes) && saved.as_ref().is_some_and(|d| d.value["pending"] == true) {
+            moved = archive.known(msg.place.seq).await?;
         }
         let (known, at, pending, revision) = match (moved, saved) {
             (Some(moved), _) => {
@@ -2367,7 +2369,10 @@ impl Projector {
             match revision {
                 Some(revision) => hub.doc_update(&key, entry, revision).await?,
                 // It has moved. From now on the index counts for it again.
-                None => hub.doc_create(&key, entry).await?,
+                None => {
+                    archive.again(msg.place.seq).await?;
+                    hub.doc_create(&key, entry).await?
+                }
             };
         }
         // A successor can have scanned our pending entry while its

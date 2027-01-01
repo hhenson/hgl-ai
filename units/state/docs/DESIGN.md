@@ -98,40 +98,41 @@ part: `name`, `first` and `last` place, number of `entries`, `digest` of the dat
 its `retried_after` (`retried`). With the last, a start whose picture leaves out a skipped event that
 has moved need not open its part. At 1,000 rows they go into a directory,
 `doc.state.past-list.<mark>.<writer>`, and the mark keeps one row for that, with the sums of its rows
-and their number as `parts`. The mark also has `alone`: the places among those of the parts that only the
-index has, such as a pending entry, or an event that came late. It can name others too, which changes
-no count: one after `through`, and one that has no key yet. It is beside the events on purpose: a
-version that does not know the mark fails at its start and folds nothing wrong.
+and their number as `parts`. It is beside the events on purpose: a version that does not know the mark
+fails at its start and folds nothing wrong.
+The mark also tells what the keys are that the index has among the places of the parts: `alone` has
+those that no part has, such as a pending entry, or an event that came late, and `twice` those that a
+part has too. Both can name a place with no key, which changes no count. They save a start the
+opening of parts, and no count rests on them being whole: see below.
 
 **Move,** by the writer, between events, whenever the index has more than 50,000 and one part:
 read the mark, list the index, create the part, read it back, write the mark at the revision that was
-read, then delete each entry at the revision that the part was made from. A delete that is refused leaves the key, and
-the index is right over the part. A break at any step loses nothing: what the mark does not name
-does not count, and what it names is complete. A start goes on with open deletes.
+read, then delete each entry at the revision that the part was made from. A delete that is refused
+leaves the key, and the index is right over the part. A break at any step loses nothing: what the mark
+does not name does not count, and what it names is complete. A start goes on with open deletes.
 Pending entries and the newest 50,000 never move. An event of a moved place that comes again is known.
 A run whose part would be above 500 KB is refused by `past::part` before anything is written. The
 move then takes the first half of it, and so on, and the rest goes into the next part. So the number
 of events in a part is a wish and no promise, and no reader counts on it. A run of one that is
 refused stays in the index, and in `alone`.
-For `alone` the move has three duties:
-- the first mark has no rows, and is there before the first listing. It comes at least a minute
-  before, so that no write is open that began without it;
-- a mark keeps each place of the `alone` that it replaces, but for those that its part has;
-- it adds each listed key among the part's places that does not move.
+In the mark that it writes, the move keeps the `alone` and the `twice` of the one that it replaces, but
+for what its part has of `alone`. To `alone` it adds each listed key among the part's places that does
+not move, and to `twice` one whose delete is refused. A key that is in neither list it looks up, and
+adds it.
 
 **A late event,** or one of which an instance does not know whether it is late: `alone` gets the place
 first, and then the index its key. That changes the mark also where the place is after `through`. So a
 move that has read the mark before cannot write its own and begins again, and one that reads it after
-keeps the place. There is no time at which a picture from before the event fits. With no mark nothing
-is written. So a listed key among a part's places that is not in `alone` is a second copy.
-One case rests on the newest 50,000 that never move: an instance that has lost the writer without
-knowing it writes the key of an event after its picture, and looks at the mark only then.
+keeps the place. With no mark nothing is written. So a write that began before the first mark can leave
+a key that is in neither list, however late it comes. So can an instance that has lost the writer
+without knowing it, and a move that stops between its deletes.
 
 **A delivery again** looks for the event in the parts where it is not after the picture in memory, or
 there is none. Only the writer moves events. So an instance that finds, once it has made a key, that
 it is not the writer looks again, and removes the key if the event has moved. If it is cut short
-there, the key stays pending. A pending entry does not count over a part, as only finished ones
-move, and the next delivery removes it.
+there, the key stays pending. The writer looks again too where the event is not after its picture: the
+delete of an earlier move can come just before the key is made. A pending entry does not count over a
+part, as only finished ones move, and the next delivery removes it.
 
 **Read.** List the index, then read the mark, then take each place from the index or else from its
 part. The mark is read also where the listing does not show it: the first move can come between. A
@@ -142,9 +143,12 @@ another digest fails the read and is named.
 - a part before the picture's end counts by its row. Only the one that the end is in is opened, and
   those after it;
 - an index key outside every part's places counts as one, and so does one in `alone`;
-- any other is a second copy, and counts by its part's row.
+- one in `twice` is a second copy, and counts by its part's row;
+- any other is looked for in its part, which is opened for that. So no picture from before such an
+  event fits, whether or not a move has put the lists right.
 
-**`unskip` of a moved event** writes its entry into the index again, and the index counts from then on.
+**`unskip` of a moved event** adds its place to `twice`, and writes its entry into the index again. The
+index counts from then on.
 
 **First move** only when the running version and the one kept for a way back both read parts: the
 setting `index_move`, off until the operator turns it on once. From then on it runs by itself.
