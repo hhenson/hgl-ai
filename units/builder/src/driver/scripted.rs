@@ -235,12 +235,8 @@ impl Build {
         Self { tmp, recipe, opts }
     }
 
-    fn run<const WIDTH: usize>(
-        &self,
-        exec: &impl Executor,
-        cancel: &Cancel,
-        mut progress: impl FnMut(&Summary),
-    ) -> Driven {
+    /// The place of this build, and what the builder says of it.
+    fn job(&self) -> (Workspace, Meta) {
         let path = self.tmp.path().display().to_string();
         let builder_job = matches!(self.opts.sdk_authority, super::SdkAuthority::Current);
         let ws = Workspace {
@@ -252,19 +248,35 @@ impl Build {
             base_sha: None,
             slot: false,
         };
-        drive_at_width::<WIDTH>(
-            exec,
-            &ws,
-            &self.recipe,
-            &Meta {
-                builder_job,
-                head: self.opts.gate.then(|| "a".repeat(40)),
-                ..Default::default()
-            },
-            &self.opts,
-            cancel,
-            &mut progress,
-        )
+        let meta = Meta {
+            builder_job,
+            head: self.opts.gate.then(|| "a".repeat(40)),
+            ..Default::default()
+        };
+        (ws, meta)
+    }
+
+    fn run<const WIDTH: usize>(
+        &self,
+        exec: &impl Executor,
+        cancel: &Cancel,
+        mut progress: impl FnMut(&Summary),
+    ) -> Driven {
+        let (ws, meta) = self.job();
+        let (recipe, opts) = (&self.recipe, &self.opts);
+        drive_at_width::<WIDTH>(exec, &ws, recipe, &meta, opts, cancel, &mut progress)
+    }
+
+    /// Up to `pack`, with what waits for it.
+    fn run_for_pack(
+        &self,
+        exec: &impl Executor,
+        ws: &Workspace,
+        meta: &Meta,
+    ) -> (Driven, super::Candidates) {
+        let (recipe, opts) = (&self.recipe, &self.opts);
+        let cancel = Cancel::default();
+        super::drive_for_pack(exec, ws, recipe, meta, opts, None, &cancel, &mut |_| {})
     }
 }
 
@@ -825,22 +837,8 @@ async fn gate_cache_candidates_renew_seed_and_log_skip_reasons() {
             url: Some(deferred_lane.path().display().to_string()),
             active: true,
         });
-        let path = b.tmp.path().display().to_string();
         let cache = b.tmp.path().join("ccache");
-        let ws = Workspace {
-            src: path.clone(),
-            build: path.clone(),
-            job: Some(path.clone()),
-            tmp: path,
-            clone: None,
-            base_sha: None,
-            slot: false,
-        };
-        let meta = Meta {
-            builder_job: true,
-            head: Some("a".repeat(40)),
-            ..Default::default()
-        };
+        let (ws, meta) = b.job();
         let stats_body = clean_stats.clone();
         let ex = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
             if step.name != "post-check" {
@@ -852,18 +850,9 @@ async fn gate_cache_candidates_renew_seed_and_log_skip_reasons() {
             pass()
         });
         let cancel = Cancel::default();
-        let (driven, pending) = super::drive_for_pack(
-            &ex,
-            &ws,
-            &b.recipe,
-            &meta,
-            &b.opts,
-            None,
-            &cancel,
-            &mut |_| {},
-        );
+        let (driven, pending) = b.run_for_pack(&ex, &ws, &meta);
         assert_eq!(driven.summary.status, BuildStatus::Pass);
-        let pending = pending.expect("deferred candidate");
+        let pending = pending.cxx.expect("deferred candidate");
         // Not indexed before packing finishes.
         assert!(cache.exists());
         assert!(
@@ -900,6 +889,30 @@ async fn gate_cache_candidates_renew_seed_and_log_skip_reasons() {
     crate::exec::CxxStore::new(lane.path(), "demo", 0)
         .select(&history_after)
         .unwrap();
+}
+
+/// hgl-ai#8279: a Ready whose steps are all left out saved a folder that it had not built.
+#[test]
+fn only_a_build_that_runs_a_step_has_a_rust_candidate() {
+    for runs in [true, false] {
+        let mut b = Build::new(&[("check", &[])]);
+        b.opts.gate = true;
+        b.opts.sdk_authority = super::SdkAuthority::Current;
+        b.opts.cxx_origin = Some(super::CxxOrigin {
+            url: None,
+            active: true,
+        });
+        b.opts.rust_seed = Some(std::sync::Arc::new(crate::exec::RustSeed::idle()));
+        if !runs {
+            b.opts.left_out.insert("check".into());
+        }
+        let (ws, meta) = b.job();
+        let ex = Script(|_: &StepSpec, _: &Path, _: &Cancel| pass());
+        let (driven, pending) = b.run_for_pack(&ex, &ws, &meta);
+        assert_eq!(driven.summary.status, BuildStatus::Pass);
+        assert!(driven.summary.tree.is_some());
+        assert_eq!(pending.rust.is_some(), runs);
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -1548,6 +1561,142 @@ fn an_excused_step_runs_no_command_for_its_alert_alone() {
     assert_eq!(statuses(&driven.summary), [StepStatus::Pass]);
     assert_eq!(*ran.lock().unwrap(), ["checks-units", "checks-units@main"]);
     assert_eq!(main.met.lock().unwrap()[0].findings, [found]);
+}
+
+/// hgl-ai#8424: a step of the recipe that only runs the program of main is compared as a
+/// built-in check is. Where that one met the fault too, it alone tells it.
+#[test]
+fn a_recipe_step_of_the_checks_program_is_compared_with_main() {
+    let found = serde_json::json!({"rule":"r","file":"f","message":"m"});
+    let report = |at: &str| format!("at {at}\n{}\n", serde_json::json!({"findings":[found]}));
+    let literals = "\"$HGL_AI_CHECKS\" literals";
+    let layers = "\"$HGL_AI_CHECKS\" layers --root . AGENTS.md";
+    let both = &[("checks-literals", literals), ("literals", literals)][..];
+    let (pass, fail) = (StepStatus::Pass, StepStatus::Fail);
+    for (steps, without, changed, status, told) in [
+        (
+            &[("layers", layers)][..],
+            None,
+            "other",
+            pass,
+            &["layers"][..],
+        ),
+        (&[("layers", layers)], None, "f", fail, &[]),
+        (both, None, "other", pass, &["checks-literals"]),
+        // The built-in check is left out, and the step of the recipe tells it.
+        (both, Some("checks-literals"), "other", pass, &["literals"]),
+        (&[("literals", "literals")], None, "other", fail, &[]),
+    ] {
+        let mut text = "repo = 'fixture'\n".to_owned();
+        for (name, run) in steps {
+            text.push_str(&format!("[[step]]\nname = '{name}'\nrun = '{run}'\n"));
+        }
+        let mut build = Build::from_recipe(Recipe::parse(&text).unwrap());
+        let main = std::sync::Arc::new(super::known::Main {
+            commit: "older".into(),
+            changed: [changed.to_owned()].into(),
+            ..Default::default()
+        });
+        build.opts.main = Some(main.clone());
+        build.opts.keep_going = true;
+        build.opts.without = without.map(str::to_owned);
+        let exec = Script(|step: &StepSpec, log: &Path, _: &Cancel| {
+            let compared = step.name.strip_suffix("@main");
+            if let Some(of) = compared {
+                let (_, run) = steps.iter().find(|(name, _)| *name == of).unwrap();
+                let of_main = format!("{run} --root \"$main\" --json");
+                assert!(step.script.contains(&of_main), "{}", step.script);
+            }
+            std::fs::write(log, report("tree") + &report("older")).unwrap();
+            StepRun {
+                exit: Some(if compared.is_some() { 0 } else { 3 }),
+                ..Default::default()
+            }
+        });
+        let driven = build.run::<1>(&exec, &Cancel::default(), |_| {});
+        for step in &driven.summary.steps {
+            if Some(step.name.as_str()) != without {
+                assert_eq!(step.status, status, "{}", step.name);
+            }
+        }
+        let met = main.take_met();
+        let met: Vec<_> = met.iter().map(|fault| fault.step.as_str()).collect();
+        assert_eq!(met, told, "{steps:?}");
+    }
+}
+
+#[test]
+fn only_a_plain_check_of_the_whole_repository_is_a_guard() {
+    for (args, cwd, is) in [
+        (" literals", "", true),
+        ("\tliterals", ".", true),
+        (" checks \t units --rule tests --rule script\n", "", true),
+        (" literals", "units/demo", true),
+        (" layers --root . AGENTS.md", "", true),
+        (" layers --root=. AGENTS.md", "", true),
+        (" layers --root . AGENTS.md", "units/demo", false),
+        (" layers --root sub AGENTS.md", "", false),
+        (" layers --root=sub AGENTS.md", "", false),
+        (" layers --root . --root sub AGENTS.md", "", false),
+        (" units --request tree.json", "", false),
+        (" units --request=tree.json", "", false),
+        (" change", "", false),
+        ("\tchecks\tchange", "", false),
+        (" --json change", "", false),
+        (" checks --json change", "", false),
+        (" literals; exit 3", "", false),
+        (" literals\nexit 3", "", false),
+        (" literals > out", "", false),
+        ("literals", "", false),
+        ("", "", false),
+    ] {
+        let script = format!("\"$HGL_AI_CHECKS\"{args}");
+        assert_eq!(
+            super::known::guard(&script, cwd),
+            is,
+            "{script:?} in {cwd:?}"
+        );
+    }
+    assert!(!super::known::guard("literals", ""));
+}
+
+/// A step of the recipe keeps what the built-in checks did not meet, each line of it.
+#[test]
+fn a_finding_is_told_for_one_step_of_a_build() {
+    use super::known::{Fault, Main};
+    let found =
+        |rule: &str, line| serde_json::json!({"rule":rule,"file":"f","line":line,"message":"m"});
+    let fault = |step: &str, findings: &[serde_json::Value]| Fault {
+        step: step.into(),
+        findings: findings.to_vec(),
+    };
+    let main = Main::default();
+    *main.met.lock().unwrap() = vec![
+        fault("plans", &[found("a", 1), found("b", 1), found("b", 2)]),
+        fault("again", &[found("a", 1)]),
+        fault("checks-units", &[found("a", 1)]),
+    ];
+    assert_eq!(
+        main.take_met(),
+        [
+            fault("checks-units", &[found("a", 1)]),
+            fault("plans", &[found("b", 1), found("b", 2)]),
+        ]
+    );
+    assert!(main.met.lock().unwrap().is_empty());
+
+    // Two steps of the recipe, in either order of their ends. Their messages differ only
+    // after the cut of what an event tells.
+    let long = |end: &str| {
+        let message = "m ".repeat(1 << 20) + end;
+        serde_json::json!({"rule":"r","file":"f","message":message})
+    };
+    for steps in [["a", "b"], ["b", "a"]] {
+        *main.met.lock().unwrap() = steps.map(|step| fault(step, &[long(step)])).into();
+        let met = main.take_met();
+        let met: Vec<_> = met.iter().map(|fault| fault.step.as_str()).collect();
+        assert_eq!(met, ["a"], "{steps:?}");
+    }
 }
 
 /// A first run that judged nothing, or whose comparison did not finish, leaves the findings
@@ -2548,6 +2697,27 @@ fn an_sdk_installation_shows_its_wait_until_it_starts_or_ends() {
             StepStatus::Pass
         };
         assert_eq!(statuses(&result.summary), [end]);
+    }
+}
+
+/// hgl-ai#8244: the recipe of a repository can switch it off for all steps.
+#[test]
+fn the_trial_of_incremental_compiling_is_above_the_recipe() {
+    for on in [false, true] {
+        let mut build = Build::new(&[("compile", &[])]);
+        build.opts.incremental = on;
+        let off = ("CARGO_INCREMENTAL".to_owned(), "0".to_owned());
+        build.recipe.env.extend([off]);
+        let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
+            let set: Vec<_> = (step.env.iter())
+                .filter(|(k, _)| k == "CARGO_INCREMENTAL")
+                .map(|(_, v)| v.as_str())
+                .collect();
+            assert_eq!(set, [if on { "1" } else { "0" }]);
+            pass()
+        });
+        let summary = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+        assert_eq!(summary.status, BuildStatus::Pass);
     }
 }
 

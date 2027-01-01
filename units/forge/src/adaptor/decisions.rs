@@ -331,13 +331,20 @@ impl<'a> Words<'a> {
         // One with no answer can still arrive for so long, also after the forge has read
         // its answer to this question. So the time before the question counts.
         let read_at = self.hub.clock().now();
-        match lacking(ingress, self.hub, on, &marker(&begun.event)).await {
+        let marker = marker(&begun.event);
+        match lacking(ingress, self.hub, on, &marker).await {
             Ok(None) => {
                 // The copy can have read the issue before the forge showed the comment.
                 ingress.changed(&on.repo, on.issue);
                 Ok(true)
             }
             Ok(Some(_)) => {
+                // Somebody can have removed its marker since.
+                let (at, accepted) = ((on.repo.as_str(), on.issue), &ingress.comments);
+                let known = comments::Record::known(self.hub, accepted, at, &marker).await;
+                if known.map_err(|_| UNSURE)? {
+                    return Ok(true);
+                }
                 let dispatched_at = self
                     .known
                     .begun
@@ -1267,7 +1274,7 @@ async fn lacking<'a>(
     let told = |row: &Value| row["user"]["id"] == writer && row["body"].as_str().is_some_and(last);
     if rows.iter().any(told) {
         let on = (issue.repo.as_str(), issue.issue);
-        comments::Record::confirm(hub, on, marker).await?;
+        comments::Record::confirm(hub, &ingress.comments, on, marker).await?;
         return Ok(None);
     }
     Ok(Some(Lacks { issue, repo, path }))
@@ -1287,7 +1294,8 @@ async fn sendable<'a>(
     };
     let on = (issue.repo.as_str(), issue.issue);
     let settle_s = ingress.writes.settle_s();
-    let record = comments::Record::missing(hub, on, marker, read_at, settle_s).await?;
+    let accepted = &ingress.comments;
+    let record = comments::Record::missing(hub, accepted, on, marker, read_at, settle_s).await?;
     Ok(record.map(|record| (lacks, record)))
 }
 

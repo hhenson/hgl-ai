@@ -317,8 +317,8 @@ async fn a_lost_review_ack_still_bounds_the_history_its_answer_needs() {
         ..service()
     };
     assert!(matches!(d.handle(&ctx, &m).await, Handled::Stuck(_)));
-    let pool = ctx.hub.doc_get("doc.coordinator.pool").await.unwrap();
-    let order = &pool.unwrap().value["row"]["routing"]["review"];
+    let row = row::saved(&ctx).await;
+    let order = &row["routing"]["review"];
     assert_eq!(order["sent"], false);
     // The cutoff falls between the request and its answer. EVT still holds
     // that window, and has lost everything before the request.

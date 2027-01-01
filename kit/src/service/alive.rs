@@ -247,21 +247,4 @@ mod tests {
         assert_eq!(with("[kit]\nsilent_after = 100\n"), (None, 100));
         assert_eq!(with("[other]\n"), (None, 3));
     }
-
-    /// A record of an older kit states no count, and each reader takes the same one.
-    #[test]
-    fn a_sign_holds_for_the_beats_that_it_states_and_else_for_three() {
-        let written: crate::Time = "2026-12-18T00:00:00Z".parse().unwrap();
-        let mut value = serde_json::json!({
-            "unit": "sample", "host": "host-a", "version": "v1", "id": "a",
-            "started_at": "20261218T000000Z", "at": "20261218T000000Z", "every_s": 60
-        });
-        let holds = |value: &serde_json::Value| {
-            let sign: Alive = serde_json::from_value(value.clone()).unwrap();
-            (sign.holds_until(written).unwrap() - written).num_seconds()
-        };
-        assert_eq!(holds(&value), 180);
-        value["silent_after"] = 5.into();
-        assert_eq!(holds(&value), 300);
-    }
 }

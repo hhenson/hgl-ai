@@ -861,6 +861,51 @@ async fn a_seat_reload_takes_only_local_control_rows_and_the_current_rules_text(
     h.check();
 }
 
+/// What roles gets for the controller's note of a failure of main, as the bridge delivers it
+/// (contracts/README.md, "The controller's note of a failure").
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_failure_of_main_reaches_roles_as_the_controllers_own_turn() {
+    let mut h = H::new(json!([])).await;
+    let mut config = rules(json!([]));
+    config["seat"][0]["role"] = json!("controller");
+    h.change(config).await;
+    let (examples, _) = h.p.contracts.examples("note.main-failure.v1").unwrap();
+    assert!(!examples.is_empty());
+    let running = h.start().await;
+    for (n, example) in examples.into_iter().enumerate() {
+        let note = example.value;
+        let (env, body) = (&note["env"], &note["body"]);
+        let draft = Draft::new("note.main-failure", body.clone())
+            .id(env["id"].as_str().unwrap())
+            .about(serde_json::from_value(env["about"].clone()).unwrap());
+        let hub = h.p.connect("coordinator");
+        let place = hub.send_note("desk", draft).await.unwrap().place;
+        h.ack(&place).await;
+        let runs = h.roles.runs();
+        assert_eq!(runs.len(), n + 1);
+        let request = &runs[n]["request"];
+        assert_eq!(request["seat"], json!({"kind":"control","name":"desk"}));
+        assert_eq!(request["role"], "controller");
+        assert_eq!(request["target"], json!({"kind":"inbox"}));
+        for none in ["topic", "thread", "life"] {
+            assert!(request.get(none).is_none(), "{none}: {request}");
+        }
+        assert!(request["binding"].get("number").is_none());
+        let topics = request.get("topics").and_then(Value::as_array);
+        assert!(topics.is_none_or(Vec::is_empty), "{request}");
+        assert_eq!(request["notes"].as_array().unwrap().len(), 1);
+        let given = &request["notes"][0];
+        assert_eq!(given["seq"], place.seq);
+        for key in ["id", "kind", "v", "sender", "about"] {
+            assert_eq!(given["note"]["env"][key], env[key], "{key}");
+        }
+        assert_eq!(given["note"]["body"], *body);
+    }
+    running.stop().await.unwrap();
+    h.check();
+}
+
 #[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_held_running_turn_finishes_before_the_drain_answer() {

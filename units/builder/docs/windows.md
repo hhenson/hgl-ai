@@ -62,6 +62,10 @@ while that owner finishes. Killing the service stops its unfinished jobs.
 An admitted ID left without a complete final result or a live owner reads
 as `stopped`. Completed steps report `pass` or `fail` and their exit code.
 
+A step that reaches its `time` (default 60m) is ended with all its
+processes and reports `fail` without an exit code. Its checkout is then free.
+This holds for all modes of `builder serve`.
+
 ### Fetch and publish on Windows
 
 `hgl-ai-builder builder serve --fetch ROOT SOURCE` uses the same local
@@ -73,8 +77,10 @@ Send `{"cmd":"run","id":"20261227-110000-123456","head":"<commit>"}`
 with the full lowercase Git commit ID. The owner fetches into a new
 `ROOT/jobs/ID/src`, checks the fetched and detached commit IDs and the
 clean tree, then runs the root `recipe.toml` in order for Windows x64.
-An unavailable revision ends as `not-run` without running a recipe. A
-failing step ends the build with its exit code. Tools must be on PATH.
+An unavailable revision ends as `not-run` without running a recipe, and so
+does a fetch that takes more than 60m. A
+failing step ends the build with its exit code. One that reached its time
+limit says so in its log and as the step's `reason`. Tools must be on PATH.
 SDK, archive and additional Git dependency staging are unavailable here.
 
 Steps receive `HGL_AI_BUILD_ID`, `HGL_AI_SRC` and `HGL_AI_BUILD_DIR`.

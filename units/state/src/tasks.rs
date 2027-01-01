@@ -326,6 +326,9 @@ enum Wait {
         place: u64,
         ask: Option<String>,
         question_trigger: Option<u64>,
+        // It stands for a block that was reported, also once that is escalated
+        // to a control seat. Otherwise it is the coordinator's decision.
+        reported: bool,
     },
     // Only an automatic queue park expires when the issue loses eligibility.
     Admission {
@@ -400,6 +403,10 @@ pub(super) struct Work {
     // Each evt.roles.blocked by its place, save one of a refused commit. A wait
     // or an escalation can be for another than the last.
     reports: BTreeMap<u64, Report>,
+    // The places of the events that reported a block: each of `reports`, and the
+    // end of a blocked turn that had none. An escalation names its place, which
+    // need not be the newest.
+    blocks: BTreeSet<u64>,
     // The places of the events that told of a refused commit.
     refused_commits: BTreeSet<u64>,
     // The ends of turns that a restart cut short before any commit.
@@ -718,6 +725,13 @@ impl Work {
         let mut ask = e.about["ask"].as_str().map(str::to_owned);
         let escalates = e.kind == "evt.coordinator.decision" && e.b["action"] == "escalate";
         let escalated = e.b["trigger"].as_u64().filter(|_| escalates);
+        let reported = if e.kind == "evt.coordinator.decision" {
+            // One that names no seat leaves the next step to the owner.
+            e.b["to"].is_string() && escalated.is_some_and(|at| self.blocks.contains(&at))
+        } else {
+            self.blocks.insert(place);
+            true
+        };
         if ask.is_none() {
             // An escalated block names only its event. It waits on the same
             // question, so what ends that wait ends this one.
@@ -756,11 +770,11 @@ impl Work {
         {
             return;
         }
-        // Nothing will answer a closed question, whichever event came first.
-        // It starts no wait, so it replaces none either, unless the report
-        // names something else that is not over.
-        let closed = |id: &String| fleet.closed_asks.contains(id);
-        if ask.as_ref().is_some_and(closed) {
+        // Nothing more will end a question that is over, whichever event came
+        // first. It starts no wait, so it replaces none either, unless the
+        // report names something else that is not over.
+        let ended = |id: &String| fleet.ended_asks.contains(id);
+        if ask.as_ref().is_some_and(ended) {
             let report = self.reports.get(&place);
             if report.is_none_or(|report| report.awaited.is_none()) {
                 return;
@@ -812,6 +826,7 @@ impl Work {
                 place,
                 ask,
                 question_trigger,
+                reported,
             }
         };
         self.wait(key, on, detail, &e.at);
@@ -883,6 +898,7 @@ impl Work {
                 place,
                 ask: None,
                 question_trigger: None,
+                reported: true,
             };
             let since = if old.on == on { &old.since } else { &e.at };
             self.wait(key, &on, &detail, since);
@@ -1410,9 +1426,8 @@ impl Work {
             "evt.coordinator.decision" => {
                 self.decision(e, current && self.matches_head(t, table, e.head()), fleet)
             }
-            "evt.owner.answer" => self.resolve_ask(text(&b["id"]), e.msg.place.seq, e),
-            "evt.owner.override" => {
-                if let Some(ask) = closed_ask(e) {
+            "evt.owner.answer" | "evt.owner.override" => {
+                if let Some(ask) = ended_ask(e) {
                     self.resolve_ask(ask, e.msg.place.seq, e);
                 }
             }
@@ -1493,10 +1508,10 @@ impl Work {
                 let said: Vec<_> = text(&b["text"]).split_whitespace().collect();
                 let text = single_line(&said.join(" "), 200);
                 let mut awaited = awaited(e);
-                // A question can close before the report that names it comes.
-                let closed = |id: &String| fleet.closed_asks.contains(id);
+                // A question can end before the report that names it comes.
+                let ended = |id: &String| fleet.ended_asks.contains(id);
                 if let Some(awaited) = &mut awaited {
-                    awaited.retain(|entry| !matches!(entry, Awaited::Thread(id) if closed(id)));
+                    awaited.retain(|entry| !matches!(entry, Awaited::Thread(id) if ended(id)));
                 }
                 let ask = e.about["ask"].as_str().map(str::to_owned);
                 let report = Report::new(text, ask, awaited);
@@ -1791,6 +1806,15 @@ impl Work {
     fn stands_for_block(&self, key: &Wait) -> bool {
         let stopped = self.stopped.as_ref();
         matches!(key, Wait::Owner { place, .. } if stopped.is_some_and(|s| s.wait == *place))
+    }
+    /// Where a wait for the owner comes from: a `report` of a block, or a
+    /// `decision` of the coordinator. The detail can read the same for both.
+    fn owner_origin(&self) -> &'static str {
+        match self.primary_wait() {
+            // With no wait the label alone holds the task, for its last report.
+            None | Some((Wait::Owner { reported: true, .. }, _)) => "report",
+            Some(_) => "decision",
+        }
     }
     /// Whether the task waits for a report after the one at `place`.
     fn waits_for_later(&self, place: u64) -> bool {
@@ -2104,8 +2128,9 @@ impl Work {
             );
         } else if running
             || completion
-            // A question outlives the PR that was current when it was asked.
-            || (e.kind == "evt.owner.answer" && e.task().as_ref() == Some(t))
+            // A question outlives the PR that was current when it was asked, and
+            // a task can wait on the question of another.
+            || e.kind == "evt.owner.answer"
             || (fleet.current(e) && (current || assignment || e.kind == "evt.bridge.turn"))
         {
             self.read(t, e, fleet, current, table);
@@ -2179,6 +2204,7 @@ impl Work {
             |k, _| !matches!(k, Wait::Request { key, .. } if fleet.requests.get(key).is_none()),
         );
         let (name, on, detail, paused) = self.state();
+        let origin = (on == "owner").then(|| self.owner_origin());
         let held = matches!(on, "build" | "test" | "turn") && self.holds_assign(t, fleet);
         let prev = &self.row["state"];
         let mut ended = None;
@@ -2193,14 +2219,18 @@ impl Work {
         let from = prev["name"].as_str().unwrap_or("QUEUED");
         let changed =
             name != from || text(&prev["for"]) != on || (prev["paused"] == true) != paused;
-        if changed || prev["name"].is_null() || text(&prev["detail"]) != detail {
+        if changed
+            || prev["name"].is_null()
+            || text(&prev["detail"]) != detail
+            || prev["origin"].as_str() != origin
+        {
             let mut state = json!({"name":name,"since":e.at,"place":e.msg.place.seq});
             if paused {
                 state["paused"] = json!(true);
             }
             if !changed && !prev["name"].is_null() {
-                // Only the detail differs: the same wait goes on, and the
-                // timeline has no change to point at.
+                // Only the detail or the origin differs: the same wait goes on,
+                // and the timeline has no change to point at.
                 extend(&mut state, pick(prev, &["since", "place"]));
             } else if changed {
                 row["change"] = json!({"from":from,"to":name});
@@ -2227,6 +2257,9 @@ impl Work {
             }
             if !detail.is_empty() {
                 state["detail"] = json!(detail);
+            }
+            if let Some(origin) = origin {
+                state["origin"] = json!(origin);
             }
             self.row["state"] = state;
         }
@@ -2298,9 +2331,13 @@ impl Work {
     }
 }
 
-// The question that the operator closed with no answer (hgl-ai#3853).
-pub fn closed_ask<'a>(e: &Event<'a>) -> Option<&'a str> {
+// The question that the event ends: the owner answered it, or the operator closed
+// it with no answer (hgl-ai#3853).
+pub fn ended_ask<'a>(e: &Event<'a>) -> Option<&'a str> {
     let b = e.b;
+    if e.kind == "evt.owner.answer" {
+        return b["id"].as_str();
+    }
     if e.kind != "evt.owner.override" || b["way"] != "close" || b["outcome"] != "done" {
         return None;
     }
