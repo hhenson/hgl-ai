@@ -824,14 +824,18 @@ async fn landing_promotes_only_the_predicted_base_and_takeover_recovers_the_gate
     Ok(())
 }
 
-/// One member on two platforms. Its gate has failed on one, and the figure is spent: nobody goes
-/// back, that is said with the command, and the other run is stopped all the same.
+/// One member on two platforms. Its gate has failed on one. Where the figure is spent nobody goes
+/// back, that is said with the command, and the other run is stopped all the same. Else the search
+/// begins at once, while that run still goes on (hgl-ai#8493).
 #[tokio::test(start_paused = true)]
-async fn a_failed_kept_gate_at_the_figure_is_held_and_its_other_run_is_stopped() -> Result<()> {
-    for most in [0, 3] {
+async fn a_failed_kept_gate_is_held_at_the_figure_or_searched_and_its_other_run_is_stopped()
+-> Result<()> {
+    for (most, stops) in [(0, true), (3, true), (24, true), (24, false)] {
+        let spent = most.min(3);
         let peer = Peer::open().await?;
         let mut settings = peer.settings.clone();
         settings.figures.red_builds = most;
+        settings.gate.stop_on_failure = stops;
         let mut j = peer.take("one").await?;
         let (_, _, gate) = formation::tests::gated(&["alpha"])?;
         enqueue(&mut j, &gate.members[0], 1, &peer.clock).await?;
@@ -851,7 +855,7 @@ async fn a_failed_kept_gate_at_the_figure_is_held_and_its_other_run_is_stopped()
         let verdict = end_run(&peer, &jobs[0], "20261218-164510-a70108", "fail").await?;
         end_run(&peer, &jobs[1], "20261218-164510-a70109", "running").await?;
         let book = j.ahead().clone();
-        j.pin_ahead(&book, &gate, most as usize).await?;
+        j.pin_ahead(&book, &gate, spent as usize).await?;
 
         let events = [&proofs[jobs[0].build()], &verdict];
         let mut look = peer.look(&gate, &proofs, &events);
@@ -859,11 +863,18 @@ async fn a_failed_kept_gate_at_the_figure_is_held_and_its_other_run_is_stopped()
         let mut train = Train::default();
         let check = &mut review::Check::default();
         let progress = Box::pin(peer.lander.ahead(&mut j, look, &mut train, check)).await?;
-        assert!(matches!(progress, Progress::Waiting));
-        assert_eq!(train.held, Some(Held::new(most as usize, 1, most)));
-        assert!(train.alarm.unwrap().contains("red_builds"));
         let h = peer.lander.hub.as_ref();
-        assert!(cancel::is_stopped(h, jobs[1].build()).await?);
+        assert_eq!(cancel::is_stopped(h, jobs[1].build()).await?, stops);
+        if most == spent {
+            assert!(matches!(progress, Progress::Waiting));
+            assert_eq!(train.held, Some(Held::new(most as usize, 1, most)));
+            assert!(train.alarm.unwrap().contains("red_builds"));
+        } else if stops {
+            assert!(matches!(progress, Progress::Narrow(_)));
+        } else {
+            assert!(matches!(progress, Progress::Waiting));
+            continue;
+        }
         let asked = next_request(&peer.memory.connect("tester.test-a"), "tester").await?;
         assert_eq!(asked.env.kind, "req.tester.cancel");
         assert_eq!(peer.sent("ask.cancel"), 1);
@@ -984,6 +995,45 @@ async fn passed_front_waiting_for_review_restacks_a_moved_successor() -> Result<
     }
     assert_ne!(j.ahead().rows[1].jobs[0].build(), old.build());
     assert_eq!(peer.sent("req.builder.run"), 3);
+    Ok(())
+}
+
+/// hgl-ai#8493: the host of the old compile never answers, and the clock stands still.
+#[tokio::test(start_paused = true)]
+async fn a_moved_head_is_compiled_while_the_old_host_is_silent() -> Result<()> {
+    for (status, handed) in [("running", false), ("pass", false), ("pass", true)] {
+        let peer = Peer::open().await?;
+        let (mut j, all) = staged_pair(&peer).await?;
+        let builder = peer.memory.connect("builder.lab1");
+        record_compile(&builder, &j.ahead().rows[1], false).await?;
+        let mut book = j.ahead().clone();
+        let old = &mut book.rows[1].jobs[0];
+        let key = format!("doc.builder.build.{}", old.build());
+        let mut doc = builder.doc_get(&key).await?.unwrap();
+        doc.value["status"] = json!(status);
+        builder.doc_update(&key, doc.value, doc.revision).await?;
+        old.gate = handed.then(|| Handoff {
+            id: "gate".into(),
+            host: "lab1".into(),
+            body: json!({}),
+        });
+        let old = old.clone();
+        j.save_ahead(&book).await?;
+        move_successor(&peer, &mut j, all).await?;
+        peer.step(&mut j, true, &BTreeMap::new(), &[]).await?;
+        assert_eq!(j.ahead().rows.len(), 1);
+
+        let mut figures = peer.settings.figures.clone();
+        figures.ask_seconds = 30;
+        peer.lander.clean_ahead(&mut j, &figures, false).await?;
+        // Its pack is still to be given back. Nothing of it can begin any more.
+        assert_eq!(j.ahead().retired.as_slice(), std::slice::from_ref(&old));
+        let stopped = cancel::is_stopped(peer.lander.hub.as_ref(), old.build()).await?;
+        assert_eq!(stopped, status == "running" || handed);
+        peer.step(&mut j, true, &BTreeMap::new(), &[]).await?;
+        assert_eq!(peer.sent("req.builder.run"), 3, "{status} {handed}");
+        assert_ne!(j.ahead().rows[1].jobs[0].build(), old.build());
+    }
     Ok(())
 }
 

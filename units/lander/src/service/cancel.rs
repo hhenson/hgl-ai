@@ -251,10 +251,6 @@ impl Work {
             {
                 continue;
             }
-            let needed = pending(b) || (b["status"] == "pass" && b["test"].is_object());
-            if !needed || is_stopped(h, b["id"].as_str().unwrap_or_default()).await? {
-                continue;
-            }
             if pending(b) {
                 running.insert(b["id"].as_str().context("missing gate build id")?);
             }
@@ -266,11 +262,19 @@ impl Work {
         for doc in runs.values() {
             let r = &doc.value;
             if r["repo"] == repo && r["purpose"] == "gate" && plan::automatic_release(r) {
-                if pending(r) && !is_stopped(h, r["build"].as_str().unwrap_or_default()).await? {
+                if pending(r) {
                     running.insert(r["build"].as_str().context("missing test build id")?);
                 }
                 if let Some(id) = r["build"].as_str() {
                     tests.remove(id);
+                }
+            }
+        }
+        // Only for what is left: every earlier gate is among the builds.
+        for ids in [&mut tests, &mut running] {
+            for id in std::mem::take(ids) {
+                if !is_stopped(h, id).await? {
+                    ids.insert(id);
                 }
             }
         }
@@ -421,6 +425,8 @@ impl Work {
         }
         let runs = self.runs(h).await?;
         let mut finished = BTreeSet::new();
+        // A repeat can run after the first run of the same build has ended.
+        let mut testing = BTreeSet::new();
         for (name, doc) in runs.iter() {
             let r = &doc.value;
             let Some(build) = r["build"].as_str().filter(|b| tests.contains(*b)) else {
@@ -448,9 +454,12 @@ impl Work {
                     }
                 }
                 finished.insert(build.to_owned());
+            } else {
+                testing.insert(build.to_owned());
             }
         }
-        for id in tests.difference(&finished) {
+        testing.extend(tests.difference(&finished).cloned());
+        for id in &testing {
             pending |= !is_stopped(h, id).await?;
         }
         Ok((!pending).then_some(failed))

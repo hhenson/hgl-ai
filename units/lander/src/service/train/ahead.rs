@@ -42,29 +42,45 @@ impl Job {
     }
 }
 
+/// What is left of a compile that is not needed any more.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Left {
+    Nothing,
+    /// Its pack alone: it has ended or has its durable stop, and was handed to no tester. So
+    /// nothing has to wait for it (hgl-ai#8493).
+    Pack,
+    /// A tester can still take its gate.
+    Gate,
+}
+
 impl Lander {
-    /// Whether the pack of this compile is given back, by the builder's record. This asks for
-    /// it and waits for no reply: one that comes wakes the repository for another look.
-    async fn release_job(&self, j: &Job, wait: chrono::Duration) -> Result<bool> {
+    /// What is left of this compile, by the builder's record. This asks for its pack and waits
+    /// for no reply: one that comes wakes the repository for another look.
+    async fn release_job(&self, j: &Job, wait: chrono::Duration) -> Result<Left> {
         let h = self.hub.as_ref();
         let key = format!("doc.builder.build.{}", j.build());
         let Some(doc) = h.doc_get(&key).await? else {
             // Fence a delayed compile even if the sender died after the save.
             let base = j.body["base"].as_str().context("missing compile base")?;
             cancel::mark(h, j.build(), &format!("ended: replaced by {base}")).await?;
-            return Ok(h.doc_get(&key).await?.is_none());
+            return Ok(match h.doc_get(&key).await? {
+                None => Left::Nothing,
+                Some(_) => Left::Pack,
+            });
         };
         let b = &doc.value;
         if b["asked"]["request"]["env"]["id"] != j.id || !b["reservation_ended"].is_null() {
-            return Ok(true);
+            return Ok(Left::Nothing);
         }
         let stack = &j.body["compile_only"]["keep"]["stack"];
         ensure!(
             b["id"] == j.build() && b["compile_only"]["keep"]["stack"] == *stack,
             "wrong reservation owner"
         );
-        let Some(host) = b["host"].as_str() else {
-            return Ok(self.now() >= j.until);
+        let left = match j.gate {
+            _ if self.now() >= j.until => Left::Nothing,
+            Some(_) => Left::Gate,
+            None => Left::Pack,
         };
         if matches!(b["status"].as_str(), Some("queued" | "running")) {
             let base = j.body["base"].as_str().context("missing compile base")?;
@@ -72,6 +88,9 @@ impl Lander {
             self.cancellations
                 .ask(&self.hub, "builder", b, &reason, wait)?;
         }
+        let Some(host) = b["host"].as_str() else {
+            return Ok(left);
+        };
         let request = Draft::new(
             "req.builder.release-pack",
             json!({"build":j.build(),"stack":stack}),
@@ -84,17 +103,34 @@ impl Lander {
                     repo.news.send_modify(|n| *n += 1);
                 }
             });
-        Ok(self.now() >= j.until)
+        Ok(left)
+    }
+
+    /// [Self::release_job] of a retired compile. One that `fences` a new stack gets its stop
+    /// also where its gate was handed over, so that the new one need not wait for the host.
+    async fn release_retired(&self, j: &Job, fences: bool, wait: chrono::Duration) -> Result<Left> {
+        let left = self.release_job(j, wait).await?;
+        if left != Left::Gate || !fences {
+            return Ok(left);
+        }
+        let base = j.body["base"].as_str().context("missing compile base")?;
+        let reason = format!("ended: replaced by {base}");
+        cancel::mark(self.hub.as_ref(), j.build(), &reason).await?;
+        Ok(Left::Pack)
     }
 
     async fn release_old(&self, book: &mut Book, fig: &Figures) {
         let wait = seconds(fig.ask_seconds);
-        let results = join_all(book.retired.iter().map(|job| self.release_job(job, wait))).await;
+        let each = book.retired.iter().map(|job| {
+            let fences = book.fences.contains(&job.id);
+            self.release_retired(job, fences, wait)
+        });
+        let results = join_all(each).await;
         let mut done = results.into_iter();
         book.retired.retain(|job| match done.next() {
-            Some(Ok(true)) => {
+            Some(Ok(left @ (Left::Nothing | Left::Pack))) => {
                 book.fences.remove(&job.id);
-                false
+                left == Left::Pack
             }
             Some(Err(e)) => {
                 tracing::warn!(build=%job.build(),reason=%e,"pack release pending");
@@ -112,9 +148,9 @@ impl Lander {
     ) -> Result<()> {
         let mut book = j.ahead().clone();
         if all {
+            // Not what a landing left: its builds are the proof of what landed.
+            book.fences.extend(book.ids());
             book.align(&[], false);
-            book.fences
-                .extend(book.retired.iter().map(|job| job.id.clone()));
         }
         if !book.retired.is_empty() {
             j.save_ahead(&book).await?;
@@ -126,7 +162,8 @@ impl Lander {
     // Release and admission share the builder lock. A deadline alone
     // doesn't settle a handoff whose answer was lost.
     async fn ended_before_retry(&self, job: &Job, fig: &Figures) -> Result<bool> {
-        if !self.release_job(job, seconds(fig.ask_seconds)).await? {
+        let left = self.release_job(job, seconds(fig.ask_seconds)).await?;
+        if left == Left::Gate {
             return Ok(false);
         }
         if job.gate.is_none() {
@@ -886,7 +923,7 @@ impl Lander {
                 // Every admission without a visible run must be fenced
                 // before isolation. A concurrent admission wins the lock.
                 // Work that has its stop is not waited for.
-                let mut settled = runs.is_empty();
+                let mut settled = true;
                 for job in &row.jobs {
                     let key = format!("doc.builder.build.{}", job.build());
                     let d = self.hub.doc_get(&key).await?.context("lost kept gate")?;

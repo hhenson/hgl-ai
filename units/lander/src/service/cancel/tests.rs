@@ -540,6 +540,12 @@ async fn an_unclaimed_gate_survives_restart_until_its_automatic_test_ends() -> R
     );
     run["status"] = json!("pass");
     tester.doc_update(key, run, rev).await?;
-    assert_eq!(work.gate_wait(lander.as_ref(), "demo").await?, None);
+    // It is over, so nothing is read for it alone: there can be many such gates.
+    let read = bus.gate("get:doc.lander.cancel.old");
+    tokio::select! {
+        biased;
+        () = read.reached() => panic!("a read for a gate that is over"),
+        wait = work.gate_wait(lander.as_ref(), "demo") => assert_eq!(wait?, None),
+    }
     Ok(())
 }
