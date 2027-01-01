@@ -1,6 +1,7 @@
 //! The lander saves the reason before interrupting the owner. Read it again
 //! at admission and settlement, including after a restart or a lost reply.
 use super::*;
+use hgl_ai_kit::landing::cancellation;
 
 pub(super) async fn reason(h: &dyn Hub, r: &Value) -> Result<Option<String>> {
     if r["ready_placement"].is_string() || r["placing"].is_object() {
@@ -15,7 +16,7 @@ pub(super) async fn reason(h: &dyn Hub, r: &Value) -> Result<Option<String>> {
         return Ok(None);
     }
     let id = field(r, "id")?;
-    for_id(h, id).await
+    cancellation(h, id).await
 }
 
 /// The stop of a placed Ready, or of a build that it carries on by itself. The lander marks the
@@ -27,7 +28,7 @@ async fn of_chain(h: &dyn Hub, r: &Value) -> Result<Option<String>> {
     let mut r = r.clone();
     loop {
         let id = field(&r, "id")?.to_owned();
-        if let Some(reason) = for_id(h, &id).await? {
+        if let Some(reason) = cancellation(h, &id).await? {
             return Ok(Some(reason));
         }
         if id == original || !seen.insert(id.clone()) {
@@ -49,24 +50,9 @@ async fn of_chain(h: &dyn Hub, r: &Value) -> Result<Option<String>> {
         let before = r["again_of"].as_str().unwrap_or(original).to_owned();
         match h.doc_get(&key(&before)).await? {
             Some(d) => r = d.value,
-            None => return for_id(h, &before).await,
+            None => return cancellation(h, &before).await,
         }
     }
-}
-
-async fn for_id(h: &dyn Hub, id: &str) -> Result<Option<String>> {
-    let Some(d) = h.doc_get(&format!("doc.lander.cancel.{id}")).await? else {
-        return Ok(None);
-    };
-    let mut contracts = Contracts::built().map_err(anyhow::Error::msg)?;
-    ensure!(
-        d.value["id"] == id
-            && contracts
-                .check_value("doc.lander.cancel.v1", &d.value)
-                .is_empty(),
-        "invalid cancellation"
-    );
-    Ok(Some(field(&d.value, "reason")?.to_owned()))
 }
 
 impl Worker {

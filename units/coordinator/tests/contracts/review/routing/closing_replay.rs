@@ -15,7 +15,7 @@ fn second(mut m: Message) -> Message {
 
 /// The delivery that proves PR 41's task saves its owner and not the row.
 async fn staged_only(p: &Player, ctx: &Ctx, seq: u64) {
-    p.hub.cut("doc.coordinator.pool", 0);
+    p.hub.cut(POOL, 0);
     let opened = second(pr(seq, "opened-with-files", NEXT, Some(12)));
     let cut = service().handle(ctx, &opened).await;
     assert!(matches!(cut, Handled::Stuck(_)), "{cut:?}");
@@ -56,7 +56,7 @@ async fn a_landing_that_names_a_pr_alone_waits_for_its_task() {
         assert!(!ended(&ctx).await);
         let bound = second(pr(21, "opened-with-files", NEXT, Some(12)));
         if let Some(after) = cut {
-            p.hub.cut("doc.coordinator.pool", after);
+            p.hub.cut(POOL, after);
             let first = service().handle(&ctx, &bound).await;
             assert!(matches!(first, Handled::Stuck(_)), "{after}: {first:?}");
         }
@@ -204,7 +204,7 @@ async fn a_cut_while_a_lifetime_reads_its_events_again_loses_none() {
             for m in before {
                 play(&ctx, m).await;
             }
-            p.hub.cut("doc.coordinator.pool", after);
+            p.hub.cut(POOL, after);
             let outcome = service().handle(&ctx, last).await;
             if outcome == Handled::Done {
                 break;
@@ -379,7 +379,7 @@ async fn a_cut_offer_to_the_task_that_was_opened_again_records_its_refusal() {
             found.len()
         };
         assert_eq!(all(&p, "req.bridge.bind").len(), 1);
-        p.hub.cut("doc.coordinator.pool", after);
+        p.hub.cut(POOL, after);
         let outcome = service().handle(&ctx, &opened).await;
         if outcome == Handled::Done {
             break;
@@ -635,10 +635,10 @@ async fn a_land_ask_goes_out_again_with_the_life_that_its_step_saved() {
         let clean = receipt(&asks(&p)[0], 200, NEON, "clean");
         unheard(&p, &ctx, &clean).await;
         assert_eq!(landings(&p)[0].body, json!({"life":life}));
-        revise(&p, "coordinator", "doc.coordinator.pool", |d| {
-            d["row"]["closing"]["started"] = json!(life - 1);
+        row::edit(&p, |row| {
+            row["closing"]["started"] = json!(life - 1);
             if !marked {
-                let land = &mut d["row"]["routing"]["land"];
+                let land = &mut row["routing"]["land"];
                 land["request"] = json!("older-ask");
                 land.as_object_mut().unwrap().remove("life");
             }
@@ -683,8 +683,8 @@ async fn a_saved_end_names_its_trigger_even_when_published_in_another_evt() {
         ));
         assert!(ended(&ctx).await);
         if legacy {
-            revise(&p, "coordinator", "doc.coordinator.pool", |d| {
-                d["row"]["closing"]["end"]
+            row::edit(&p, |row| {
+                row["closing"]["end"]
                     .as_object_mut()
                     .unwrap()
                     .remove("trigger_in");
@@ -837,8 +837,8 @@ async fn a_lifetime_reads_a_later_evt_from_its_start() {
         play(&ctx, &pull(20, 40, "pull-request-closed")).await;
         play(&ctx, &issue(21, "issue-closed")).await;
         play(&ctx, &issue(30, "issue-opened")).await;
-        revise(&p, "coordinator", "doc.coordinator.pool", |d| {
-            let closing = &mut d["row"]["closing"];
+        row::edit(&p, |row| {
+            let closing = &mut row["closing"];
             closing["replay"] = json!(60);
             if marked {
                 closing["replay_in"] = closing["started_in"].clone();

@@ -17,7 +17,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
-const HIGH: &str = "risk-high";
+pub(crate) const HIGH: &str = "risk-high";
+pub(crate) const SENSITIVE: &str = "risk:sensitive";
 
 /// Issues by repository, as an event names it, and number.
 pub type Issues = BTreeSet<(String, u64)>;
@@ -514,20 +515,40 @@ pub(crate) fn judge(doc: &Value, t: Target<'_>, full: &str, now: &Read<'_>) -> R
             id.0,
             id.1
         );
-        let high = |r: &Value| {
-            let label = r["label"].as_str().unwrap_or_default();
-            label.eq_ignore_ascii_case(HIGH) && identity(r).is_ok_and(|r| names.contains(&r))
+        let remembered = |name: &str| {
+            all().any(|r| {
+                let label = r["label"].as_str().unwrap_or_default();
+                label.eq_ignore_ascii_case(name) && identity(r).is_ok_and(|r| names.contains(&r))
+            })
         };
-        let remembered = all().any(high);
-        let mut events = names.iter().map(own_events);
-        let seen = events.any(|name| now.seen.high.contains(&name));
+        let shown = |seen: &Issues| {
+            names
+                .iter()
+                .map(own_events)
+                .any(|name| seen.contains(&name))
+        };
         let what = match id {
             id if *id == own => "PR",
             id if *id == task => "task",
             _ => "closing issue",
         };
         let name = format!("{what} {}", closing::name(full, &id.0, id.1));
-        found.insert(id.clone(), subject(s, &name, remembered, seen, left_out)?);
+        let high = shown(&now.seen.high);
+        let mut labels = subject(s, &name, remembered(HIGH), high, left_out)?;
+        let on = has_label(&labels.current, SENSITIVE);
+        let once =
+            row(s, SENSITIVE).is_some() || remembered(SENSITIVE) || shown(&now.seen.sensitive);
+        // A memory that is not whole can have left out any label. An unknown
+        // history can hide one too: `high` always counts that, with what ends it.
+        labels.sensitive = (on || once || left_out.is_some()).then(|| {
+            let when = match (on, once) {
+                (true, _) => "on",
+                (false, true) => "earlier on",
+                (false, false) => "possible earlier on",
+            };
+            format!("{SENSITIVE} {when} {name}, which no removal clears")
+        });
+        found.insert(id.clone(), labels);
     }
     let pr = found[&own].clone();
     let issue = found[&task].clone();
@@ -663,7 +684,11 @@ fn subject(
         }
         format!("{fact}, until {}", ends.join(" and "))
     });
-    Ok(LabelHistory { current, high })
+    Ok(LabelHistory {
+        current,
+        high,
+        ..Default::default()
+    })
 }
 
 #[cfg(test)]

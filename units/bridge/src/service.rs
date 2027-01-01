@@ -1483,7 +1483,7 @@ pub(super) mod tests {
         .await?;
         let task = json!({"repo":"demo","issue":40});
         let tree = seat::task_tree(&task, &successor.opts.host).unwrap();
-        let admission = successor.trees().await.admission(&task, &[]);
+        let admission = successor.trees().await.admission(&seat::author(&task), &[]);
         let reservation = Arc::new(lock::alone(data.path(), &tree)?.unwrap());
         let active = started.documents.sessions.register()?;
         let mut closing = active.clone();

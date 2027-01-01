@@ -67,6 +67,61 @@ fn cancellation_after_gate_permit_waits_for_cap_before_releasing_the_lane() {
     assert!(std::fs::read(probe.log()).unwrap().is_empty());
 }
 
+/// An end of the run is under way when cap lets the command go. The wait for what comes of it
+/// is no part of the step's time: cap ends first, and the next one starts after the wait.
+#[cfg(feature = "integration")]
+#[test]
+fn a_step_that_is_held_back_gives_its_cap_up_and_starts_anew() {
+    use std::sync::Mutex;
+    struct Ends {
+        goes_on: bool,
+        cap: PathBuf,
+        seen: Arc<Mutex<Vec<(&'static str, usize)>>>,
+    }
+    impl Ends {
+        /// The commands that were started by now and have not ended in order.
+        fn see(&self, what: &'static str) -> usize {
+            let mut seen = self.seen.lock().unwrap();
+            let records = Records::new(self.cap.clone()).live().unwrap();
+            seen.push((what, records));
+            seen.iter().filter(|(w, _)| *w == what).count()
+        }
+    }
+    impl crate::exec::Launches for Ends {
+        fn goes_on(&self, _: &Cancel) -> bool {
+            self.see("asks") == 1 || self.goes_on
+        }
+        fn hold(&self) -> io::Result<Option<Box<dyn Send>>> {
+            Ok((self.see("starts") > 1).then(|| Box::new(()) as Box<dyn Send>))
+        }
+    }
+    for goes_on in [true, false] {
+        let probe = Probe::new();
+        let cancel = Cancel::default();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        cancel.set_launches(Ends {
+            goes_on,
+            cap: probe.dir.path().join("records"),
+            seen: seen.clone(),
+        });
+        let mut ran_before = Vec::new();
+        let result = crate::exec::until_let(&cancel, || {
+            ran_before.push(probe.ran());
+            probe.run(probe.launch(), &cancel)
+        });
+        assert_eq!(ran_before, [false, false]);
+        assert_eq!(probe.ran(), goes_on, "{result:?}");
+        assert_eq!(result.exit, goes_on.then_some(0));
+        assert_eq!((result.stopped, result.held_back), (!goes_on, false));
+        // One command each time, so the first had ended before the second asked.
+        let steps = ["asks", "starts", "asks", "starts"].map(|what| (what, 1));
+        let count = if goes_on { 4 } else { 3 };
+        assert_eq!(*seen.lock().unwrap(), steps[..count]);
+        assert!(!probe.launcher.fenced());
+        assert_eq!(probe.launcher.take_over().unwrap(), Survey::default());
+    }
+}
+
 /// The look at what another tester left can fail after this launch was made.
 #[cfg(feature = "integration")]
 #[test]

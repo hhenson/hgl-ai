@@ -14,23 +14,25 @@ That start writes each host again in the version of the setting, also one that s
 - A tree's path stays on its host, in both versions.
 
 The next heartbeat of a host replaces all its trees.
-Both versions also have `tree_inventory`, which is in no contract and which no other unit reads.
+Both versions also have `tree_inventory`: each row of the last heartbeat, without paths.
+It is in no contract. The watcher compares its length with that of `trees` (`lists_every_tree` in its `src/disk.rs`).
+Where they differ, as where v1 leaves out an idle task tree, its check lists no tree sizes of the host.
 
 ## Before the switch to v2
 
 A reader of v1 refuses a v2 document that lists any v3 tree other than an idle main tree.
-So each of these takes both versions first, in a change of its own:
+Each reader in the source now takes both. One that runs from before its change does not:
 
-| Reader | Where it holds v1 | With v2 before its change |
+| Reader | Where it takes both | With v2 before its change |
 | --- | --- | --- |
-| watcher | `src/service/state.rs` (`Cache::refresh`), `src/service.rs` (`read_doc`) | It drops the host, and its disk and idle checks with it |
-| notifier | `src/report.rs` (`parse_paused_host`) | The report counts the host as unreadable |
+| watcher | `src/service.rs` (`HOST_CONTRACTS`) | It drops the host, and its disk and idle checks with it |
+| notifier | `src/report.rs` (`HOST_VERSIONS`) | The report counts the host as unreadable |
 | console | `src/feed.rs` (`SOURCES`) | The page lacks the versions that the host's units state |
-| bridge | `unit.toml` only, no code reads it | Nothing |
+| bridge | Its `unit.toml` names v1 alone, and no code reads it | Nothing |
 
 `hgl-ai status hosts` is State's own reader and takes both.
 The notifier's check of a disk or reboot alarm (`src/stall.rs`) reads fields that are the same in both.
 
-Then set `host_version = 2` and restart State.
+Once the running ones take both, set `host_version = 2` and restart State.
 To go back, set 1 and restart.
 Once no `unit.toml` consumes v1, State drops v1 and the setting.

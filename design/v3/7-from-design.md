@@ -295,7 +295,8 @@ the branch. A test writer is a role beside it, which the owner put as "probably"
 
 **The operator's work (owner channel 11; 12 in part).** `design/`: the operator "lands
 what the rules have cleared through the lander's commands, deploys at the owner's word".
-v3: the coordinator asks the lander and **deploy** rolls, with no person in either. The
+v3: the coordinator asks the lander and **deploy** rolls, with no person in either, but for
+[what a landing cannot roll out](4-workflows.md#what-a-landing-cannot-roll-out). The
 operator reads, relays the owner's words, and asks for a landing at the owner's word,
 through the same gate.
 Why: the owner's priority of 2026-12-18, that the operator only interacts. Owner channel
@@ -358,10 +359,11 @@ for each account. A task is started inside one count of tasks for the fleet, and
 its place there until it lands (hgl-ai#2452), but for the time that it only waits for the
 owner's answer (hgl-ai#4401). One reviewer worker takes every round of a pull request and
 keeps its context, and a final round is a worker of its own.
-The control seats still stand, under their names. A task has one tree on a host, which
-its workers take in turn: the role commits and pushes at the end of every turn (roles 4,
-kept), so a reviewer reads that tree clean at the exact commit and has no worktree of
-its own. A debug and a test that changes code have a tree apart. A task's state is of
+The control seats still stand, under their names. A task has one tree on a host
+for its work, and the role commits and pushes at the end of every turn (roles 4, kept). A
+reviewer reads the exact commit in a tree of its own where the task's tree is a writer's
+or in use (hgl-ai#8146, roles 3). It is kept from round to round and goes with the task's
+place. A debug and a test that changes code have a tree apart. A task's state is of
 two levels, the task's and the model's. When a worker is bound again, the task's moves
 whole, and the session is carried wherever the model stays the same and the runtime can
 carry it. What a seat knows before its task is text in layers: core, project and role.
@@ -384,8 +386,8 @@ runs a model for work still starts only on a note (bridge 2). Two turns start wi
 none: the probe of a handover, which is one short question to a session that was
 carried, and a round end that is owed, which runs no model. A seat can still be moved
 and lose nothing (bridge 4): the handover is how.
-Given up: a seat that is watched under one name from task to task, a fresh reader for
-each round of a review, and a reviewer's own worktree. The first round is fresh, and so
+Given up: a seat that is watched under one name from task to task, and a fresh reader and
+a fresh worktree for each round of a review. The first round is fresh, and so
 is a final round.
 
 **When a rule takes effect (owner channel 6, in part).** `design/`: "Until it is recorded

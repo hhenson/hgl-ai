@@ -24,6 +24,23 @@ pub(super) struct Tip {
     pub(super) untestable: bool,
 }
 
+pub(super) trait Plans {
+    async fn read(&self, files: &[String]) -> Result<Vec<Option<String>>>;
+}
+
+impl Plans for &GitWorkspace {
+    async fn read(&self, files: &[String]) -> Result<Vec<Option<String>>> {
+        self.texts(files).await
+    }
+}
+
+#[cfg(test)]
+impl<F: AsyncFn(&[String]) -> Result<Vec<Option<String>>>> Plans for F {
+    async fn read(&self, files: &[String]) -> Result<Vec<Option<String>>> {
+        self(files).await
+    }
+}
+
 impl Train {
     /// Once the first member of the suffix is admitted, later members
     /// cannot join the active prefix, even if they would fit its plan.
@@ -132,7 +149,7 @@ impl Train {
         judged: &'f Judged,
         ask: &'f LandAsk,
         previous_root: bool,
-    ) -> futures::future::LocalBoxFuture<'f, Result<Tip>> {
+    ) -> futures::future::BoxFuture<'f, Result<Tip>> {
         Box::pin(crate::git::preview(self.plan(
             ws,
             judged,
@@ -155,7 +172,7 @@ impl Train {
         ask: &'f LandAsk,
         candidates: &'f [Candidate<'_>],
         plans: &'f [Tip],
-    ) -> futures::future::LocalBoxFuture<'f, Result<Option<Tip>>> {
+    ) -> futures::future::BoxFuture<'f, Result<Option<Tip>>> {
         let work = self.planned_tip(ws, judged, ask, candidates, plans);
         Box::pin(crate::git::preview(work))
     }
@@ -227,7 +244,7 @@ impl Tip {
     pub(super) async fn unit_plan(
         &self,
         gate: &TrainGate,
-        read: impl AsyncFn(&[String]) -> Result<Vec<Option<String>>>,
+        read: impl Plans,
     ) -> Result<(Vec<GateUnit>, Vec<UnitPair>)> {
         let targets = gate.targets()?;
         let files: Vec<_> = targets
@@ -236,7 +253,7 @@ impl Tip {
             .collect();
         let mut revisions = Vec::new();
         for group in files.chunks(crate::git::SURE_BATCH) {
-            let texts = read(group).await?;
+            let texts = read.read(group).await?;
             ensure!(texts.len() == group.len(), "incomplete train tests");
             for text in texts {
                 revisions.push(text.map(|text| plan::recipe_rev(text.as_bytes())));

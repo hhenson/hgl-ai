@@ -184,7 +184,8 @@ async fn placement_read_failure_leaves_the_decisions_visible() {
         .await
         .unwrap();
     let mut hub = Altered::new(&ctx);
-    hub.fail_document = Some(key.into());
+    let failed = hgl_ai_kit::HubError::Invalid("document read failed".into());
+    hub.fail_document = Some((key.into(), failed));
     let (done, beside) = hgl_ai_coordinator::why::why(&hub, &task, &Default::default())
         .await
         .unwrap();
