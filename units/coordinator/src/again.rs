@@ -178,8 +178,9 @@ impl Asks {
                 let mut asks: Self = serde_json::from_value(d.value)?;
                 if let Some(old) = old
                     && list.rule == RUN.rule
+                    && let Some(until) = serde_json::from_value(old)?
                 {
-                    asks.quiet.insert(ALL.into(), serde_json::from_value(old)?);
+                    asks.quiet.insert(ALL.into(), until);
                 }
                 (asks, Some(d.revision))
             }
@@ -693,8 +694,12 @@ async fn reruns_keep_the_time_that_an_earlier_version_set_for_all() {
     let hub = bus.connect("coordinator");
     let retry = chrono::Duration::seconds(300);
     let at = hub.clock().now() + retry;
+    // It could also say that there is none.
+    let none = serde_json::json!({"quiet_until": null, "asks": []});
+    let first = hub.doc_create(RUN.doc, none).await.unwrap();
+    assert_eq!(quiet(&RUN, &hub, None).await.unwrap(), None);
     let old = serde_json::json!({"quiet_until": at, "asks": []});
-    hub.doc_create(RUN.doc, old).await.unwrap();
+    hub.doc_update(RUN.doc, old, first).await.unwrap();
     assert_eq!(quiet(&RUN, &hub, None).await.unwrap(), Some(at));
     // Another change of the list keeps it as well.
     let task = Task {
