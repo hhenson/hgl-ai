@@ -124,7 +124,7 @@ pub struct Gate<'a> {
     pub hold_labels: &'a (dyn Fn() -> Vec<String> + Sync),
     /// Those that only keep a gate from starting.
     pub wait_labels: &'a [String],
-    /// Whether it is a member of the group whose gate is saved.
+    /// Whether its gate has begun, or that of its group is saved.
     pub started: bool,
     /// The review judge's figures.
     pub limits: Limits,
@@ -657,6 +657,7 @@ impl Gate<'_> {
             None => risk::labels(hub, target, self.full_repo, &read, proof).await,
         };
         let risk = st.take(1, risk);
+        st.unread = risk.is_none();
         st.risk_complete = risk.as_ref().is_some_and(|(at, _)| at.complete());
         st.risk_at = risk.as_ref().map(|(at, _)| at.revision);
         let holds = (self.hold_labels)();
@@ -872,8 +873,9 @@ impl Gate<'_> {
             && let Err(e) = require_no_wait(&labels.pr.current, self.wait_labels)
         {
             let tested = gate.as_ref().is_ok_and(|(_, passes, _)| !passes.is_empty());
-            if tested || self.started {
-                st.waits = st.heeds(7);
+            // One that needs no tests starts no gate. The train sees to a group that does.
+            if tested || self.started || !st.needs(5) {
+                st.waits = st.heeds(7).then(|| e.to_string());
             } else {
                 st.proof::<()>(7, Err(e));
             }

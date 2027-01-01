@@ -1,4 +1,5 @@
 use super::*;
+use crate::standing::fails;
 
 /// The receiver's answer, the history and the judgement of one member.
 type Looked = (Result<Asked, String>, View, Judged);
@@ -233,6 +234,17 @@ impl Lander {
                 lane.train = prefix;
             }
             let (asked, mut view, mut judged) = looked?;
+            // A group that needs a gate goes without one that may start none, also where that
+            // one needs no tests itself. What depends on it stays out by the rule below.
+            let fresh = active.is_none() || pinned.contains(&ask.request);
+            if fresh
+                && !judged.standing.needs(5)
+                && !lane.started.contains(&ask.request)
+                && !judged.omits_gate(&candidates)
+                && let Some(why) = judged.standing.waits.take()
+            {
+                judged.standing.replace(7, fails(7, why));
+            }
             // An earlier descendant can already contain this head. Staging
             // then stopped before the flow was known. Judge on published
             // main for exclusions, never to append that merge to the prefix.
@@ -416,11 +428,21 @@ impl Lander {
                 if let Some(first) = candidates.first() {
                     ensure!(first.rows == judged.rows, "train gate settings changed");
                 }
+                // Such a one lands first, without a gate, and the tests of this one come after.
+                let untested = !judged.omits_gate(&candidates)
+                    && statuses
+                        .iter()
+                        .any(|(of, _, judged): &(&LandAsk, _, Judged)| {
+                            judged.standing.waits.is_some()
+                                && !lane.started.contains(&of.request)
+                                && candidates.iter().any(|c| c.ask.request == of.request)
+                        });
                 let saved = active.as_ref().map(|_| pinned.contains(&ask.request));
                 let limit = ((lane.batch.fits(saved, candidates.len())
                     && (saved.is_some() || cfg.is_none_or(|c| candidates.len() < c.length)))
                     || (saved.is_none() && !units && train.live.is_none()))
-                    && candidates.first().is_none_or(|c| !c.alone);
+                    && candidates.first().is_none_or(|c| !c.alone)
+                    && !untested;
                 if train.include(units, ready.len(), candidates.len(), limit)? {
                     let remote = lane.remotes.as_ref().context("no Git remotes")?;
                     let skip = judged.omits_gate(&candidates);
@@ -480,6 +502,7 @@ impl Lander {
                     if (full_flow || matches!(formation, Formation::Later))
                         && let Some(c) = cfg
                         && !candidates.is_empty()
+                        && judged.standing.waits.is_none()
                         && !judged.targets[0].platforms.is_empty()
                         && ready.len() == candidates.len() + successor.paths.len()
                         && (unchanged || successor.paths.len() < c.length.min(lane.batch.limit()))
@@ -565,6 +588,26 @@ impl Lander {
         let parked =
             solo.and_then(|edit| edit.select(train, &mut ready, &mut plans, &mut candidates));
         let later = matches!(formation, Formation::Later);
+        // Another gate is due where the group, its platforms or its search changed. Look again
+        // without those that may start none, also where this is the look at the later asks.
+        if let Some(old) = active.as_ref().filter(|_| !train.plan_only) {
+            let waits = statuses.iter().any(|(ask, _, judged)| {
+                judged.standing.waits.is_some()
+                    && lane.started.contains(&ask.request)
+                    && candidates.iter().any(|c| c.ask.request == ask.request)
+            });
+            let kept = old.members[..] == ready[..candidates.len()]
+                && plans.last().is_some_and(|p| p.platforms == old.platforms);
+            let current = match &old.search {
+                Some(search) if waits && kept => search.current(self.hub.as_ref()).await?,
+                _ => true,
+            };
+            if waits && !(kept && current) {
+                lane.afresh = true;
+                train.again = true;
+                return Ok(());
+            }
+        }
         // The look can have taken minutes, so a group that is not saved yet is read again.
         let unsaved = !later
             && !train.plan_only
@@ -573,16 +616,7 @@ impl Lander {
                 .as_ref()
                 .is_none_or(|g| g.members[..] != ready[..candidates.len()]);
         if unsaved {
-            // Another group needs another gate. Look again without those that may start none.
-            let waits = statuses.iter().any(|(ask, _, judged)| {
-                judged.standing.waits && candidates.iter().any(|c| c.ask.request == ask.request)
-            });
-            if waits {
-                lane.afresh = true;
-                lane.train.as_mut().expect("preview").again = true;
-                return Ok(());
-            }
-            // Nor does one count as started that is judged again for it.
+            // No member counts as started that is judged again for it.
             lane.started.clear();
             let grouped: Vec<_> = candidates.iter().map(|c| &c.ask.request).collect();
             let group = recheck::Group {
@@ -747,8 +781,32 @@ impl Lander {
                     .train_ended(h, &lane.repo, old, &jobs, &answers, stop);
                 Box::pin(ended).await?.is_none()
             };
-            if drains {
-                train.draining = Some(old.tip().merge.clone());
+            // News of a label comes before the forge has read it. What has passed is not given
+            // up for that, and nothing lands on it: an unread member is out of this look.
+            let tip = &old.tip().merge;
+            let unread = !carried
+                && !stops
+                && !drains
+                && !train.plan_only
+                && statuses.iter().any(|(ask, _, judged)| {
+                    judged.standing.unread
+                        && judged.main.as_ref() == Some(&old.members[0].staged.main)
+                        && pinned.contains(&ask.request)
+                });
+            if !unread {
+                lane.rereads = None;
+            } else if lane.rereads.as_ref().is_none_or(|(of, _)| of != tip) {
+                let until = self.now() + seconds(s.figures.risk_seconds);
+                lane.rereads = Some((tip.clone(), until));
+            }
+            let until = lane.rereads.as_ref().map(|(_, until)| *until);
+            let until = until.filter(|until| self.now() < *until);
+            train.rereads = until.is_some();
+            if until.is_some() {
+                lane.train_recheck_at = until;
+            }
+            if drains || train.rereads {
+                train.draining = Some(tip.clone());
                 plans.clear();
             } else {
                 train.draining = None;
@@ -757,6 +815,9 @@ impl Lander {
                     answers = self.mended(s, r, &lane.repo, old).await?;
                 }
             }
+        }
+        if active.is_none() || gate == active {
+            lane.rereads = None;
         }
         if let Some(gate) = &gate {
             train.active = gate.members.len();

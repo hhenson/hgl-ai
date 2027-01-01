@@ -256,7 +256,10 @@ impl Train {
         };
         let tip = &self.members[end - 1].staged.merge;
         let mut waits = if let Some(old) = &self.draining {
-            Some(format!("waiting for the earlier gate on {old} to finish"))
+            Some(match self.rereads {
+                true => format!("the gate on {old} stays while the forge reads labels again"),
+                false => format!("waiting for the earlier gate on {old} to finish"),
+            })
         } else if let Some(why) = &self.isolating {
             Some(why.clone())
         } else if self.active > 0 && standing.needs(5) {

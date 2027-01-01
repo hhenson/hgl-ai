@@ -214,6 +214,8 @@ struct Lane {
     started: BTreeSet<String>,
     /// The next look forms another group, so such a label counts for each of them.
     afresh: bool,
+    /// The tip of a finished gate that stays while the forge reads labels again, and until when.
+    rereads: Option<(String, Time)>,
     batch: Batch,
     flow_destination: bool,
     merges: BTreeMap<String, train::Merges>,
@@ -268,6 +270,7 @@ impl Lane {
             train: None,
             started: BTreeSet::new(),
             afresh: false,
+            rereads: None,
             batch: Batch::Unavailable,
             flow_destination: false,
             merges: BTreeMap::new(),

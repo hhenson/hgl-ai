@@ -83,12 +83,17 @@ a later look can ask about the open pull request.
   | --- | --- | --- |
   | in `hold_labels`, such as `hold` | the push | the group does not land |
   | of an open question to the owner, or an open thread | the push | the group does not land |
-  | in `wait_labels`, which only delays a start | its group's gate is saved | ignored: the gate goes on, and the group lands once it has passed |
+  | in `wait_labels`, which only delays a start | its gate is saved | ignored: the gate goes on, and the change lands once it has passed |
 
-  A label in both lists is a hold. Where the group changes or `main` moves, a new gate is
-  due, and `wait_labels` count for it again: the member is left out, and line 7 names the
-  label. A change whose individual gate has passed on `main` lands too, whatever
-  `wait_labels` came since.
+  A label in both lists is a hold. `wait_labels` count for a group's gate, for an
+  individual one and for a stack of them alike. They count again where a new gate is due:
+  the group or its platforms changed, its search is stale, or `main` moved. The member is
+  then left out, and line 7 names the label. A change that needs no tests starts no gate, so
+  it lands under such a label, but joins no group that needs a gate.
+- **A label the forge told of but has not read yet** leaves the risk document behind the
+  pull. A finished gate then stays for up to `figures.risk_seconds`, and line 5 says so.
+  Nothing lands meanwhile. Once the labels are read, the table above decides; if they are not
+  read in time, the group is formed without the member.
 - **Before the push** there is no further read: the [landing](../README.md#service) has Forge
   read the labels of each member again, and the receiver compares the heads itself.
 - A compile ahead for the next train reads only the head again before it is sent.

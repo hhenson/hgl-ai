@@ -908,7 +908,10 @@ impl Lander {
             &|| false,
             &|| Box::pin(async { Ok(()) }),
         );
-        judge.started = lane.train.is_some() && lane.started.contains(&ask.request);
+        judge.started = match lane.train {
+            Some(_) => lane.started.contains(&ask.request),
+            None => j.running || !j.work.is_empty() || j.passed_stack.is_some(),
+        };
         j.standing = judge
             .standing(
                 self.hub.as_ref(),
