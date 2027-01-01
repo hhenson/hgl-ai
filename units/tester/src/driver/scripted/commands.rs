@@ -1,6 +1,4 @@
 //! A step whose `run` no host can start fails the run before any step starts (hgl-ai#7140).
-use std::sync::Mutex;
-
 use super::*;
 use crate::recipe::Run;
 
@@ -16,17 +14,6 @@ fn build(steps: &[(&str, &[&str])], bad: &[&str]) -> Build {
     }
     build.opts.keep_going = true;
     build
-}
-
-/// The result, and the steps that were started.
-fn run<const WIDTH: usize>(build: &Build, cancel: &Cancel) -> (Summary, Vec<String>) {
-    let ran = Mutex::new(Vec::new());
-    let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
-        ran.lock().unwrap().push(step.name.clone());
-        pass()
-    });
-    let s = build.run::<WIDTH>(&exec, cancel, |_| {}).summary;
-    (s, ran.into_inner().unwrap())
 }
 
 #[test]

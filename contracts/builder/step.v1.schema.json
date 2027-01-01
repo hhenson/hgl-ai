@@ -54,11 +54,11 @@
     },
     "address_limit": {"type": "boolean"},
     "sockets": {
-      "description": "Added (hgl-ai#3463), for a step of `tests.toml`: true where the step needs named Unix sockets. On Linux it may then make and reach them below its own `TMPDIR` and nowhere else (`cmd.cap.run.v1`, `--sockets`). Without it a step has none. A build step has none either way: only the tester reads this.",
+      "description": "Added (hgl-ai#3463), for a step of `tests.toml`: true where the step needs named Unix sockets. On Linux it may then make and reach them below its own `TMPDIR` and nowhere else (`cmd.cap.run.v2`, `--sockets`). Without it a step has none. A build step has none either way: only the tester reads this.",
       "type": "boolean"
     },
     "terminal": {
-      "description": "Added (hgl-ai#3633), for a step of `tests.toml`: true where the step needs a pseudo-terminal, as a debugger does. On Linux it may then open one, and with it reaches every terminal of the tester's account on that host (`cmd.cap.run.v1`, `--terminal`). Without it a step on Linux has none; on macOS it changes nothing. Unlike `sockets`, a step that sets it may name any platform. Only the tester reads this: on a build step it changes nothing.",
+      "description": "Added (hgl-ai#3633), for a step of `tests.toml`: true where the step needs a pseudo-terminal, as a debugger does. On Linux it may then open one, and with it reaches every terminal of the tester's account on that host (`cmd.cap.run.v2`, `--terminal`). Without it a step on Linux has none; on macOS it changes nothing. Unlike `sockets`, a step that sets it may name any platform. Only the tester reads this: on a build step it changes nothing.",
       "type": "boolean"
     },
     "macos_debug": {"type": "boolean"},

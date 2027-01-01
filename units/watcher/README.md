@@ -7,7 +7,7 @@ no limit in its code.
 - **Provides:** `evt.watcher.stall.v2`, `evt.watcher.stall.v4` and `evt.watcher.stall.v6`.
 - **Consumes:** `evt.bridge.turn.v2` and `.v3`, `evt.scheduler.tick.v1`, `doc.scheduler.heartbeat.v1`, `doc.rules.v2`,
   `doc.state.task.v1`, `doc.state.pr.v1`, `doc.state.seat.v2`, `doc.state.host.v1`,
-  `doc.state.host.v2`, `doc.state.unit.v1`, `doc.deploy.host.v1`.
+  `doc.state.host.v2`, `doc.state.unit.v1`, `doc.deploy.host.v1`, `doc.tester.resources.v1`.
 - **Commands:** `hgl-ai watcher serve`, `hgl-ai watcher check [--json]`,
   `hgl-ai watcher health`, `hgl-ai watcher override <skip|unskip> ...`.
 
@@ -18,7 +18,7 @@ would publish without publishing any event or writing the ledger.
 
 ## Partial state
 
-A live check catches up the held host, seat, task and pull request prefixes before
+A live check catches up the held host, seat, task, pull request and tester prefixes before
 evaluating them. A tick past `not_after` records its slot and skips the check.
 A row outside its schema is skipped. A failed catch-up, including malformed JSON,
 makes that prefix unavailable until a successful read. Independent checks continue.
@@ -108,6 +108,8 @@ from stall v6, stop every running watcher and confirm each has exited before
 starting the other version. A pre-v6 instance can discard turn history, clear
 an active crossing or send an owed v6 report as v2. Before going back, drain the
 outbox as below. Keep the existing durable and ledger on upgrade.
+The same holds between a version with `test_queue_idle` and one without: the older
+one would clear the incident or send an owed report as v2.
 
 ## Turns at the time limit
 
@@ -129,6 +131,24 @@ delivered tick or qualifying end. This includes turns passed before a tick
 that was still outstanding. It seeds the ledger once without reporting past
 crossings. The scan excludes deliveries set aside by `skip`. The delivery
 itself is handled normally on the same durable.
+
+## Tests that wait beside a free place
+
+On each tick the watcher reads `doc.tester.resources.v1` of each host. It reports
+`test_queue_idle` once `idle_since` is `queue_stall_seconds` old, while runs wait and
+fewer places are used than the `slots` in force. At 180 seconds, the tester's default,
+179 seconds give no report and 180 give one.
+
+The tester keeps the time and the limit. Zero turns the check off, and so does a row
+without the limit. A row without `waiting`, `used` or `slots` gives no new report, as
+nothing shows runs that wait beside a free place. The incident is its host and
+`idle_since`, so later ticks add nothing. It lasts until the row has another
+`idle_since` or none, as after a step start, with an empty queue or on a full host, or
+until the check is off. A higher limit or a missing count does not end it, so one wait
+gives one report. A wait beside a free extra place for short runs alone is not reported.
+
+A tester that drains is reported as any other. A hand-over that hangs is what the check is
+for (hgl-ai#6265). One that goes well starts a step within the limit.
 
 ## The ledger
 
@@ -182,7 +202,7 @@ Copied and adapted from v2 at `main` `96f595fd`:
 | `crates/gh/src/coord/fleet_health.rs` | `src/ledger.rs`, `src/service.rs` | Tick loop and write-before-publish incident ledger (`doc.watcher.ledger`) move; an event that is not confirmed is kept whole (#5959); controller notes go to coordinator. |
 | `crates/gh/src/fleet_priority.rs` | `src/fleet_health.rs` (`priority_join`, `snapshot_from_state`) | Reads open priority tasks and handoff times from `doc.state.task.*` and holds from `doc.rules.v2`. |
 | `crates/gh/src/coord/idle.rs` | `src/checks.rs` (`idle`) | Standing-seat idle tracking moves; notes become `dispatch_idle` stalls; v3 worker stalls (`unbound_work`, `bound_after_task`, `handover_open`, `round_end_owed`) added per `#2445`. |
-| `crates/gh/src/routing/watchdog.rs` | `src/checks.rs` (`check_ready_stalled`) | Reads `open_waits` of `doc.state.task.*`, and `waits` of `doc.state.pr.*` for a gate, a landing or a review without an open task, for `ready_stalled` (`review` and `landing`). |
+| `crates/gh/src/routing/watchdog.rs` | `src/checks.rs` (`check_ready_stalled`) | For `ready_stalled` (`review` and `landing`), reads `open_waits` of `doc.state.task.*`, and `waits` of `doc.state.pr.*` for a gate or a landing. For a review without `open_waits` it reads the task's `waits`, then the pull request's where the task's names no review or no task is open. |
 | `crates/gh/src/tasks.rs` (`inbox_watch`) | `src/checks.rs` (`check_unread_inbox`) | Reads `doc.state.seat.*` and `doc.state.task.*`; emits `unread_inbox` stall instead of owner `Status`. |
 | `crates/gh/src/disk_watch.rs`, `crates/watchers/src/host_disk.rs` | `src/disk.rs` | Merged disk level, repeat rule, `largest`, and `over_budget` over `doc.state.host.*` and `doc.rules.v2`. |
 | `crates/proto/src/timer/engine.rs` | `src/heartbeat.rs`, `src/checks.rs` (`check_scheduler_stale`, `check_schedules_missed`) | `scheduler_stale` from `doc.scheduler.heartbeat` (checked on ticks and at its own deadline) and `schedule_missed` from `doc.rules.schedules`. |
@@ -212,5 +232,3 @@ The first unit follows the owner's December 26 scope in #2399, comment 179949.
   records. Worker lifecycle, dispatch, PR acknowledgements, reboot transitions, missed
   slots and disk/idle observations need the source evidence or parity tests described
   there.
-- #6292 tracks queued tests beside free places. The v6 rollout in `contracts/README.md`
-  requires the watcher to consume `doc.state.host.v2` and `doc.tester.resources.v1` first.

@@ -2302,8 +2302,9 @@ mod flakes_and_resources {
             "{}",
             all.text
         );
-        let line_a = "test-a - - - - - 4 - 64G finish-running 5 refused rules revision 5: too many";
-        let line_b = "test-b - - - - - - - - - - unknown in the rules: later";
+        let line_a =
+            "test-a - - - - - 4 - 64G - - - - finish-running 5 refused rules revision 5: too many";
+        let line_b = "test-b - - - - - - - - - - - - - - unknown in the rules: later";
         assert_eq!(cells(&all.text), [line_a, line_b]);
         let one = ask(&h, "resources", &["test-a"]).await;
         assert_eq!(one.value, json!([a]));
@@ -2311,11 +2312,16 @@ mod flakes_and_resources {
 
         let id = "20261218-181500-000001";
         let c = json!({"host":"test-c","used":2,"waiting":3,"running_short":[id],
+            "memory":{"reserved_bytes":88u64 << 30,"in_use_bytes":21u64 << 30,
+                "growth_bytes":67u64 << 30,"oldest_wait":{"step":"run/suite","seconds":2160},
+                "alarm":"a step waits","fix":"lower it"},
             "in_force":{"figures":{"slots":2,"short_slots":1,"short_minutes":6,"step_jobs":8},
             "pool_bytes":null},"refused":null,"unknown":[]});
         h.doc_create(&format!("{IN_FORCE}test-c"), c).await.unwrap();
         let reserved = ask(&h, "resources", &["test-c"]).await;
-        let line = format!("test-c 2 2 3 1/1 6 8 - - - - ok; in extra short slots: {id}");
+        let line = format!(
+            "test-c 2 2 3 1/1 6 8 - - 88G 21G 67G 36m00s - - ALARM: a step waits; lower it; in extra short slots: {id}"
+        );
         assert_eq!(cells(&reserved.text), [line]);
     }
 }

@@ -1,0 +1,11 @@
+{
+  "hosts": {
+    "places": {
+      "by_host": {
+        "host-a": {
+          "turn": "6"
+        }
+      }
+    }
+  }
+}

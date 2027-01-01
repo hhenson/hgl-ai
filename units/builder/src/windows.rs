@@ -81,14 +81,14 @@ impl Checkout {
     fn with_step<T>(
         &mut self,
         name: &str,
-        run: impl FnOnce(&mut Self, u64) -> anyhow::Result<T>,
+        run: impl FnOnce(&mut Self, &crate::Step) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
         let mut file = self.tree.read("recipe.toml")?;
         let mut text = String::new();
         file.read_to_string(&mut text)?;
         let recipe = crate::Recipe::parse(&text).map_err(crate::RecipeError::told)?;
         let step = crate::powershell::select(&recipe, name)?;
-        run(self, step.memcap_bytes())
+        run(self, step)
     }
 
     /// Leave a marker if the supervisor itself dies or cannot confirm cleanup.
@@ -167,12 +167,14 @@ run.windows = "exit 0"
         let mut checkout = Checkout::open(dir.path()).unwrap();
         assert!(checkout.with_step("missing", |_, _| Ok(())).is_err());
         assert_eq!(
-            checkout.with_step("one", |_, limit| Ok(limit)).unwrap(),
+            checkout
+                .with_step("one", |_, step| Ok(step.memcap_bytes()))
+                .unwrap(),
             crate::recipe::DEFAULT_MEMCAP_GB << 30
         );
         checkout
-            .with_step("two", |held, limit| {
-                assert_eq!(limit, 2 << 30);
+            .with_step("two", |held, step| {
+                assert_eq!(step.memcap_bytes(), 2 << 30);
                 held.supervise(|| {
                     assert!(fs::write(&path, "new").is_err());
                     assert!(fs::remove_file(&path).is_err());

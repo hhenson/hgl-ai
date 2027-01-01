@@ -190,11 +190,6 @@ impl NatsHub {
             return Ok(None);
         }
         let conn = &self.conn;
-
-        let bytes = match beyond {
-            Beyond::Split => BYTES,
-            Beyond::Leave(bytes) => bytes,
-        };
         let mut split = false;
         let mut retries = REOPENS;
         loop {
@@ -229,14 +224,14 @@ impl NatsHub {
                 };
                 read.await
             } else {
-                let batch = conn.batch(
+                conn.batch(
                     &subject,
                     std::slice::from_ref(&q.filter),
                     0,
-                    bytes,
+                    beyond,
                     &mut take,
-                );
-                conn.guarded(&subject, batch).await
+                )
+                .await
             };
             match result {
                 Ok(true) => return Ok(Some(rows)),
@@ -462,7 +457,7 @@ impl Conn {
             // STREAM.INFO pages use offsets. They must describe the same state.
             let request = json!({"subjects_filter": filter, "offset": listed.seen});
             let page: Page = self
-                .guarded(info, async {
+                .retry(info, || async {
                     self.js
                         .request(api.clone(), &request)
                         .await
@@ -518,8 +513,8 @@ impl Conn {
             }
             take(m)
         };
-        let batch = self.batch(subject, names, at, BYTES, &mut found);
-        if !self.guarded(subject, batch).await? || !missing.is_empty() {
+        let batch = self.batch(subject, names, at, Beyond::Split, &mut found);
+        if !batch.await? || !missing.is_empty() {
             return Err(incomplete());
         }
         Ok(())
@@ -534,36 +529,60 @@ impl Conn {
         Ok(())
     }
 
+    async fn direct_page(&self, subject: &str, body: &str) -> Result<Vec<Reply>> {
+        let inbox = self.client.new_inbox();
+        let mut replies = self
+            .client
+            .subscribe(inbox.clone())
+            .await
+            .map_err(|e| self.failed("subscribing for a batch", e))?;
+        self.client
+            .publish_with_reply(subject.to_owned(), inbox, body.to_owned().into())
+            .await
+            .map_err(|e| self.failed("asking for a batch", e))?;
+        let mut page = Vec::new();
+        loop {
+            let m = tokio::time::timeout(SIGNAL_WAIT, replies.next())
+                .await
+                .map_err(|_| self.away(format!("no batch reply on {subject}")))?
+                .ok_or_else(incomplete)?;
+            let end = m.status.is_some();
+            page.push(m);
+            if end {
+                return Ok(page);
+            }
+        }
+    }
+
     /// False if the initial wildcard needs more than a single reply batch.
     async fn batch(
         &self,
         subject: &str,
         names: &[String],
         at: u64,
-        bytes: usize,
+        beyond: Beyond,
         take: &mut (impl FnMut(Reply) -> Result<()> + Send),
     ) -> Result<bool> {
+        let bytes = match beyond {
+            Beyond::Split => BYTES,
+            Beyond::Leave(bytes) => bytes,
+        };
         let mut seq = 0;
         let mut left = None;
         loop {
             let body = json!({"multi_last": names, "batch": LIMIT, "max_bytes": bytes,
                 "seq": seq, "up_to_seq": at});
-            let inbox = self.client.new_inbox();
-            let mut replies = self
-                .client
-                .subscribe(inbox.clone())
-                .await
-                .map_err(|e| self.failed("subscribing for a batch", e))?;
-            self.client
-                .publish_with_reply(subject.to_owned(), inbox, body.to_string().into())
-                .await
-                .map_err(|e| self.failed("asking for a batch", e))?;
+            // A retry discards the incomplete page. Deliver only replies
+            // from one request at the directory's original sequence.
+            let body = body.to_string();
+            let ask = || self.direct_page(subject, &body);
+            let page = match beyond {
+                Beyond::Split => self.retry_operation(subject, ask).await?,
+                // A reader stands by, so this does not wait out an outage.
+                Beyond::Leave(_) => self.guarded(subject, ask()).await?,
+            };
             let mut last = 0;
-            loop {
-                let m = tokio::time::timeout(SIGNAL_WAIT, replies.next())
-                    .await
-                    .map_err(|_| self.away(format!("no batch reply on {subject}")))?
-                    .ok_or_else(incomplete)?;
+            for m in page {
                 match m.status.map(|s| s.as_u16()) {
                     Some(413) if at == 0 && last == 0 => return Ok(false),
                     Some(404)
@@ -1040,7 +1059,7 @@ mod tests {
         };
         let whole = hub
             .conn
-            .batch(&subject, &[query.filter], at, BYTES, &mut take)
+            .batch(&subject, &[query.filter], at, Beyond::Split, &mut take)
             .await
             .unwrap();
         assert!(whole);
