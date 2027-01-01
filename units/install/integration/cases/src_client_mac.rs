@@ -556,6 +556,15 @@ echo confined
         let f = Fixture::new(BUILD_DIRS)?;
         let layout = crate::hub::workers(true)?;
         let ready = f.home.path.join("queue-tester/ready");
+        // As the start script of the bootstrap does.
+        let start = |app: &str| -> Result<bool> {
+            let queue = f.home.path.join(format!("queue-{app}"));
+            let takes = queue.metadata()?.mode() & 0o777 == 0o700;
+            if takes {
+                put(&queue.join("ready"), "", 0o600)?;
+            }
+            Ok(takes)
+        };
         let first = f.tools()? + &f.workers("", "")?;
         put(&ready, "", 0o600)?;
         f.refused(&layout, &first, "queue-tester holds a request")?;
@@ -572,16 +581,40 @@ echo confined
         put(&f.contracts.join("common/a.json"), "{\"v\":2}\n", 0o644)?;
         let next = f.workers("exit 0\n", "replace=true\n")?;
         f.refused(&layout, &f.workers("exit 0\n", "")?, "say replace = true")?;
-        let e = f.stage(&layout, &next, false).unwrap_err().to_string();
+        // No start comes after the look at a service.
+        let look = |_: &Host, app: &str| {
+            assert!(!start(app).unwrap(), "{app}");
+            false
+        };
+        let e = f.stage_by(&layout, &next, look).unwrap_err().to_string();
         assert!(
             e.contains("builder is not seen stopped") && e.contains("queue-builder"),
             "{e}"
         );
+        // A request that goes before that look: its queue was never held. The refused stage
+        // above holds none any more.
+        assert!(start("tester")?);
+        let before = f.state()?;
+        let look = |_: &Host, app: &str| {
+            if app == "tester" {
+                fs::remove_file(&ready).unwrap();
+            }
+            true
+        };
+        let e = f.stage_by(&layout, &next, look).unwrap_err().to_string();
+        assert!(e.contains("queue-tester held a request"), "{e}");
+        assert!(start("tester")?);
+        assert!(f.state()?.keys().eq(before.keys()));
+        fs::remove_file(&ready)?;
+
         INTERRUPT.set(Some("services/tester.toml"));
         let cut = f.stage(&layout, &next, true);
         INTERRUPT.set(None);
         assert!(cut.is_err());
         f.refused(&layout, &f.tools()?, "Repeat its stage first")?;
+        for app in WORKERS {
+            assert!(!start(app)?, "{app}");
+        }
         f.stage(&layout, &next, true)?;
         let state = f.state()?;
         f.stage(&layout, &next, false)?;
@@ -594,57 +627,6 @@ echo confined
                 "{file}"
             );
             f.launch(app, SYSTEM_PATH)?;
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn no_request_starts_a_worker_while_its_program_is_exchanged() -> Result<()> {
-        let f = Fixture::new(BUILD_DIRS)?;
-        let layout = crate::hub::workers(true)?;
-        // As the start script of the bootstrap does.
-        let start = |app: &str| -> Result<bool> {
-            let queue = f.home.path.join(format!("queue-{app}"));
-            if queue.metadata()?.mode() & 0o777 != 0o700 {
-                return Ok(false);
-            }
-            put(&queue.join("ready"), "", 0o600)?;
-            Ok(true)
-        };
-        f.stage(&layout, &(f.tools()? + &f.workers("", "")?), true)?;
-        // Other contracts, so that the settings of the workers change too.
-        put(&f.contracts.join("common/a.json"), "{\"v\":2}\n", 0o644)?;
-        let next = f.workers("exit 0\n", "replace=true\n")?;
-
-        // A start at the look at each service. The second look refuses this stage, which
-        // holds nothing then.
-        let looks = std::cell::Cell::new(0);
-        let refused = f.stage_by(&layout, &next, |_, app| {
-            looks.set(looks.get() + 1);
-            assert!(!start(app).unwrap(), "{app}");
-            looks.get() < 2
-        });
-        assert!(refused.is_err());
-        assert_eq!(looks.get(), 2);
-        for app in WORKERS {
-            assert!(start(app)?, "{app}");
-            fs::remove_file(f.home.path.join(format!("queue-{app}/ready")))?;
-        }
-
-        // A cut in the middle can leave an old program with new settings: nothing starts it.
-        INTERRUPT.set(Some("services/tester.toml"));
-        let cut = f.stage(&layout, &next, true);
-        INTERRUPT.set(None);
-        assert!(cut.is_err());
-        for app in WORKERS {
-            assert!(!start(app)?, "{app}");
-        }
-        f.refused(&layout, &f.tools()?, "Repeat its stage first")?;
-        for app in WORKERS {
-            assert!(!start(app)?, "{app}");
-        }
-        f.stage(&layout, &next, true)?;
-        for app in WORKERS {
             assert!(start(app)?, "{app}");
         }
         Ok(())

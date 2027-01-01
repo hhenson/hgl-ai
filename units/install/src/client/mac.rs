@@ -97,38 +97,55 @@ pub(super) struct Hold {
     own: Vec<File>,
     /// Those that a stage before this one left held.
     left: Vec<File>,
+    /// Why a queue that is wanted is not held.
+    refused: Option<anyhow::Error>,
 }
 
 impl Hold {
-    /// Hold the queue of each of `jobs` that is `wanted` and has no request. The caller looks
-    /// only then whether the job is stopped and its queue empty: no start can follow that look.
-    /// It also refuses a queue that cannot be read, which is passed over here.
-    pub(super) fn take(host: &Host, jobs: &[&str], wanted: impl Fn(&str) -> bool) -> Result<Self> {
+    /// Hold the queue of each job that is `wanted`. Only then look whether the job is stopped
+    /// and its queue empty: a held queue neither gets a request nor loses one.
+    pub(super) fn take(host: &Host, wanted: impl Fn(&str) -> bool) -> Result<Self> {
         let root = host.managed.dir(&host.base)?;
         let mut hold = Self::default();
-        for job in jobs {
-            let Ok((dir, held)) = queue(&root, job) else {
+        for &job in host.role.queues() {
+            let found = queue(&root, job);
+            if let Ok((_, true)) = found {
+                hold.left.extend(found.map(|(dir, _)| dir));
                 continue;
-            };
-            if held {
-                hold.left.push(dir);
-            } else if wanted(job) && !requested(&root, job)? {
+            }
+            if !wanted(job) {
+                continue;
+            }
+            let own = found.and_then(|(dir, _)| {
+                ensure!(
+                    !requested(&root, job)?,
+                    "queue-{job} held a request when this stage began. Empty the queue and stop {job} first"
+                );
                 dir.set_permissions(fs::Permissions::from_mode(HELD))?;
-                hold.own.push(dir);
+                Ok(dir)
+            });
+            match own {
+                Ok(dir) => hold.own.push(dir),
+                Err(e) => {
+                    hold.refused.get_or_insert(e);
+                }
             }
         }
         Ok(hold)
     }
 
-    /// From here on files change. If that is cut off, the queues stay held until a stage is
-    /// complete, so nothing starts from half of an exchange.
-    pub(super) fn keep(&mut self) {
+    /// From here on files change, so each queue that is wanted has to be held. If that is cut
+    /// off, they stay held until a stage is complete: nothing starts from half of an exchange.
+    pub(super) fn keep(&mut self) -> Result<()> {
+        if let Some(e) = self.refused.take() {
+            return Err(e);
+        }
         self.left.append(&mut self.own);
+        Ok(())
     }
 
     /// The exchange is complete: let each job be asked for again.
-    pub(super) fn release(mut self) -> Result<()> {
-        self.keep();
+    pub(super) fn release(self) -> Result<()> {
         for dir in &self.left {
             dir.set_permissions(fs::Permissions::from_mode(0o700))
                 .context("all is staged, but a queue still takes no request. Repeat the stage")?;
@@ -145,17 +162,21 @@ impl Drop for Hold {
     }
 }
 
-/// Doctor's row of a queue that a stage left held. Doctor itself runs beside no stage.
-fn held(host: &Host, app: &str) -> Option<Check> {
-    let root = host.managed.dir(&host.base).ok()?;
-    let (_, held) = queue(&root, app).ok()?;
-    held.then(|| {
+/// Doctor's row of each queue that a stage left held, also where nothing is recorded of that
+/// stage. Doctor itself runs beside no stage.
+pub(crate) fn held(host: &Host) -> Vec<Check> {
+    let Ok(root) = host.managed.dir(&host.base) else {
+        return vec![];
+    };
+    let held = |job: &&&str| matches!(queue(&root, job), Ok((_, true)));
+    let row = |job: &&str| {
         Check::fail(
-            format!("{app} queue"),
+            format!("{job} queue"),
             "takes no request, since a stage was cut off: launchd cannot start the service",
             "repeat that stage to its end",
         )
-    })
+    };
+    host.role.queues().iter().filter(held).map(row).collect()
 }
 
 /// Whether the queue of `job` holds the request that lets launchd start it.
@@ -187,6 +208,16 @@ fn requested(root: &File, job: &str) -> Result<bool> {
 }
 
 impl Role {
+    /// The jobs that launchd starts once their queue holds a request.
+    pub(super) fn queues(self) -> &'static [&'static str] {
+        match self {
+            // A person's own Mac has no queue: apply alone starts a service there.
+            Role::Hub | Role::Single => &[],
+            Role::Seat => &["bridge", crate::hub::DEPLOY, SCHEDULER],
+            Role::Build => &WORKERS,
+        }
+    }
+
     /// Whether a home of this role can have the builder and the tester of a Mac.
     pub(crate) fn builds(self) -> bool {
         matches!(self, Role::Build | Role::Single)
@@ -999,7 +1030,6 @@ pub(crate) fn rows(sys: &dyn System, host: &Host, s: &Settings) -> Vec<Check> {
         &[]
     };
     for &app in apps {
-        out.extend(held(host, app));
         let worker = WORKERS.contains(&app);
         let name = format!("{app} service");
         match handed_over(host, app) {
@@ -1062,16 +1092,13 @@ pub(crate) fn rows(sys: &dyn System, host: &Host, s: &Settings) -> Vec<Check> {
 }
 
 /// Doctor's rows of what root's step moved to its own directory from a seat home
-/// (`install mac-pairs`), and of a queue there that a stage left held.
+/// (`install mac-pairs`).
 pub(crate) fn seat_rows(sys: &dyn System, host: &Host, s: &Settings) -> Vec<Check> {
     ["bridge", crate::hub::DEPLOY]
         .into_iter()
-        .flat_map(|app| {
-            let row = match handed_over(host, app) {
-                Ok(false) => None,
-                there => Some(rolled(sys, host, &s.user, app, there).0),
-            };
-            held(host, app).into_iter().chain(row)
+        .filter_map(|app| match handed_over(host, app) {
+            Ok(false) => None,
+            there => Some(rolled(sys, host, &s.user, app, there).0),
         })
         .collect()
 }
@@ -1327,7 +1354,7 @@ mod tests {
             let queue = home.path.join(format!("queue-{job}"));
             Ok(queue.metadata()?.mode() & 0o777)
         };
-        let take = |job: &str| Hold::take(&host, &WORKERS, |app| app == job);
+        let take = |job: &str| Hold::take(&host, |app| app == job);
         // What is refused before a write leaves the queue as it was.
         let hold = take("builder")?;
         assert_eq!((mode("builder")?, mode("tester")?), (HELD, 0o700));
@@ -1337,20 +1364,54 @@ mod tests {
 
         // One that is cut off later stays held, also for the next that is refused.
         let mut hold = take("builder")?;
-        hold.keep();
+        hold.keep()?;
         drop(hold);
         drop(take("tester")?);
         assert_eq!((mode("builder")?, mode("tester")?), (HELD, 0o700));
-        let row = held(&host, "builder").context("no row")?;
-        assert_eq!(row.level, Level::Fail);
-        assert!(held(&host, "tester").is_none());
-        take("tester")?.release()?;
+        let mut hold = take("tester")?;
+        hold.keep()?;
+        hold.release()?;
         assert_eq!((mode("builder")?, mode("tester")?), (0o700, 0o700));
 
-        // A queue with a request is the one of a service that may run.
-        put(&home.path.join("queue-builder/ready"), "", 0o600)?;
-        let _hold = take("builder")?;
-        assert_eq!(mode("builder")?, 0o700);
+        // Without a hold of each that is wanted nothing may be written, also if what was in
+        // the way is gone by then.
+        let queue = home.path.join("queue-builder");
+        put(&queue.join("ready"), "", 0o600)?;
+        let mut hold = Hold::take(&host, |_| true)?;
+        fs::remove_file(queue.join("ready"))?;
+        let e = hold.keep().unwrap_err().to_string();
+        assert!(e.contains("queue-builder held a request"), "{e}");
+        drop(hold);
+        assert_eq!((mode("builder")?, mode("tester")?), (0o700, 0o700));
+        fs::set_permissions(&queue, fs::Permissions::from_mode(0o750))?;
+        let mut hold = take("builder")?;
+        fs::set_permissions(&queue, fs::Permissions::from_mode(0o700))?;
+        assert!(hold.keep().is_err());
+        Ok(())
+    }
+
+    /// A first stage that was cut off has recorded nothing yet.
+    #[tokio::test]
+    async fn doctor_names_each_held_queue_before_anything_is_recorded() -> Result<()> {
+        for (dirs, jobs) in [
+            (SEAT_DIRS, Role::Seat.queues()),
+            (BUILD_DIRS, Role::Build.queues()),
+        ] {
+            let home = Home::new(dirs)?;
+            let host = home.open()?;
+            assert!(held(&host).is_empty());
+            assert!(crate::doctor::run(&host).await.is_err());
+            for &job in jobs {
+                let mut hold = Hold::take(&host, |app| app == job)?;
+                hold.keep()?;
+                drop(hold);
+                let (rows, _) = crate::doctor::run(&host).await?;
+                let names: Vec<_> = rows.iter().map(|r| r.name.as_str()).collect();
+                assert_eq!(names, [&format!("{job} queue"), "install settings"]);
+                assert!(rows.iter().all(|r| r.level == Level::Fail));
+                Hold::take(&host, |_| false)?.release()?;
+            }
+        }
         Ok(())
     }
 

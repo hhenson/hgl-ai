@@ -617,7 +617,7 @@ Run `install stage` and `doctor` as the build user, with its `HOME`.
 - While stage puts a service of either home in its place, its queue has mode 0500, and
   `launch-<job>` takes no request. Ask again after the stage. If the stage is cut off, the
   queue stays so until a stage is complete: repeat it. Doctor has a `<job> queue` row then,
-  and the bootstrap refuses that queue.
+  also after a first stage, and the bootstrap refuses that queue.
 - The launchers take the Git directory from launchd's `PATH`. The toolchain
   (`toolchain/bin`) and `CARGO_HOME` (`cargo`) are always the home's own.
 - If the tester's settings name `scratch` and a non-zero `scratch_memory_gib`,
