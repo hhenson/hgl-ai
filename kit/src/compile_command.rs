@@ -23,7 +23,6 @@ use std::{collections::HashMap, sync::LazyLock};
 /// | `pin PATH UNIT SHA256` | Reviewed content of a script, for one unit or for `*`. |
 /// | `tests FLAG PROGRAM WORDS` | Runs tests, unless it has FLAG. `-` is no flag. |
 /// | `target PROGRAM WORD` | Runs tests where any argument is WORD. |
-/// | `option-values OPTIONS` | Options before a subcommand that take the next word. |
 /// | `keywords WORDS` | Shell words before a command. |
 /// | `shell SORT PROGRAM` | Runs a file, or a text in its arguments. An `alias` is refused. |
 /// | `wrapper PROGRAM OPERANDS WORDS` | Runs the command after its options and this many operands, or after `--`. |
@@ -35,6 +34,7 @@ use std::{collections::HashMap, sync::LazyLock};
 /// | `flags PROGRAM OPTIONS` | Options that take none. |
 /// | `stop PROGRAM OPTIONS` | Options after which the rest is a text or a file. |
 /// | `exec PROGRAM WORDS` | Runs the command from each of these words to `;`, or to `+` after `{}`. |
+/// | `launch PROGRAM WORDS` | Runs the command after these words. |
 /// | `data PROGRAM WORDS` | Its arguments are never a command. |
 /// | `holds PROGRAM STARTS` | An argument with such a start can hold a command, so it makes the `data` row unreadable. A letter is a short option, also among others. |
 /// | `unclear PROGRAMS` | Unreadable, unless a `data` row has the command. |
@@ -42,7 +42,7 @@ use std::{collections::HashMap, sync::LazyLock};
 /// A `pin` is the SHA-256 of the file's exact bytes. Add the new one before the script
 /// changes, and remove the old one once no published base has it.
 pub const LIST: &str = "\
-rules 12
+rules 13
 command check cargo fmt --check
 command check cargo fmt --all -- --check
 command check cargo fmt --check && rustfmt --edition 2024 --check src/lib.rs
@@ -104,10 +104,12 @@ tests - dotnet test
 tests - swift test
 tests - ctest
 tests - pytest
+tests - jest
+tests - vitest
+tests - mocha
 target make test
 target make check
 target ninja test
-option-values --config -C -Z --color --prefix -W -X -w --workspace
 keywords if then else elif do while until !
 shell sh sh
 shell sh bash
@@ -172,12 +174,45 @@ flags rustup --install
 values flock -w --timeout --wait -E --conflict-exit-code
 flags flock -s --shared -x -e --exclusive -u --unlock -n --nb --nonblock -o --close -F --no-fork --verbose
 values cmake --unset --modify
+values cargo --config -C -Z --color --explain
+flags cargo --locked --offline --frozen -v -vv --verbose -q --quiet -V --version -h --help --list
+values cross --config -C -Z --color --explain
+flags cross --locked --offline --frozen -v -vv --verbose -q --quiet -V --version -h --help --list
+values go -C
+values python -W -X
+flags python -m -c -b -d -i -q -s -u -v -x -B -E -I -O -P -S
+values python3 -W -X
+flags python3 -m -c -b -d -i -q -s -u -v -x -B -E -I -O -P -S
+values npm -C --prefix -w --workspace --loglevel --registry --cache --userconfig --globalconfig --scope --omit --include --tag --otp --node-options
+flags npm -s --silent -q --quiet -d -g --global -y --yes -f --force --json -l --long --verbose --if-present --ignore-scripts --workspaces -ws --include-workspace-root --offline --prefer-offline --foreground-scripts
+values pnpm -C --dir -F --filter --loglevel --reporter
+flags pnpm -r --recursive -w --workspace-root -s --silent --if-present --parallel --stream
+values yarn --cwd
+flags yarn -s --silent
+values git -C --git-dir --work-tree --namespace
+flags git -p -P --paginate --bare --version --literal-pathspecs -q --quiet --cached --recursive
 values make -C --directory -f --file --makefile -I --include-dir -o --old-file -W
 values ninja -C -f -j -k -l -d -t -w
 exec find -exec -execdir -ok -okdir
 values find -amin -anewer -atime -cmin -cnewer -context -ctime -D -f -files0-from -flags -fls -fprint -fprint0 -fstype -gid -group -ilname -iname -inum -ipath -iregex -iwholename -links -lname -maxdepth -mindepth -mmin -mnewer -mtime -name -newer -path -perm -regex -regextype -samefile -size -type -uid -used -user -wholename -xattrname -xtype
 pairs find -fprintf
 flags find -H -L -P -E -X -d -s -x -a -and -o -or -not -daystart -delete -depth -empty -executable -false -follow -ls -mount -nogroup -noleaf -nouser -print -print0 -prune -quit -readable -true -writable -xdev
+launch npm exec
+launch npm x
+launch npx
+launch pnpm exec
+launch pnpm dlx
+launch pnpx
+launch yarn exec
+launch yarn dlx
+launch bun x
+launch bunx
+launch uv run
+launch uvx
+launch poetry run
+launch pipenv run
+launch pipx run
+launch bundle exec
 data command -v
 data command -V
 data cmake -E echo

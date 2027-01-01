@@ -112,18 +112,53 @@ impl Seen {
             let depth = depth.checked_sub(1).ok_or(Unreadable)?;
             return self.find(starts, arguments, depth);
         }
+        if self.launch(program, arguments, depth)? {
+            return Ok(());
+        }
         if runs_tests(program, arguments, false) {
             self.tests = true;
         } else if runs_tests(program, arguments, true) {
             return Err(Unreadable);
         } else if is_program(program, "cargo") {
             self.cargo = true;
-        } else if is_runner(program) {
-            self.quoted(arguments)?;
         } else {
             self.unknown(arguments, depth)?;
         }
         Ok(())
+    }
+
+    /// The command of `npm exec` and the like. It says whether the program runs one.
+    fn launch(
+        &mut self,
+        program: &str,
+        arguments: &[String],
+        depth: usize,
+    ) -> Result<bool, Unreadable> {
+        for row in rows("launch") {
+            let mut row = row.split(' ');
+            if !row.next().is_some_and(|name| is_program(program, name)) {
+                continue;
+            }
+            let action: Vec<_> = row.collect();
+            let after = |sight| after_action(program, arguments, &action, sight);
+            let Some(mut command) = after(Sight::Visible) else {
+                if after(Sight::Possible).is_some() {
+                    return Err(Unreadable);
+                }
+                continue;
+            };
+            if let [end, rest @ ..] = command
+                && end == "--"
+            {
+                command = rest;
+            } else if command.first().is_some_and(|word| word.starts_with('-')) {
+                // It can take the next word, or be a text, as in `npm exec -c TEXT`.
+                return Err(Unreadable);
+            }
+            self.command(command, depth.checked_sub(1).ok_or(Unreadable)?)?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// The program can be a wrapper that the list does not have. A listed script in its
@@ -150,11 +185,13 @@ impl Seen {
                 let depth = depth.checked_sub(1).ok_or(Unreadable)?;
                 self.shell(sort, rest, depth)?;
             }
-            if rest.is_empty() || !is_runner(word) {
+            if rest.is_empty() || self.launch(word, rest, depth)? || !is_runner(word) {
                 continue;
             }
             if runs_tests(word, rest, false) {
                 self.tests |= !is_lone(word);
+            } else if runs_tests(word, rest, true) {
+                return Err(Unreadable);
             } else if is_program(word, "cargo") {
                 let action = |row: &str| row.split(' ').next() == Some(&rest[0]);
                 self.cargo |= rows("cargo").any(action);
@@ -170,7 +207,12 @@ impl Seen {
         let texts = arguments
             .iter()
             .filter(|word| word.contains(char::is_whitespace));
-        for part in texts.flat_map(|text| text.split([';', '|', '&', '\n'])) {
+        // A continued line is one command.
+        let texts: Vec<_> = texts.map(|text| text.replace("\\\n", " ")).collect();
+        let parts = texts
+            .iter()
+            .flat_map(|text| text.split([';', '|', '&', '\n']));
+        for part in parts {
             let words: Vec<_> = part
                 .split(|c: char| !(c.is_alphanumeric() || "._-+$".contains(c)))
                 .filter(|word| !word.is_empty())
@@ -186,13 +228,21 @@ impl Seen {
                 if !is_runner(word) {
                     continue;
                 }
-                // `pytest >= 7` is the version of a package.
-                let version = rest
-                    .first()
-                    .is_some_and(|next| next.starts_with(|c: char| c.is_ascii_digit()));
                 if runs_tests(word, rest, false) {
-                    self.tests |= !(is_lone(word) && version);
-                } else if is_program(word, "cargo")
+                    self.tests = true;
+                    continue;
+                }
+                // `--no-run` can be in a comment of the text, or of another command.
+                let flags = || rows("tests").filter_map(|row| row.split(' ').next());
+                let bare: Vec<_> = rest
+                    .iter()
+                    .filter(|word| !flags().any(|flag| *word == flag))
+                    .cloned()
+                    .collect();
+                if runs_tests(word, &bare, false) || runs_tests(word, rest, true) {
+                    return Err(Unreadable);
+                }
+                if is_program(word, "cargo")
                     && let Some(next) = rest.first()
                 {
                     self.cargo |= rows("cargo").any(|row| row.split(' ').next() == Some(next));
@@ -657,7 +707,11 @@ fn folds(word: &str) -> impl Iterator<Item = char> {
 /// The name of a program without its directory and the suffix that Windows adds.
 fn program_name(word: &str) -> &str {
     let name = word.rsplit(['/', '\\']).next().unwrap_or(word);
-    let name = name.trim_end_matches(['.', ' ']);
+    let name = match name.trim_end_matches(['.', ' ']) {
+        // The command `.` of a shell.
+        "" => return name,
+        trimmed => trimmed,
+    };
     let suffixes = [".exe", ".cmd", ".bat", ".com"];
     let suffix = suffixes.iter().find(|suffix| {
         let at = name.len().checked_sub(suffix.len());
@@ -704,18 +758,7 @@ fn is_data(program: &str, arguments: &[String]) -> bool {
         // `Echo` can be another program than `echo`.
         let named = row.next() == Some(program_name(program));
         let action: Vec<_> = row.collect();
-        // A variable before the action can be another action.
-        let mut before = arguments
-            .iter()
-            .take_while(|word| Some(&&word[..]) != action.first());
-        let mut value = false;
-        let open = !action.is_empty()
-            && before.any(|word| {
-                let open = !value && word.starts_with('$');
-                value = !value && in_set("option-values", word);
-                open
-            });
-        named && !open && has_action(&arguments, &action, false)
+        named && after_action(program, &arguments, &action, Sight::Certain).is_some()
     })
 }
 
@@ -760,8 +803,13 @@ fn is_partly_expanded(program: &str) -> bool {
 }
 
 /// Whether the command runs tests. With `expanded`, whether it does for some value of the
-/// words that the shell expands.
+/// words that the shell expands, or for some meaning of an option that no row has.
 fn runs_tests(program: &str, arguments: &[String], expanded: bool) -> bool {
+    let sight = if expanded {
+        Sight::Possible
+    } else {
+        Sight::Visible
+    };
     let arguments: Vec<_> = arguments.iter().map(|word| unescaped(word)).collect();
     let target = rows("target").any(|row| {
         row.split_once(' ').is_some_and(|(name, target)| {
@@ -781,7 +829,7 @@ fn runs_tests(program: &str, arguments: &[String], expanded: bool) -> bool {
                 .iter()
                 .take_while(|word| *word != "--" && !(expanded && is_expanded(word)));
             is_program(program, name)
-                && has_action(&arguments, &row.collect::<Vec<_>>(), expanded)
+                && after_action(program, &arguments, &row.collect::<Vec<_>>(), sight).is_some()
                 && !options.any(|word| word == flag)
         })
 }
@@ -798,51 +846,121 @@ fn targets<'a>(program: &str, arguments: &'a [String]) -> impl Iterator<Item = &
     })
 }
 
-/// Whether `action` is the program's subcommand. Options can precede it, and a word that
-/// the shell expands. With `expanded`, such a word can be any number of its words.
-fn has_action(arguments: &[String], action: &[&str], expanded: bool) -> bool {
-    let mut value = false;
-    for (at, word) in arguments.iter().enumerate() {
-        if starts_action(&arguments[at..], action, expanded) {
-            return true;
-        }
-        if !(value || word.starts_with(['-', '+', '$'])) {
-            return false;
-        }
-        value = !value && in_set("option-values", word);
-    }
-    action.is_empty()
+/// How an action is looked for where an option that no row has, or a word that the shell
+/// expands, precedes it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sight {
+    /// Nothing unknown precedes it.
+    Certain,
+    /// An unknown option takes no word, and an expansion is no action.
+    Visible,
+    /// An unknown option can take the next word, and an expansion can be any words.
+    Possible,
 }
 
-fn starts_action(words: &[String], action: &[&str], expanded: bool) -> bool {
+/// The words after `action`, where it is the program's subcommand. Options can precede it.
+/// The value of one is no action, as in `git -C status` or `npm -w test`.
+fn after_action<'a>(
+    program: &str,
+    mut words: &'a [String],
+    action: &[&str],
+    sight: Sight,
+) -> Option<&'a [String]> {
+    let values = options_of("values", program);
+    let flags = options_of("flags", program);
+    // `-C` is also `-CVALUE`, and `-qv` two options.
+    let attached = |word: &str| {
+        let mut short = values.iter().filter(|value| value.len() == 2);
+        short.any(|value| word.len() > 2 && word.starts_with(value))
+    };
+    let group = |word: &str| {
+        let mut letters = word.chars().skip(1);
+        letters.all(|c| {
+            flags
+                .iter()
+                .any(|flag| flag.strip_prefix('-') == Some(c.encode_utf8(&mut [0; 4])))
+        })
+    };
+    let mut open = false;
+    loop {
+        if let Some(rest) = starts_action(program, words, action, sight) {
+            return Some(rest);
+        }
+        let [word, rest @ ..] = words else {
+            return None;
+        };
+        words = rest;
+        if values.contains(&&word[..]) {
+            let [value, rest @ ..] = words else {
+                return None;
+            };
+            if sight == Sight::Possible && is_expanded(value) {
+                return Some(words);
+            }
+            (words, open) = (rest, false);
+        } else if word.starts_with('-') {
+            let known = flags.contains(&&word[..])
+                || word == "--"
+                || word.starts_with("--no-")
+                || word.contains('=')
+                || attached(word)
+                || group(word);
+            if !known && sight == Sight::Certain {
+                return None;
+            }
+            open = !known;
+            // `npm` takes a value for a flag too.
+            if let [value, rest @ ..] = words
+                && matches!(&value[..], "true" | "false")
+            {
+                (words, open) = (rest, false);
+            }
+        } else if word.starts_with(['+', '$']) {
+            if sight == Sight::Certain {
+                return None;
+            }
+        } else if open && sight == Sight::Possible {
+            open = false;
+        } else {
+            return None;
+        }
+    }
+}
+
+/// The words after `action`, where it begins with the first word.
+fn starts_action<'a>(
+    program: &str,
+    words: &'a [String],
+    action: &[&str],
+    sight: Sight,
+) -> Option<&'a [String]> {
     let [want, action @ ..] = action else {
-        return true;
+        return Some(words);
     };
     let [word, words @ ..] = words else {
-        return false;
+        return None;
     };
-    if expanded && is_expanded(word) {
-        return true;
+    if sight == Sight::Possible && is_expanded(word) {
+        return Some(words);
     }
     if word == want {
         // Options can also stand between two words, as in `npm run --silent test`.
-        let between = !want.starts_with('-') && !action.is_empty();
-        return starts_action(words, action, expanded)
-            || between && has_action(words, action, expanded);
+        return if want.starts_with('-') {
+            starts_action(program, words, action, sight)
+        } else {
+            after_action(program, words, action, sight)
+        };
     }
     // `-m NAME` is also `-mNAME`, and `-Bm NAME` after other short options.
-    let short = want.strip_prefix('-').filter(|want| want.len() == 1);
-    let attached = short.and_then(|want| {
-        let options = word
-            .strip_prefix('-')
-            .filter(|word| !word.starts_with('-'))?;
-        Some(options.split_once(want)?.1)
-    });
-    match (attached, action) {
-        (Some(""), _) => starts_action(words, action, expanded),
-        (Some(name), [want, action @ ..]) => {
-            name == *want && starts_action(words, action, expanded)
+    let short = want.strip_prefix('-').filter(|want| want.len() == 1)?;
+    let options = word
+        .strip_prefix('-')
+        .filter(|word| !word.starts_with('-'))?;
+    match (options.split_once(short)?.1, action) {
+        ("", _) => starts_action(program, words, action, sight),
+        (name, [want, action @ ..]) if name == *want => {
+            starts_action(program, words, action, sight)
         }
-        _ => false,
+        _ => None,
     }
 }
