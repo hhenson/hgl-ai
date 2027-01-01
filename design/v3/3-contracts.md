@@ -111,7 +111,7 @@ who listens.
 
 ## What holds for every unit
 
-- It builds against **contracts** and **kit** only.
+- It builds against the **contracts** and the libraries that list it, the **kit** among them, by path in its own tree, and against nothing else of ours (V4).
 - It reads its own table of the host file, `[<unit>]`, and no other. The one shared file is
   the landing settings. The lander and coordinator read them and the forge adaptor reads `followed`.
 - A unit that is a service answers `req.<unit>.health`: the reply carries its version and
@@ -123,8 +123,8 @@ who listens.
   answers `<command> health` instead and holds no hub identity. A command typed by the
   operator runs under the operator's own hub identity. A command typed by an agent reaches
   the hub through its role and that role's bridge.
-- **contracts** and **kit** are not deployed. They are files and a library that a unit is
-  built with, so they have no health and no version on a host. A change to either restarts
+- **contracts**, the **kit** and the other libraries are not deployed. They are files and libraries that a unit is
+  built with, so they have no health and no version on a host. A change to any of them restarts
   nothing: it reaches a host inside the next unit that is built with it and rolled.
 - A roll starts a service's new process beside the old one, and stops the old one when the
   new one is healthy. The kit reports a process ready when it answers health. A service
