@@ -15,7 +15,7 @@ use crate::{
     review::Kind,
     run_lock::{Idle, RunLock},
     soft_limit::Control,
-    target::{Ask, Choice},
+    target::{Ask, Choice, Named},
     way,
     work::{
         self, Checkpoint, Hits, MergeFor, Merged, Refused, Rules, Stamp, Successor, Unsent, Until,
@@ -599,7 +599,7 @@ impl Checkout {
         let kept = work::read_work(&self.dir)?.build;
         let id = note_send::new_build_id();
         let target =
-            |choice: &Choice, tests: &[String]| choice.trial_at(&self.trees, head, j.repo(), tests);
+            |choice: &Choice, named: Named| choice.trial_at(&self.trees, head, j.repo(), named);
         let made = crate::run_build::request(j, kept.as_ref(), wanted, head, id, target)?;
         let Some((message, asked)) = made else {
             return Ok(None);
