@@ -1344,7 +1344,10 @@ fn drive_inner<const WIDTH: usize>(
         tracing::info!(build = %meta.id, repo = %recipe.repo, bytes, "{note}");
         add_slot_reason(&mut driven.summary, &note);
     }
-    if let (Some(seed), Some(tree)) = (rust_seed, &tree)
+    // A build without a step passes too. Its folder would stand for the tree, and the build
+    // that compiles the tree would save none.
+    if runs_a_step
+        && let (Some(seed), Some(tree)) = (rust_seed, &tree)
         && origin.is_some_and(|o| o.active)
         && !meta.worktree
         && !driven.unreachable

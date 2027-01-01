@@ -109,8 +109,11 @@ impl Local {
             sources: BTreeMap::new(),
             note: None,
         };
-        let first = is_fresh(build)?;
+        // A folder that cannot be read is no reason to stop: nothing of a seed is in it.
+        let probe = is_fresh(build);
+        let first = matches!(probe, Ok(true));
         let begun = (|| {
+            probe?;
             if !self.private_mounts(ws)? {
                 // Cargo's fingerprints hold the paths of the packages.
                 return Err(io::Error::other("this host has no private job mounts"));
@@ -120,7 +123,7 @@ impl Local {
             if first {
                 let url = url.ok_or_else(|| io::Error::other("no Git URL of the repository"))?;
                 note = Some(match self.choose(&seed.store, repo, url, cancel)? {
-                    Some(from) => from.fill(ws, &sources, share, cancel)?,
+                    Some(from) => from.fill(ws, &sources, share, SystemTime::now(), cancel)?,
                     None => "no Rust seed: none of a landed main yet".into(),
                 });
             }
@@ -231,14 +234,16 @@ fn stat(src: &Path, path: &str) -> Option<(u64, SystemTime)> {
 
 impl Seed {
     /// Clone this seed into the fresh build folder. Each source that is the same as then gets
-    /// the time that it had then, and each other one the time of now: Cargo and Ninja compare
-    /// times, and a checkout that is used again can hold an old change. The answer says what
-    /// was taken. After an error the folder is as it was, or not fresh.
+    /// the time that it had then, and each other one `now`: Cargo and Ninja compare times, and
+    /// a checkout that is used again can hold an old change. A seed with an output that is not
+    /// older, as after a correction of the clock, would hide a change and is not taken. The
+    /// answer says what was taken. After an error the folder is as it was, or not fresh.
     fn fill(
         &self,
         ws: &Workspace,
         sources: &BTreeMap<String, Source>,
         copy: CloneFile,
+        now: SystemTime,
         cancel: &Cancel,
     ) -> io::Result<String> {
         let started = Instant::now();
@@ -263,10 +268,18 @@ impl Seed {
             let to = File::from(at::open_pinned(&incoming)?);
             let mut tree = CloneTree::new(copy, u64::MAX, cancel);
             tree.clone_into(&from, &to, 0)?;
+            let late = || io::Error::other("the seed has an output that is not older than now");
+            // Also with no change yet: the next edit of the task gets such a time.
+            if now <= tree.newest {
+                return Err(late());
+            }
             let src = Path::new(&ws.src);
-            let now = SystemTime::now();
             for (path, _) in &changed {
                 set_modified(&src.join(path), now)?;
+                // The file system can keep a coarser time.
+                if stat(src, path).is_none_or(|(_, kept)| kept <= tree.newest) {
+                    return Err(late());
+                }
             }
             install(ws, &incoming)?;
             Ok::<_, io::Error>(tree.bytes)
@@ -372,6 +385,16 @@ impl CxxStore {
 }
 
 impl RustSeed {
+    /// It takes nothing and saves nothing.
+    #[cfg(test)]
+    pub(crate) fn idle() -> Self {
+        Self {
+            store: CxxStore::for_rust(Path::new(""), "demo", None, 0),
+            sources: BTreeMap::new(),
+            note: None,
+        }
+    }
+
     /// Save a clone of the passing build's folder as a candidate. `Some` says why there is
     /// none. The steps of the build have ended.
     pub(crate) fn publish(
@@ -481,6 +504,8 @@ struct CloneTree<'a> {
     /// The sizes of the files, which is more than their clones take, and [`ENTRY`] at least
     /// for everything that has an inode.
     bytes: u64,
+    /// The time of the newest file.
+    newest: SystemTime,
     /// The files with more than one name, so that their blocks count once.
     linked: HashSet<(u64, u64)>,
     cancel: &'a Cancel,
@@ -492,6 +517,7 @@ impl<'a> CloneTree<'a> {
             copy,
             limit,
             bytes: 0,
+            newest: SystemTime::UNIX_EPOCH,
             linked: HashSet::new(),
             cancel,
         }
@@ -537,6 +563,7 @@ impl<'a> CloneTree<'a> {
                         io::Error::other(format!("cannot read {}", plain(name).display()))
                     })?;
                     let meta = file.metadata()?;
+                    self.newest = self.newest.max(meta.modified()?);
                     let again = meta.nlink() > 1 && !self.linked.insert((meta.dev(), meta.ino()));
                     self.charge(if again { 0 } else { meta.len() })?;
                     let new = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;

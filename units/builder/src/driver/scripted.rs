@@ -902,6 +902,53 @@ async fn gate_cache_candidates_renew_seed_and_log_skip_reasons() {
         .unwrap();
 }
 
+/// hgl-ai#8279: a Ready whose steps are all left out saved a folder that it had not built.
+#[test]
+fn only_a_build_that_runs_a_step_has_a_rust_candidate() {
+    for runs in [true, false] {
+        let mut b = Build::new(&[("check", &[])]);
+        b.opts.gate = true;
+        b.opts.sdk_authority = super::SdkAuthority::Current;
+        b.opts.cxx_origin = Some(super::CxxOrigin {
+            url: None,
+            active: true,
+        });
+        b.opts.rust_seed = Some(std::sync::Arc::new(crate::exec::RustSeed::idle()));
+        if !runs {
+            b.opts.left_out.insert("check".into());
+        }
+        let path = b.tmp.path().display().to_string();
+        let ws = Workspace {
+            src: path.clone(),
+            build: path.clone(),
+            job: Some(path.clone()),
+            tmp: path,
+            clone: None,
+            base_sha: None,
+            slot: false,
+        };
+        let meta = Meta {
+            builder_job: true,
+            head: Some("a".repeat(40)),
+            ..Default::default()
+        };
+        let ex = Script(|_: &StepSpec, _: &Path, _: &Cancel| pass());
+        let (driven, pending) = super::drive_for_pack(
+            &ex,
+            &ws,
+            &b.recipe,
+            &meta,
+            &b.opts,
+            None,
+            &Cancel::default(),
+            &mut |_| {},
+        );
+        assert_eq!(driven.summary.status, BuildStatus::Pass);
+        assert!(driven.summary.tree.is_some());
+        assert_eq!(pending.rust.is_some(), runs);
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn deps_only_steps_recheck_the_selected_sdk() {
     let b = Build::new(&[("consumer", &["sdk:hgraph-deps"])]);

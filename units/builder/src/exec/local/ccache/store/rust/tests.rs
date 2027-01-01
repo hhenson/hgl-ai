@@ -147,7 +147,7 @@ fn a_first_build_begins_with_the_folder_and_the_source_times_of_main() {
         ("a/changed.rs", "4"),
         ("b/written.rs", "3"),
     ]);
-    let note = landed.fill(&next, &now, copy, &cancel).unwrap();
+    let note = landed.fill(&next, &now, copy, at(10_000), &cancel).unwrap();
     assert!(
         note.starts_with("Rust seed of main bbbbbbbbbbbb: "),
         "{note}"
@@ -172,7 +172,7 @@ fn a_first_build_begins_with_the_folder_and_the_source_times_of_main() {
     // Cargo takes only what is the same as then for older than its output.
     assert_eq!(modified(&src.join("a/same.rs")), at(1_000));
     for name in ["a/changed.rs", "b/written.rs"] {
-        assert!(modified(&src.join(name)) > at(9_000), "{name}");
+        assert_eq!(modified(&src.join(name)), at(10_000), "{name}");
     }
 }
 
@@ -196,19 +196,62 @@ fn an_old_change_in_a_checkout_that_is_used_again_is_newer_than_the_seed() {
     }
     assert!(is_fresh(build).unwrap());
     let sources = index(&[("a.rs", "2"), ("sub/new.rs", "3")]);
-    seed.fill(&ws, &sources, copy, &Cancel::default()).unwrap();
-    let output = modified(&build.join("target/one"));
-    assert_eq!(output, at(2_000));
+    seed.fill(&ws, &sources, copy, at(10_000), &Cancel::default())
+        .unwrap();
+    assert_eq!(modified(&build.join("target/one")), at(2_000));
     for path in ["", "a.rs", "sub", "sub/new.rs"] {
-        assert!(modified(&src.join(path)) > output, "{path}");
+        assert_eq!(modified(&src.join(path)), at(10_000), "{path}");
     }
 
     // Cargo asks for the time of what a link leads to.
     let linked = listed("120000 9 0\ta.rs\0").unwrap();
     let other = tree_workspace(&work, "demo#3");
-    let error = seed.fill(&other, &linked, copy, &Cancel::default());
+    let error = seed.fill(&other, &linked, copy, at(10_000), &Cancel::default());
     assert_eq!(error.unwrap_err().to_string(), "the link a.rs changed");
     assert!(listed("100644 1 0\tb\u{fffd}\0").is_err());
+}
+
+/// hgl-ai#8279: after a correction of the clock the output of main can be newer than a change.
+#[test]
+fn a_seed_with_an_output_that_is_not_older_than_now_is_not_taken() {
+    let disk = tempfile::tempdir().unwrap();
+    let work = disk.path().canonicalize().unwrap();
+    let tree = "a".repeat(40);
+    saved(&work, &tree);
+    let seed = landed(&work, &tree).unwrap();
+    let ws = tree_workspace(&work, "demo#2");
+    let source = Path::new(&ws.src).join("a.rs");
+    write(&source, "a", at(500));
+    // The output is of 2000. Without a change yet, the task's next one would be hidden.
+    for (now, taken) in [(1_999, false), (2_000, false), (2_001, true)] {
+        for blob in ["2", "1"] {
+            let sources = index(&[("a.rs", blob)]);
+            let filled = seed.fill(&ws, &sources, copy, at(now), &Cancel::default());
+            assert_eq!(filled.is_ok(), taken, "{now} {blob}: {filled:?}");
+            if taken {
+                break;
+            }
+            assert_eq!(names(Path::new(&ws.build)), ["ccache"]);
+            assert_eq!(modified(&source), at(500));
+        }
+    }
+    assert_eq!(modified(&source), at(2_001));
+}
+
+/// hgl-ai#8279: the look at the folder stopped the build.
+#[test]
+fn a_build_folder_that_cannot_be_listed_goes_without_a_seed() {
+    let (lane, disk) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let work = disk.path().canonicalize().unwrap();
+    let local = Local::new(lane.path().into(), Default::default(), Default::default());
+    let ws = tree_workspace(&work, "demo#1");
+    fs::remove_dir_all(&ws.build).unwrap();
+    write(Path::new(&ws.build), "", at(1));
+    assert!(is_fresh(Path::new(&ws.build)).is_err());
+    let seed = local.begin_rust_seed(&ws, "demo", None, 1, &Cancel::default());
+    let seed = seed.unwrap().unwrap();
+    assert!(seed.note.unwrap().starts_with("no Rust seed: "));
+    assert!(seed.sources.is_empty(), "it saves none either");
 }
 
 #[test]
@@ -340,7 +383,9 @@ fn a_seed_that_cannot_be_taken_whole_leaves_the_build_folder_as_it_was() {
         }
         copy(from, to)
     };
-    let error = seed.fill(&next, &sources, half, &cancel).unwrap_err();
+    let error = seed
+        .fill(&next, &sources, half, at(10_000), &cancel)
+        .unwrap_err();
     assert_eq!(error.to_string(), "full");
     assert_eq!(names(Path::new(&next.build)), ["ccache"]);
     assert_eq!(modified(&Path::new(&next.src).join("a.rs")), at(9_000));
