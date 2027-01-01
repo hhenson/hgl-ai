@@ -52,6 +52,7 @@ impl Site {
         let limit = tokio::time::Instant::now() + Duration::from_secs(3600);
         let mut reason = Value::Null;
         while !reason.as_str().is_some_and(|r| r.contains(what)) {
+            // test-sleeps: exception: hang guard in paused time around the wait for a record event
             let next = tokio::time::timeout_at(limit, rows.next()).await;
             let Ok(next) = next else {
                 panic!("build {id} waits for {reason}, not for {what:?}");
