@@ -597,6 +597,7 @@ impl<'a> Draw<'a> {
             for ask in list(&self.next, "asks") {
                 match replies::prove(self.bus, &self.next, ask, msg).await {
                     Ok(Some(_)) => push_id(&mut answers, &ask["id"]),
+                    Err(error) if error.is::<replies::Pending>() => {}
                     Ok(None) => {}
                     Err(error) if outage::away(&error) => return Err(error),
                     Err(error) => {
