@@ -502,11 +502,9 @@ impl Standing {
 
     /// What was judged of this head, as a value.
     pub fn judgement(&self, head: &str, main: Option<&str>) -> Judgement {
-        let mut lines: Vec<_> = (1..=7).map(|n| self.judged(n)).collect();
         // Only a reason not to join makes a line of its own.
         let batch = self.rows.get(&9);
-        lines.push(Line {
-            item: 9,
+        let batch = Line {
             status: batch.map_or(judgement::Status::Holds, |row| row.status.into()),
             needed: Needed {
                 join: true,
@@ -515,7 +513,7 @@ impl Standing {
             record: batch.map_or("land singly".into(), |row| row.record.clone()),
             exception: None,
             needs: Vec::new(),
-        });
+        };
         let wrote = match &self.against {
             Some(Against::Writers(wrote)) => Some(wrote.clone()),
             _ => None,
@@ -524,7 +522,8 @@ impl Standing {
             head.into(),
             main.map(str::to_owned),
             wrote,
-            lines,
+            std::array::from_fn(|i| self.judged(i + 1)),
+            batch,
             self.gone,
         )
     }
@@ -540,7 +539,6 @@ impl Standing {
             _ => Vec::new(),
         };
         Line {
-            item,
             status: row.map_or(judgement::Status::Unjudged, |row| row.status.into()),
             needed: Needed {
                 // Without a flow a member needs everything but its own gate.

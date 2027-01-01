@@ -12,6 +12,10 @@ use serde_json::{Value, json};
 /// The item that tells of the ask itself. It is no part of a judgement.
 const ASK: usize = 8;
 
+/// The number in [NAMES] of each line, from 1. The last one only keeps a head from a train.
+const ITEMS: [usize; 8] = [1, 2, 3, 4, 5, 6, 7, 9];
+
+/// Whether the head can land, by the prerequisites of a landing alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Answer {
     Lands,
@@ -55,8 +59,6 @@ pub enum Need {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Line {
-    /// Its number in [NAMES], from 1.
-    pub item: usize,
     pub status: Status,
     pub needed: Needed,
     /// For people. Nothing acts on it.
@@ -77,18 +79,27 @@ impl Line {
     }
 }
 
+/// Made by [Self::new] alone, so that the answer is always that of the lines.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Judgement {
-    pub head: String,
+    head: String,
     /// The `main` that it was judged against.
-    pub main: Option<String>,
-    pub answer: Answer,
+    main: Option<String>,
+    answer: Answer,
     /// The families that wrote the change, where a review conflicts with them.
-    pub wrote: Option<Vec<String>>,
-    /// Each item but the ask, in order.
-    pub lines: Vec<Line>,
+    wrote: Option<Vec<String>>,
+    lines: [Line; ITEMS.len()],
     /// No override lands this head either.
-    pub gone: bool,
+    gone: bool,
+}
+
+/// The worst of these lines.
+fn answer<'a>(lines: impl Iterator<Item = &'a Line>) -> Answer {
+    lines.fold(Answer::Lands, |worst, line| match (worst, line.status) {
+        (Answer::Fails, _) | (_, Status::Fails) => Answer::Fails,
+        (_, Status::Missing | Status::Unjudged) => Answer::Waits,
+        (worst, Status::Holds) => worst,
+    })
 }
 
 /// What the status tells beside the judgement.
@@ -101,33 +112,35 @@ pub struct Told<'a> {
 }
 
 impl Judgement {
+    /// `proofs` are the prerequisites of a landing, in the order of [NAMES]. `batch` is
+    /// what keeps the head from a train.
     pub fn new(
         head: String,
         main: Option<String>,
         wrote: Option<Vec<String>>,
-        lines: Vec<Line>,
+        proofs: [Line; 7],
+        batch: Line,
         gone: bool,
     ) -> Self {
-        let any = |status| lines.iter().any(|l| l.status == status);
-        let answer = if any(Status::Fails) {
-            Answer::Fails
-        } else if any(Status::Missing) || any(Status::Unjudged) {
-            Answer::Waits
-        } else {
-            Answer::Lands
-        };
+        let answer = answer(proofs.iter());
+        let [a, b, c, d, e, f, g] = proofs;
         Self {
             head,
             main,
             answer,
             wrote,
-            lines,
+            lines: [a, b, c, d, e, f, g, batch],
             gone,
         }
     }
 
-    fn line(&self, item: usize) -> Option<&Line> {
-        self.lines.iter().find(|l| l.item == item)
+    pub fn answer(&self) -> Answer {
+        self.answer
+    }
+
+    /// The seven prerequisites, and what keeps the head from a train.
+    pub fn lines(&self) -> &[Line] {
+        &self.lines
     }
 
     /// Who asked and when, with the way past what is unmet (#4306) where it can land
@@ -138,8 +151,7 @@ impl Judgement {
         if let Some(word) = told.word {
             asked += &line(&format!(", at the owner's word from {word}"));
         }
-        let unmet = |l: &Line| l.item < ASK && l.status != Status::Holds;
-        if !self.gone && self.lines.iter().any(unmet) {
+        if !self.gone && self.answer != Answer::Lands {
             let (repo, pr, head) = (&ask.repo, ask.pr, &self.head);
             let way = format!(
                 ". Past what is unmet: hgl-ai land override merge {repo}#{pr} {head} --reason TEXT"
@@ -152,31 +164,31 @@ impl Judgement {
         line(&asked)
     }
 
-    fn summary(&self, ask: &LandAsk) -> String {
+    fn summary(&self, ask: &LandAsk, outcome: Answer) -> String {
         let named = |word: &str| {
-            let of = self.lines.iter().filter(|l| l.status.word() == word);
-            of.map(|l| NAMES[l.item - 1]).collect::<Vec<_>>().join(", ")
+            let of = ITEMS.iter().zip(&self.lines);
+            let of = of.filter(|(_, l)| l.status.word() == word);
+            of.map(|(n, _)| NAMES[n - 1]).collect::<Vec<_>>().join(", ")
         };
-        let said = match self.answer {
+        let said = match outcome {
             Answer::Fails => format!("fails: {}", named("fails")),
             Answer::Waits => format!("missing: {}", named("missing")),
             Answer::Lands => "all hold; land singly".into(),
         };
         // Include the result of the review check in the summary once the
         // pull request is known and the review has actually been judged.
-        let why = match (self.line(1), self.line(2)) {
-            (Some(pull), _) if pull.status != Status::Holds => Some(pull.shown()),
-            (_, Some(review)) if matches!(review.status, Status::Missing | Status::Fails) => {
-                Some(review.record.clone())
-            }
-            _ => None,
+        let [pull, review, ..] = &self.lines;
+        let why = match review.status {
+            _ if pull.status != Status::Holds => Some(pull.shown()),
+            Status::Missing | Status::Fails => Some(review.record.clone()),
+            Status::Holds | Status::Unjudged => None,
         };
         let said = why.map_or(said.clone(), |why| format!("{said} ({why})"));
         line(&format!(
             "{}#{} at {}: {said}",
             ask.repo,
             ask.pr,
-            &self.head[..12]
+            self.head.get(..12).unwrap_or(&self.head)
         ))
     }
 
@@ -191,10 +203,13 @@ impl Judgement {
                 "record":record
             })
         };
-        let rows = self.lines.iter().map(|l| row(l.item, l.status, l.shown()));
+        let rows = ITEMS.iter().zip(&self.lines);
+        let rows = rows.map(|(n, l)| row(*n, l.status, l.shown()));
         let mut lines: Vec<_> = rows.collect();
         lines.insert(ASK - 1, row(ASK, Status::Holds, self.asked(told)));
-        let outcome = match self.answer {
+        // The event has always counted what only keeps the head from a train as well.
+        let all = answer(self.lines.iter());
+        let outcome = match all {
             Answer::Lands => "ready",
             Answer::Waits => "not_ready",
             Answer::Fails => "fails",
@@ -205,7 +220,7 @@ impl Judgement {
             "head":self.head,
             "main":self.main,
             "outcome":outcome,
-            "summary":self.summary(ask),
+            "summary":self.summary(ask, all),
             "ready_too":[],
             "lines":lines,
             "request":ask.request,
@@ -263,8 +278,8 @@ mod tests {
     fn a_head_that_holds_lands_and_its_body_keeps_its_bytes() {
         let standing = judged(1..=7);
         let judgement = standing.judgement(HEAD, Some(MAIN));
-        assert_eq!(judgement.answer, Answer::Lands);
-        assert!(judgement.lines.iter().all(|l| l.status == Status::Holds));
+        assert_eq!(judgement.answer(), Answer::Lands);
+        assert!(judgement.lines().iter().all(|l| l.status == Status::Holds));
         let unit = GateUnit {
             unit: "lander".into(),
             platforms: vec!["linux-x86_64".into()],
@@ -302,16 +317,31 @@ mod tests {
     }
 
     #[test]
-    fn a_line_that_fails_or_keeps_it_from_a_train_decides_the_answer() {
+    fn what_only_keeps_a_head_from_a_train_leaves_the_answer_and_not_the_event() {
         let mut standing = judged(1..=7);
         standing.take::<()>(9, Err(on(9, "cannot join")));
+        assert!(standing.holds());
         let judgement = standing.judgement(HEAD, None);
-        assert_eq!(judgement.answer, Answer::Waits);
-        // What is set aside is a prerequisite, and a train is none.
+        assert_eq!(judgement.answer(), Answer::Lands);
+        assert_eq!(judgement.lines()[7].status, Status::Missing);
         let told: Value = serde_json::from_str(&body(&standing, &[])).unwrap();
+        assert_eq!(told["outcome"], "not_ready");
+        assert!(told["summary"].as_str().unwrap().contains("missing: batch"));
         let asked = told["lines"][7]["record"].as_str().unwrap();
         assert!(!asked.contains("override"), "{asked}");
         standing.take::<()>(7, Err(fails(7, "held")));
-        assert_eq!(standing.judgement(HEAD, None).answer, Answer::Fails);
+        assert_eq!(standing.judgement(HEAD, None).answer(), Answer::Fails);
+    }
+
+    #[test]
+    fn a_short_head_is_told_whole() {
+        let judgement = judged(1..=7).judgement("abc", None);
+        let told = judgement.status(&Told {
+            ask: &ask(),
+            word: None,
+            units: &[],
+            place: (1, 1),
+        });
+        assert_eq!(told["summary"], "demo#40 at abc: all hold; land singly");
     }
 }
