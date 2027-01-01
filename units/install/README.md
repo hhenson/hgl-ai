@@ -321,7 +321,7 @@ the command line.
    [program.seat-kimi.settings.usage]
    managed = "managed:kimi-code"
    default_region = "mainland"
-   regions = [{ name = "mainland", base = "https://api.kimi.com/coding/v1" }]
+   regions = [{ name = "mainland", base = "https://usage.example/v1" }]
    ```
 
    The host file is
