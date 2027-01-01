@@ -8,6 +8,7 @@ mod shell;
 use crate::adaptor::stamp::sha256_hex;
 use look::look;
 use shell::{Call, Unreadable};
+use std::{collections::HashMap, sync::LazyLock};
 
 /// The reviewed list. Its exact bytes are what [`digest`] hashes, so each rule that
 /// decides a command is a row. Raise `rules` when the code that reads the rows changes
@@ -35,11 +36,13 @@ use shell::{Call, Unreadable};
 /// | `stop PROGRAM OPTIONS` | Options after which the rest is a text or a file. |
 /// | `exec PROGRAM WORDS` | Runs the command from each of these words to `;`, or to `+` after `{}`. |
 /// | `data PROGRAM WORDS` | Its arguments are never a command. |
+/// | `holds PROGRAM STARTS` | An argument with such a start can hold a command, so it makes the `data` row unreadable. A letter is a short option, also among others. |
+/// | `unclear PROGRAMS` | Unreadable, unless a `data` row has the command. |
 ///
 /// A `pin` is the SHA-256 of the file's exact bytes. Add the new one before the script
 /// changes, and remove the old one once no published base has it.
 pub const LIST: &str = "\
-rules 11
+rules 12
 command check cargo fmt --check
 command check cargo fmt --all -- --check
 command check cargo fmt --check && rustfmt --edition 2024 --check src/lib.rs
@@ -77,13 +80,34 @@ tests - python -m pytest
 tests - python3 -m unittest
 tests - python3 -m pytest
 tests - npm test
+tests - npm t
+tests - npm tst
+tests - npm tes
 tests - npm run test
+tests - npm run-script test
+tests - npm rum test
+tests - npm urn test
+tests - npm install-test
+tests - npm it
+tests - npm install-ci-test
+tests - npm cit
+tests - npm clean-install-test
+tests - npm sit
+tests - yarn test
+tests - yarn run test
+tests - pnpm test
+tests - pnpm t
+tests - pnpm run test
+tests - bun test
+tests - deno test
+tests - dotnet test
+tests - swift test
 tests - ctest
 tests - pytest
 target make test
 target make check
 target ninja test
-option-values --config -C -Z --color --prefix -W -X
+option-values --config -C -Z --color --prefix -W -X -w --workspace
 keywords if then else elif do while until !
 shell sh sh
 shell sh bash
@@ -91,7 +115,10 @@ shell sh dash
 shell sh zsh
 shell pwsh pwsh
 shell pwsh powershell
+shell cmd cmd
 shell eval eval
+shell eval iex
+shell eval invoke-expression
 shell source source
 shell source .
 shell trap trap
@@ -111,6 +138,7 @@ wrapper xargs 0
 wrapper caffeinate 0
 wrapper rustup 1 run
 wrapper flock 1
+wrapper call 0
 wrapper cmake 0 -E env
 wrapper hgl-ai -- cap
 assigns env
@@ -166,13 +194,33 @@ data rm
 data mkdir
 data cat
 data grep
-data git
+data git --version
+data git add
+data git apply
+data git cat-file
+data git checkout
+data git clone
+data git describe
+data git diff
+data git fetch
+data git hash-object
+data git init
+data git log
+data git ls-files
+data git restore
+data git rev-parse
+data git show
+data git status
+data git switch
+data git submodule init
+data git submodule status
+data git submodule sync
+data git submodule update
 data chmod
 data ls
 data touch
 data ln
 data tar
-data sed
 data head
 data tail
 data wc
@@ -181,6 +229,9 @@ data cmp
 data sha256sum
 data shasum
 data shellcheck
+holds git c u --conf --up ext::
+holds tar I F --to-c --ch --us --info --new-v --rsh --rmt
+unclear git start
 ";
 
 /// What a command does in a compile-only build: `compile` of a recipe's step.
@@ -381,7 +432,8 @@ impl Step<'_> {
         let named = self.cargo_parser || matches!(self.name, "compile" | "build" | "pack");
         let candidate = named || self.mark.is_some();
         let Ok((calls, seen)) = look(self.run) else {
-            let hint = self.run.contains("cargo") || scripts().any(|(_, s)| self.run.contains(s));
+            let run = look::folded(self.run);
+            let hint = run.contains("cargo") || scripts().any(|(_, s)| run.contains(s));
             return if candidate || hint {
                 Err(Refused::Unreadable(name()))
             } else {
@@ -431,11 +483,15 @@ impl Step<'_> {
 }
 
 /// The rows of one sort, without its name.
-fn rows(sort: &str) -> impl Iterator<Item = &'static str> {
-    LIST.lines().filter_map(move |row| {
-        let (name, rest) = row.split_once(' ')?;
-        (name == sort).then_some(rest)
-    })
+fn rows(sort: &str) -> impl Iterator<Item = &'static str> + use<> {
+    static ROWS: LazyLock<HashMap<&str, Vec<&str>>> = LazyLock::new(|| {
+        let mut sorts: HashMap<_, Vec<_>> = HashMap::new();
+        for (sort, row) in LIST.lines().filter_map(|row| row.split_once(' ')) {
+            sorts.entry(sort).or_default().push(row);
+        }
+        sorts
+    });
+    ROWS.get(sort).into_iter().flatten().copied()
 }
 
 /// Whether a row of this sort is a set of words with this one.

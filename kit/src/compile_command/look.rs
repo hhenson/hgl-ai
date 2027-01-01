@@ -44,12 +44,12 @@ impl Seen {
         // The arguments of a shell, a function or `set` are not followed. They can be any
         // part of a command, unless it only takes data. `for` hands them on.
         let only_data = matches!(&call.words[..], [name, rest @ ..]
-            if name != "for" && is_data(name, rest));
+            if name != "for" && takes_data(name, rest));
         if call.positional && !only_data {
             return Err(Unreadable);
         }
         self.command(after_prefix(&call.words), depth)?;
-        let data = |words: &[String]| matches!(words, [name, rest @ ..] if is_data(name, rest));
+        let data = |words: &[String]| matches!(words, [name, rest @ ..] if takes_data(name, rest));
         // The program can run what it reads.
         self.script |= call.inputs.iter().any(|file| is_script(file)) && !data(&call.words);
         Ok(())
@@ -82,7 +82,15 @@ impl Seen {
         }
         self.script |= is_script(program);
         if is_data(program, arguments) {
-            return Ok(());
+            return if holds_command(program, arguments) {
+                Err(Unreadable)
+            } else {
+                Ok(())
+            };
+        }
+        let mut unclear = rows("unclear").flat_map(|row| row.split(' '));
+        if unclear.any(|name| is_program(program, name)) {
+            return Err(Unreadable);
         }
         if is_partly_expanded(program) {
             return Err(Unreadable);
@@ -110,7 +118,9 @@ impl Seen {
             return Err(Unreadable);
         } else if is_program(program, "cargo") {
             self.cargo = true;
-        } else if !is_runner(program) {
+        } else if is_runner(program) {
+            self.quoted(arguments)?;
+        } else {
             self.unknown(arguments, depth)?;
         }
         Ok(())
@@ -122,17 +132,20 @@ impl Seen {
     /// can be a value, as in `--entrypoint bash -e A=b`. So each word is looked at, also
     /// after the text of a shell.
     fn unknown(&mut self, arguments: &[String], depth: usize) -> Result<(), Unreadable> {
+        self.quoted(arguments)?;
         self.found |= arguments.iter().any(|word| word.contains(FOUND));
         for (at, word) in arguments.iter().enumerate() {
             let rest = &arguments[at + 1..];
             self.script |= is_script(word);
             let shell = rows("shell")
                 .filter_map(|row| row.split_once(' '))
-                .find(|(sort, name)| matches!(*sort, "sh" | "pwsh") && is_program(word, name));
+                .find(|(sort, name)| {
+                    matches!(*sort, "sh" | "pwsh" | "cmd") && is_program(word, name)
+                });
             if let Some((sort, _)) = shell
                 && rest
                     .first()
-                    .is_some_and(|word| word.starts_with(['-', '+']) || word.contains(FOUND))
+                    .is_some_and(|word| word.starts_with(['-', '+', '/']) || word.contains(FOUND))
             {
                 let depth = depth.checked_sub(1).ok_or(Unreadable)?;
                 self.shell(sort, rest, depth)?;
@@ -148,6 +161,79 @@ impl Seen {
             }
         }
         Ok(())
+    }
+
+    /// An argument with a space can be a text that the program runs, as in `watch 'cargo
+    /// test'` or `awk 'BEGIN { system("cargo test") }'`. Its language is not known, so a
+    /// Cargo or test command and a listed script count anywhere in it.
+    fn quoted(&mut self, arguments: &[String]) -> Result<(), Unreadable> {
+        let texts = arguments
+            .iter()
+            .filter(|word| word.contains(char::is_whitespace));
+        for part in texts.flat_map(|text| text.split([';', '|', '&', '\n'])) {
+            let words: Vec<_> = part
+                .split(|c: char| !(c.is_alphanumeric() || "._-+$".contains(c)))
+                .filter(|word| !word.is_empty())
+                .map(str::to_owned)
+                .collect();
+            self.words += words.len();
+            if self.words > WORDS {
+                return Err(Unreadable);
+            }
+            for (at, word) in words.iter().enumerate() {
+                let rest = &words[at + 1..];
+                self.script |= is_script(word);
+                if !is_runner(word) {
+                    continue;
+                }
+                // `pytest >= 7` is the version of a package.
+                let version = rest
+                    .first()
+                    .is_some_and(|next| next.starts_with(|c: char| c.is_ascii_digit()));
+                if runs_tests(word, rest, false) {
+                    self.tests |= !(is_lone(word) && version);
+                } else if is_program(word, "cargo")
+                    && let Some(next) = rest.first()
+                {
+                    self.cargo |= rows("cargo").any(|row| row.split(' ').next() == Some(next));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The text of `cmd /C TEXT`.
+    fn cmd(&mut self, mut arguments: &[String], depth: usize) -> Result<(), Unreadable> {
+        while let [word, rest @ ..] = arguments {
+            // Git's shell on Windows needs `//C`.
+            let option = word.strip_prefix('/').ok_or(Unreadable)?;
+            let option = option.trim_start_matches('/');
+            arguments = rest;
+            if !option.starts_with(['c', 'C', 'k', 'K', 'r', 'R']) {
+                // `/S/C` are two options.
+                if option.is_empty() || option.contains('/') {
+                    return Err(Unreadable);
+                }
+                continue;
+            }
+            let text = format!("{} {}", &option[1..], rest.join(" "));
+            // It has escapes, variables and comments of its own. Only a text that it reads
+            // as a shell does is followed.
+            let plain = |c: char| c.is_alphanumeric() || " \t-_./\\:\"=&|+<>".contains(c);
+            if !text.chars().all(plain) {
+                return Err(Unreadable);
+            }
+            for call in shell::read(&text)? {
+                let first = call.words.first().map(|word| folded(word));
+                if matches!(first.as_deref(), Some("if" | "for")) {
+                    return Err(Unreadable);
+                }
+                self.call(&call, depth)?;
+            }
+            return Ok(());
+        }
+        // It reads its commands from standard input.
+        Err(Unreadable)
     }
 
     /// The commands of `find`: each from a word of its `exec` row to `;`, or to a `+`
@@ -301,7 +387,7 @@ impl Seen {
         }
         // `xargs` adds arguments that the text does not show. They can name a subcommand, a
         // target or a whole command, unless the program only takes data.
-        let data = || matches!(command, [name, rest @ ..] if is_data(name, rest));
+        let data = || matches!(command, [name, rest @ ..] if takes_data(name, rest));
         if wrapper.name == "xargs" && !command.is_empty() && !data() {
             return Err(Unreadable);
         }
@@ -311,6 +397,7 @@ impl Seen {
     fn shell(&mut self, sort: &str, arguments: &[String], depth: usize) -> Result<(), Unreadable> {
         match sort {
             "eval" => self.text(&arguments.join(" "), depth),
+            "cmd" => self.cmd(arguments, depth),
             // It runs the text later. `-` resets, and the options only print. After `--` a
             // text can start with a dash.
             "trap" => match arguments {
@@ -542,8 +629,13 @@ fn is_assignment(word: &str) -> bool {
 }
 
 fn is_script(word: &str) -> bool {
-    let base = |path: &str| path.rsplit(['/', '\\']).next().map(str::to_owned);
-    scripts().any(|(_, path)| base(word) == base(path) || base(&unescaped(word)) == base(path))
+    // Windows leaves out dots and spaces at the end of a name.
+    fn base(path: &str) -> &str {
+        let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+        name.trim_end_matches(['.', ' '])
+    }
+    let is = |word: &str| scripts().any(|(_, path)| folds(base(word)).eq(folds(base(path))));
+    is(word) || word.contains('\\') && is(&unescaped(word))
 }
 
 /// The word as `sh` reads it. The reader keeps a backslash before a letter.
@@ -551,14 +643,35 @@ fn unescaped(word: &str) -> String {
     word.replace('\\', "")
 }
 
+/// One form of the names that differ in case alone. Windows and macOS take each for the
+/// same file.
+pub(super) fn folded(word: &str) -> String {
+    folds(word).collect()
+}
+
+fn folds(word: &str) -> impl Iterator<Item = char> {
+    let upper = word.chars().flat_map(char::to_uppercase);
+    upper.flat_map(char::to_lowercase)
+}
+
+/// The name of a program without its directory and the suffix that Windows adds.
+fn program_name(word: &str) -> &str {
+    let name = word.rsplit(['/', '\\']).next().unwrap_or(word);
+    let name = name.trim_end_matches(['.', ' ']);
+    let suffixes = [".exe", ".cmd", ".bat", ".com"];
+    let suffix = suffixes.iter().find(|suffix| {
+        let at = name.len().checked_sub(suffix.len());
+        at.and_then(|at| name.get(at..))
+            .is_some_and(|end| end.eq_ignore_ascii_case(suffix))
+    });
+    &name[..name.len() - suffix.map_or(0, |suffix| suffix.len())]
+}
+
 fn is_program(word: &str, program: &str) -> bool {
-    let is = |word: &str| {
-        let name = word.rsplit(['/', '\\']).next().unwrap_or(word);
-        name.strip_suffix(".exe").unwrap_or(name) == program
-    };
+    let is = |word: &str| folds(program_name(word)).eq(program.chars());
     // `$CARGO` and `${CARGO:-cargo}` are Cargo.
     is(word)
-        || is(&unescaped(word))
+        || word.contains('\\') && is(&unescaped(word))
         || program == "cargo"
             && word.starts_with('$')
             && word.to_ascii_lowercase().contains(program)
@@ -583,14 +696,51 @@ fn is_lone(word: &str) -> bool {
     })
 }
 
-/// Whether no argument of the command is a command.
+/// Whether a `data` row has the command.
 fn is_data(program: &str, arguments: &[String]) -> bool {
     let arguments: Vec<_> = arguments.iter().map(|word| unescaped(word)).collect();
     rows("data").any(|row| {
         let mut row = row.split(' ');
-        let named = row.next().is_some_and(|name| is_program(program, name));
-        named && has_action(&arguments, &row.collect::<Vec<_>>(), false)
+        // `Echo` can be another program than `echo`.
+        let named = row.next() == Some(program_name(program));
+        let action: Vec<_> = row.collect();
+        // A variable before the action can be another action.
+        let mut before = arguments
+            .iter()
+            .take_while(|word| Some(&&word[..]) != action.first());
+        let mut value = false;
+        let open = !action.is_empty()
+            && before.any(|word| {
+                let open = !value && word.starts_with('$');
+                value = !value && in_set("option-values", word);
+                open
+            });
+        named && !open && has_action(&arguments, &action, false)
     })
+}
+
+/// Whether an argument of a `data` command can hold a command, as in `tar --to-command=X`.
+fn holds_command(program: &str, arguments: &[String]) -> bool {
+    let starts = options_of("holds", program);
+    arguments.iter().enumerate().any(|(at, word)| {
+        let word = unescaped(word);
+        // The first argument of `tar` can be its options without a dash.
+        let short = word.starts_with('-') && !word.starts_with("--")
+            || at == 0 && !word.starts_with('-') && is_program(program, "tar");
+        starts.iter().any(|start| {
+            if start.len() == 1 {
+                short && word.contains(start)
+            } else {
+                word.starts_with(start)
+            }
+        })
+    })
+}
+
+/// Whether no argument of the command can be a command, also one that the text does not
+/// show.
+fn takes_data(program: &str, arguments: &[String]) -> bool {
+    is_data(program, arguments) && options_of("holds", program).is_empty()
 }
 
 /// Whether the shell or `find` can make another word of it, or the shell several.
@@ -675,7 +825,10 @@ fn starts_action(words: &[String], action: &[&str], expanded: bool) -> bool {
         return true;
     }
     if word == want {
-        return starts_action(words, action, expanded);
+        // Options can also stand between two words, as in `npm run --silent test`.
+        let between = !want.starts_with('-') && !action.is_empty();
+        return starts_action(words, action, expanded)
+            || between && has_action(words, action, expanded);
     }
     // `-m NAME` is also `-mNAME`, and `-Bm NAME` after other short options.
     let short = want.strip_prefix('-').filter(|want| want.len() == 1);
