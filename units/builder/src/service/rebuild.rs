@@ -449,12 +449,12 @@ impl Worker {
         }
         let request = &old["asked"]["request"];
         let choice = self
-            .choose_ready(hub, request, &Value::Null, For::Recovery)
+            .choose_ready(hub, old, &Value::Null, For::Recovery)
             .await?;
         if choice["host"] != self.lane.cfg.host {
             return Ok(false);
         }
-        self.verify_ready(hub, &request["body"], &Value::Null, For::Recovery)
+        self.verify_ready(hub, request, &Value::Null, For::Recovery)
             .await?;
         // All of it again: the choice took its time.
         let current = get(hub, id).await?.value;

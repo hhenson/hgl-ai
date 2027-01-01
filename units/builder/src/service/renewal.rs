@@ -289,8 +289,8 @@ impl Worker {
         if known {
             // Submitted again as it is.
         } else if accepted::is_placed(old) && m.env.kind != "req.builder.again" {
-            let b = asked_body(&r["asked"]);
-            self.verify_ready(h.as_ref(), b, &Value::Null, ready::For::Same)
+            let request = &r["asked"]["request"];
+            self.verify_ready(h.as_ref(), request, &Value::Null, ready::For::Same)
                 .await?;
             r[accepted::reason_key(old)] = "fresh build on the original artifact host".into();
         } else {

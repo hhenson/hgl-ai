@@ -118,17 +118,22 @@ impl Worker {
         }
         // An author can build a unit that no host has a recipe of yet, and tests that only the
         // commit has. Such a build goes its former way.
-        Ok(ready || self.has_pair(h, b, For::Ask).await?)
+        Ok(ready || self.has_pair(h, request, For::Ask).await?)
     }
 
-    /// The builder and tester pairs that can serve the Ready or the author's build `b` now.
+    /// The builder and tester pairs that can serve the Ready or the author's build of
+    /// `request` now.
     pub(in crate::service) async fn candidates(
         &self,
         h: &dyn Hub,
-        b: &Value,
+        request: &Value,
         resolved: &Value,
         wanted: For,
     ) -> Result<Vec<Value>> {
+        let b = &request["body"];
+        // It decides which steps a named one brings along. The author's own host does not come
+        // first by it: each look below names a platform.
+        let sender = request["env"]["sender"].as_str();
         let (rows, _, refusing) = self.inventory(h, &Target::Request(None)).await?;
         let now = alive::hub_now(h, &self.lane.cfg.host).await?;
         let (repo, unit) = (field(b, "repo")?, field(b, "unit")?);
@@ -163,7 +168,7 @@ impl Worker {
             narrowed["arch"] = cpu.into();
             let target = Target::Pair(host, resolved, &installed);
             let plan = self
-                .select_plan(h, &narrowed, None, target, None, b["issue"].as_u64())
+                .select_plan(h, &narrowed, sender, target, None, b["issue"].as_u64())
                 .await;
             let plan = match plan {
                 Ok(plan) => plan,
@@ -198,9 +203,10 @@ impl Worker {
             ) {
                 let build = match &tests {
                     None => build,
-                    Some(tests) => match tests.tighter(host, build) {
-                        Some(build) => build,
-                        None => continue,
+                    // Without a TEST slot it would never start there.
+                    Some(tests) => match self.test_slots_of(h, host, epoch, repo).await? {
+                        0 => continue,
+                        slots => tests.tighter(host, slots, build),
                     },
                 };
                 let pair = json!({"host":host,"platform":os,"build":build,"test":test});
@@ -218,31 +224,32 @@ impl Worker {
         Ok(found.into_iter().map(|(.., pair)| pair).collect())
     }
 
-    /// Whether there is a pair for the Ready `b` now.
+    /// Whether there is a pair for the build of `request` now.
     pub(in crate::service) async fn has_pair(
         &self,
         h: &dyn Hub,
-        b: &Value,
+        request: &Value,
         wanted: For,
     ) -> Result<bool> {
-        let pairs = self.candidates(h, b, &Value::Null, wanted).await?;
+        let pairs = self.candidates(h, request, &Value::Null, wanted).await?;
         Ok(!pairs.is_empty())
     }
 
-    /// Ask the coordinator which pair gets the build of `request`. An author's own goes to a
+    /// Ask the coordinator which pair gets the build `of`. An author's own goes to a
     /// host that has compiled the change before, if it starts soon there.
     pub(in crate::service) async fn choose_ready(
         &self,
         h: &dyn Hub,
-        request: &Value,
+        of: &Value,
         resolved: &Value,
         wanted: For,
     ) -> Result<Value> {
+        let request = &of["asked"]["request"];
         let b = &request["body"];
-        let candidates = self.candidates(h, b, resolved, wanted).await?;
+        let candidates = self.candidates(h, request, resolved, wanted).await?;
         ensure!(!candidates.is_empty(), NO_PAIR);
         if superseded::author_asks(request)
-            && let Some(choice) = self.warm(h, request, &candidates).await?
+            && let Some(choice) = self.warm(h, of, &candidates).await?
         {
             return Ok(choice);
         }
@@ -287,12 +294,12 @@ impl Worker {
     pub(in crate::service) async fn verify_ready(
         &self,
         h: &dyn Hub,
-        b: &Value,
+        request: &Value,
         resolved: &Value,
         wanted: For,
     ) -> Result<()> {
-        self.refresh_inputs(h, b).await?;
-        let pairs = self.candidates(h, b, resolved, wanted).await?;
+        self.refresh_inputs(h, &request["body"]).await?;
+        let pairs = self.candidates(h, request, resolved, wanted).await?;
         ensure!(
             pairs.iter().any(|r| r["host"] == *self.lane.cfg.host),
             NOT_ELIGIBLE

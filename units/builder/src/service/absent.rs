@@ -353,12 +353,12 @@ impl Worker {
         if !over && accepted::is_placed(&row) {
             let request = &row["asked"]["request"];
             let choice = self
-                .choose_ready(hub, request, &resolved, For::Recovery)
+                .choose_ready(hub, &row, &resolved, For::Recovery)
                 .await?;
             if choice["host"] != here {
                 return Ok(());
             }
-            self.verify_ready(hub, &request["body"], &resolved, For::Recovery)
+            self.verify_ready(hub, request, &resolved, For::Recovery)
                 .await?;
             r[accepted::reason_key(&row)] = choice["reason"].clone();
         } else if !over {

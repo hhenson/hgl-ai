@@ -9,7 +9,6 @@ const SAMPLE: usize = 20;
 
 /// The TEST slots of one repository by host, and the builds that use them or wait for them.
 pub(super) struct Tests {
-    limits: Value,
     repo: String,
     rows: hgl_ai_kit::HeldDocs,
 }
@@ -19,6 +18,14 @@ fn host_of(r: &Value) -> Option<&str> {
     match accepted::is_unplaced(r) {
         true => r["placing"]["choice"]["host"].as_str(),
         false => r["host"].as_str(),
+    }
+}
+
+/// How long a new build waits for the checkout of its task, which one build has at a time.
+fn wait_in_turn(before: usize, usual: Option<Duration>) -> Option<Duration> {
+    match u32::try_from(before).unwrap_or(u32::MAX) {
+        0 => Some(Duration::ZERO),
+        before => Some(usual?.saturating_mul(before)),
     }
 }
 
@@ -57,10 +64,9 @@ fn usual<'a>(rows: impl Iterator<Item = &'a Value>, host: &str, repo: &Value) ->
 }
 
 impl Tests {
-    /// `build`, the counts of all places of `host`, or those of its TEST slots where these are
-    /// the fuller ones. `None`: no build of an author starts there.
-    pub(super) fn tighter(&self, host: &str, build: Value) -> Option<Value> {
-        let slots = self.limits[host][&self.repo].as_u64().filter(|n| *n > 0)?;
+    /// `build`, the counts of all places of `host`, or those of its TEST `slots` where these
+    /// are the fuller ones.
+    pub(super) fn tighter(&self, host: &str, slots: u64, build: Value) -> Value {
         let (mut used, mut waiting) = (0u64, 0u64);
         for r in self.rows.values().map(|d| &d.value) {
             if pending(r) && queue::test_repo(r) == Some(&self.repo) && host_of(r) == Some(host) {
@@ -74,43 +80,59 @@ impl Tests {
         let ((all, before), (own, same)) = (line(&build), line(&tests));
         let fuller =
             u128::from(same + 1) * u128::from(all) > u128::from(before + 1) * u128::from(own);
-        Some(if fuller { tests } else { build })
+        if fuller { tests } else { build }
     }
 }
 
 impl Worker {
     pub(super) async fn tests(&self, h: &dyn Hub, repo: &str) -> Result<Tests> {
-        let rules = h.doc_get("doc.rules.rules").await?;
         Ok(Tests {
-            limits: rules.map_or(Value::Null, |d| d.value["builder"]["test_slots"].clone()),
             repo: repo.to_owned(),
             rows: self.history(h).await?,
         })
     }
 
-    /// The choice of a host among `candidates` that holds compiled files of the change that
-    /// `request` is for, the last one first. `None`: there is none, or each has a longer wait
-    /// than `warm_wait`.
-    pub(super) async fn warm(
+    /// The TEST slots for `repo` that are in force at `host`, by the start `owner` of its
+    /// builder. The rules can ask for others that it refused, or has not read yet.
+    pub(super) async fn test_slots_of(
         &self,
         h: &dyn Hub,
-        request: &Value,
+        host: &str,
+        owner: i64,
+        repo: &str,
+    ) -> Result<u64> {
+        if host == self.lane.cfg.host {
+            return Ok(self.slots.test_slots(repo).into());
+        }
+        let shown = h.doc_get(&format!("{}{host}", resources::IN_FORCE)).await?;
+        let shown = shown.filter(|d| d.value["owner"] == owner);
+        let slots = shown.and_then(|d| d.value["in_force"]["set"]["test_slots"][repo].as_u64());
+        Ok(slots.unwrap_or(0))
+    }
+
+    /// The choice of a host among `candidates` that holds compiled files for the build `of`,
+    /// the last one first. `None`: there is none, each has a longer wait than `warm_wait`, or
+    /// the build uses none.
+    pub(in crate::service) async fn warm(
+        &self,
+        h: &dyn Hub,
+        of: &Value,
         candidates: &[Value],
     ) -> Result<Option<Value>> {
         let most = self.lane.cfg.waits.get().warm_wait;
-        let b = &request["body"];
-        let about = &request["env"]["about"]["issue"];
-        let Some(task) = about.as_u64().or_else(|| b["issue"].as_u64()) else {
+        let task = task_issue(of);
+        if task.is_none() || crate::lane::gates::cold(of) {
             return Ok(None);
-        };
+        }
         let history = self.history(h).await?;
         let rows = || history.values().map(|d| &d.value);
         let mut holders: Vec<_> = rows()
             .filter(|r| {
                 (judged(r) || r["status"] == "running")
-                    && r["repo"] == b["repo"]
-                    && r["unit"] == b["unit"]
-                    && task_issue(r) == Some(task)
+                    && r["repo"] == of["repo"]
+                    && r["unit"] == of["unit"]
+                    && task_issue(r) == task
+                    && crate::lane::warms_task(r)
                     // Its files went with the task's place, or are another build's.
                     && r["gone"] != true
                     && r["reused"].is_null()
@@ -127,8 +149,17 @@ impl Worker {
                 continue;
             }
             let counts = &pair["build"];
-            let Some(wait) = wait(counts, usual(rows(), host, &b["repo"])).filter(|w| *w <= most)
-            else {
+            // Each other build of the task there, but for those that this one ends.
+            let same = rows().filter(|r| {
+                pending(r)
+                    && r["id"] != of["id"]
+                    && host_of(r) == Some(host)
+                    && queue::tree(r) == queue::tree(of)
+                    && !superseded::rivals(of, r)
+            });
+            let usual = usual(rows(), host, &of["repo"]);
+            let waits = wait(counts, usual).zip(wait_in_turn(same.count(), usual));
+            let Some(wait) = waits.map(|(a, b)| a.max(b)).filter(|w| *w <= most) else {
                 continue;
             };
             let reason = format!(

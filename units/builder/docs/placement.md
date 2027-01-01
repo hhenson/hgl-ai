@@ -98,12 +98,15 @@ A named host or tree keeps its route, and so does a build for Windows alone.
 The coordinator ranks the same pairs, with these differences:
 
 - The recipe is that of the commit where this builder knows it, else the one that is installed on the host in question.
-- A host counts only with a TEST slot for the repository (`builder.test_slots.<host>.<repo>`).
+- A host counts only with a TEST slot for the repository (`builder.test_slots.<host>.<repo>`) that its builder has in force.
   Its builds are counted by all its places or by these slots, whichever are fuller.
 - A host that has compiled this unit of the task before, and still has the files, comes first, the last one before older ones.
   It gets the build without a question to the coordinator if the expected wait there is at most `waits.warm_wait`.
   That wait is how many builds have to end first, times the median time of the last 20 builds of the repository there, over the places.
-  Where nothing tells that time, only a host with a free place is preferred.
+  Each other build of the task there, which has the one checkout first, adds that time once, and the longer of the two waits counts.
+  Where nothing tells that time, only a host where it starts at once is preferred.
+- A build in a copy of the checkout, and one with an output directory of its own (`cold`, `measurement`, `fresh`), makes no host such a one.
+  Nor does a build of the second kind look for one.
 - Without a pair the build goes its former way, to the author's own host where that can run it.
   So do a unit that no host has a recipe of yet, and a step that only the commit has where its recipe is not known here.
 

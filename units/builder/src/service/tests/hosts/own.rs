@@ -3,7 +3,9 @@
 use super::absent::{later, patience, rescuer};
 use super::away::stop;
 use super::newer::{NEW, of_author};
-use super::ready_placement::{accept, answer, enable, look, offer, pairs, setup};
+use super::ready_placement::{
+    accept, answer, answer_by, enable, installs, look, offer, pairs, setup,
+};
 use super::*;
 use crate::service::{accepted::is_unplaced, ready::For};
 use crate::waits::Waits;
@@ -20,21 +22,32 @@ fn open(id: &str, head: &str) -> Message {
     ask
 }
 
-/// The TEST slots for the repository, by host.
-async fn slots(memory: &MemoryHub, hosts: &[(&str, u32)]) {
-    let rows: serde_json::Map<_, _> = (hosts.iter())
-        .map(|(host, n)| (host.to_string(), json!({"demo":n})))
-        .collect();
-    let rules = memory.connect("rules");
-    let value = json!({"builder":{"test_slots":rows}});
-    owner::replace(&rules, "doc.rules.rules", value)
-        .await
-        .unwrap();
+/// The TEST slots for the repository that are in force, by host. Each of `workers` has its own.
+async fn slots(memory: &MemoryHub, workers: &[&Worker], hosts: &[(&str, u32)]) {
+    for (host, n) in hosts {
+        let h = memory.connect(&format!("builder.{host}"));
+        let name = format!("doc.builder.resources.{host}");
+        let shown = h.doc_get(&name).await.unwrap();
+        let mut shown = shown.map_or(json!({"host":host,"owner":0}), |d| d.value);
+        shown["in_force"]["set"] = json!({"test_slots":{"demo":n}});
+        owner::replace(&h, &name, shown).await.unwrap();
+        for worker in workers.iter().filter(|w| w.lane.cfg.host == *host) {
+            let tests = BTreeMap::from([("demo".to_owned(), *n)]);
+            worker.slots.resize(worker.slots.limit(), tests);
+        }
+    }
 }
 
-/// Each site knows all the others.
-async fn fleet_of_three(memory: &MemoryHub) -> Vec<Site> {
-    let mut sites = Vec::new();
+/// Take the one place of `worker`, so that no build of a test begins.
+async fn busy(worker: &Worker) -> queue::Hold {
+    let hold = worker.slots.acquire().await.unwrap();
+    assert_eq!(worker.slots.available_permits(), 0);
+    hold
+}
+
+/// Each site knows all the others, and has two TEST slots.
+async fn fleet_of_three(memory: &MemoryHub) -> (Vec<Site>, Vec<queue::Hold>) {
+    let (mut sites, mut holds) = (Vec::new(), Vec::new());
     for host in HOSTS {
         let mut site = Site::new(memory, host).await;
         let mut cfg = site.worker.lane.cfg.clone();
@@ -52,17 +65,15 @@ async fn fleet_of_three(memory: &MemoryHub) -> Vec<Site> {
         site.worker = Worker::new(lane);
         enable(&site);
         site.worker.admit();
+        holds.push(busy(&site.worker).await);
+        slots(memory, &[&site.worker], &[(host, 2)]).await;
         sites.push(site);
     }
-    sites
+    (sites, holds)
 }
 
 /// The coordinator, which takes the candidate with the least work for its places.
 async fn rank(memory: &MemoryHub) -> Message {
-    let coordinator = memory.connect("coordinator");
-    let mut stream = coordinator.requests("coordinator").await.unwrap();
-    let got = stream.next().await.unwrap().unwrap();
-    let m = got.message.as_ref().unwrap().clone();
     let pressure = |pair: &Value| {
         let of = |work: &Value| {
             let count = |k: &str| work[k].as_u64().unwrap();
@@ -70,15 +81,12 @@ async fn rank(memory: &MemoryHub) -> Message {
         };
         of(&pair["build"]).max(of(&pair["test"]))
     };
-    let pairs = m.body["candidates"].as_array().unwrap();
-    let best = pairs.iter().min_by_key(|pair| pressure(pair)).unwrap();
-    let choice = json!({"host":best["host"],"reason":"ranked"});
-    coordinator
-        .answer(&m, Reply::value(choice).body(&m.env.id))
-        .await
-        .unwrap();
-    got.ack().await.unwrap();
-    m
+    answer_by(memory, |m| {
+        let pairs = m.body["candidates"].as_array().unwrap();
+        let best = pairs.iter().min_by_key(|pair| pressure(pair)).unwrap();
+        json!({"host":best["host"],"reason":"ranked"})
+    })
+    .await
 }
 
 /// Build `ask`, and give its host, why, and the hosts that the coordinator was asked about.
@@ -136,8 +144,7 @@ async fn queues(memory: &MemoryHub, clock: &ScriptedClock, waiting: [u32; 3]) {
 #[tokio::test(start_paused = true)]
 async fn an_author_who_asks_five_times_gets_room_and_then_the_compiled_files() {
     let (memory, clock) = setup();
-    let sites = fleet_of_three(&memory).await;
-    slots(&memory, &HOSTS.map(|host| (host, 2))).await;
+    let (sites, _busy) = fleet_of_three(&memory).await;
     let ask = |n: u64| {
         let mut ask = open(&format!("20261218-16{n:02}00-4c2a19"), &format!("{n:040x}"));
         ask.env.id = format!("ask-{n}");
@@ -183,8 +190,7 @@ async fn an_author_who_asks_five_times_gets_room_and_then_the_compiled_files() {
 async fn the_wait_for_which_an_author_keeps_the_compiled_files_is_a_live_setting() {
     for (seconds, warm) in [(119, false), (120, true)] {
         let (memory, clock) = setup();
-        let sites = fleet_of_three(&memory).await;
-        slots(&memory, &HOSTS.map(|host| (host, 2))).await;
+        let (sites, _busy) = fleet_of_three(&memory).await;
         queues(&memory, &clock, [8, 3, 0]).await;
         let first = open(FIRST, &"a".repeat(40));
         assert_eq!(build(&memory, &sites, &first).await.0, THIRD_HOST);
@@ -207,7 +213,7 @@ async fn the_wait_for_which_an_author_keeps_the_compiled_files_is_a_live_setting
 async fn what_is_not_placed_by_room_keeps_its_former_way() {
     let (memory, _) = setup();
     let a = Site::new(&memory, LINUX).await;
-    slots(&memory, &[(LINUX, 1), (MAC, 1)]).await;
+    slots(&memory, &[&a.worker], &[(LINUX, 1), (MAC, 1)]).await;
     offer(&memory, LINUX, json!(["demo"]), 8).await;
     offer(&memory, MAC, json!(["demo"]), 0).await;
     let h = a.h.as_ref();
@@ -247,12 +253,27 @@ async fn a_host_counts_by_its_test_slots() {
     offer(&memory, MAC, json!(["demo"]), 0).await;
     let (h, ask) = (a.h.as_ref(), open(FIRST, &"a".repeat(40)));
     let found = async || pairs(&a, &ask, For::Ask).await;
+    // A builder can refuse what the rules say, and keep what it had.
+    let rules = memory.connect("rules");
+    let asked = json!({"builder":{"test_slots":{LINUX:{"demo":1},MAC:{"demo":1}}}});
+    rules.doc_create("doc.rules.rules", asked).await.unwrap();
     assert!(found().await.is_empty());
     // It waits at the author's host as before.
     let host = a.worker.route(h, &ask).await.unwrap();
     assert_eq!(host.as_deref(), Some(LINUX));
-    slots(&memory, &[(LINUX, 0), (MAC, 1)]).await;
+    slots(&memory, &[&a.worker], &[(LINUX, 0), (MAC, 1)]).await;
     assert_eq!(found().await, [MAC]);
+    // The host itself goes by its own, whatever it has told.
+    let b = Site::new(&memory, MAC).await;
+    offer(&memory, MAC, json!(["demo"]), 0).await;
+    let verified = async || {
+        let (h, request) = (b.h.as_ref(), ask.to_json());
+        let pair = b.worker.verify_ready(h, &request, &Value::Null, For::Ask);
+        pair.await.is_ok()
+    };
+    assert!(!verified().await);
+    slots(&memory, &[&b.worker], &[(MAC, 1)]).await;
+    assert!(verified().await);
 
     for (id, status) in [(SECOND, "running"), (THIRD, "queued")] {
         let other = open(id, &"b".repeat(40)).to_json();
@@ -262,7 +283,8 @@ async fn a_host_counts_by_its_test_slots() {
         h.doc_create(&key(id), row).await.unwrap();
     }
     let candidates = async |ask: &Message| {
-        let found = a.worker.candidates(h, &ask.body, &Value::Null, For::Ask);
+        let request = ask.to_json();
+        let found = a.worker.candidates(h, &request, &Value::Null, For::Ask);
         found.await.unwrap()
     };
     let full = json!({"slots":1,"used":1,"waiting":1});
@@ -280,7 +302,8 @@ async fn a_newer_ask_ends_one_that_has_no_host_yet() {
     let a = Site::new(&memory, LINUX).await;
     enable(&a);
     a.worker.admit();
-    slots(&memory, &[(LINUX, 1), (MAC, 1)]).await;
+    let _busy = busy(&a.worker).await;
+    slots(&memory, &[&a.worker], &[(LINUX, 1), (MAC, 1)]).await;
     offer(&memory, LINUX, json!(["demo"]), 0).await;
     let old = open(FIRST, &"a".repeat(40));
     accept(&a, &old).await.unwrap();
@@ -307,7 +330,7 @@ async fn an_accepted_build_and_its_retry_are_each_made_once() {
     let a = Site::new(&memory, LINUX).await;
     enable(&a);
     a.worker.admit();
-    slots(&memory, &[(LINUX, 1), (MAC, 1)]).await;
+    slots(&memory, &[&a.worker], &[(LINUX, 1), (MAC, 1)]).await;
     offer(&memory, LINUX, json!(["demo"]), 0).await;
     let ask = open(FIRST, &"a".repeat(40));
     for repeated in [false, true] {
@@ -343,7 +366,7 @@ async fn a_placed_build_of_an_absent_host_gets_another_one() {
     let a = Site::new(&memory, LINUX).await;
     let b = Site::new(&memory, MAC).await;
     let (peer, _busy) = rescuer(&b).await;
-    slots(&memory, &[(LINUX, 1), (MAC, 1)]).await;
+    slots(&memory, &[&peer], &[(LINUX, 1), (MAC, 1)]).await;
     let ask = open(FIRST, &"a".repeat(40));
     let mut row = a
         .worker
@@ -366,7 +389,8 @@ async fn a_placed_build_of_an_absent_host_gets_another_one() {
 async fn a_fresh_build_stays_on_the_host_that_was_chosen() {
     let (memory, _) = setup();
     let b = Site::new(&memory, MAC).await;
-    slots(&memory, &[(LINUX, 1), (MAC, 1)]).await;
+    let _busy = busy(&b.worker).await;
+    slots(&memory, &[&b.worker], &[(LINUX, 1), (MAC, 1)]).await;
     offer(&memory, LINUX, json!(["demo"]), 0).await;
     offer(&memory, MAC, json!(["demo"]), 0).await;
     let (h, ask) = (b.h.as_ref(), open(FIRST, &"a".repeat(40)));
@@ -385,4 +409,125 @@ async fn a_fresh_build_stays_on_the_host_that_was_chosen() {
     assert_eq!(next["host"], MAC, "{next}");
     assert_eq!(next["replaces"], FIRST);
     assert!(next["author_placement"].is_string(), "{next}");
+}
+
+/// The checkout runs what a named step reads too, so the host needs the SDK for that.
+#[tokio::test(start_paused = true)]
+async fn a_named_step_brings_its_prerequisites_to_the_choice_of_a_host() {
+    const BUILD: &str = "repo='demo'\nunit='demo'\n\
+        [[step]]\nname='programs'\nrun='true'\nneeds=['sdk:maker']\nartifacts=['t.tar']\n\
+        [[step]]\nname='lint'\nrun='true'\nneeds=['step:programs']\n";
+    let (memory, _) = setup();
+    let mut a = Site::new(&memory, LINUX).await;
+    let mut cfg = a.worker.lane.cfg.clone();
+    fs::write(cfg.installed_recipes("demo").join("demo"), BUILD).unwrap();
+    cfg.peers.get_mut(MAC).unwrap().sdks.insert("maker".into());
+    let mut lane = Lane::for_shell(cfg).await.unwrap();
+    lane.exec = a.worker.lane.exec.clone();
+    lane.arch = a.worker.lane.arch.clone();
+    a.worker = Worker::new(lane);
+    slots(&memory, &[&a.worker], &[(LINUX, 1), (MAC, 1)]).await;
+    for host in [LINUX, MAC] {
+        offer(&memory, host, json!(["demo"]), 0).await;
+        installs(&memory, host, &json!({"demo":{"demo":BUILD}})).await;
+    }
+    let mut ask = open(FIRST, &"a".repeat(40));
+    ask.body["worktree_trigger"] = "manual".into();
+    assert_eq!(pairs(&a, &ask, For::Ask).await, [MAC]);
+}
+
+/// Of the builds of a task only those in its own checkout and output directory leave files
+/// that the next one uses, and only such a build uses them.
+#[tokio::test(start_paused = true)]
+async fn a_copy_or_a_build_apart_makes_no_host_warm() {
+    for (apart, k, v) in [
+        (false, "", Value::Null),
+        (true, "tree", format!("{THIRD_HOST}=demo=12=debug").into()),
+        (true, "measurement", true.into()),
+        (true, "cold", true.into()),
+        (true, "replaces", FIRST.into()),
+        (true, "gate_place", false.into()),
+        (true, "probe", Value::Null),
+    ] {
+        let (memory, clock) = setup();
+        let a = Site::new(&memory, LINUX).await;
+        let h = a.h.as_ref();
+        let row = |id: &str, host: &str, ask: &Message| {
+            let mut row = a.worker.initial(h, id, json!({"request":ask.to_json()}));
+            row["host"] = host.into();
+            row["status"] = "pass".into();
+            row
+        };
+        let plain = open(FIRST, &"a".repeat(40));
+        let older = row(FIRST, MAC, &plain);
+        h.doc_create(&key(FIRST), older).await.unwrap();
+        clock.advance(chrono::Duration::minutes(1));
+        let mut ask = open(SECOND, &"a".repeat(40));
+        match k {
+            "tree" | "measurement" | "cold" => ask.body[k] = v.clone(),
+            "probe" => {
+                ask.body["purpose"] = "custom".into();
+                ask.body["head"] = "c".repeat(40).into();
+            }
+            _ => {}
+        }
+        let mut newer = row(SECOND, THIRD_HOST, &ask);
+        if matches!(k, "replaces" | "gate_place") {
+            newer[k] = v.clone();
+        }
+        h.doc_create(&key(SECOND), newer.clone()).await.unwrap();
+
+        let room = json!({"slots":1,"used":0,"waiting":0});
+        let pairs = [MAC, THIRD_HOST].map(|host| json!({"host":host,"build":room}));
+        let next = row(THIRD, LINUX, &open(THIRD, &"b".repeat(40)));
+        let choice = a.worker.warm(h, &next, &pairs).await.unwrap().unwrap();
+        let want = if apart { MAC } else { THIRD_HOST };
+        assert_eq!(choice["host"], want, "{k}");
+        if matches!(k, "measurement" | "cold" | "replaces") {
+            let none = a.worker.warm(h, &newer, &pairs).await.unwrap();
+            assert!(none.is_none(), "{k}");
+        }
+    }
+}
+
+/// A task has one checkout on a host, so a free place there is not enough.
+#[tokio::test(start_paused = true)]
+async fn a_build_that_has_the_checkout_of_the_task_counts_as_a_wait() {
+    // The same head, or an older one whose build the new ask ends.
+    for (same, seconds, warm) in [(true, 0, false), (true, 240, true), (false, 0, true)] {
+        let (memory, clock) = setup();
+        let (sites, _busy) = fleet_of_three(&memory).await;
+        queues(&memory, &clock, [8, 3, 0]).await;
+        let old = open(FIRST, &"a".repeat(40));
+        assert_eq!(build(&memory, &sites, &old).await.0, THIRD_HOST);
+        for site in &sites {
+            site.worker.lane.cfg.waits.set(Waits {
+                ready_placement: true,
+                warm_wait: std::time::Duration::from_secs(seconds),
+                ..Waits::default()
+            });
+        }
+        queues(&memory, &clock, [8, 0, 0]).await;
+        let (a, head) = (&sites[0], if same { "b" } else { "c" });
+        let h = a.h.as_ref();
+        let mut running = open(SECOND, &head.repeat(40));
+        running.env.id = "running".into();
+        let asked = json!({"request":running.to_json()});
+        let mut row = a.worker.initial(h, SECOND, asked);
+        a.worker.stamp(h, &mut row).await.unwrap();
+        a.worker.note_order(h, &running, &mut row).await.unwrap();
+        row["host"] = THIRD_HOST.into();
+        row["status"] = "running".into();
+        h.doc_create(&key(SECOND), row).await.unwrap();
+
+        let mut next = open(NEW, &"b".repeat(40));
+        next.env.id = "next".into();
+        let (host, _, asked) = build(&memory, &sites, &next).await;
+        assert_eq!(asked.is_none(), warm, "{same} {seconds}");
+        assert_eq!(
+            host,
+            if warm { THIRD_HOST } else { MAC },
+            "{same} {seconds}"
+        );
+    }
 }
