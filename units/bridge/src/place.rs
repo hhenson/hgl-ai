@@ -332,8 +332,9 @@ mod tests {
             let read = bridge.read_places();
             tokio::pin!(read);
             assert!(futures::poll!(&mut read).is_pending());
-            assert!(futures::poll!(gate.reached()).is_ready());
-            assert!(futures::poll!(other.reached()).is_ready());
+            let both = futures::future::join(gate.reached(), other.reached());
+            tokio::pin!(both);
+            assert!(futures::poll!(&mut both).is_ready());
             gate.open();
             other.open();
             read.await.unwrap();

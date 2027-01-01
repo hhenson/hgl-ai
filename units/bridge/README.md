@@ -170,11 +170,10 @@ effective login map — `[bridge.logins]` in `host.toml` overlaid with
 adaptor's `describe` and `usage --account NAME`. Each per-login file holds a
 `[login]` table (`runtime`, `user`, `login_dir`) or `removed = true` (which
 removes a login that `host.toml` still names), so logins can be added, renewed
-or removed without touching `host.toml` or any other login. `install login ACCOUNT`
-writes the per-login file and `install login ACCOUNT --remove` removes the login.
-Hidden dot-files (atomic staging temporaries and lock files) and non-`.toml`
-files are ignored, symlinks and oversized files are refused, and a malformed
-file warns in `settings` health
+or removed without touching `host.toml` or any other login (`install login`
+still writes `host.toml` until hgl-ai#5693 lands). Hidden dot-files (atomic
+staging temporaries and lock files) and non-`.toml` files are ignored, symlinks
+and oversized files are refused, and a malformed file warns in `settings` health
 without leaking file text or affecting other logins. If `<data_dir>/logins` is
 unreadable or unsafe, startup fails closed with an empty login map, while a
 running bridge preserves its last known effective map. The live `programs`
