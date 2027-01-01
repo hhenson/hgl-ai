@@ -33,7 +33,7 @@ The journal says which slot is in charge, by the rules of `src/slots.rs`, which 
 
 Each is a function of the two slots, the journal and health, and gives a list of steps. None of them waits for health.
 Where health decides how it goes on, the list ends and names the slot. The command finds out the health of that slot and looks at the pair once more. If the healthy process is still there, it gets the steps that follow.
-If the slot is not healthy, the command has failed. Where the other slot can stand in, the list has the word `fail` ready for that, and the command writes it with no other look before.
+If the slot is not healthy, the command has failed. Where the other slot can stand in, the list has two steps ready for that, and the command does them with no other look before: the slot is disabled, and then the journal says `fail`.
 It does the steps in order and stops at the first that fails.
 If a step of a `roll` or a `back` fails, the command mends the pair at once and ends with exit 1.
 So a version that does not get healthy goes by itself. In a `roll` the old process serves all that time.
@@ -46,7 +46,7 @@ Only where the slot in charge is unhealthy, a `roll` may follow at once.
 | The journal | What `mend` does |
 | --- | --- |
 | `start b` | `b` was not healthy yet: it is ended, and `a` stays in charge or starts again. |
-| `switch b` | `b` was healthy: it takes over. If it is unhealthy by now, it goes as above. |
+| `switch b` | `b` was healthy: it takes over. If it is unhealthy by now, or does not start at boot and is not known to be healthy, it goes as above. |
 | `fail b` | `b` failed: it goes as above. A restart of the host starts `a` and not `b`. |
 | `a` | `a` starts again if it is down, and is proved if it was not. If it is `rejected`, it gets the version of `b`. `b` is told to stop if it runs. If `b` has a proved version, and runs or starts at boot, it goes on so until `a` is healthy. If `a` fails, `b` is in charge. |
 | missing or unreadable | It refuses. Write `a` or `b` into it by hand. |
@@ -54,10 +54,10 @@ Only where the slot in charge is unhealthy, a `roll` may follow at once.
 - A `mend` that is cut off is repeated.
 - A restart of the host at any moment starts a slot that may serve, if one of the two had a program before the `roll`.
 - On an empty pair, with no program in either slot, nothing served before the `roll`. A restart starts nothing until the new version is healthy and set to start at boot. A `mend` before the journal says `switch` leaves the pair empty: `roll` again.
-- Where the new version has to go, `mend` writes `fail` first, but for the one step below. If the version is not healthy when `mend` itself asks after `switch`, the command writes it at once. From then on neither a restart of the host nor another `mend` starts that version, and one that was proved stays proved.
-- One step comes before that word where the old slot has a program but does not start at boot, whether the journal says `start` or `switch`: `mend` first turns its start at boot on. After a restart between the two, the new version still starts if it was already set to start at boot.
+- Where the new version has to go, `mend` first disables its slot and then writes `fail`, but for the one step below. If the version is not healthy when `mend` itself asks after `switch`, the command does both at once. Once the slot is disabled, also if the power fails before the journal says `fail`, neither a restart of the host nor another `mend` starts that version, and one that was proved stays proved.
+- One step comes before these two where the old slot has a program but does not start at boot, whether the journal says `start` or `switch`: `mend` first turns its start at boot on. After a restart between the two, the new version still starts if it was already set to start at boot.
 - A failure that no `mend` has written down yet is not known after a restart. If the journal says `switch`, the new version then starts and is checked once more.
-- The old slot keeps its start at boot until the switch is over. So that one word is enough to let it serve again.
+- The old slot keeps its start at boot until the switch is over. So to disable the new slot is enough to let the old one serve alone after a restart.
 - A new version that was not proved is removed. The version before stays on the host until a `roll` has put another one in its place.
 - A slot in charge without a program gets the one of the other slot. If there is none, `look` says `roll`.
 - `roll` and `back` do not need a healthy slot in charge, as they can be the way out.
@@ -68,7 +68,8 @@ Until its end `roll` is refused.
 If that is cut off, `mend` goes on with it.
 From before that end until the slot in charge has the version before, it is disabled. So neither Windows nor a restart of the host starts the rejected version.
 The other slot starts at boot from before that end until the slot in charge is healthy again. If it serves by then, after a restart, it is told to stop only after that.
-If the slot in charge does not get healthy, the journal says so, and the other slot is in charge. It has the same version. If its old process still works, it starts again after that.
+If the slot in charge does not get healthy, it is disabled, the journal says so, and the other slot is in charge. It has the same version. If its old process still works, it starts again after that.
+If the power fails once it is disabled and before the journal says so, a restart starts only the other slot, and `mend` tries the slot in charge once more beside it.
 
 ## How a step is done
 
@@ -88,7 +89,7 @@ If the slot in charge does not get healthy, the journal says so, and the other s
 
 No worker on Windows reads the journal at its start (hgl-ai#7355).
 So a host that restarts within a switch starts both slots. The one that gets the lock of the unit takes the work, and `mend` settles the pair.
-A version that failed is disabled right after the journal says so. Only a restart between these two starts it once more.
+A version that failed is disabled right before the journal says so. So a restart between these two, or later, starts only the other slot, and no worker has to read the journal for that.
 Once a worker reads the journal, a slot that it does not select has to serve still where the slot in charge does not start at boot, as in a `back` beside an old process.
 
 ## The setup of a pair

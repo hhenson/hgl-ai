@@ -451,7 +451,7 @@ impl Evidence for World {
 
 /// As `mend` asks in a switch to slot b.
 fn in_the_switch() -> Ask {
-    let failed = vec![Step::Journal(Selection::Failed(B))];
+    let failed = vec![Step::Boots(B, false), Step::Journal(Selection::Failed(B))];
     Ask { slot: B, failed }
 }
 
@@ -739,15 +739,19 @@ async fn no_restart_by_windows_gets_between_the_end_of_a_slot_and_its_new_progra
 
 /// It is on demand until then, so Windows would start it again after its crash.
 #[tokio::test(start_paused = true)]
-async fn a_cut_right_after_the_word_that_a_slot_failed_does_not_let_windows_start_it() {
+async fn a_cut_right_before_the_word_that_a_slot_failed_does_not_let_windows_start_it() {
     let world = World::with(Way::Crashes, V1);
     let mut pair = world.pair();
     let plan = pair::back(&pair.seen().await.unwrap()).unwrap();
     assert_eq!(plan.steps.last(), Some(&Step::Start(B)));
     pair.steps(&plan.steps).await.unwrap();
-    pair.files.write_journal(Selection::Failed(B)).unwrap();
-    drop(pair);
     assert_eq!(world.startup(B), Startup::Demand);
+    let plan = pair::mend(&pair.seen().await.unwrap()).unwrap();
+    assert_eq!(plan.steps[..2], in_the_switch().failed);
+    pair.steps(&plan.steps[..1]).await.unwrap();
+    drop(pair);
+    world.recover(B);
+    assert_eq!(world.pid(B), None);
     let done = world.call(Verb::Mend).await.unwrap();
     assert_eq!(done.value["in_charge"], "a");
     // It was proved, so its program stays.
@@ -1014,6 +1018,72 @@ async fn no_version_goes_because_the_hub_is_away() {
     drop(pair);
     let done = world.call(Verb::Mend).await.unwrap();
     assert_eq!(done.value["in_charge"], "b");
+}
+
+/// The power fails between the two writes of a failure, or right after them, in a switch to
+/// either slot. `asked`: `mend` asks for the health itself, or has found it bad already.
+#[tokio::test(start_paused = true)]
+async fn a_restart_within_the_word_that_a_version_failed_starts_only_the_good_slot() {
+    for (new, asked, writes) in [
+        (B, false, 1),
+        (B, false, 2),
+        (B, true, 1),
+        (B, true, 2),
+        (A, false, 1),
+        (A, false, 2),
+        (A, true, 1),
+        (A, true, 2),
+    ] {
+        let case = format!("switch to {new:?}, asked {asked}, {writes} writes");
+        let (world, old) = (World::new(), new.other());
+        if new == A {
+            world.call(Verb::Back).await.unwrap();
+            world.drained(A);
+        }
+        let good = world.look().await.0.at(old).release.clone();
+        let mut pair = world.pair();
+        let file = world.package(V3);
+        pair.files.stage(new, &file, &sum(V3)).unwrap();
+        pair.digest = Some(sum(V3));
+        let plan = pair::roll(&pair.seen().await.unwrap(), V3).unwrap();
+        pair.steps(&plan.steps).await.unwrap();
+        let rest = pair.ask(&plan.asks.unwrap()).await.unwrap();
+        let switch = Step::Journal(Selection::Switching(new));
+        let cut = rest.iter().position(|s| *s == switch).unwrap();
+        pair.steps(&rest[..=cut]).await.unwrap();
+        assert_eq!(world.startup(new), Startup::Boot, "{case}");
+        world
+            .inner
+            .lock()
+            .unwrap()
+            .ways
+            .push((V3, Way::FailsACheck));
+        let failed = if asked {
+            // Without the word of the hub.
+            let plan = pair::mend(&pair.found().unwrap().0).unwrap();
+            assert!(plan.steps.is_empty(), "{case}");
+            plan.asks.unwrap().failed
+        } else {
+            pair::mend(&pair.seen().await.unwrap()).unwrap().steps
+        };
+        let word = Step::Journal(Selection::Failed(new));
+        assert_eq!(failed[..2], [Step::Boots(new, false), word], "{case}");
+        pair.steps(&failed[..writes]).await.unwrap();
+        drop(pair);
+        world.reboot();
+        assert_eq!(world.pid(new), None, "{case}");
+        let serves = world.pid(old);
+        assert!(serves.is_some(), "{case}");
+        // `mend` does not try the version again, also where the journal still says `switch`.
+        world.log();
+        let done = world.call(Verb::Mend).await.unwrap();
+        let start = format!("{} start", world.config().service(new));
+        assert!(!world.log().contains(&start), "{case}");
+        assert_eq!(done.value["in_charge"], old.letter(), "{case}");
+        assert_eq!(done.value[old.letter()]["release"], json!(good), "{case}");
+        assert_eq!(world.pid(old), serves, "{case}");
+        assert_eq!(world.startup(new), Startup::Never, "{case}");
+    }
 }
 
 #[tokio::test(start_paused = true)]

@@ -499,7 +499,6 @@ impl<'a> Pair<'a> {
 
     async fn step(&mut self, step: &Step) -> Result<()> {
         match step {
-            Step::Journal(Selection::Failed(slot)) => self.failed(*slot)?,
             Step::Journal(to) => self.files.write_journal(*to)?,
             // `roll` staged it, checked, before the first step.
             Step::Put(slot, release) => {
@@ -540,13 +539,6 @@ impl<'a> Pair<'a> {
         self.manager.set_startup(self.config.service(slot), startup)
     }
 
-    /// The word that the slot failed, and at once nothing starts it any more: neither a
-    /// restart of the host nor Windows after a crash. The other slot starts at boot already.
-    fn failed(&self, slot: Slot) -> Result<()> {
-        self.files.write_journal(Selection::Failed(slot))?;
-        self.set_startup(slot, Startup::Never)
-    }
-
     /// Keep Windows from starting a slot again that does not start at boot.
     fn fence(&self, slot: Slot) -> Result<()> {
         if self.status(slot)?.startup == Startup::Demand {
@@ -555,8 +547,8 @@ impl<'a> Pair<'a> {
         Ok(())
     }
 
-    /// The same for the slot that the journal does not let serve. A cut can have come between
-    /// the word that it failed and this.
+    /// The same for the slot that the journal does not let serve. A cut can have left it on
+    /// demand, as after its start in a `roll`.
     fn settle_fence(&self) -> Result<()> {
         match self.files.journal()? {
             // The new slot is healthy, and the old one may have to serve again.
