@@ -454,24 +454,7 @@
           "description": "v2's incident key, one line cut at 300 (single_line in crates/build-client/src/fleet_health.rs)."
         },
         "task": {
-          "type": "object",
-          "description": "A task: its repository and issue.",
-          "properties": {
-            "repo": {
-              "type": "string",
-              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
-              "description": "A repository name: v2's check_repo."
-            },
-            "issue": {
-              "type": "integer",
-              "minimum": 1,
-              "description": "An issue or pull request number."
-            }
-          },
-          "required": [
-            "repo",
-            "issue"
-          ]
+          "$ref": "#/oneOf/27/properties/task"
         },
         "seat": {
           "type": "string",
@@ -524,21 +507,13 @@
           "description": "Added (the card: since when)."
         },
         "limit": {
-          "type": "object",
-          "description": "Added (the card: which limit).",
+          "$ref": "stall-limit.v1.schema.json",
           "properties": {
             "name": {
               "const": "priority_idle_minutes",
               "description": "The limit's row: doc.rules fleet priority_idle_minutes, the one row of this kind."
-            },
-            "seconds": {
-              "type": "integer",
-              "minimum": 1
             }
-          },
-          "required": [
-            "name"
-          ]
+          }
         }
       },
       "required": [
@@ -598,24 +573,7 @@
           "description": "v2's incident key, one line cut at 300 (single_line in crates/build-client/src/fleet_health.rs)."
         },
         "task": {
-          "type": "object",
-          "description": "A task: its repository and issue.",
-          "properties": {
-            "repo": {
-              "type": "string",
-              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
-              "description": "A repository name: v2's check_repo."
-            },
-            "issue": {
-              "type": "integer",
-              "minimum": 1,
-              "description": "An issue or pull request number."
-            }
-          },
-          "required": [
-            "repo",
-            "issue"
-          ]
+          "$ref": "#/oneOf/27/properties/task"
         },
         "seat": {
           "type": "string",
@@ -738,21 +696,13 @@
           "description": "Added (the card: since when)."
         },
         "limit": {
-          "type": "object",
-          "description": "Added (the card: which limit).",
+          "$ref": "stall-limit.v1.schema.json",
           "properties": {
             "name": {
               "const": "min_free_gb",
               "description": "The limit's row: doc.rules stall_limits min_free_gb, the one row of this kind."
-            },
-            "seconds": {
-              "type": "integer",
-              "minimum": 1
             }
-          },
-          "required": [
-            "name"
-          ]
+          }
         },
         "largest": {
           "type": "array",
@@ -908,21 +858,13 @@
           "description": "Added (the card: since when)."
         },
         "limit": {
-          "type": "object",
-          "description": "Added (the card: which limit).",
+          "$ref": "stall-limit.v1.schema.json",
           "properties": {
             "name": {
               "const": "controller_inbox_overdue",
               "description": "The limit's row: doc.rules stall_limits controller_inbox_overdue, the one row of this kind."
-            },
-            "seconds": {
-              "type": "integer",
-              "minimum": 1
             }
-          },
-          "required": [
-            "name"
-          ]
+          }
         }
       },
       "required": [
@@ -998,21 +940,13 @@
           "description": "Added (the card: since when): last_heartbeat; with no heartbeat, the first check that found none."
         },
         "limit": {
-          "type": "object",
-          "description": "Added (the card: which limit).",
+          "$ref": "stall-limit.v1.schema.json",
           "properties": {
             "name": {
               "const": "scheduler_stale",
               "description": "The limit's row: doc.rules stall_limits scheduler_stale, the one row of this kind."
-            },
-            "seconds": {
-              "type": "integer",
-              "minimum": 1
             }
-          },
-          "required": [
-            "name"
-          ]
+          }
         }
       },
       "required": [
@@ -1132,24 +1066,7 @@
           "description": "A seat name: v2's seat rule."
         },
         "task": {
-          "type": "object",
-          "description": "A task: its repository and issue.",
-          "properties": {
-            "repo": {
-              "type": "string",
-              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
-              "description": "A repository name: v2's check_repo."
-            },
-            "issue": {
-              "type": "integer",
-              "minimum": 1,
-              "description": "An issue or pull request number."
-            }
-          },
-          "required": [
-            "repo",
-            "issue"
-          ]
+          "$ref": "#/oneOf/27/properties/task"
         },
         "since": {
           "type": "string",
@@ -1157,21 +1074,13 @@
           "description": "Added (the card: since when)."
         },
         "limit": {
-          "type": "object",
-          "description": "Added (the card: which limit).",
+          "$ref": "stall-limit.v1.schema.json",
           "properties": {
             "name": {
               "const": "not_run_wait",
               "description": "The limit's row: doc.rules stall_limits not_run_wait, the one row of this kind."
-            },
-            "seconds": {
-              "type": "integer",
-              "minimum": 1
             }
-          },
-          "required": [
-            "name"
-          ]
+          }
         },
         "build_id": {
           "type": "string",
@@ -1237,24 +1146,7 @@
           "description": "A seat name: v2's seat rule."
         },
         "task": {
-          "type": "object",
-          "description": "A task: its repository and issue.",
-          "properties": {
-            "repo": {
-              "type": "string",
-              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
-              "description": "A repository name: v2's check_repo."
-            },
-            "issue": {
-              "type": "integer",
-              "minimum": 1,
-              "description": "An issue or pull request number."
-            }
-          },
-          "required": [
-            "repo",
-            "issue"
-          ]
+          "$ref": "#/oneOf/27/properties/task"
         },
         "since": {
           "type": "string",
@@ -1262,21 +1154,13 @@
           "description": "Added (the card: since when)."
         },
         "limit": {
-          "type": "object",
-          "description": "Added (the card: which limit).",
+          "$ref": "stall-limit.v1.schema.json",
           "properties": {
             "name": {
               "const": "not_run_wait",
               "description": "The limit's row: doc.rules stall_limits not_run_wait, the one row of this kind."
-            },
-            "seconds": {
-              "type": "integer",
-              "minimum": 1
             }
-          },
-          "required": [
-            "name"
-          ]
+          }
         },
         "run_id": {
           "type": "string",
@@ -1345,24 +1229,7 @@
           "description": "Absent: this seat is named by `parts` (no value passes an empty enum)."
         },
         "task": {
-          "type": "object",
-          "description": "A task: its repository and issue.",
-          "properties": {
-            "repo": {
-              "type": "string",
-              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
-              "description": "A repository name: v2's check_repo."
-            },
-            "issue": {
-              "type": "integer",
-              "minimum": 1,
-              "description": "An issue or pull request number."
-            }
-          },
-          "required": [
-            "repo",
-            "issue"
-          ]
+          "$ref": "#/oneOf/27/properties/task"
         },
         "since": {
           "type": "string",
@@ -1370,21 +1237,13 @@
           "description": "Added (the card: since when)."
         },
         "limit": {
-          "type": "object",
-          "description": "Added (the card: which limit).",
+          "$ref": "stall-limit.v1.schema.json",
           "properties": {
             "name": {
               "const": "not_run_wait",
               "description": "The limit's row: doc.rules stall_limits not_run_wait, the one row of this kind."
-            },
-            "seconds": {
-              "type": "integer",
-              "minimum": 1
             }
-          },
-          "required": [
-            "name"
-          ]
+          }
         },
         "build_id": {
           "type": "string",
@@ -1449,24 +1308,7 @@
           "description": "Absent: this seat is named by `parts` (no value passes an empty enum)."
         },
         "task": {
-          "type": "object",
-          "description": "A task: its repository and issue.",
-          "properties": {
-            "repo": {
-              "type": "string",
-              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
-              "description": "A repository name: v2's check_repo."
-            },
-            "issue": {
-              "type": "integer",
-              "minimum": 1,
-              "description": "An issue or pull request number."
-            }
-          },
-          "required": [
-            "repo",
-            "issue"
-          ]
+          "$ref": "#/oneOf/27/properties/task"
         },
         "since": {
           "type": "string",
@@ -1474,21 +1316,13 @@
           "description": "Added (the card: since when)."
         },
         "limit": {
-          "type": "object",
-          "description": "Added (the card: which limit).",
+          "$ref": "stall-limit.v1.schema.json",
           "properties": {
             "name": {
               "const": "not_run_wait",
               "description": "The limit's row: doc.rules stall_limits not_run_wait, the one row of this kind."
-            },
-            "seconds": {
-              "type": "integer",
-              "minimum": 1
             }
-          },
-          "required": [
-            "name"
-          ]
+          }
         },
         "run_id": {
           "type": "string",
@@ -1554,24 +1388,7 @@
           "description": "Absent: the gate is no seat's wait (no value passes an empty enum)."
         },
         "task": {
-          "type": "object",
-          "description": "A task: its repository and issue.",
-          "properties": {
-            "repo": {
-              "type": "string",
-              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
-              "description": "A repository name: v2's check_repo."
-            },
-            "issue": {
-              "type": "integer",
-              "minimum": 1,
-              "description": "An issue or pull request number."
-            }
-          },
-          "required": [
-            "repo",
-            "issue"
-          ]
+          "$ref": "#/oneOf/27/properties/task"
         },
         "since": {
           "type": "string",
@@ -1579,21 +1396,13 @@
           "description": "Added (the card: since when)."
         },
         "limit": {
-          "type": "object",
-          "description": "Added (the card: which limit).",
+          "$ref": "stall-limit.v1.schema.json",
           "properties": {
             "name": {
               "const": "not_run_wait",
               "description": "The limit's row: doc.rules stall_limits not_run_wait, the one row of this kind."
-            },
-            "seconds": {
-              "type": "integer",
-              "minimum": 1
             }
-          },
-          "required": [
-            "name"
-          ]
+          }
         },
         "pr": {
           "type": "integer",
@@ -1744,21 +1553,13 @@
           "description": "Added (the card: since when)."
         },
         "limit": {
-          "type": "object",
-          "description": "Added (the card: which limit).",
+          "$ref": "stall-limit.v1.schema.json",
           "properties": {
             "name": {
               "const": "unbound_work",
               "description": "The limit's row: doc.rules stall_limits unbound_work, the one row of this kind."
-            },
-            "seconds": {
-              "type": "integer",
-              "minimum": 1
             }
-          },
-          "required": [
-            "name"
-          ]
+          }
         }
       },
       "required": [
@@ -1812,21 +1613,13 @@
           "description": "Added (the card: since when)."
         },
         "limit": {
-          "type": "object",
-          "description": "Added (the card: which limit).",
+          "$ref": "stall-limit.v1.schema.json",
           "properties": {
             "name": {
               "const": "bound_after_task",
               "description": "The limit's row: doc.rules stall_limits bound_after_task, the one row of this kind."
-            },
-            "seconds": {
-              "type": "integer",
-              "minimum": 1
             }
-          },
-          "required": [
-            "name"
-          ]
+          }
         }
       },
       "required": [
@@ -1868,21 +1661,13 @@
           "description": "Added (the card: since when)."
         },
         "limit": {
-          "type": "object",
-          "description": "Added (the card: which limit).",
+          "$ref": "stall-limit.v1.schema.json",
           "properties": {
             "name": {
               "const": "handover",
               "description": "The limit's row: doc.rules stall_limits handover, the one row of this kind."
-            },
-            "seconds": {
-              "type": "integer",
-              "minimum": 1
             }
-          },
-          "required": [
-            "name"
-          ]
+          }
         }
       },
       "required": [
@@ -1926,21 +1711,13 @@
           "description": "Added (the card: since when)."
         },
         "limit": {
-          "type": "object",
-          "description": "Added (the card: which limit).",
+          "$ref": "stall-limit.v1.schema.json",
           "properties": {
             "name": {
               "const": "round_end_owed",
               "description": "The limit's row: doc.rules stall_limits round_end_owed, the one row of this kind."
-            },
-            "seconds": {
-              "type": "integer",
-              "minimum": 1
             }
-          },
-          "required": [
-            "name"
-          ]
+          }
         }
       },
       "required": [
@@ -1963,19 +1740,12 @@
           "pattern": "^[0-9]{8}T[0-9]{6}Z$"
         },
         "limit": {
-          "type": "object",
+          "$ref": "stall-limit.v1.schema.json",
           "properties": {
             "name": {
               "const": "places_empty"
-            },
-            "seconds": {
-              "type": "integer",
-              "minimum": 1
             }
-          },
-          "required": [
-            "name"
-          ]
+          }
         },
         "free": {
           "type": "integer",

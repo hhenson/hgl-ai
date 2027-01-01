@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Level: the task's. A main build by its state: open, ended with a result, or not run. An open one has no handoff. A part of doc.builder.build, which versions of it share.",
+  "type": "object",
+  "oneOf": [
+    {
+      "$ref": "main-build.v1.schema.json",
+      "properties": {
+        "status": {
+          "enum": [
+            "queued",
+            "paused",
+            "running"
+          ]
+        },
+        "handoff": {
+          "enum": []
+        }
+      },
+      "required": [
+        "status"
+      ]
+    },
+    {
+      "$ref": "evt.builder.built.v5.schema.json"
+    },
+    {
+      "$ref": "evt.builder.not_run.v2.schema.json"
+    }
+  ]
+}

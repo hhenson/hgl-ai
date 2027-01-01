@@ -83,12 +83,14 @@ and the same build id always means the same build.
 A reader that takes two versions under one key, such as `doc.state.host.v1` and `.v2`,
 refuses a value only when it is invalid under both. A `bad` example of one version may be
 valid under the other, and such a reader accepts it: `main-with-string-user` and
-`task-with-forged-seat` of `doc.state.host.v2` can pass v1.
+`task-with-forged-seat` of `doc.state.host.v2` can pass v1. That holds only for a value that
+does not name its version. One that does, such as a `doc.builder.build` with `v` 7, is held to
+that version alone, and what v7 refuses is refused even if v5 would take it.
 No contract tool runs the optional `reader-bad` examples. The tests of the
 unit that reads the field exercise them.
 
-Where two versions share a document's key, a reader of both refuses a `bad` example only
-if it is bad as each version.
+Where two versions share a document's key and the value does not name its version, a reader
+of both refuses a `bad` example only if it is bad as each version.
 
 ## The schema
 
@@ -1428,17 +1430,21 @@ every main run, and after its step below the new one for every main run.
 1. Every reader of main builds takes `doc.builder.build.v7` beside v5: the builder, the
    tester and the console. Every reader of main runs takes `evt.tester.run.v4` beside v2;
    today no unit reads v2. A reader takes the version from the message, never from the
-   other content: a record is v7 where its `v` is 7, and an event has `env.v`. With any other
-   `v`, or none, a record is older. In v2 to v4, and in the v5 that the builder writes, `v`
-   is 1: that is v2's `BUILD_VERSION` and not the version of the contract. Which of v2 to v5
-   such a record is, a reader finds as it does today, until hgl-ai#8517. The two starts are
-   told apart by `asked`, not by the version.
+   other content: a record is v7 where its `v` is 7, and then v7 alone judges it, never v5 in
+   its place. An event has `env.v`. With any other `v`, or none, a record is older. In v2 to
+   v4, and in the v5 that the builder writes, `v` is 1: that is v2's `BUILD_VERSION` and not
+   the version of the contract. Which of v2 to v5 such a record is, a reader finds as it does
+   today, until hgl-ai#8517. The two starts are told apart by `asked`, not by the version.
 2. The builder writes v7 and the tester v4, each for the operator's runs too. An open v5
    record is finished as v5. Each keeps the old version in `provides` while a unit consumes it.
+   The bucket keeps a record without an age limit, so the builder also rewrites each ended v5
+   record as v7: at its start, and an open one once it has ended. It writes by revision, `v`
+   becomes 7 and all else stays. Its health counts the v5 records that are left.
 3. Only then may `builder.main_after_landing` be turned on. Before it no version that is
    written can hold such a build.
-4. Each reader drops v5 and v2 once the hub holds none, and the next change of the contracts
-   deletes them.
+4. Each reader drops v5 once no builder counts one, and v2 14 days after the last tester
+   wrote it. Then the builder takes v5 and the tester v2 out of `provides`, and only after
+   that a change of the contracts deletes them.
 
 They replace build v6 and run v3, which held a landing's runs alone and which no unit named.
 Builds and runs that are not of main keep their own versions, by the exception in
