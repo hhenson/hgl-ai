@@ -357,6 +357,20 @@ impl Tuning {
         }
     }
 
+    /// These figures with the rules over them, as in the service. Rules that
+    /// cannot be used change nothing, and standard error says why.
+    pub(crate) async fn for_command(self, hub: &dyn Hub) -> Self {
+        match Overrides::load(hub).await {
+            Ok(rules) => rules.over(self),
+            Err(why) => {
+                eprintln!(
+                    "coordinator: {why}; the host file's figures are in force for this command"
+                );
+                self
+            }
+        }
+    }
+
     /// Validate a parsed `[coordinator.tuning]` table with the same rules as
     /// [`Self::of_command`], without re-reading the host file.
     pub(crate) fn from_table(table: Option<&toml::Value>) -> (Self, Vec<String>) {
@@ -451,6 +465,8 @@ struct InForce {
     follow: BTreeMap<String, crate::Follow>,
     rules: Overrides,
     rules_error: Option<&'static str>,
+    /// Whether usable rules were read since the start.
+    rules_used: bool,
     tuning: Tuning,
     bad: Vec<String>,
     /// The last that could be read whole.
@@ -485,14 +501,10 @@ impl Overrides {
         let mut tuning = BTreeMap::new();
         for Key { name, range, .. } in &KEYS {
             // Not-run overrides already use stall_limits. Contract rounds
-            // have no live rules key. Standalone command waits use local settings.
+            // have no live rules key.
             if matches!(
                 *name,
-                "contract_rounds"
-                    | "not_run_tries"
-                    | "not_run_wait_seconds"
-                    | "override_request_seconds"
-                    | "again_request_seconds"
+                "contract_rounds" | "not_run_tries" | "not_run_wait_seconds"
             ) {
                 continue;
             }
@@ -523,17 +535,28 @@ impl Overrides {
             follow,
         })
     }
-}
 
-impl InForce {
-    fn effective_tuning(&self) -> Tuning {
-        let mut tuning = self.tuning;
+    async fn load(hub: &dyn Hub) -> Result<Self, &'static str> {
+        match hub.doc_get(crate::dispatch::RULES).await {
+            Ok(Some(doc)) if !doc.value.is_object() => Err("invalid rules document"),
+            Ok(doc) => Self::read(doc.as_ref().and_then(|doc| doc.value.get("coordinator"))),
+            Err(_) => Err("could not read the rules document"),
+        }
+    }
+
+    fn over(&self, mut tuning: Tuning) -> Tuning {
         for Key { name, slot, .. } in &KEYS {
-            if let Some(value) = self.rules.tuning.get(name) {
+            if let Some(value) = self.tuning.get(name) {
                 *slot(&mut tuning) = *value;
             }
         }
         tuning
+    }
+}
+
+impl InForce {
+    fn effective_tuning(&self) -> Tuning {
+        self.rules.over(self.tuning)
     }
 
     fn effective_follow(&self) -> BTreeMap<String, crate::Follow> {
@@ -625,16 +648,32 @@ impl Live {
         self.read_rules(hub).await;
     }
 
+    /// For how long a seat's statement stands for its repeats. The overlay in
+    /// memory tells, and the rules are read only until usable ones were since the start.
+    /// Without them no repeat is skipped: they can set a shorter time.
+    pub(crate) async fn seat_repeat(&self, hub: &dyn Hub) -> usize {
+        let used = self.state().rules_used;
+        if used {
+            self.refresh();
+        } else {
+            // This waits for a lookup in flight, such as the first health check's.
+            self.rules_changed(hub).await;
+        }
+        let state = self.state();
+        if state.rules_used {
+            state.effective_tuning().seat_repeat_s
+        } else {
+            0
+        }
+    }
+
     async fn read_rules(&self, hub: &dyn Hub) {
-        let read = match hub.doc_get(crate::dispatch::RULES).await {
-            Ok(Some(doc)) if !doc.value.is_object() => Err("invalid rules document"),
-            Ok(doc) => Overrides::read(doc.as_ref().and_then(|doc| doc.value.get("coordinator"))),
-            Err(_) => Err("could not read the rules document"),
-        };
+        let read = Overrides::load(hub).await;
         let mut state = self.state();
         state.rules_error = match read {
             Ok(rules) => {
                 state.rules = rules;
+                state.rules_used = true;
                 None
             }
             Err(error) => Some(error),
@@ -722,6 +761,34 @@ mod tests {
             .unwrap();
         live.rules_changed(&reader).await;
         assert_eq!(live.get().document_reads, 4);
+    }
+
+    #[tokio::test]
+    async fn a_command_waits_as_long_as_the_rules_say() {
+        use hgl_ai_kit::hub::memory::MemoryHub;
+        use serde_json::json;
+
+        let (bus, _) = MemoryHub::scripted();
+        let hub = bus.connect("operator");
+        let file = Tuning {
+            override_request_seconds: 40,
+            ..Tuning::default()
+        };
+        assert_eq!(file.for_command(&hub).await, file);
+        let key = crate::dispatch::RULES;
+        let rules = bus.connect("rules");
+        let at = rules
+            .doc_create(key, json!({"coordinator": {"again_request_seconds": 600}}))
+            .await
+            .unwrap();
+        let live = Tuning {
+            again_request_seconds: 600,
+            ..file
+        };
+        assert_eq!(file.for_command(&hub).await, live);
+        let bad = json!({"coordinator": {"again_request_seconds": 0}});
+        rules.doc_update(key, bad, at).await.unwrap();
+        assert_eq!(file.for_command(&hub).await, file);
     }
 
     fn table(text: &str) -> toml::Value {

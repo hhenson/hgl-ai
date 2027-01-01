@@ -1,0 +1,10 @@
+{
+  "vendor": [
+    {
+      "runtime": "claude",
+      "program": "seat-claude",
+      "family": "claude",
+      "login_dir": ".claude"
+    }
+  ]
+}

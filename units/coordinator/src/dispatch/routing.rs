@@ -43,6 +43,7 @@ pub(super) use order::{Order, matches_draft, published};
 mod ask_again;
 mod commit;
 mod contract_read;
+pub(super) use contract_read::Renewal;
 mod dispute;
 pub(super) mod failed;
 pub(super) mod inputs;
@@ -58,6 +59,7 @@ pub(super) mod tested;
 mod train;
 mod unbuilt;
 mod unserved;
+pub(super) use ask_again::NotAgain;
 pub(super) use commit::RefusedCommit;
 pub(super) use failed::Failures;
 pub(super) use landed::{Landed, Said};
@@ -133,7 +135,7 @@ pub(super) struct Routing {
     pub(super) land: Option<Box<landing::Land>>,
     // The designer's read of the change, with what came of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    read: Option<Box<contract_read::Read>>,
+    pub(super) read: Option<Box<contract_read::Read>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     architect_rounds: Option<Box<sendback::ArchitectRounds>>,
     // The review request whose turn ran out of allowance or failed, until one
@@ -653,6 +655,10 @@ impl Order {
         }
         if let Some(by) = &self.by {
             by.mark(&mut body);
+            // The lander finds a designer's request by its rule, also on override.
+            if i.action == "forward" {
+                body["rule"] = json!(i.rule);
+            }
             let reason = body["reason"].as_str().unwrap_or_default();
             body["reason"] = json!(format!("{reason}; {}: {}", by.who(), by.reason));
         }
@@ -725,7 +731,7 @@ impl Order {
         };
         Some(self.addressed(t, note))
     }
-    fn note_id(&self) -> String {
+    pub(super) fn note_id(&self) -> String {
         format!("note-{}", self.id)
     }
     fn addressed(&self, t: &Task, note: Draft) -> Draft {
@@ -1032,6 +1038,7 @@ impl Handling<'_> {
             // bind has an outcome.
             Err(e) => return self.bind_later(hub, task, trigger, e).await,
         };
+        boxed(|| self.settle_wait(hub, task, trigger)).await?;
         crate::again::set(&crate::again::LAND, hub, task, trigger, later).await?;
         self.bind_over(hub, task).await
     }
@@ -1171,6 +1178,11 @@ impl Handling<'_> {
             crate::wake::set(hub, task, On::Task, j.row.awaits).await?;
             allowance::set(hub, task, None).await?;
             return Ok(ControlFlow::Break(None));
+        }
+        if let Some(step) = boxed(|| self.wait_over(hub, &mut j, &mut rev, trigger)).await? {
+            // Where it is refused, the row keeps that, and the end of the route tells it.
+            boxed(|| self.take_up(hub, j, rev, step)).await?.ok();
+            return Ok(ControlFlow::Continue(()));
         }
         boxed(|| self.resume_served(hub, &mut j, &mut rev, trigger)).await?;
         boxed(|| self.tell_tier(hub, &mut j, &mut rev, trigger)).await?;

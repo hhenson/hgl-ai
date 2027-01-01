@@ -181,6 +181,8 @@ pub(crate) async fn opened_at(hub: &dyn Hub, task: &Task, seq: u64) -> anyhow::R
 pub(crate) struct Visit {
     pub pr: u64,
     pub head: String,
+    /// A distinct push of the same SHA can leave all three boundaries intact.
+    pub push: Option<u64>,
     /// The EVT place of the push that returned to the head, or 0.
     pub from: At,
     /// The EVT place after which evidence can belong to it.
@@ -377,6 +379,7 @@ impl History {
         Some(Visit {
             pr: pull.number,
             head: current.head?.clone(),
+            push: current.push,
             from: current.returned,
             after: current.evidence_after,
             ready_after: current.ready_after,
@@ -498,6 +501,13 @@ impl History {
             let known = known.find(|p| p.number == n);
             self.former.insert(n, Pull::former(n, known));
         }
+    }
+
+    /// Whether this PR of the task has merged, and whether it is closed without.
+    pub fn pull_now(&self, pr: u64) -> Option<(bool, bool)> {
+        let mut all = self.pulls().chain(self.former.values());
+        let pull = all.find(|p| p.number == pr)?;
+        Some((pull.merged.is_some(), pull.gone()))
     }
 
     pub fn knows(&self, pr: u64) -> bool {

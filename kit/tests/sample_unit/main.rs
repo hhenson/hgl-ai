@@ -1,5 +1,6 @@
 //! The sample unit's unit tests and contract tests, on the hub in memory.
 
+mod again;
 #[path = "../../src/testing/data.rs"]
 mod data;
 mod sample;
@@ -15,6 +16,7 @@ use hgl_ai_kit::testing::player::Player;
 use hgl_ai_kit::{Clock, Ctx, Handled, Message, Reply, Running, Service, State, Unit};
 use serde_json::{Value, json};
 
+use again::ask_again;
 use sample::Sample;
 
 fn contracts() -> Vec<PathBuf> {
@@ -179,6 +181,16 @@ async fn reads_its_settings_answers_health_and_publishes_up() {
         health["checks"][1],
         json!({ "name": "greeting", "level": "ok", "detail": "set" })
     );
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let limit = hgl_ai_kit::nofile::in_force().unwrap();
+        let detail = format!("at most {limit} open files");
+        let checks = health["checks"].as_array().unwrap();
+        assert_eq!(
+            checks.iter().find(|c| c["name"] == "open-files").unwrap(),
+            &json!({ "name": "open-files", "level": "ok", "detail": detail })
+        );
+    }
 
     // One instance at a time takes the unit's requests.
     running.stop().await.unwrap();
@@ -304,13 +316,8 @@ async fn an_override_is_answered_once_for_its_id() {
     )
     .await
     .unwrap();
-    let id = player
-        .ask(
-            "sample",
-            "override",
-            json!({ "way": "loosen", "item": { "id": "m9" }, "reason": "r" }),
-        )
-        .unwrap();
+    let body = json!({ "way": "loosen", "item": { "id": "m9" }, "reason": "r" });
+    let id = player.ask("sample", "override", body.clone()).unwrap();
     running.wait(|s| s.answered.contains(&id)).await;
     let first = reply_of(&player.reply(&id).unwrap().body);
     assert!(
@@ -318,19 +325,8 @@ async fn an_override_is_answered_once_for_its_id() {
         "{first:?}"
     );
     // Asked again under its id: the same answer, from the record, and nothing done again.
-    let again = json!({
-        "env": { "id": id, "kind": "req.sample.override", "v": 1, "time": "20261218T000000Z",
-                 "sender": "operator", "until": "20261218T010000Z", "reply": "_INBOX.operator.again" },
-        "body": { "way": "loosen", "item": { "id": "m9" }, "reason": "r" },
-    });
-    player
-        .hub
-        .inject("req.sample.override", serde_json::to_vec(&again).unwrap());
-    running
-        .wait(|s| s.answered.iter().filter(|a| **a == id).count() == 2)
-        .await;
-    let reply = player.hub.take_reply("_INBOX.operator.again").unwrap();
-    assert_eq!(reply_of(&reply.body), first.repeated());
+    let again = ask_again(&player, &mut running, "sample", &id, body).await;
+    assert_eq!(again, first.repeated());
     // A late one is refused, and spent: its claim says so, and its record keeps it.
     player.clock.advance(chrono::Duration::hours(2));
     let example = json!({
