@@ -35,6 +35,7 @@ consumes = [
   "req.owner.find.v1",
   "doc.usage.account.v1", "doc.usage.seat.v1", "doc.lander.queue.v1", "doc.deploy.host.v1",
   "doc.notifier.wakes.v1", "doc.coordinator.blocked.v1", "doc.coordinator.triage.v1",
+  "doc.coordinator.waiting.v1",
   # For the triage role alone (hgl-ai#4554).
   "req.forge.write.v3",
   "req.scheduler.trigger.v1", "req.builder.again.v2", "req.tester.again.v1",
