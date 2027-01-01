@@ -799,6 +799,26 @@ pub struct EventsFence {
     id: String,
 }
 
+impl EventsFence {
+    /// The fence at the marker of `kind` that `sent` is the receipt of. The stream was made
+    /// at `before` and at `after` as read around the send: the marker is of that lifetime
+    /// only if they are the same.
+    pub(crate) fn at(kind: String, sent: SendReceipt, before: Time, after: Time) -> Result<Self> {
+        let seq = sent.place.seq;
+        if before != after {
+            return Err(HubError::Conflict {
+                key: kind,
+                expected: seq,
+            });
+        }
+        Ok(Self {
+            created: before,
+            seq,
+            id: sent.id,
+        })
+    }
+}
+
 /// What a sender gives; the kit stamps the rest of the envelope.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Draft {
@@ -809,8 +829,6 @@ pub struct Draft {
     pub id: Option<String>,
     /// What the tail of the event stream has to be when appending.
     pub expected_events_tail: Option<ExpectedTail>,
-    /// The marker of a fence, which alone may have an id under [`FENCE_ID`].
-    fence: bool,
     pub about: Option<About>,
     pub seat: Option<String>,
     pub seat_parts: Option<Seat>,
@@ -828,7 +846,6 @@ impl Draft {
             v: 1,
             id: None,
             expected_events_tail: None,
-            fence: false,
             about: None,
             seat: None,
             seat_parts: None,
@@ -845,15 +862,26 @@ impl Draft {
         self
     }
 
-    /// What every hub refuses of an event before it stores it.
+    /// What every hub refuses of an event that [`Hub::publish`] is given.
     pub(crate) fn check_event(&self) -> Result<()> {
         check_name("evt", &self.kind)?;
         match &self.id {
-            Some(id) if !self.fence && id.starts_with(FENCE_ID) => Err(HubError::Invalid(format!(
+            Some(id) if id.starts_with(FENCE_ID) => Err(HubError::Invalid(format!(
                 "{id} is the id of a fence's marker, which is not sent again"
             ))),
             _ => Ok(()),
         }
+    }
+
+    /// This event as the marker of a fence. Only the hub that stores it holds the result:
+    /// given to a [`Hub::publish`], a wrapper could keep a copy and send it again.
+    pub(crate) fn into_marker(mut self) -> Result<Self> {
+        if self.id.is_some() {
+            return Err(HubError::Invalid("the kit gives a fence its id".into()));
+        }
+        self.check_event()?;
+        self.id = Some(format!("{FENCE_ID}{}", new_id()));
+        Ok(self)
     }
 
     /// Append only at this sequence. It does not tell the stream from one made again that
@@ -1466,27 +1494,10 @@ pub trait Hub: Send + Sync {
     ///
     /// Each call stores one event. [`HubError::Conflict`]: the stream was made again
     /// meanwhile. Take another fence, as after a conflict of the append.
-    async fn events_fence(&self, mut marker: Draft) -> Result<EventsFence> {
-        if marker.id.is_some() {
-            return Err(HubError::Invalid("the kit gives a fence its id".into()));
-        }
-        marker.id = Some(format!("{FENCE_ID}{}", new_id()));
-        marker.fence = true;
-        let kind = marker.kind.clone();
-        let made = self.stream_state(&kind).await?.created;
-        let SendReceipt { id, place, .. } = self.publish(marker).await?;
-        // The marker is of this lifetime only if the stream is still the same.
-        if self.stream_state(&kind).await?.created != made {
-            return Err(HubError::Conflict {
-                key: kind,
-                expected: place.seq,
-            });
-        }
-        Ok(EventsFence {
-            created: made,
-            seq: place.seq,
-            id,
-        })
+    ///
+    /// A wrapper of another hub forwards the call. It cannot make a marker itself.
+    async fn events_fence(&self, _marker: Draft) -> Result<EventsFence> {
+        Err(HubError::Invalid("fenced appends are unsupported".into()))
     }
 
     /// The stream that holds what `of` names, asked of the hub at each call, in one

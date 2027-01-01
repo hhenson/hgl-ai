@@ -2839,6 +2839,11 @@ impl Hub for Fence {
         self.hub.events_tail().await
     }
 
+    async fn events_fence(&self, marker: Draft) -> Result<crate::EventsFence> {
+        self.open(&marker.kind)?;
+        self.hub.events_fence(marker).await
+    }
+
     async fn stream_state(&self, of: &str) -> Result<crate::StreamState> {
         self.hub.stream_state(of).await
     }
@@ -3350,6 +3355,22 @@ mod tests {
         // A read, so also once the fence is closed.
         fence.close();
         assert_eq!(fence.stream_state("doc.worker.>").await.unwrap().last, 1);
+    }
+
+    #[tokio::test]
+    async fn only_an_open_fence_takes_a_fence_of_the_events() {
+        let (hub, clock) = crate::hub::memory::MemoryHub::scripted();
+        let hub: Arc<dyn Hub> = Arc::new(hub.connect("worker"));
+        let fence = Fence {
+            hub: hub.clone(),
+            until: std::sync::Mutex::new(Some(clock.now() + chrono::Duration::seconds(1))),
+        };
+        let marker = || Draft::new("evt.worker.fence", Value::Null);
+        let taken = fence.events_fence(marker()).await.unwrap();
+        assert_eq!(taken.seq, hub.events_tail().await.unwrap().seq);
+        fence.close();
+        assert!(fence.events_fence(marker()).await.is_err());
+        assert_eq!(hub.events_tail().await.unwrap().seq, taken.seq);
     }
 
     /// Each open of a note reader changes its limit, so a newer owner's retirement could be

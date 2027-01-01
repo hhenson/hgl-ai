@@ -36,11 +36,11 @@ use crate::clock::{Clock, ScriptedClock, Time, whole_second_up};
 use crate::hub::held::{HeldCopy, Source};
 use crate::hub::nats::{ACK_WAIT, bucket, check_doc, check_under};
 use crate::hub::{
-    Acker, Answer, Deliveries, Delivery, Doc, DocWrite, Draft, EVENTS, EventStep, ExpectedTail,
-    HOST_PREFIX, Held, Hub, HubError, Malformed, Message, NOTES, NoteInbox, NoteTarget, Place,
-    ReplyTarget, Result, Revision, Revisions, Seat, SendReceipt, StreamState, binding,
-    bucket_made_again, check_durable, check_event_filters, check_inbox_filters, check_limit,
-    check_message_stream, check_name, control_inbox_filters, covers, event_step,
+    Acker, Answer, Deliveries, Delivery, Doc, DocWrite, Draft, EVENTS, EventStep, EventsFence,
+    ExpectedTail, HOST_PREFIX, Held, Hub, HubError, Malformed, Message, NOTES, NoteInbox,
+    NoteTarget, Place, ReplyTarget, Result, Revision, Revisions, Seat, SendReceipt, StreamState,
+    binding, bucket_made_again, check_durable, check_event_filters, check_inbox_filters,
+    check_limit, check_message_stream, check_name, control_inbox_filters, covers, event_step,
     expiring_control_filters, expiring_note_filters, first_after, gap_before, is_host, is_token,
     matches, needs_host, reply_kind, stream_and_subject, unit_of,
 };
@@ -1624,6 +1624,19 @@ impl MemoryClient {
         self.put_once(&subject, NOTES, &mut msg, None)
     }
 
+    /// Store an event that [`Hub::publish`] takes, or the marker of a fence.
+    async fn put_event(&self, mut event: Draft) -> Result<SendReceipt> {
+        let subject = event.kind.clone();
+        if !self.hub.lock().may_write(&self.identity, &subject) {
+            return Err(State::denied(&self.identity, &subject));
+        }
+        self.hub.take_cut(&subject)?;
+        let expected = event.expected_events_tail.take();
+        let mut msg = self.message(event);
+        self.hub.pass(&format!("publish:{subject}")).await;
+        self.put_once(&subject, EVENTS, &mut msg, expected)
+    }
+
     fn message(&self, draft: Draft) -> Message {
         let (env, body) = draft.stamp(&self.identity, self.hub.clock.as_ref());
         Message {
@@ -1976,17 +1989,9 @@ impl Hub for MemoryClient {
         self.hub.clock.clone()
     }
 
-    async fn publish(&self, mut event: Draft) -> Result<SendReceipt> {
+    async fn publish(&self, event: Draft) -> Result<SendReceipt> {
         event.check_event()?;
-        let subject = event.kind.clone();
-        if !self.hub.lock().may_write(&self.identity, &subject) {
-            return Err(State::denied(&self.identity, &subject));
-        }
-        self.hub.take_cut(&subject)?;
-        let expected = event.expected_events_tail.take();
-        let mut msg = self.message(event);
-        self.hub.pass(&format!("publish:{subject}")).await;
-        self.put_once(&subject, EVENTS, &mut msg, expected)
+        self.put_event(event).await
     }
 
     async fn send_note(&self, seat: &str, note: Draft) -> Result<SendReceipt> {
@@ -2305,6 +2310,15 @@ impl Hub for MemoryClient {
     async fn events_tail(&self) -> Result<Place> {
         let seq = self.hub.lock().places.get(EVENTS).copied();
         Ok(Place::new(EVENTS, seq.unwrap_or_default()))
+    }
+
+    async fn events_fence(&self, marker: Draft) -> Result<EventsFence> {
+        let marker = marker.into_marker()?;
+        let kind = marker.kind.clone();
+        let before = self.stream_state(&kind).await?.created;
+        let sent = self.put_event(marker).await?;
+        let after = self.stream_state(&kind).await?.created;
+        EventsFence::at(kind, sent, before, after)
     }
 
     /// Where units are declared, a bucket that is of none of them and was never written

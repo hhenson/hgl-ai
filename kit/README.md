@@ -85,7 +85,8 @@ marker is an event of a kind that the caller may publish and has a contract for.
 gives it a new ID that starts with `_kit-fence-`. `Hub::publish` refuses such an ID, so
 a marker cannot be sent again, and an EVT that was made again does not end with it. The
 refusal is the kit's: a raw NATS client, a copy of the stored events or a unit built
-with an earlier kit is not held to it. The hub compares the last sequence and ID as it
+with an earlier kit is not held to it. A wrapper of a hub forwards `events_fence`. It
+never holds the marker as it is sent. The hub compares the last sequence and ID as it
 stores, and a mismatch is `HubError::Conflict`: take another fence. Each fence stores
 one event. `Draft::expected_events_tail(seq)` compares the sequence alone, so a delayed
 publish can land in an EVT that was made again and reached that sequence. An ID that the

@@ -417,13 +417,14 @@ async fn publishes_at_an_events_fence(f: &dyn Fixture) {
     assert_eq!(hub.events_tail().await.unwrap(), first.place);
 }
 
-/// A marker read from the stream and sent again into the one made again, which would end as
-/// the fence has it. It is refused, and so is the append of the fence.
+/// A marker sent again into the stream made again, which would end as the fence has it. As
+/// read from the stream it is refused. A kept clone of the draft is another event, with an
+/// id of its own. So the late append of the fence is refused.
 async fn a_marker_sent_again_is_no_fence(f: &dyn Fixture) {
     let hub = f.connect("streams").await;
     let subject = "evt.streams.fenced";
-    let fence = hub.events_fence(event("evt.streams.fence", 0)).await;
-    let fence = fence.unwrap();
+    let draft = event("evt.streams.fence", 0);
+    let fence = hub.events_fence(draft.clone()).await.unwrap();
     let marker = hub.read_at(&Place::new("EVT", fence.seq)).await;
     let marker = marker.unwrap().unwrap();
     let again = || Draft::new(marker.env.kind.clone(), marker.body.clone()).id(&marker.env.id);
@@ -442,7 +443,9 @@ async fn a_marker_sent_again_is_no_fence(f: &dyn Fixture) {
         matches!(replayed, Err(HubError::Invalid(_))),
         "{replayed:?}"
     );
-    let tail = hub.publish(event(subject, 0)).await.unwrap().place;
+    let kept = hub.publish(draft).await.unwrap();
+    assert_ne!(kept.id, marker.env.id);
+    let tail = kept.place;
     assert_eq!(tail.seq, fence.seq);
     let late = event(subject, 0).expected_events_fence(&fence);
     let refused = HubError::Conflict {

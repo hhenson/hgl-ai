@@ -58,13 +58,13 @@ use sha2::Digest;
 use crate::clock::{Clock, Time, whole_second_up};
 use crate::hub::cred::Credential;
 use crate::hub::{
-    Acker, Answer, Deliveries, Delivery, Doc, DocWrite, Draft, EVENTS, EventStep, ExpectedTail,
-    HOST_PREFIX, Held, Hub, HubError, Malformed, Message, NOTES, NoteInbox, NoteTarget, Place,
-    ReplyTarget, Result, Revision, Revisions, Seat, SendReceipt, StreamState, binding,
-    bucket_made_again, check_durable, check_event_filters, check_inbox_filters, check_kv_key,
-    check_limit, check_message_stream, check_name, control_inbox_filters, covers, event_step,
-    expiring_control_filters, expiring_note_filters, first_after, gap_before, is_host, is_sender,
-    is_token, matches, needs_host, reply_kind, returns, stream_and_subject, unit_of,
+    Acker, Answer, Deliveries, Delivery, Doc, DocWrite, Draft, EVENTS, EventStep, EventsFence,
+    ExpectedTail, HOST_PREFIX, Held, Hub, HubError, Malformed, Message, NOTES, NoteInbox,
+    NoteTarget, Place, ReplyTarget, Result, Revision, Revisions, Seat, SendReceipt, StreamState,
+    binding, bucket_made_again, check_durable, check_event_filters, check_inbox_filters,
+    check_kv_key, check_limit, check_message_stream, check_name, control_inbox_filters, covers,
+    event_step, expiring_control_filters, expiring_note_filters, first_after, gap_before, is_host,
+    is_sender, is_token, matches, needs_host, reply_kind, returns, stream_and_subject, unit_of,
 };
 use crate::settings::{self, Every};
 use crate::way::is_late;
@@ -987,6 +987,20 @@ impl NatsHub {
         let mut msg = self.message(note);
         let subject = msg.address_note(target)?;
         self.put_once(&subject, &msg.env.id, &msg).await
+    }
+
+    /// Store an event that [`Hub::publish`] takes, or the marker of a fence.
+    async fn put_event(&self, mut event: Draft) -> Result<SendReceipt> {
+        let subject = event.kind.clone();
+        let expected = event.expected_events_tail.take();
+        let msg = self.message(event);
+        if expected.is_none() {
+            return self.put_once(&subject, &msg.env.id, &msg).await;
+        }
+        let sent = self
+            .put_where(&subject, &msg.env.id, &msg, None, false, expected)
+            .await?;
+        Ok(sent.expect("an event publish returns a receipt or a conflict"))
     }
 
     /// Stamp `draft` as this identity.
@@ -2459,18 +2473,9 @@ impl Hub for NatsHub {
         self.clock.clone()
     }
 
-    async fn publish(&self, mut event: Draft) -> Result<SendReceipt> {
+    async fn publish(&self, event: Draft) -> Result<SendReceipt> {
         event.check_event()?;
-        let subject = event.kind.clone();
-        let expected = event.expected_events_tail.take();
-        let msg = self.message(event);
-        if expected.is_none() {
-            return self.put_once(&subject, &msg.env.id, &msg).await;
-        }
-        let sent = self
-            .put_where(&subject, &msg.env.id, &msg, None, false, expected)
-            .await?;
-        Ok(sent.expect("an event publish returns a receipt or a conflict"))
+        self.put_event(event).await
     }
 
     async fn send_note(&self, seat: &str, note: Draft) -> Result<SendReceipt> {
@@ -2718,6 +2723,15 @@ impl Hub for NatsHub {
     async fn events_tail(&self) -> Result<Place> {
         let last = self.conn.stream_info(EVENTS).await?.state.last_sequence;
         Ok(Place::new(EVENTS, last))
+    }
+
+    async fn events_fence(&self, marker: Draft) -> Result<EventsFence> {
+        let marker = marker.into_marker()?;
+        let kind = marker.kind.clone();
+        let before = self.stream_state(&kind).await?.created;
+        let sent = self.put_event(marker).await?;
+        let after = self.stream_state(&kind).await?.created;
+        EventsFence::at(kind, sent, before, after)
     }
 
     async fn stream_state(&self, of: &str) -> Result<StreamState> {
