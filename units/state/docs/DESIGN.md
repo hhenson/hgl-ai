@@ -116,16 +116,17 @@ move then takes the first half of it, and so on, and the rest goes into the next
 of events in a part is a wish and no promise, and no reader counts on it. A run of one that is
 refused stays in the index, and in `alone`.
 In the mark that it writes, the move keeps the `alone` and the `twice` of the one that it replaces, but
-for what its part has of `alone`. To `alone` it adds each listed key among the part's places that does
-not move, and to `twice` one whose delete is refused. A key that is in neither list it looks up, and
-adds it.
+for what its part has of `alone`, and those of `twice` for which it listed no key. To `alone` it adds
+each listed key among the part's places that does not move, and to `twice` every place of its part. So
+a stop between its deletes, or a delete that is refused, leaves no key of which the mark does not tell.
+A listed key that is in neither list it looks up, and adds it.
 
 **A late event,** or one of which an instance does not know whether it is late: `alone` gets the place
 first, and then the index its key. That changes the mark also where the place is after `through`. So a
 move that has read the mark before cannot write its own and begins again, and one that reads it after
 keeps the place. With no mark nothing is written. So a write that began before the first mark can leave
 a key that is in neither list, however late it comes. So can an instance that has lost the writer
-without knowing it, and a move that stops between its deletes.
+without knowing it.
 
 **A delivery again** looks for the event in the parts where it is not after the picture in memory, or
 there is none. Only the writer moves events. So an instance that finds, once it has made a key, that
@@ -143,7 +144,8 @@ another digest fails the read and is named.
 - a part before the picture's end counts by its row. Only the one that the end is in is opened, and
   those after it;
 - an index key outside every part's places counts as one, and so does one in `alone`;
-- one in `twice` is a second copy, and counts by its part's row;
+- one in `twice` is a second copy, and counts by its part's row. So is one that a row proves to be in
+  its part: the first or the last place, or any where the part has an entry at each;
 - any other is looked for in its part, which is opened for that. So no picture from before such an
   event fits, whether or not a move has put the lists right.
 

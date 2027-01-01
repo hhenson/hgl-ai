@@ -3310,6 +3310,40 @@ async fn turn_cause_supplies_optional_kind_and_undeclared_release_is_inert() {
 }
 
 #[tokio::test]
+async fn a_comment_on_the_pull_request_names_it_and_one_on_the_issue_does_not() {
+    let (_, c) = context();
+    let p = Projector::default();
+    apply(&p, &c, ready(18, &"a".repeat(40)), 1).await;
+    let on_issue = example("evt.forge.comment.v1", "created-with-text");
+    apply(&p, &c, on_issue.clone(), 2).await;
+    let mut on_pr = on_issue;
+    on_pr["env"]["about"]["pr"] = json!(18);
+    on_pr["body"]["number"] = json!(18);
+    on_pr["body"]["comment"] = json!(504);
+    apply(&p, &c, on_pr, 3).await;
+    let review = example("evt.forge.review.v1", "changes-with-text");
+    apply(&p, &c, review, 4).await;
+    apply(&p, &c, example("evt.forge.comment.v1", "finding"), 5).await;
+    let mut edit = example("evt.forge.comment.v1", "edited-reply");
+    edit["body"]["comment"] = json!(504);
+    apply(&p, &c, edit.clone(), 6).await;
+
+    let thread = get(&c, "thread.demo.17").await;
+    let comments = thread["comments"].as_array().unwrap();
+    assert_eq!(comments.len(), 2);
+    assert_eq!(comments[0]["id"], 501);
+    assert!(comments[0].get("pr").is_none());
+    assert_eq!(comments[1]["id"], 504);
+    assert_eq!(comments[1]["pr"], 18);
+    assert_eq!(comments[1]["body"], edit["body"]["body"]);
+    // A finding is under its review, which has the number.
+    let review = &thread["reviews"][0];
+    assert_eq!(review["pr"], 18);
+    assert_eq!(review["findings"][0]["id"], 502);
+    assert!(review["findings"][0].get("pr").is_none());
+}
+
+#[tokio::test]
 async fn delayed_first_link_recovers_history_without_moving_the_forge_head() {
     let (_, c) = context();
     let p = Projector::default();

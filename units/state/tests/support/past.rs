@@ -104,7 +104,10 @@ pub async fn move_in(
     alone.retain(|place| !moved(place));
     let among = |place: &&u64| (first..=through).contains(*place) && !moved(place);
     alone.extend(index.iter().filter(among));
-    let twice = [listed("twice"), keep.to_vec()].concat();
+    // Each of its parts, as a stop can leave any of their keys.
+    let mut twice = listed("twice");
+    twice.retain(|place| index.contains(place));
+    twice.extend(gone.iter().map(|(place, _)| *place));
     name(hub, &rows, alone, twice).await;
     for (_, doc) in gone.iter().filter(|(place, _)| !keep.contains(place)) {
         hub.doc_delete(&doc.name, doc.revision).await.unwrap();
@@ -436,19 +439,21 @@ async fn a_version_that_does_not_know_the_mark_cannot_take_it_for_a_place() {
 async fn requests_of_a_start(parts: u64) -> (Vec<String>, Vec<String>) {
     let side = side();
     let tick = |seq: u64| msg(example("evt.scheduler.tick.v1", "slot"), seq);
-    // An event a part, and the last two parts have three.
-    let first = parts - 1;
+    // An event a part, but the fourth and the last two have three. The fourth has none at 5.
+    let first = parts + 2;
     let mut rows = Vec::new();
     let mut named = Vec::new();
-    for seq in 1..first {
-        let moved = Moved {
-            place: seq,
-            revision: seq,
-            at: "2026-12-31T00:00:00Z".into(),
-            message: tick(seq).to_json(),
-            retried_after: None,
-        };
-        rows.push(store(side.c.hub.as_ref(), &[moved]).await);
+    let moved = |seq: u64| Moved {
+        place: seq,
+        revision: seq,
+        at: "2026-12-31T00:00:00Z".into(),
+        message: tick(seq).to_json(),
+        retried_after: None,
+    };
+    for seq in (1..first).filter(|seq| !(5..=7).contains(seq)) {
+        let places: &[u64] = if seq == 4 { &[4, 6, 7] } else { &[seq] };
+        let entries: Vec<_> = places.iter().map(|&place| moved(place)).collect();
+        rows.push(store(side.c.hub.as_ref(), &entries).await);
         if rows.len() == 1_000 {
             let (doc, row) = past::list(&format!("{seq}.1"), &rows).unwrap();
             side.c.hub.doc_create(&row.key(), doc).await.unwrap();
@@ -457,8 +462,7 @@ async fn requests_of_a_start(parts: u64) -> (Vec<String>, Vec<String>) {
         }
     }
     named.append(&mut rows);
-    // One of an early part is to come back, as an unskip leaves it.
-    name(side.c.hub.as_ref(), &named, Vec::new(), vec![5]).await;
+    name(side.c.hub.as_ref(), &named, Vec::new(), vec![4, 6, 7]).await;
     let saving = Projector::saving_every(1);
     let silent = Projector::saving_every(1_000_000);
     for seq in first..first + 7 {
@@ -467,9 +471,12 @@ async fn requests_of_a_start(parts: u64) -> (Vec<String>, Vec<String>) {
     }
     assert_eq!(get(&side.c, HEAD).await["through"], first + 1);
     let last_two = [first..=first + 2, first + 3..=first + 5];
+    // A move stopped before its deletes: of the one the mark tells, of the other its row.
+    for seq in [4, 6, 7, first - 5] {
+        let left = json!({"message":tick(seq).to_json(),"at":"2026-12-31T00:00:00Z"});
+        side.c.hub.doc_create(&index_key(seq), left).await.unwrap();
+    }
     move_events(&side, &named, &last_two, &[]).await;
-    let back = json!({"message":tick(5).to_json(),"at":"2026-12-31T00:00:00Z"});
-    side.c.hub.doc_create(&index_key(5), back).await.unwrap();
     let tail = json!({"message":tick(first + 7).to_json(),"pending":true});
     let tail_key = index_key(first + 7);
     side.c.hub.doc_create(&tail_key, tail).await.unwrap();
@@ -499,7 +506,7 @@ async fn a_start_with_a_fitting_picture_opens_two_parts_of_1_000_and_of_10_000()
     let (few, many) = tokio::join!(requests_of_a_start(1_000), requests_of_a_start(10_000));
     for (parts, (reads, _)) in [(1_000, &few), (10_000, &many)] {
         let opened = reads.iter().filter(|r| r.starts_with("doc.state.past"));
-        let wanted = [parts - 1, parts + 2].map(|n| format!("doc.state.past.{n}.1"));
+        let wanted = [parts + 2, parts + 5].map(|n| format!("doc.state.past.{n}.1"));
         assert_eq!(opened.cloned().collect::<Vec<_>>(), wanted);
     }
     let count = |(reads, writes): &(Vec<String>, Vec<String>)| (reads.len(), writes.len());
