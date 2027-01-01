@@ -31,6 +31,50 @@ enum Target<'a> {
     Resumed(&'a str),
 }
 
+/// Who asks for a build, as placement needs it.
+#[derive(Clone, Copy, Default)]
+struct By<'a> {
+    sender: Option<&'a str>,
+    /// An implementor that names its steps, which the rules limit by host.
+    author: bool,
+}
+
+impl<'a> By<'a> {
+    fn of(request: &'a Value) -> Self {
+        Self {
+            sender: request["env"]["sender"].as_str(),
+            author: request::author_names_steps(request),
+        }
+    }
+}
+
+/// What the rules give an author's named steps on one host.
+struct Named {
+    allowed: bool,
+    tests: u64,
+    /// Of the TEST slots, for such builds.
+    most: u64,
+}
+
+impl Named {
+    /// By the `builder` section of the rules. Only an `author` has limits of its own.
+    fn of(section: &Value, host: &str, b: &Value, author: bool) -> Self {
+        let repo = b["repo"].as_str().unwrap_or_default();
+        let of = |name: &str| &section[name][host][repo];
+        let most = of("author_step_slots").as_u64().filter(|_| author);
+        Self {
+            allowed: !author || request::unlisted(b, of("author_steps")).is_none(),
+            tests: of("test_slots").as_u64().unwrap_or(0),
+            most: most.unwrap_or(u64::MAX),
+        }
+    }
+
+    /// Whether a build is accepted there, and starts at all.
+    fn rank(&self) -> (bool, bool) {
+        (self.allowed, self.tests.min(self.most) > 0)
+    }
+}
+
 /// The kit keeps its pass marker private and off the wire. Only a passed
 /// copy keeps the shared request's reply binding when it names a host
 /// (kit/src/hub.rs, `saved_reply_target_keeps_the_original_binding_after_a_pass`).
@@ -225,7 +269,7 @@ impl Worker {
     /// that is away or comes back later too, but no retired one.
     pub(super) async fn can_retry(&self, h: &dyn Hub, r: &Value) -> Result<bool> {
         let (body, without) = (asked_body(&r["asked"]), r["without"].as_str());
-        let plan = self.select_plan(h, body, None, Target::Later, without, None);
+        let plan = self.select_plan(h, body, By::default(), Target::Later, without, None);
         Ok(!matches!(plan.await?, Placement::Unsupported))
     }
 
@@ -236,9 +280,13 @@ impl Worker {
         sender: Option<&str>,
         destination: Option<&str>,
     ) -> Result<Option<String>> {
+        let by = By {
+            sender,
+            author: false,
+        };
         Ok(
             match self
-                .select_plan(h, b, sender, Target::Request(destination), None, None)
+                .select_plan(h, b, by, Target::Request(destination), None, None)
                 .await?
             {
                 Placement::InvalidSteps(..) => None,
@@ -271,8 +319,8 @@ impl Worker {
         here: Option<&str>,
     ) -> Result<Option<String>> {
         let mut b = asked_body(&r["asked"]).clone();
-        let sender = r["asked"]["request"]["env"]["sender"].as_str();
-        let own = self.own_builder(&b, sender);
+        let by = By::of(&r["asked"]["request"]);
+        let own = self.own_builder(&b, by.sender);
         if own.is_none_or(|own| r["host"] != own) {
             for k in ["platform", "arch"] {
                 b[k] = r[k].clone();
@@ -284,8 +332,7 @@ impl Worker {
             if here == self.lane.cfg.host
                 && let Some(repo) = queue::test_repo(r)
                 && (self.slots.test_slots(repo) == 0
-                    || self.slots.named_slots(repo) == Some(0)
-                        && request::author_names_steps(&r["asked"]["request"]))
+                    || by.author && self.slots.named_slots(repo) == Some(0))
             {
                 return Ok(None);
             }
@@ -298,7 +345,7 @@ impl Worker {
         }
         let resolved = absent::resolved(r);
         let (target, without) = (Target::Moved(here, &resolved), r["without"].as_str());
-        let plan = self.select_plan(h, &b, sender, target, without, task_issue(r));
+        let plan = self.select_plan(h, &b, by, target, without, task_issue(r));
         Ok(match plan.await? {
             Placement::Run(host) => Some(host),
             _ => None,
@@ -331,14 +378,15 @@ impl Worker {
         owner: Option<&str>,
     ) -> Result<Placement> {
         let target = owner.map_or(Target::Request(None), Target::Claim);
-        self.select_plan(h, b, None, target, None, None).await
+        self.select_plan(h, b, By::default(), target, None, None)
+            .await
     }
 
     async fn select_plan(
         &self,
         h: &dyn Hub,
         b: &Value,
-        sender: Option<&str>,
+        by: By<'_>,
         target: Target<'_>,
         without: Option<&str>,
         task: Option<u64>,
@@ -370,7 +418,7 @@ impl Worker {
             require(field(&source.value, "host")?)?;
         }
         let own = if pin.is_none() {
-            self.own_builder(b, sender)
+            self.own_builder(b, by.sender)
         } else {
             None
         };
@@ -489,7 +537,7 @@ impl Worker {
             false
         };
         let views = match &recipe {
-            Some(recipe) => self.named_views(b, sender, recipe, &plan, &rows).await?,
+            Some(recipe) => self.named_views(b, by.sender, recipe, &plan, &rows).await?,
             None => Vec::new(),
         };
         let view = |row: &BuilderRecord| views.iter().find(|v| v.is_of(row)).map(|v| &v.chosen);
@@ -506,8 +554,24 @@ impl Worker {
                     .as_ref()
                     .is_some_and(|r| sdk::can_serve(r, &plan, row))
         };
+        // The sibling does not come first for an author whose steps it refuses or never
+        // starts, where a peer does better.
+        let yields = if let Some(own) = own
+            && by.author
+        {
+            let rules = h.doc_get("doc.rules.rules").await?;
+            let rules = rules.map_or(Value::Null, |mut d| d.value["builder"].take());
+            let at = |host: &str| Named::of(&rules, host, b, true);
+            let here = at(own);
+            (!here.allowed || here.most == 0)
+                && (rows.iter())
+                    .any(|r| live(r) && can_serve(r) && at(&r.label).rank() > here.rank())
+        } else {
+            false
+        };
         if let Some(own) = own
             && !defer_affinity
+            && !yields
             && rows.iter().any(|r| r.label == own && can_serve(r))
         {
             rows.retain(|r| r.label == own);
@@ -651,11 +715,8 @@ impl Worker {
             {
                 let limits = &doc.value["builder"];
                 let repo = field(b, "repo")?;
-                // The sender says that a role asks, and not which one. This only ranks.
-                let named = plan.trigger == crate::build::Trigger::Manual
-                    && sender.is_some_and(|s| s.starts_with("bridge."));
                 let rank = |row: &BuilderRecord| {
-                    let of = |name: &str| &limits[name][&row.label][repo];
+                    let named = Named::of(limits, &row.label, b, by.author);
                     let used = |named: bool| {
                         let same = saved.iter().filter(|r| {
                             r["host"] == row.label
@@ -665,15 +726,8 @@ impl Worker {
                         });
                         same.count() as u64
                     };
-                    let tests = of("test_slots").as_u64().unwrap_or(0);
-                    let most = of("author_step_slots").as_u64().filter(|_| named);
-                    let most = most.unwrap_or(u64::MAX);
-                    let allowed = !named || request::unlisted(b, of("author_steps")).is_none();
-                    (
-                        allowed,
-                        tests.min(most) > 0,
-                        tests > used(false) && most > used(true),
-                    )
+                    let room = named.tests > used(false) && named.most > used(true);
+                    (named.rank(), room)
                 };
                 if let Some(best) = rows.iter().map(rank).max() {
                     rows.retain(|row| rank(row) == best);
@@ -948,7 +1002,7 @@ impl Worker {
                 .select_plan(
                     h,
                     &m.body,
-                    Some(&m.env.sender),
+                    By::of(&m.to_json()),
                     Target::Request(None),
                     None,
                     task,
@@ -976,7 +1030,7 @@ impl Worker {
                     .select_plan(
                         h,
                         asked_body(ask),
-                        ask["request"]["env"]["sender"].as_str(),
+                        By::of(&ask["request"]),
                         Target::Request(None),
                         old["without"].as_str(),
                         task_issue(&old),
@@ -1001,11 +1055,13 @@ impl Worker {
     ) -> Result<()> {
         let Some(here) = h.host() else { return Ok(()) };
         self.refresh_inputs(h, &m.body).await?;
+        let request = m.to_json();
+        let by = By::of(&request);
         let local = self
             .select_plan(
                 h,
                 &m.body,
-                Some(&m.env.sender),
+                by,
                 Target::Delivery(here, &r["asked"]["request"], Some(m)),
                 None,
                 None,
@@ -1023,14 +1079,7 @@ impl Worker {
         // Do not turn a stale or misaddressed delivery into a durable
         // result if another destination could execute the request.
         let global = self
-            .select_plan(
-                h,
-                &m.body,
-                Some(&m.env.sender),
-                Target::Request(None),
-                None,
-                None,
-            )
+            .select_plan(h, &m.body, by, Target::Request(None), None, None)
             .await?;
         // A forwarded main retry carries a transport host. Admission has
         // already restored the operator's original destination in the record.
@@ -1068,8 +1117,11 @@ impl Worker {
         if !route.is_some_and(|d| d.value["passed"] == true) {
             return Ok(None);
         }
-        let sender = Some(m.env.sender.as_str());
-        let plan = self.select_plan(h, b, sender, Target::Passed(here), None, None);
+        let by = By {
+            sender: Some(&m.env.sender),
+            author: false,
+        };
+        let plan = self.select_plan(h, b, by, Target::Passed(here), None, None);
         Ok(plan.await?.host().filter(|host| host != here))
     }
 
@@ -1078,17 +1130,14 @@ impl Worker {
     pub(super) async fn end_unsupported(&self, h: &dyn Hub, r: &mut Value) -> Result<()> {
         let cfg = &self.lane.cfg;
         let asked = &r["asked"];
-        let (body, sender) = (
-            asked_body(asked),
-            asked["request"]["env"]["sender"].as_str(),
-        );
+        let (body, by) = (asked_body(asked), By::of(&asked["request"]));
         let mut why = "no eligible builder".to_owned();
         for host in cfg.peers.keys().chain([&cfg.host]) {
             if control(h, host).await? != "retired" {
                 continue;
             }
             let (target, without) = (Target::Resumed(host), r["without"].as_str());
-            let plan = self.select_plan(h, body, sender, target, without, None);
+            let plan = self.select_plan(h, body, by, target, without, None);
             if matches!(plan.await?, Placement::Run(_)) {
                 why.push_str(&format!(
                     "; {host} is retired: `hgl-ai build override resume {host} --reason TEXT`"
@@ -1115,7 +1164,7 @@ impl Worker {
                 .select_plan(
                     h,
                     asked_body(asked),
-                    asked["request"]["env"]["sender"].as_str(),
+                    By::of(&asked["request"]),
                     Target::Delivery(here, request, retry),
                     without,
                     None,

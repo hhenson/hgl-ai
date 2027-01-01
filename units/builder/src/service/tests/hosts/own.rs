@@ -334,6 +334,26 @@ async fn a_host_counts_by_what_an_author_may_name_there() {
     mac("author_steps", json!(["fmt"])).await;
     assert_eq!(found(&ask).await, [LINUX]);
     assert_eq!(found(&plain).await, both);
+    // One that allows it counts also where it is draining or starts none now: the ask waits.
+    a.control("draining").await;
+    assert_eq!(found(&ask).await, [LINUX]);
+    a.control("active").await;
+    let slots = |n| {
+        let (tests, named) = ([("demo".into(), 2)], [("demo".into(), n)]);
+        let policy = queue::policy::Policy::default();
+        let limit = a.worker.slots.limit();
+        (a.worker.slots).configure(limit, tests.into(), named.into(), policy);
+    };
+    slots(0);
+    assert_eq!(found(&ask).await, [LINUX]);
+    // With none that starts it, an accepted build still gets a host.
+    mac("author_steps", Value::Null).await;
+    mac("author_step_slots", json!(0)).await;
+    assert_eq!(found(&ask).await, both);
+    mac("author_step_slots", json!(1)).await;
+    assert_eq!(found(&ask).await, [MAC]);
+    slots(2);
+    mac("author_steps", json!(["fmt"])).await;
     // No host allows it: the ask is refused, and no record is made.
     let section = json!({"author_steps":{LINUX:{"demo":[]}}});
     let (rules, _) = crate::operating::Rules::parse(&section, LINUX).unwrap();

@@ -285,6 +285,89 @@ async fn worker_affinity_requires_a_builder_that_can_serve_the_recipe() {
     }
 }
 
+/// hgl-ai#8509: the builder beside an author does not come first for steps that it refuses or
+/// never starts, where a peer takes them.
+#[tokio::test(start_paused = true)]
+async fn an_author_goes_past_its_sibling_where_the_rules_bar_the_named_steps() {
+    let (memory, _) = fleet();
+    let linux = Site::new(&memory, LINUX).await;
+    let mac = Site::new(&memory, MAC).await;
+    let rules = memory.connect("rules");
+    let mut ask = mac_iterate();
+    ask.env.role = Some("implementor".into());
+    ask.body["steps"] = json!(["lint"]);
+    ask.body["worktree_trigger"] = "manual".into();
+    let snapshot = format!("doc.builder.placement.{}.demo", "a".repeat(40));
+    owner::replace(linux.h.as_ref(), &snapshot, json!({"recipe":RECIPE}))
+        .await
+        .unwrap();
+    let routed = async |ask: &Message, limits: Value| {
+        let mut builder = json!({"test_slots":{LINUX:{"demo":1},MAC:{"demo":1}}});
+        for (name, hosts) in limits.as_object().unwrap() {
+            builder[name] = hosts.clone();
+        }
+        owner::replace(&rules, "doc.rules.rules", json!({"builder":builder}))
+            .await
+            .unwrap();
+        let host = linux.worker.route(linux.h.as_ref(), ask).await.unwrap();
+        assert_eq!(
+            mac.worker.route(mac.h.as_ref(), ask).await.unwrap(),
+            host,
+            "each builder chooses the same"
+        );
+        host.unwrap()
+    };
+    let none = json!({"author_steps":{MAC:{"demo":[]}}});
+    let shut = json!({"author_step_slots":{MAC:{"demo":0}}});
+    assert_eq!(routed(&ask, json!({})).await, MAC);
+    for limits in [&none, &shut] {
+        assert_eq!(routed(&ask, limits.clone()).await, LINUX, "{limits}");
+        // Where no peer does better, it stays beside the author.
+        let (name, hosts) = limits.as_object().unwrap().iter().next().unwrap();
+        let both = json!({name:{LINUX:hosts[MAC],MAC:hosts[MAC]}});
+        assert_eq!(routed(&ask, both).await, MAC);
+        // They are an implementor's limits, and a named host stays.
+        let mut debugger = ask.clone();
+        debugger.env.role = Some("debugger".into());
+        assert_eq!(routed(&debugger, limits.clone()).await, MAC);
+        let mut named = ask.clone();
+        named.body["host"] = MAC.into();
+        assert_eq!(routed(&named, limits.clone()).await, MAC);
+    }
+    // The chosen peer takes it.
+    let asked = json!({"request":ask.to_json()});
+    routed(&ask, none).await;
+    let taken = linux
+        .worker
+        .validate_local(linux.h.as_ref(), &asked, None, None);
+    taken.await.unwrap();
+    // Among hosts of a named platform the same limits rank.
+    let worker = pair(&linux, "x86_64").await;
+    ask.body["platform"] = "linux".into();
+    ask.body["arch"] = "x86_64".into();
+    let mut debugger = ask.clone();
+    debugger.env.role = Some("debugger".into());
+    for (host, other) in [(LINUX, MAC), (MAC, LINUX)] {
+        let limits = json!({"test_slots":{LINUX:{"demo":1},MAC:{"demo":1}},
+            "author_steps":{other:{"demo":[]}}});
+        owner::replace(&rules, "doc.rules.rules", json!({"builder":limits}))
+            .await
+            .unwrap();
+        let chosen = async |ask: &Message| worker.route(linux.h.as_ref(), ask).await.unwrap();
+        assert_eq!(chosen(&ask).await.as_deref(), Some(host));
+        let plain = chosen(&debugger).await;
+        owner::replace(
+            &rules,
+            "doc.rules.rules",
+            json!({"builder":{
+            "test_slots":{LINUX:{"demo":1},MAC:{"demo":1}}}}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(chosen(&debugger).await, plain);
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn fallback_takeover_keeps_its_platform_and_cpu_without_a_cached_recipe() {
     let (memory, _) = fleet();

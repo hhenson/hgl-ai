@@ -41,6 +41,9 @@ struct Source {
     id: String,
     size: u64,
     modified: SystemTime,
+    /// As [`held`] has it. A seed from before it has none, so its files count as changed.
+    #[serde(default)]
+    bytes: String,
 }
 
 /// Makes the second file a clone of the first.
@@ -178,6 +181,7 @@ fn listed(text: &str) -> io::Result<BTreeMap<String, Source>> {
         id,
         size: 0,
         modified: SystemTime::UNIX_EPOCH,
+        bytes: String::new(),
     };
     let mut all = BTreeMap::new();
     let mut names: BTreeMap<&str, std::collections::BTreeSet<String>> = BTreeMap::new();
@@ -214,14 +218,14 @@ fn is_fresh(build: &Path) -> io::Result<bool> {
     Ok(entries.iter().all(|(name, _)| left_out(name)))
 }
 
-/// Note the size and the time of each source. One that cannot be read is left out.
+/// Note the size, the time and the bytes of each source. One that cannot be read is left out.
 fn measure(src: &Path, sources: &mut BTreeMap<String, Source>) {
-    sources.retain(|path, source| match stat(src, path) {
-        Some((size, modified)) => {
-            (source.size, source.modified) = (size, modified);
+    sources.retain(|path, source| match (stat(src, path), held(src, path)) {
+        (Some((size, modified)), Ok(bytes)) => {
+            (source.size, source.modified, source.bytes) = (size, modified, bytes);
             true
         }
-        None => false,
+        _ => false,
     });
 }
 
@@ -232,18 +236,16 @@ fn stat(src: &Path, path: &str) -> Option<(u64, SystemTime)> {
     Some((size, meta.modified().ok()?))
 }
 
-/// An attributes file that is not the same in both. It can change the bytes that Git writes
-/// for a file whose blob stays (hgl-ai#8509).
-fn other_attributes<'a>(
-    then: &'a BTreeMap<String, Source>,
-    now: &'a BTreeMap<String, Source>,
-) -> Option<&'a str> {
-    let id = |of: &BTreeMap<String, Source>, path: &str| of.get(path).map(|s| s.id.clone());
-    let mut paths = then.keys().chain(now.keys());
-    let other = paths.find(|path| {
-        path.rsplit('/').next() == Some(".gitattributes") && id(then, path) != id(now, path)
-    });
-    other.map(String::as_str)
+/// The digest of what the checkout holds, where that can differ from the blob: Git's filters
+/// make the bytes of a file (hgl-ai#8509). Empty for a directory and a link.
+fn held(src: &Path, path: &str) -> io::Result<String> {
+    let path = src.join(path);
+    if !path.symlink_metadata()?.is_file() {
+        return Ok(String::new());
+    }
+    let mut digest = Sha256::new();
+    io::copy(&mut File::open(path)?, &mut digest)?;
+    Ok(hex::encode(digest.finalize()))
 }
 
 impl Seed {
@@ -264,15 +266,13 @@ impl Seed {
         let entry = self.path.parent().unwrap_or(&self.path);
         let saved = io::BufReader::new(File::open(entry.join(SOURCES))?.take(INDEX_LIMIT));
         let saved: BTreeMap<String, Source> = serde_json::from_reader(saved)?;
-        if let Some(path) = other_attributes(&saved, sources) {
-            return Err(io::Error::other(format!("{path} changed")));
-        }
         let src = Path::new(&ws.src);
-        // Git's filters, and a checkout that is used again, can give one blob other bytes.
+        let holds = |path: &str, then: &Source| match held(src, path) {
+            Ok(bytes) => bytes == then.bytes,
+            Err(error) => error.kind() == io::ErrorKind::NotFound,
+        };
         let (same, changed): (Vec<_>, Vec<_>) = sources.iter().partition(|(path, now)| {
-            saved.get(*path).is_some_and(|then| {
-                then.id == now.id && stat(src, path).is_none_or(|(size, _)| size == then.size)
-            })
+            (saved.get(*path)).is_some_and(|then| then.id == now.id && holds(path, then))
         });
         // Cargo looks at the time of the file that a link leads to.
         if let Some((path, _)) = changed.iter().find(|(_, s)| s.id.starts_with("120000 ")) {

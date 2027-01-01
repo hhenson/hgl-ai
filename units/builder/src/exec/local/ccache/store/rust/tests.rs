@@ -42,12 +42,29 @@ fn store(work: &Path) -> CxxStore {
     CxxStore::for_rust(work, "demo", Some(&roots(1)), 1 << 30)
 }
 
+/// Write each file of `files`, a path with its blob and text, and give the rows of the index.
+fn checked_out<'a>(
+    src: &Path,
+    files: &[(&'a str, &'a str, &str)],
+    time: SystemTime,
+) -> Vec<(&'a str, &'a str)> {
+    let file = |&(path, blob, text): &(&'a str, &'a str, &str)| {
+        write(&src.join(path), text, time);
+        (path, blob)
+    };
+    files.iter().map(file).collect()
+}
+
 /// A task's place whose build saved `tree`, with one source and one output.
 fn saved(work: &Path, tree: &str) -> Workspace {
+    saved_with(work, tree, &[("a.rs", "1", "a")])
+}
+
+fn saved_with(work: &Path, tree: &str, files: &[(&str, &str, &str)]) -> Workspace {
     let ws = tree_workspace(work, "demo#1");
-    write(&Path::new(&ws.src).join("a.rs"), "a", at(1_000));
+    let rows = checked_out(Path::new(&ws.src), files, at(1_000));
     write(&Path::new(&ws.build).join("target/one"), "1", at(2_000));
-    let seed = begun(work, &ws, &[("a.rs", "1")]);
+    let seed = begun(work, &ws, &rows);
     let cancel = Cancel::default();
     assert_eq!(seed.publish_with(&ws, tree, copy, &cancel).unwrap(), None);
     ws
@@ -211,54 +228,39 @@ fn an_old_change_in_a_checkout_that_is_used_again_is_newer_than_the_seed() {
     assert!(listed("100644 1 0\tb\u{fffd}\0").is_err());
 }
 
-/// hgl-ai#8279: after a correction of the clock the output of main can be newer than a change.
-/// hgl-ai#8509: `eol=crlf` leaves the blob of a file as it was, and changes its bytes.
+/// hgl-ai#8509: attributes and filters change the bytes of a file, and not its blob.
 #[test]
 fn a_blob_that_the_checkout_holds_with_other_bytes_is_no_unchanged_source() {
     let disk = tempfile::tempdir().unwrap();
     let work = disk.path().canonicalize().unwrap();
-    let cancel = Cancel::default();
-    let first = tree_workspace(&work, "demo#1");
-    let src = Path::new(&first.src);
-    write(&src.join("sub/.gitattributes"), "", at(1_000));
-    write(&src.join("a.txt"), "a\n", at(1_000));
-    write(&src.join("b.txt"), "b\n", at(1_000));
-    write(&Path::new(&first.build).join("target/one"), "1", at(2_000));
-    let old = [("sub/.gitattributes", "1"), ("a.txt", "2"), ("b.txt", "3")];
-    let (seed, tree) = (begun(&work, &first, &old), "a".repeat(40));
-    let published = seed.publish_with(&first, &tree, copy, &cancel);
-    assert_eq!(published.unwrap(), None);
-
+    let tree = "a".repeat(40);
+    let old = [
+        ("sub/.gitattributes", "1", ""),
+        ("sub/crlf.txt", "2", "a\n"),
+        ("sub/filter.txt", "3", "old"),
+        ("sub/same.txt", "4", "same"),
+    ];
+    saved_with(&work, &tree, &old);
     let seed = landed(&work, &tree).unwrap();
     let ws = tree_workspace(&work, "demo#2");
-    let (src, build) = (Path::new(&ws.src), Path::new(&ws.build));
-    write(&src.join("sub/.gitattributes"), "", at(9_000));
-    write(&src.join("a.txt"), "a\r\n", at(9_000));
-    write(&src.join("b.txt"), "b\n", at(9_000));
-    let fill = |rows: &[(&str, &str)]| seed.fill(&ws, &index(rows), copy, at(10_000), &cancel);
-    // Changed, gone, and new in another directory.
-    for (rows, path) in [
-        (
-            vec![("sub/.gitattributes", "4"), old[1], old[2]],
-            "sub/.gitattributes",
-        ),
-        (vec![old[1], old[2]], "sub/.gitattributes"),
-        (
-            vec![old[0], old[1], old[2], (".gitattributes", "5")],
-            ".gitattributes",
-        ),
-    ] {
-        let why = fill(&rows).unwrap_err().to_string();
-        assert_eq!(why, format!("{path} changed"));
-        assert!(is_fresh(build).unwrap());
-        assert_eq!(modified(&src.join("a.txt")), at(9_000));
+    let src = Path::new(&ws.src);
+    // Each has its blob. The filter's text is as long as before.
+    let now = [
+        ("sub/.gitattributes", "5", "*.txt eol=crlf"),
+        ("sub/crlf.txt", "2", "a\r\n"),
+        ("sub/filter.txt", "3", "new"),
+        ("sub/same.txt", "4", "same"),
+    ];
+    let sources = index(&checked_out(src, &now, at(500)));
+    seed.fill(&ws, &sources, copy, at(10_000), &Cancel::default())
+        .unwrap();
+    for (path, _, text) in &now[..3] {
+        assert_eq!(modified(&src.join(path)), at(10_000), "{path} {text}");
     }
-    // With the same attributes an old checkout can still hold what others made.
-    fill(&old).unwrap();
-    assert_eq!(modified(&src.join("a.txt")), at(10_000));
-    assert_eq!(modified(&src.join("b.txt")), at(1_000));
+    assert_eq!(modified(&src.join("sub/same.txt")), at(1_000));
 }
 
+/// hgl-ai#8279: after a correction of the clock the output of main can be newer than a change.
 #[test]
 fn a_seed_with_an_output_that_is_not_older_than_now_is_not_taken() {
     let disk = tempfile::tempdir().unwrap();

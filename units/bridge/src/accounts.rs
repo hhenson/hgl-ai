@@ -218,7 +218,14 @@ impl Adaptor for Program {
     }
 }
 
+/// The user of each unit test of the gate, which looks up none.
+#[cfg(all(test, not(feature = "integration")))]
+pub fn own_user() -> Option<String> {
+    Some("played-user".into())
+}
+
 /// The user that this process runs as.
+#[cfg(any(not(test), feature = "integration"))]
 pub fn own_user() -> Option<String> {
     let mut buffer = vec![0; 16 * 1024];
     let mut found = std::ptr::null_mut();
@@ -896,15 +903,20 @@ impl Accounts {
     /// Follow the logins registered on the host and flag any missing entries
     /// named by the rules. A local registration can be read before the rules name it.
     pub fn set(&mut self, bus: &Bus, opts: &Options, tuning: &Tuning, rules: &Value) {
-        let own = own_user();
-        self.follow(bus, &opts.logins, tuning, rules, |login| {
-            match &opts.played {
+        let own = opts.own_user();
+        self.follow(
+            bus,
+            &opts.logins,
+            tuning,
+            rules,
+            own.as_deref(),
+            |login| match &opts.played {
                 Some(played) => {
                     Arc::new(Scripted(played.clone(), opts.host.clone(), login.clone()))
                 }
                 None => Arc::new(Program::of(opts, login, own.as_deref())),
-            }
-        });
+            },
+        );
         let missing: BTreeSet<_> = rules["accounts"]
             .as_object()
             .into_iter()
@@ -928,9 +940,9 @@ impl Accounts {
         logins: &BTreeMap<String, Login>,
         tuning: &Tuning,
         rules: &Value,
+        own: Option<&str>,
         adaptor: impl Fn(&Login) -> Arc<dyn Adaptor>,
     ) {
-        let own = own_user();
         self.logins
             .retain(|name, was| logins.get(name) == Some(&was.login));
         let mut seen = self.shown.0.lock().unwrap();
@@ -961,7 +973,7 @@ impl Accounts {
                 }
                 continue;
             }
-            let own = own.as_deref() == Some(login.user.as_str());
+            let own = own == Some(login.user.as_str());
             seen.insert(name.clone(), Seen::new(login, own));
             let (pace, paced) = watch::channel(pace);
             let (turns, turned) = watch::channel(0);
