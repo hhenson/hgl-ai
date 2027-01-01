@@ -115,6 +115,21 @@ struct Need {
 }
 
 impl Need {
+    /// A request of its own size, whatever the settings are.
+    #[cfg(test)]
+    fn fixed(jobs: usize, minimum: u64) -> Self {
+        Self {
+            small: false,
+            jobs,
+            minimum,
+            peak: 0,
+            per_job: 0,
+            full: minimum,
+            scales: false,
+            lever: Lever::None,
+        }
+    }
+
     /// What it waits for when it is alone in the pool, where `reach` comes free: its peak
     /// if that comes free, and else an eighth less than `reach`, as the samples vary, but
     /// no less than `half` of the pool.
@@ -820,9 +835,9 @@ impl Host {
         let (snapshot, mut waits) = {
             let _gate = self.ledger.as_ref().map(Ledger::gate).transpose()?;
             let snapshot = self.snapshot(&state, true)?;
-            let waits: Vec<_> = (snapshot.peers.paths.iter())
-                .filter_map(|path| Ledger::waits(path))
-                .collect();
+            let waits = (snapshot.peers.paths.iter())
+                .filter_map(|path| Ledger::waits(path).transpose())
+                .collect::<std::io::Result<Vec<_>>>()?;
             (snapshot, waits)
         };
         let known = self.readings.is_some();
@@ -894,7 +909,7 @@ impl Host {
         if stale {
             ledger.publish_state(&state)?;
         }
-        ledger.publish_waiter(&mut state)?;
+        ledger.publish_waiter(&mut state, self.now(monotonic))?;
         if check_profiles {
             self.free(&state, false)?;
         }
@@ -919,10 +934,14 @@ impl Host {
         Arc::get_mut(self).unwrap().session = true;
     }
 
-    /// A scripted clock, on a host that is not short of memory.
+    /// A scripted clock, on a host where the whole pool is free and no process counts.
     #[cfg(test)]
     pub(crate) fn script(self: &mut Arc<Self>) -> impl Fn(u64) + use<> {
-        Arc::get_mut(self).unwrap().pressure = || Some(false);
+        use super::resident::{Bytes, Readings};
+        let host = Arc::get_mut(self).unwrap();
+        host.pressure = || Some(false);
+        host.sample = Box::new(|rules| Ok(Capacity { bytes: rules.total }));
+        host.readings = Some(Mutex::new(Readings::by(Bytes::new)));
         self.script_clock()
     }
 
@@ -933,16 +952,7 @@ impl Host {
         let client = self.build().client(|| {}).for_run(id);
         let mut state = self.state.lock().unwrap();
         let mut ask = |index, minimum| {
-            let need = Need {
-                small: false,
-                jobs: 1,
-                minimum,
-                peak: 0,
-                per_job: 0,
-                full: minimum,
-                scales: false,
-                lever: Lever::None,
-            };
+            let need = Need::fixed(1, minimum);
             client.seek(&mut state, index, need, || Duration::ZERO, true, None)
         };
         let held = ask(0, 1).expect("one byte is free");
@@ -965,7 +975,8 @@ impl Host {
     fn publish_dirty_waiter(&self, state: &mut State) {
         if state.waiter_dirty
             && let Some(l) = &self.ledger
-            && let Err(e) = l.gate().and_then(|_gate| l.publish_waiter(state))
+            && let Err(e) =
+                (l.gate()).and_then(|_gate| l.publish_waiter(state, self.now(monotonic)))
         {
             tracing::warn!("step queue update: {e}");
         }
@@ -991,7 +1002,7 @@ impl Host {
             }
         });
         if state.queue.len() != len {
-            if state.queue.is_empty() && self.ledger.is_some() {
+            if self.ledger.is_some() {
                 state.waiter_dirty = true;
                 self.publish_dirty_waiter(state);
             }
@@ -1242,16 +1253,7 @@ impl Client {
         clock: impl Fn() -> Duration,
         queue: bool,
     ) -> Option<Permit> {
-        let need = Need {
-            small: false,
-            jobs: 0,
-            minimum,
-            peak: 0,
-            per_job: 0,
-            full: minimum,
-            scales: false,
-            lever: Lever::None,
-        };
+        let need = Need::fixed(0, minimum);
         self.seek(state, index, need, clock, queue, None)
     }
 
@@ -1345,9 +1347,7 @@ impl Client {
         if let Some(l) = ledger {
             state.waiter_dirty |= was_empty != state.queue.is_empty();
             if gate.is_ok()
-                && let Err(e) = l
-                    .publish_waiter(state)
-                    .and_then(|()| l.publish_waits(state, clock()))
+                && let Err(e) = l.publish_waiter(state, clock())
             {
                 tracing::warn!("step queue update: {e}");
             }
@@ -1619,7 +1619,8 @@ impl Drop for Permit {
             let written = ledger.gate().and_then(|_gate| {
                 // A failed waiter update stays dirty. The outgoing heartbeat
                 // may already have stopped, so always publish the release.
-                let waiter = ledger.publish_waiter(&mut state);
+                let now = self.host.now(monotonic);
+                let waiter = ledger.publish_waiter(&mut state, now);
                 let charge = ledger.publish_state(&state);
                 if let Err(e) = waiter {
                     tracing::warn!("step queue update: {e}");
@@ -1726,6 +1727,8 @@ impl Ledger {
                 std::io::Error::other(format!("{} is held by another pool", path.display()))
             })?;
         own.rewrite(&record(0))?;
+        // So only a tester from before these waits has no such file.
+        std::fs::write(longest(&path), serde_json::to_vec(&Waits::default())?)?;
         Ok(Ledger {
             predecessors,
             dir: dir.to_path_buf(),
@@ -1742,31 +1745,38 @@ impl Ledger {
         crate::lock::FileLock::lock(&self.dir.join(LEDGER_GATE))
     }
 
-    fn publish_waiter(&self, state: &mut State) -> std::io::Result<()> {
+    /// Write whether steps wait, and then the longest waits, each where it changed. What
+    /// fails stays dirty and is tried again. Nothing is admitted by the waits.
+    fn publish_waiter(&self, state: &mut State, now: Duration) -> std::io::Result<()> {
         if state.waiter_dirty {
             publish(&self.path, !state.queue.is_empty())?;
-            state.waiter_dirty = false;
         }
-        Ok(())
-    }
-
-    /// Write the longest waits where they changed. Nothing is admitted by them.
-    fn publish_waits(&self, state: &mut State, now: Duration) -> std::io::Result<()> {
         let waits = state.longest_waits(now);
         if waits != state.waits {
+            state.waiter_dirty = true;
             std::fs::write(longest(&self.path), serde_json::to_vec(&waits)?)?;
             state.waits = waits;
         }
+        state.waiter_dirty = false;
         Ok(())
     }
 
-    /// The longest waits of the pool with the ledger `path`. Its mark that steps wait goes
-    /// with the last of them, also where no later look rewrites the waits.
-    fn waits(path: &std::path::Path) -> Option<Waits> {
-        if !waiter(path).exists() {
-            return None;
+    /// The longest waits of the live pool with the ledger `path`. None: no step waits, or a
+    /// tester from before this does not say. What cannot be read is an error, as it is no
+    /// sign that nothing waits.
+    fn waits(path: &std::path::Path) -> std::io::Result<Option<Waits>> {
+        if !waiter(path).try_exists()? {
+            return Ok(None);
         }
-        serde_json::from_slice(&std::fs::read(longest(path)).ok()?).ok()
+        let waits: Waits = match std::fs::read(longest(path)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            data => serde_json::from_slice(&data?)?,
+        };
+        if waits.waiting == 0 {
+            let why = "steps wait in another tester, which could not write them down";
+            return Err(std::io::Error::other(why));
+        }
+        Ok(Some(waits))
     }
 
     fn publish_state(&self, state: &State) -> std::io::Result<()> {
@@ -2962,13 +2972,9 @@ mod tests {
         assert!(peer.take(1, false).is_none());
         let small = Need {
             small: true,
-            jobs: 1,
-            minimum: 1,
             peak: 1,
             per_job: 1,
-            full: 1,
-            scales: false,
-            lever: Lever::None,
+            ..Need::fixed(1, 1)
         };
         let try_small = || {
             peer.seek(
@@ -3294,12 +3300,7 @@ mod tests {
     #[test]
     fn a_wait_in_another_tester_counts_and_raises_the_alarm() {
         let dir = tempfile::tempdir().unwrap();
-        let pool = || {
-            let mut pool = shared_gib(dir.path(), 32);
-            let at = pool.script();
-            (pool, at)
-        };
-        let ((old, at_old), (new, at_new)) = (pool(), pool());
+        let [(old, at_old), (new, at_new)] = two_testers(dir.path());
         let work = step("jobs=20\nmemory_per_job_mib=1024");
         let client = |pool: &Arc<Host>, run| pool.build().client(|| {}).for_run(run);
         let ask = |c: &Client, index| c.admit_ready(index, "demo", &work).unwrap();
@@ -3345,6 +3346,93 @@ mod tests {
         let left = std::fs::read_dir(dir.path()).unwrap();
         let left = left.map(|f| f.unwrap().file_name().into_string().unwrap());
         assert_eq!(left.filter(|f| f.contains("waits")).count(), 0);
+    }
+
+    /// A pool and what sets its clock.
+    type Scripted = (Arc<Host>, Box<dyn Fn(u64)>);
+
+    /// Two pools of one host, each with its clock.
+    fn two_testers(dir: &std::path::Path) -> [Scripted; 2] {
+        [(); 2].map(|()| {
+            let mut pool = shared_gib(dir, 32);
+            let at = pool.script();
+            (pool, Box::new(at) as _)
+        })
+    }
+
+    #[test]
+    fn a_step_that_leaves_the_line_takes_its_wait_with_it_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let [(old, at_old), (new, at_new)] = two_testers(dir.path());
+        let work = step("jobs=20\nmemory_per_job_mib=1024");
+        let client = |run| old.build().client(|| {}).for_run(run);
+        let ask = |c: &Client, index| c.admit_ready(index, "demo", &work).unwrap();
+        let (first, second) = (client("run-a"), client("run-b"));
+        let _held = ask(&first, 0).unwrap();
+        assert!(ask(&first, 1).is_none());
+        // Soon enough that the first in the line may still be passed.
+        at_old(100);
+        assert!(ask(&second, 0).is_none());
+        assert!(ask(&second, 1).is_none());
+        at_new(360);
+        assert!(shown(&new)["alarm"].is_string());
+        // It is withdrawn, and no step asks again.
+        first.withdraw(|index| index == 1);
+        let row = shown(&new);
+        assert_eq!(row["waiting_steps"], 2);
+        let wait = serde_json::json!({"step":"run-b/compile","seconds":260});
+        assert_eq!(row["oldest_wait"], wait);
+        assert_eq!(row["oldest_memory_wait"], wait);
+        assert!(row["alarm"].is_null(), "{row}");
+        second.end_wait(0);
+        assert_eq!(shown(&new)["waiting_steps"], 1);
+        drop(second);
+        assert_eq!(shown(&new)["waiting_steps"], 0);
+    }
+
+    #[test]
+    fn waits_that_cannot_be_read_are_not_taken_for_none() {
+        use super::super::memory::{Turn, follow};
+        let dir = tempfile::tempdir().unwrap();
+        let [(old, _), (new, at_new)] = two_testers(dir.path());
+        let _waits = old.hold_and_wait("run-a");
+        at_new(360);
+        let look = || new.memory().ok().map(|m| m.report("test-a"));
+        let (alarm, turn) = follow(&serde_json::Value::Null, look());
+        assert_eq!(turn, Some(Turn::Begins));
+        let path = longest(&old.ledger.as_ref().unwrap().path);
+        let whole = std::fs::read(&path).unwrap();
+        let none = serde_json::to_vec(&Waits::default()).unwrap();
+        for damaged in [&whole[..whole.len() / 2], &[], &none] {
+            std::fs::write(&path, damaged).unwrap();
+            let (kept, turn) = follow(&alarm, look());
+            assert_eq!((&kept["alarm"], turn), (&alarm["alarm"], None));
+            assert_eq!(kept["unavailable"], true);
+        }
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(look().is_none());
+        std::fs::remove_dir(&path).unwrap();
+        // A tester from before this has no such file, and says only that steps wait.
+        assert_eq!(look().unwrap()["waiting_steps"], 0);
+        std::fs::write(&path, &whole).unwrap();
+        assert_eq!(follow(&alarm, look()), (alarm.clone(), None));
+    }
+
+    #[test]
+    fn waits_that_could_not_be_written_are_tried_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let [(old, _), (new, _)] = two_testers(dir.path());
+        let path = longest(&old.ledger.as_ref().unwrap().path);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let _waits = old.hold_and_wait("run-a");
+        assert!(old.state.lock().unwrap().waiter_dirty);
+        assert!(new.memory().is_err());
+        std::fs::remove_dir(&path).unwrap();
+        old.retry_waiter();
+        assert!(!old.state.lock().unwrap().waiter_dirty);
+        assert_eq!(shown(&new)["waiting_steps"], 1);
     }
 
     #[test]

@@ -1013,6 +1013,7 @@ Each minute the tester looks at the pool (hgl-ai#8091). `hgl-ai test resources [
 
 The waits are those of all testers on the host, so a run that goes on in the outgoing tester after a
 handover still counts. Each writes its longest waits beside its ledger as they change.
+Where another tester's waits cannot be read, the look fails.
 
 `holders` has the ten largest reservations. macOS gives no use for each step, so `IN USE` and
 `GROWTH` are `-` there while steps run.
