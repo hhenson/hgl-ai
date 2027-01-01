@@ -11,6 +11,7 @@ fn labels(task: &[String], pull: &[String]) -> Labels {
     let subject = |names: &[String]| LabelHistory {
         current: names.to_vec(),
         high: has_label(names, "risk-high"),
+        ..Default::default()
     };
     Labels {
         issue: subject(task),
@@ -232,7 +233,10 @@ fn the_review_requirement_follows_the_table() {
         let files = paths([case["path"].as_str().unwrap()]);
         let found = gate.assess(&files, &labels(&names("issue"), &names("pr")));
         if case["below"] == true {
-            let why = found.unwrap_err().to_string();
+            let found = found.unwrap_err();
+            let below = found.downcast_ref::<BelowMinimum>().unwrap();
+            assert_eq!(json!(below.minimum), case["tier"], "{case}");
+            let why = found.to_string();
             assert!(
                 why.contains(&format!("below minimum {}", case["tier"])),
                 "{case}: {why}"
@@ -246,6 +250,54 @@ fn the_review_requirement_follows_the_table() {
         };
         assert_eq!(found.unwrap(), expected, "{case}");
     }
+}
+
+/// hgl-ai#7707: the floor counts what a closing issue was, and its error carries it.
+#[test]
+fn a_closing_issue_once_sensitive_sets_tier_three() {
+    let file = json!({"github":{"gate":{"demo":{"tier3_paths":[]}}},"landing":{"overriders":[]}});
+    let gate = Gate::read(&file, "demo").unwrap();
+    let assess = |sensitive: bool, pr: &[&str]| {
+        let pr: Vec<_> = pr.iter().map(|l| l.to_string()).collect();
+        let mut labels = labels(&["risk:ordinary".into()], &pr);
+        labels.closing = vec![LabelHistory {
+            current: vec!["risk:ordinary".into()],
+            sensitive,
+            ..Default::default()
+        }];
+        gate.assess(&paths(["src/a"]), &labels)
+    };
+    let below =
+        |found: Result<Assessment>| *found.unwrap_err().downcast_ref::<BelowMinimum>().unwrap();
+    for (sensitive, pr, tier, minimum) in [
+        (false, &[][..], None, 2),
+        (false, &["tier-1"], Some(1), 2),
+        (true, &[], None, 3),
+        (true, &["tier-2"], Some(2), 3),
+    ] {
+        let expected = BelowMinimum { tier, minimum };
+        assert_eq!(below(assess(sensitive, pr)), expected);
+    }
+    assert_eq!(assess(false, &["tier-2"]).unwrap().tier, 2);
+    assert_eq!(assess(true, &["tier-3"]).unwrap().tier, 3);
+    // Without the task's risk there is no minimum to state.
+    let none = gate.assess(&paths(["src/a"]), &labels(&[], &[]));
+    assert!(!none.unwrap_err().is::<BelowMinimum>());
+}
+
+/// An event that showed `risk:sensitive` counts after a later one without it.
+#[test]
+fn a_sensitive_risk_once_shown_by_an_event_is_kept() {
+    let (t, mut events) = fixture();
+    events[0].body["names"] = json!(["risk:ordinary"]);
+    events[0].body["labels"] = json!([1]);
+    assert!(facts::seen(t, &events).unwrap().sensitive.is_empty());
+    let shown = next(&mut events, 0);
+    shown.body["names"] = json!(["Risk:Sensitive"]);
+    next(&mut events, 0);
+    let seen = facts::seen(t, &events).unwrap();
+    assert_eq!(seen.sensitive, [(t.repo.to_owned(), t.issue)].into());
+    assert!(seen.high.is_empty());
 }
 
 fn decode(bytes: &[u8], seq: u64) -> Message {

@@ -38,6 +38,25 @@ pub struct Assessment {
     pub bar: Option<Bar>,
 }
 
+/// The pull request has no tier label, or one below the minimum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BelowMinimum {
+    pub tier: Option<u8>,
+    pub minimum: u8,
+}
+
+impl std::fmt::Display for BelowMinimum {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let minimum = self.minimum;
+        match self.tier {
+            Some(tier) => write!(f, "PR tier {tier} below minimum {minimum}"),
+            None => write!(f, "missing PR tier (minimum {minimum})"),
+        }
+    }
+}
+
+impl std::error::Error for BelowMinimum {}
+
 #[derive(Deserialize)]
 struct Tier {
     review_receipt: Option<bool>,
@@ -152,13 +171,14 @@ impl Gate {
             || [&labels.issue, &labels.pr]
                 .into_iter()
                 .chain(&labels.closing)
-                .any(|s| s.high)
+                .any(|s| s.high || s.sensitive)
             || touches(files, tier3_paths);
         let floor = if high { 3 } else { 2 };
         let minimum = floor.max(highest_tier(issue).unwrap_or(0));
-        let tier =
-            highest_tier(pr).with_context(|| format!("missing PR tier (minimum {minimum})"))?;
-        ensure!(tier >= minimum, "PR tier {tier} below minimum {minimum}");
+        let tier = highest_tier(pr);
+        let tier = tier
+            .filter(|tier| *tier >= minimum)
+            .ok_or(BelowMinimum { tier, minimum })?;
         let bar = (self.owner_bar
             && (self.bar == Bar::Owner
                 || self.signoff_paths.is_empty()
@@ -378,12 +398,13 @@ impl Remotes {
         let settings =
             toml::from_str::<Value>(&text).map_err(|_| anyhow::anyhow!("invalid landing TOML"))?;
         let gate = Gate::read(&settings, t.repo)?;
-        let result = gate.assess(&files, labels)?;
+        let result = gate.assess(&files, labels);
+        // A minimum too is only of the comparison that still stands.
         ensure!(
             self.verify_target(t, mark, stage).await? == merge,
             "staged merge moved"
         );
-        Ok((result, text, gate.check_questions(labels)))
+        Ok((result?, text, gate.check_questions(labels)))
     }
 }
 

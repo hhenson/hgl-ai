@@ -708,6 +708,9 @@ impl Gate<'_> {
             ),
             _ => None,
         };
+        let below = tier.as_ref().and_then(|t| t.as_ref().err());
+        let below = below.and_then(|e| e.downcast_ref::<crate::tier::BelowMinimum>());
+        let minimum_tier = below.map(|b| b.minimum);
         // Where the tier is unknown, the review is required.
         let waived = match &tier {
             Some(Ok((tier, read, _))) if !tier.review_receipt && *read == settings => {
@@ -831,7 +834,7 @@ impl Gate<'_> {
         };
         let current =
             async { crate::tier::require_current(self.events, self.passed, current_evt().await?) };
-        st.take(1, current.await);
+        let current = st.take(1, current.await).is_some();
         if let Some((tier, tier_settings)) = &tier {
             if *tier_settings != settings {
                 st.take::<()>(1, Err(anyhow::anyhow!("landing settings changed")));
@@ -880,11 +883,12 @@ impl Gate<'_> {
             );
             Ok(())
         };
-        st.take(6, merge.await);
+        let unmoved = st.take(6, merge.await).is_some();
         let same = std::fs::read_to_string(self.settings).is_ok_and(|s| s == settings);
         if !same {
             st.take::<()>(1, Err(anyhow::anyhow!("landing settings changed")));
         }
+        st.minimum_tier = minimum_tier.filter(|_| current && unmoved && same);
         let asked = self.asked.map_err(|why| anyhow::anyhow!("{why}"));
         if let (Some(asked), Some((risk, _))) = (st.take(6, asked), &risk) {
             st.receiver_coverage(risk, &asked.issues);

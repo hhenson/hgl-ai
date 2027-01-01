@@ -482,6 +482,41 @@ async fn an_ask_is_not_called_ready_before_its_own_read_is_judged() -> Result<()
     Ok(())
 }
 
+/// hgl-ai#7707: the task was `risk:sensitive` once. The status has the minimum until the
+/// pull request's label meets it.
+#[tokio::test]
+async fn a_status_has_the_minimum_tier_until_the_label_meets_it() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Played::Pass).await?;
+    fleet.adaptor.on_result(|doc| {
+        doc["read"]["subjects"][1]["transitions"]["latest"] = json!([{
+            "label":"risk:sensitive","action":"removed","id":9,
+            "at":"2026-12-21T12:00:00Z","actor":{"id":8,"login":"who","owner":true}}]);
+    });
+    let facts = fleet.facts().await?;
+    fleet.publish(&facts).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    fleet.ask("coordinator", fleet.landing()).await?;
+    let low = |m: &Message| row(m, 1).1.contains("PR tier 2 below minimum 3");
+    until(&lander, &hub, |hub| stated(hub, STATUS).iter().any(low)).await;
+    for m in stated(&hub, STATUS).iter().filter(|m| low(m)) {
+        assert_eq!(m.body["minimum_tier"], 3);
+        assert_eq!(m.body["outcome"], "not_ready");
+    }
+    assert!(!landed(&hub));
+    let raised = pull_labelled(&facts, "label-raised", &["tier-3"]);
+    fleet
+        .hub("forge")
+        .publish(jetstream::draft(&raised))
+        .await?;
+    until(&lander, &hub, |hub| {
+        let last = stated(hub, STATUS).pop().unwrap();
+        last.body.get("minimum_tier").is_none() && !low(&last)
+    })
+    .await;
+    running.stop().await?;
+    Ok(())
+}
+
 fn readies(hub: &MemoryHub) -> usize {
     let all = stated(hub, STATUS);
     all.iter().filter(|m| m.body["outcome"] == "ready").count()

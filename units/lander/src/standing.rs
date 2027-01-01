@@ -230,6 +230,8 @@ struct Row {
 pub struct Standing {
     pub(crate) risk_complete: bool,
     pub(crate) flow: Option<crate::flow::Flow>,
+    /// The least tier, where the pull request's label is missing or below it.
+    pub(crate) minimum_tier: Option<u8>,
     join_failed: bool,
     rows: BTreeMap<usize, Row>,
     /// In the order judged, for a caller that needs every item to hold.
@@ -547,6 +549,9 @@ impl Standing {
         if let Some(review) = &self.review {
             body["review"] = review.clone();
         }
+        if let Some(minimum) = self.minimum_tier {
+            body["minimum_tier"] = json!(minimum);
+        }
         body
     }
 }
@@ -586,6 +591,27 @@ mod tests {
         assert!(standing.train_recheck_pending());
         standing.take::<()>(1, Err(fails(1, "required release list is missing")));
         assert!(!standing.train_recheck_pending());
+    }
+
+    #[test]
+    fn a_minimum_tier_is_told_only_where_the_label_is_below_it() {
+        let ask = LandAsk {
+            repo: "demo".into(),
+            pr: 40,
+            issue: Some(12),
+            head: "a".repeat(40),
+            asked_at: hgl_ai_kit::Time::UNIX_EPOCH,
+            request: "land-40".into(),
+            revision: 1,
+            under_way: false,
+        };
+        let mut standing = Standing::default();
+        let body = standing.status(&ask, None, &[], (1, 1));
+        assert!(body.get("minimum_tier").is_none());
+        standing.minimum_tier = Some(3);
+        let body = standing.status(&ask, None, &[], (1, 1));
+        assert_eq!(body["minimum_tier"], 3);
+        assert!(crate::schema::accepts("evt.lander.status.v1", &body));
     }
 
     /// Each name of the greatest length.

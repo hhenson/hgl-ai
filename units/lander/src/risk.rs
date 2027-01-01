@@ -17,7 +17,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
-const HIGH: &str = "risk-high";
+pub(crate) const HIGH: &str = "risk-high";
+pub(crate) const SENSITIVE: &str = "risk:sensitive";
 
 /// Issues by repository, as an event names it, and number.
 pub type Issues = BTreeSet<(String, u64)>;
@@ -471,14 +472,28 @@ pub(crate) fn judge(doc: &Value, t: Target<'_>, full: &str, now: &Read<'_>) -> R
             id.0,
             id.1
         );
-        let high = |r: &Value| {
-            let label = r["label"].as_str().unwrap_or_default();
-            label.eq_ignore_ascii_case(HIGH) && identity(r).is_ok_and(|r| names.contains(&r))
+        let remembered = |name: &str| {
+            all().any(|r| {
+                let label = r["label"].as_str().unwrap_or_default();
+                label.eq_ignore_ascii_case(name) && identity(r).is_ok_and(|r| names.contains(&r))
+            })
         };
-        let remembered = all().any(high);
-        let mut events = names.iter().map(own_events);
-        let seen = events.any(|name| now.seen.high.contains(&name));
-        found.insert(id.clone(), subject(s, remembered, seen, left_out)?);
+        let shown = |seen: &Issues| {
+            names
+                .iter()
+                .map(own_events)
+                .any(|name| seen.contains(&name))
+        };
+        let mut labels = subject(s, remembered(HIGH), shown(&now.seen.high), left_out)?;
+        // A memory that is not whole can have left out any label, and then no
+        // history without this one proves that it never was there.
+        labels.sensitive = has_label(&labels.current, SENSITIVE)
+            || row(s, SENSITIVE).is_some()
+            || remembered(SENSITIVE)
+            || shown(&now.seen.sensitive)
+            || !known(&s["transitions"])
+            || left_out.is_some();
+        found.insert(id.clone(), labels);
     }
     let pr = found[&own].clone();
     let issue = found[&task].clone();
@@ -576,7 +591,11 @@ fn subject(
             None => !seen && left_out.is_none(),
         };
     let high = has_label(&current, HIGH) || !cleared;
-    Ok(LabelHistory { current, high })
+    Ok(LabelHistory {
+        current,
+        high,
+        ..Default::default()
+    })
 }
 
 #[cfg(test)]

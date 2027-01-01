@@ -106,6 +106,12 @@ The labels, the task and the closing issues come from `doc.forge.risk` alone
 (#2930). Events only add: a `risk-high` that one ever showed counts until the
 document shows its removal by the owner of the pull request's repository.
 
+- `risk:sensitive` sets tier 3 where the task, the pull request or a closing issue has
+  it or ever had it (#7707). No removal takes that back, not even the owner's. An unknown
+  history, or a memory that is not whole, sets tier 3 too.
+- Where the pull request's tier label is missing or too low, line 1 says so and the status
+  has `minimum_tier`, for the coordinator. It is there only while the staged merge, EVT and
+  the landing settings are those that were judged.
 - A moved issue counts under every name that the document gives it: for a
   `risk-high` once seen, for owner questions and for its events.
 - Before each attempt the lander sends `req.forge.refresh-risk` under
