@@ -142,6 +142,12 @@ mod integration {
         assert_eq!((&done["user"], &done["key"]), (&user, &json!(KEY)));
         assert_eq!(done["reader"], "demo-12-read-review");
         assert!(!own.join("user.json").exists() && tree.join("user.json").is_file());
+        // After a lost answer it tells of the reader's release, and not of the writer.
+        let (why, told) = code(f.release(KEY, NEXT));
+        assert_eq!(why, "not-held");
+        let when = done["released_at"].as_str().unwrap();
+        assert!(told.contains(NEXT) && told.contains(when), "{told}");
+        assert!(!told.contains(LOST), "{told}");
 
         // A stop left the record of the next one pending. Only the reader's tree settles it.
         assert_eq!(read(), own);
@@ -152,6 +158,15 @@ mod integration {
         assert!(f.record("2.pending").exists());
         assert!(f.trees.remove_place(KEY, false).is_err());
         assert!(!f.record("2.pending").exists() && own.join("user.json").is_file());
+
+        // One that ended the claim before it stopped is finished by the retry.
+        std::fs::write(f.record("2.pending"), record.to_string()).unwrap();
+        std::fs::remove_file(own.join("user.json")).unwrap();
+        let (why, told) = code(f.release(KEY, NEXT));
+        assert!(why == "not-held" && told.contains(NEXT), "{told}");
+        assert!(!f.record("2.pending").exists());
+        assert_eq!(f.read("2.json"), record);
+        assert_eq!(read(), own);
 
         std::fs::write(own.join("user.json"), "{").unwrap();
         let done = f.release(KEY, UNREADABLE).unwrap();

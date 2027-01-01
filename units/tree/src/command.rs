@@ -1948,8 +1948,15 @@ impl Trees {
         let place = Place::parse(self, key)?;
         let user = User::read(&request["user"])?;
         let _held = self.inspect_lock(&place.root)?;
+        // A reader's tree that another turn of the seat has, or whose claim cannot be read,
+        // answers too: the caller learns who is there.
         let place = match place.reader(&user) {
-            Some(own) if own.owner()?.as_ref() == Some(&user) => own,
+            Some(own)
+                if !matches!(own.owner(), Ok(None))
+                    && !matches!(place.owner(), Ok(Some(owner)) if owner == user) =>
+            {
+                own
+            }
             _ => place,
         };
         let freed = place.check_user(Some(&user))?;

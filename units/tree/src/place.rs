@@ -366,7 +366,9 @@ impl Place {
             return Ok(names);
         }
         let prefix = self.reading_prefix();
-        for entry in read_dir(root)? {
+        // Whole or an error: a removal trusts that no reader is missing.
+        let list = || -> std::io::Result<Vec<_>> { std::fs::read_dir(root)?.collect() };
+        for entry in list().map_err(|e| TreeError::io(root, e))? {
             let kind = entry.file_type();
             let kind = kind.map_err(|e| TreeError::io(&entry.path(), e))?;
             let name = entry.file_name().into_string().ok();
@@ -375,7 +377,8 @@ impl Place {
         names.sort();
         Ok(names)
     }
-    /// The tree that the claim named `at` is on: this one, or a reader's.
+    /// The tree that the claim named `at` is on: this one, or a reader's. Where no tree has
+    /// it, the reader's whose release is on record, so that a retry is told of it.
     pub fn claimed(self, at: &str) -> Result<Self> {
         let here = |p: &Self| match p.owner() {
             Ok(user) => user.is_some_and(|user| user.id() == at),
@@ -384,7 +387,15 @@ impl Place {
         if here(&self) {
             return Ok(self);
         }
-        Ok(self.readers()?.into_iter().find(here).unwrap_or(self))
+        if let Some(own) = self.readers()?.into_iter().find(here) {
+            return Ok(own);
+        }
+        let released = self.released_reader(at);
+        let released = released.filter(|name| name.starts_with(&self.reading_prefix()));
+        Ok(match released {
+            Some(name) => self.reading(&name),
+            None => self,
+        })
     }
     /// The trees with a key of their own that the place can hold, whatever stands there.
     pub fn every(&self, t: &Trees) -> Result<Vec<Self>> {

@@ -397,21 +397,34 @@ impl Trees {
     /// Put the reader's `own` tree of the place `p` at the commit that it names. The task's
     /// tree is neither moved nor claimed.
     fn take_reading(&self, p: &Place, own: &Place, ask: &Ask, user: &User) -> Result<Value> {
-        own.check_user(Some(user))?;
+        let claimed = own.check_user(Some(user))?;
         let task = own.task.as_ref().ok_or_else(|| invalid("missing task"))?;
         let mut reused = false;
         if real_dir(&own.dir)? {
-            let _guard = self.lock_clone(&own.repo)?;
+            reused = own.recorded()? && own.file(task).is_ok() && {
+                let _guard = self.lock_clone(&own.repo)?;
+                self.verify_checkout(&own.dir, &own.repo).is_ok()
+            };
+            if reused {
+                let ready = self.ready_submodules(own, false).and_then(|()| {
+                    let _guard = self.lock_clone(&own.repo)?;
+                    self.reset_scratch(&own.dir.join("src"))
+                });
+                match ready {
+                    // Its user can be at work in it.
+                    Err(why) if claimed => return Err(why),
+                    Err(why) => {
+                        tracing::warn!(dir = %own.dir.display(), "a reader's tree is made anew: {why}");
+                        reused = false;
+                    }
+                    Ok(()) => {}
+                }
+            }
             // What a stop or a fault left there is made anew: it is nobody's work.
-            reused = own.recorded()?
-                && own.file(task).is_ok()
-                && self.verify_checkout(&own.dir, &own.repo).is_ok();
             if !reused {
+                let _guard = self.lock_clone(&own.repo)?;
                 self.remove_dir(&own.dir)?;
             }
-        }
-        if reused {
-            self.ready_submodules(own, false)?;
         }
         let file = self.checkout(own, task, ask, reused)?;
         let mut result = json!({"key":own.key,"dir":own.dir,"reused":reused,"file":file,
@@ -422,6 +435,13 @@ impl Trees {
         }
         clean::write_fresh(&own.dir, "user.json", user)?;
         Ok(result)
+    }
+
+    /// Drop what was left in a tree that holds no work. Requires the clone lock.
+    fn reset_scratch(&self, src: &Path) -> Result<()> {
+        self.git.run(src, ["reset", "--hard", "HEAD"])?;
+        self.git.run(src, ["clean", "-ffdx"])?;
+        Ok(())
     }
 
     /// After every checkout, before the user has the tree: a failure is tried again by the
@@ -990,9 +1010,7 @@ impl Trees {
             }
             if p.scratch() {
                 self.verify_checkout(dir, &task.repo)?;
-                self.git
-                    .run(&dir.join("src"), ["reset", "--hard", "HEAD"])?;
-                self.git.run(&dir.join("src"), ["clean", "-ffdx"])?;
+                self.reset_scratch(&dir.join("src"))?;
                 self.vacating(&dir.join("src"), &[base, head], Fill::Gate, || Ok(()))?;
             } else {
                 self.safe_to_move(dir, &f, &tips)?;

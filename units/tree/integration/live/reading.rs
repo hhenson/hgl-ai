@@ -178,6 +178,62 @@ fn a_readers_tree_follows_to_the_next_head() {
     assert_eq!(f.head(&read), head);
 }
 
+/// A lock of Git that may still be held is not cleared, and a damaged index stays so: every
+/// later reset would fail.
+#[test]
+fn a_readers_tree_that_cannot_be_reset_is_made_again() {
+    for locked in [true, false] {
+        let f = Fixture::new();
+        f.topic();
+        f.free(KEY, turn("impl"));
+        let read = dir(&f.ok(&["make"], review("review", &f.head)));
+        let src = read.join("src");
+        let index = ["rev-parse", "--path-format=absolute", "--git-path", "index"];
+        let index = PathBuf::from(f.git.run(&src, index).unwrap().trim());
+        let held = locked.then(|| fs::File::create(index.with_extension("lock")).unwrap());
+        if !locked {
+            fs::write(&index, "damaged").unwrap();
+        }
+        assert!(f.git.run(&src, ["reset", "--hard", "HEAD"]).is_err());
+
+        // While the reader has it, it stays.
+        assert_eq!(f.call(&["make"], review("review", &f.head)).0, 1);
+        assert!(read.join("user.json").is_file() && src.join("topic").is_file());
+        f.free(KEY, turn("review"));
+        assert!(read.join("task.json").is_file() && src.join(".git").is_file());
+        let made = f.ok(&["make"], review("review", &f.base));
+        assert_eq!((dir(&made), &made["reused"]), (read.clone(), &json!(false)));
+        assert_eq!(f.head(&read), f.base);
+        drop(held);
+    }
+}
+
+/// The bridge asks for each turn that a stop may have cut, until one is named (claims.rs).
+#[test]
+fn a_free_by_another_turn_of_the_seat_names_the_reader() {
+    for writes in [true, false] {
+        let f = Fixture::new();
+        f.topic();
+        let read = dir(&f.ok(&["make"], review("review", &f.head)));
+        if !writes {
+            f.free(KEY, turn("impl"));
+        }
+        let mut other = turn("review");
+        other["turn"] = json!("20261219T104500Z-review");
+        let ask = json!({"key":KEY,"user":other});
+        let (_, said) = f.call(&["free"], ask);
+        assert_eq!(
+            (&said["code"], &said["holder"]),
+            (&json!("in-use"), &turn("review"))
+        );
+        assert!(read.join("user.json").is_file());
+        assert_eq!(f.free(KEY, turn("review")), true);
+        if !writes {
+            assert_eq!(f.free(KEY, other), false);
+        }
+    }
+}
+
 /// A commit that the forge no longer has on a branch is none to review.
 #[test]
 fn a_reader_gets_no_commit_that_left_the_forge() {

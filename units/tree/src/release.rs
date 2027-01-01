@@ -130,7 +130,7 @@ impl Trees {
     /// The claim on the tree, if it is the one that `at` names. `None` is one that cannot be
     /// read. Requires the place lock.
     fn named_claim(&self, p: &Place, at: &str) -> Result<Option<User>> {
-        let key = &p.key;
+        let key = p.reader_name().unwrap_or(&p.key);
         match p.owner() {
             Ok(Some(user)) if user.id() == at => Ok(Some(user)),
             Ok(Some(user)) => {
@@ -341,6 +341,19 @@ impl Place {
     fn reader_name(&self) -> Option<&str> {
         let name = self.dir.file_name().and_then(OsStr::to_str);
         name.filter(|_| self.suffix == Some(crate::place::READ))
+    }
+
+    /// The reader's tree in the newest record of a release that ended the claim `at`, or was
+    /// to end it. None: there is no record, or it was of the task's tree.
+    pub(crate) fn released_reader(&self, at: &str) -> Option<String> {
+        let found = self.releases().ok()?;
+        let record = found.iter().rev().find_map(|(number, pending)| {
+            let text = read_record(&self.release_path(*number, *pending)).ok()?;
+            let record: Value = serde_json::from_str(&text).ok()?;
+            (record["key"] == self.key && record["at"] == at).then_some(record)
+        })?;
+        let name = record["reader"].as_str()?;
+        (!name.contains(['/', '\\'])).then(|| name.to_owned())
     }
 
     /// Whether the release in `record` was of this tree.
