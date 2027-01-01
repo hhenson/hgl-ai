@@ -608,6 +608,64 @@ async fn a_comment_that_was_seen_once_is_not_sent_again_without_its_marker() {
     assert_eq!(rig.trouble(), QUIET);
 }
 
+/// The forge takes the settlement of #41, the hub does not save that, and the close fails.
+#[tokio::test(start_paused = true)]
+async fn an_accepted_comment_whose_save_fails_is_not_sent_again_without_its_marker() {
+    for failures in [1, 2] {
+        let mut rig = Rig::bound().await;
+        ready_extras(&rig, "Also settles #41").await;
+        let mark = crate::fact::digest(&("demo", 40, MERGE, 41));
+        let marker = format!("<!-- forge-settled-{mark} -->");
+        let key = crate::fact::digest(&("demo", 41, marker));
+        let key = format!("doc.forge.comment.{key}");
+        rig.bus.cut(&key, 1);
+        for _ in 1..failures {
+            rig.bus.cut(&key, 0);
+        }
+        rig.forge(|f| {
+            f.plain = 3;
+            f.write_answers = vec![Some(403)];
+        });
+        rig.hear(event(Some(12))).await;
+        assert!(rig.trouble().contains("demo#40"), "{}", rig.trouble());
+        rig.forge(|f| f.extra_comments.get_mut(&41).unwrap()[0]["body"] = json!("Edited."));
+        let settle = WriteFigures::default().settle_s.into();
+        for _ in 0..4 {
+            rig.clock.advance(chrono::Duration::seconds(settle));
+            rig.idle().await;
+        }
+        rig.restart().await;
+        let posts = rig.written().into_iter();
+        let posts = posts.filter(|write| write == "POST issues/41/comments");
+        assert_eq!(posts.count(), 1, "{failures}");
+        rig.forge(|f| {
+            assert_eq!(f.extra_comments[&41].as_array().unwrap().len(), 1);
+            assert_eq!(f.extra_issues[&41]["state"], "closed");
+        });
+        assert_eq!(rig.trouble(), QUIET);
+    }
+}
+
+/// The answer is lost, a read then shows the comment, and the hub does not save that.
+#[tokio::test(start_paused = true)]
+async fn a_comment_that_was_seen_is_not_sent_again_though_that_was_not_saved() {
+    let rig = Rig::bound().await;
+    let marker = format!("<!-- forge-landed-{MERGE} -->");
+    let key = crate::fact::digest(&("demo", 40, marker));
+    rig.bus.cut(&format!("doc.forge.comment.{key}"), 2);
+    rig.forge(|f| f.write_answers = vec![None]);
+    rig.hear(event(Some(12))).await;
+    rig.later().await;
+    assert_eq!(rig.written(), [COMMENT]);
+    rig.forge(|f| f.comments[0]["body"] = json!("Edited."));
+    let settle = WriteFigures::default().settle_s.into();
+    rig.clock.advance(chrono::Duration::seconds(settle));
+    rig.idle().await;
+    assert_eq!(rig.written(), [COMMENT, PULL, ISSUE]);
+    assert_eq!(rig.comments(), ["Edited."]);
+    assert_eq!(rig.trouble(), QUIET);
+}
+
 /// Each answer to a comment breaks off after its status.
 struct Broken(Arc<dyn Transport>);
 

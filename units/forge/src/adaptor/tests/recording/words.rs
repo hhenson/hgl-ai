@@ -764,6 +764,29 @@ async fn a_comment_that_was_seen_once_is_not_sent_again_without_its_marker() {
     assert_eq!(rig.at(13), ["Edited."]);
 }
 
+/// The hub does not save that the forge took it, and the other issue cannot be read yet.
+#[tokio::test(start_paused = true)]
+async fn an_accepted_comment_whose_save_fails_is_not_sent_again_without_its_marker() {
+    let mut rig = Rig::new();
+    let marker = format!("<!-- forge-owner-{} -->", crate::fact::digest(&"e-1"));
+    let key = crate::fact::digest(&("demo", 12, &marker));
+    rig.bus.cut(&format!("doc.forge.comment.{key}"), 1);
+    rig.forge(|f| f.gone = 13);
+    let moved = json!({"what":"corrected","issue":"demo#13","was_issue":"demo#12"});
+    rig.decide("e-1", with(decision("dec-1"), moved)).await;
+    assert_eq!(rig.at(12).len(), 1);
+    rig.forge(|f| f.comments[0].2 = "Edited.".into());
+    let settle = WriteFigures::default().settle_s.into();
+    for _ in 0..3 {
+        rig.clock.advance(chrono::Duration::seconds(settle));
+        rig.idle().await;
+    }
+    rig.forge(|f| f.gone = 0);
+    rig.later().await;
+    assert_eq!(rig.at(12), ["Edited."]);
+    assert_eq!((rig.at(13).len(), rig.owed()), (1, None));
+}
+
 /// The stop comes while the request is out, so when it went is not saved.
 #[tokio::test(start_paused = true)]
 async fn a_stop_before_the_time_of_a_send_is_saved_counts_from_the_next_start() {

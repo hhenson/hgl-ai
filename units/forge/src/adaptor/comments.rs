@@ -11,6 +11,10 @@ use crate::{
 use hgl_ai_kit::{Hub, HubError, Revision, Time};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::{
+    collections::BTreeSet,
+    sync::{Mutex, MutexGuard, PoisonError},
+};
 
 const PREFIX: &str = "doc.forge.comment.";
 const HUB: &str = "the hub could not be read or written";
@@ -27,13 +31,26 @@ struct Sent {
     answered: bool,
 }
 
+/// The records of the comments that the forge took or showed, until the hub has saved that.
+/// So a failed save lets no second send go, also where the marker is gone by then. A stop
+/// of the program loses them.
+#[derive(Default)]
+pub(super) struct Accepted(Mutex<BTreeSet<String>>);
+
+impl Accepted {
+    fn keys(&self) -> MutexGuard<'_, BTreeSet<String>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 /// Why a send did not succeed.
 pub(super) enum Failed {
     /// The hub is away, and nothing was sent.
     Hub(String),
     /// The forge took nothing.
     Refused(String),
-    /// It was sent at this time, and can still arrive.
+    /// It was sent at this time, and can still arrive. Or the forge took it, and the hub did
+    /// not save that: the next try does.
     Unsure(String, Time),
 }
 
@@ -45,18 +62,21 @@ impl Failed {
     }
 }
 
+fn key((repo, number): (&str, u64), marker: &str) -> String {
+    format!("{PREFIX}{}", digest(&(repo, number, marker)))
+}
+
 /// The record of one comment. Only who has the turn of its event has it.
 pub(super) struct Record<'a> {
     hub: &'a dyn Hub,
+    accepted: &'a Accepted,
     key: String,
     revision: Option<Revision>,
     sent: Option<Sent>,
 }
 
 impl<'a> Record<'a> {
-    async fn read(hub: &'a dyn Hub, on: (&str, u64), marker: &str) -> Result<Self, String> {
-        let (repo, number) = on;
-        let key = format!("{PREFIX}{}", digest(&(repo, number, marker)));
+    async fn read(hub: &'a dyn Hub, accepted: &'a Accepted, key: String) -> Result<Self, String> {
         let doc = hub.doc_get(&key).await.map_err(|_| HUB)?;
         let revision = doc.as_ref().map(|doc| doc.revision);
         let sent = doc
@@ -65,6 +85,7 @@ impl<'a> Record<'a> {
             .map_err(|_| format!("the record {key} is not readable"))?;
         Ok(Self {
             hub,
+            accepted,
             key,
             revision,
             sent,
@@ -72,13 +93,28 @@ impl<'a> Record<'a> {
     }
 
     /// The forge shows this comment. An error: that is not saved, so the caller tries again.
-    pub async fn confirm(hub: &'a dyn Hub, on: (&str, u64), marker: &str) -> Result<(), String> {
-        let mut record = Self::read(hub, on, marker).await?;
-        let mut sent = record.sent.clone().unwrap_or_default();
+    pub async fn confirm(
+        hub: &'a dyn Hub,
+        accepted: &'a Accepted,
+        on: (&str, u64),
+        marker: &str,
+    ) -> Result<(), String> {
+        let key = key(on, marker);
+        // Before the hub can fail.
+        accepted.keys().insert(key.clone());
+        let mut record = Self::read(hub, accepted, key).await?;
+        let sent = record.sent.clone().unwrap_or_default();
+        record.answered(sent).await.map_err(|_| HUB.into())
+    }
+
+    /// Saves that the forge has it, and keeps that in mind until it is saved.
+    async fn answered(&mut self, mut sent: Sent) -> Result<(), HubError> {
+        self.accepted.keys().insert(self.key.clone());
         if !sent.answered {
             sent.answered = true;
-            record.save(Some(sent)).await.map_err(|_| HUB)?;
+            self.save(Some(sent)).await?;
         }
+        self.accepted.keys().remove(&self.key);
         Ok(())
     }
 
@@ -87,12 +123,19 @@ impl<'a> Record<'a> {
     /// forge began, as one that began too early does not show that it is missing.
     pub async fn missing(
         hub: &'a dyn Hub,
+        accepted: &'a Accepted,
         on: (&str, u64),
         marker: &str,
         read_at: Time,
         settle_s: u32,
     ) -> Result<Option<Self>, String> {
-        let mut record = Self::read(hub, on, marker).await?;
+        let mut record = Self::read(hub, accepted, key(on, marker)).await?;
+        let known = accepted.keys().contains(&record.key);
+        if known {
+            let sent = record.sent.clone().unwrap_or_default();
+            record.answered(sent).await.map_err(|_| HUB)?;
+            return Ok(None);
+        }
         let Some(sent) = record.sent.clone() else {
             return Ok(Some(record));
         };
@@ -165,21 +208,29 @@ impl<'a> Record<'a> {
             Ok(status) => landings::taken(status, what),
             Err(_) => Err(format!("no answer to the write: {what}")),
         };
-        // Where one of these is not saved, the next try only waits longer.
-        if nothing {
-            // An earlier one is old enough to hold back no try.
-            let _ = self.save(earlier).await;
-        } else {
-            let sent = Sent {
-                dispatched_at: Some(at),
-                answered: taken.is_ok(),
-            };
-            let _ = self.save(Some(sent)).await;
-        }
+        let sent = Sent {
+            dispatched_at: Some(at),
+            answered: false,
+        };
+        // Where a failure is not saved, the next try only waits longer.
         match taken {
-            Ok(()) => Ok(at),
-            Err(why) if nothing => Err(Failed::Refused(why)),
-            Err(why) => Err(Failed::Unsure(why, at)),
+            Ok(()) => {
+                let unsaved = |_| {
+                    let why = format!("the forge took {what}, but the hub did not save that");
+                    Failed::Unsure(why, at)
+                };
+                self.answered(sent).await.map_err(unsaved)?;
+                Ok(at)
+            }
+            Err(why) if nothing => {
+                // An earlier one is old enough to hold back no try.
+                let _ = self.save(earlier).await;
+                Err(Failed::Refused(why))
+            }
+            Err(why) => {
+                let _ = self.save(Some(sent)).await;
+                Err(Failed::Unsure(why, at))
+            }
         }
     }
 }

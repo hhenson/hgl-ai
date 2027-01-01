@@ -1267,7 +1267,7 @@ async fn lacking<'a>(
     let told = |row: &Value| row["user"]["id"] == writer && row["body"].as_str().is_some_and(last);
     if rows.iter().any(told) {
         let on = (issue.repo.as_str(), issue.issue);
-        comments::Record::confirm(hub, on, marker).await?;
+        comments::Record::confirm(hub, &ingress.comments, on, marker).await?;
         return Ok(None);
     }
     Ok(Some(Lacks { issue, repo, path }))
@@ -1287,7 +1287,8 @@ async fn sendable<'a>(
     };
     let on = (issue.repo.as_str(), issue.issue);
     let settle_s = ingress.writes.settle_s();
-    let record = comments::Record::missing(hub, on, marker, read_at, settle_s).await?;
+    let accepted = &ingress.comments;
+    let record = comments::Record::missing(hub, accepted, on, marker, read_at, settle_s).await?;
     Ok(record.map(|record| (lacks, record)))
 }
 
