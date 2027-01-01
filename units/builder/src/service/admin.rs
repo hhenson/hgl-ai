@@ -11,6 +11,14 @@ pub(super) struct Pending {
 }
 
 pub trait Admin: Send + Sync + 'static {
+    fn main_targets(
+        &self,
+        _repo: &str,
+        _head: &str,
+        _only: Option<&str>,
+    ) -> Result<(String, request::MainTargets)> {
+        anyhow::bail!("main admission unavailable")
+    }
     /// The `life` and `opening` of the task's place `key` by tree's list, from whichever of its
     /// trees still stand. Null where tree states none.
     fn listed_place(&self, _key: &str) -> Result<Value> {
@@ -25,6 +33,14 @@ pub trait Admin: Send + Sync + 'static {
 }
 
 impl Admin for Lane {
+    fn main_targets(
+        &self,
+        repo: &str,
+        head: &str,
+        only: Option<&str>,
+    ) -> Result<(String, request::MainTargets)> {
+        self.fixed_main(repo, head, only)
+    }
     fn listed_place(&self, key: &str) -> Result<Value> {
         let list = self.listed()?;
         let mut place = json!({"life":null,"opening":null});

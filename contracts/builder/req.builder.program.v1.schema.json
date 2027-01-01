@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "req.builder.program: a byte range of the tar that doc.builder.program.v1 `kept` names (hgl-ai#7877). Only a bridge asks, with `env.host` set to `kept.host`. It names no build, so nothing that a change built can be asked for: the builder serves the tar of its `kept` alone, and only where `main_sha` and `digest` are those of the document now. The reply is reply.v1: `done` with the value `{\"data\": \"<base64>\", \"size\": N}`, `size` the whole tar's length, as `kept.size`. `refused` with a reason where the document names another program, or none: the bridge reads the document again. It asks from 0 until it holds `size` bytes, then checks the digest. An example is a whole message. No v2 source.",
+  "type": "object",
+  "properties": {
+    "repo": {
+      "$ref": "doc.builder.program.v1.schema.json#/properties/repo"
+    },
+    "platform": {
+      "$ref": "doc.builder.program.v1.schema.json#/properties/platform"
+    },
+    "name": {
+      "$ref": "doc.builder.program.v1.schema.json#/properties/name"
+    },
+    "main_sha": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "digest": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "bytes": {
+      "type": "string",
+      "pattern": "^[0-9]{1,15}-[0-9]{1,15}$",
+      "description": "`START-END`, half-open as in req.builder.artifact.v1, cut to the tar's length and to 64 KiB, or to the ceilings of `large`."
+    },
+    "large": {
+      "$ref": "req.builder.artifact.v1.schema.json#/properties/large"
+    },
+    "taken": {
+      "$ref": "req.builder.artifact.v1.schema.json#/properties/taken"
+    },
+    "id": {
+      "enum": [],
+      "description": "Never: a build is not asked for here."
+    }
+  },
+  "required": [
+    "repo",
+    "platform",
+    "name",
+    "main_sha",
+    "digest",
+    "bytes"
+  ]
+}

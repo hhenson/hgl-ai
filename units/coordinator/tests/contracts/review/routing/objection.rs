@@ -575,9 +575,9 @@ async fn only_an_architects_word_at_this_head_under_its_bar_goes_back() {
 #[tokio::test]
 async fn a_restart_at_any_write_of_a_disputed_objection_asks_once() {
     for (point, after) in [
-        ("doc.coordinator.pool", 0),
-        ("doc.coordinator.pool", 1),
-        ("doc.coordinator.pool", 2),
+        (POOL, 0),
+        (POOL, 1),
+        (POOL, 2),
         ("evt.coordinator.decision", 0),
     ] {
         let (p, _, ctx, _a) = reviewed().await;
@@ -620,7 +620,7 @@ async fn long_findings_leave_room_for_the_objection_that_a_ready_disputes() {
         inject(&p, &mut finding);
         // The finding is kept, but its send-back is not: both go in one note.
         let cut = file.start(service());
-        stopped_by(cut, &p, &ctx, &finding, "doc.coordinator.pool", 1).await;
+        stopped_by(cut, &p, &ctx, &finding, POOL, 1).await;
         assert!(all(&p, "note.sendback").is_empty());
         let mut objection = against("objection-1");
         objection.body["text"] = json!(why);
@@ -699,7 +699,7 @@ async fn an_objection_with_no_text_leaves_the_reviewer_its_answer_to_a_dispute()
         finding.body["evidence"] = json!("    let a = 1;\n    let b = 2;\nis wrong.");
         inject(&p, &mut finding);
         if together {
-            stopped(&p, &ctx, &finding, "doc.coordinator.pool", 1).await;
+            stopped(&p, &ctx, &finding, POOL, 1).await;
         } else {
             play(&ctx, &finding).await;
         }
@@ -762,8 +762,8 @@ async fn an_objection_for_another_task_under_an_old_id_does_not_date_the_unmarke
         give(&ctx, &objection).await;
         assert_eq!(all(&p, "note.sendback").len(), 1);
         // An earlier version did not save its EVT.
-        revise(&p, "coordinator", "doc.coordinator.pool", |v| {
-            let said = &mut v["row"]["proofs"]["withheld"]["objection-1"];
+        row::edit(&p, |row| {
+            let said = &mut row["proofs"]["withheld"]["objection-1"];
             assert!(said.as_object_mut().unwrap().remove("origin").is_some());
         })
         .await;
@@ -775,11 +775,7 @@ async fn an_objection_for_another_task_under_an_old_id_does_not_date_the_unmarke
         assert_eq!(objection.place.seq, 81);
         give(&ctx, &arch(40, HEAD)).await;
         // The signoff answers the objection only if that is of an earlier EVT.
-        let pool = p
-            .connect("coordinator")
-            .doc_get("doc.coordinator.pool")
-            .await;
-        let row = pool.unwrap().unwrap().value["row"].clone();
+        let row = row::saved(&ctx).await;
         let origin = &row["proofs"]["withheld"]["objection-1"]["origin"];
         assert!(origin.is_object());
         assert_eq!(origin["created"].is_string(), issue == 12, "{issue}");

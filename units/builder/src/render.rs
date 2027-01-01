@@ -188,7 +188,7 @@ fn render_at(s: &Summary, width: usize, shown: usize) -> String {
         None => {}
     }
     if let Some(reason) = &s.slot_reason {
-        let _ = writeln!(o, "  build slot: {}", clean(reason, 160));
+        let _ = writeln!(o, "  build slot: {}", clean(reason, 400));
     }
     if s.worktree {
         o.push_str(
@@ -426,12 +426,13 @@ fn render_at(s: &Summary, width: usize, shown: usize) -> String {
     o
 }
 
-const SPEED_COLUMNS: [(&str, bool); 10] = [
+const SPEED_COLUMNS: [(&str, bool); 11] = [
     ("GROUP", false),
     ("COUNT", true),
-    ("P50", true),
-    ("P90", true),
-    ("MAX", true),
+    ("BUILD P50", true),
+    ("BUILD P90", true),
+    ("BUILD MAX", true),
+    ("TOTAL P50/P90", true),
     ("WAITED P50/P90", true),
     ("COMPILED P50/P90", true),
     ("RAN P50/P90", true),
@@ -461,9 +462,10 @@ pub struct SpeedRow {
     pub median_ms: Option<f64>,
     pub p90_ms: Option<u64>,
     pub max_ms: Option<u64>,
-    /// What the builds waited, compiled, ran, and ran without telling which of the two: the
-    /// median, the 90th percentile, and how many of the builds tell it.
-    pub parts: [Option<(f64, u64, usize)>; 4],
+    /// The time from the ask to the end, and what of it the builds waited, compiled, ran, and
+    /// ran without telling which of the two: the median, the 90th percentile, and how many of
+    /// the builds tell it. The times above are of the build alone.
+    pub parts: [Option<(f64, u64, usize)>; 5],
     pub hosts: BTreeSet<String>,
 }
 
@@ -472,7 +474,7 @@ pub fn speed(rows: &[SpeedRow]) -> String {
     if rows.is_empty() {
         return "no matching passed builds\n".into();
     }
-    let cells: Vec<[String; 10]> = rows
+    let cells: Vec<[String; 11]> = rows
         .iter()
         .map(|row| {
             let p50 = row
@@ -489,7 +491,7 @@ pub fn speed(rows: &[SpeedRow]) -> String {
             };
             let group = row.group.clone();
             let count = row.count.to_string();
-            let [waited, compiled, ran, unknown] = row.parts.map(|part| {
+            let [total, waited, compiled, ran, unknown] = row.parts.map(|part| {
                 part.map_or_else(
                     || "-".into(),
                     |(p50, p90, of)| {
@@ -502,7 +504,7 @@ pub fn speed(rows: &[SpeedRow]) -> String {
                 )
             });
             [
-                group, count, p50, p90, max, waited, compiled, ran, unknown, hosts,
+                group, count, p50, p90, max, total, waited, compiled, ran, unknown, hosts,
             ]
         })
         .collect();
@@ -1069,7 +1071,7 @@ fn status_meta(out: &mut String, row: &Value, raw_status: Option<&str>) {
         details.push(format!("slot {}", clean(slot, 40)));
     }
     if let Some(reason) = opt_str(row, "slot_reason") {
-        details.push(clean(reason, 160));
+        details.push(clean(reason, 400));
     }
     if let Some(rev) = row.get("recipe_rev").and_then(Value::as_u64) {
         details.push(format!("recipe r{rev}"));
@@ -1733,6 +1735,7 @@ mod tests {
                 p90_ms: Some(9000),
                 max_ms: Some(10_000),
                 parts: [
+                    Some((6000.0, 30_000, 10)),
                     Some((500.0, 1000, 10)),
                     Some((4000.0, 7000, 9)),
                     Some((0.0, 20_000, 10)),
@@ -1746,14 +1749,14 @@ mod tests {
                 median_ms: Some(125_000.0),
                 p90_ms: Some(125_000),
                 max_ms: Some(125_000),
-                parts: [None; 4],
+                parts: [None; 5],
                 hosts: BTreeSet::new(),
             },
         ];
         let want = "\
-GROUP                      COUNT    P50    P90    MAX  WAITED P50/P90  COMPILED P50/P90  RAN P50/P90  UNKNOWN P50/P90  HOSTS
-demo/builder/linux-x86_64     10   5.5s   9.0s    10s       0.5s/1.0s    4.0s/7.0s of 9     0.0s/20s                -  host-a, host-b
-demo/tester/macos-aarch64      1  2m05s  2m05s  2m05s               -                 -            -                -  -
+GROUP                      COUNT  BUILD P50  BUILD P90  BUILD MAX  TOTAL P50/P90  WAITED P50/P90  COMPILED P50/P90  RAN P50/P90  UNKNOWN P50/P90  HOSTS
+demo/builder/linux-x86_64     10       5.5s       9.0s        10s       6.0s/30s       0.5s/1.0s    4.0s/7.0s of 9     0.0s/20s                -  host-a, host-b
+demo/tester/macos-aarch64      1      2m05s      2m05s      2m05s              -               -                 -            -                -  -
 ";
         assert_eq!(super::speed(&rows), want);
     }

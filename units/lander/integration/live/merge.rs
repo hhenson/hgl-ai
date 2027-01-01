@@ -105,7 +105,10 @@ async fn an_ask_that_waits_for_good_lands_by_the_command_of_its_status() -> Resu
 }
 
 /// Run `act` with the overrides served, and no landing loop.
-pub(super) async fn serving<T>(lander: &Lander, act: impl Future<Output = Result<T>>) -> Result<T> {
+pub(super) async fn serving<T>(
+    lander: &Arc<Lander>,
+    act: impl Future<Output = Result<T>>,
+) -> Result<T> {
     tokio::select! {
         biased;
         done = act => done,
@@ -603,6 +606,50 @@ async fn an_override_lands_what_cannot_be_judged_in_time() -> Result<()> {
     let unmet = events[0].body["override"]["unmet"].to_string();
     assert!(unmet.contains("not judged in time"), "{unmet}");
     assert_eq!(attempts(&fleet.rig.primary).len(), 1);
+    running.stop().await?;
+    Ok(())
+}
+
+/// The judgement is done, and the hub does not answer the last look at the risk document.
+#[tokio::test]
+async fn an_override_waits_no_longer_for_a_minimum_tier_than_for_its_judgement() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Work::Silent).await?;
+    fleet.adaptor.on_result(|doc| {
+        doc["read"]["subjects"][1]["labels"]["names"] = json!(["risk:sensitive"]);
+    });
+    fleet.publish(&fleet.facts().await?).await?;
+    let (lander, mut running) = fleet.start(fleet.site()).await?;
+    fleet.figures("override_wait_seconds=2\noverride_judge_seconds=40")?;
+    let tail = fleet.hub("lander").events_tail().await?.seq;
+    hub.until(|hub| {
+        let mut saved = hub.writes().into_iter();
+        saved.any(|w| w.name == "doc.lander.evidence" && w.value["through"].as_u64() >= Some(tail))
+    })
+    .await;
+    let act = async {
+        let mut ask = std::pin::pin!(fleet.ask("operator", over(&fleet, "merge-1")));
+        // The issues, the labels, and then the document that was judged.
+        let reads = std::cell::Cell::new(0);
+        let point = format!("get:{}", adaptor::key(34));
+        let _held = queue_renew::held_at(&hub, ask.as_mut(), &point, |_| {
+            reads.set(reads.get() + 1);
+            reads.get() == 3
+        })
+        .await;
+        let late = async {
+            fleet.clock.advance(seconds(2));
+            running.wait(|s| !s.deferred.is_empty()).await;
+            // The judgement is over, and the kit asks again.
+            fleet.clock.advance(seconds(40));
+        };
+        tokio::join!(ask, late).0
+    };
+    let reply = serving(&lander, act).await?;
+    assert_eq!(reply.state, Said::Done, "{reply:?}");
+    let unmet = stated(&hub, LANDED)[0].body["override"]["unmet"].to_string();
+    assert!(unmet.contains("PR tier 2 below minimum 3"), "{unmet}");
+    let status = stated(&hub, STATUS).pop().unwrap();
+    assert!(status.body.get("minimum_tier").is_none());
     running.stop().await?;
     Ok(())
 }

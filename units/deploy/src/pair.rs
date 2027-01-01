@@ -101,7 +101,7 @@ impl Plan {
     /// The other slot can stand in for the one that this asks for.
     fn stands_in(mut self) -> Self {
         if let Some(ask) = &mut self.asks {
-            ask.failed = vec![Step::Journal(Selection::Failed(ask.slot))];
+            ask.failed = failed(ask.slot).into();
         }
         self
     }
@@ -111,6 +111,16 @@ impl Plan {
         self.steps.extend(next.steps);
         self.asks = next.asks;
     }
+}
+
+/// How a failure is written down. The slot is disabled before the journal says it, as no worker
+/// of Windows reads the journal at its start: a boot between the two does not start the slot
+/// either. The other slot, if it has a program, starts at boot by then.
+fn failed(slot: Slot) -> [Step; 2] {
+    [
+        Step::Boots(slot, false),
+        Step::Journal(Selection::Failed(slot)),
+    ]
 }
 
 impl From<Vec<Step>> for Plan {
@@ -272,7 +282,7 @@ pub fn good(seen: &Seen, slot: Slot) -> Result<Vec<Step>, Refused> {
 }
 
 /// End what was cut off: an empty plan if nothing was. A new slot that was not proved goes, and
-/// one that was healthy takes over, unless it is unhealthy by now.
+/// one that was healthy takes over, unless it is unhealthy by now or a cut came within `failed`.
 pub fn mend(seen: &Seen) -> Result<Plan, Refused> {
     let (new, switching) = match seen.journal {
         None | Some(Selection::Legacy) => return Err(Refused::Journal),
@@ -281,7 +291,10 @@ pub fn mend(seen: &Seen) -> Result<Plan, Refused> {
         Some(Selection::Switching(new)) => (new, true),
     };
     let found = seen.at(new);
-    if !switching || found.release.is_none() || found.health == Health::Bad {
+    // `take_over` lets it start at boot before the journal says `switch`, and only `failed` takes
+    // that away again. So one that does not has failed, and the cut came before the journal said
+    // so. Good health by now does not change that.
+    if !switching || found.release.is_none() || found.health == Health::Bad || !found.boots {
         return Ok(take_back(seen, new));
     }
     let (old, mut plan) = (new.other(), up(found, new).stands_in());
@@ -336,7 +349,7 @@ fn way_back(seen: &Seen) -> Result<(Slot, &str), Refused> {
 
 /// The new slot is healthy. It starts at boot before the journal selects it, and the old one
 /// until the switch is over. So a boot at any moment starts a slot that may serve, and
-/// `take_back` needs one write of the journal to change which one. The mark of the new slot
+/// `take_back` needs only to disable the new one to change which. The mark of the new slot
 /// comes last: a version that fails in the switch is none to go back to.
 fn take_over(seen: &Seen, new: Slot) -> Vec<Step> {
     let old = new.other();
@@ -366,8 +379,8 @@ fn take_over(seen: &Seen, new: Slot) -> Vec<Step> {
 }
 
 /// The new slot goes, and the old one is in charge, also of a pair that had no program: it has
-/// none again. The new program goes too, unless it was proved. Once the journal says `fail`,
-/// neither a repeat of this nor a boot starts the new slot.
+/// none again. The new program goes too, unless it was proved. Once the new slot is disabled,
+/// neither a repeat of this nor a boot starts it.
 fn take_back(seen: &Seen, new: Slot) -> Plan {
     let old = new.other();
     let (old_found, found) = (seen.at(old), seen.at(new));
@@ -379,10 +392,8 @@ fn take_back(seen: &Seen, new: Slot) -> Plan {
         steps.push(Step::Boots(old, true));
     }
     if seen.journal != Some(Selection::Failed(new)) {
-        // One write: a repeat knows that the new slot failed, and a boot starts the old one.
-        steps.push(Step::Journal(Selection::Failed(new)));
-    }
-    if found.boots {
+        steps.extend(failed(new));
+    } else if found.boots {
         steps.push(Step::Boots(new, false));
     }
     if found.service != Service::Stopped {

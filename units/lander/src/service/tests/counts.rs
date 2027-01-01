@@ -258,7 +258,7 @@ async fn measure(n: u64, width: usize, old: u64) -> anyhow::Result<()> {
         .remotes("demo", &lander.settings.current(), None)
         .await?;
     {
-        let mut slot = lander.open_slot(&repo, "demo", &Figures::default()).await?;
+        let mut slot = lander.free_slot(&repo, "demo", &Figures::default()).await?;
         slot.fenced = true;
         let journal = slot.journal.as_mut().unwrap();
         for pr in 1..=n {

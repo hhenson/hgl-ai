@@ -16,13 +16,13 @@ pub mod apple;
 pub mod clock;
 pub mod command;
 pub mod command_path;
+pub mod contract;
 pub mod contract_check;
 #[cfg(any(windows, test))]
 mod drain;
 pub mod failure_log;
 #[cfg(unix)]
 pub mod files;
-pub mod gate_order;
 mod glob;
 pub mod hub;
 pub mod kept_gate;
@@ -33,6 +33,7 @@ pub mod login_file;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod nofile;
 pub mod powershell;
+pub mod rank;
 pub mod ready;
 pub mod redact;
 #[cfg(any(feature = "schedule", test))]
@@ -43,6 +44,7 @@ pub mod session;
 pub mod settings;
 #[cfg(target_os = "linux")]
 pub mod slice_record;
+pub mod standby;
 pub mod sys;
 pub mod testing;
 pub mod tiers;
@@ -52,12 +54,13 @@ pub mod way;
 pub mod windows;
 
 pub use clock::{Clock, ScriptedClock, Time, UtcClock};
+pub use contract::{Contract, Refused};
 pub use glob::glob;
 pub use hub::HeldKeys;
 pub use hub::{
     About, Answer, Deliveries, Delivery, Doc, DocRow, DocRows, Draft, Envelope, EnvelopeSeat,
-    EventStep, Held, HeldDocs, Hub, HubError, KeyPart, Malformed, Message, NoteInbox, Place,
-    ReaderState, Revision, Revisions, Seat, SeatKind, SendReceipt, StartBack, StreamState,
+    EventStep, EventsFence, Held, HeldDocs, Hub, HubError, KeyPart, Malformed, Message, NoteInbox,
+    Place, ReaderState, Revision, Revisions, Seat, SeatKind, SendReceipt, StartBack, StreamState,
     UnreadDoc, key_token, read_key_token,
 };
 pub use lease::{
@@ -65,6 +68,6 @@ pub use lease::{
 };
 pub use service::{Ctx, Handled, Running, Service, Status, Unit};
 pub use way::{
-    Alive, Aside, Changed, Check, Claim, Item, Level, Override, Record, Reply, State, Taken, Up,
-    WayOutcome,
+    Alive, Aside, Changed, Check, Claim, Item, Level, Override, Record, Reply, Sign, State, Taken,
+    Up, WayOutcome,
 };

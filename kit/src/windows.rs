@@ -1,8 +1,11 @@
 //! Windows workers share job supervision and pinned local storage.
 pub mod job;
 
+/// Retain the parent pins until release.
+pub use crate::standby::lock::Lock;
+
 use std::{
-    fs::{self, File, OpenOptions, TryLockError},
+    fs::{self, File, OpenOptions},
     io,
     os::windows::fs::{MetadataExt, OpenOptionsExt},
     os::windows::io::AsRawHandle,
@@ -191,36 +194,6 @@ impl Directory {
         Ok(self
             .lock(name, wait)?
             .map(|lock| Claim { lock, _dir: self }))
-    }
-}
-
-/// An exclusive file lock. Retain the parent pins until release.
-#[must_use]
-pub struct Lock(File);
-
-impl Lock {
-    pub fn acquire(file: File, wait: bool) -> io::Result<Option<Self>> {
-        if wait {
-            file.lock()?;
-        } else {
-            match file.try_lock() {
-                Ok(()) => {}
-                Err(TryLockError::WouldBlock) => return Ok(None),
-                Err(TryLockError::Error(e)) => return Err(e),
-            }
-        }
-        Ok(Some(Lock(file)))
-    }
-
-    pub fn file(&self) -> &File {
-        &self.0
-    }
-}
-
-impl Drop for Lock {
-    fn drop(&mut self) {
-        // Implicit unlock on close may lag the handover.
-        let _ = self.0.unlock();
     }
 }
 

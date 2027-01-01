@@ -90,6 +90,8 @@ the full figures and refusal details.
 those builds but the nightly ones: the split of its time, a `cold` or `warm` tree, and of
 each step the wall and processor time and the wait at the step pool (#8243). N is either
 number: `doc.state.pr` ties the two.
+`speed` names two times: *build* is the wall time of the build alone, without its queue
+(`median_ms`, `p90_ms`), and *total* is from the ask to the end. The split is of the total.
 `speed` and `change` read the records alone. Each moment from the ask to the end counts
 once, under the first that holds:
 - *compiled*: a step runs that passed, built a Cargo artifact or missed in the C++ cache,
@@ -103,7 +105,8 @@ once, under the first that holds:
   and the clean-up, which the record does not tell apart.
 
 A record gives no split, but its total, where it lacks the place of a step: an old one, one
-with a step of several attempts or that met a limit, and a run with `times`. Such figures
+with a step of several attempts or that met a limit, a run with `times`, and one that the
+tester shortened to fit a message. Such figures
 are left out (`-`), and a sum or a percentile says how many records it is of. A reused
 result only waited. A gate of several pull requests is found under the one that it names.
 A run has no tree state.
@@ -111,6 +114,7 @@ A run has no tree state.
 outcomes and any `way_out` command hint) without `--json`, and the full build record
 (including `way_out` and any artifact `files`) with `--json`.
 `status` alone and `left [HOST]` show the places of finished tasks that no end removes any more, and `override tree-remove --left HOST` removes them, for the operator alone, as a turn's relay does not give them ([Left places](docs/task-end.md#left-places)).
+The operator can [build a fixed main](docs/placement.md#one-fixed-main) with `build run --purpose main --repo REPO --head SHA`.
 `build --help` lists the commands and reads no setting. In a turn, where
 `HGL_AI_RELAY` is set, the commands that ask or read go to the turn's relay and
 read no host file. An override that names a host is refused there. `serve`,
