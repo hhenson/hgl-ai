@@ -1,4 +1,6 @@
+# unit	name	default	source	live	reason	reader
 tester	queue_stall_seconds	180	service	file	rules: fallback for tester.queue_stall_seconds	tester/config:Figures
+tester	resources.short_wait_seconds	180	service	file	move: full-queue warning threshold in seconds, 0 disables it (#7629)	tester/config:Builder
 tester	reuse_seconds	604800	service	file	rules: fallback for tester.reuse_seconds	tester/config:Figures
 tester	scratch_free_gib	2	service	file	rules: fallback for tester.scratch_free_gib	tester/config:Figures
 tester	scratch_memory_gib	0	service	no	rules: fallback for tester.scratch_memory_gib	tester/config:Figures

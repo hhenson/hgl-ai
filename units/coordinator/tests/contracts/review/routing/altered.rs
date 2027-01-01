@@ -11,6 +11,7 @@ pub(crate) type Call = fn(&str, &Value) -> bool;
 pub(super) struct Altered {
     pub hub: Arc<dyn hgl_ai_kit::Hub>,
     pub fail_revision: bool,
+    pub interrupt_after: Option<u64>,
     pub fail_document: Option<String>,
     // The first write of the waits document lands while its watch opens,
     // after the watch found no key and before it began.
@@ -41,6 +42,7 @@ impl Altered {
         Self {
             hub: ctx.hub.clone(),
             fail_revision: false,
+            interrupt_after: None,
             fail_document: None,
             race: Mutex::new(None),
             during: Mutex::new(None),
@@ -327,6 +329,9 @@ impl hgl_ai_kit::Hub for Altered {
         through: &hgl_ai_kit::Place,
     ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::EventStep> {
         self.call("event_next", &filters.join(","));
+        if filters.len() > 1 && self.interrupt_after == Some(after.seq) {
+            return Err(hgl_ai_kit::HubError::Invalid("interrupted replay".into()));
+        }
         self.hub.event_next(filters, after, through).await
     }
     async fn settled(

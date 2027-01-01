@@ -17,6 +17,8 @@ pub struct Builder {
     pub short_slots: Option<u32>,
     /// The longest usual time, in minutes, of a run that may take one.
     pub short_minutes: Option<u32>,
+    /// Warn a waiting gate after this many seconds when all places are full. 0: off.
+    pub short_wait_seconds: Option<u32>,
     pub step_pool_gib: Option<u32>,
     pub step_reserve_gib: Option<u32>,
     pub step_backfill_seconds: Option<u32>,

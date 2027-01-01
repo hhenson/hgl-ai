@@ -14,6 +14,7 @@ const LIMIT_GIB: u32 = crate::recipe::DEFAULT_MEMCAP_GB as u32;
 pub(super) const MOST_PEAK_RUNS: u32 = 1000;
 pub(crate) const SHORT_SLOTS: u32 = 1;
 pub(crate) const SHORT_MINUTES: u32 = 6;
+pub(crate) const SHORT_WAIT_SECONDS: u32 = 180;
 
 /// Each figure that the rules document can set, with its lowest and highest value there.
 pub(crate) const FIGURES: [(&str, u32, u32); 14] = [
@@ -34,6 +35,13 @@ pub(crate) const FIGURES: [(&str, u32, u32); 14] = [
     ("step_unmeasured_gib", 1, LIMIT_GIB),
     ("step_poll_ms", 100, 60_000),
 ];
+
+/// Figures set only by the tester host file.
+const HOST_FIGURES: [(&str, u32, u32); 1] = [("short_wait_seconds", 0, 86_400)];
+
+fn all() -> impl Iterator<Item = (&'static str, u32, u32)> {
+    FIGURES.into_iter().chain(HOST_FIGURES)
+}
 
 // The same allowlist selects host overrides, validates restored overrides and
 // reports their effective values. Host-file-only fields cannot enter here.
@@ -93,6 +101,7 @@ pub(crate) struct Rules {
     /// Extra places for runs that usually take at most `short_minutes`.
     pub short_slots: u32,
     pub short_minutes: u32,
+    pub short_wait_seconds: u32,
     pub jobs_by_step: std::sync::Arc<std::collections::BTreeMap<String, u32>>,
     pub count_percent: u32,
     pub small: u64,
@@ -120,6 +129,7 @@ impl Rules {
             slots: 1,
             short_slots: SHORT_SLOTS,
             short_minutes: SHORT_MINUTES,
+            short_wait_seconds: SHORT_WAIT_SECONDS,
             jobs_by_step: Default::default(),
             count_percent: 100,
             small: 1024 << 20,
@@ -158,6 +168,7 @@ impl Rules {
             slots: cfg.slots.unwrap_or(cfg.concurrency.max(1)),
             short_slots: cfg.short_slots.unwrap_or(was.short_slots),
             short_minutes: cfg.short_minutes.unwrap_or(was.short_minutes),
+            short_wait_seconds: cfg.short_wait_seconds.unwrap_or(was.short_wait_seconds),
             jobs: cfg.step_jobs.map_or(was.jobs, |n| n as usize),
             count_percent: cfg.step_count_percent.unwrap_or(was.count_percent),
             small: cfg.step_small_mib.map_or(was.small, |n| u64::from(n) << 20),
@@ -210,6 +221,7 @@ impl Rules {
             "slots": self.slots,
             "short_slots": self.short_slots,
             "short_minutes": self.short_minutes,
+            "short_wait_seconds": self.short_wait_seconds,
             "step_jobs": self.jobs,
             "step_count_percent": self.count_percent,
             "step_small_mib": self.small >> 20,
@@ -229,7 +241,7 @@ impl Rules {
 impl std::fmt::Display for Rules {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let report = self.report();
-        for (i, (name, ..)) in FIGURES.into_iter().enumerate() {
+        for (i, (name, ..)) in all().enumerate() {
             let space = if i == 0 { "" } else { " " };
             write!(f, "{space}{name}={}", report[name])?;
         }
@@ -260,7 +272,7 @@ fn check(cfg: &Builder) -> Result<(), String> {
         return Err("jobs_by_step requires step names and counts from 1 to 1024".into());
     }
     let set = json!(cfg);
-    for (name, low, high) in FIGURES {
+    for (name, low, high) in all() {
         // Host files that were good before these figures had a range must stay so. More
         // than the host's memory is no limit.
         let high = match name {
@@ -457,7 +469,7 @@ mod tests {
         let set = json!(Builder::default());
         let names = set.as_object().unwrap().keys().map(String::as_str);
         let mut names: Vec<_> = names.filter(|n| *n != "concurrency").collect();
-        let mut known: Vec<_> = FIGURES.into_iter().map(|(name, ..)| name).collect();
+        let mut known: Vec<_> = all().map(|(name, ..)| name).collect();
         known.sort_unstable();
         names.sort_unstable();
         assert_eq!(names, known);
@@ -471,7 +483,7 @@ mod tests {
                 "step_pool_gib=0 step_reserve_gib={reserve} step_backfill_seconds=120 \
                  slots=1 short_slots=1 short_minutes=6 step_jobs=8 step_count_percent=100 step_small_mib=1024 step_peak_runs=10 step_peak_margin_percent=10 \
                  step_peak_margin_mib=256 step_unmeasured_gib=32 \
-                 step_poll_ms=1000"
+                 step_poll_ms=1000 short_wait_seconds=180"
             )
         );
         // A misspelt one is refused, as in the builder's host file.
@@ -517,6 +529,10 @@ mod tests {
             assert_eq!(entry["minimum"], 0);
             assert_eq!(entry["maximum"], MAX_AFTER_FAILURE_MINUTES);
         }
+        let poll =
+            &schema["properties"]["builder"]["properties"]["step_poll_ms"]["additionalProperties"];
+        assert_eq!(poll["minimum"], 100, "builder.step_poll_ms");
+        assert_eq!(poll["maximum"], 60_000, "builder.step_poll_ms");
     }
 
     #[test]
@@ -568,12 +584,18 @@ mod tests {
 
     #[test]
     fn the_host_file_sets_the_times_of_the_readings() {
-        for (name, low, high) in [("step_poll_ms", 100, 60_000)] {
+        for (name, low, high) in HOST_FIGURES
+            .into_iter()
+            .chain([("step_poll_ms", 100, 60_000)])
+        {
             for value in [low, high] {
                 let rules = Rules::new(&read(&format!("{name}={value}")), RAM).unwrap();
                 assert_eq!(rules.report()[name], value, "{name}");
             }
-            for bad in [low - 1, high + 1] {
+            for bad in [low.checked_sub(1), high.checked_add(1)]
+                .into_iter()
+                .flatten()
+            {
                 let why = Rules::new(&read(&format!("{name}={bad}")), RAM).unwrap_err();
                 assert!(why.starts_with(name), "{why}");
             }

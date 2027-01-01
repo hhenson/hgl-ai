@@ -64,7 +64,7 @@ impl Projector {
                 .await?
                 .map(|picture| (picture.saved, picture)),
         };
-        let (before, mut picture) = match known {
+        let (mut before, mut picture) = match known {
             Ok(known) => known,
             Err(why) => {
                 reading.whole(&why, None);
@@ -80,6 +80,10 @@ impl Projector {
             }
         };
         picture.epoch = epoch;
+        // Save marks only for documents this fold would publish.
+        if timeline::retain(hub, &mut picture, reading, None, None).await? {
+            before = 0;
+        }
         if picture.unsettled.is_none() {
             picture.unsettled = given_again(hub, &picture, reading).await?;
         }

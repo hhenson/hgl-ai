@@ -26,7 +26,7 @@ fn staged() -> (OwnedDir, Vec<PathBuf>, PathBuf) {
     (dir, roots, unit)
 }
 
-/// Every good example of what the unit reads is taken and every bad one refused.
+/// Check the published examples, treating rows dropped by the reader as invalid input.
 #[tokio::test]
 async fn the_documents() {
     let (_dir, roots, unit) = staged();
@@ -38,7 +38,13 @@ async fn the_documents() {
             .find(|id| of_a_service.map_or_else(|| of(id), |alive| *id == alive))
             .ok_or("no such document")?;
         let doc = hub.doc_get(&name).await.map_err(|e| e.to_string())?;
-        feed::read(contract, doc.ok_or("not there")?.value).map(|_| ())
+        let value = doc.ok_or("not there")?.value;
+        let rows = (contract == "doc.state.usual.v1").then(|| value["rows"].clone());
+        let read = feed::read(contract, value)?;
+        if rows.is_some_and(|rows| rows != read["rows"]) {
+            return Err("malformed usual rows".into());
+        }
+        Ok(())
     })
     .await;
     report.assert_clean();
