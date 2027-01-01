@@ -338,7 +338,8 @@ what is named there, but for what the kept picture of such a build names: that g
 the picture. A removal that is cut short goes on with no new list. There is another list
 only where the list itself was cut short, or another writer or a save beside this one wrote
 during it, or a `left` document is lost. A writer tells that such a build came in between by
-`parts` in the writer's document, which that build drops. The day then begins again. Such a
+`parts` in the writer's document, which that build drops. The day then begins again,
+and until the new list nothing that an earlier one named is removed. Such a
 build keeps a picture with slots as one of another fold.
 
 Two folds can write a document otherwise. So the picture also has a digest of each

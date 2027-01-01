@@ -1325,6 +1325,45 @@ async fn the_parts_of_an_earlier_build_stay_as_long_as_its_picture_is_kept() {
     assert_eq!(of_pictures(&counted), 1);
 }
 
+// An earlier build comes back after the list. It names a part that the list has, and stops
+// before it removes what it does not know.
+#[tokio::test]
+async fn an_earlier_build_that_comes_back_keeps_the_listed_parts_that_it_names() {
+    let (_, c, clock) = timed();
+    let of = |fold: &str| Projector::saving_as(fold, 1);
+    apply(&of("new"), &c, issue(101), 1).await;
+    let part = sha256("a part");
+    let key = format!("{PARTS}{part}");
+    let value = json!({"text":"a part"});
+    c.hub.doc_create(&key, value).await.unwrap();
+    clock.advance(a_day());
+    apply(&of("new"), &c, issue(102), 2).await;
+    assert!(get(&c, FOLDS).await["left"].is_object());
+
+    let head = json!({
+        "epoch": get(&c, "event.writer").await["epoch"],
+        "through": 2,
+        "entries": 2,
+        "sections": [{"name":"rest","parts":[part]}],
+    });
+    let older = format!("{PARTS}head.older");
+    c.hub.doc_create(&older, head).await.unwrap();
+    written_before(&c).await;
+    for seq in 3..=4 {
+        apply(&of("new"), &c, issue(100 + seq), seq).await;
+        assert_whole(&c, "older").await;
+    }
+    clock.advance(a_day());
+    for seq in 5..=7 {
+        apply(&of("new"), &c, issue(100 + seq), seq).await;
+        assert_eq!(saved_folds(&c).await, ["new", "older"]);
+    }
+    // They go together.
+    apply(&of("newer"), &c, issue(108), 8).await;
+    assert_eq!(saved_folds(&c).await, ["new", "newer"]);
+    assert_eq!(old_parts(&c).await, [""; 0]);
+}
+
 // Another writer takes over as one lists, or as one removes what the list names.
 #[tokio::test]
 async fn two_writers_that_remove_old_parts_lose_none_of_their_names() {

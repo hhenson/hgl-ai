@@ -488,6 +488,63 @@ async fn a_long_save_of_a_dropped_picture_ends_before_it_is_forgotten() {
     assert_eq!(saved_folds(&old).await, ["old"]);
 }
 
+// The writer takes an hour for another fold first. A part is on its way as it then removes
+// the head, and its next save comes at once.
+#[tokio::test]
+async fn the_hour_of_a_dropped_picture_begins_with_its_removal() {
+    let (bus, old, clock) = timed();
+    let (new, counted) = standby(&bus);
+    let writing = rejection::RejectOnce::new(old.hub.clone());
+    let held = Ctx {
+        unit: "state".into(),
+        hub: writing.clone(),
+    };
+    let (first, second) = (of("old"), of("new"));
+    apply(&first, &old, issue(101), 1).await;
+    let other = "doc.state.picture.head.another";
+    let head = json!({"discarded":true});
+    old.hub.doc_create(other, head).await.unwrap();
+    let mut folds = get(&old, FOLDS).await;
+    folds["slots"]["another"] = json!(0);
+    overwrite(&old, FOLDS, folds).await;
+
+    let answer = counted.hold_answer("doc.state.picture.new.1");
+    let late = "doc.state.picture.new.2";
+    let write = counted.hold_write(late);
+    let mut beside = Box::pin(round(&second, &new));
+    tokio::select! {
+        _ = &mut beside => panic!("it wrote no part"),
+        () = answer.reached.notified() => {}
+    }
+    let removal = writing.hold_removal(other);
+    let mut saving = Box::pin(apply(&first, &held, issue(102), 2));
+    tokio::select! {
+        () = &mut saving => panic!("it removed no head"),
+        () = removal.reached.notified() => {}
+    }
+    clock.advance(an_hour());
+    // Its head is still there as it looks.
+    answer.open.notify_one();
+    tokio::select! {
+        _ = &mut beside => panic!("it wrote no other part"),
+        () = write.reached.notified() => {}
+    }
+    removal.open.notify_one();
+    saving.await;
+    assert!(old.hub.doc_get(NEW).await.unwrap().is_none());
+    apply(&first, &old, issue(103), 3).await;
+    write.open.notify_one();
+    assert_eq!(beside.await.saved, None);
+    assert!(slots_of_new(&old).await.contains(&late.to_owned()));
+    for seq in 4..=5 {
+        clock.advance(an_hour());
+        apply(&first, &old, issue(100 + seq), seq).await;
+        assert_eq!(slots_of_new(&old).await, [""; 0]);
+    }
+    assert!(get(&old, FOLDS).await["slots"]["new"].is_null());
+    assert_eq!(saved_folds(&old).await, ["old"]);
+}
+
 // The whole save beside the writer comes as that one has read how many slots there are.
 #[tokio::test]
 async fn slots_that_a_dropped_picture_got_since_they_were_counted_are_removed() {

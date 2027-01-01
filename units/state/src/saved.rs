@@ -153,11 +153,14 @@ impl Folds {
     }
 }
 
-/// An earlier build wrote here, and knows no [`FOLDS`].
+/// An earlier build wrote here, and knows no [`FOLDS`]. What an earlier list named is not
+/// removed any more: such a build can use it again, for a head that is in no [`FOLDS`]. The
+/// next list finds both.
 pub(super) async fn list_later(hub: &dyn Hub) -> Result<()> {
     loop {
         let (mut folds, at) = Folds::read(hub).await?;
         folds.list_from = Some(hub.clock().now().timestamp() + SETTLED);
+        folds.left = None;
         if folds.write(hub, Some(at)).await?.is_some() {
             return Ok(());
         }
@@ -631,7 +634,9 @@ async fn retire(hub: &dyn Hub, fold: &Fold, at: Option<Revision>, now: i64) -> R
             folds.slots.remove(&fold.0);
             folds.gone.remove(&fold.0);
         } else {
-            folds.gone.insert(fold.0.clone(), now);
+            // Not `now`: what came before this can have taken long.
+            let gone = hub.clock().now().timestamp();
+            folds.gone.insert(fold.0.clone(), gone);
         }
         if folds.write(hub, Some(known)).await?.is_some() {
             return Ok(());
