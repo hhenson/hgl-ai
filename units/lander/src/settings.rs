@@ -13,6 +13,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+mod rules;
+use rules::Operating;
+
 /// A Git host. `{repo}` in the URL is the repository's name.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -67,7 +70,7 @@ fn secret(path: &Path) -> Result<String> {
     Ok(value.into())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Figures {
     /// How long the dispatch lease outlives a lander that stops.
@@ -249,6 +252,20 @@ impl Figures {
             Err(e) => {
                 let why = crate::redact::redact(&format!("{e:#}"));
                 (Self::default(), Some(why))
+            }
+        }
+    }
+
+    pub async fn for_command(self, hub: &dyn hgl_ai_kit::hub::Hub) -> Self {
+        let read = async {
+            let doc = hub.doc_get(crate::review_policy::PolicyDoc::RULES).await?;
+            Operating::read(doc.as_ref().map(|d| &d.value))?.figures(self.clone())
+        };
+        match read.await {
+            Ok(figures) => figures,
+            Err(error) => {
+                tracing::warn!(%error, "cannot use lander rules, the command uses the file figures");
+                self
             }
         }
     }
@@ -676,31 +693,114 @@ impl Settings {
 
 pub struct Live {
     path: PathBuf,
-    state: Mutex<(Settings, Option<String>)>,
+    state: Mutex<State>,
+    refresh: tokio::sync::Mutex<()>,
+}
+
+struct State {
+    host: Settings,
+    effective: Settings,
+    rules: Operating,
+    file_error: Option<String>,
+    rules_error: Option<String>,
 }
 
 impl Live {
     /// The first read has no last good value to keep.
     pub fn open(path: &Path) -> Result<Self> {
+        let host = Settings::read(path)?;
         Ok(Self {
             path: path.into(),
-            state: Mutex::new((Settings::read(path)?, None)),
+            state: Mutex::new(State {
+                effective: host.clone(),
+                host,
+                rules: Operating::default(),
+                file_error: None,
+                rules_error: None,
+            }),
+            refresh: tokio::sync::Mutex::new(()),
         })
     }
 
-    pub fn current(&self) -> Settings {
+    /// Refresh from the same record used for batch and flow. A failed read or
+    /// invalid combination keeps the last good operating rules.
+    pub(crate) async fn refresh_rules(
+        &self,
+        hub: &dyn hgl_ai_kit::hub::Hub,
+    ) -> Result<Option<hgl_ai_kit::hub::Doc>> {
+        let _refresh = self.refresh.lock().await;
+        let read = hub.doc_get(crate::review_policy::PolicyDoc::RULES).await;
+        let candidate = match &read {
+            Ok(doc) => Operating::read(doc.as_ref().map(|d| &d.value)),
+            Err(_) => Err(anyhow::anyhow!("cannot read lander operating rules")),
+        };
         let mut state = self.state.lock().expect("settings");
-        match Settings::read(&self.path) {
-            Ok(settings) => *state = (settings, None),
+        let result = candidate.and_then(|rules| {
+            let file = Settings::read(&self.path);
+            let host = file.as_ref().unwrap_or(&state.host);
+            let effective = rules.effective(host.clone())?;
+            state.effective = effective;
+            if let Ok(host) = file {
+                state.host = host;
+                state.file_error = None;
+            }
+            state.rules = rules;
+            Ok(())
+        });
+        state.rules_error = result.as_ref().err().map(|e| format!("{e:#}"));
+        read.map_err(Into::into)
+    }
+
+    pub fn current(&self) -> Settings {
+        self.snapshot(None)
+    }
+
+    pub(crate) fn for_repo(&self, repo: &str) -> Settings {
+        self.snapshot(Some(repo))
+    }
+
+    fn snapshot(&self, repo: Option<&str>) -> Settings {
+        let mut state = self.state.lock().expect("settings");
+        match Settings::read(&self.path).and_then(|host| {
+            if host != state.host {
+                state.effective = state.rules.effective(host.clone())?;
+                state.host = host;
+            }
+            Ok(())
+        }) {
+            Ok(()) => state.file_error = None,
             Err(e) => {
                 let why = crate::redact::redact(&format!("{e:#}"));
-                if state.1.as_ref() != Some(&why) {
+                if state.file_error.as_ref() != Some(&why) {
                     tracing::warn!(%why, "invalid settings, the last good ones stay in force");
                 }
-                state.1 = Some(why);
+                state.file_error = Some(why);
             }
         }
-        state.0.clone()
+        let mut settings = state.effective.clone();
+        if let Some(repo) = repo {
+            state.rules.apply_repo(&mut settings, repo);
+        }
+        settings
+    }
+
+    pub(crate) fn rules_shown(&self) -> (String, Option<String>) {
+        let state = self.state.lock().expect("settings");
+        let rows = state.rules.repositories().into_iter().map(|repo| {
+            let mut s = state.effective.clone();
+            state.rules.apply_repo(&mut s, repo);
+            format!(
+                "{repo}: {}, gate.stop_on_failure {}, recipe_wait {:?}, hold_labels {:?}, write_version_five {}, train {}",
+                s.wide.line(), s.gate.stop_on_failure, s.recipe_limits(repo), s.hold_labels,
+                s.write_v5, s.train_repositories.contains(repo)
+            )
+        }).collect::<Vec<_>>();
+        let line = if rows.is_empty() {
+            "service defaults for repository policy".into()
+        } else {
+            rows.join(", ")
+        };
+        (line, state.rules_error.clone())
     }
 
     /// What is in force, and why the file is not where it differs.
@@ -726,7 +826,10 @@ impl Live {
         } else {
             line
         };
-        (line, self.state.lock().expect("settings").1.clone())
+        (
+            line,
+            self.state.lock().expect("settings").file_error.clone(),
+        )
     }
 }
 
@@ -737,6 +840,117 @@ mod tests {
     const FILE: &str = "[lander]\nlanding='landing.toml'\nfull_name='Acme/{repo}'\n\
         hub={url='nats://hub',credential='seed'}\n\
         forge={url='https://forge/{repo}.git'}\nmirror={url='https://second/{repo}.git'}\n";
+
+    #[tokio::test]
+    async fn operating_rules_change_and_revert_live() -> Result<()> {
+        use hgl_ai_kit::hub::{Hub, memory::MemoryHub};
+        use serde_json::json;
+
+        let (hub, _) = MemoryHub::scripted();
+        let lander = hub.connect("lander");
+        let writer = hub.connect("rules");
+        let key = crate::review_policy::PolicyDoc::RULES;
+        let file = tempfile::NamedTempFile::new()?;
+        std::fs::write(
+            file.path(),
+            format!(
+                "{FILE}train_repositories=['other']\n[lander.recipe_wait.demo]\nmin_others=7\n[lander.figures]\nreview_search_limit=500\n"
+            ),
+        )?;
+        let live = Live::open(file.path())?;
+        live.refresh_rules(&lander).await?;
+        assert_eq!(live.for_repo("demo").recipe_limits("demo"), (7, 2));
+        assert!(!live.for_repo("demo").train_repositories.contains("demo"));
+
+        assert_eq!(live.current().figures.review().search, 500);
+        let saved = writer
+            .doc_create(
+                key,
+                json!({
+                    "coordinator": {"review_search_limit": 700}
+                }),
+            )
+            .await?;
+        live.refresh_rules(&lander).await?;
+        assert_eq!(live.current().figures.review().search, 700);
+
+        let bad = json!({"coordinator": {"review_search_limit": 0}});
+        let saved = writer.doc_update(key, bad, saved).await?;
+        live.refresh_rules(&lander).await?;
+        assert_eq!(live.current().figures.review().search, 700);
+        assert!(
+            live.rules_shown()
+                .1
+                .unwrap()
+                .contains("review_search_limit")
+        );
+
+        // Seed the reader directly. The writer needs the lander responder to
+        // accept publishing a train membership change.
+        let doc = json!({"lander": {
+            "figures": {"ask_seconds": 11, "batch": 0, "overdue_seconds": 20, "review_search_limit": 900},
+            "batch": {"demo": 9},
+            "wide": {"demo": {"at_once": 0, "hours": "23:00-02:00"}},
+            "gate": {"demo": {"stop_on_failure": false}},
+            "recipe_wait": {"demo": {"max_trains": 3}},
+            "write_version_five": {"demo": true},
+            "hold_labels": {"demo": []},
+            "train_repositories": {"demo": true, "other": false}
+        }});
+        let saved = writer.doc_update(key, doc.clone(), saved).await?;
+        live.refresh_rules(&lander).await?;
+        let demo = live.for_repo("demo");
+        assert_eq!(demo.figures.ask_seconds, 11);
+        assert_eq!(demo.figures.review().search, 500);
+        assert_eq!(demo.figures.batch, 16);
+        assert_eq!(demo.recipe_limits("demo"), (7, 3));
+        assert_eq!(demo.wide.at_once, 0);
+        assert_eq!(demo.wide.hours, "23:00-02:00");
+        assert!(!demo.gate.stop_on_failure);
+        assert!(demo.write_v5 && demo.hold_labels.is_empty());
+        assert!(demo.train_repositories.contains("demo"));
+        assert!(!live.for_repo("other").train_repositories.contains("other"));
+        assert_eq!(live.for_repo("other").wide, Wide::default());
+        assert_eq!(
+            Figures::default()
+                .for_command(&lander)
+                .await
+                .overdue_seconds,
+            20
+        );
+
+        let mut bad = doc;
+        bad["lander"]["figures"]["ask_seconds"] = json!(0);
+        let saved = writer.doc_update(key, bad, saved).await?;
+        live.refresh_rules(&lander).await?;
+        assert_eq!(live.for_repo("demo"), demo);
+        assert!(live.rules_shown().1.is_some());
+
+        let bad = json!({"lander": {"hold_labels": {"demo": []}}});
+        let saved = writer.doc_update(key, bad, saved).await?;
+        live.refresh_rules(&lander).await?;
+        assert_eq!(live.for_repo("demo"), demo);
+        assert!(live.rules_shown().1.unwrap().contains("hold_labels"));
+
+        writer.doc_update(key, json!({}), saved).await?;
+        live.refresh_rules(&lander).await?;
+        let demo = live.for_repo("demo");
+        assert_eq!(demo.wide, Wide::default());
+        assert_eq!(
+            demo.figures,
+            Figures {
+                review_search_limit: 500,
+                ..Figures::default()
+            }
+        );
+        assert_eq!(demo.recipe_limits("demo"), (7, 2));
+        assert!(demo.gate.stop_on_failure && !demo.write_v5);
+        assert_eq!(demo.hold_labels, hold_labels());
+        assert!(!demo.train_repositories.contains("demo"));
+        assert!(demo.train_repositories.contains("other"));
+        assert!(live.rules_shown().1.is_none());
+        Ok(())
+    }
 
     #[test]
     fn compile_limits_are_live_and_opt_in() -> Result<()> {
