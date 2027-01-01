@@ -77,6 +77,7 @@ impl Page {
         let follow = feed::run(feed.clone(), hub.clone(), live.clone());
         tokio::select! {
             done = axum::serve(listener, web::router(self.app.clone())) => done,
+            () = self.app.past.follow(&self.app) => Ok(()),
             () = follow => Ok(()),
             () = keep => Ok(()),
         }

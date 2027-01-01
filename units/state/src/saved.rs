@@ -24,6 +24,7 @@ const PART_BYTES: usize = 500 * 1024;
 const GROUP: u64 = 50;
 /// The sources and schemas that decide what a fold gives (build.rs). A build
 /// that folds differently must fold the stored events again.
+#[derive(Clone)]
 pub(super) struct Fold(pub String);
 impl Default for Fold {
     fn default() -> Self {
@@ -232,6 +233,7 @@ pub(super) async fn follow(
     defer_tail: bool,
     reading: &Reading,
 ) -> Result<Result<Picture, String>> {
+    picture.trim_points(reading.policy.points);
     let covered = later.partition_point(|&seq| seq <= picture.through);
     let tail = &later[covered..];
     let mut entries = read_entries(hub, tail, "later events read", reading).await?;
@@ -295,7 +297,7 @@ async fn load(hub: &dyn Hub, head: &Head, reading: &Reading) -> Result<Option<Pi
             .into_iter()
             .map(|part| read_named_doc(hub, format!("{PARTS}{part}"), part)),
     )
-    .buffer_unordered(INDEX_READS)
+    .buffer_unordered(reading.policy.index_reads)
     .boxed();
     let mut texts = BTreeMap::new();
     while let Some(read) = reads.next().await {
@@ -316,10 +318,11 @@ async fn load(hub: &dyn Hub, head: &Head, reading: &Reading) -> Result<Option<Pi
         .ok()
         .filter(|p| p.through == head.through && p.entries == head.entries);
     if let Some(picture) = &mut picture {
+        picture.trim_points(reading.policy.points);
         // The documents in it can be of another `usual_durations`.
-        picture.show_usual_again(reading.shown);
+        picture.show_usual_again(reading.policy);
         for point in &mut picture.points {
-            point.picture.show_usual_again(reading.shown);
+            point.picture.show_usual_again(reading.policy);
         }
     }
     Ok(picture)

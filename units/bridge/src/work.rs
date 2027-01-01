@@ -1089,6 +1089,12 @@ pub(super) async fn recover(bus: &Bus, doc: &Document, rules: &Value) -> Result<
     let value = {
         let mut doc = doc.lock().await;
         seat::read(bus, &mut doc).await?;
+        if doc.value["seat"]["kind"] == "worker" {
+            ensure!(
+                bindings::host(&doc.value) == Some(bus.host()?),
+                "seat not held"
+            );
+        }
         publish_ends(bus, &mut doc).await?;
         sweep_handoff(bus, &mut doc).await?;
         doc.value.clone()
@@ -2678,6 +2684,7 @@ mod tests {
         let mut doc = Record {
             name: key.clone(),
             revision: Some(made),
+            lease: None,
             writing: None,
             value: value.clone(),
         };
@@ -2734,6 +2741,7 @@ mod tests {
         let mut doc = Record {
             name: name.clone(),
             revision: None,
+            lease: None,
             writing: None,
             value: Value::Null,
         };
@@ -2764,6 +2772,7 @@ mod tests {
         let mut doc = Record {
             name: seat_doc.clone(),
             revision: None,
+            lease: None,
             writing: None,
             value: Value::Null,
         };
@@ -2829,6 +2838,7 @@ mod tests {
         let doc: Document = Arc::new(tokio::sync::Mutex::new(Record {
             name: name.clone(),
             revision: None,
+            lease: None,
             writing: None,
             value: Value::Null,
         }));
@@ -2960,6 +2970,7 @@ mod tests {
             name: key,
             revision: Some(rev),
             value: stored,
+            lease: None,
             writing: None,
         }));
         assert!(

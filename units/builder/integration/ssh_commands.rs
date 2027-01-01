@@ -1079,12 +1079,12 @@ async fn a_restarted_builder_frees_a_kept_checkout_when_its_retry_is_due() {
     remote.set("free.json", &json!({"error":"busy"}).to_string());
     remote.set("free.exit", "1");
     // The look at the landings comes after that at the checkouts.
-    let landing = "doc.builder.landing.demo.99";
-    hub.doc_create(landing, json!({"done":true})).await.unwrap();
-    let looked = player.hub.gate(&format!("get:{landing}"));
-    let running = worker.start(hub.clone()).await.unwrap();
-    looked.reached().await;
-    looked.open();
+    let looked = player.hub.gate("newest:doc.builder.landing.");
+    let mut running = worker.start(hub.clone()).await.unwrap();
+    tokio::select! {
+        () = looked.reached() => {}
+        ended = &mut running => panic!("the worker ended before looking at landings: {ended:?}"),
+    }
     // The takeover has ended the command, but tree has not taken the checkout back.
     let row = hub.doc_get(&name).await.unwrap().unwrap().value;
     assert!(!runs(&nonce) && row["taking_tree"] == true && remote.freed());
@@ -1093,10 +1093,17 @@ async fn a_restarted_builder_frees_a_kept_checkout_when_its_retry_is_due() {
     remote.set("free.json", &free);
     remote.unset("freed");
     let mut rows = hub.doc_watch(&name).await.unwrap();
+    // Keep the first look held while the owner task reaches its retry wait.
     tokio::task::yield_now().await;
     assert!(!remote.freed());
     player.clock.advance(chrono::Duration::seconds(30));
-    while !rows.next().await.unwrap().unwrap().value["taking_tree"].is_null() {}
+    looked.open();
+    tokio::select! {
+        () = async {
+            while !rows.next().await.unwrap().unwrap().value["taking_tree"].is_null() {}
+        } => {}
+        ended = &mut running => panic!("the worker ended before freeing the checkout: {ended:?}"),
+    }
     assert!(remote.freed());
     running.abort();
     worker.shutdown_remote().await;
@@ -1170,7 +1177,7 @@ async fn a_displaced_builder_leaves_its_checkout_to_the_new_owner_of_the_root() 
             let goes_on = matches!(row["status"].as_str(), Some("queued" | "running"));
             // The start looks at the checkouts first. Then it is this build's turn.
             let passes = |why: &str| {
-                why.ends_with("has looked at its checkouts")
+                why.starts_with("waits until host-a has looked at its checkouts")
                     || why.starts_with("waits for its turn")
             };
             let waits = row["reason"].as_str().is_some_and(|why| !passes(why));

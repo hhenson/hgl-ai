@@ -145,52 +145,24 @@ impl Hub for Standby {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hgl_ai_kit::{Ctx, Handled, Service, Unit, hub::memory::MemoryHub};
+    use hgl_ai_kit::{hub::memory::MemoryHub, testing::hub_suite::start_wrapped_recovery};
     use serde_json::json;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    struct Recovers(AtomicBool);
-
-    #[async_trait]
-    impl Unit for Recovers {
-        async fn handle(&self, _: &Ctx, _: &Message) -> Handled {
-            if self.0.swap(false, Ordering::Relaxed) {
-                Handled::Stuck("waiting to recover".into())
-            } else {
-                Handled::Done
-            }
-        }
-    }
 
     #[tokio::test(start_paused = true)]
     async fn standby_trims_recovered_history_after_ack() {
         let (memory, clock) = MemoryHub::scripted();
-        memory.unit("tester", "tester", false);
-        let hub = Arc::new(memory.connect("tester"));
+        memory.unit("aside", "aside", false);
+        let hub = Arc::new(memory.connect("aside"));
         let root = tempfile::tempdir().unwrap();
         let settings = json!({"host":"test-a","root":root.path()});
         let worker = Worker::new(Lane::new(serde_json::from_value(settings).unwrap()).unwrap());
         let (standby, open) = worker.standby(hub.clone()).unwrap();
         open.send(true).unwrap();
 
-        let subject = "evt.tester.recovery";
-        let sent = hub.publish(Draft::new(subject, json!({}))).await.unwrap();
-        let now = clock.now();
-        let mut service = Service::new("tester", "v1", standby)
-            .boot(now, None)
-            .started(now)
-            .consume(&[subject])
-            .start(Recovers(true.into()))
-            .await
-            .unwrap();
-        service.wait(|s| s.stuck.is_some()).await;
-        let stuck = hub
-            .doc_get(&format!("doc.tester.stuck.{}", sent.id))
-            .await
-            .unwrap()
-            .unwrap();
+        let (mut service, place, stuck) =
+            start_wrapped_recovery(hub.as_ref(), standby, &clock).await;
         let name = &stuck.name;
-        let ack = memory.gate(&format!("ack:{}", sent.place));
+        let ack = memory.gate(&format!("ack:{place}"));
         clock.advance(chrono::Duration::seconds(30));
         ack.reached().await;
 
@@ -207,7 +179,9 @@ mod tests {
         assert_eq!(newer.revision, revision);
 
         ack.open();
-        service.wait(|s| !s.handled.is_empty()).await;
+        service
+            .wait(|s| s.handled.iter().any(|(handled, _, _)| handled == &place))
+            .await;
 
         assert_eq!(hub.doc_get_at(name, stuck.revision).await.unwrap(), None);
         assert_eq!(

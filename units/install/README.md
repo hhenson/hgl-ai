@@ -100,6 +100,44 @@ the command line.
    before this has the table from its next stage on: `[limits]` with one
    figure is enough.
 
+   On the hub host, these commands use the existing operator connection to
+   read `install.client.<host>` from `doc.rules.rules`. An explicit wait for
+   `install start` bypasses the rules read. With the default wait, start
+   reads `start_health_seconds` alone. A read or validation error stops the
+   command before it starts any services. The landing-window health check
+   reads `health_seconds` alone and reports a read or validation error as
+   unknown lander health. Doctor uses `adaptor_seconds`,
+   `command_seconds`, `usage_age_seconds`, `health_seconds`,
+   `store_warn_percent` and `store_fail_percent` and reports the effective
+   figures. Removing a field restores its staged value or the default above.
+   Both store thresholds must be ordered after applying the overrides. Doctor
+   reports a failed rules read or invalid value and uses the staged limits.
+
+   The remaining installer settings stay local for these reasons.
+
+   - Stage can run before the hub is reachable. It uses local command and
+     program size limits and saves fallbacks for connected commands.
+     Build-home setup uses its local read deadline and default to prepare
+     the host. The single-user bridge exit deadline is written into the
+     launch configuration during setup. The bridge reads its thresholds from
+     `[hub_store]`.
+   - Pair limits govern a local transition and the service files it writes.
+     The clock margin checks local file timestamps, the lander stop
+     limit goes into the service file, and the command answer ceiling bounds
+     what the local helper returns. These paths have no rules reader.
+   - Owner, console, release and pair-manager plan waits, reload intervals,
+     shared command and forge call budgets, forge feed rows, sudo answer size
+     and root window rounds belong to root-owned deployment operations.
+     Hub reply retention and worker name length are bootstrap inputs.
+   - Forge backup and restore can run offline. Both sides use the same
+     manifest size ceiling. Restore takes its age limit from the command line
+     or its fixed default.
+   - Read cleanup uses the hub administrator's stream context. Its page,
+     fetch, concurrency, age, idle and answer limits have no rules reader.
+     The login redaction length, login and weight file ceilings, generic
+     command timeout and window history length are local safeguards without
+     corresponding installer rules fields.
+
    `[load]` names the volumes that this host's bridge reports (units/bridge,
    `now.volumes`), on the hub's host and in a seat home:
 
@@ -846,7 +884,8 @@ For each component, one at a time:
 `install start [--wait DUR] NAMES...` starts staged services on the hub's host in
 order and waits for each one's health report before moving to the next. Without
 `--wait DUR` (or a leading positional `WAIT` duration, kept for existing scripts),
-it waits `[limits] start_health_seconds` (default 90 s). Any non-`ok` check other
+it uses the host's live `start_health_seconds` when set, then the staged
+`[limits] start_health_seconds` or the 90 s default. Any non-`ok` check other
 than a failed `release list` check — including a `"starting: ..."` warning such as
 the builder's `"starting: reads the working copies"` — is reported as not ready yet
 and treated as alive so `install start` continues with subsequent services.
@@ -1921,6 +1960,47 @@ The console's key may also change, or go to a login of its own and back, this wa
 and the release under their own logins count as services that run: prepare and apply name them
 with the others.
 
+### Document maintenance
+
+Off by default. As the service login on the hub host, run one supervised
+`install maintain --coordinated SECONDS RECORDS UNIT...` in the foreground.
+List only units for which **every** administrator, restore tool and manual
+procedure follows the exclusion below. Leave a unit out if this cannot be
+assured. Stop older tools before enabling it. No unit grants change.
+
+For example, `install maintain --coordinated 60 100 builder coordinator`
+examines at most 100 records, waits 60 seconds after completion and moves
+to the next history. Both numbers must be positive. Each unit gets a turn
+for settled stuck deliveries. The coordinator gets another for evidence
+part purge markers. Each scan resumes independently up to its original
+ceiling, then starts again from zero. A busy lock or failure skips the turn
+without advancing it. Restarting begins fresh scans. TERM and INT allow
+the current page to finish.
+
+* For a live replacement or restore run `install hold-bucket UNIT` in a
+  terminal on the hub host. Give the unit name, for example `coordinator`.
+  Check that the locked stream printed (`KV_doc_coordinator` in this example)
+  matches the replacement target before starting work in another terminal.
+  Keep the holder running until the server confirms
+  all operations and the restored bucket is verified. Only then type
+  `finished UNIT`. Never remove or restore the lock stream with the bucket.
+  Apply, clear-reads and maintenance take this same per-unit lock.
+* For a whole-store restore, stop maintenance and all admin writers,
+  disable restarts, settle every operation and stop the hub before moving
+  any files. Use `install restore` on the hub directory. It locks the
+  destination exclusively against live work and refuses to overwrite
+  persistent locks. Never swap directories around the locked destination.
+  Keep the installation isolated until the restored store and any locks
+  brought back with it have been checked.
+* After interruption, never expire or steal `MAINT_doc_UNIT`. Stop and
+  fence all holders and their supervisors, including remote administrators.
+  Drain outstanding requests. If completion is uncertain, stop the server
+  completely and restart it isolated with only the recovery administrator.
+  Verify the bucket and settle any partial replacement under the existing
+  lock. Only then use JetStream administration to delete that exact lock
+  stream, confirm deletion and resume work. If any step is uncertain,
+  leave the lock and cleanup disabled.
+
 ### Records of the builder's reads
 
 `install clear-reads` takes away the documents that the kit wrote for each
@@ -1935,8 +2015,9 @@ service login; the services go on. It
   the hub is never held for the whole job;
 - says how many records went and how many keys the bucket then holds, markers included.
 
-Stopped or failed, run it again: it goes on with what is left. Run it again too for the
-records that came since.
+Read failures release the lock once all purges have been confirmed.
+After interruption or an unconfirmed purge, follow Document maintenance
+above for the builder's lock before retrying.
 
 ### Rights from the versions in use
 
@@ -2554,7 +2635,8 @@ the same manifest as before, and older backups still restore. An older
    command is killed, remove that stage by hand: no restore removes a
    directory that it did not make.
    With `--replace`, DEST may hold live data in the layout of a backup. Stop
-   its servers first. What the backup replaces, with the old database's
+   its servers first and follow Document maintenance above for the hub.
+   What the backup replaces, with the old database's
    journals, moves to `.replaced-ID` in DEST and is never deleted. Other
    entries stay. A bad backup or a failed move leaves DEST as it was. It is
    refused if DEST has `repos/`, `app.ini` or `buckets` and the backup does

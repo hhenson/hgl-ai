@@ -424,27 +424,31 @@ fn says(p: &Player, note: &Message, id: &str, text: &str) -> Message {
 
 /// The author pushes NEXT and says that it is ready, in five events from `at`.
 async fn pushed(ctx: &Ctx, at: u64) {
-    let mut push = pr(at, "synchronized-with-files", NEXT, Some(12));
-    push.body["files"] = json!(["contracts/demo/a.json"]);
-    push.body["whole"] = json!(true);
-    let mut next = writer(at + 1);
-    next.body["id"] = json!("20261220T090000Z-next");
-    next.body["start_head"] = json!(HEAD);
-    next.body["end_head"] = json!(NEXT);
-    next.body["family"] = json!("gpt");
-    for m in [
-        push,
-        next,
-        pr(at + 2, "read", NEXT, Some(12)),
-        pr(at + 3, "unlabelled", NEXT, None),
-        ready(at + 4, NEXT, Some(40)),
-    ] {
+    for m in push_events(at, HEAD, NEXT) {
         give(ctx, &m).await;
     }
 }
 
-#[tokio::test]
-async fn edits_go_to_the_author_whole_and_a_second_refusal_to_a_person() {
+fn push_events(at: u64, before: &str, head: &str) -> [Message; 5] {
+    let mut push = pr(at, "synchronized-with-files", head, Some(12));
+    push.body["files"] = json!(["contracts/demo/a.json"]);
+    push.body["whole"] = json!(true);
+    let mut next = writer(at + 1);
+    next.body["id"] = json!(format!("20261220T090000Z-next-{at}"));
+    next.body["start_head"] = json!(before);
+    next.body["end_head"] = json!(head);
+    next.body["family"] = json!("gpt");
+    [
+        push,
+        next,
+        pr(at + 2, "read", head, Some(12)),
+        pr(at + 3, "unlabelled", head, None),
+        ready(at + 4, head, Some(40)),
+    ]
+}
+
+#[tokio::test(start_paused = true)]
+async fn edits_go_to_the_author_whole_until_the_live_round_limit() {
     let (mut p, unit, ctx, m) = contract(14).await;
     let answering = p.answer_requests(&unit).await;
     give(&ctx, &m).await;
@@ -488,17 +492,62 @@ async fn edits_go_to_the_author_whole_and_a_second_refusal_to_a_person() {
     pushed(&ctx, at + 4).await;
     let again = requests(&p);
     assert_eq!(again.len(), 2);
-    give(&ctx, &word(&again[1], at + 9, true)).await;
-    give(&ctx, &ended(&again[1], at + 10)).await;
+    let file = HostFile::new("contract-round-limit");
+    file.set("contract_rounds = 4");
+    let live = file.start(reads());
+    assert_eq!(live.tuning.get().contract_rounds, 4);
+    file.set("contract_rounds = 1");
+    live.tuning.refresh();
+    assert_eq!(live.tuning.get().contract_rounds, 1);
+    for m in [word(&again[1], at + 9, true), ended(&again[1], at + 10)] {
+        assert_eq!(live.handle(&ctx, &m).await, Handled::Done);
+    }
     let shown = reasons(&p, "contract-read");
     assert_eq!(shown.len(), 1, "{shown:?}");
     let place = format!(
-        "EVT {} has the whole text of the designer; the designer does not pass this contract after a round",
+        "1 author round; EVT {} has the whole text of the designer; the designer requests more edits",
         at + 9
     );
     assert!(shown[0].contains(&place), "{shown:?}");
     assert_eq!(all(&p, "note.sendback").len(), 1);
     assert!(asks(&p).is_empty() && asked(&p).is_empty());
+    assert!(answering.findings().is_empty());
+    keeps_contracts(&mut p, &unit);
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_designer_edit_rounds_can_end_in_a_pass() {
+    let (mut p, unit, ctx, m) = contract(14).await;
+    let answering = p.answer_requests(&unit).await;
+    give(&ctx, &m).await;
+    upgrade(&p, 20);
+    let third = "3333333333333333333333333333333333333333";
+    for (round, before, head) in [(1, HEAD, NEXT), (2, NEXT, third)] {
+        let note = requests(&p).pop().unwrap();
+        let text = format!("Change line {round}.\nThen update the example.");
+        let edits = says(&p, &note, &format!("edits-{round}"), &text);
+        give(&ctx, &edits).await;
+        let mut end = ended(&note, edits.place.seq + 1);
+        inject(&p, &mut end);
+        give(&ctx, &end).await;
+        assert_eq!(all(&p, "note.sendback").len(), round);
+        let mut events = push_events(end.place.seq + 1, before, head);
+        events[0].body["push"] = json!(77 + round);
+        for mut m in events {
+            inject(&p, &mut m);
+            give(&ctx, &m).await;
+        }
+    }
+    let note = requests(&p).pop().unwrap();
+    let mut done = word(&note, 1000, false);
+    let mut end = ended(&note, 1001);
+    for m in [&mut done, &mut end] {
+        inject(&p, m);
+        give(&ctx, m).await;
+    }
+    assert_eq!(requests(&p).len(), 3);
+    assert_eq!(asks(&p).len(), 1);
+    assert!(reasons(&p, "contract-read").is_empty());
     assert!(answering.findings().is_empty());
     keeps_contracts(&mut p, &unit);
 }
@@ -537,9 +586,9 @@ async fn edits_after_a_send_back_go_to_the_author_too() {
     keeps_contracts(&mut p, &unit);
 }
 
-/// The first round counts as the author's only where its note had all of it.
+/// An excerpt or an undelivered note does not spend a correction round.
 #[tokio::test]
-async fn a_round_that_did_not_reach_the_author_whole_is_not_counted() {
+async fn incomplete_edits_do_not_count_as_a_round() {
     for case in ["unsent", "cut", "gone"] {
         let file = HostFile::new(&format!("read-{case}"));
         file.set("sendback_note_bytes = 4096");
@@ -572,11 +621,17 @@ async fn a_round_that_did_not_reach_the_author_whole_is_not_counted() {
         if let Some(back) = sent.first() {
             let text = back.body["text"].as_str().unwrap();
             let sign = if case == "cut" {
-                "cut here"
+                "nats stream get EVT"
             } else {
                 "EVT no longer has"
             };
             assert!(text.contains(sign), "{case}");
+            assert!(
+                text.contains(&format!(
+                    "`Designer contract read: **blocked**` comment with EVT {at}"
+                )),
+                "{case}"
+            );
             if case == "cut" {
                 assert!(
                     text.len() > 750_000,
@@ -586,8 +641,11 @@ async fn a_round_that_did_not_reach_the_author_whole_is_not_counted() {
         }
         pushed(&ctx, at + 2).await;
         let again = requests(&p).pop().unwrap();
-        give(&ctx, &word(&again, at + 7, true)).await;
-        give(&ctx, &ended(&again, at + 8)).await;
+        file.set("contract_rounds = 1");
+        let live = file.start(reads());
+        for m in [word(&again, at + 7, true), ended(&again, at + 8)] {
+            assert_eq!(live.handle(&ctx, &m).await, Handled::Done);
+        }
         assert_eq!(all(&p, "note.sendback").len(), sent.len() + 1, "{case}");
         assert!(reasons(&p, "contract-read").is_empty(), "{case}");
         assert!(answering.findings().is_empty());
@@ -687,6 +745,12 @@ async fn a_read_that_could_not_be_made_goes_to_a_person() {
             "the designer could not read this contract: [claude] (designer) Could not",
         ),
         ("short", 64, late.as_str(), ""),
+        (
+            "decision",
+            1024,
+            "Needs a human decision on the default.",
+            "the designer needs a human decision",
+        ),
     ] {
         let file = HostFile::new(&format!("unread-{name}"));
         file.set(&format!("escalation_bytes = {bytes}"));
@@ -697,18 +761,28 @@ async fn a_read_that_could_not_be_made_goes_to_a_person() {
         give(&m).await;
         let note = requests(&p).remove(0);
         upgrade(&p, 20);
-        let word = says(&p, &note, "unread-1", why);
+        let word = if name == "short" {
+            let mut word = word(&note, 1_000_000, true);
+            word.body["text"] = json!(why);
+            word
+        } else {
+            says(&p, &note, "unread-1", why)
+        };
         give(&word).await;
         give(&ended(&note, word.place.seq + 1)).await;
         let shown = reasons(&p, "contract-read");
         assert_eq!(shown.len(), 1, "{name}: {shown:?}");
-        for part in [format!("EVT {} has", word.place.seq).as_str(), shows] {
+        for part in [
+            format!("EVT {}", word.place.seq).as_str(),
+            "0 author rounds",
+            shows,
+        ] {
             assert!(shown[0].contains(part), "{name}: {shown:?}");
         }
         if name == "short" {
-            let excerpt = format!("Excerpt: EVT {} has the whole text", word.place.seq);
+            let excerpt = format!("0 author rounds; Excerpt: EVT {}", word.place.seq);
             assert!(shown[0].contains(&excerpt), "{shown:?}");
-        } else {
+        } else if name == "whole" {
             assert!(shown[0].ends_with("its card is gone…"), "{shown:?}");
             assert!(!shown[0].contains("Excerpt: "), "{shown:?}");
         }
@@ -1127,6 +1201,37 @@ fn read_paths(units: bool) -> Dispatch {
 }
 
 #[tokio::test]
+async fn combined_feedback_uses_the_space_needed_by_both_texts() {
+    let files = json!(["context/core.md", "context/roles/designer.md"]);
+    let (mut p, unit, ctx, ready) = change(14, files).await;
+    let answering = p.answer_requests(&unit).await;
+    let d = read_paths(false);
+    assert_eq!(d.handle(&ctx, &ready).await, Handled::Done);
+    let note = requests(&p).remove(0);
+    upgrade(&p, 20);
+    let mut architect = event("roles/evt.roles.blocked.v1.examples/ok/blocked", 0);
+    architect.env.id = "architect-edits".into();
+    architect.env.role = Some("architect".into());
+    architect.env.seat = Some("arch".into());
+    architect.env.about = all(&p, "note.signoff").remove(0).env.about;
+    architect.body["text"] = json!(format!("{}Last architect edit.", "x".repeat(550 * 1024)));
+    inject(&p, &mut architect);
+    assert_eq!(d.handle(&ctx, &architect).await, Handled::Done);
+    let edits = says(&p, &note, "designer-edits", "Last designer edit.");
+    assert_eq!(d.handle(&ctx, &edits).await, Handled::Done);
+    assert_eq!(
+        d.handle(&ctx, &ended(&note, edits.place.seq + 1)).await,
+        Handled::Done
+    );
+    let back = all(&p, "note.sendback").pop().unwrap();
+    let text = back.body["text"].as_str().unwrap();
+    assert!(text.contains("Last architect edit."));
+    assert!(text.contains("Last designer edit."));
+    assert!(answering.findings().is_empty());
+    keeps_contracts(&mut p, &unit);
+}
+
+#[tokio::test]
 async fn a_read_path_has_the_read_before_its_last_review() {
     let core = "context/core.md";
     for (files, units, read, signoff) in [
@@ -1202,7 +1307,7 @@ async fn a_read_path_escalates_as_a_contract_does_and_names_none() {
         ("wrote", "the designer wrote this change"),
         (
             "unread",
-            "EVT 41 has the whole text of the designer; the designer could not read this change",
+            "0 author rounds; EVT 41 has the whole text of the designer; the designer could not read this change",
         ),
         ("no-done", "no done that names"),
     ] {

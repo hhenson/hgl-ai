@@ -29,6 +29,7 @@ impl SeatRt {
                 tracing::warn!("{} is held: {unread}", unread.name);
                 // What is sent again is sent from a document that can be read.
                 self.replays = requests::Replays::new();
+                self.keeper = None;
                 self.held = Some(unread);
                 Ok(())
             }
@@ -39,7 +40,7 @@ impl SeatRt {
     /// Look at the document of a held seat again. It is served on where the document
     /// can be read, has this host's lease, and has no turn but the one that runs here.
     /// False: it is to be taken anew, as at a start.
-    async fn look_again(&mut self, bus: &Bus) -> Result<bool> {
+    pub(super) async fn look_again(&mut self, bus: &Bus) -> Result<bool> {
         if self.held.is_none() {
             return Ok(true);
         }
@@ -68,10 +69,14 @@ impl SeatRt {
             return Ok(false);
         }
         let mut doc = self.doc.lock().await;
-        doc.revision = live.revision;
-        doc.value = live.value;
-        doc.writing = None;
+        // A readable repair can already have expired. On a lost comparison
+        // stay held and inspect the new owner's document next beat.
+        let Some(confirmed) = live.claim(bus, live.value.clone()).await? else {
+            return Ok(true);
+        };
+        *doc = live;
         drop(doc);
+        self.keep(bus, confirmed).await?;
         self.renewed = gone;
         self.held = None;
         Ok(true)
@@ -128,14 +133,24 @@ impl SeatRt {
 
 impl Bridge {
     pub(super) async fn beat_seats(&mut self, bus: &Bus) -> Result<()> {
-        for name in self.seats.keys().cloned().collect::<Vec<_>>() {
-            let seat = self.seats.get_mut(&name).context("no seat")?;
-            let was_held = seat.held.is_some();
-            if !seat.look_again(bus).await? {
-                self.let_go(&name).await;
-            } else if let Err(error) = seat.on_beat(bus, was_held).await {
-                seat.failed(bus, error).await?;
-            }
+        // Each seat owns its documents. Keep its steps in order, but
+        // don't add the latency of every other seat to its renewal.
+        let mut passes = Vec::with_capacity(self.seats.len());
+        for (name, seat) in &mut self.seats {
+            passes.push(async move {
+                let was_held = seat.held.is_some();
+                if !seat.look_again(bus).await? {
+                    return Ok::<_, anyhow::Error>(Some(name.clone()));
+                }
+                if let Err(error) = seat.on_beat(bus, was_held).await {
+                    seat.failed(bus, error).await?;
+                }
+                Ok(None)
+            });
+        }
+        let released = futures::future::try_join_all(passes).await?;
+        for name in released.into_iter().flatten() {
+            self.let_go(&name).await;
         }
         Ok(())
     }
