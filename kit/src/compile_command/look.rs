@@ -91,6 +91,11 @@ impl Seen {
             let depth = depth.checked_sub(1).ok_or(Unreadable)?;
             return self.wrapper(&wrapper, &arguments[wrapper.action..], depth);
         }
+        let mut finders = rows("exec").filter_map(|row| row.split_once(' '));
+        if let Some((_, starts)) = finders.find(|(name, _)| is_program(program, name)) {
+            let depth = depth.checked_sub(1).ok_or(Unreadable)?;
+            return self.find(starts, arguments, depth);
+        }
         if runs_tests(program, arguments, false) {
             self.tests = true;
         } else if runs_tests(program, arguments, true) {
@@ -105,10 +110,12 @@ impl Seen {
 
     /// The program can be a wrapper that the list does not have. A listed script in its
     /// arguments counts, a whole Cargo or test command, and a shell with options. Another
-    /// single word is data.
-    fn unknown(&mut self, mut arguments: &[String], depth: usize) -> Result<(), Unreadable> {
-        while let [word, rest @ ..] = arguments {
-            arguments = rest;
+    /// single word is data. Nothing shows where its command starts or ends: a shell's name
+    /// can be a value, as in `--entrypoint bash -e A=b`. So each word is looked at, also
+    /// after the text of a shell.
+    fn unknown(&mut self, arguments: &[String], depth: usize) -> Result<(), Unreadable> {
+        for (at, word) in arguments.iter().enumerate() {
+            let rest = &arguments[at + 1..];
             self.script |= is_script(word);
             let shell = rows("shell")
                 .filter_map(|row| row.split_once(' '))
@@ -120,17 +127,6 @@ impl Seen {
             {
                 let depth = depth.checked_sub(1).ok_or(Unreadable)?;
                 self.shell(sort, rest, depth)?;
-                // What follows the text of a shell is data for it, up to the end of an
-                // `-exec` of `find`. Without a text the shell's name can be a value of the
-                // unknown program, as in `--entrypoint bash -e A=b`, so the rest is read.
-                let options = Options::read(sort, rest)?;
-                let stop = options.stop.iter().map(|(name, _)| name);
-                let mut names = options.seen.iter().chain(stop);
-                if names.any(|name| matches!(&name[..], "-c" | "-command")) {
-                    let end = rest.iter().position(|word| matches!(&word[..], ";" | "+"));
-                    arguments = &rest[end.unwrap_or(rest.len())..];
-                    continue;
-                }
             }
             if rest.is_empty() || !is_runner(word) {
                 continue;
@@ -141,6 +137,40 @@ impl Seen {
                 let action = |row: &str| row.split(' ').next() == Some(&rest[0]);
                 self.cargo |= rows("cargo").any(action);
             }
+        }
+        Ok(())
+    }
+
+    /// The commands of `find`: each from a word of its `exec` row to `;`, or to a `+`
+    /// after `{}`. Its other words are data.
+    fn find(&mut self, starts: &str, arguments: &[String], depth: usize) -> Result<(), Unreadable> {
+        // It can find a listed script and run it as `{}`.
+        self.script |= arguments.iter().any(|word| is_script(word));
+        // An expansion can be a start or an end. A text for a shell has spaces.
+        let can_split = |word: &String| {
+            let word = word.replace("{}", "");
+            word.starts_with('$') || word.contains(['$', '{']) && !word.contains([' ', '\n'])
+        };
+        if arguments.iter().any(can_split) {
+            self.unknown(arguments, depth)?;
+        }
+        let mut words = arguments;
+        while let [word, rest @ ..] = words {
+            words = rest;
+            if !starts.split(' ').any(|start| unescaped(word) == start) {
+                continue;
+            }
+            let ends = |at: &usize| {
+                rest[*at] == ";" || rest[*at] == "+" && *at > 0 && rest[*at - 1] == "{}"
+            };
+            let end = (0..rest.len()).find(ends).ok_or(Unreadable)?;
+            let command = &rest[..end];
+            // The name of the program is that of a file which the text does not show.
+            if command.first().is_some_and(|name| name.contains("{}")) {
+                return Err(Unreadable);
+            }
+            self.command(command, depth)?;
+            words = &rest[end + 1..];
         }
         Ok(())
     }
@@ -176,6 +206,18 @@ impl Seen {
         }
         let operands = wrapper.operands.parse().map_err(|_| Unreadable)?;
         let mut command = options.rest.get(operands..).unwrap_or_default();
+        // `flock FILE -c TEXT` gives the text to a shell.
+        if wrapper.name == "flock"
+            && let [flag, rest @ ..] = command
+            && unescaped(flag).starts_with('-')
+        {
+            return match rest {
+                [text] if matches!(&unescaped(flag)[..], "-c" | "--command") => {
+                    self.text(text, depth)
+                }
+                _ => Err(Unreadable),
+            };
+        }
         while let [word, rest @ ..] = command
             && word.contains('=')
         {

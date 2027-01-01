@@ -29,12 +29,13 @@ use shell::{Call, Unreadable};
 /// | `values PROGRAM OPTIONS` | Options that take the next word. Shells go by their sort. `xargs -I` is left out, since it rewrites the command. |
 /// | `flags PROGRAM OPTIONS` | Options that take none. |
 /// | `stop PROGRAM OPTIONS` | Options after which the rest is a text or a file. |
+/// | `exec PROGRAM WORDS` | Runs the command from each of these words to `;`, or to `+` after `{}`. |
 /// | `data PROGRAM WORDS` | Its arguments are never a command. |
 ///
 /// A `pin` is the SHA-256 of the file's exact bytes. Add the new one before the script
 /// changes, and remove the old one once no published base has it.
 pub const LIST: &str = "\
-rules 5
+rules 6
 command check cargo fmt --check
 command check cargo fmt --all -- --check
 command check cargo fmt --check && rustfmt --edition 2024 --check src/lib.rs
@@ -105,6 +106,7 @@ wrapper stdbuf 0
 wrapper xargs 0
 wrapper caffeinate 0
 wrapper rustup 1 run
+wrapper flock 1
 wrapper cmake 0 -E env
 wrapper hgl-ai -- cap
 values sh -o +o -O +O --rcfile --init-file
@@ -132,9 +134,12 @@ flags xargs -0 --null -r --no-run-if-empty -t --verbose -x --exit -p
 values caffeinate -t -w
 flags caffeinate -d -i -m -s -u
 flags rustup --install
+values flock -w --timeout --wait -E --conflict-exit-code
+flags flock -s --shared -x -e --exclusive -u --unlock -n --nb --nonblock -o --close -F --no-fork --verbose
 values cmake --unset --modify
 values make -C --directory -f --file --makefile -I --include-dir -o --old-file -W
 values ninja -C -f -j -k -l -d -t -w
+exec find -exec -execdir -ok -okdir
 data command -v
 data command -V
 data cmake -E echo
