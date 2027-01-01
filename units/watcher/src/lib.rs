@@ -12,6 +12,7 @@ pub mod rules;
 pub mod schema;
 pub mod service;
 pub mod stall;
+pub mod test_queue;
 mod turns;
 pub mod way;
 

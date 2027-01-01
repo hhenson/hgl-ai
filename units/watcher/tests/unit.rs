@@ -4004,3 +4004,152 @@ async fn round_fallback_does_not_switch_workers_during_seat_repair() {
     assert_eq!(pair.kinds(), ["round_end_owed"]);
     running.stop().await.unwrap();
 }
+
+/// A tester's row with twelve runs that wait beside three free places since noon.
+fn idle_tester() -> Value {
+    json!({
+        "host": "host-b", "used": 1, "waiting": 12,
+        "idle_since": "20261220T120000Z", "queue_stall_seconds": 180,
+        "in_force": {
+            "figures": {"slots": 4}, "pool_bytes": null, "since": "20261220T090000Z",
+            "rules_revision": null, "set": {}
+        },
+        "refused": null, "unknown": []
+    })
+}
+
+const TESTER: &str = "doc.tester.resources.host-b";
+
+impl Pair {
+    /// The tester writes `row`, over what it wrote before.
+    async fn tester_writes(&self, row: Value) {
+        let hub = self.mem.connect("tester");
+        match hub.doc_get(TESTER).await.unwrap() {
+            Some(doc) => hub.doc_update(TESTER, row, doc.revision).await,
+            None => hub.doc_create(TESTER, row).await,
+        }
+        .unwrap();
+    }
+
+    fn idle_queues(&self) -> Vec<Value> {
+        let events = published(&self.mem).into_iter().map(|(_, body)| body);
+        events.filter(|b| b["kind"] == "test_queue_idle").collect()
+    }
+}
+
+#[tokio::test]
+async fn an_idle_test_queue_is_reported_once_at_the_limit_and_again_after_a_step_start() {
+    let pair = Pair::new().await;
+    let mut running = pair.start().await;
+    pair.tester_writes(idle_tester()).await;
+    pair.clock.advance(TimeDelta::seconds(179));
+    pair.checked_tick(&mut running, "before").await;
+    assert!(pair.idle_queues().is_empty());
+
+    pair.clock.advance(TimeDelta::seconds(1));
+    pair.checked_tick(&mut running, "at").await;
+    let first = json!({
+        "kind": "test_queue_idle", "host": "host-b", "waiting": 12, "free": 3,
+        "since": "20261220T120000Z",
+        "limit": {"name": "queue_stall_seconds", "seconds": 180}
+    });
+    assert_eq!(pair.idle_queues(), std::slice::from_ref(&first));
+    let stored = pair.mem.stored();
+    let event = stored
+        .iter()
+        .filter(|m| m.subject == "evt.watcher.stall")
+        .map(|m| m.decode().unwrap())
+        .find(|m| m.body == first)
+        .unwrap();
+    assert_eq!(event.env.v, 6);
+
+    // Other figures of the same wait, a tester that drains and a restart add no event.
+    let mut row = idle_tester();
+    row["waiting"] = json!(13);
+    row["draining"] = json!(true);
+    pair.tester_writes(row.clone()).await;
+    pair.clock.advance(TimeDelta::seconds(60));
+    pair.checked_tick(&mut running, "same").await;
+    running.stop().await.unwrap();
+    let mut running = pair.start().await;
+    pair.checked_tick(&mut running, "restarted").await;
+    assert_eq!(pair.idle_queues().len(), 1);
+
+    // A step start counts the time anew.
+    row["idle_since"] = json!(utc_stamp(pair.clock.now()));
+    pair.tester_writes(row.clone()).await;
+    pair.clock.advance(TimeDelta::seconds(179));
+    let ledger = pair.checked_tick(&mut running, "started").await;
+    assert!(!ledger.active.keys().any(|k| k.starts_with("test-queue-")));
+    assert_eq!(pair.idle_queues().len(), 1);
+    pair.clock.advance(TimeDelta::seconds(1));
+    pair.checked_tick(&mut running, "again").await;
+    assert_eq!(pair.idle_queues().len(), 2);
+    assert_eq!(pair.idle_queues()[1]["since"], row["idle_since"]);
+    running.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_unreadable_tester_row_keeps_its_incident_and_an_empty_queue_ends_it() {
+    let pair = Pair::new().await;
+    let mut running = pair.start().await;
+    let key = "test-queue-idle:host-b:20261220T120000Z";
+    pair.tester_writes(idle_tester()).await;
+    pair.clock.advance(TimeDelta::seconds(180));
+    let ledger = pair.checked_tick(&mut running, "idle").await;
+    assert!(ledger.active.contains_key(key));
+
+    pair.tester_writes(json!({"host": "host-b"})).await;
+    let ledger = pair.checked_tick(&mut running, "bad").await;
+    assert!(ledger.active.contains_key(key));
+    let watcher = pair.mem.connect("watcher");
+    let checks = service::health_checks(&watcher).await;
+    assert!(checks.iter().any(|c| c.line().contains(TESTER)));
+
+    pair.tester_writes(idle_tester()).await;
+    pair.mem.cut("newest:doc.tester.resources.", 0);
+    let ledger = pair.checked_tick(&mut running, "unavailable").await;
+    assert!(ledger.active.contains_key(key));
+    pair.checked_tick(&mut running, "repaired").await;
+    assert_eq!(pair.idle_queues().len(), 1);
+
+    let mut row = idle_tester();
+    row["waiting"] = json!(0);
+    row.as_object_mut().unwrap().remove("idle_since");
+    pair.tester_writes(row).await;
+    let ledger = pair.checked_tick(&mut running, "drained").await;
+    assert!(!ledger.active.contains_key(key));
+    assert_eq!(pair.idle_queues().len(), 1);
+    running.stop().await.unwrap();
+}
+
+#[test]
+fn an_idle_test_queue_needs_a_limit_a_waiting_run_and_a_free_place() {
+    let check = |change: &dyn Fn(&mut Value)| {
+        let mut row = idle_tester();
+        change(&mut row);
+        assert!(schema::accepts("doc.tester.resources.v1", &row), "{row}");
+        hgl_ai_watcher::test_queue::check(&[row], t("20261220T120300Z"))
+    };
+    let without = |name: &'static str| {
+        check(&move |row: &mut Value| {
+            row.as_object_mut().unwrap().remove(name);
+        })
+    };
+    assert_eq!(check(&|_| {}).len(), 1);
+    // The schema's integers can be written as 180.0.
+    let stalls = check(&|row| row["queue_stall_seconds"] = json!(180.0));
+    assert_eq!(stalls[0].body["limit"]["seconds"], 180);
+    assert!(schema::accepts("evt.watcher.stall.v6", &stalls[0].body));
+
+    for name in ["idle_since", "queue_stall_seconds", "waiting", "used"] {
+        assert!(without(name).is_empty(), "{name}");
+    }
+    assert!(check(&|row| row["queue_stall_seconds"] = json!(0)).is_empty());
+    assert!(check(&|row| row["queue_stall_seconds"] = json!(181)).is_empty());
+    assert!(check(&|row| row["waiting"] = json!(0)).is_empty());
+    for used in [4, 5] {
+        assert!(check(&|row| row["used"] = json!(used)).is_empty(), "{used}");
+    }
+    assert!(check(&|row| row["in_force"] = Value::Null).is_empty());
+}

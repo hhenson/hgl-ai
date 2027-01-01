@@ -142,7 +142,7 @@ pub fn lists_every_tree(doc: &Value) -> bool {
 
 /// A size by its value: the schema's `integer` takes `12.0` too. One past `u64` is its
 /// largest, so no size that the schema takes is lost.
-fn size(value: &Value) -> Option<u64> {
+pub(crate) fn size(value: &Value) -> Option<u64> {
     value.as_u64().or_else(|| {
         let n = value.as_f64()?;
         (n.fract() == 0.0 && n >= 0.0).then_some(n as u64)
