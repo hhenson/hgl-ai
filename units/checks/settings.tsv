@@ -922,39 +922,39 @@ deploy	limits.MISSING_MOST	Duration::from_secs(86_400)	constant	no	move: operati
 deploy	limits.REQUEST_BYTES	192.0	constant	no	rights: input or resource ceiling	deploy/limits:REQUEST_BYTES
 deploy	limits.ROLL_BYTES	1024.0	constant	no	move: operating limit #7618	deploy/limits:ROLL_BYTES
 deploy	limits.SIGNED_BYTES	164.0	constant	no	move: operating limit #7618	deploy/limits:SIGNED_BYTES
-deploy	limits.ask_seconds	30	service	yes	rules: deploy.limits.ask_seconds	deploy/limits:Limits
-deploy	limits.asks	64	service	yes	rules: deploy.limits.asks	deploy/limits:Limits
-deploy	limits.attempts	8	service	yes	rules: deploy.limits.attempts	deploy/limits:Limits
-deploy	limits.authorisation_seconds	30	service	yes	rules: deploy.limits.authorisation_seconds	deploy/limits:Limits
-deploy	limits.behind_seconds	3600	service	yes	rules: deploy.limits.behind_seconds	deploy/limits:Limits
-deploy	limits.binary_every_seconds	30	service	yes	rules: deploy.limits.binary_every_seconds	deploy/limits:Limits
-deploy	limits.command_health_seconds	30	service	yes	rules: deploy.limits.command_health_seconds	deploy/limits:Limits
-deploy	limits.dropped	16	service	yes	rules: deploy.limits.dropped	deploy/limits:Limits
-deploy	limits.exit_poll_milliseconds	20	service	yes	rules: deploy.limits.exit_poll_milliseconds	deploy/limits:Limits
-deploy	limits.fetch_save_seconds	60	service	yes	rules: deploy.limits.fetch_save_seconds	deploy/limits:Limits
-deploy	limits.fetch_tries	3	service	yes	rules: deploy.limits.fetch_tries	deploy/limits:Limits
-deploy	limits.health_every_seconds	2	service	yes	rules: deploy.limits.health_every_seconds	deploy/limits:Limits
-deploy	limits.health_restored_seconds	30	service	yes	rules: deploy.limits.health_restored_seconds	deploy/limits:Limits
-deploy	limits.health_seconds	300	service	yes	rules: deploy.limits.health_seconds	deploy/limits:Limits
-deploy	limits.helper_seconds	600	service	yes	rules: deploy.limits.helper_seconds	deploy/limits:Limits
-deploy	limits.inspect_every_seconds	5	service	yes	rules: deploy.limits.inspect_every_seconds	deploy/limits:Limits
-deploy	limits.inspect_once_seconds	15	service	yes	rules: deploy.limits.inspect_once_seconds	deploy/limits:Limits
-deploy	limits.inspect_seconds	150	service	yes	rules: deploy.limits.inspect_seconds	deploy/limits:Limits
-deploy	limits.interruptions	10	service	yes	rules: deploy.limits.interruptions	deploy/limits:Limits
-deploy	limits.landings	2	service	yes	rules: deploy.limits.landings	deploy/limits:Limits
-deploy	limits.missing_round_seconds	900	service	yes	rules: deploy.limits.missing_round_seconds	deploy/limits:Limits
-deploy	limits.overrides	64	service	yes	rules: deploy.limits.overrides	deploy/limits:Limits
-deploy	limits.own_end_seconds	120	service	yes	rules: deploy.limits.own_end_seconds	deploy/limits:Limits
-deploy	limits.pressure	0.75	service	yes	rules: deploy.limits.pressure	deploy/limits:Limits
-deploy	limits.ready_seconds	120	service	yes	rules: deploy.limits.ready_seconds	deploy/limits:Limits
-deploy	limits.reboot_seconds	30	service	yes	rules: deploy.limits.reboot_seconds	deploy/limits:Limits
-deploy	limits.requests	512	service	yes	rules: deploy.limits.requests	deploy/limits:Limits
-deploy	limits.rest	0.25	service	yes	rules: deploy.limits.rest	deploy/limits:Limits
-deploy	limits.restarts	16	service	yes	rules: deploy.limits.restarts	deploy/limits:Limits
-deploy	limits.retire	0.375	service	yes	rules: deploy.limits.retire	deploy/limits:Limits
-deploy	limits.rights_seconds	120	service	yes	rules: deploy.limits.rights_seconds	deploy/limits:Limits
-deploy	limits.signed	1024	service	yes	rules: deploy.limits.signed	deploy/limits:Limits
-deploy	limits.warn	0.5	service	yes	rules: deploy.limits.warn	deploy/limits:Limits
+deploy	limits.ask_seconds	30	service	file	move: service policy #7618	deploy/limits:Limits
+deploy	limits.asks	64	service	file	move: service policy #7618	deploy/limits:Limits
+deploy	limits.attempts	8	service	file	move: service policy #7618	deploy/limits:Limits
+deploy	limits.authorisation_seconds	30	service	file	move: service policy #7618	deploy/limits:Limits
+deploy	limits.behind_seconds	3600	service	file	move: service policy #7618	deploy/limits:Limits
+deploy	limits.binary_every_seconds	30	service	file	move: service policy #7618	deploy/limits:Limits
+deploy	limits.command_health_seconds	30	service	file	move: service policy #7618	deploy/limits:Limits
+deploy	limits.dropped	16	service	file	move: service policy #7618	deploy/limits:Limits
+deploy	limits.exit_poll_milliseconds	20	service	file	move: service policy #7618	deploy/limits:Limits
+deploy	limits.fetch_save_seconds	60	service	file	move: service policy #7618	deploy/limits:Limits
+deploy	limits.fetch_tries	3	service	file	move: service policy #7618	deploy/limits:Limits
+deploy	limits.health_every_seconds	2	service	file	move: service policy #7618	deploy/limits:Limits
+deploy	limits.health_restored_seconds	30	service	file	move: service policy #7618	deploy/limits:Limits
+deploy	limits.health_seconds	300	service	file	move: service policy #7618	deploy/limits:Limits
+deploy	limits.helper_seconds	600	service	file	move: service policy #7618	deploy/limits:Limits
+deploy	limits.inspect_every_seconds	5	service	file	move: service policy #7618	deploy/limits:Limits
+deploy	limits.inspect_once_seconds	15	service	file	move: service policy #7618	deploy/limits:Limits
+deploy	limits.inspect_seconds	150	service	file	move: service policy #7618	deploy/limits:Limits
+deploy	limits.interruptions	10	service	file	move: service policy #7618	deploy/limits:Limits
+deploy	limits.landings	2	service	file	move: service policy #7618	deploy/limits:Limits
+deploy	limits.missing_round_seconds	900	service	file	move: service policy #7618	deploy/limits:Limits
+deploy	limits.overrides	64	service	file	move: service policy #7618	deploy/limits:Limits
+deploy	limits.own_end_seconds	120	service	file	move: service policy #7618	deploy/limits:Limits
+deploy	limits.pressure	0.75	service	file	move: service policy #7618	deploy/limits:Limits
+deploy	limits.ready_seconds	120	service	file	move: service policy #7618	deploy/limits:Limits
+deploy	limits.reboot_seconds	30	service	file	move: service policy #7618	deploy/limits:Limits
+deploy	limits.requests	512	service	file	move: service policy #7618	deploy/limits:Limits
+deploy	limits.rest	0.25	service	file	move: service policy #7618	deploy/limits:Limits
+deploy	limits.restarts	16	service	file	move: service policy #7618	deploy/limits:Limits
+deploy	limits.retire	0.375	service	file	move: service policy #7618	deploy/limits:Limits
+deploy	limits.rights_seconds	120	service	file	move: service policy #7618	deploy/limits:Limits
+deploy	limits.signed	1024	service	file	move: service policy #7618	deploy/limits:Limits
+deploy	limits.warn	0.5	service	file	move: service policy #7618	deploy/limits:Limits
 deploy	local.LIMIT	128 * 1024	constant	no	move: operating limit #7618	deploy/local:LIMIT
 deploy	mac.PRINTED_BYTES	1024 * 1024	constant	no	move: operating limit #7618	deploy/mac:PRINTED_BYTES
 deploy	mac.PROGRAM_BYTES	512 * 1024 * 1024	constant	no	move: operating limit #7618	deploy/mac:PROGRAM_BYTES
@@ -975,15 +975,15 @@ deploy	signer	none	service	no	keys: login or signing material	deploy/service:Opt
 deploy	taken	manifests-taken beside manifests or host file	service	no	rights: local account or filesystem access	deploy/service:Options
 deploy	windows	empty	service	no	rights: trusted code or destination	deploy/windows:Settings
 deploy	windows.*.a	required	service	no	rights: privileged service management	deploy/windows:Config
-deploy	windows.*.ask_seconds	10	service	yes	rules: deploy.windows.*.ask_seconds	deploy/windows:Config
+deploy	windows.*.ask_seconds	10	service	no	move: service policy #7618	deploy/windows:Config
 deploy	windows.*.b	required	service	no	rights: privileged service management	deploy/windows:Config
-deploy	windows.*.healthy_seconds	300	service	yes	rules: deploy.windows.*.healthy_seconds	deploy/windows:Config
+deploy	windows.*.healthy_seconds	300	service	no	move: service policy #7618	deploy/windows:Config
 deploy	windows.*.program	required	service	no	rights: privileged service management	deploy/windows:Config
 deploy	windows.*.root	required	service	no	rights: privileged service management	deploy/windows:Config
-deploy	windows.ASKS	10	constant	yes	rules: deploy.windows.*.asks	deploy/windows:ASKS
-deploy	windows.GRACE	Duration::from_secs(2)	constant	yes	rules: deploy.windows.*.grace_seconds	deploy/windows:GRACE
-deploy	windows.LOOK	Duration::from_secs(1)	constant	yes	rules: deploy.windows.*.look_seconds	deploy/windows:LOOK
-deploy	windows.SOON	Duration::from_secs(60)	constant	yes	rules: deploy.windows.*.soon_seconds	deploy/windows:SOON
+deploy	windows.ASKS	10	constant	no	move: operating limit #7618	deploy/windows:ASKS
+deploy	windows.GRACE	Duration::from_secs(2)	constant	no	move: operating limit #7618	deploy/windows:GRACE
+deploy	windows.LOOK	Duration::from_secs(1)	constant	no	move: operating limit #7618	deploy/windows:LOOK
+deploy	windows.SOON	Duration::from_secs(60)	constant	no	move: operating limit #7618	deploy/windows:SOON
 deploy	windows/native.CONFIG_BYTES	8192	constant	no	rights: input or resource ceiling	deploy/windows/native:CONFIG_BYTES
 forge	adaptor.BODY_TIMEOUT	Duration::from_secs(10)	constant	no	move: operating limit #7619	forge/adaptor:BODY_TIMEOUT
 forge	adaptor.MAX_BODY	4 * 1024 * 1024	constant	no	rights: input or resource ceiling	forge/adaptor:MAX_BODY
