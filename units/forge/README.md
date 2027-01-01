@@ -618,6 +618,14 @@ the task waits for a new Ready.
   A repeat finds the comment by its marker and the author, and closes only what is
   open. Once all is done nothing is closed again, so what a person opens later stays
   open.
+- A comment whose answer was lost can still arrive for `settle_s` of `[forge.write]` after
+  it was sent, and the marker does not stop a second one. So each send is saved first, in
+  `doc.forge.comment.*`, also for the [decisions](#the-owners-decisions-and-answers) and the
+  [receipts](#review-receipt). Until a read that began after that time lacks the comment, it
+  is not sent again, also after a restart or by an `unskip`. If the time of the send was not
+  saved, it counts from the next try. An answer that proves that nothing was written holds
+  back no try. A comment that the forge took or showed once is never sent again, also if
+  somebody then removes it or its marker.
 - The forge's record of a close names the writer alone. So each operation that closes an
   issue, a landing or a `close_issue`, first claims it in `doc.forge.closes.*`, with its
   place in the issue's timeline. After a stop that shows whose close it was: a landing
@@ -715,8 +723,9 @@ try has failed and the hub has settled the delivery. `unskip` writes it then and
 after a try of the same decision that runs just then.
 If a later event of the same decision is written already, the comment says that that one
 holds, and where it is. The answer to a comment can be lost, so `doc.forge.decided.*` names
-each one before it is sent, with its issue, and a skip does not take it out. Only a refusal of
-the forge (HTTP 4xx, not 408) does. Before an older
+each one before it is sent, with its issue, and a skip does not take it out. Only a send that
+surely wrote nothing does: the connection was never made, or the forge answered with a status
+that proves it (most of 4xx, but not 408 or 418, and of 5xx only 501 and 505). Before an older
 event is written, the forge is asked for those, and before the issues of a correction are fixed,
 for the earlier ones on other issues: where one is found, the correction goes too. While the
 forge does not answer, or for `settle_s` of `[forge.write]` after one was sent that it does not

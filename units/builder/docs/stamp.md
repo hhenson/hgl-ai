@@ -1,4 +1,4 @@
-# Commit stamp and files of the landed commit
+# Commit stamp, files and kit of the landed commit
 
 ## Commit stamp
 
@@ -47,3 +47,11 @@ main, also where a gate's work answers the build. A link in place of one, or a
 text that is not UTF-8, ends the build as not run. No event has `files`, and `build list`
 leaves it out: `build status ID --json` shows it (human-readable `build status ID` shows
 the count). Records from before this have none, and the builder does not add it to them.
+
+## Kit of the landed commit
+
+The record of an artifact build of `hgl-ai` has in `kit` the kit that the landed commit has:
+`commit`, the last first-parent commit that changed `kit/`, and `time`, its committer time in
+UTC. It is for a person to read, and nothing is decided by it. It is no input of the work
+identity, and no event has it. Records from before this have none, and no build is made to
+add it.

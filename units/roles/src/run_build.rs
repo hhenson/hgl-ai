@@ -691,6 +691,7 @@ mod tests {
                 format_errors: None,
                 unsent: None,
                 passed: None,
+                pass: None,
                 elsewhere: &Default::default(),
                 build: kept.as_ref(),
                 merge: None,

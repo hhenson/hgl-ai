@@ -18,7 +18,7 @@
 | `figures.lease_seconds` | 120 | repository lease. A change takes a new lease at the next look |
 | `figures.lease_refreshes` | 3 | looks within one lease, at least 2 |
 | `figures.lease_retries` | 1 | new leases tried for one ask after a lost one |
-| `figures.not_ready_seconds` | 900 | seconds of unchanged stale evidence before the landing health check warns. Must be positive. The wait starts again after a restart or a change of reason. |
+| `figures.not_ready_seconds` | 900 | seconds of unchanged stale evidence or a missing or low PR tier before the landing health check warns. Must be positive. The wait starts again after a restart or a change of reason. |
 | `figures.recheck_seconds` | 60 | longest wait before another look, within the share above |
 | `figures.refusal_retry_seconds` | 3 | wait after a refused push, once fenced and settled |
 | `figures.retry_seconds` | 30 | wait after other errors |
@@ -53,7 +53,7 @@
 | `figures.decision_recovery_tries` | 3 | attempts per writer decision upgrade, including the first, at least 1 |
 | `figures.evidence_head_pages` | 16 | pages named inline in `doc.lander.evidence` before they move into the index, at least 1 |
 | `figures.evidence_batch` | 1 | maximum consecutive EVT places saved per delivery, at least 1. Larger values read ahead up to the next page boundary. Each delivery still gets its own acknowledgement after publication. |
-| `figures.evidence_page_cache` | 32 | read evidence pages kept in memory |
+| `figures.evidence_page_cache` | 32 | read evidence pages kept in memory. Facts that name no number stay in memory beside them: for each repository the newest 8 MiB of their JSON text, about 70 MiB in memory. Older ones are read again for each selection |
 | `figures.evidence_index_rows` | 256 | rows or child references per `doc.lander.evidence.index.<id>` document, 2 to 2048 |
 | `figures.evidence_index_cache` | 64 | read evidence index documents kept in memory |
 | `figures.evidence_missing_ranges` | 4096 | missing ranges kept when rebuilding `doc.lander.evidence` before merging the oldest, at least 1. With `evidence_head_pages` they fit in half a hub document |
