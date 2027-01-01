@@ -155,7 +155,8 @@ pub fn lines(entries: &[Moved]) -> Result<String> {
     }
     Ok(text)
 }
-/// The document of a part, and its row. An error where it is larger than [`PART_BYTES`].
+/// The document of a part, and its row. An error where it is larger than [`PART_BYTES`]: how
+/// many events fit depends on their text, so a move then takes fewer.
 pub fn part(name: &str, entries: &[Moved]) -> Result<(Value, Row)> {
     let data = STANDARD.encode(zstd::bulk::compress(lines(entries)?.as_bytes(), LEVEL)?);
     let read: Result<Vec<_>> = entries.iter().cloned().map(Moved::entry).collect();
@@ -812,6 +813,27 @@ mod tests {
         assert!(serde_json::to_vec(&doc).unwrap().len() <= PART_BYTES);
         let why = part("1.1", &entries).unwrap_err().to_string();
         assert!(why.contains("a part of 6 events"), "{why}");
+    }
+
+    #[test]
+    fn a_run_that_is_too_large_for_a_part_fits_in_halves() {
+        let noisy = |place| {
+            let mut entry = event(place);
+            let noise = (0..10).map(|i| digest(&format!("{place} {i}")));
+            entry.message["body"]["noise"] = json!(noise.collect::<String>());
+            entry
+        };
+        let run: Vec<_> = (1..=1_500).map(noisy).collect();
+        let why = part("1.1", &run).unwrap_err().to_string();
+        assert!(why.contains("a part of 1500 events"), "{why}");
+        let (first, rest) = run.split_at(run.len() / 2);
+        let halves = [("1.1", first), ("2.1", rest)].map(|(name, half)| {
+            let (doc, row) = part(name, half).unwrap();
+            assert_eq!(unpack(&row, &doc).unwrap().len(), half.len());
+            row
+        });
+        assert_eq!(spanned(&halves), (1, 1_500));
+        mark(halves.to_vec(), Vec::new()).unwrap();
     }
 
     #[test]

@@ -1,23 +1,13 @@
 //! How small parts of old events are, and how fast they are read, in two encodings:
-//! `cargo run --release --example measure_parts SOURCE [ENTRIES]`. SOURCE is a file with a
-//! value of `doc.state.event.<place>` a line, oldest first. Or it is `hub:HOST_FILE`: then
-//! ten runs of events are read from the hub of `[state.hub]` in that host file, from the
-//! oldest to the newest, and nothing is written. ENTRIES is how many a part gets, 1,500 if
+//! `cargo run --release --example measure_parts FILE [ENTRIES]`. FILE has a value of
+//! `doc.state.event.<place>` a line, oldest first. ENTRIES is how many a part gets, 1,500 if
 //! not given. What the unit writes is `past::part`.
 use anyhow::{Context, Result, ensure};
-use futures::{StreamExt, TryStreamExt, stream};
-use hgl_ai_kit::{
-    Doc, Hub, Revision, UtcClock,
-    clock::parse_stamp,
-    hub::nats::NatsHub,
-    settings::{self, HubSettings},
-};
+use hgl_ai_kit::{Doc, Revision, clock::parse_stamp};
 use hgl_ai_state::past::{Moved, lines};
 use std::{
     io::{Read, Write},
-    path::Path,
-    sync::Arc,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 type Pack = Box<dyn Fn(&[u8]) -> Result<Vec<u8>>>;
@@ -57,43 +47,12 @@ fn of_file(file: &str) -> Result<Vec<Moved>> {
     Ok(entries)
 }
 
-#[derive(serde::Deserialize)]
-struct Settings {
-    hub: HubSettings,
-}
-#[tokio::main(flavor = "current_thread")]
-async fn of_hub(host_file: &str, size: usize) -> Result<Vec<Moved>> {
-    const RUNS: usize = 10;
-    let hub = settings::load_from::<Settings>(Path::new(host_file), "state")?.hub;
-    let (key, wait) = (hub.credential_path()?, Duration::from_secs(60));
-    let hub = NatsHub::connect_waiting(&hub.url, &key, Arc::new(UtcClock), wait).await?;
-    let mut keys = hub.doc_keys("doc.state.event.").await?;
-    keys.retain(|key| key.ends_with(|c: char| c.is_ascii_digit()));
-    keys.sort_unstable();
-    let size = size.min(keys.len() / RUNS);
-    ensure!(size > 0, "too few events");
-    let runs = (0..RUNS).flat_map(|n| {
-        let first = n * (keys.len() - size) / (RUNS - 1);
-        &keys[first..first + size]
-    });
-    let reads = stream::iter(runs).map(|key| hub.doc_get(key)).buffered(64);
-    let docs: Vec<_> = reads.try_collect().await?;
-    let mut entries = Vec::new();
-    for doc in docs.iter().flatten() {
-        entries.extend(Moved::of(doc)?);
-    }
-    Ok(entries)
-}
-
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
-    let source = args.next().context("no SOURCE")?;
+    let file = args.next().context("no FILE")?;
     let size = args.next().map_or(Ok(1_500), |n| n.parse())?;
     ensure!(size > 0, "ENTRIES is 0");
-    let entries = match source.strip_prefix("hub:") {
-        Some(host_file) => of_hub(host_file, size)?,
-        None => of_file(&source)?,
-    };
+    let entries = of_file(&file)?;
     let parts = entries.chunks(size).map(lines);
     let parts = parts.collect::<Result<Vec<_>>>()?;
     let bytes: usize = parts.iter().map(String::len).sum();

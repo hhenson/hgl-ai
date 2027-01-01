@@ -23,27 +23,26 @@ of `old-events.md`. Its measurements of the hub stay valid, and Git has them.
 | Listing `picture.` / `event.` on the live hub | 24 s / 16 s (M) |
 | Listing 105,000 events in 107 block files | 0.15 s (M, test hub) |
 | Full read | 200 to 360 events a second before hgl-ai#8087, over an hour (M); with it up to ten times that, about 10 minutes (E) |
-| Archive | 5 to 10 GB a year in 10,000 to 20,000 parts (E: compressed to a quarter or less, text form included) |
+| Archive | about 5.5 GB a year in 27,000 parts of 1,500 events (E: 110,000 events a day, each as large and compressed as well as those measured below) |
 | Event keys after the move | 50,000, and about 1,000 parts for the history of today (E) |
 | A start from its first request to its `up`, with a picture that ends inside the last but one part and a pending last event, memory hub | 35 reads and 6 writes, with 1,000 parts as with 10,000. 2 of the reads open a part, none a directory (M) |
 
 ### Compression
 
-Each part names its encoding. It is **zstd at level 19**, in base64. Measured with
-`cargo run --release --example measure_parts`, on a busy machine:
+Each part names its encoding. It is **zstd at level 19**, in base64: the smallest of those measured,
+and far above the 50 MB a second that is asked for. Measured by the operator on 1 January 2027 with
+`cargo run --release --example measure_parts FILE`, on the Linux server while it was busy (M):
 
-| Encoding | Stored, base64 included | Written, for a part | Read, without the JSON |
-| --- | --- | --- | --- |
-| zstd 19 | 3.2% of the text | 227 ms | 3,800 MB/s |
-| zstd 3 | 4.1% | 2 ms | 5,400 MB/s |
-| zlib 9 | 6.2% | 60 ms | 2,000 MB/s |
+| Encoding | Stored, base64 included | Largest part | Written, for a part | Read, without the JSON |
+| --- | --- | --- | --- | --- |
+| zstd 19 | 12.9% of the text | 412,332 bytes | 394 ms | 2,497 MB/s |
+| zstd 3 | 16.6% | 497,004 bytes | 3 ms | 2,162 MB/s |
+| zlib 9 | 20.6% | 582,964 bytes | 31 ms | 830 MB/s |
 
-**These are not real events.** They are 15,000 made from the examples of the contracts, with new
-IDs and heads, 1,500 a part. They repeat far more than real ones, so the shares are too good, and
-the estimate of a quarter above stands. What they show is the order of the two encodings, and that
-both are far above the 50 MB a second that is asked for. **Open:** the same program on real events,
-before the first move: `measure_parts hub:HOST_FILE` on a host that has state's `[state.hub]`. It
-reads ten runs of events from the hub and writes nothing.
+The source is 15,000 real events, 15,830,553 bytes as text: ten runs of 1,500, a part each, from the
+oldest to the newest of 1,538,065, from a copy of the store of that day. With 1,000 a part, zstd 19
+stores 13.8%, and its largest part has 366,068 bytes. The largest run of the whole history was not
+looked for, so one of 1,500 can be above the limit of a part: see Move.
 
 ## Rule for every bucket
 
@@ -109,6 +108,10 @@ entry at the revision that the part was made from. A delete that is refused leav
 the index is right over the part. A break at any step loses nothing: what the mark does not name
 does not count, and what it names is complete. A start goes on with open deletes.
 Pending entries and the newest 50,000 never move. An event of a moved place that comes again is known.
+A run whose part would be above 500 KB is refused by `past::part` before anything is written. The
+move then takes the first half of it, and so on, and the rest goes into the next part. So the number
+of events in a part is a wish and no promise, and no reader counts on it. A run of one that is
+refused stays in the index, and in `alone`.
 For `alone` the move has two duties. The mark that names a part has each key among its places that
 does not move. And before the next part, a key there that neither the part nor `alone` has is added:
 it was written between the listing and the mark.
