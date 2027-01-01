@@ -609,7 +609,7 @@ with the UUID recorded by root before creation.
 
 ## The build home of a Mac
 
-The bootstrap (`packaging/v3-macos`) makes two homes. `install` tells them
+The bootstrap ([`mac/`](mac/README.md)) makes two homes. `install` tells them
 apart by their directories: `queue-builder` and `queue-tester` make a build
 home, `logins`, `queue-bridge` and `queue-deploy` a seat home. A home with
 directories of both is refused, and so is a host file of the other role.
