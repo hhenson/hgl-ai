@@ -149,7 +149,7 @@
         "minimum": 0,
         "maximum": 4294967295
       },
-      "description": "How many gates of each repository run here, by repository: of two gates that wait, the one whose repository has fewer goes first. A repository that is not named has none. Absent: not known, which is not 0."
+      "description": "How many gates of each repository run here, by repository. Of two gates that wait, neither aged and alike in priority, the one whose repository has fewer goes first. A repository that is not named has none. Absent: not known, which is not 0."
     },
     "waiting": {
       "type": "array",
@@ -194,7 +194,7 @@
       "type": "integer",
       "minimum": 0,
       "maximum": 4294967295,
-      "description": "How many more wait for a place and for nothing else after those in `waiting`, where the writer cut the list. To count the work ahead of an ask, a reader adds all of them where the ask ranks after every one in `waiting` or that list is empty, and none of them otherwise. Absent: 0."
+      "description": "How many more wait for a place and for nothing else after those in `waiting`, where the writer cut the list. To count the work ahead of an ask, a reader adds all of them, whatever the ask's rank: by the reader's time and rules, any of them can have come ahead. Absent: 0."
     }
   },
   "required": [

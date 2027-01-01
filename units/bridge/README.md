@@ -1355,6 +1355,7 @@ shell or a scripted adaptor (hgl-ai#3362). The live hub test is there too.
 ## Replies to asks
 
 `src/replies.rs` decides which reply ends a build, test or helper wait (#2665).
+A simpler way is proposed in [One fact for each ask](docs/ask-facts.md).
 A reply is from the builder's or the tester's identity in the contracts' hub
 files (singleton or per host; a host must own the work that it states), is
 addressed to the exact seat, and agrees with the request and with the builder's

@@ -215,6 +215,17 @@ impl Kept {
         }
     }
 
+    /// `note` for `health`: what would keep a command from noting the value, without a write.
+    fn foresee(&mut self) {
+        if self.unnoted().is_none() {
+            return;
+        }
+        let root = self.last_good.as_deref().and_then(std::path::Path::parent);
+        if let Some(Err(e)) = root.map(|root| kept::foresee(root, LAST_GOOD)) {
+            self.not_noted(&e.to_string());
+        }
+    }
+
     /// A value that cannot be noted deletes nothing: a slip after it would delete what it
     /// keeps.
     fn not_noted(&mut self, why: &str) {
@@ -422,6 +433,7 @@ impl Config {
         let settings = Self::read(path)?;
         let mut seen = Self::resolve(&settings, ctx)?;
         seen.kept.recall(&seen.logins, defaults.good());
+        seen.keep_transcripts.foresee();
         seen.apply_renewal(&settings);
         Ok(seen)
     }

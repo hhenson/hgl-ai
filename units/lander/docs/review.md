@@ -146,6 +146,8 @@ document shows its removal by the owner of the pull request's repository.
   `risk_seconds` window within the lease. Two reads with the same gap
   keep the member and its dependants queued while the rest get a new gate.
   Line 9 names the PR and remembered labels, including those of unknown order.
+  Where the forge's reason means the first label of its subject in `seen.labels`,
+  line 9 names only that label, and another first label is a changed gap.
   The lander revisits held roots in rotation, even without an event.
   It waits `retry_seconds` after each attempt before trying the next root.
   If a retry cannot determine the visit, the next request still names the

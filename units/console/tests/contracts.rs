@@ -35,12 +35,14 @@ async fn the_documents() {
     let mut report = contract::documents(&roots, &unit, |hub, name| async move {
         let of = |id: &str| name.starts_with(&format!("{}.", id.rsplit_once('.').unwrap().0));
         let of_a_service = name.contains(".alive.").then_some("alive.v1");
-        let contract = (feed::sources().map(|s| s.contract))
-            .chain([feed::TIMELINE])
-            .find(|id| of_a_service.map_or_else(|| of(id), |alive| *id == alive))
-            .ok_or("no such document")?;
         let doc = hub.doc_get(&name).await.map_err(|e| e.to_string())?;
         let value = doc.ok_or("not there")?.value;
+        // A build or a run of a fixed main has its own version.
+        let contract = (feed::sources().map(|s| (s.contract, s.contract_of(&value))))
+            .chain([(feed::TIMELINE, feed::TIMELINE)])
+            .find(|(id, _)| of_a_service.map_or_else(|| of(id), |alive| *id == alive))
+            .ok_or("no such document")?
+            .1;
         let rows = (contract == "doc.state.usual.v1").then(|| value["rows"].clone());
         // Of two versions: as the page is given it.
         if let Some(hosts) = feed::sources().find(|s| s.of == HOSTS && s.contract == contract) {
