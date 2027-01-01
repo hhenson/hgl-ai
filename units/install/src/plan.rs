@@ -111,8 +111,8 @@ fn service(role: &str, server: &Path, monitor: std::net::SocketAddrV4) -> String
     }
 }
 
-/// It starts and stops with the hub: a stop waits for the call under way, whose purges would
-/// else stay unanswered. The program is staged later than the first apply, and the service
+/// It starts and stops with the hub: a stop waits for the call under way ([`sweep::STOP`]),
+/// whose lock and purges would else stay. The program is staged later than the first apply, and the service
 /// ends by itself once another version has its place, so it is started again after any end.
 fn sweep_unit() -> String {
     let text = unit_text(
@@ -122,7 +122,10 @@ fn sweep_unit() -> String {
     );
     text.replace(
         "Restart=on-failure\nRestartSec=10\n",
-        "Restart=always\nRestartSec=60\n",
+        &format!(
+            "Restart=always\nRestartSec=60\nTimeoutStopSec={}\n",
+            sweep::STOP.as_secs()
+        ),
     )
     .replace(
         "WantedBy=default.target\n",
@@ -646,17 +649,21 @@ fn profile_with(
 
 impl Plan {
     fn build(p: &Profile, paths: &Paths, server: &Path, layout: &Layout) -> Result<Self> {
-        Self::build_for(p, paths, server, layout, false)
+        Self::build_for(p, paths, server, layout, Mode::Apply)
     }
 
-    /// With `takes`, a right that goes is a reload too ([`hub::next`]).
+    /// With [`Mode::Rights`], a right that goes is a reload too ([`hub::next`]).
     fn build_for(
         p: &Profile,
         paths: &Paths,
         server: &Path,
         layout: &Layout,
-        takes: bool,
+        mode: Mode,
     ) -> Result<Self> {
+        let takes = mode == Mode::Rights;
+        // Only apply gives a hub the sweep. Its lack keeps no right back, nor the end of a
+        // removal that an installer from before it began.
+        let without_sweep = matches!(mode, Mode::Rights | Mode::RecoverRemoval);
         let root = &paths.root;
         let managed = &paths.managed;
         for dest in [
@@ -1026,8 +1033,7 @@ impl Plan {
             managed.destination(&wants)?;
         }
         for role in services() {
-            // Only apply gives a hub the sweep, and its lack keeps no right back.
-            if takes && role == sweep::ROLE {
+            if without_sweep && role == sweep::ROLE {
                 continue;
             }
             let unit = paths.unit(role);
@@ -1055,7 +1061,9 @@ impl Plan {
         }
         let old_sweep = managed.read(&root.join(sweep::FILE))?;
         let sweep = match &p.sweep {
-            Some(wanted) if *wanted != sweep::Settings::of(old_sweep.as_deref())? => {
+            Some(wanted)
+                if !without_sweep && *wanted != sweep::Settings::of(old_sweep.as_deref())? =>
+            {
                 Some((old_sweep, toml::to_string(wanted)?))
             }
             _ => None,
@@ -1348,8 +1356,7 @@ async fn carry_out(
     (paths, lock): (&Paths, crate::files::DirectoryLock),
     rights: Option<(Option<String>, Record)>,
 ) -> Result<()> {
-    let takes = mode == Mode::Rights;
-    let mut plan = Plan::build_for(p, paths, host.server(), &layout, takes)?;
+    let mut plan = Plan::build_for(p, paths, host.server(), &layout, mode)?;
     if let Some((old, record)) = rights {
         record.check_issuer(&plan.keys.admin.public_key())?;
         plan.rights = Some((old, record.text()?));
@@ -1698,6 +1705,7 @@ mod tests {
         for line in [
             "After=hgl-v3-nats.service",
             "PartOf=hgl-v3-nats.service",
+            "TimeoutStopSec=600",
             "ExecStart=%h/.local/share/hgl-v3/bin/install install sweep",
             "Restart=always",
             "RestartSec=60",

@@ -2040,9 +2040,11 @@ with the others.
 
 `install apply` sets up `hgl-v3-sweep.service` on the hub's host and turns it on (#7911). It
 starts with the hub, ends before it, and is started again after any end. Its program is
-`install` of the staged programs: until that is staged it is tried once a minute.
+`install` of the staged programs: until that is staged it is tried once a minute. A stop waits
+up to 10 minutes for the call under way, which takes seconds on a hub that answers.
 
-Each round goes over the bucket of every unit of the contracts in turn:
+Each round goes over the bucket of every unit of the contracts, the one last swept longest ago
+first:
 
 1. The kit's sweep: each key with an old deletion marker is purged up to that marker, by its
    exact subject.
@@ -2060,19 +2062,25 @@ table leaves them as they are, and a figure that the table does not name gets it
 ```toml
 [sweep]
 marker_hours = 24       # the age at which a marker goes, 12 to 8760
-purges_a_second = 100   # over all buckets, 1 to 10000
+purges_a_second = 100   # over all buckets, 10 to 1000
 pause_seconds = 600     # between two rounds, 1 to 43200
 leave_out = []          # units whose buckets are left alone
 ```
 
-`.local/state/hgl-v3/logs/sweep.log` has a line for each bucket once the sweep has first gone
-over it, and then once a day: keys, messages, bytes and markers purged. The first also has the
-keys before, and the records and bytes read by the first word of the key. A start of the service
-reads each bucket from its beginning, and later rounds read only what is new.
+One call of the sweep reads at most 100 records, and no more than the purges of one second. One
+of a pass reads at most 10. So a burst is never more than a second's purges.
 
-`doctor` says when the sweep last came to the end of each bucket, and warns after a day without
-that, while the service is stopped, and while a lock holds it up, with its name and holder as
-of the last round.
+`.local/state/hgl-v3/logs/sweep.log` has a line for each bucket after its first whole turn, the
+passes included, and then once a day: keys, messages, bytes, markers purged by the sweep and
+records purged by each pass. The first also has the keys before, and the records and bytes read
+by the first word of the key, for each such word. A start of the service reads each bucket from
+its beginning, and later rounds read only what is new.
+
+`doctor` says when the sweep last came to the end of each bucket. It warns after a day without
+that, counted from when the service first had the bucket to sweep, and while the service is
+stopped. It also names each lock and guard that is on the hub as it looks, since when, and
+whose it is: a sweep's, or the holder's id. Where the hub does not answer, it says what stopped
+the last turn.
 
 **Turn it off** with `systemctl --user disable --now hgl-v3-sweep.service`, which lets the call
 under way end. Turn it on again with `enable --now`. An `install apply` turns it on too. Stop tools
@@ -2098,17 +2106,21 @@ foreground, for the units named. The service makes it unnecessary.
   Keep the installation isolated until the restored store and any locks
   brought back with it have been checked.
 * A sweep that was interrupted is taken over by the next one after 10 minutes. Where a
-  purge may still have been on its way, the lock stays, doctor says so, and a replacement
-  needs it recovered as below. A pass that was interrupted leaves a lock that also holds
-  the sweep up.
-* After any other interruption, never expire or steal `MAINT_doc_UNIT`. Stop and
-  fence all holders and their supervisors, including remote administrators.
+  purge may still have been on its way, the lock `MAINT_doc_UNIT` stays. Where it stopped as
+  it released the lock, the guard `MAINT_doc_UNIT=guard` stays too. Sweeps go on, but a
+  replacement and the two passes need both recovered as below. A pass that was interrupted
+  leaves a lock that also holds the sweep up.
+* After any other interruption, never expire or steal `MAINT_doc_UNIT` or its guard. Turn
+  the sweep off as above, then stop and fence all holders and their supervisors, including
+  remote administrators.
   Drain outstanding requests. If completion is uncertain, stop the server
   completely and restart it isolated with only the recovery administrator.
   Verify the bucket and settle any partial replacement under the existing
   lock. Only then use JetStream administration to delete that exact lock
-  stream, confirm deletion and resume work. If any step is uncertain,
-  leave the lock and cleanup disabled.
+  stream and confirm deletion, then the same for `MAINT_doc_UNIT=guard` if it
+  is there. The guard goes last, as it keeps a replacement out until the lock
+  is gone. Then resume work and turn the sweep on. If any step is uncertain,
+  leave the lock and the guard, and cleanup disabled.
 
 ### Records of the builder's reads
 

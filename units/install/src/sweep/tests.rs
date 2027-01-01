@@ -1,7 +1,7 @@
 //! On virtual time, with a hub that only counts.
 use super::*;
 use futures::channel::oneshot;
-use hgl_ai_kit::hub::nats::maintenance::Holder;
+use hgl_ai_kit::hub::nats::maintenance::{Busy, Holder};
 use std::cell::{Cell, RefCell};
 
 /// Goes with the time of the paused runtime.
@@ -37,6 +37,10 @@ struct Scripted {
     lines: RefCell<Vec<String>>,
     /// The service is asked to end during the call with this number.
     end: RefCell<Option<(usize, oneshot::Sender<()>)>>,
+    /// What one page of each pass of a unit does, or why it fails.
+    passes: RefCell<BTreeMap<&'static str, std::result::Result<u64, &'static str>>>,
+    /// What was last kept for doctor.
+    kept: RefCell<String>,
     start: Option<Instant>,
 }
 
@@ -106,13 +110,18 @@ impl Buckets for &Scripted {
         })
     }
 
-    async fn reclaim(&self, pass: &mut Pass<'_>, _: usize) -> Result<u64> {
-        assert!(pass.cursor.is_none());
+    async fn reclaim(&self, pass: &mut Pass<'_>, records: usize) -> Result<u64> {
+        assert!(pass.cursor.is_none() && records <= 10);
         self.called("pass".into(), 0);
-        Ok(0)
+        let unit = self.passes.borrow().get(pass.unit()).copied();
+        let purged = unit.unwrap_or(Ok(0)).map_err(anyhow::Error::msg)?;
+        // They take records of the bucket too.
+        self.purge(pass.unit(), purged as usize);
+        Ok(purged)
     }
 
-    fn keep(&self, _: &Record) -> Result<()> {
+    fn keep(&self, record: &Record) -> Result<()> {
+        self.kept.replace(serde_json::to_string(record)?);
         Ok(())
     }
 
@@ -161,22 +170,16 @@ async fn a_bucket_with_a_busy_lock_is_passed_over_and_the_others_go_on() {
     assert_eq!(hub.names(), round);
     let purged: Vec<_> = hub.calls.borrow().iter().map(|call| call.2).collect();
     assert_eq!(purged, [100, 50, 0, 30, 0, 0]);
-    // The pause between the rounds.
+    // The pause between the rounds, then the allowance at the start and after the busy one.
     let calls = hub.calls.borrow();
-    assert!(calls[5].0 - calls[4].0 >= Duration::from_secs(600));
-    assert!(calls[5].0 < Duration::from_secs(605));
+    assert!((602..603).contains(&(calls[5].0 - calls[4].0).as_secs()));
 
     let of = |unit: &str| &record.buckets[unit];
     assert!(of("forge").swept.is_some() && of("forge").trouble.is_none());
     let busy = of("coordinator");
     assert!(busy.swept.is_none());
     let trouble = busy.trouble.as_ref().unwrap();
-    assert!(
-        trouble.held
-            && trouble
-                .why
-                .contains("MAINT_doc_coordinator is held by another")
-    );
+    assert!(trouble.contains("MAINT_doc_coordinator is held by another"));
     // Once in the log, however many rounds find it so.
     let lines = hub.lines.borrow();
     let over = lines.iter().filter(|l| l.contains("passed over"));
@@ -203,13 +206,78 @@ async fn many_markers_take_their_time_at_the_default_pace() {
 #[tokio::test(start_paused = true)]
 async fn a_slower_pace_holds_over_all_buckets() {
     let mut hub = Scripted::default();
-    hub.settings.borrow_mut().purges_a_second = 5;
+    hub.settings.borrow_mut().purges_a_second = 10;
     hub.markers
         .borrow_mut()
         .extend(UNITS.map(|unit| (unit, 100)));
-    // A call of each, one pass of two of them and two of the coordinator.
-    let (_, took) = run_until(&mut hub, 7).await;
-    assert!((60..62).contains(&took.as_secs()), "{took:?}");
+    // Ten calls of each, one pass of two of them and two of the coordinator.
+    let (_, took) = run_until(&mut hub, 34).await;
+    assert!((34..37).contains(&took.as_secs()), "{took:?}");
+    // In no second more than it allows, also not within one call.
+    let calls = hub.calls.borrow();
+    for (i, (at, ..)) in calls.iter().enumerate() {
+        let near = calls[i..]
+            .iter()
+            .take_while(|call| call.0 < *at + Duration::from_secs(1));
+        assert!(near.map(|call| call.2).sum::<u64>() <= 10);
+    }
+}
+
+/// A service that is started again and again begins no call before the allowance of the one
+/// before it is over, and goes on with the bucket that waits longest.
+#[tokio::test(start_paused = true)]
+async fn a_start_waits_for_its_allowance_and_begins_with_the_oldest() {
+    let mut hub = Scripted::default();
+    let (end, asked) = oneshot::channel();
+    let start = Instant::now();
+    hub.start = Some(start);
+    hub.end = RefCell::new(Some((1, end)));
+    let clock = Virtual(start);
+    let bucket = |swept: Option<u64>| Bucket {
+        since: clock.now(),
+        swept: swept.map(|hours| clock.now() - Duration::from_secs(3600 * hours)),
+        trouble: None,
+    };
+    let buckets = [("builder", 1), ("coordinator", 3), ("forge", 2)]
+        .map(|(unit, hours)| (unit.to_owned(), bucket(Some(hours))));
+    let record = Record {
+        buckets: buckets.into(),
+    };
+    let stop = Box::pin(async { asked.await.unwrap() });
+    let mut service = Service::new(&hub, &clock, stop, &UNITS, record).unwrap();
+    service.run().await.unwrap();
+    assert_eq!(hub.names(), ["coordinator"]);
+    assert!(hub.calls.borrow()[0].0 >= Duration::from_secs(1));
+}
+
+/// Doctor counts from there, whether its turn ever comes or not.
+#[tokio::test(start_paused = true)]
+async fn each_bucket_is_on_record_before_the_first_call() {
+    let mut hub = Scripted::default();
+    hub.markers.borrow_mut().insert("builder", 1000);
+    run_until(&mut hub, 1).await;
+    let record: Record = serde_json::from_str(&hub.kept.borrow()).unwrap();
+    assert!(record.buckets.keys().eq(UNITS));
+    let later = Virtual(Instant::now()).at(Duration::from_secs(25 * 3600));
+    let none = Locks::new();
+    let rows = rows(
+        &Settings::default(),
+        &UNITS,
+        Some(&record),
+        Some(&none),
+        later,
+    );
+    assert_eq!(rows.len(), 3);
+    assert!(rows.iter().all(|row| row.line().starts_with("warn")));
+}
+
+/// Each answer as late as it may be. The kit sends eight purges at once and waits 10 s for
+/// them; for each record of a pass it asks up to five things, and the client waits 5 s.
+#[test]
+fn a_stop_waits_for_the_longest_call() {
+    let sweep = (RECORDS.div_ceil(8) + 20) * 10;
+    let pass = (PASS_RECORDS * 5 + 10) * 5;
+    assert!(u64::from(sweep.max(pass)) < STOP.as_secs());
 }
 
 #[tokio::test(start_paused = true)]
@@ -218,7 +286,7 @@ async fn another_command_with_the_hubs_directory_only_delays_it() {
     hub.taken.set(5);
     let (record, took) = run_until(&mut hub, 7).await;
     assert_eq!(hub.names()[0], "builder");
-    assert!((5..7).contains(&took.as_secs()), "{took:?}");
+    assert!((6..8).contains(&took.as_secs()), "{took:?}");
     assert!(record.buckets.values().all(|b| b.trouble.is_none()));
 }
 
@@ -235,6 +303,7 @@ async fn a_bucket_that_is_left_out_is_not_touched() {
 async fn the_log_has_a_line_after_the_first_round_and_then_once_a_day() {
     let mut hub = Scripted::default();
     hub.markers.borrow_mut().insert("builder", 250);
+    hub.passes.borrow_mut().insert("builder", Ok(4));
     hub.settings.borrow_mut().pause_seconds = 3600;
     // Two calls more in the first round, then 7 in each of 25 rounds.
     run_until(&mut hub, 2 + 7 * 26).await;
@@ -245,7 +314,7 @@ async fn the_log_has_a_line_after_the_first_round_and_then_once_a_day() {
     };
     for part in [
         "20270101T0000",
-        "10 keys (260 before), 20 messages, 1000 bytes, 250 markers purged",
+        "10 keys (260 before), 20 messages, 1000 bytes, 250 markers purged, 4 records purged by stuck",
         "picture 250 records 2500 bytes",
     ] {
         assert!(first.contains(part), "{part}: {first}");
@@ -253,57 +322,136 @@ async fn the_log_has_a_line_after_the_first_round_and_then_once_a_day() {
     assert!(second.contains(" 0 markers purged") && !second.contains("picture"));
 }
 
+/// The line is of the whole turn: what the passes took is in its figures too.
+#[tokio::test(start_paused = true)]
+async fn the_line_is_written_after_the_passes_also_where_one_fails() {
+    let mut hub = Scripted::default();
+    hub.markers
+        .borrow_mut()
+        .extend([("builder", 105), ("forge", 105)]);
+    hub.settings.borrow_mut().purges_a_second = 50;
+    hub.passes
+        .borrow_mut()
+        .extend([("coordinator", Ok(3)), ("forge", Err("no answer"))]);
+    run_until(&mut hub, 12).await;
+    let lines = hub.lines.borrow();
+    let says = |unit: &str, part: &str| {
+        let line = lines.iter().find(|l| l.contains(&format!(" {unit}: ")));
+        assert!(line.unwrap().contains(part), "{part}: {lines:?}");
+    };
+    says(
+        "builder",
+        "105 markers purged, 0 records purged by stuck; read",
+    );
+    says(
+        "coordinator",
+        "3 records purged by evidence, 3 records purged by stuck",
+    );
+    says("forge", "105 markers purged, passes not finished; read");
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("forge: passed over: no answer"))
+    );
+}
+
+#[test]
+fn every_family_is_named_the_largest_first() {
+    let family = |i: u64| Family {
+        records: i,
+        bytes: 1,
+    };
+    let all = (1..=30).map(|i| (format!("f{i}"), family(i))).collect();
+    let line = shown(all);
+    assert_eq!(line.split(", ").count(), 30);
+    assert!(
+        line.starts_with("f30 30 records 1 bytes, f29 ") && line.ends_with("f1 1 records 1 bytes")
+    );
+}
+
 #[test]
 fn doctor_says_when_and_warns_after_a_day() {
     let now: Time = "2027-01-03T12:00:00Z".parse().unwrap();
     let ago = |hours: u64| now - Duration::from_secs(hours * 3600);
-    let bucket = |swept: Option<u64>, trouble: Option<(&str, bool)>| Bucket {
+    let bucket = |swept: Option<u64>, trouble: Option<&str>| Bucket {
         since: ago(100),
         swept: swept.map(ago),
-        trouble: trouble.map(|(why, held)| Trouble {
-            why: why.into(),
-            held,
-        }),
-        lock_kept: false,
+        trouble: trouble.map(Into::into),
     };
-    let row = |bucket: Bucket| {
+    let one = |bucket: Bucket, locks: Option<&Locks>| {
         let record = Record {
             buckets: BTreeMap::from([("builder".to_owned(), bucket)]),
         };
-        let rows = rows(&Settings::default(), &["builder"], Some(&record), now);
+        let rows = rows(
+            &Settings::default(),
+            &["builder"],
+            Some(&record),
+            locks,
+            now,
+        );
         assert_eq!(rows.len(), 1);
         rows[0].line()
     };
+    let none = Locks::new();
+    let row = |bucket| one(bucket, Some(&none));
     let fine = row(bucket(Some(24), None));
     assert!(
         fine.starts_with("ok") && fine.contains("20270102T120000Z"),
         "{fine}"
     );
     // One failure is no news while the last round is young.
-    assert!(row(bucket(Some(1), Some(("no answer", false)))).starts_with("ok"));
+    assert!(row(bucket(Some(1), Some("no answer"))).starts_with("ok"));
     for (late, says) in [
         (bucket(Some(25), None), "20270102T110000Z"),
         (bucket(None, None), "not gone over since 20261230T080000Z"),
-        (bucket(Some(25), Some(("no answer", false))), "no answer"),
-        (
-            bucket(Some(1), Some(("held by X", true))),
-            "held up: held by X",
-        ),
+        (bucket(Some(25), Some("no answer")), "no answer"),
     ] {
         let line = row(late);
         assert!(line.starts_with("warn") && line.contains(says), "{line}");
     }
-    let mut kept = bucket(Some(1), None);
-    kept.lock_kept = true;
-    assert!(row(kept).contains("MAINT_doc_builder"));
+    // Without the hub nobody can look whether that lock is still there.
+    let line = one(bucket(Some(1), Some("held by X")), None);
+    assert!(line.starts_with("warn") && line.contains("held by X"));
 
-    let without = rows(&Settings::default(), &["builder"], None, now);
-    assert!(without[0].line().contains("has not begun"));
+    // What is there now is named at any age.
+    let lock = |name: &str, subject: &str| Lock {
+        name: name.into(),
+        subject: subject.into(),
+        since: ago(2),
+    };
+    let two = vec![
+        lock("MAINT_doc_builder", "_maintenance.sweep.abc"),
+        lock("MAINT_doc_builder=guard", "_maintenance.guard.doc_builder"),
+    ];
+    let other = vec![lock("MAINT_doc_builder", "_maintenance.def")];
+    for (held, parts) in [
+        (two, ["the sweep abc", "MAINT_doc_builder=guard is held"]),
+        (other, ["holder def", "it holds the sweep up"]),
+    ] {
+        let locks = Locks::from([("builder".to_owned(), held)]);
+        for (hours, late) in [(1, false), (25, true)] {
+            let line = one(bucket(Some(hours), Some("why")), Some(&locks));
+            assert!(line.starts_with("warn"), "{line}");
+            assert!(parts.iter().all(|part| line.contains(part)), "{line}");
+            assert!(line.contains("20270103T100000Z"), "{line}");
+            assert_eq!(line.contains("over a day ago"), late, "{line}");
+        }
+    }
+
+    let empty = Record::default();
+    let without = |record| {
+        let all = rows(&Settings::default(), &["builder"], record, Some(&none), now);
+        assert_eq!(all.len(), 1);
+        all[0].line()
+    };
+    assert!(without(None).contains("has not begun"));
+    let line = without(Some(&empty));
+    assert!(line.starts_with("warn") && line.contains("not on the service's record"));
     let left_out = Settings {
         leave_out: BTreeSet::from(["builder".to_owned()]),
         ..Default::default()
     };
-    let out = rows(&left_out, &["builder"], Some(&Record::default()), now);
+    let out = rows(&left_out, &["builder"], Some(&empty), Some(&none), now);
     assert!(out[0].line().contains("builder left out"));
 }
 
@@ -319,7 +467,8 @@ fn settings_have_defaults_and_bounds() {
     assert_eq!(of(&toml::to_string(&some).unwrap()).unwrap(), some);
     for bad in [
         "marker_hours = 11",
-        "purges_a_second = 0",
+        "purges_a_second = 9",
+        "purges_a_second = 1001",
         "pause_seconds = 0",
         "pause_seconds = 43201",
         "leave_out = ['missing']",

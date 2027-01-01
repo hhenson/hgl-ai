@@ -10,13 +10,13 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, ensure};
-use async_nats::jetstream::Context;
+use async_nats::jetstream::{Context, ErrorCode, context::GetStreamErrorKind};
 use hgl_ai_kit::{
-    Check, Clock, Time, UtcClock,
+    Check, Clock, ScriptedClock, Time, UtcClock,
     clock::utc_stamp,
     hub::nats::{
         bucket,
-        maintenance::{BucketMaintenance, Busy, Family, Resume, Sweep, Swept},
+        maintenance::{BucketMaintenance, Family, Resume, Sweep, Swept},
     },
     testing::layout::Layout,
 };
@@ -45,14 +45,22 @@ const RECORD: &str = ".local/state/hgl-v3/sweep.json";
 const DAY: Duration = Duration::from_secs(86_400);
 /// After which the kit takes the lock of a sweep that stopped.
 const RECOVER: Duration = Duration::from_secs(600);
-/// Records of one call. At the default rate its purges are those of one second.
-const RECORDS: std::ops::RangeInclusive<usize> = 100..=1000;
+/// Records of one call of the sweep at most. It purges one key for each at most, and never
+/// more than the settings allow in a second.
+const RECORDS: u32 = 100;
+/// The same of a pass, which asks the hub up to five things for each record, one by one.
+const PASS_RECORDS: u32 = 10;
+/// How long a stop waits for the call under way, which is not cut off: that would leave the
+/// bucket's lock. It is more than a call takes whose every answer is the slowest one that is
+/// still taken, see the test `a_stop_waits_for_the_longest_call`.
+pub const STOP: Duration = Duration::from_secs(600);
 /// Between two calls at least, so that the services and other commands get their turn.
 const GAP: Duration = Duration::from_millis(50);
 /// Until the hub's directory is asked for again, which another command has alone.
 const AGAIN: Duration = Duration::from_secs(1);
-/// Families of keys that the log names, the largest first.
-const FAMILIES: usize = 20;
+/// Before each round, which is the allowance that a service before this one, or a round that
+/// failed, may have used.
+const ALLOWANCE: Duration = Duration::from_secs(1);
 
 /// `[sweep]` of the hub's profile.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -95,7 +103,7 @@ impl Settings {
         for (name, given, range) in [
             // The kit takes none younger than twelve hours.
             ("marker_hours", self.marker_hours, 12..=8760),
-            ("purges_a_second", self.purges_a_second, 1..=10_000),
+            ("purges_a_second", self.purges_a_second, 10..=1000),
             // Doctor warns after a day without a round.
             ("pause_seconds", self.pause_seconds, 1..=43_200),
         ] {
@@ -117,8 +125,8 @@ impl Settings {
         Ok(())
     }
 
-    fn records(&self) -> usize {
-        (self.purges_a_second as usize).clamp(*RECORDS.start(), *RECORDS.end())
+    fn records(&self) -> u32 {
+        self.purges_a_second.min(RECORDS)
     }
 
     /// How long so many purges are to take.
@@ -135,30 +143,12 @@ struct Record {
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Bucket {
-    /// When its turn first came.
+    /// From when on the service was to sweep it.
     since: Time,
     /// When the sweep last came to its end.
     swept: Option<Time>,
     /// What stopped its last turn.
-    trouble: Option<Trouble>,
-    /// The lock had to stay, so nothing may replace the bucket.
-    lock_kept: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-struct Trouble {
-    why: String,
-    /// Another holder has the bucket's lock.
-    held: bool,
-}
-
-impl Trouble {
-    fn of(e: &anyhow::Error) -> Self {
-        Self {
-            why: format!("{e:#}"),
-            held: e.downcast_ref::<Busy>().is_some(),
-        }
-    }
+    trouble: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -230,8 +220,9 @@ struct Turn<'a, P> {
     families: Option<BTreeMap<String, Family>>,
     /// Its size before the first call.
     before: Option<Size>,
-    /// Markers since the last line of the log on it.
+    /// Markers since the last line of the log on it, and the records that each pass purged.
     markers: u64,
+    passed: BTreeMap<&'static str, u64>,
     said: Option<Instant>,
 }
 
@@ -262,6 +253,7 @@ impl<'a, B: Buckets, S: Future<Output = ()> + Unpin> Service<'a, B, S> {
                 families: Some(BTreeMap::new()),
                 before: None,
                 markers: 0,
+                passed: BTreeMap::new(),
                 said: None,
             })
         });
@@ -309,44 +301,66 @@ impl<'a, B: Buckets, S: Future<Output = ()> + Unpin> Service<'a, B, S> {
         Err(End::Asked)
     }
 
-    /// After a call that began at `from` and did so many purges.
-    async fn pace(&mut self, from: Instant, settings: &Settings, purges: u64) -> Result<(), End> {
-        let left = settings.time_of(purges).saturating_sub(from.elapsed());
-        self.wait(left.max(GAP)).await
+    /// After a call that did so many purges. When in the call is not known, so its own time
+    /// does not count, and no second has more than its allowance.
+    async fn pace(&mut self, settings: &Settings, purges: u64) -> Result<(), End> {
+        self.wait(settings.time_of(purges).max(GAP)).await
+    }
+
+    /// Put each bucket that is to be swept on record, also one whose turn never comes.
+    fn track(&mut self, settings: &Settings) {
+        let since = self.clock.now();
+        for turn in &self.turns {
+            if settings.leave_out.contains(turn.unit) {
+                self.record.buckets.remove(turn.unit);
+                continue;
+            }
+            let bucket = self.record.buckets.entry(turn.unit.to_owned());
+            bucket.or_insert(Bucket {
+                since,
+                swept: None,
+                trouble: None,
+            });
+        }
+        self.keep();
     }
 
     async fn round(&mut self) -> Result<(), End> {
+        let settings = self.hub.settings()?;
+        self.track(&settings);
+        self.wait(ALLOWANCE).await?;
+        // The one that waits longest comes first, so a service that is often started again
+        // gets to each.
+        let record = &self.record.buckets;
+        self.turns
+            .sort_by_key(|turn| record.get(turn.unit).and_then(|b| b.swept));
         for i in 0..self.turns.len() {
             // Read at each bucket, so that a change does not wait for a long round.
             let settings = self.hub.settings()?;
+            self.track(&settings);
             let unit = self.turns[i].unit;
             if settings.leave_out.contains(unit) {
-                self.record.buckets.remove(unit);
                 continue;
             }
-            let now = self.clock.now();
-            let bucket = self.record.buckets.entry(unit.to_owned());
-            bucket.or_insert(Bucket {
-                since: now,
-                swept: None,
-                trouble: None,
-                lock_kept: false,
-            });
             let trouble = match self.turn(i, &settings).await {
                 Ok(()) => None,
                 Err(End::Asked) => return Err(End::Asked),
                 // The others go on.
-                Err(End::Failed(e)) => Some(Trouble::of(&e)),
+                Err(End::Failed(e)) => Some(format!("{e:#}")),
             };
-            let bucket = self.record.buckets.get_mut(unit).expect("made above");
+            let bucket = self.record.buckets.get_mut(unit).expect("tracked above");
             let news = trouble
                 .clone()
                 .filter(|t| bucket.trouble.as_ref() != Some(t));
             bucket.trouble = trouble;
             if let Some(news) = news {
-                self.say(&format!("{unit}: passed over: {}", news.why));
+                self.say(&format!("{unit}: passed over: {news}"));
             }
             self.keep();
+            if self.record.buckets[unit].trouble.is_some() {
+                // What a call that failed had purged is not known.
+                self.wait(ALLOWANCE).await?;
+            }
         }
         Ok(())
     }
@@ -365,10 +379,11 @@ impl<'a, B: Buckets, S: Future<Output = ()> + Unpin> Service<'a, B, S> {
         let how = Sweep {
             min_age: Duration::from_secs(u64::from(settings.marker_hours) * 3600),
             recover_after: RECOVER,
-            records: settings.records().try_into().expect("at least one"),
+            records: (settings.records() as usize)
+                .try_into()
+                .expect("at least one"),
         };
         let lock_kept = loop {
-            let from = Instant::now();
             let page = match self.hub.sweep(unit, how, self.turns[i].place).await {
                 Err(e) if in_use(&e) => {
                     self.wait(AGAIN).await?;
@@ -386,7 +401,7 @@ impl<'a, B: Buckets, S: Future<Output = ()> + Unpin> Service<'a, B, S> {
                     family.bytes += read.bytes;
                 }
             }
-            self.pace(from, settings, page.markers).await?;
+            self.pace(settings, page.markers).await?;
             if page.end {
                 break page.lock_kept;
             }
@@ -398,13 +413,18 @@ impl<'a, B: Buckets, S: Future<Output = ()> + Unpin> Service<'a, B, S> {
             .get_mut(unit)
             .expect("made by the round");
         bucket.swept = Some(now);
-        bucket.lock_kept = lock_kept;
-        self.report(i).await?;
         // They need the lock for themselves, and it is known to stay.
-        if !lock_kept {
-            self.passes(i, settings).await?;
+        let passes = if lock_kept {
+            Ok(())
+        } else {
+            self.passes(i, settings).await
+        };
+        if matches!(passes, Err(End::Asked)) {
+            return passes;
         }
-        Ok(())
+        let left = (lock_kept || passes.is_err()).then_some("passes not finished");
+        self.report(i, left).await?;
+        passes
     }
 
     async fn size(&mut self, unit: &str) -> Result<Size, End> {
@@ -420,17 +440,20 @@ impl<'a, B: Buckets, S: Future<Output = ()> + Unpin> Service<'a, B, S> {
     async fn passes(&mut self, i: usize, settings: &Settings) -> Result<(), End> {
         for p in 0..self.turns[i].passes.len() {
             loop {
-                let from = Instant::now();
-                let pass = &mut self.turns[i].passes[p];
-                let purged = match self.hub.reclaim(pass, settings.records()).await {
+                let turn = &mut self.turns[i];
+                let pass = &mut turn.passes[p];
+                let records = settings.purges_a_second.min(PASS_RECORDS);
+                let purged = match self.hub.reclaim(pass, records as usize).await {
                     Err(e) if in_use(&e) => {
                         self.wait(AGAIN).await?;
                         continue;
                     }
                     purged => purged?,
                 };
+                *turn.passed.entry(pass.kind()).or_default() += purged;
                 let end = pass.cursor.is_none();
-                self.pace(from, settings, purged).await?;
+                // It says what went, and not how often it asked for a purge.
+                self.pace(settings, records.into()).await?;
                 if end {
                     break;
                 }
@@ -439,8 +462,8 @@ impl<'a, B: Buckets, S: Future<Output = ()> + Unpin> Service<'a, B, S> {
         Ok(())
     }
 
-    /// The line on a bucket, once the sweep has first come to its end and then once a day.
-    async fn report(&mut self, i: usize) -> Result<(), End> {
+    /// The line on a bucket, after its first whole turn and then once a day.
+    async fn report(&mut self, i: usize, left: Option<&str>) -> Result<(), End> {
         if self.turns[i].said.is_some_and(|at| at.elapsed() < DAY) {
             return Ok(());
         }
@@ -457,6 +480,12 @@ impl<'a, B: Buckets, S: Future<Output = ()> + Unpin> Service<'a, B, S> {
              markers purged",
             earlier.keys
         );
+        for (pass, records) in std::mem::take(&mut turn.passed) {
+            line += &format!(", {records} records purged by {pass}");
+        }
+        if let Some(left) = left {
+            line += &format!(", {left}");
+        }
         if let Some(families) = families {
             line += &format!("; read {}", shown(families));
         }
@@ -468,15 +497,11 @@ impl<'a, B: Buckets, S: Future<Output = ()> + Unpin> Service<'a, B, S> {
 fn shown(families: BTreeMap<String, Family>) -> String {
     let mut all: Vec<_> = families.into_iter().collect();
     all.sort_by_key(|(_, f)| std::cmp::Reverse(f.records));
-    let more = all.len().saturating_sub(FAMILIES);
-    let named = all.iter().take(FAMILIES).map(|(name, f)| {
+    let named = all.iter().map(|(name, f)| {
         let (records, bytes) = (f.records, f.bytes);
         format!("{name} {records} records {bytes} bytes")
     });
-    let mut out: Vec<_> = named.collect();
-    if more > 0 {
-        out.push(format!("{more} families more"));
-    }
+    let out: Vec<_> = named.collect();
     if out.is_empty() {
         return "no record old enough".into();
     }
@@ -576,6 +601,15 @@ fn units(layout: &Layout) -> Vec<&str> {
     plan::with_buckets(layout).map(String::as_str).collect()
 }
 
+/// Whether this is the fixture's program, to which each marker is old enough: no test can
+/// wait for that.
+fn of_the_fixture() -> bool {
+    #[cfg(test)]
+    return false;
+    #[cfg(not(test))]
+    crate::FIXTURE_KEPT_KEYS
+}
+
 /// The service itself.
 pub async fn run(home: &Path) -> Result<()> {
     let (_, profile) = plan::profile(home)?;
@@ -584,6 +618,8 @@ pub async fn run(home: &Path) -> Result<()> {
         let held = maintenance::shared(home)?;
         Ok((held, plan::admin(&profile).await?))
     };
+    let ahead = ScriptedClock::new(UtcClock.now() + 2 * DAY);
+    let clock: &dyn Clock = if of_the_fixture() { &ahead } else { &UtcClock };
     let mut term = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let stop = Box::pin(async move {
@@ -592,27 +628,81 @@ pub async fn run(home: &Path) -> Result<()> {
             _ = interrupt.recv() => {}
         }
     });
-    let hub = Installed::new(home, connect, &UtcClock);
+    let hub = Installed::new(home, connect, clock);
     let record = kept(&hub.managed(), home).ok().flatten();
     let record = record.unwrap_or_default();
-    Service::new(hub, &UtcClock, stop, &units(&layout), record)?
+    Service::new(hub, clock, stop, &units(&layout), record)?
         .run()
         .await
 }
 
-/// Doctor's rows on the hub's host.
-pub fn checks(host: &Host) -> Vec<Check> {
-    let read = || {
-        let layout = crate::hub::contracts()?;
-        let settings = Settings::read(&host.managed, &host.base)?;
-        let record = kept(&host.managed, &host.home)?;
-        anyhow::Ok(rows(
-            &settings,
-            &units(&layout),
-            record.as_ref(),
-            UtcClock.now(),
-        ))
-    };
+/// A stream that keeps a bucket from being replaced, swept or passed over.
+#[derive(Debug, PartialEq)]
+struct Lock {
+    name: String,
+    /// What takes no record of a unit, and says who made it.
+    subject: String,
+    since: Time,
+}
+
+impl Lock {
+    /// Whose it is, by the words of the kit (kit/README.md, "Kit documents").
+    fn held(&self) -> String {
+        let (whose, so) = match self.subject.strip_prefix("_maintenance.") {
+            Some(id) if id.starts_with("guard.") => (
+                "a sweep that was interrupted as it released the lock".to_owned(),
+                "sweeps go on, a replacement and the two passes wait until it is recovered",
+            ),
+            Some(id) if id.starts_with("sweep.") => (
+                format!("the sweep {}", &id["sweep.".len()..]),
+                "a later sweep takes it over, a replacement and the two passes wait",
+            ),
+            other => (
+                format!(
+                    "holder {}, a replacement, a restore or an interrupted pass",
+                    other.unwrap_or(&self.subject)
+                ),
+                "it holds the sweep up",
+            ),
+        };
+        let since = utc_stamp(self.since);
+        format!("{} is held since {since} by {whose}: {so}", self.name)
+    }
+}
+
+type Locks = BTreeMap<String, Vec<Lock>>;
+
+/// The locks that are there now. Doctor has the hub's directory, so the service is in no call
+/// and none is of its work.
+async fn locks(js: &Context, units: &[&str]) -> Result<Locks> {
+    let mut out = Locks::new();
+    for unit in units {
+        let lock = format!("MAINT_{}", bucket(unit));
+        for name in [lock.clone(), format!("{lock}=guard")] {
+            let stream = match js.get_stream(&name).await {
+                Ok(stream) => stream,
+                Err(e)
+                    if matches!(e.kind(), GetStreamErrorKind::JetStream(e)
+                        if e.error_code() == ErrorCode::STREAM_NOT_FOUND) =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
+            let info = stream.cached_info();
+            let nanos = info.created.unix_timestamp_nanos().try_into()?;
+            out.entry(unit.to_string()).or_default().push(Lock {
+                name,
+                subject: info.config.subjects.join(", "),
+                since: Time::from_timestamp_nanos(nanos),
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Doctor's rows on the hub's host. `js` is the administrator's, if the hub answers.
+pub async fn checks(host: &Host, js: Option<&Context>) -> Vec<Check> {
     let mut out = vec![];
     if components::stopped(&components::read(host, &[ROLE]), ROLE) {
         out.push(Check::warn(
@@ -624,69 +714,85 @@ pub fn checks(host: &Host) -> Vec<Check> {
             ),
         ));
     }
-    out.extend(
-        read()
-            .context("what the sweep did is not known")
-            .unwrap_or_else(|e| {
-                vec![Check::warn(
-                    "sweep",
-                    format!("{e:#}"),
-                    "read .local/state/hgl-v3/logs/sweep.log",
-                )]
-            }),
-    );
+    let read = async {
+        let layout = crate::hub::contracts()?;
+        let units = units(&layout);
+        let settings = Settings::read(&host.managed, &host.base)?;
+        let record = kept(&host.managed, &host.home)?;
+        let locks = match js {
+            Some(js) => Some(locks(js, &units).await.context("reading the locks")?),
+            None => None,
+        };
+        let now = UtcClock.now();
+        anyhow::Ok(rows(
+            &settings,
+            &units,
+            record.as_ref(),
+            locks.as_ref(),
+            now,
+        ))
+    };
+    let read = read.await.context("what the sweep did is not known");
+    out.extend(read.unwrap_or_else(|e| vec![Check::warn("sweep", format!("{e:#}"), LOG)]));
     out
 }
 
-fn rows(settings: &Settings, units: &[&str], record: Option<&Record>, now: Time) -> Vec<Check> {
-    const LOG: &str = "read .local/state/hgl-v3/logs/sweep.log";
-    const LOCK: &str = "see Document maintenance in the README of install";
-    let Some(record) = record else {
-        return vec![Check::warn(
+const LOG: &str = "read .local/state/hgl-v3/logs/sweep.log";
+
+/// Without `locks` the hub does not answer, and what stopped the last turn is said instead.
+fn rows(
+    settings: &Settings,
+    units: &[&str],
+    record: Option<&Record>,
+    locks: Option<&Locks>,
+    now: Time,
+) -> Vec<Check> {
+    let (mut fine, mut out) = (vec![], vec![]);
+    if record.is_none() {
+        out.push(Check::warn(
             "sweep",
             "it has not begun here",
             "the service needs install apply, and the program install staged",
-        )];
-    };
-    let (mut fine, mut out) = (vec![], vec![]);
+        ));
+    }
     for unit in units {
-        if settings.leave_out.contains(*unit) {
-            fine.push(format!("{unit} left out (leave_out of [sweep])"));
-            continue;
-        }
         let name = format!("sweep {unit}");
-        let Some(bucket) = record.buckets.get(*unit) else {
-            fine.push(format!("{unit} not begun"));
-            continue;
-        };
-        let when = match bucket.swept {
-            Some(at) => format!("last gone over {}", utc_stamp(at)),
-            None => format!("not gone over since {}", utc_stamp(bucket.since)),
-        };
-        let age = (now - bucket.swept.unwrap_or(bucket.since)).to_std();
-        let late = age.is_ok_and(|age| age > DAY);
-        match &bucket.trouble {
-            Some(trouble) if trouble.held => {
-                out.push(Check::warn(
-                    name,
-                    format!("{when}, held up: {}", trouble.why),
-                    LOCK,
-                ));
+        let held = locks.and_then(|locks| locks.get(*unit));
+        let held = held.map(|held| {
+            let held: Vec<_> = held.iter().map(Lock::held).collect();
+            held.join(". ")
+        });
+        let (when, late, trouble) = if settings.leave_out.contains(*unit) {
+            ("left out (leave_out of [sweep])".into(), false, None)
+        } else {
+            match record.and_then(|record| record.buckets.get(*unit)) {
+                Some(bucket) => {
+                    let when = match bucket.swept {
+                        Some(at) => format!("last gone over {}", utc_stamp(at)),
+                        None => format!("not gone over since {}", utc_stamp(bucket.since)),
+                    };
+                    let age = (now - bucket.swept.unwrap_or(bucket.since)).to_std();
+                    let late = age.is_ok_and(|age| age > DAY);
+                    (when, late, bucket.trouble.as_ref())
+                }
+                // The service puts each on record as it starts, and at each bucket.
+                None => ("not on the service's record".into(), record.is_some(), None),
             }
-            Some(trouble) if late => {
-                out.push(Check::warn(name, format!("{when}: {}", trouble.why), LOG));
-            }
-            _ if late => out.push(Check::warn(name, when, LOG)),
-            _ if bucket.lock_kept => out.push(Check::warn(
+        };
+        let trouble = trouble.filter(|_| late || locks.is_none());
+        if let Some(held) = held {
+            let late = if late { ", over a day ago" } else { "" };
+            out.push(Check::warn(
                 name,
-                format!(
-                    "{when}. An interrupted sweep left the lock MAINT_{}, so nothing may \
-                     replace the bucket. Sweeps go on",
-                    hgl_ai_kit::hub::nats::bucket(unit)
-                ),
-                LOCK,
-            )),
-            _ => fine.push(format!("{unit} {when}")),
+                format!("{when}{late}. {held}"),
+                "see Document maintenance in the README of install",
+            ));
+        } else if let Some(why) = trouble {
+            out.push(Check::warn(name, format!("{when}: {why}"), LOG));
+        } else if late {
+            out.push(Check::warn(name, when, LOG));
+        } else if record.is_some() {
+            fine.push(format!("{unit} {when}"));
         }
     }
     if !fine.is_empty() {

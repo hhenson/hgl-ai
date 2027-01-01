@@ -20,6 +20,9 @@ mod mounted;
 mod pins;
 #[path = "tests/reload.rs"]
 mod reload;
+#[cfg(target_os = "linux")]
+#[path = "tests/swept.rs"]
+mod swept;
 
 fn write(path: &Path, data: &str) -> Result<()> {
     fs::write(path, data)?;
@@ -1022,11 +1025,17 @@ async fn removal_checks_deliveries_before_revocation_and_recovers_after_restart(
     assert!(run(&p, &manager, Mode::Apply).await.is_err());
     assert!(intent.exists() && key.exists());
     assert_eq!(js.get_stream("REQ").await?.cached_info().state.messages, 2);
+    // The installer that began the removal knew no sweep.
+    let unit = paths.unit(sweep::ROLE);
+    fs::remove_file(&unit)?;
+    p.sweep = Some(sweep::Settings::of(Some("marker_hours = 48"))?);
     run(&p, &manager, Mode::RecoverRemoval).await?;
+    assert!(!unit.exists() && !paths.root.join(sweep::FILE).exists());
     assert!(!intent.exists() && !key.exists());
     assert!(req.consumer_info("req_bridge~two").await.is_err());
     assert_eq!(js.get_stream("REQ").await?.cached_info().state.messages, 1);
     run(&p, &manager, Mode::Apply).await?;
+    assert!(unit.exists() && paths.root.join(sweep::FILE).exists());
     assert_eq!(manager.starts.get(), 2);
     Ok(())
 }

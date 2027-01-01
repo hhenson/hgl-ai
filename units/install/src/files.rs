@@ -109,7 +109,12 @@ impl DirectoryLock {
         const LIMIT: Duration = Duration::from_secs(30);
         // Less than the sweep leaves between two calls.
         const EVERY: Duration = Duration::from_millis(10);
-        let end = Instant::now() + LIMIT;
+        Self::after(file, LIMIT, || std::thread::sleep(EVERY))
+    }
+
+    /// `pause` is called each time that others share it.
+    fn after(file: File, limit: Duration, mut pause: impl FnMut()) -> Result<Self> {
+        let end = Instant::now() + limit;
         loop {
             let busy = match file.try_lock() {
                 Ok(()) => return Ok(Self(file)),
@@ -121,7 +126,7 @@ impl DirectoryLock {
                 return Err(busy.into());
             }
             file.unlock()?;
-            std::thread::sleep(EVERY);
+            pause();
         }
     }
 

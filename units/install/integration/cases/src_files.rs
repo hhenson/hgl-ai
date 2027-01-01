@@ -19,14 +19,22 @@ mod fixtures {
         use hgl_ai_kit::testing::hub_process::OwnedDir;
         let dir = OwnedDir::new("after-shared")?;
         let open = || File::open(dir.path());
-        let shared = DirectoryLock::shared(open()?)?;
-        let file = open()?;
-        let waits = std::thread::spawn(move || DirectoryLock::after_shared(file));
-        drop(shared);
-        let alone = waits.join().unwrap()?;
+        let (mut shared, mut paused) = (Some(DirectoryLock::shared(open()?)?), 0);
+        // It goes only once the command has found it there, twice.
+        let alone = DirectoryLock::after(open()?, Duration::from_secs(3600), || {
+            paused += 1;
+            if paused == 2 {
+                shared = None;
+            }
+        })?;
+        assert_eq!(paused, 2);
         assert!(DirectoryLock::after_shared(open()?).is_err());
         drop(alone);
-        DirectoryLock::after_shared(open()?)?;
+        // At the limit it gives up, and leaves the lock to those that share it.
+        let _shared = DirectoryLock::shared(open()?)?;
+        let over = DirectoryLock::after(open()?, Duration::ZERO, || unreachable!());
+        assert!(over.is_err());
+        DirectoryLock::shared(open()?)?;
         Ok(())
     }
 }

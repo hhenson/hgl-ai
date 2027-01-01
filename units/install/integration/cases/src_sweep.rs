@@ -112,4 +112,75 @@ mod fixtures {
         assert!(record.buckets["forge"].swept.is_some());
         Ok(())
     }
+
+    /// Doctor sees the kit's own locks, and says whose each is.
+    #[tokio::test]
+    async fn doctor_names_each_lock_and_guard_that_is_there_now() -> Result<()> {
+        use async_nats::jetstream::stream::Config;
+        let layout = crate::hub::contracts()?;
+        let units = ["coordinator", "forge", "state"];
+        let live = LaidOut::start(&layout, &units).await;
+        let js = live.admin();
+        assert!(locks(js, &units).await?.is_empty());
+
+        let other = BucketMaintenance::acquire(js, "coordinator").await?;
+        // As the kit's sweep leaves them that stopped as it released its lock.
+        let id = "0123456789abcdef";
+        for (name, subject) in [
+            ("MAINT_doc_forge", format!("_maintenance.sweep.{id}")),
+            (
+                "MAINT_doc_forge=guard",
+                "_maintenance.guard.doc_forge".to_owned(),
+            ),
+        ] {
+            js.create_stream(Config {
+                name: name.into(),
+                subjects: vec![subject],
+                ..Default::default()
+            })
+            .await?;
+        }
+        let now = UtcClock.now();
+        let record = Record {
+            buckets: units
+                .map(|unit| {
+                    let bucket = Bucket {
+                        since: now,
+                        swept: Some(now),
+                        trouble: None,
+                    };
+                    (unit.to_owned(), bucket)
+                })
+                .into(),
+        };
+        let found = locks(js, &units).await?;
+        let rows = rows(
+            &Settings::default(),
+            &units,
+            Some(&record),
+            Some(&found),
+            now,
+        );
+        let [fine, coordinator, forge] = &rows[..] else {
+            panic!("{rows:?}");
+        };
+        assert!(fine.line().starts_with("ok") && fine.line().contains("state last gone over"));
+        for (row, parts) in [
+            (
+                coordinator,
+                ["MAINT_doc_coordinator is held since", "holds the sweep up"],
+            ),
+            (
+                forge,
+                [&format!("by the sweep {id}"), "MAINT_doc_forge=guard"],
+            ),
+        ] {
+            let line = row.line();
+            assert!(line.starts_with("warn"), "{line}");
+            assert!(parts.iter().all(|part| line.contains(part)), "{line}");
+        }
+        other.finish().await?;
+        assert!(!locks(js, &units).await?.contains_key("coordinator"));
+        Ok(())
+    }
 }

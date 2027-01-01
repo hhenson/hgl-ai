@@ -1,11 +1,11 @@
 //! One fresh checkout per request. Git and each PowerShell step run under
 //! the same cancellation and job cleanup rules as prepared work.
-use super::{BuilderRoot, Checkout, Directory, Inspect, Outcome, execute};
+use super::{BuilderRoot, Checkout, Directory, End, Inspect, Limits, Outcome, execute};
 use crate::{
     Need, Recipe, Step,
     build::{BuildStatus, Platform},
     pieces::stream,
-    recipe::{ARTIFACT_FILES, ARTIFACT_LIMIT, wildcard},
+    recipe::{ARTIFACT_FILES, ARTIFACT_LIMIT, DEFAULT_TIME, wildcard},
     revision::check_head,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -99,16 +99,18 @@ impl Build<'_> {
         if let Some((_, unit)) = expected {
             fetch.arg(unit).arg(self.output.path().join("unit-version"));
         }
-        let result = execute(
-            &mut fetch,
-            crate::recipe::DEFAULT_MEMCAP_GB << 30,
-            checkout,
-            stop,
-            || Ok(()),
-        )?;
+        let limits = Limits {
+            bytes: crate::recipe::DEFAULT_MEMCAP_GB << 30,
+            time: crate::config::parse_duration(DEFAULT_TIME).expect("valid"),
+        };
+        let (end, result) = execute(&mut fetch, limits, checkout, stop, || Ok(()))?;
         if result.status == BuildStatus::Stopped {
             return Ok(result);
         }
+        ensure!(
+            end != End::Deadline,
+            "the fetch reached its {DEFAULT_TIME} time limit"
+        );
         ensure!(
             result.status == BuildStatus::Pass,
             "revision unavailable or checkout did not match"
@@ -171,9 +173,18 @@ impl Build<'_> {
                     "CARGO_BUILD_BUILD_DIR",
                     self.output.path().join("intermediates"),
                 );
-            let mut result = execute(&mut worker, step.memcap_bytes(), checkout, stop, || Ok(()))?;
+            let limits = Limits::of(step);
+            let (end, mut result) = execute(&mut worker, limits, checkout, stop, || Ok(()))?;
             if result.status == BuildStatus::Stopped {
                 return Ok(result);
+            }
+            let reason = (end == End::Deadline).then(|| {
+                let time = step.time.as_deref().unwrap_or(DEFAULT_TIME);
+                format!("reached its {time} time limit")
+            });
+            if let Some(reason) = &reason {
+                // The killed step can leave a line without its end.
+                writeln!(self.log, "\nstep {} {reason}", step.name)?;
             }
             // No descendant can still write the outputs we collect.
             let first = self.files.len();
@@ -187,6 +198,9 @@ impl Build<'_> {
                 }
             }
             self.record_step(&step.name, begin, first, &result)?;
+            if let Some(reason) = reason {
+                self.steps.last_mut().expect("recorded")["reason"] = reason.into();
+            }
             if result.status != BuildStatus::Pass {
                 return Ok(result);
             }
