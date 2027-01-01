@@ -33,7 +33,9 @@ A shape shared by every unit has a bare name in `common/`: `envelope.v1`, `reply
 3. A change-over is four landings, each alone:
    1. Contracts add `v<N+1>`, with its own examples.
    2. Every reader takes `v<N>` and `v<N+1>`.
-   3. The writer writes `v<N+1>`, once every reader that takes both is installed.
+   3. The writer writes `v<N+1>`. `checks units` must refuse this while a reader lacks
+      `v<N+1>`. Deploy must refuse to roll the writer before those readers are installed;
+      it holds each installed `unit.toml`.
    4. Each reader drops `v<N>` once the hub holds none. For an event that is at most the
       stream's age; documents the writer rewrites at its roll. A unit's tests that load
       `v<N>` by its id go then too.
@@ -41,10 +43,20 @@ A shape shared by every unit has a bare name in `common/`: `envelope.v1`, `reply
    than two versions named.
 
 Contracts older than this rule may break 1, 2 and 4; their next change-over brings them
-in line. Of this rule `checks contracts` refuses one thing today, `version-in-use`: a
-deleted version that a `unit.toml` names or a schema refers to. It does not see a test
-that loads an id, so search `units/`, `kit/` and `integration/` for the id before
-deleting it. Review covers the rest.
+in line.
+
+Enforced today:
+
+- `checks contracts` refuses, as `version-in-use`, to delete a version that a
+  `unit.toml` names or a schema refers to. It does not see a test that loads an id, so
+  search `units/`, `kit/` and `integration/` for the id before deleting it.
+- Deploy holds the roll of a writer whose `unit.toml` no longer provides `v<N>` while
+  another unit's installed or kept version consumes it, also one that takes `v<N+1>` too.
+
+Required and not built yet: the two refusals of landing 3. Deploy's hold is not its
+refusal: it does not ask for `v<N+1>`, and it stops the order above. Until both are
+built, the author shows in the pull request of landing 3 that every reader takes
+`v<N+1>` and is installed. Review covers the rest.
 
 ## Its files
 
