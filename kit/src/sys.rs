@@ -93,7 +93,8 @@ impl Cmd {
         self
     }
 
-    /// Maximum stdout and stderr retained per pipe.
+    /// The most bytes of stdout that it may answer: [`RealSystem`] gives an error for more.
+    /// Stderr is not kept, so a reason that the command writes only there is lost.
     pub fn bounded_output(mut self, limit: u64) -> Self {
         self.output_limit = limit;
         self
@@ -175,6 +176,7 @@ pub struct Output {
     pub stdout: String,
     /// Stdout was not UTF-8; `stdout` is its lossy representation.
     pub stdout_invalid: bool,
+    /// Always empty from [`RealSystem`], which drops it.
     pub stderr: String,
 }
 
