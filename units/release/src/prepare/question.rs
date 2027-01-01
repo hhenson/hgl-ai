@@ -1359,20 +1359,27 @@ impl Preparer {
             Some(_) => return Ok(()),
             None => self.list.releases.iter().map(|r| r.repo.clone()).collect(),
         };
-        let _busy = self.busy.lock().await;
         let hub = self.hub.as_ref();
+        // Most answers are to no question of a release, and end no look.
+        let waits = |run: &Run| {
+            run.state == State::Asked
+                && run.answer.is_none()
+                && matches!(&run.question, Some(q) if q.id == thread && q.withdrawn.is_none())
+        };
         for repo in repos {
+            let doc = run::of(hub, &repo).await?;
+            if !doc.is_some_and(|doc| doc.run.as_ref().is_ok_and(waits)) {
+                continue;
+            }
+            let _turn = self.take(&repo).await;
             let Some(doc) = run::of(hub, &repo).await? else {
                 continue;
             };
             let Ok(run) = doc.run else { continue };
-            if run.state != State::Asked || run.answer.is_some() {
+            // By now.
+            let Some(q) = run.question.as_ref().filter(|_| waits(&run)) else {
                 continue;
-            }
-            let Some(q) = &run.question else { continue };
-            if q.id != thread || q.withdrawn.is_some() {
-                continue;
-            }
+            };
             if run.version.as_deref() != Some(q.version.as_str())
                 || run.commit.as_deref() != Some(q.commit.as_str())
             {

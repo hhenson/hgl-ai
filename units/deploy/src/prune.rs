@@ -625,7 +625,7 @@ impl Plan {
 
     // Want what an override or a signed order rolled, or the next tick undoes
     // it. A signed order is for one host and so cannot change what is wanted
-    // on another. `Deploy::round` asks for a pin there.
+    // on another. `Fleet::refusal` asks for a pin there.
     fn keep_target(&mut self, op: &Operation, request: Option<&str>, hosts: &Map<String, Host>) {
         let Some(roll) = request.and_then(|id| self.asks.get(id)) else {
             return;

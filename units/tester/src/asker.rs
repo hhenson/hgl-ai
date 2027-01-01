@@ -75,6 +75,9 @@ fn requested(request: &Value) -> Result<Option<Asker>> {
 /// A record restates its scope. What was asked decides it, so a record that
 /// says something else names no run that its asker knows.
 fn check_scope(r: &Value) -> Result<()> {
+    if crate::plan::fixed::is(r) {
+        return crate::plan::fixed::check_run(r);
+    }
     let asked = &r["asked"];
     let (request, event) = (asked.get("request"), asked.get("event"));
     let (plan, kind) = match (request, event) {
@@ -188,6 +191,10 @@ pub fn of(r: &Value) -> Result<Option<Asker>> {
 /// a run for a role needs that role's own request, with the bridge's stamp,
 /// for the same task and tests, as often and on the same artifact.
 pub fn check_build(r: &Value, b: &Value) -> Result<()> {
+    if crate::plan::fixed::is(r) {
+        of(r)?;
+        return crate::plan::fixed::check_build(r, b);
+    }
     if r["asked"]["event"]["kind"] != "evt.builder.built" {
         return Ok(());
     }
