@@ -357,7 +357,7 @@ impl Trees {
                 ));
             }
         }
-        for tree in p.every(self)? {
+        for tree in p.every(self)?.into_iter().chain(p.readers()?) {
             tree.check_user(None)?;
         }
         let _guard = self.lock_clone(&p.repo)?;
