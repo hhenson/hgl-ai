@@ -132,6 +132,8 @@ pub struct Kept {
     pub time: Option<Duration>,
     /// Why the value in force is not the one written.
     pub bad: Option<String>,
+    /// Why a good value could not be kept for the next bad one: nothing is deleted by it.
+    pub unsure: Option<String>,
     last_good: PathBuf,
 }
 
@@ -166,24 +168,33 @@ impl Kept {
         Kept {
             time,
             bad,
+            unsure: None,
             last_good,
         }
     }
 
-    /// Note a good value that comes into force.
-    pub fn note(&self) -> std::io::Result<()> {
-        let Some(time) = self.time.filter(|_| self.bad.is_none()) else {
-            return Ok(());
+    /// The good value in force, where the file does not have it. The default needs no file.
+    fn unsaved(&self) -> Option<Duration> {
+        let time = self.time.filter(|_| self.bad.is_none())?;
+        let last = match std::fs::read_to_string(&self.last_good) {
+            Ok(text) => hgl_ai_kit::settings::parse_duration(&text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(KEEP_TRANSCRIPTS),
+            Err(_) => None,
         };
-        let text = format!("{}s", time.as_secs());
-        if std::fs::read_to_string(&self.last_good).is_ok_and(|last| last == text) {
-            return Ok(());
+        (last != Some(time)).then_some(time)
+    }
+
+    /// Keep a good value, read under the lock of the settings in `root`.
+    fn save(&mut self, root: &std::path::Path, _lock: &kept::Lock) {
+        use std::io::Write as _;
+        let Some(time) = self.unsaved() else { return };
+        let saved = tempfile::NamedTempFile::new_in(root).and_then(|mut part| {
+            write!(part, "{}s", time.as_secs())?;
+            Ok(part.persist(&self.last_good)?)
+        });
+        if let Err(e) = saved {
+            self.unsure = Some(format!("keep_transcripts cannot be kept: {e}"));
         }
-        let part = self
-            .last_good
-            .with_extension(format!("{}", std::process::id()));
-        std::fs::write(&part, text)?;
-        std::fs::rename(part, &self.last_good)
     }
 }
 
@@ -335,10 +346,15 @@ impl Config {
         let defaults = Self::resolve_kept(&Settings::default());
         loop {
             let mut seen = Self::resolve(&read()?, ctx)?;
-            if !seen.kept.recall(&seen.logins, defaults.good()) {
+            let unsaved = seen.keep_transcripts.unsaved().is_some();
+            if !seen.kept.recall(&seen.logins, defaults.good()) && !unsaved {
                 return Ok(seen);
             }
             let Some((root, lock)) = kept::lock(&seen.logins) else {
+                if unsaved {
+                    let why = "keep_transcripts cannot be kept: no lock in the logins' directory";
+                    seen.keep_transcripts.unsure = Some(why.into());
+                }
                 return Ok(seen);
             };
             // What was read before the lock may be older than what another
@@ -350,6 +366,7 @@ impl Config {
             if now.kept.recall(&now.logins, defaults.good()) {
                 now.kept.keep(&root, &lock);
             }
+            now.keep_transcripts.save(&root, &lock);
             return Ok(now);
         }
     }
@@ -478,7 +495,6 @@ mod tests {
             let kept = Config::load(&host, &Ctx::default())
                 .unwrap()
                 .keep_transcripts;
-            kept.note().unwrap();
             (kept.time.map(|t| t.as_secs() / 86_400), kept.bad.is_some())
         };
         for (line, days, bad) in [
@@ -502,6 +518,15 @@ mod tests {
         std::fs::remove_file(&last).unwrap();
         std::fs::create_dir(&last).unwrap();
         assert_eq!(read("keep_transcripts = \"soon\""), (None, true));
+        // A good one that cannot be kept deletes nothing either.
+        let unkept = Config::load_with(&Ctx::default(), || {
+            Ok(Settings {
+                logins: Some(d.path().to_str().unwrap().into()),
+                keep_transcripts: Some("1d".into()),
+                ..Settings::default()
+            })
+        });
+        assert!(unkept.unwrap().keep_transcripts.unsure.is_some());
         std::fs::remove_dir(&last).unwrap();
         assert_eq!(read("keep_transcripts = \"30d\""), (Some(30), false));
         assert_eq!(read("keep_transcripts = \"soon\""), (Some(30), true));
@@ -774,6 +799,39 @@ mod tests {
         assert_eq!((gone(&moved), reads), (12, 4));
         assert_eq!(gone(&load(&at("a", "soon"))), 10);
         assert_eq!(gone(&load(&at("b", "soon"))), 12);
+    }
+
+    /// hgl-ai#7496: nor an older time for the transcripts, which would delete them at the
+    /// next slip in the setting.
+    #[test]
+    fn a_slow_command_shortens_no_newer_time_for_transcripts() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        let ctx = Ctx::default();
+        let keep = |time: &str| Settings {
+            logins: Some(root.to_str().unwrap().into()),
+            keep_transcripts: Some(time.into()),
+            ..Settings::default()
+        };
+        let days = |c: Config| {
+            assert_eq!(c.keep_transcripts.unsure, None);
+            c.keep_transcripts.time.unwrap().as_secs() / 86_400
+        };
+        let load = |time: &str| days(Config::load_with(&ctx, || Ok(keep(time))).unwrap());
+        // As an earlier version left it.
+        std::fs::write(root.join(".keep_transcripts"), "7776000s").unwrap();
+        assert_eq!(load("soon"), 90);
+        let mut reads = 0;
+        let slow = Config::load_with(&ctx, || {
+            reads += 1;
+            if reads > 1 {
+                return Ok(keep("30d"));
+            }
+            assert_eq!(load("30d"), 30);
+            Ok(keep("0d"))
+        });
+        assert_eq!((days(slow.unwrap()), reads), (30, 2));
+        assert_eq!(load("soon"), 30);
     }
 
     /// `look` creates nothing and kept persistence refuses unsafe logins roots.

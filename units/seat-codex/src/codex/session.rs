@@ -412,7 +412,8 @@ pub fn resume(
     {
         // A sandboxed turn can resume its own copy even if the login is inaccessible.
         check_staged_tag(dir, session, Some(&tag))?;
-        let state = forgotten(login, b, session);
+        // By its id: the session forgotten before it had the same name (hgl-ai#7496).
+        let state = forgotten(login, b, &tag.id);
         match state {
             Ok(Forgotten::Yes) => {
                 return Err(Refusal::new("forgotten", "the session was forgotten"));
@@ -456,7 +457,12 @@ pub fn export(login: &Path, b: &Binding, session: &str, out: &Path) -> Result<Ex
     let tag = read_tag(&dir)
         .filter(|t| t.name == b.session_name(&t.model) && (t.name == session || t.id == session));
     check_staged_tag(&dir, session, tag.as_ref())?;
-    let state = forgotten(login, b, session).map_err(|e| Refusal::io("binding", e))?;
+    // As in `resume`: the name is the current session's only where its rollout is there.
+    let marked = tag
+        .as_ref()
+        .filter(|t| find(&dir, &t.id).is_some_and(|path| matches_id(&path, &t.id)))
+        .map_or(session, |t| t.id.as_str());
+    let state = forgotten(login, b, marked).map_err(|e| Refusal::io("binding", e))?;
     if state == Forgotten::Yes {
         return Err(Refusal::new("forgotten", "the session was forgotten"));
     }
@@ -863,7 +869,7 @@ const DIR: OFlags = OFlags::RDONLY
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
 
-fn open_dir(at: impl AsFd, name: impl Arg) -> Result<OwnedFd, Errno> {
+pub(super) fn open_dir(at: impl AsFd, name: impl Arg) -> Result<OwnedFd, Errno> {
     openat(at, name, DIR, Mode::empty())
 }
 
@@ -901,7 +907,7 @@ fn turns_dir(at: &OwnedFd, name: impl Arg + Copy) -> io::Result<Option<OwnedFd>>
     }
 }
 
-fn names(dir: &OwnedFd) -> io::Result<Vec<CString>> {
+pub(super) fn names(dir: &OwnedFd) -> io::Result<Vec<CString>> {
     let mut names = Vec::new();
     for entry in Dir::read_from(dir)? {
         let name = entry?.file_name().to_owned();
@@ -1136,7 +1142,7 @@ pub fn expire(login: &Path, keep: Duration, now: DateTime<Utc>) -> io::Result<()
 
 /// Remove `name` in the open directory `at`, and what is in it, never through a link and
 /// whatever permissions a turn took from the owner.
-fn remove(at: &OwnedFd, name: impl Arg + Copy) -> io::Result<()> {
+pub(super) fn remove(at: &OwnedFd, name: impl Arg + Copy) -> io::Result<()> {
     let gone = match unlinkat(at, name, AtFlags::empty()) {
         // A directory: Linux and macOS say so in two ways.
         Err(Errno::ISDIR | Errno::PERM) => match turns_dir(at, name)? {
@@ -1155,6 +1161,33 @@ fn remove(at: &OwnedFd, name: impl Arg + Copy) -> io::Result<()> {
         Ok(()) | Err(Errno::NOENT) => Ok(()),
         Err(e) => Err(e.into()),
     }
+}
+
+/// Note the session of `tag` in `mark`, whole or not at all. What is noted already is not
+/// noted again, however often a `forget` that fails later is repeated. The caller holds the
+/// lock of [`lock_ending`].
+fn note_forgotten(mark: &Path, tag: &Tag) -> io::Result<()> {
+    let old = read_mark(mark)?.unwrap_or_default();
+    let mut text = old.clone();
+    for line in [&tag.name, &tag.id] {
+        if old.lines().any(|l| l == line) {
+            continue;
+        }
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(line);
+        text.push('\n');
+    }
+    if text == old {
+        return Ok(());
+    }
+    save(mark, text.as_bytes())
+}
+
+/// Say which step of a `forget` failed, by names within the login alone.
+fn step<T>(what: &str, done: io::Result<T>) -> io::Result<T> {
+    done.map_err(|e| io::Error::new(e.kind(), format!("{what}: {e}")))
 }
 
 /// Remove the binding's copy: its directory, and nothing of another binding. The names
@@ -1186,22 +1219,26 @@ pub fn forget(login: &Path, b: &Binding, kept: bool, now: DateTime<Utc>) -> io::
         &dir,
     )?;
     if let Some(tag) = &tag {
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&mark)?;
-        writeln!(f, "{}\n{}", tag.name, tag.id)?;
+        step(
+            "noting the session in sessions/.forgotten",
+            note_forgotten(&mark, tag),
+        )?;
     }
-    clear_cut_off(&ending, b)?;
+    step("clearing sessions/.ending", clear_cut_off(&ending, b))?;
     if kept {
-        keep(&sessions, &ending, &home, b, now)?;
+        step(
+            "keeping the transcript in sessions/.ended",
+            keep(&sessions, &ending, &home, b, now),
+        )?;
     }
     // Serialize binding removal with login/prepare writing `<binding>/auth.json`.
     // Lock order is strictly `sessions/.ending` -> `.auth.lock`.
     let auth = super::auth::lock(login)?;
     super::auth::discard_binding_staging(&auth, home.as_fd());
-    remove(&sessions, key.as_str())?;
+    step(
+        "removing the binding's directory",
+        remove(&sessions, key.as_str()),
+    )?;
     Ok(true)
 }
 
@@ -1415,6 +1452,76 @@ mod tests {
         assert_eq!(kept.read_dir().unwrap().count(), 1);
         let text = fs::read_to_string(kept.join(file.file_name().unwrap())).unwrap();
         assert_eq!(text, bundle("one"));
+    }
+
+    /// hgl-ai#7496: a `forget` that fails after its note says where, and notes nothing twice.
+    #[test]
+    fn a_repeated_forget_notes_a_session_once() {
+        let root = tempfile::tempdir().unwrap();
+        let login = root.path();
+        let b = binding();
+        let text = bundle("one");
+        let tag = import(login, &b, text.as_bytes(), Level::Full, "m", "1", "m").unwrap();
+        let mark = forgotten_mark(login, &b);
+        private_dir(mark.parent().unwrap()).unwrap();
+        fs::write(&mark, format!("{}\nold", tag.name)).unwrap();
+        // A directory that is not empty has the name of the transcript.
+        let taken = ended_dir(login).join("worker.impl.demo.12.1.20261223T000000000Z");
+        private_dir(&taken.join("other")).unwrap();
+        for _ in 0..3 {
+            let why = forget(login, &b, true, at(0)).unwrap_err().to_string();
+            assert!(
+                why.starts_with("keeping the transcript in sessions/.ended: "),
+                "{why}"
+            );
+            assert!(!why.contains(login.to_str().unwrap()), "{why}");
+        }
+        let noted = format!("{}\nold\none\n", tag.name);
+        assert_eq!(fs::read_to_string(&mark).unwrap(), noted);
+        for session in [&tag.name, "old", "one"] {
+            assert_eq!(forgotten(login, &b, session).unwrap(), Forgotten::Yes);
+        }
+        assert!(forget(login, &b, true, at(1)).unwrap());
+        assert_eq!(fs::read_to_string(&mark).unwrap(), noted);
+    }
+
+    /// hgl-ai#7496: a new session has the name of the one forgotten before it, and is found
+    /// by it. The old one stays forgotten, and the name too until the new one is there.
+    #[test]
+    fn a_session_after_a_forget_is_found_by_its_name() {
+        let root = tempfile::tempdir().unwrap();
+        let login = root.path().canonicalize().unwrap().join("logins/login");
+        let login = login.as_path();
+        let b = binding();
+        let text = bundle("old");
+        let old = import(login, &b, text.as_bytes(), Level::Full, "m", "1", "m").unwrap();
+        assert!(forget(login, &b, false, at(0)).unwrap());
+        let dir = prepare(login, &b).unwrap();
+        let fresh = Tag {
+            id: "fresh".into(),
+            ..old.clone()
+        };
+        write_tag(&dir, &fresh).unwrap();
+        let out = root.path().join("export");
+        let codes = |session: &str| {
+            [
+                resume(login, &b, &dir, session, "m").unwrap_err().code,
+                export(login, &b, session, &out).unwrap_err().code,
+            ]
+        };
+        assert_eq!(codes(&fresh.name), [Some("forgotten"); 2]);
+        let day = dir.join("sessions/2026/11/27");
+        private_dir(&day).unwrap();
+        let rollout = day.join("rollout-2026-11-27T17-00-36-fresh.jsonl");
+        fs::write(rollout, bundle("fresh")).unwrap();
+        for session in [&fresh.name, &fresh.id] {
+            assert_eq!(resume(login, &b, &dir, session, "m").unwrap(), "fresh");
+            assert_eq!(export(login, &b, session, &out).unwrap().tag, fresh);
+        }
+        assert_eq!(codes("old"), [Some("forgotten"); 2]);
+        // Forgotten in its turn, also while its directory is still there.
+        note_forgotten(&forgotten_mark(login, &b), &fresh).unwrap();
+        assert_eq!(codes(&fresh.name), [Some("forgotten"); 2]);
     }
 
     /// A second `forget` of a binding waits for the first, which has a transcript half made,
