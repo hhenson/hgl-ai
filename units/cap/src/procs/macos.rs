@@ -270,7 +270,7 @@ impl StepTree {
                 let rss = matches!(matched, Ok(true)).then(|| get(pid)).flatten();
                 if matched.is_err() {
                     sample.gap = Some(Gap::ProfileQuery);
-                } else if p.verify().is_err() {
+                } else if p.session().is_err() {
                     sample.gap = Some(Gap::IdentityChanged);
                 } else if matches!(matched, Ok(true)) {
                     sample.members.push(p);
