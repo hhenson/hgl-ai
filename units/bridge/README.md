@@ -829,9 +829,10 @@ Ready names in `tested`. Where one was replaced or fenced, or has no valid
 record, the Ready is refused with the reason. To find a fenced retry it uses
 the index of the runs that the replies use. At the end of each try one
 catch-up of the index, with a list where it needs one, shows that no retry is
-missing and that nothing read has changed. Otherwise the bridge reads again,
-at most five times. A replacement after that and before the append stays
-possible, so the coordinator checks the run too.
+missing and that nothing read has changed. Otherwise the bridge reads again.
+It reads at most five times in all for one reservation, then refuses the
+Ready. A replacement after the last read and before the append stays possible,
+so the coordinator checks the run too.
 A worker that loses the place checks ownership again before retrying and
 reports a send failure after eight unsuccessful attempts.
 

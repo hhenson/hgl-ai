@@ -89,8 +89,9 @@ impl Reads {
             }
         }
         // A list proves which names exist. The watch may still be behind
-        // on a replacement of an existing name, including a rebuild fence.
-        if !buckets.is_empty() && !self.unchanged(bus).await {
+        // on a replacement of an existing name, including a rebuild fence,
+        // and without a watch a list reads no known name again.
+        if !self.groups.is_empty() && !self.unchanged(bus).await {
             return false;
         }
         let known = index.known.lock().unwrap();
@@ -1372,7 +1373,7 @@ async fn gone(bus: &Bus, build: &Value, run: Option<&str>) -> Result<Option<Gone
     Ok(None)
 }
 
-/// How often [`still_tested`] reads again what changed while it read.
+/// How often [`still_tested`] reads in all, where what it read changes meanwhile.
 const READINGS: usize = 5;
 
 /// Refuse a Ready whose `tested` names a run or a build that no longer counts, by the
@@ -4358,6 +4359,35 @@ pub(super) mod tests {
         rig.put(RUNS, &other).await;
         gate.open();
         assert!(!check.await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_validation_without_the_index_sees_a_fence_written_during_its_list() {
+        for fenced in [false, true] {
+            let rig = Rig::new();
+            let run = direct(LATER, LATER);
+            let mut known = changed(&run, |r| {
+                r["id"] = json!(STRAY);
+                r["status"] = json!("stopped");
+            });
+            rig.put(RUNS, &run).await;
+            rig.put(RUNS, &known).await;
+            let (clear, reads) = tracked(sole(&rig.bus, RUNS, &run)).await;
+            assert!(clear.unwrap());
+            let list = rig.memory.gate(&format!("keys:{RUNS}"));
+            let check = reads.current(&rig.bus);
+            tokio::pin!(check);
+            tokio::select! {
+                () = list.reached() => {}
+                _ = &mut check => panic!("missed the last list"),
+            }
+            if fenced {
+                known["ready_rebuild"] = json!(true);
+                rig.put(RUNS, &known).await;
+            }
+            list.open();
+            assert_eq!(check.await, !fenced);
+        }
     }
 
     #[tokio::test(start_paused = true)]
