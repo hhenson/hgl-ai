@@ -148,6 +148,7 @@ fn deputys(name: &str) -> bool {
             "doc.deploy.host.",
             "doc.coordinator.blocked.",
             "doc.coordinator.triage.",
+            "doc.coordinator.waiting.",
         ]
         .iter()
         .any(|prefix| name.starts_with(prefix))
@@ -1330,6 +1331,7 @@ mod relay_tests {
                 "doc.coordinator.accounts",
                 "doc.coordinator.blocked",
                 "doc.coordinator.triage",
+                "doc.coordinator.waiting",
                 "doc.deploy.host",
                 "doc.lander.queue",
                 "doc.notifier.wakes",
@@ -1362,6 +1364,7 @@ mod relay_tests {
             "doc.coordinator.accounts.x",
             "doc.coordinator.blocked",
             "doc.coordinator.triage",
+            "doc.coordinator.waiting",
             "doc.coordinator.task.demo.12",
             "doc.coordinator.override.r1",
         ] {
