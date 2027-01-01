@@ -246,7 +246,9 @@ the command line.
 
    On a Mac seat, the build and test wrappers offer status and log, and the
    seat has no builder or tester service credentials, so direct starts are
-   subject to the existing hub permissions and sandbox.
+   subject to the existing hub permissions and sandbox. `program.forge` gives
+   a Mac seat the `issues` client alone: no service, credential, settings
+   or includes.
 
    Stage replaces nothing that it staged before, unless the program's table
    says `replace = true`. Then the program and its settings become the ones in
@@ -540,8 +542,8 @@ configured figures. Startup defaults can be overridden by recipes and live
 rules. No bridge, AI login or seat credentials belong here.
 
 State `includes=["hgl-ai#3193"]` in the tester service's program when
-verified. Bare builder and tester commands on a seat take no settings
-or includes. Generation checks stage inputs and pins both worker service
+verified. Bare builder, tester and forge commands on a seat take no
+settings or includes. Generation checks stage inputs and pins both worker service
 files. Replay compares both files under the stage locks before stopping
 v2, even when interrupted before the stage marker was written.
 Activation checks them again under the locks.
@@ -607,7 +609,7 @@ with the UUID recorded by root before creation.
 
 ## The build home of a Mac
 
-The bootstrap (`packaging/v3-macos`) makes two homes. `install` tells them
+The bootstrap ([`mac/`](mac/README.md)) makes two homes. `install` tells them
 apart by their directories: `queue-builder` and `queue-tester` make a build
 home, `logins`, `queue-bridge` and `queue-deploy` a seat home. A home with
 directories of both is refused, and so is a host file of the other role.
@@ -616,7 +618,7 @@ directories of both is refused, and so is a host file of the other role.
 | --- | --- | --- |
 | Services | `bridge.<host>`, `deploy-agent.<host>`, optional `scheduler` | `builder.<host>`, `tester.<host>` |
 | Others | roles, seat adaptors, commands | `cap`, `tree`, `checks`, `cli`, `install` |
-| Refused | builder, tester, `[contracts]`, `[build_home]` | logins, `[landing]`, `[skills]`, `[manifests]`, `[limits]`, `[load]`, `[bridge.tuning]`, `tree.shared_places` |
+| Refused | the services of builder, tester and forge, `[contracts]`, `[build_home]` | logins, `[landing]`, `[skills]`, `[manifests]`, `[limits]`, `[load]`, `[bridge.tuning]`, `tree.shared_places` |
 
 Run `install stage` and `doctor` as the build user, with its `HOME`.
 

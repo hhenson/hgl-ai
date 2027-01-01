@@ -1103,25 +1103,8 @@ async fn a_fenced_lender_leaves_without_waiting_for_a_writer() {
 async fn a_hanging_health_ends_with_the_gate_that_looks_for_a_ready_result() {
     let site = kit().await;
     let gate = gate(&site, FIRST, "demo");
-    let (entered, started) = oneshot::channel();
-    let (go, wait) = mpsc::channel::<()>();
-    *site.script.health.lock().unwrap() = Some(Box::new(move || {
-        let _ = entered.send(crate::exec::build_stop());
-        let _ = wait.recv();
-    }));
-    let worker = &site.worker;
-    let stop = crate::exec::BuildStop::default();
-    let look = worker.ready_gate(site.h.as_ref(), &gate);
-    let signals = tokio::select! {
-        result = crate::exec::BUILD_STOP.scope(stop.clone(), look) => panic!("returned early: {result:?}"),
-        signals = started => signals.unwrap(),
-    };
-    stop.stop.cancel();
-    stop.kill.cancel();
-    assert!(signals.stop.is_cancelled() && signals.kill.is_cancelled());
-    assert!(worker.slots.releasing(FIRST).await.is_none());
-    drop(go);
-    worker.slots.writer_done(FIRST).await;
+    let look = site.worker.ready_gate(site.h.as_ref(), &gate);
+    stops_as_a_writer(&site, &site.script.health, look).await;
 }
 
 /// hgl-ai#8061. It was 101 for each build with 12 members, and 297 with 40. Each member

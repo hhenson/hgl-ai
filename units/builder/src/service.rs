@@ -713,7 +713,8 @@ impl Worker {
             "req.builder.again" => {
                 let doc = get(h.as_ref(), field(&m.body, "id")?).await?;
                 // The kit gives a request again with a later time where no answer came back.
-                let first = match h.host().is_some() && doc.value["purpose"] == "ready" {
+                let by_room = doc.value["purpose"] == "ready" || superseded::by_author(&doc.value);
+                let first = match h.host().is_some() && by_room {
                     true => Some(as_first_asked(h.as_ref(), m, None).await?),
                     false => None,
                 };
