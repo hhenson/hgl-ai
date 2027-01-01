@@ -874,7 +874,7 @@ It works like `[forge.risk]` below. The health check `receipt` shows it.
 ## Risk evidence
 
 The adaptor keeps `doc.forge.risk.<repo>.<pr>` for each open PR
-(`contracts/forge/doc.forge.risk.v1`). It writes `refreshing`, reads the
+(`contracts/forge/doc.forge.risk.v2`). It writes `refreshing`, reads the
 forge, and commits `read` at that revision. These begin an attempt: an
 event of the PR, its comments or its reviews; a changed inline comment;
 an event of an issue that the document names; a new binding; a request;
@@ -928,10 +928,20 @@ partial reads, discarded attempts and restarts:
   written before the forge is read again for it, also if that read shows
   none, fails, or nothing is published. If the label went in the meantime,
   it must be added and removed again, as below.
-- `from` is one more than `last`, the greatest ID in a timeline whose read
-  began after the label was seen. A removal before `from` clears nothing.
-  If a label is removed between the sighting and that read, the history
-  stays unknown until the label is added and removed again on the forge.
+- If a label disappears between the two reads of names and the intervening
+  whole history shows a removal newer than any record previously read there,
+  its ID gives `from`. Records of doubtful and partial reads count as read. A
+  `null` row in that history rules this out. IDs that a reference showed count
+  as read too, also if its timeline has no record in common with this one. The
+  changed read stays unknown. The next stable read can account for the sighting
+  with that removal. An attempt that is discarded since the PR changed does this
+  only for a row that it found in `seen`, and only if nothing else wrote the
+  document since.
+- Otherwise a sighting gets one more than the greatest ID read on that
+  timeline. An older removal clears nothing. If the history still cannot
+  account for a label, the receiver names the PR, subject and label in
+  the landing refusal when that label's row fits. The owner can add the label
+  and remove it again on the forge.
 - `timelines` has the greatest ID ever read of a timeline that neither
   `read` nor `kept` states. A later `from` is more than that, so a removal
   that one read loses and a later one shows again clears nothing newer. If
