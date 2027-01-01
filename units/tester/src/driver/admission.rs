@@ -2,7 +2,7 @@
 //! ledgers. Only ordinary steps wait for earlier pools' queues (#6308).
 use super::capacity::{Capacity, growth};
 use super::figures::Rules;
-use super::memory::{Blocked, Bound, Holder, Lever, Memory, Waiter};
+use super::memory::{Blocked, Bound, Holder, Lever, Memory, Since, Waits};
 use super::peaks::Peaks;
 use crate::Step;
 use crate::exec::HostError;
@@ -57,6 +57,8 @@ struct State {
     // Time already spent eligible, saved across changes in group eligibility.
     paused: BTreeMap<(u64, usize), WaitTime>,
     waiter_dirty: bool,
+    /// What the other testers can read of the queue.
+    waits: Waits,
     peaks: Peaks,
     wakes: BTreeMap<u64, Wake>,
     /// The most that comes free with no step in the pool, once a watch showed it to be
@@ -180,6 +182,22 @@ impl State {
         }
         self.reach = Some(reach);
         reach
+    }
+
+    fn longest_waits(&self, now: Duration) -> Waits {
+        let since = |w: &Waiting, waited: Duration| Since {
+            name: w.name(),
+            since: now.saturating_sub(waited),
+        };
+        let oldest = (self.queue.iter()).max_by_key(|w| w.elapsed(now).total());
+        let short = self.queue.iter().filter_map(|w| Some((w, w.short?.1)));
+        let blocked = short.max_by_key(|(w, _)| w.elapsed(now).memory);
+        Waits {
+            waiting: self.queue.len(),
+            oldest: oldest.map(|w| since(w, w.elapsed(now).total())),
+            blocked: blocked
+                .map(|(w, bound)| (since(w, w.elapsed(now).memory), bound, w.need.lever)),
+        }
     }
 
     fn notify(&mut self) {
@@ -794,14 +812,18 @@ impl Host {
         Ok((free, pool, peers))
     }
 
-    /// What the running steps of every tester on this host hold, and the longest wait here.
+    /// What the running steps of every tester on this host hold, and their longest waits.
     /// Blocks on the ledger and on a pass over the processes.
     pub(crate) fn memory(&self) -> std::io::Result<Memory> {
         let state = self.state.lock().unwrap();
         let rules = self.rules();
-        let snapshot = {
+        let (snapshot, mut waits) = {
             let _gate = self.ledger.as_ref().map(Ledger::gate).transpose()?;
-            self.snapshot(&state, true)?
+            let snapshot = self.snapshot(&state, true)?;
+            let waits: Vec<_> = (snapshot.peers.paths.iter())
+                .filter_map(|path| Ledger::waits(path))
+                .collect();
+            (snapshot, waits)
         };
         let known = self.readings.is_some();
         // What a peer charges beyond its steps, for an exclusive one, is no step.
@@ -825,22 +847,19 @@ impl Host {
             .collect();
         holders.sort_by_key(|h| std::cmp::Reverse(h.reserved));
         let now = self.now(monotonic);
-        let waiter = |w: &Waiting, waited: Duration| Waiter {
-            name: w.name(),
-            seconds: waited.as_secs(),
-        };
-        let oldest = (state.queue.iter()).max_by_key(|w| w.elapsed(now).total());
-        let short = state.queue.iter().filter_map(|w| Some((w, w.short?.1)));
-        let blocked = short.max_by_key(|(w, _)| w.elapsed(now).memory);
+        waits.push(state.longest_waits(now));
+        let waiting = waits.iter().map(|w| w.waiting).sum();
+        let oldest = (waits.iter().filter_map(|w| w.oldest.clone())).min_by_key(|w| w.since);
+        let blocked = (waits.into_iter().filter_map(|w| w.blocked)).min_by_key(|(w, ..)| w.since);
         Ok(Memory {
             rules,
             holders,
-            waiting: state.queue.len(),
-            oldest: oldest.map(|w| waiter(w, w.elapsed(now).total())),
-            blocked: blocked.map(|(w, bound)| Blocked {
-                waiter: waiter(w, w.elapsed(now).memory),
+            waiting,
+            oldest: oldest.map(|w| w.waiter(now)),
+            blocked: blocked.map(|(w, bound, lever)| Blocked {
+                waiter: w.waiter(now),
                 bound,
-                lever: w.need.lever,
+                lever,
             }),
             available: (!self.session).then_some(snapshot.free.bytes),
             pressure: (self.pressure)(),
@@ -898,6 +917,38 @@ impl Host {
     #[cfg(test)]
     pub(super) fn session(self: &mut Arc<Self>) {
         Arc::get_mut(self).unwrap().session = true;
+    }
+
+    /// A scripted clock, on a host that is not short of memory.
+    #[cfg(test)]
+    pub(crate) fn script(self: &mut Arc<Self>) -> impl Fn(u64) + use<> {
+        Arc::get_mut(self).unwrap().pressure = || Some(false);
+        self.script_clock()
+    }
+
+    /// The run `id` has one step that runs and one that waits for the whole pool, until
+    /// the answer is dropped.
+    #[cfg(test)]
+    pub(crate) fn hold_and_wait(self: &Arc<Self>, id: &str) -> Box<dyn std::any::Any> {
+        let client = self.build().client(|| {}).for_run(id);
+        let mut state = self.state.lock().unwrap();
+        let mut ask = |index, minimum| {
+            let need = Need {
+                small: false,
+                jobs: 1,
+                minimum,
+                peak: 0,
+                per_job: 0,
+                full: minimum,
+                scales: false,
+                lever: Lever::None,
+            };
+            client.seek(&mut state, index, need, || Duration::ZERO, true, None)
+        };
+        let held = ask(0, 1).expect("one byte is free");
+        assert!(ask(1, self.rules().total).is_none());
+        drop(state);
+        Box::new((held, client))
     }
 
     #[cfg(test)]
@@ -1294,7 +1345,9 @@ impl Client {
         if let Some(l) = ledger {
             state.waiter_dirty |= was_empty != state.queue.is_empty();
             if gate.is_ok()
-                && let Err(e) = l.publish_waiter(state)
+                && let Err(e) = l
+                    .publish_waiter(state)
+                    .and_then(|()| l.publish_waits(state, clock()))
             {
                 tracing::warn!("step queue update: {e}");
             }
@@ -1632,8 +1685,14 @@ fn details(path: &std::path::Path) -> std::path::PathBuf {
     sidecar(path, "usage")
 }
 
+fn longest(path: &std::path::Path) -> std::path::PathBuf {
+    sidecar(path, "waits")
+}
+
 #[derive(Default)]
 struct Peers {
+    /// The ledgers of the other live pools.
+    paths: Vec<std::path::PathBuf>,
     queued: bool,
     paused: bool,
     #[cfg(target_os = "macos")]
@@ -1689,6 +1748,25 @@ impl Ledger {
             state.waiter_dirty = false;
         }
         Ok(())
+    }
+
+    /// Write the longest waits where they changed. Nothing is admitted by them.
+    fn publish_waits(&self, state: &mut State, now: Duration) -> std::io::Result<()> {
+        let waits = state.longest_waits(now);
+        if waits != state.waits {
+            std::fs::write(longest(&self.path), serde_json::to_vec(&waits)?)?;
+            state.waits = waits;
+        }
+        Ok(())
+    }
+
+    /// The longest waits of the pool with the ledger `path`. Its mark that steps wait goes
+    /// with the last of them, also where no later look rewrites the waits.
+    fn waits(path: &std::path::Path) -> Option<Waits> {
+        if !waiter(path).exists() {
+            return None;
+        }
+        serde_json::from_slice(&std::fs::read(longest(path)).ok()?).ok()
     }
 
     fn publish_state(&self, state: &State) -> std::io::Result<()> {
@@ -1758,6 +1836,7 @@ impl Ledger {
                     std::fs::remove_file(&path)?;
                     let _ = std::fs::remove_file(details(&path));
                     let _ = std::fs::remove_file(waiter(&path));
+                    let _ = std::fs::remove_file(longest(&path));
                     let _ = std::fs::remove_file(sidecar(&path, "wait"));
                     let _ = std::fs::remove_file(sidecar(&path, "deadlines"));
                 }
@@ -1781,6 +1860,7 @@ impl Ledger {
                 )
             })?;
             peers.queued |= !gate && self.predecessors.queued(&path)?;
+            peers.paths.push(path.clone());
             let entries = std::fs::read(details(&path))
                 .ok()
                 .and_then(|data| serde_json::from_slice::<Vec<Running>>(&data).ok())
@@ -1828,6 +1908,7 @@ impl Drop for Ledger {
         if self.own.is_at(&self.path) {
             let _ = std::fs::remove_file(details(&self.path));
             let _ = std::fs::remove_file(waiter(&self.path));
+            let _ = std::fs::remove_file(longest(&self.path));
             let _ = std::fs::remove_file(&self.path);
         }
     }
@@ -3207,6 +3288,63 @@ mod tests {
             (150, 950)
         );
         drop((state, held));
+    }
+
+    /// A run goes on in the outgoing tester, and only the other one still shows the host.
+    #[test]
+    fn a_wait_in_another_tester_counts_and_raises_the_alarm() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = || {
+            let mut pool = shared_gib(dir.path(), 32);
+            let at = pool.script();
+            (pool, at)
+        };
+        let ((old, at_old), (new, at_new)) = (pool(), pool());
+        let work = step("jobs=20\nmemory_per_job_mib=1024");
+        let client = |pool: &Arc<Host>, run| pool.build().client(|| {}).for_run(run);
+        let ask = |c: &Client, index| c.admit_ready(index, "demo", &work).unwrap();
+        let (going, next) = (client(&old, "run-a"), client(&new, "run-b"));
+        let held = ask(&going, 0).unwrap();
+        assert!(ask(&going, 1).is_none());
+        at_new(360);
+        let row = shown(&new);
+        assert_eq!(row["waiting_steps"], 1);
+        let wait = serde_json::json!({"step":"run-a/compile","seconds":360});
+        assert_eq!(
+            (&row["oldest_wait"], &row["oldest_memory_wait"]),
+            (&wait, &wait)
+        );
+        let alarm = row["alarm"].as_str().unwrap();
+        assert!(alarm.contains("held by run-a/compile (20G)"), "{alarm}");
+        assert!(row["fix"].as_str().unwrap().contains("fewer jobs"));
+
+        // A later wait here adds to the count alone, and both testers show the same.
+        assert!(ask(&next, 0).is_none());
+        at_old(400);
+        at_new(400);
+        let row = shown(&new);
+        assert_eq!(
+            (&row["waiting_steps"], &row["oldest_wait"]["seconds"]),
+            (&2.into(), &400.into())
+        );
+        assert_eq!(shown(&old), row);
+
+        // The step that waited starts: no look of its tester is needed for the others.
+        drop(held);
+        let held = ask(&going, 1).unwrap();
+        let row = shown(&new);
+        assert_eq!(row["waiting_steps"], 1);
+        assert_eq!(row["oldest_wait"]["step"], "run-b/compile");
+        assert!(row["alarm"].is_null(), "{row}");
+
+        // Nor does a tester that is gone leave a wait behind.
+        assert!(ask(&going, 2).is_none());
+        drop((held, going, old));
+        assert_eq!(shown(&new)["waiting_steps"], 1);
+        drop((next, new));
+        let left = std::fs::read_dir(dir.path()).unwrap();
+        let left = left.map(|f| f.unwrap().file_name().into_string().unwrap());
+        assert_eq!(left.filter(|f| f.contains("waits")).count(), 0);
     }
 
     #[test]

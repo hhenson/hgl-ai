@@ -1009,7 +1009,10 @@ Each minute the tester looks at the pool (hgl-ai#8091). `hgl-ai test resources [
 | `RESERVED` | `reserved_bytes` | What the running steps of all testers on the host reserve. |
 | `IN USE` | `in_use_bytes` | What their processes have in memory. |
 | `GROWTH` | `growth_bytes` | What is still kept free for them: for each step what it reserves above its use. |
-| `OLDEST WAIT` | `oldest_wait` | How long the first waiting step of this tester has waited. The JSON names it. |
+| `OLDEST WAIT` | `oldest_wait` | How long the step that waits longest has waited. The JSON names it. |
+
+The waits are those of all testers on the host, so a run that goes on in the outgoing tester after a
+handover still counts. Each writes its longest waits beside its ledger as they change.
 
 `holders` has the ten largest reservations. macOS gives no use for each step, so `IN USE` and
 `GROWTH` are `-` there while steps run.

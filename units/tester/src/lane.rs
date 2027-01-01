@@ -1030,6 +1030,13 @@ impl Lane {
             tokio::task::spawn_blocking(move || pool.reread());
         }
     }
+    #[cfg(test)]
+    pub(crate) fn script_pool(&mut self) -> impl Fn(u64) + use<> {
+        self.admission
+            .as_mut()
+            .expect("a lane with a pool")
+            .script()
+    }
     /// The step pool takes steps from now on.
     pub(crate) fn open_pool(&self) {
         if let Some(pool) = &self.admission {

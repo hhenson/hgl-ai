@@ -1,7 +1,9 @@
 //! What the step pool holds and who waits for it, as the operator sees it (hgl-ai#8091).
 //! It decides nothing: admission takes its own reading.
 use super::figures::Rules;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::time::Duration;
 
 /// How many holders are listed.
 const LISTED: usize = 10;
@@ -33,7 +35,7 @@ pub(crate) struct Waiter {
 }
 
 /// What is too small for a step that waits.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) enum Bound {
     Pool,
     /// What the host has free.
@@ -41,7 +43,7 @@ pub(crate) enum Bound {
 }
 
 /// The setting that makes what a waiting step asks for less. Its hard limit is none.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) enum Lever {
     /// `step_count_percent`: it was measured.
     Percent,
@@ -50,6 +52,32 @@ pub(crate) enum Lever {
     /// `step_unmeasured_gib`: the recipe says nothing of its memory.
     Unmeasured,
     None,
+}
+
+/// A waiting step and the time of the host's monotonic clock from which its wait counts.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(super) struct Since {
+    pub name: String,
+    pub since: Duration,
+}
+
+impl Since {
+    pub fn waiter(self, now: Duration) -> Waiter {
+        Waiter {
+            name: self.name,
+            seconds: now.saturating_sub(self.since).as_secs(),
+        }
+    }
+}
+
+/// The longest waits of one tester. It stays the same while the same steps wait, so the
+/// other testers of the host can read it at any time.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(super) struct Waits {
+    pub waiting: usize,
+    pub oldest: Option<Since>,
+    /// Of those that only memory holds up.
+    pub blocked: Option<(Since, Bound, Lever)>,
 }
 
 /// A step that only memory holds up, and for how long that was so.

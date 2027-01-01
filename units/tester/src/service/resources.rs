@@ -724,11 +724,15 @@ mod tests {
         }
 
         fn start(&self) -> Worker {
+            Worker::new(self.lane())
+        }
+
+        fn lane(&self) -> Lane {
             let path = self.dir.path().join("host.toml");
             let mut cfg: crate::lane::Settings =
                 hgl_ai_kit::settings::load_from(&path, "tester").unwrap();
             cfg.host_file = Some(path);
-            Worker::new(Lane::with_processors(cfg, crate::cap::Method::Rlimit, 16).unwrap())
+            Lane::with_processors(cfg, crate::cap::Method::Rlimit, 16).unwrap()
         }
 
         async fn set(&self, tester: Value) -> u64 {
@@ -1382,6 +1386,41 @@ mod tests {
         std::fs::rename(&away, &ledger).unwrap();
         w.lane.look_at_memory();
         assert!(w.lane.memory().borrow().get("unavailable").is_none());
+    }
+
+    /// hgl-ai#7288: a run goes on in the earlier tester, which writes the row no more.
+    #[tokio::test(start_paused = true)]
+    async fn after_a_handover_the_row_has_the_waits_of_the_earlier_tester() {
+        let site = Site::new();
+        let (mut before, mut after) = (site.lane(), site.lane());
+        let clocks = (before.script_pool(), after.script_pool());
+        let (earlier, next) = (Worker::new(before), Worker::new(after));
+        let held = earlier.lane.pool().unwrap().hold_and_wait("run-a");
+        earlier.quiesce();
+        earlier.hand_over().await;
+        let h = site.h.as_ref();
+        let mut figures = Following::new(&next);
+        clocks.0(360);
+        clocks.1(360);
+        next.lane.look_at_memory();
+        figures.take(h, None).await.unwrap();
+        let memory = site.row().await["memory"].take();
+        assert_eq!(memory["waiting_steps"], 1);
+        assert_eq!(memory["oldest_wait"]["seconds"], 360);
+        let alarm = memory["alarm"].as_str().unwrap();
+        assert!(
+            alarm.starts_with("step run-a has waited 6 minutes"),
+            "{alarm}"
+        );
+
+        drop(held);
+        next.lane.look_at_memory();
+        figures.show(h).await;
+        let memory = site.row().await["memory"].take();
+        assert_eq!(memory["waiting_steps"], 0);
+        assert!(memory["oldest_wait"].is_null() && memory["alarm"].is_null());
+        earlier.shutdown().await;
+        next.shutdown().await;
     }
 
     async fn check_idle_interval(site: &Site, figures: &mut Following) {
