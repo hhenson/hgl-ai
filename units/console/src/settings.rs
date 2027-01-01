@@ -11,6 +11,7 @@ use std::{
 };
 
 use hgl_ai_kit::{Check, redact::single_line, settings};
+use serde_json::Value as RulesValue;
 use toml::{Table, Value};
 
 use crate::signin::{Unguarded, guarded, settings::SignIn};
@@ -241,6 +242,30 @@ pub struct Settings {
     pub sign_in: SignIn,
 }
 
+/// Limits with no host-file setting.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Limits {
+    pub first_days: u32,
+    pub reads: usize,
+    pub kept: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            first_days: 8,
+            reads: 16,
+            kept: 20_000,
+        }
+    }
+}
+
+pub(crate) const RULES: &str = "doc.rules.rules";
+
+fn number(table: &RulesValue, key: &str) -> Option<u32> {
+    table[key].as_u64().and_then(|n| n.try_into().ok())
+}
+
 fn link(name: &str, v: &Value, holds: &[&str]) -> Result<String, String> {
     v.as_str()
         .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
@@ -296,16 +321,19 @@ impl Settings {
         bad
     }
 
-    fn shown(&self) -> String {
+    fn shown(&self, limits: Limits) -> String {
         let url = |v: &Option<String>| v.clone().unwrap_or_else(|| "none".into());
         format!(
-            "port {}, url {}, issue_url {}, pr_url {}, {}, {}",
+            "port {}, url {}, issue_url {}, pr_url {}, {}, {}, first_days {} (default 8), reads {} (default 16), kept {} (default 20000)",
             self.port.map_or("none".into(), |port| port.to_string()),
             url(&self.url),
             url(&self.issue_url),
             url(&self.pr_url),
             self.tuning.shown(),
-            self.sign_in.shown()
+            self.sign_in.shown(),
+            limits.first_days,
+            limits.reads,
+            limits.kept,
         )
     }
 }
@@ -322,9 +350,43 @@ pub struct Live {
 #[derive(Default)]
 struct InForce {
     settings: Settings,
+    rules: RulesValue,
     bad: Vec<String>,
     /// Others can write the file.
     open: bool,
+}
+
+impl InForce {
+    fn effective(&self) -> Settings {
+        let mut settings = self.settings.clone();
+        let fields = &crate::schema::of("doc.rules.v2")["properties"]["console"]["properties"];
+        for key in &KEYS {
+            if fields.get(key.name).is_some()
+                && let Some(value) = number(&self.rules, key.name)
+            {
+                *(key.slot)(&mut settings.tuning) = value;
+            }
+        }
+        settings
+            .sign_in
+            .figures
+            .override_with(&self.rules["sign_in"]["figures"]);
+        settings
+    }
+
+    fn limits(&self) -> Limits {
+        let mut limits = Limits::default();
+        if let Some(value) = number(&self.rules, "first_days") {
+            limits.first_days = value;
+        }
+        if let Some(value) = number(&self.rules, "reads") {
+            limits.reads = value as usize;
+        }
+        if let Some(value) = number(&self.rules, "kept") {
+            limits.kept = value as usize;
+        }
+        limits
+    }
 }
 
 impl Live {
@@ -367,9 +429,20 @@ impl Live {
         (self.path.as_ref()).map_or(Ok(()), |path| guarded(&self.top, path))
     }
 
-    /// The values in force, as the file was last read.
+    /// Take the console section of an already checked rules revision.
+    pub(crate) fn set_rules(&self, console: RulesValue) -> (Settings, Limits) {
+        let mut state = self.state();
+        state.rules = console;
+        (state.effective(), state.limits())
+    }
+
+    pub(crate) fn limits(&self) -> Limits {
+        self.state().limits()
+    }
+
+    /// The values in force, with rules overriding the local figures.
     pub fn now(&self) -> Settings {
-        self.state().settings.clone()
+        self.state().effective()
     }
 
     /// Read the file again. One that cannot be read whole, such as one half written,
@@ -393,13 +466,14 @@ impl Live {
                 state.bad = vec!["the host file does not hold a readable [console]".into()];
             }
         }
-        state.settings.clone()
+        state.effective()
     }
 
     /// The values in force, and what the file asks for in vain.
     pub fn check(&self) -> Check {
-        let shown = self.refresh().shown();
+        self.refresh();
         let state = self.state();
+        let shown = state.effective().shown(state.limits());
         match &state.bad[..] {
             [] => Check::ok("settings", shown),
             bad => Check::warn(

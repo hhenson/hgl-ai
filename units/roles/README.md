@@ -75,13 +75,34 @@ the message of what a wait ended names the value. All are durations but
 `git_busy_tries`, `diagnostic_bytes`, `turn_gib`, `cargo_build_jobs`, `rust_test_threads`,
 `clone_url`, `record_repos`, `record_bytes`, `skill_bytes`, `ask_words` and `merge_lost_lines`.
 
-For an implementor, `roles.cargo_build_jobs.HOST` and `roles.rust_test_threads.HOST` of
-`doc.rules` go before the host file's two settings. HOST is the binding's host. They come
-with the turn's one read of the rules at its start: a change holds from the next turn, and
-a turn that runs keeps what it has. Where the rules have no whole number from 1 to 256 for
-the host, or cannot be read, the host file's holds. `roles health` shows the host file's.
-`roles.author_cargo.HOST.REPO`, `true` or `false`, goes before the host file's `author_cargo`
-in the same way.
+An implementor turn applies `doc.rules` overrides at its existing rules read. Set
+`roles.SETTING.HOST` using the binding's host. Rules waits are whole seconds.
+The table gives host-file fallbacks and ranges. Removing an override restores
+the file value or the default at the next rules read. If a value is invalid,
+including when an inherited bundle limit makes the range inconsistent, roles
+keeps the last usable operating overrides for that host. If those overrides
+conflict with the local bundle limits at the rules read, the turn uses its local
+values. A turn with a bundle override keeps the effective pair from that read.
+The values in force
+for a wait or bundle appear in its diagnostic or prompt. `roles health` shows
+the local settings and the last usable operating overrides, with any refusal.
+
+The first relay request uses the file's `relay_answer`. Initial
+`tree make` uses the file's `prepare_answer`, and the later seat `where` probe
+can use the rules override. Initial help and group discovery precede the rules
+read, so `help_answer` stays local. Initial checkout Git commands use the local
+`forge_answer`, `child_grace`, `child_kill_wait` and `git_busy_tries` where those
+limits apply. Bootstrap error output uses the local `diagnostic_bytes`. Initial
+and standalone run recovery use local `run_grace`,
+`run_kill_wait` and `run_poll_ms`. Other roles, including triage and distil,
+use local settings. The hard and soft turn deadlines have no rules keys.
+`record_repos` and `clone_url` are local-only. They control which repositories
+the turn can read and where authenticated Git credentials may be sent.
+
+The existing Cargo settings take precedence by host for
+`roles.cargo_build_jobs.HOST` and `roles.rust_test_threads.HOST`, and by
+host and repository for `roles.author_cargo.HOST.REPO`. Absent or unusable
+Cargo entries inherit the host file or the defaults below.
 
 | Setting | Default | Range | What it is |
 | --- | --- | --- | --- |
@@ -116,7 +137,7 @@ in the same way.
 | `record_answer` | `60s` | 5 s to 10 min | for the forge to give `hgl-ai record` its file |
 | `help_answer` | `10s` | 1 s to 60 s | for `hgl-ai help` to list the installed groups, and for each unit of `build`, `test` and `issues` to be started; a group without an answer counts as missing |
 | `ask_words` | `150` | 10 to 2000 | the words that a question to the owner (`hgl-ai ask`) has at most |
-| `merge_lost_lines` | `20` | 0 to 9223372036854775807 | unexpected main lines a merge can remove from one file at Ready |
+| `merge_lost_lines` | `20` | 0 to 9007199254740991 in rules, up to 9223372036854775807 in the file | unexpected main lines a merge can remove from one file at Ready |
 
 A journal beside the checkout records the writer and starting head before
 launch. The bridge supplies the end envelope ID in `owed.turn` to finish an
@@ -330,13 +351,16 @@ The role also brings the branch up to date with the tip of origin's `main`
 (#3793):
 
 - At the start of a turn with an assignment, a send-back without
-  `conflict.base`, or the matched failure of a Ready build or its test. The
-  prompt names the commit and the files that both sides changed.
+  `conflict.base` unless it is of a head that the branch has left, or the
+  matched failure of a Ready build or its test. The prompt names the commit
+  and the files that both sides changed.
 - At the round end of a turn that asks for a Ready build, between the
   commit of the work and the push. The build, the Ready and the review are
   then at one head.
 
-No other turn does it: a build or a review can be running at the head.
+No other turn does it: a build or a review can be running at the head. That
+also holds for a send-back of an earlier head, such as a Ready refused as
+`moved` (#7324). If that turn asks for a Ready build, `main` comes in at its end.
 A merge that conflicts at a start stays in the checkout, with its markers, and
 the worker settles it as one that was sent back (#4921). While a marker is left
 the round end is refused, and the next turn has both the merge and the other
@@ -473,13 +497,33 @@ match, or a Git comparison exceeds 8 MiB of output. A skipped comparison
 leaves independent files and merges eligible for checking. A pin turn that finds definite excess loss reports the pushed head to
 the controller so an implementor can inspect it and submit Ready.
 
+Where the rules cannot be read, the limits of a review are not known and no Ready goes
+out. A turn that could not read them at its start reads them once more at its end, so a
+short gap holds up nothing. If they still cannot be read, that is no failure (#7933): the
+work is pushed, the journal keeps the Ready, and the turn ends `clean` with the reason in
+`why`. What comes next decides:
+
+| The next turn has | The kept Ready |
+| --- | --- |
+| the same order, unchanged and alone | goes out with no run of the model, or stays kept if the rules still cannot be read |
+| any other note, such as the new assignment of `hgl-ai coordinator again` | is dropped. The next prompt that is delivered says that it did not go out, and the model asks again |
+
+The coordinator sends the same order again only after a failed turn. After a clean one the
+controller uses `hgl-ai coordinator again ESCALATION --reason TEXT`. That answers an open
+escalation, and gives one more turn for each role and head. If the rules still cannot be
+read in that turn and the head is the same, a second one is refused: the owner decides, and
+`hgl-ai coordinator override step REPO#N assign --reason TEXT` gives the next turn. A turn
+whose request is not one order alone cannot keep its Ready: it is refused. So is that of a
+release pass.
+
 Where the work is pushed and the round end then refuses the Ready, or cannot ask
 for its build, the turn is `failed` with the ending `crashed`, and
 `failure.ready_refused` has the pushed `head` and the `reason` (#6699). The same
 holds for a turn that brings an order again and cannot ask for the kept Ready's
-build. The journal keeps that Ready until the bridge has accepted the turn, also
-where the role is killed, and drops it before the build is asked for. So no later
-turn sends a Ready that was stated as refused. If it cannot be dropped, nothing
+build. The journal keeps that Ready until the bridge has accepted the turn and given
+the rules, also where the role is killed or the turn is ended by then, and drops it
+before the build is asked for. So no later turn sends a Ready that was stated as
+refused. If it cannot be dropped, nothing
 is asked for: the turn ends `prep-failed` and the Ready stays kept. A run that
 failed itself, a round end that is owed or refused, a pin updater's turn and one
 that takes in a release pass do not state it.
@@ -1475,6 +1519,7 @@ payload:
 | --- | --- |
 | `git` | `git --version` runs within `help_answer` with bounded stdout/stderr and reports a recognizable Git version |
 | `settings` | `[roles]` in the host file (or defaults when no default host file exists) parses cleanly and reports effective tuning values |
+| `rules-settings` | Last usable operating overrides and any refusal, when a turn has read the rules |
 | `tools` | `PATH` `hgl-ai` install root (and `HGL_AI_ROOT` when set) has valid `unit.toml` group registrations and executable `tree` and `cap` binaries. Warns with the names of the groups `build`, `test` and `issues` that are missing |
 
 It exits `0` when no check fails, `1` when any check fails, and `2` on usage errors (unexpected

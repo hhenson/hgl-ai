@@ -1,0 +1,10 @@
+{
+  "id": "check-invalid-scope-name",
+  "state": "done",
+  "value": {
+    "scope": [
+      "bad/repo"
+    ],
+    "repositories": []
+  }
+}

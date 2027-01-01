@@ -9,7 +9,7 @@ use std::os::unix::fs::MetadataExt;
 pub(super) struct Source {
     file: File,
     pub size: u64,
-    mode: u32,
+    pub(super) mode: u32,
 }
 
 impl Source {

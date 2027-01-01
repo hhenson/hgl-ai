@@ -350,6 +350,11 @@ struct PendingWrite {
 }
 
 impl Record {
+    async fn renew(&mut self, bus: &Bus) -> Result<()> {
+        self.reconcile(bus).await?;
+        self.save(bus, self.value.clone()).await
+    }
+
     /// The document of the seat `name`, not read yet.
     fn unknown(name: &str) -> Self {
         Self {
@@ -592,9 +597,21 @@ struct SeatRt {
 
 #[derive(Default)]
 struct RunState {
+    workers: Option<kit::Held>,
+    discovering: bool,
+    maintenance: std::collections::VecDeque<String>,
+    worker_until: Option<Time>,
+    proof_after: Option<String>,
+    proof_turn: bool,
     revision: u64,
     rules: Value,
     invalid: bool,
+    rules_error: Option<String>,
+    model_pins: BTreeMap<String, BTreeMap<String, String>>,
+    local_tuning: Option<Tuning>,
+    configured_volumes: u32,
+    limits: tuning::Limits,
+    sweep: tuning::Sweep,
     holds: Vec<Hold>,
     /// Where the coordinator says that the standing roles serve.
     places: place::Places,
@@ -728,6 +745,7 @@ impl Bridge {
         let start = async {
             // A host can restart before the rules document exists. Recover
             // saved decisions without inferring that a pending hold was cleared.
+            let inventory = self.find_bound().await?;
             self.read_places().await?;
             let ruled = self.bus.hub.doc_get(RULES).await?.is_some();
             if !ruled {
@@ -740,7 +758,7 @@ impl Bridge {
                     .await?;
                 self.recover_retired().await?;
             }
-            self.find_bound().await?;
+            self.track_inventory(inventory).await;
             if ruled {
                 // As after the loop's first step: the rules are read.
                 self.reconcile().await?;
@@ -767,16 +785,25 @@ impl Bridge {
             }
             late = start => late?,
         };
-        let mut beat = clock.now() + chrono::Duration::seconds(30);
-        let mut workers = None;
+        let mut beat = clock.now() + tuning::beat();
         let mut follows = follow::Watch::default();
+        let mut check = service::RulesCheck::default();
         // Control seats wait out a short outage. Workers retry at a beat.
         let bus = self.bus.waiting();
         let link = self.bus.link.clone().context("no link to the hub")?;
         link.serves();
+        let mut after_beat = false;
         loop {
+            let expiry = bound::Leases::cutoff(beat);
+            let leases = bound::Leases::new(beat, expiry);
             link.runs(self.runs_turn());
             let progress = outage::Step::new(&link);
+            let give_turn = std::mem::take(&mut after_beat);
+            // An event immediately after a long refresh shares the
+            // remainder of that pass, even if the timer is already due.
+            if !give_turn {
+                self.state.worker_until = Some(self.worker_deadline(beat, expiry));
+            }
             let step = async {
                 let mut beaten = false;
                 tokio::select! {
@@ -787,16 +814,25 @@ impl Bridge {
                         self.step_down(&mut requests).await;
                         return Ok(Flow::Leave(done));
                     }
-                    () = clock.until(beat) => {
+                    () = tuning::wait_beat(&*clock,beat,give_turn) => {
+                        after_beat=true;
                         beaten = true;
                         self.refresh_logins();
                         progress.at("refreshing control seats");
-                        self.beat_seats(&bus).await?;
+                        let until = self.refresh_for_workers(&bus, clock.now() + tuning::beat(), &leases).await?;
                         progress.at("refreshing workers");
-                        self.beat_bound().await;
+                        self.state.worker_until = Some(until);
+                        // If maintenance used the whole allowance and proofs
+                        // still wait, give them the next beat. Never defer
+                        // maintenance for two consecutive beats.
+                        if self.state.proof_after.is_some() && !self.state.proof_turn {
+                            self.state.proof_turn = true;
+                        } else {
+                            self.state.proof_turn = false;
+                            self.worker_pass(&leases, until, false).await?;
+                        }
+                        self.renew_due(Some(&leases)).await?;
                         follows.beat();
-                        progress.at("discovering workers");
-                        self.discover(&mut workers).await;
                         progress.at("checking reports");
                         self.tell_unreported().await;
                         progress.at("retrying bindings");
@@ -907,7 +943,7 @@ impl Bridge {
                 follows.dispatch(self).await;
                 self.bus.bound.kin.pass();
                 progress.at("reconciling seats");
-                self.reconcile().await?;
+                self.reconcile_with(Some(&leases), &mut check).await?;
                 if beaten {
                     beat = clock.now() + tuning::beat();
                 }

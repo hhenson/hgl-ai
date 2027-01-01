@@ -1,0 +1,16 @@
+{
+  "id": "check-extra-result",
+  "state": "done",
+  "value": {
+    "scope": [],
+    "repositories": [
+      {
+        "repo": "demo",
+        "existing": [],
+        "introduced": [],
+        "resolved": [],
+        "unavailable": []
+      }
+    ]
+  }
+}

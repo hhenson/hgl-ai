@@ -465,7 +465,7 @@ pub(crate) async fn watch(hub: Arc<dyn Hub>, tuning: &Live, kept: Kept) -> Resul
             let Some(thread) = thread else { return Ok(()) };
             thread?;
         }
-        tuning.refresh();
+        tuning.refresh_from(hub.as_ref()).await;
         let reading = Reading::new(&kept, tuning.get());
         look(hub.as_ref(), &reading, &list).await?;
         tell_asked(hub.as_ref(), &reading, &list, &mut told).await?;

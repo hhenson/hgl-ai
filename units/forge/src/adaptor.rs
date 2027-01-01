@@ -53,6 +53,7 @@ mod record;
 mod recovery;
 mod resend;
 mod risk;
+pub(crate) mod rules;
 pub use risk::Figures;
 #[cfg(target_os = "linux")]
 pub(crate) use risk::watched;
@@ -102,7 +103,7 @@ impl HttpFigures {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
     pub hub: HubSettings,
@@ -187,6 +188,7 @@ struct Ingress {
     key: Hmac<Sha256>,
     main_branch: String,
     subscriptions: Vec<String>,
+    rules: Arc<rules::Rules>,
     rows: ready::Rows,
     refusals: ready::Refusals,
     comparison: Comparison,
@@ -238,6 +240,8 @@ impl Stats {
 pub struct Receiver {
     address: SocketAddr,
     ingress: Arc<Ingress>,
+    initial: Settings,
+    file: Option<PathBuf>,
 }
 
 impl Receiver {
@@ -250,13 +254,7 @@ impl Receiver {
         if hub.identity() != ROLE {
             return Err(invalid("expected the forge hub identity"));
         }
-        if !cfg
-            .events
-            .iter()
-            .any(|event| Delivery::supports_subscription(event))
-        {
-            return Err(invalid("no supported webhook subscriptions"));
-        }
+        rules::validate_events(&cfg.events)?;
         let http_figures = cfg.http.valid()?;
         cfg.overrides.valid()?;
         let rows = ready::Rows::new(ready::valid(cfg)?, file.clone())
@@ -334,45 +332,91 @@ impl Receiver {
             .map(|repo| find::yielding(repo, http.clone(), &others))
             .collect();
         let find = find::Texts::new(copied, texts.place(), texts, file.clone());
+        let rules = Arc::new(rules::Rules::default());
+        let mut ingress = Ingress {
+            path,
+            key,
+            main_branch: cfg.main_branch.clone(),
+            subscriptions: cfg.events.clone(),
+            rules: rules.clone(),
+            rows,
+            refusals,
+            comparison,
+            turns: Default::default(),
+            claims: Default::default(),
+            queues: Default::default(),
+            review_bot: cfg.review_bot.clone(),
+            docs: risk::Documents::new(&repos, figures, file.clone()),
+            pulls,
+            tiers,
+            landings,
+            decisions,
+            receipts,
+            find,
+            later: Default::default(),
+            writes,
+            standby,
+            repos,
+            hub,
+            stats: Arc::default(),
+            deferred: Default::default(),
+            snapshots: Default::default(),
+            anchors: Default::default(),
+            kept: Default::default(),
+            order: std::array::from_fn(|_| Mutex::new(())),
+        };
+        ingress.comparison.figures.follow(&rules, |f| &f.comparison);
+        ingress.refusals.figures.follow(&rules, |f| &f.refused);
+        ingress.docs.risk.figures.follow(&rules, |f| &f.risk);
+        ingress.docs.review.figures.follow(&rules, |f| &f.risk);
+        ingress.pulls.figures.follow(&rules, |f| &f.read);
+        ingress.tiers.figures.follow(&rules, |f| &f.tier);
+        ingress.landings.figures.follow(&rules, |f| &f.landed);
+        ingress.decisions.figures.follow(&rules, |f| &f.decided);
+        ingress.writes.figures.follow(&rules, |f| &f.write);
+        ingress.receipts.figures.follow(&rules, |f| &f.receipt);
+        ingress.find.figures.follow(&rules, |f| &f.find);
+        ingress
+            .find
+            .figures
+            .limit_by_local(FindFigures::limit_visibility);
+        ingress.standby.follow(&rules, |f| &f.standby);
         Ok(Self {
             address,
-            ingress: Arc::new(Ingress {
-                path,
-                key,
-                main_branch: cfg.main_branch.clone(),
-                subscriptions: cfg.events.clone(),
-                rows,
-                refusals,
-                comparison,
-                turns: Default::default(),
-                claims: Default::default(),
-                queues: Default::default(),
-                review_bot: cfg.review_bot.clone(),
-                docs: risk::Documents::new(&repos, figures, file),
-                pulls,
-                tiers,
-                landings,
-                decisions,
-                receipts,
-                find,
-                later: Default::default(),
-                writes,
-                standby,
-                repos,
-                hub,
-                stats: Arc::default(),
-                deferred: Default::default(),
-                snapshots: Default::default(),
-                anchors: Default::default(),
-                kept: Default::default(),
-                order: std::array::from_fn(|_| Mutex::new(())),
-            }),
+            ingress: Arc::new(ingress),
+            initial: cfg.clone(),
+            file,
         })
     }
 
     /// Serve until `stop`, first as a standby while another adaptor has the address.
     pub async fn run(self, stop: impl Future<Output = ()>) -> anyhow::Result<()> {
-        let Self { address, ingress } = self;
+        let Self {
+            address,
+            ingress,
+            initial,
+            file,
+        } = self;
+        let rules = ingress.rules.clone();
+        let hub = ingress.hub.clone();
+        let timeout_s = initial.http.timeout_s;
+        let mut stop = std::pin::pin!(stop);
+        tokio::select! {
+            biased;
+            () = &mut stop => return Ok(()),
+            () = rules.refresh(hub.as_ref(), &initial, file.as_deref(), timeout_s) => (),
+        }
+        tokio::select! {
+            result = Self::serve(address, ingress, stop) => result,
+            () = rules.follow(hub.as_ref(), &initial, file.as_deref(), timeout_s) => unreachable!(),
+        }
+    }
+
+    async fn serve(
+        address: SocketAddr,
+        ingress: Arc<Ingress>,
+        stop: impl Future<Output = ()>,
+    ) -> anyhow::Result<()> {
         let mut stop = std::pin::pin!(stop);
         let hub = Arc::new(later::LaterHub::standby(ingress.clone()));
         let standby = Service::new(ROLE, env!("CARGO_PKG_VERSION"), hub);
@@ -667,7 +711,9 @@ async fn delivery(ingress: &Ingress, request: Request) -> std::result::Result<()
                 .ok_or(StatusCode::BAD_REQUEST)
         })
         .transpose()?;
-    if !delivery.in_scope(event_type, &ingress.subscriptions) {
+    let live = ingress.rules.get(|f| &f.events);
+    let subscriptions = live.as_deref().unwrap_or(&ingress.subscriptions);
+    if !delivery.in_scope(event_type, subscriptions) {
         return Ok(());
     }
     let full_name = payload["repository"]["full_name"]
@@ -701,7 +747,7 @@ async fn delivery(ingress: &Ingress, request: Request) -> std::result::Result<()
     } else {
         None
     };
-    let result = record_delivery(ingress, repo, number, delivery, payload).await;
+    let result = record_delivery(ingress, repo, number, delivery, payload, subscriptions).await;
     if let Some(deletion) = deletion
         && let Err(status) = result
     {
@@ -724,6 +770,7 @@ async fn record_delivery(
     number: u64,
     delivery: Delivery,
     payload: Value,
+    subscriptions: &[String],
 ) -> std::result::Result<(), StatusCode> {
     let key = record::key(&repo.repo, number);
     let _guard = ingress.lock(&key).await;
@@ -761,13 +808,7 @@ async fn record_delivery(
         ingress.landings.closed(&repo.repo, number);
     }
     let events = ingress
-        .observations(
-            repo,
-            delivery,
-            &payload,
-            Some(&ingress.subscriptions),
-            pushes,
-        )
+        .observations(repo, delivery, &payload, Some(subscriptions), pushes)
         .await?;
     record::publish(
         ingress.hub.as_ref(),

@@ -473,10 +473,10 @@ async fn upgrade_with_decision(cut: Option<usize>) -> Result<()> {
         let saved = upgraded.of_pull("demo", 1).await?;
         assert_eq!(saved.as_slice(), std::slice::from_ref(&first));
         hub.cut("stream:EVT", 0);
-        let failed = upgraded.view_past(t, Issues::new(), None).await;
+        let failed = upgraded.view_past(t, Issues::new(), None, None).await;
         assert!(failed.is_err_and(|e| e.is::<NotNow>()));
         assert_eq!(own.doc_get(HEAD).await?.unwrap().revision, revision);
-        let view = upgraded.view_past(t, Issues::new(), None).await?;
+        let view = upgraded.view_past(t, Issues::new(), None, None).await?;
         assert_eq!(view.events, [first.clone(), decision.clone()]);
     }
     assert!(upgraded.head.writer_decisions);
@@ -2398,5 +2398,133 @@ async fn control_migration_preserves_an_append_on_the_same_index() -> Result<()>
     let mut reopened = load(&hub).await;
     assert_eq!(seen(&mut reopened, 2).await.0, [2]);
     assert_eq!(seen(&mut reopened, 1).await.0, [1]);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_group_shares_archived_pages_but_sees_the_live_tail_and_new_index() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let mut history = load(&hub).await;
+    let figures = Figures {
+        evidence_head_pages: 3,
+        evidence_page_cache: 1,
+        ..page(1)
+    };
+    let mut expected = Vec::new();
+    for _ in 0..4 {
+        let m = event(&hub, "evt.forge.pr", 1).await;
+        history.take(&m, &figures).await?;
+        expected.push(m);
+    }
+    let group = || (1..=40).map(|pr| (pr, 101, Issues::new()));
+    let selected = history
+        .select_changes(Selection::default(), "demo", group())
+        .await?;
+    assert_eq!(history.page_reads, 3);
+    for pr in 1..=40 {
+        let t = Target {
+            issue: 101,
+            ..target(pr)
+        };
+        let view = history
+            .selected_view(t, Issues::new(), Some(&selected))
+            .await?;
+        assert_eq!(view.events, expected);
+    }
+    assert_eq!(history.page_reads, 3);
+    let selected = history
+        .select_changes(Selection::default(), "demo", group())
+        .await?;
+    assert_eq!(history.page_reads, 5);
+    for i in 5..=7 {
+        let m = event(&hub, "evt.forge.pr", 1).await;
+        history.take(&m, &figures).await?;
+        expected.push(m);
+        assert_eq!(selected.root == history.head.root, i < 7);
+        let view = history
+            .selected_view(target(1), Issues::new(), Some(&selected))
+            .await?;
+        assert_eq!(view.events, expected);
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_every_change_needs_is_read_once_also_after_a_new_index_and_a_reload() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let mut history = load(&hub).await;
+    let figures = Figures {
+        evidence_head_pages: 1,
+        evidence_page_cache: 1,
+        ..page(1)
+    };
+    let builder = hub.connect("builder");
+    let build = async || {
+        let about = About {
+            repo: Some("demo".into()),
+            ..Default::default()
+        };
+        let draft = Draft::new("evt.builder.built", json!({"repo":"demo"})).about(about);
+        let place = builder.publish(draft).await.unwrap().place;
+        let mut m = builder.read_at(&place).await.unwrap().unwrap();
+        // As a page of an earlier lander has it.
+        m.place = Place::new(hub::EVENTS, place.seq);
+        m
+    };
+    for _ in 0..3 {
+        history.take(&build().await, &figures).await?;
+    }
+    for pr in 1..=5 {
+        assert_eq!(seen(&mut history, pr).await.0, [1, 2, 3]);
+        assert_eq!(history.page_reads, 2);
+    }
+    history.take(&build().await, &figures).await?;
+    assert_eq!(seen(&mut history, 1).await.0, [1, 2, 3, 4]);
+    assert_eq!(history.page_reads, 3);
+
+    hub.remove(&Place::new(hub::EVENTS, 1));
+    let made = history.made();
+    let own = hub.connect("lander");
+    let mut view = history.view(target(1), Issues::new()).await?;
+    view.restore_visit_times(&own, made).await?;
+    history.refresh(&figures).await?;
+    // Nothing is asked of EVT again, also not for the place that it no longer has.
+    hub.cut("stream:EVT", 0);
+    let mut view = history.view(target(2), Issues::new()).await?;
+    view.restore_visit_times(&own, made).await?;
+    assert_eq!(history.page_reads, 0);
+    let timed = view.events.iter().map(|m| m.accepted_at().is_some());
+    assert_eq!(timed.collect::<Vec<_>>(), [false, true, true, true]);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn archived_rows_require_an_object_with_a_valid_envelope_and_body() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let m = event(&hub, "evt.forge.pr", 1).await;
+    let saved = row(&m);
+    assert_eq!(decode_row(saved.clone())?, m);
+    for body in [Value::Null, json!([1, {"key": "value"}]), json!("text")] {
+        let mut row = saved.clone();
+        row["message"]["body"] = body;
+        let live = Message::decode(&serde_json::to_vec(&row["message"])?, m.place.clone())
+            .map_err(anyhow::Error::msg)?;
+        assert_eq!(decode_row(row)?, live);
+    }
+    let wire = &saved["message"];
+    for value in [
+        json!([wire["env"], wire["body"]]),
+        json!({"env":wire["env"]}),
+        json!({"env":wire["env"],"body":null,"extra":true}),
+        {
+            let mut invalid = wire.clone();
+            invalid["env"]["id"] = json!("");
+            invalid
+        },
+    ] {
+        let mut bad = saved.clone();
+        bad["message"] = value;
+        assert!(decode_row(bad).is_err());
+    }
     Ok(())
 }
