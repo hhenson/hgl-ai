@@ -535,7 +535,7 @@ mod landed;
 mod renew;
 mod train;
 pub use gate::{Asked, Gate, Work, Works};
-pub(crate) use gate::{current_visit, platforms};
+pub(crate) use gate::{Survey, current_visit, platforms};
 pub(crate) use landed::landed_id;
 pub(crate) use renew::{NotRenewed, Renewal, Renewed};
 use train::SavedTrain;

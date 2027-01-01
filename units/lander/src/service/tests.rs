@@ -595,3 +595,6 @@ async fn a_failure_is_told_also_where_the_release_is_ready_with_it() -> Result<(
     assert_eq!(roll.until().await?, None);
     Ok(())
 }
+
+#[cfg(unix)]
+mod counts;

@@ -123,7 +123,7 @@ impl Lander {
             lane.review_ancestry.clear();
             BTreeMap::new()
         } else {
-            expand(lane, &mut reviews, &queued).await?
+            crate::git::preview(expand(lane, &mut reviews, &queued)).await?
         };
         let mut removed = BTreeSet::new();
         let mut finish = async |lane: &mut Lane,
@@ -156,7 +156,16 @@ impl Lander {
             .filter(|m| m.recipe_wait.is_some())
             .map(|m| (&m.request, m))
             .collect();
-        for entry in ordered {
+        let selected =
+            |(a, _): &(LandAsk, (usize, usize))| !pinned_first || pinned.contains(&a.request);
+        let pulls = ordered
+            .iter()
+            .copied()
+            .filter(|row| selected(row))
+            .map(|(a, _)| a.pr);
+        let mut survey = crate::journal::Survey::start(self, lane, pulls).await?;
+        let width = s.figures.train_reads as usize;
+        for (index, &entry) in ordered.iter().enumerate() {
             let (ask, place) = entry;
             // Give the pinned gate its landing decision before judging another train.
             if pinned_first && !pinned.contains(&ask.request) {
@@ -164,7 +173,22 @@ impl Lander {
                 continue;
             }
             self.keep_lease(&lane.repo, r, s).await?;
-            self.same_evt().await?;
+            if !survey.answers.contains_key(&ask.pr)
+                && !lane.main_wait.contains_key(&ask.request)
+                && !refused_visits.contains(&ask.pr)
+            {
+                let group = ordered[index..]
+                    .iter()
+                    .copied()
+                    .take(width)
+                    .filter(|row| selected(row))
+                    .filter(|(a, _)| {
+                        !lane.main_wait.contains_key(&a.request) && !refused_visits.contains(&a.pr)
+                    })
+                    .map(|(a, _)| a.pr);
+                survey.read(self, lane, s, group).await?;
+                self.same_evt().await?;
+            }
             if let Some((main, why)) = lane.main_wait.get(&ask.request) {
                 let mut judged = Judged {
                     batch: Some(lane.batch),
@@ -190,9 +214,14 @@ impl Lander {
             // the pinned prefix and out of the parents of later admissions.
             let prefix = (active.is_some() && saved_wait.is_some())
                 .then(|| lane.train.replace(Train::default()));
-            let looked = self
-                .look(lane, s, ask, path_failures.remove(&ask.request))
-                .await;
+            let looked = crate::git::preview(self.look(
+                lane,
+                s,
+                ask,
+                path_failures.remove(&ask.request),
+                Some(&survey),
+            ))
+            .await;
             if let Some(prefix) = prefix {
                 lane.train = prefix;
             }
@@ -208,7 +237,8 @@ impl Lander {
                     && !(cfg.is_some() && judged.prefix_conflict))
             {
                 let prefix = lane.train.replace(Train::default());
-                let standalone = self.look(lane, s, ask, None).await;
+                let standalone =
+                    crate::git::preview(self.look(lane, s, ask, None, Some(&survey))).await;
                 lane.train = prefix;
                 let (_, fresh, alone) = standalone?;
                 ensure!(alone.main == judged.main, "train base changed");
@@ -262,7 +292,7 @@ impl Lander {
             // No gate starts a review timer here. Exclude a waiting root
             // immediately, together with every ask that could carry it.
             if waiting && reviews.hold_before_gate(&ask.request) {
-                path_failures = expand(lane, &mut reviews, &queued).await?;
+                path_failures = crate::git::preview(expand(lane, &mut reviews, &queued)).await?;
                 // Admission order can differ from ancestry. Re-form before
                 // sending any work if the closure reaches an earlier member.
                 if ready
@@ -312,15 +342,14 @@ impl Lander {
                 }
             }
             if let Some(parked) = &mut solo
-                && !parked
-                    .can_pass(
-                        &lane.remotes.as_ref().context("no Git remotes")?.ws,
-                        &lane.gates,
-                        ask,
-                        judged.change.as_ref(),
-                        eligible,
-                    )
-                    .await?
+                && !crate::git::preview(parked.can_pass(
+                    &lane.remotes.as_ref().context("no Git remotes")?.ws,
+                    &lane.gates,
+                    ask,
+                    judged.change.as_ref(),
+                    eligible,
+                ))
+                .await?
             {
                 let why = if judged
                     .change
@@ -406,7 +435,14 @@ impl Lander {
                             can_test_prefix = false;
                             Tip::new(&judged, ask)
                         } else {
-                            match train.plan(&remote.ws, &judged, ask, previous_root).await {
+                            match crate::git::preview(train.plan(
+                                &remote.ws,
+                                &judged,
+                                ask,
+                                previous_root,
+                            ))
+                            .await
+                            {
                                 Err(_) if skip => {
                                     can_test_prefix = false;
                                     Tip::new(&judged, ask)
@@ -473,7 +509,9 @@ impl Lander {
                             .main
                             .replace(ready[candidates.len() - 1].staged.merge.clone());
                         let previous_root = following.iter().any(|c| c.unit == plan::REPOSITORY);
-                        let next = successor.plan(ws, &judged, ask, previous_root).await;
+                        let next =
+                            crate::git::preview(successor.plan(ws, &judged, ask, previous_root))
+                                .await;
                         judged.main = published;
                         match next {
                             Ok(tip) if tip.platforms == plans[0].platforms => {
@@ -512,7 +550,8 @@ impl Lander {
                 // Line 9 explains why it could not join this prefix.
                 let wait = format!("waiting to join the train on {}: {reason}", member.main);
                 let prefix = lane.train.replace(Train::default());
-                let standalone = self.look(lane, s, ask, None).await;
+                let standalone =
+                    crate::git::preview(self.look(lane, s, ask, None, Some(&survey))).await;
                 lane.train = prefix;
                 let (_, _, mut alone) = standalone?;
                 ensure!(
@@ -710,7 +749,9 @@ impl Lander {
             if cfg.is_none() || gate.search.is_some() {
                 let remote = lane.remotes.as_ref().context("no Git remotes")?;
                 (_, train.planned) = tip
-                    .unit_plan(gate, async |files| remote.ws.texts(files).await)
+                    .unit_plan(gate, async |files| {
+                        crate::git::preview(remote.ws.texts(files)).await
+                    })
                     .await?;
             }
             train.targets = gate.whole()?;

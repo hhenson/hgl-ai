@@ -44,7 +44,7 @@ impl Stay {
     }
 }
 
-fn key(repo: &str, pr: u64) -> Result<String> {
+pub(crate) fn key(repo: &str, pr: u64) -> Result<String> {
     let repo = hub::key_token(repo).map_err(anyhow::Error::msg)?;
     Ok(format!("doc.forge.risk.{repo}.{pr}"))
 }
@@ -119,8 +119,12 @@ pub(crate) async fn issues(
     pr: u64,
 ) -> Result<(Issues, BTreeSet<u64>)> {
     let doc = hub.doc_get(&key(repo, pr)?).await?;
-    let value = doc.map(|d| d.value).unwrap_or_default();
-    Ok((named(&value), within(&value["read"], full, pr).collect()))
+    Ok(subjects(doc.as_ref(), full, pr))
+}
+
+pub(crate) fn subjects(doc: Option<&hub::Doc>, full: &str, pr: u64) -> (Issues, BTreeSet<u64>) {
+    let value = doc.map_or(&Value::Null, |d| &d.value);
+    (named(value), within(&value["read"], full, pr).collect())
 }
 
 /// The subjects in the repository `full` beside the pull request, which the
@@ -217,6 +221,17 @@ pub(crate) async fn labels(
 ) -> Result<(At, Labels)> {
     let key = key(t.repo, t.pr)?;
     let doc = hub.doc_get(&key).await?;
+    from_doc(doc.as_ref(), t, full, read, proof)
+}
+
+pub(crate) fn from_doc(
+    doc: Option<&hub::Doc>,
+    t: Target<'_>,
+    full: &str,
+    read: &Read<'_>,
+    proof: Option<&Proof>,
+) -> Result<(At, Labels)> {
+    let key = key(t.repo, t.pr)?;
     let doc = doc.context("the forge has no risk evidence for the pull request")?;
     if let Some(proof) = proof {
         let refresh = &doc.value["read"]["refresh"];

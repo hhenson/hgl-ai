@@ -3,6 +3,8 @@
 //! Every operation runs with ambient Git config and hooks disabled so host-level URL
 //! rewrites or user credentials never leak between remotes.
 
+mod memo;
+pub(crate) use memo::preview;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::{Output, Stdio};
@@ -79,7 +81,7 @@ fn too_large(what: &str, limit: usize) -> anyhow::Error {
     )
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Ord, PartialOrd, Eq, PartialEq)]
 enum StdoutLimit {
     /// Fail with [TooLarge] once stdout passes this many bytes.
     Exact(usize),
@@ -248,6 +250,7 @@ impl GitEndpoint {
 
 /// Isolated bare Git workspace used for forge landings and release-back Git operations.
 pub struct GitWorkspace {
+    memo: memo::Memo,
     dir: tempfile::TempDir,
     landing_urls: Option<(String, String)>,
     timeout: Duration,
@@ -261,6 +264,7 @@ impl GitWorkspace {
         let dir =
             tempfile::tempdir().map_err(|_| invalid("cannot create temporary Git workspace"))?;
         let ws = Self {
+            memo: Default::default(),
             dir,
             landing_urls: None,
             timeout: GIT_TIMEOUT,
@@ -318,13 +322,17 @@ impl GitWorkspace {
             .await
     }
 
-    async fn exec_limited(
+    async fn execute(
         &self,
         cmd: tokio::process::Command,
         stdin: Option<&[u8]>,
         name: &str,
         limit: StdoutLimit,
     ) -> Result<Output> {
+        #[cfg(all(test, unix))]
+        if let Ok(result) = COUNTING.try_with(|run| run(&cmd, stdin, name)) {
+            return result;
+        }
         let done = exec_with_timeout(cmd, stdin, name, self.timeout, limit).await;
         if !done.as_ref().is_ok_and(|out| out.status.code().is_some()) {
             self.cut.store(true, Ordering::Relaxed);
@@ -1420,4 +1428,9 @@ pub fn parse_ls_remote_head(output: &str, expected_ref: &str) -> Result<Option<S
         }
     }
     Ok(found)
+}
+
+#[cfg(all(test, unix))]
+tokio::task_local! {
+    pub(crate) static COUNTING: fn(&tokio::process::Command,Option<&[u8]>,&str)->Result<Output>;
 }
