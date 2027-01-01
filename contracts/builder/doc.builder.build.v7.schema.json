@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "Level: the task's. Persisted main build at doc.builder.build.<id>. Carries every build of main and no other, whoever started it: the operator by asked.request, or a landing by asked.event. `v` is the version: a reader goes by it and by nothing else in the record. The versions before have none. Keep that through placement and restart. A build of a landing is matched to its doc.builder.main-batch.v1 before acting on it. Write terminal state before publishing its outcome.",
+  "description": "Level: the task's. Persisted main build at doc.builder.build.<id>. Carries every build of main and no other, whoever started it: the operator by asked.request, or a landing by asked.event. `v` 7 is this version, and a reader knows a v7 by it alone. The versions before have 1 there, v2's `BUILD_VERSION`, or none. Keep that through placement and restart. A build of a landing is matched to its doc.builder.main-batch.v1 before acting on it. Write terminal state before publishing its outcome.",
   "type": "object",
   "properties": {
     "v": {

@@ -1425,9 +1425,12 @@ every main run, and after its step below the new one for every main run.
 
 1. Every reader of main builds takes `doc.builder.build.v7` beside v5: the builder, the
    tester and the console. Every reader of main runs takes `evt.tester.run.v4` beside v2;
-   today no unit reads v2. A reader takes the version from the message: `v` of the record
-   or `env.v` of the event, never from the other content. A record without `v` is older than
-   v7. The two starts are told apart by `asked`, not by the version.
+   today no unit reads v2. A reader takes the version from the message, never from the
+   other content: a record is v7 where its `v` is 7, and an event has `env.v`. With any other
+   `v`, or none, a record is older. In v2 to v4, and in the v5 that the builder writes, `v`
+   is 1: that is v2's `BUILD_VERSION` and not the version of the contract. Which of v2 to v5
+   such a record is, a reader finds as it does today, until hgl-ai#8517. The two starts are
+   told apart by `asked`, not by the version.
 2. The builder writes v7 and the tester v4, each for the operator's runs too. An open v5
    record is finished as v5. Each keeps the old version in `provides` while a unit consumes it.
 3. Only then may `builder.main_after_landing` be turned on. Before it no version that is
