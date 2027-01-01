@@ -46,6 +46,7 @@ A failure names what the step made.
 
 The tar is `programs/<program>/<digest>` below the builder's root, outside `artifacts/` and its pruning. `<program>` is the SHA-256 of what follows `doc.builder.program.` in the document's name.
 It is there before the document names it. Each look removes what no document names, but for the directory that a running build has locked.
+What cannot be removed is tried again after the same growing pause, also where no row is left.
 Before `kept` is written the builder fetches main again: the commit must still be in it, and not older than the last `kept`.
 `failed-log` beside the tar has the logs of the last failed build, until the next build. It is on the host alone.
 

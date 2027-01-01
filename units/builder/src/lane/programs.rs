@@ -60,8 +60,8 @@ pub struct Built {
 impl Built {
     /// The program `bytes` of the builder with `root`, as if it had been built.
     pub(crate) fn of(root: &Path, bytes: &[u8]) -> Self {
-        let id = crate::build::new_build_id();
-        let (dir, _writer) = Store::new(root).stage(&id).unwrap();
+        let id = "20261218-163500-4c2a19";
+        let (dir, _writer) = Store::new(root).stage(id).unwrap();
         fs::write(dir.path().join(TAR), bytes).unwrap();
         Self {
             tree: "b".repeat(40),
@@ -135,7 +135,8 @@ impl Store {
     }
 
     /// Remove what no document names. `named` has each program with a document, and the
-    /// digest that it names here. No tar may be on its way from here to its document now.
+    /// digest that it names here. No tar may be on its way from here to its document now. What
+    /// cannot be removed keeps nothing else, and is the error.
     pub(crate) fn sweep(&self, named: &BTreeMap<String, Option<String>>) -> Result<()> {
         let named: BTreeMap<_, _> = named
             .iter()
@@ -145,7 +146,7 @@ impl Store {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             entries => entries?,
         };
-        for entry in entries {
+        let clear = |entry: std::io::Result<fs::DirEntry>| -> Result<()> {
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().into_owned();
             let Some(digest) = named.get(&name) else {
@@ -153,7 +154,7 @@ impl Store {
                 if let Some(_left) = crate::pack::lock_stage(&entry.path())? {
                     fs::remove_dir_all(entry.path())?;
                 }
-                continue;
+                return Ok(());
             };
             for file in fs::read_dir(entry.path())? {
                 let file = file?;
@@ -162,8 +163,13 @@ impl Store {
                     fs::remove_file(file.path())?;
                 }
             }
+            Ok(())
+        };
+        let mut swept = Ok(());
+        for entry in entries {
+            swept = swept.and(clear(entry));
         }
-        Ok(())
+        swept
     }
 
     /// Keep the logs `from` of the program's last failure, or with `None` no more.

@@ -6,7 +6,11 @@ use super::*;
 use crate::lane::programs::{Ask, Built, Maker, Row, Seen, Store, key as program_key};
 use hgl_ai_kit::clock::{Time, parse_stamp};
 use hgl_ai_kit::hub::Revisions;
-use std::{collections::VecDeque, time::Duration};
+use std::{
+    collections::VecDeque,
+    sync::atomic::{AtomicBool, Ordering::SeqCst},
+    time::Duration,
+};
 
 const RULES: &str = "doc.rules.rules";
 const PROGRAMS: &str = "doc.builder.program.";
@@ -63,6 +67,15 @@ struct Looks {
     /// By repository how often in a row its look failed, and when the next one is due. One
     /// that is set wrong fails until somebody changes it, and holds up no other.
     late: BTreeMap<String, (u32, Time)>,
+    /// The same of the sweep of the store. It can fail after the last row is gone.
+    unswept: Option<(u32, Time)>,
+}
+
+/// One more failure after `last`, and when the next try is due.
+fn later(last: Option<&(u32, Time)>, now: Time, retry: chrono::Duration) -> (u32, Time) {
+    let fails = last.map_or(0, |(fails, _)| *fails);
+    let pause = retry * LONGEST.min(1 << fails.min(16)) as i32;
+    (fails + 1, now + pause)
 }
 
 impl Looks {
@@ -71,20 +84,17 @@ impl Looks {
         let rows = self.rows.iter();
         let rows = rows.filter(|((repo, _), _)| !self.late.contains_key(repo));
         rows.map(|(_, (row, at))| *at + hours(row) / 4)
-            .chain(self.late.values().map(|(_, at)| *at))
+            .chain(self.late.values().chain(&self.unswept).map(|(_, at)| *at))
             .min()
             .unwrap_or(Time::MAX_UTC)
     }
 
-    fn failed(&mut self, repo: &str, now: Time, retry: chrono::Duration) {
-        let fails = self.late.get(repo).map_or(0, |(fails, _)| *fails);
-        let mut pause = retry * LONGEST.min(1 << fails.min(16)) as i32;
-        for ((of, _), (row, _)) in &self.rows {
-            if of == repo {
-                pause = pause.min(hours(row) / 4);
-            }
-        }
-        self.late.insert(repo.into(), (fails + 1, now + pause));
+    /// The look at `repo` failed, whose `rows` are those of the rules now.
+    fn failed(&mut self, repo: &str, rows: &[Row], now: Time, retry: chrono::Duration) {
+        let (fails, at) = later(self.late.get(repo), now, retry);
+        let bounds = rows.iter().map(|row| now + hours(row) / 4);
+        let at = bounds.fold(at, Time::min);
+        self.late.insert(repo.into(), (fails, at));
     }
 }
 
@@ -329,29 +339,39 @@ impl Worker {
             if !asked && looks.late.get(repo).is_some_and(|(_, at)| now < *at) {
                 continue;
             }
-            let done = match rows.get(repo).unwrap_or(&none) {
-                Ok(rows) => {
-                    self.look_at_repo(h, repo, rows, &docs, &mut looks.rows)
-                        .await
-                }
+            let rows = match rows.get(repo).unwrap_or(&none) {
+                Ok(rows) => rows,
                 Err(why) => {
                     tracing::warn!(%repo, %why, "turn_programs cannot be taken");
                     let of_repo = looks.rows.iter_mut().filter(|((of, _), _)| of == repo);
                     of_repo.for_each(|(_, (_, at))| *at = now);
-                    Ok(())
+                    looks.late.remove(repo);
+                    continue;
                 }
             };
-            match done {
+            let done = self.look_at_repo(h, repo, rows, &docs, &mut looks.rows);
+            match done.await {
                 Ok(()) => drop(looks.late.remove(repo)),
                 Err(error) => {
                     tracing::warn!(%repo, %error, "cannot look at the programs of landed main");
-                    let retry = self.lane.cfg.waits.get().rules_retry;
-                    let retry = chrono::Duration::from_std(retry)?;
-                    looks.failed(repo, h.clock().now(), retry);
+                    looks.failed(repo, rows, h.clock().now(), self.look_retry()?);
                 }
             }
         }
-        self.sweep_programs(h, &platform).await
+        looks.unswept = match self.sweep_programs(h, &platform).await? {
+            Ok(()) => None,
+            Err(error) => {
+                tracing::warn!(%error, "cannot remove all that no program needs");
+                let now = h.clock().now();
+                Some(later(looks.unswept.as_ref(), now, self.look_retry()?))
+            }
+        };
+        Ok(())
+    }
+
+    fn look_retry(&self) -> Result<chrono::Duration> {
+        let retry = self.lane.cfg.waits.get().rules_retry;
+        Ok(chrono::Duration::from_std(retry)?)
     }
 
     async fn look_at_repo(
@@ -485,8 +505,8 @@ impl Worker {
         Ok(tokio::task::spawn_blocking(move || store.has(&of, &digest)).await?)
     }
 
-    /// Remove the bytes of this builder that no document names.
-    async fn sweep_programs(&self, h: &dyn Hub, platform: &str) -> Result<()> {
+    /// Remove the bytes of this builder that no document names. The outer error is the hub's.
+    async fn sweep_programs(&self, h: &dyn Hub, platform: &str) -> Result<Result<()>> {
         let _store = self.programs.store.lock().await;
         let mut named = BTreeMap::new();
         for doc in h.doc_list(PROGRAMS, 16).await? {
@@ -499,10 +519,7 @@ impl Worker {
             }
         }
         let store = Store::new(&self.lane.cfg.root);
-        if let Err(error) = self.on_checkout(move || store.sweep(&named)).await {
-            tracing::warn!(%error, "what no program needs is left to the next look");
-        }
-        Ok(())
+        Ok(self.on_checkout(move || store.sweep(&named)).await)
     }
 
     async fn build_programs(&self, h: &Bus) {
@@ -667,7 +684,9 @@ impl Worker {
         let built = self
             .on_checkout(move || store.keep(&to, &built).map(|()| built))
             .await?;
-        self.insist(h, &of, || async {
+        // Set before the write: that can take effect although its answer is lost.
+        let looks = AtomicBool::new(false);
+        let kept = self.insist(h, &of, || async {
             loop {
                 let Some(mut d) = h.doc_get(&doc).await? else {
                     return Ok(());
@@ -705,20 +724,20 @@ impl Worker {
                     tracing::warn!(%repo, %name, %tip, "main or the row has left the build behind");
                 }
                 let current = d.value["kept"]["main_sha"] == seen.tip && same;
+                looks.store(!current, SeqCst);
                 match h.doc_update(&doc, d.value, d.revision).await {
-                    Ok(_) => {
-                        // No event need have come for what this has seen.
-                        if !current {
-                            self.ask_look(repo);
-                        }
-                        return Ok(());
-                    }
+                    Ok(_) => return Ok(()),
                     Err(HubError::Conflict { .. }) => {}
                     Err(error) => return Err(error.into()),
                 }
             }
-        })
-        .await
+        });
+        let kept = kept.await;
+        // No event need have come for what this has seen.
+        if looks.into_inner() {
+            self.ask_look(repo);
+        }
+        kept
     }
 
     /// The build of the claim `trying` gave no program, for `error`. Without one it was
@@ -737,7 +756,9 @@ impl Worker {
         if let Some(error) = error {
             tracing::warn!(%id, %doc, %error, "a program of landed main was not built");
         }
-        self.insist(h, id, || async {
+        // As in `keep_program`. After a failure main can have gone on without an event.
+        let looks = AtomicBool::new(error.is_some());
+        let ended = self.insist(h, id, || async {
             loop {
                 let Some(mut d) = h.doc_get(doc).await? else {
                     return Ok(());
@@ -754,20 +775,19 @@ impl Worker {
                         "host":trying["host"],"at":utc_stamp(h.clock().now()),
                         "reason":reason.as_deref().unwrap_or("the build failed")});
                 }
+                looks.fetch_or(!same, SeqCst);
                 match h.doc_update(doc, d.value, d.revision).await {
-                    Ok(_) => {
-                        // Main can have gone on without an event.
-                        if !same || error.is_some() {
-                            self.ask_look(repo);
-                        }
-                        return Ok(());
-                    }
+                    Ok(_) => return Ok(()),
                     Err(HubError::Conflict { .. }) => {}
                     Err(error) => return Err(error.into()),
                 }
             }
-        })
-        .await
+        });
+        let ended = ended.await;
+        if looks.into_inner() {
+            self.ask_look(repo);
+        }
+        ended
     }
 
     /// A piece of the tar that the document names now, and of no other file.

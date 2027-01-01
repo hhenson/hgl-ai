@@ -382,18 +382,26 @@ impl Trees {
         let (Some(own), Some(task)) = (p.reader(user), &p.task) else {
             return Ok(None);
         };
-        // A request that comes again gets the tree that the first one took.
-        // Another turn of the seat in it is refused, also where the task's tree is free.
-        if own.check_user(Some(user))? {
+        // A request that comes again gets the tree that the first one took. The seat's claim can
+        // be on either tree: a reader of another task with the same role shares the name of `own`.
+        let second = own.check_user(Some(user));
+        if matches!(second, Ok(true)) {
             return Ok(Some(own));
         }
-        let apart = match p.owner() {
-            Ok(Some(owner)) if owner != *user && owner.same_seat(user) => {
+        let first = p.owner();
+        if let Ok(Some(owner)) = &first {
+            if owner == user {
+                return Ok(None);
+            }
+            if owner.same_seat(user) {
                 return Err(owner.busy(&p.key));
             }
-            Ok(Some(owner)) => owner != *user,
-            // Somebody may work there.
-            Err(_) => true,
+        }
+        // Another turn in the reader's own tree is refused, also where the task's tree is free.
+        second?;
+        let apart = match first {
+            // Another user has it, or somebody may work there.
+            Ok(Some(_)) | Err(_) => true,
             Ok(None) => real_dir(&p.dir)? && p.recorded()? && p.file(task)?.branch.is_some(),
         };
         Ok(apart.then_some(own))

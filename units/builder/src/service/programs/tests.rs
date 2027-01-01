@@ -143,7 +143,11 @@ impl Site {
     }
 
     fn follow(&self) -> tokio::task::JoinHandle<()> {
-        let (worker, h) = (self.worker.clone(), self.h.clone());
+        self.follow_on(self.h.clone())
+    }
+
+    fn follow_on(&self, h: Bus) -> tokio::task::JoinHandle<()> {
+        let worker = self.worker.clone();
         tokio::spawn(async move { worker.follow_programs(&h).await })
     }
 
@@ -561,12 +565,14 @@ fn a_repository_that_fails_delays_its_own_looks_alone() {
     let mut looks = Looks::default();
     assert_eq!(looks.due(), Time::MAX_UTC);
     looks.rows.insert(program(DEMO), (row(1), now));
-    looks.rows.insert(program(BROKEN), (row(2), now));
+    // The rules have a shorter age than the last look that went well.
+    looks.rows.insert(program(BROKEN), (row(72), now));
+    let rows = [row(8), row(2)];
     let retry = chrono::Duration::minutes(1);
     let minutes = chrono::Duration::minutes;
     // The pause never passes a quarter of the age of its own rows.
     for (fails, pause) in [1, 2, 4, 8, 16, 30, 30].into_iter().enumerate() {
-        looks.failed(BROKEN, now, retry);
+        looks.failed(BROKEN, &rows, now, retry);
         assert_eq!(looks.late[BROKEN], (fails as u32 + 1, now + minutes(pause)));
         assert_eq!(looks.due(), now + minutes(pause.min(15)));
     }
@@ -690,4 +696,88 @@ async fn a_failure_of_a_row_that_is_gone_leaves_nothing_and_a_new_row_is_built()
     site.set(json!({DEMO:[row]})).await;
     assert_eq!(site.kept('a').await["kept"]["step"], "other");
     follow.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_first_failed_look_is_tried_again_within_a_quarter_of_the_age() {
+    let site = Site::new().await;
+    let waits = &site.worker.lane.cfg.waits;
+    waits
+        .apply_rules(json!({"rules_retry":3600}), || Ok(()))
+        .unwrap();
+    let mut hourly = rule();
+    hourly["max_age_hours"] = 1.into();
+    site.set(json!({BROKEN:[hourly]})).await;
+    let mut looks = Looks::default();
+    let h = site.h.as_ref();
+    site.worker.look_at_programs(h, &mut looks).await.unwrap();
+    assert!(looks.rows.is_empty());
+    assert_eq!(looks.due(), h.clock().now() + chrono::Duration::minutes(15));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_sweep_that_fails_is_tried_again_after_the_last_row_is_gone() {
+    let mut site = Site::new().await;
+    site.look().await;
+    assert_eq!(site.bytes().len(), 1);
+    // No sweep can remove this as a directory.
+    let stray = site.worker.lane.cfg.root.join("programs/stray");
+    std::fs::write(&stray, "").unwrap();
+    site.set(json!({})).await;
+    for seconds in [30, 60, 120] {
+        site.look().await;
+        assert_eq!(site.doc().await, None);
+        // The one holds up no other.
+        assert!(site.bytes().is_empty());
+        let pause = chrono::Duration::seconds(seconds);
+        assert_eq!(site.looks.due(), site.h.clock().now() + pause);
+    }
+    std::fs::remove_file(stray).unwrap();
+    site.look().await;
+    assert_eq!(site.looks.due(), Time::MAX_UTC);
+}
+
+/// The hub takes the write that ends the claim, and its answer is lost.
+#[tokio::test(start_paused = true)]
+async fn a_look_follows_a_build_whose_last_write_lost_its_answer() {
+    use crate::service::{Fault, Faulty};
+    for gone in [false, true] {
+        let clock = ScriptedClock::at_epoch();
+        let (armed, mut waits) = tokio::sync::mpsc::unbounded_channel();
+        let memory = MemoryHub::new(Arc::new(Waits {
+            clock: clock.clone(),
+            armed,
+        }));
+        let site = Site::with(memory, clock).await;
+        let first = AtomicBool::new(true);
+        let lossy = Faulty::picked(&site.h, move |_, name, value| {
+            let ends = name.starts_with(PROGRAMS)
+                && value["repo"] == DEMO
+                && value["trying"].is_null()
+                && first.swap(false, SeqCst);
+            if ends { Fault::Lost } else { Fault::No }
+        });
+        let (started, go) = site.main.hold();
+        let follow = site.follow_on(lossy);
+        started.await.unwrap();
+        let mut docs = site.h.doc_watch(&site.name()).await.unwrap();
+        if gone {
+            *site.main.fails.lock().unwrap() = Some("step build failed");
+            site.set(json!({})).await;
+        } else {
+            site.main.land('b');
+        }
+        go.send(()).unwrap();
+        let retry = site.worker.lane.cfg.waits.get().result_retry;
+        let retry = chrono::Duration::from_std(retry).unwrap();
+        while waits.recv().await.unwrap() != retry {}
+        site.clock.advance(retry);
+        loop {
+            let doc = docs.next().await.unwrap().unwrap().value;
+            if (gone && doc.is_null()) || doc["trying"]["main_sha"] == commit('b') {
+                break;
+            }
+        }
+        follow.abort();
+    }
 }
