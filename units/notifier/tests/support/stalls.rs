@@ -2,7 +2,7 @@
 //! on the hub in memory with scripted time (no sleeps).
 
 use super::*;
-use hgl_ai_kit::{Clock as _, adaptor::stamp::sha256_hex, clock::utc_stamp};
+use hgl_ai_kit::{Clock as _, clock::utc_stamp};
 use hgl_ai_notifier::{schema, stall};
 
 fn stall_example(name: &str) -> Value {
@@ -2770,36 +2770,6 @@ async fn a_crossing_at_a_turn_that_counts_again_is_told_once() {
         let all = stall::show_tasks(&fleet.notifier(), id).await.unwrap();
         assert_eq!(all.unwrap().value["tasks"], event["body"]["tasks"]);
     }
-}
-
-/// A record of an earlier version has the key alone for its name, and no `since`. Its crossing
-/// stays told after the upgrade, and a later one at the same turn is told.
-#[tokio::test]
-async fn a_crossing_told_by_an_earlier_version_stays_told() {
-    let mut fleet = Fleet::new(&[]).await;
-    let mut event = v6_example("turns-at-limit");
-    event["body"]["turn"] = json!("20261217T220000Z-host-a-impl-demo-15-1-1");
-    event["body"]["since"] = json!("20261218T000000Z");
-    let key = stall::key(&event["body"]);
-    let digest = sha256_hex(key.as_bytes());
-    let name = format!("{}{}", stall::TOLD_PREFIX, &digest[..16]);
-    let old = json!({ "key": key, "at": "20261218T000000Z", "tasks": event["body"]["tasks"] });
-    fleet.notifier().doc_create(&name, old).await.unwrap();
-
-    let mut up = fleet.start().await;
-    event["env"]["id"] = json!("replay");
-    fleet.inject_stall(&event);
-    assert_eq!(handled(&mut up, "replay").await, Handled::Done);
-    assert_eq!(fleet.item("replay").await, None);
-
-    fleet.after(15 * 86_400);
-    event["env"]["id"] = json!("second");
-    event["body"]["since"] = json!("20270102T000000Z");
-    fleet.inject_stall(&event);
-    assert_eq!(handled(&mut up, "second").await, Handled::Done);
-    assert!(fleet.item("second").await.is_some());
-    assert!(fleet.attempts.recv().await.is_some());
-    assert!(fleet.attempts.try_recv().is_err());
 }
 
 #[tokio::test]

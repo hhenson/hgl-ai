@@ -65,9 +65,12 @@ bounded so oversized unknown fields on an event cannot evict active deduplicatio
   its `since` is not told: the hub no longer holds the end of that turn. It holds an event for 14
   days, so a start deletes a record after 28 days, when no event that could be told again is left.
   A later crossing is told. It has another `turn`, or a later `since` where the watcher counted
-  the same turn again after its first end was no longer on record. Tasks that do not fit in `title_chars` go
-  whole on a second line, which leaves room for the deputy's message. The rest is counted, and
-  `hgl-ai notifier tasks ID`, named there, shows all. A link of more than 1000 bytes is left out.
+  the same turn again after its first end was no longer on record. The watcher may publish this
+  kind only once this version of the notifier runs: an earlier one wrote no `since`, so its
+  records cannot tell two crossings apart and are not read. Tasks that do not fit in
+  `title_chars` go whole on a second line, which leaves room for the deputy's message. The rest is
+  counted, and `hgl-ai notifier tasks ID`, named there, shows all. A link of more than 1000 bytes
+  is left out.
 - **Reader checks.** What the v6 schema cannot say is checked here, and an event that breaks it
   is refused ([contracts](../../contracts/README.md)).
 - **Re-notification on ticks.** On each fresh `evt.scheduler.tick.v1` of schedule `watch` (not

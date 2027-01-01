@@ -505,17 +505,6 @@ fn is_late(b: &Value, at: Time) -> bool {
     parse_stamp(text(b, "since")).is_none_or(|since| at - since > Duration::days(HUB_DAYS))
 }
 
-/// Whether the crossing was told. An earlier version named its record by the key alone and wrote
-/// no `since`. Such a record is of this crossing unless the hub took the end after it was told.
-async fn was_told(hub: &dyn Hub, b: &Value) -> hub::Result<bool> {
-    if hub.doc_get(&told_name(b)).await?.is_some() {
-        return Ok(true);
-    }
-    let by_key = &sha256_hex(key(b).as_bytes())[..16];
-    let old = hub.doc_get(&format!("{TOLD_PREFIX}{by_key}")).await?;
-    Ok(old.is_some_and(|doc| parse_stamp(text(b, "since")) <= parse_stamp(text(&doc.value, "at"))))
-}
-
 async fn record_told(hub: &dyn Hub, key: &str, body: &Value) -> hub::Result<()> {
     let now = hub.clock().now();
     // Never before `since`, by which `is_late` judges.
@@ -580,7 +569,9 @@ pub(crate) async fn decide(
 ) -> hub::Result<(Decision, Observation)> {
     let (ledger, _) = load(hub).await?;
     let observation = ledger.observation(msg, urgent);
-    if is_told_once(&msg.body) && (is_late(&msg.body, at) || was_told(hub, &msg.body).await?) {
+    if is_told_once(&msg.body)
+        && (is_late(&msg.body, at) || hub.doc_get(&told_name(&msg.body)).await?.is_some())
+    {
         return Ok((Decision::Duplicate, observation));
     }
     if ledger.seen_events.contains(&msg.env.id) {
