@@ -3,7 +3,7 @@
 //! Only use this to match observations across lists, never to signal.
 
 use super::Entry;
-use std::collections::HashMap;
+use std::{collections::HashMap, io};
 
 // LP64 kinfo_proc starts with extern_proc (Darwin sys/sysctl.h and
 // sys/proc.h). Read p_starttime, p_stat and p_pid. Check the record stride
@@ -15,6 +15,19 @@ pub(super) fn birth(sec: u64, usec: u64) -> Option<u128> {
     // The low 64 bits alone are reserved for libproc unique IDs.
     (sec > 0 && sec <= i64::MAX as u64 && usec < 1_000_000)
         .then_some((u128::from(sec) << 64) | u128::from(usec))
+}
+
+// Capture once across all sweeps. A retry must never adopt a replacement.
+pub(super) fn reserve(
+    read: impl Fn() -> io::Result<u128>,
+) -> io::Result<impl Fn() -> io::Result<()>> {
+    let original = read()?;
+    Ok(move || {
+        if read()? != original {
+            return Err(io::Error::other("lost unreaped session leader"));
+        }
+        Ok(())
+    })
 }
 
 pub(super) type Births = HashMap<u32, (Option<u128>, bool)>;
@@ -96,11 +109,49 @@ mod tests {
     }
 
     #[test]
+    fn lost_child_blocks_delivery_and_empty_verification() {
+        use std::cell::Cell;
+
+        for replacement in [None, birth(3, 123)] {
+            let current = Cell::new(birth(2, 123));
+            let read = || current.get().ok_or_else(|| io::Error::other("reaped"));
+            let held = reserve(read).unwrap();
+            for live in [true, false] {
+                let result = census(
+                    7,
+                    &mut HashSet::new(),
+                    || {
+                        Ok(vec![
+                            Entry {
+                                identity: birth(2, 123),
+                                ..unknown(7)
+                            },
+                            unknown(8),
+                        ])
+                    },
+                    |entry, _| {
+                        if entry.pid == 7 {
+                            return Ok(Seen::NewlyDead);
+                        }
+                        current.set(replacement);
+                        Ok(if live { Seen::Live(8) } else { Seen::Inherited })
+                    },
+                    &held,
+                    |_| panic!("lost leader"),
+                );
+                assert!(result.is_err());
+            }
+        }
+    }
+
+    #[test]
     fn launch_between_passes_needs_the_same_birth_after_getsid() {
         for (pid, sec, sid, empty) in [
             (9, 3, 2, true),
             (9, 4, 2, false),
             (8, 3, 2, false),
+            // After the second list, 9 forks another member and calls
+            // setsid. Its unchanged birth cannot rule out that child.
             (9, 3, 9, false),
         ] {
             let mut lists =
@@ -122,11 +173,15 @@ mod tests {
                     if entry.pid == 7 {
                         return Ok(Seen::<()>::NewlyDead);
                     }
+                    if entry.pid == 8 {
+                        // The first member exited and may have forked 9.
+                        return Ok(Seen::Missing);
+                    }
                     Ok(outside(entry.pid, sid, || {
                         verifying && unchanged(entry, &record(pid, sec, 2))
                     }))
                 },
-                || Ok(()),
+                reserve(|| Ok(birth(2, 123).unwrap())).unwrap(),
                 |_| panic!("signal to outsider"),
             );
             assert_eq!(matches!(result, Ok(true)), empty);
@@ -137,6 +192,7 @@ mod tests {
     fn hidden_outsider_needs_the_same_birth_across_the_list() {
         for second in [100, 101] {
             let mut times = [100, second].into_iter();
+            let held = reserve(|| Ok(birth(2, 123).unwrap())).unwrap();
             let result = census(
                 7,
                 &mut HashSet::new(),
@@ -171,7 +227,7 @@ mod tests {
                         Seen::Outside
                     })
                 },
-                || Ok(()),
+                held,
                 |_| panic!("no live member"),
             );
             if second == 100 {

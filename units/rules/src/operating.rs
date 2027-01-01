@@ -9,7 +9,7 @@ use hgl_ai_kit::{
     settings::parse_duration,
 };
 use serde_json::Value;
-use std::time::Duration;
+use std::{collections::BTreeSet, time::Duration};
 
 pub const SECTIONS: &[&str] = &[
     "kit",
@@ -219,7 +219,11 @@ pub fn check(doc: &Value, old: &Value) -> Result<()> {
         );
     }
     deploy_limits(&doc["deploy"]["limits"], &old["deploy"]["limits"])?;
-    for (host, renew) in map(&doc["seat_claude"]["renew_before"]) {
+    let claude_hosts: BTreeSet<_> = ["renew_before", "usage_timeout"]
+        .into_iter()
+        .flat_map(|field| map(&doc["seat_claude"][field]).map(|(host, _)| host))
+        .collect();
+    for host in claude_hosts {
         let figures = |doc: &Value| {
             (
                 doc["seat_claude"]["renew_before"][host].as_u64(),
@@ -228,10 +232,10 @@ pub fn check(doc: &Value, old: &Value) -> Result<()> {
             )
         };
         let current = figures(doc);
-        if current != figures(old)
-            && let Some(renew) = renew.as_u64()
-        {
-            let (_, every, timeout) = current;
+        if current != figures(old) {
+            let (renew, every, timeout) = current;
+            // An inherited renewal can be no larger than four hours.
+            let renew = renew.unwrap_or(4 * 60 * 60);
             ensure!(
                 renew >= every.unwrap_or(1) + timeout.unwrap_or(1) + 300,
                 "seat_claude.renew_before must cover usage cadence, timeout and 300s for {host}"
@@ -371,6 +375,7 @@ fn deploy_limits(row: &Value, old: &Value) -> Result<()> {
     // Same admission reserve and round recovery margin as deploy's Limits::check.
     const ADMIT_LIMIT: usize = 1024 * 1024 - 16384;
     const MISSING_MARGIN_SECONDS: u64 = 120;
+    const MISSING_ROUND_MAX_SECONDS: u64 = 86_400;
 
     let shares = ["rest", "retire", "warn", "pressure"];
     if changed(row, old, &shares) {
@@ -396,8 +401,10 @@ fn deploy_limits(row: &Value, old: &Value) -> Result<()> {
             "fetch_save_seconds",
             "missing_round_seconds",
         ],
-    ) && let Some(missing) = row["missing_round_seconds"].as_u64()
-    {
+    ) {
+        let missing = row["missing_round_seconds"]
+            .as_u64()
+            .unwrap_or(MISSING_ROUND_MAX_SECONDS);
         let minimum = |key: &str| row[key].as_u64().unwrap_or(1);
         let recovery = minimum("helper_seconds").max(minimum("health_seconds"))
             + minimum("fetch_save_seconds")

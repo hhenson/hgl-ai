@@ -2569,6 +2569,16 @@ async fn new_operating_edits_reject_typos_and_impossible_partial_limits() {
             "deploy.limits",
             json!({"helper_seconds":600,"missing_round_seconds":300}),
         ),
+        (
+            "inherited-recovery",
+            "deploy.limits.helper_seconds",
+            json!(86400),
+        ),
+        (
+            "inherited-renewal",
+            "seat_claude.usage_timeout.host-b",
+            json!(14400),
+        ),
         ("renewal", "seat_claude.renew_before.host-a", json!(600)),
     ] {
         refuse(&ctx, &set(id, key, value)).await;

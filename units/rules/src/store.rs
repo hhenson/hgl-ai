@@ -418,10 +418,16 @@ pub(crate) async fn apply_with_waiver_readers(
         let identity = json!([m.env.sender, seat, m.env.role, m.body]);
         fingerprint = format!("{:x}", Sha256::digest(serde_json::to_vec(&identity)?));
     }
+    // The first successful recovery is free. Helping later claimants costs an attempt.
+    let mut free_recovery = true;
     'attempt: for _ in 0..operating::attempts(h).await? {
-        // Finishing an earlier operation makes progress without spending an attempt.
         let journal = loop {
             let journal = h.doc_get(JOURNAL).await?;
+            if let Input::Request(m) = input
+                && let Some(saved) = h.doc_get(&receipt(&m.env.id)).await?
+            {
+                return replay(&saved.value, &fingerprint);
+            }
             if let Some(j) = &journal
                 && j.value.get("plan").is_some()
             {
@@ -445,21 +451,17 @@ pub(crate) async fn apply_with_waiver_readers(
                 {
                     continue 'attempt;
                 }
-                continue;
-            }
-            if let Some(j) = &journal
+            } else if let Some(j) = &journal
                 && let Some(outcome) = j.value.get("outcome")
             {
                 settle(h, j.revision, outcome).await?;
-                continue;
+            } else {
+                break journal;
             }
-            break journal;
+            if !std::mem::take(&mut free_recovery) {
+                continue 'attempt;
+            }
         };
-        if let Input::Request(m) = input
-            && let Some(saved) = h.doc_get(&receipt(&m.env.id)).await?
-        {
-            return replay(&saved.value, &fingerprint);
-        }
         let current = h.doc_get(RULES).await?;
         let base = current.as_ref().map_or(Revision(0), |d| d.revision);
         let old = current.map_or_else(|| json!({}), |d| d.value);
