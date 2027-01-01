@@ -302,6 +302,9 @@ impl<'a> Schedule<'a> {
                 ..Default::default()
             };
             self.findings[index].add(&step.name, parsed);
+            if ctx.opts.main.is_some() {
+                self.findings[index].count_seen(true, false);
+            }
             self.slots[index].summary = Some(st);
             self.failed_step.get_or_insert_with(|| step.name.clone());
         }
@@ -578,16 +581,15 @@ impl<'a> Schedule<'a> {
                 cancel.cancel();
             }
         }
-        // A fixed main tells the cases that it saw from a step that gave none.
-        let seen = done
-            .parsed
-            .counts()
-            .filter(|_| st.status != StepStatus::NotRun);
+        let made_up = done.parsed.made_up_failure;
         (st.errors, st.warnings) = self.findings[index].add(&st.name, done.parsed);
-        st.tests = match opts.main {
-            Some(_) => seen,
-            None => Some(self.findings[index].counts()),
-        };
+        if opts.main.is_some() {
+            self.findings[index].count_seen(made_up, st.status != StepStatus::NotRun);
+        }
+        let counts = self.findings[index].counts();
+        // A fixed main tells a step that gave no case by the absence of its counts.
+        let none = counts.passed + counts.failed + counts.skipped == 0;
+        st.tests = (opts.main.is_none() || !none).then_some(counts);
         self.slots[index].summary = Some(st);
         Collect::fill_ordered(&self.findings, &mut self.summary);
     }

@@ -10,6 +10,7 @@ mod land;
 mod members;
 mod preview;
 mod settle;
+mod survey;
 #[allow(unused_imports)]
 use land::*;
 pub(super) mod ahead;

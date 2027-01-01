@@ -48,6 +48,7 @@ fn a_fixed_main_runs_every_step_that_does_not_need_the_refused_one() {
         assert_eq!(statuses(&s), [Fail, Skipped, Pass]);
         assert_eq!(s.steps[0].reason.as_deref(), Some(WHY));
         assert!(s.steps[1].reason.is_some());
+        assert_eq!((s.tests.failed, s.tests.failures.len()), (0, 1));
     }
 }
 

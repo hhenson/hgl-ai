@@ -591,9 +591,15 @@ fn a_fixed_main_has_a_row_for_each_step_and_counts_only_cases_that_it_saw() {
         }
         run
     });
-    let s = build.run::<2>(&exec, &Cancel::default(), |_| {}).summary;
+    let mut shown = Vec::new();
+    let s = build
+        .run::<2>(&exec, &Cancel::default(), |s| shown.push(s.tests.failed))
+        .summary;
     assert_eq!(s.status, BuildStatus::Fail);
     assert_eq!(statuses(&s), [Fail, Skipped, Skipped, Pass, Pass]);
+    // Progress has the totals of the verdict.
+    assert!(shown.iter().all(|failed| *failed == 0), "{shown:?}");
+    assert_eq!((s.tests.passed, s.tests.failed, s.tests.skipped), (1, 0, 1));
     assert_eq!(s.steps[1].reason.as_deref(), Some("for the night"));
     assert_eq!(s.steps[2].reason.as_deref(), Some("for a Mac"));
     let counts: Vec<_> = s.steps.iter().map(|st| json!(st.tests)).collect();
