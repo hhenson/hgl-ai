@@ -149,16 +149,20 @@ impl Worker {
                 continue;
             }
             let counts = &pair["build"];
-            // Each other build of the task there, but for those that this one ends.
             let same = rows().filter(|r| {
                 pending(r)
                     && r["id"] != of["id"]
                     && host_of(r) == Some(host)
                     && queue::tree(r) == queue::tree(of)
-                    && !superseded::rivals(of, r)
             });
+            // Each other build of the task there, but for those that are known to end for a
+            // newer ask.
+            let mut before = 0;
+            for r in same {
+                before += usize::from(self.superseded(h, r).await?.is_none());
+            }
             let usual = usual(rows(), host, &of["repo"]);
-            let waits = wait(counts, usual).zip(wait_in_turn(same.count(), usual));
+            let waits = wait(counts, usual).zip(wait_in_turn(before, usual));
             let Some(wait) = waits.map(|(a, b)| a.max(b)).filter(|w| *w <= most) else {
                 continue;
             };

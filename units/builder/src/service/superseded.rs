@@ -61,7 +61,7 @@ async fn order_of(h: &dyn Hub, history: &hgl_ai_kit::HeldDocs, r: &Value) -> Res
 }
 
 /// Whether the ask of `next`, if it is the later one, takes the place of the ask of `r`.
-pub(super) fn rivals(next: &Value, r: &Value) -> bool {
+fn rivals(next: &Value, r: &Value) -> bool {
     let life = |r: &Value| asked_body(&r["asked"])["life"].clone();
     by_author(next)
         && by_author(r)

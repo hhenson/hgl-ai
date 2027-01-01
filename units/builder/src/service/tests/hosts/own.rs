@@ -493,8 +493,15 @@ async fn a_copy_or_a_build_apart_makes_no_host_warm() {
 /// A task has one checkout on a host, so a free place there is not enough.
 #[tokio::test(start_paused = true)]
 async fn a_build_that_has_the_checkout_of_the_task_counts_as_a_wait() {
-    // The same head, or an older one whose build the new ask ends.
-    for (same, seconds, warm) in [(true, 0, false), (true, 240, true), (false, 0, true)] {
+    // The same head, or an older one. The new ask ends that build only where the order of the
+    // two is known, which a record from before builders kept it does not tell.
+    for (same, ordered, seconds, warm) in [
+        (true, true, 0, false),
+        (true, true, 240, true),
+        (false, true, 0, true),
+        (false, false, 0, false),
+        (false, false, 240, true),
+    ] {
         let (memory, clock) = setup();
         let (sites, _busy) = fleet_of_three(&memory).await;
         queues(&memory, &clock, [8, 3, 0]).await;
@@ -516,6 +523,9 @@ async fn a_build_that_has_the_checkout_of_the_task_counts_as_a_wait() {
         let mut row = a.worker.initial(h, SECOND, asked);
         a.worker.stamp(h, &mut row).await.unwrap();
         a.worker.note_order(h, &running, &mut row).await.unwrap();
+        if !ordered {
+            row.as_object_mut().unwrap().remove("asked_order");
+        }
         row["host"] = THIRD_HOST.into();
         row["status"] = "running".into();
         h.doc_create(&key(SECOND), row).await.unwrap();
@@ -523,11 +533,8 @@ async fn a_build_that_has_the_checkout_of_the_task_counts_as_a_wait() {
         let mut next = open(NEW, &"b".repeat(40));
         next.env.id = "next".into();
         let (host, _, asked) = build(&memory, &sites, &next).await;
-        assert_eq!(asked.is_none(), warm, "{same} {seconds}");
-        assert_eq!(
-            host,
-            if warm { THIRD_HOST } else { MAC },
-            "{same} {seconds}"
-        );
+        let case = format!("{same} {ordered} {seconds}");
+        assert_eq!(asked.is_none(), warm, "{case}");
+        assert_eq!(host, if warm { THIRD_HOST } else { MAC }, "{case}");
     }
 }

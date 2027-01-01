@@ -104,6 +104,7 @@ The coordinator ranks the same pairs, with these differences:
   It gets the build without a question to the coordinator if the expected wait there is at most `waits.warm_wait`.
   That wait is how many builds have to end first, times the median time of the last 20 builds of the repository there, over the places.
   Each other build of the task there, which has the one checkout first, adds that time once, and the longer of the two waits counts.
+  One that is known to end for a newer ask of the author adds nothing.
   Where nothing tells that time, only a host where it starts at once is preferred.
 - A build in a copy of the checkout, and one with an output directory of its own (`cold`, `measurement`, `fresh`), makes no host such a one.
   Nor does a build of the second kind look for one.
