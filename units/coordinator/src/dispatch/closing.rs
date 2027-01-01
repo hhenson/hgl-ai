@@ -796,7 +796,8 @@ impl Handling<'_> {
         if let Some(silent) = silent {
             self.bind_later(hub, task, at, silent.into()).await?;
         }
-        self.route_reviews(hub, at, None, None, None).await?;
+        self.route_reviews(hub, at, Look::waiting(), None, None)
+            .await?;
         Box::pin(self.fill_room(hub, at, false)).await?;
         Ok(Ok(set_aside))
     }

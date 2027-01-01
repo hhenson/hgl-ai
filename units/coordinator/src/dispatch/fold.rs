@@ -428,6 +428,10 @@ impl Handling<'_> {
             && ((m.body["rule"] == expected::RECHECK && m.body["action"] == "again")
                 || (m.body["rule"] == "queue-bind-refused" && m.body["action"] == "park"))
         {
+            // The regular round looks at each open review once, whatever ended since.
+            if m.body["rule"] == expected::RECHECK {
+                boxed(|| self.route_reviews(hub, m.place.seq, Look::all(), None, None)).await?;
+            }
             boxed(|| self.offer_room(hub, m.place.seq, true, Some(m))).await?;
             return Ok(Handled::Done);
         }
@@ -483,7 +487,7 @@ impl Handling<'_> {
         };
         if back {
             // A review of work in hand goes before a new task.
-            boxed(|| self.route_reviews(hub, m.place.seq, None, None, None)).await?;
+            boxed(|| self.route_reviews(hub, m.place.seq, Look::all(), None, None)).await?;
             boxed(|| self.fill_room(hub, m.place.seq, true)).await?;
             return Ok(Handled::Done);
         }
@@ -538,6 +542,8 @@ impl Handling<'_> {
                 return Ok(result);
             }
             drop(current);
+            let follows = main.as_ref().is_some_and(|write| write.follows);
+            let moved = main.as_ref().is_some_and(|write| write.reviews_due());
             let repo = if let Some(write) = &mut main {
                 Some(write.finish(hub).await?)
             } else {
@@ -563,14 +569,44 @@ impl Handling<'_> {
             // One that landed or began was routed above.
             let own = task.as_ref().filter(|_| !landed && !began);
             let closing = task.as_ref().filter(|_| landed);
-            let repo = repo.filter(|_| closing.is_none());
-            boxed(|| self.route_reviews(hub, m.place.seq, repo, closing, own)).await?;
+            if landed && !began {
+                // Main moved for each review of the repository. The first member of a
+                // train says so for the whole group.
+                let moved = repo.filter(|_| !follows).map(Look::repo);
+                let look = Look::waiting().and(moved.unwrap_or_default());
+                self.owe(m.place.seq, look).await;
+                return Ok(result);
+            }
+            // The lander refuses each change of a group. Only a main that is new says
+            // anything of the other changes.
+            if m.env.kind == "evt.lander.refused" && !moved && !began {
+                let row = match own {
+                    Some(task) => Some(Row::newest(hub, task).await?),
+                    None => None,
+                };
+                if let Some(row) = row.filter(|r| !r.work.ended)
+                    && (row.review.step.is_some() || row.has_pin_correction())
+                {
+                    boxed(|| self.route(hub, &row.task, m.place.seq)).await?;
+                }
+                return Ok(result);
+            }
+            let look = match repo.filter(|_| closing.is_none()) {
+                Some(repo) => Look::repo(repo),
+                // This look serves what ended before it too.
+                None if rules => Look::of_rules(m).and(self.owed().await),
+                None => Look::all(),
+            };
+            boxed(|| self.route_reviews(hub, m.place.seq, look, closing, own)).await?;
             if let Some(write) = main {
                 write.reviewed(hub).await?;
             }
             // An end makes room, and so can other rules.
-            if rules || landed || began {
+            if rules || began {
                 boxed(|| self.offer_room(hub, m.place.seq, rules, rules.then_some(m))).await?;
+            }
+            if rules {
+                self.looked().await;
             }
             return Ok(result);
         }
@@ -612,11 +648,15 @@ impl Handling<'_> {
             return Ok(result);
         }
         boxed(|| self.route(hub, &task, m.place.seq)).await?;
+        if ended && !(began || answered || opened) {
+            self.owe(m.place.seq, Look::waiting()).await;
+            return Ok(result);
+        }
         // An end without a landing frees the same accounts as one with it. The
         // row of a new lifetime no longer has the end of the one before. A
         // helper's finished ask frees its place on an account.
         if ended || began || answered {
-            boxed(|| self.route_reviews(hub, m.place.seq, None, None, None)).await?;
+            boxed(|| self.route_reviews(hub, m.place.seq, Look::waiting(), None, None)).await?;
         }
         // The review of a landed change held back the task's own author.
         let freed = receipt && {

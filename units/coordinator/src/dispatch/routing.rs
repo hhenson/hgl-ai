@@ -352,6 +352,27 @@ impl Routing {
         orders.map(|o| o.intent.waits).any(|w| w == Some(For::Room))
     }
 
+    /// Whether nothing was asked for that still stands.
+    pub(super) fn nothing_out(&self) -> bool {
+        self.review.is_none()
+            && self.signoff.is_none()
+            && self.sendback.is_none()
+            && self.alert.is_none()
+            && self.land.is_none()
+            && self.blocked.is_none()
+    }
+
+    /// Whether a place that comes free, or a hold that ends, can let something of it
+    /// go out. A refusal that names no such wait counts too: nothing else ends it.
+    pub(super) fn waits_for_place(&self) -> bool {
+        let orders = [&self.review, &self.sendback].into_iter().flatten();
+        self.waits_for_room()
+            || self.unbound.is_some()
+            || orders
+                .filter(|o| o.intent.waits.is_none())
+                .any(|o| !o.sent || o.intent.missing.is_some())
+    }
+
     fn slot(&mut self, slot: Slot) -> Option<&mut Order> {
         match slot {
             Slot::Alert => self.alert.as_deref_mut(),
@@ -779,6 +800,7 @@ impl MainWrite {
             before_pool: None,
             after_pool: None,
             after_reviews: None,
+            follows: false,
         };
         let old = hub.doc_get(&write.key).await?;
         write.revision = old.as_ref().map(|doc| doc.revision);
@@ -814,7 +836,7 @@ impl MainWrite {
                 value["known"] = json!({"at":at.seq,"main":main});
             }
         }
-        if current && matches!(fact, Fact::Lander(_)) {
+        if current && matches!(fact, Fact::Lander(_) | Fact::Refusal(_)) {
             // A newer place alone matters for ordering, but only a different
             // tip (including losing sight of it) can affect other PRs.
             if saved.is_none_or(|old| {
@@ -834,7 +856,10 @@ impl MainWrite {
             match Box::pin(train::advance(hub, &mut value, m, l, stream)).await? {
                 train::Advance::Refuse => return Ok(None),
                 train::Advance::Save => (),
-                train::Advance::Retire(retired) => write.after_pool = Some(retired),
+                train::Advance::Retire(retired) => {
+                    write.after_pool = Some(retired);
+                    write.follows = true;
+                }
             }
         }
         if current && saved != Some(&value) {

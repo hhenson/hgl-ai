@@ -26,6 +26,8 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 #[derive(Clone, Default)]
 pub struct Kept {
     pub(super) statuses: Arc<tokio::sync::Mutex<super::status::Statuses>>,
+    /// What ended, and was not yet offered to what waits.
+    pub(super) ends: Arc<tokio::sync::Mutex<super::ends::Ends>>,
     rows: Arc<Mutex<Rows>>,
     /// The documents of the other units.
     pub(super) sets: Arc<Sets>,
