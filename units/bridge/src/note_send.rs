@@ -17,9 +17,9 @@ use tokio::{
 pub const ENDPOINT_ENV: &str = "HGL_AI_NOTE_ENDPOINT";
 pub const TOKEN_ENV: &str = "HGL_AI_NOTE_TOKEN";
 const MAX_REQUEST: usize = 7 * (1 << 20) + 64 * 1024;
-const MAX_IN_FLIGHT: usize = 8;
+pub(super) const MAX_IN_FLIGHT: usize = 8;
 // Bound both seat rewrites and time spent competing for the global EVT tail.
-const READY_ATTEMPTS: usize = 8;
+pub(super) const READY_ATTEMPTS: usize = 8;
 
 /// `evt.roles.run` could not be sent because neither the turn nor its login's
 /// standing reading had a vendor account fingerprint (hgl-ai#5247).
@@ -408,7 +408,8 @@ impl Handler {
     /// closes any open slot first (see bound::save_binding). Even a
     /// publish delayed in transit then cannot first append after displacement.
     async fn publish_ready(&self, draft: Draft) -> Result<()> {
-        for _ in 0..READY_ATTEMPTS {
+        let attempts = self.bus.limits().ready_attempts;
+        for _ in 0..attempts {
             let mut doc = self.bus.record(&self.doc).await?;
             self.may_send(&doc.value["turn"])?;
             let tail = self.bus.hub.events_tail().await?.seq;
@@ -428,7 +429,7 @@ impl Handler {
                 Ok(_) => return Ok(()),
             }
         }
-        anyhow::bail!("Ready publication lost {READY_ATTEMPTS} consecutive comparisons")
+        anyhow::bail!("Ready publication lost {attempts} consecutive comparisons")
     }
 
     async fn publish(&self, draft: Draft, to: Option<kit::hub::Seat>) -> Result<()> {
@@ -1044,7 +1045,7 @@ impl Endpoint {
             tokio::select! {
                 _ = stop.changed() => break,
                 accepted = self.listener.accept() => match accepted {
-                    Ok((stream, _)) if in_flight.len() < MAX_IN_FLIGHT => {
+                    Ok((stream, _)) if in_flight.len() < handler.bus.limits().max_in_flight => {
                         in_flight.push(Box::pin(self.serve_exchange(stream, handler, stop.clone())));
                     }
                     Ok(_) => {

@@ -318,8 +318,11 @@ drained seats do not stop it.
 - `hub_store` (#4021) is there only with a top-level `[hub_store]` in the host file,
   which install writes on the hub's host: `monitor`, `warn_percent` and
   `fail_percent`. The bridge has no defaults for these and reads them again at each
-  sample. A bad value keeps the last good ones; health's `load` says why, and shows
-  those in force. The figures are of `/varz` on the monitor port, as `doctor` reads
+  sample. Rules at `install.client.<host>.store_warn_percent` and
+  `store_fail_percent` overlay the local thresholds. The effective warning must
+  precede failure. An invalid pair keeps the last usable thresholds. Health's
+  `load` shows the effective thresholds and any fault. A complete local
+  `[hub_store]` still supplies the monitor address and fallback values. The figures are of `/varz` on the monitor port, as `doctor` reads
   them, and so is the level. Where the port gives none within `hub_store_wait_s`,
   `hub_store` is left out, the rest is written and health's `load` warns.
 - `now.volumes` (#4118) has the volumes that a top-level `[load]` in the host file names,
@@ -404,7 +407,24 @@ most `load_history_rows` times `load_history_every_s`), `load_history_rows` (288
 read again at each beat of 30 s, so a change
 needs no restart. A file that does not parse, or a value that is not valid,
 leaves the last good ones in force. The health check `settings` shows those,
-and why the file's are not taken.
+and any rejected settings.
+
+For a connected bridge, `doc.rules.rules` overlays these figures at
+`bridge.<field>.<host>`. Removing a value restores the current host file value
+or the default above. The bridge checks the combined values, including the
+history cadence and the configured volume count, before replacing its figures.
+`override_wait_s` is read locally by the operator command.
+`note_reader_idle_s` is local as well. Parked readers keep the inactivity
+threshold configured when they were opened.
+
+`bridge.note_readers_per_minute.<host>` overlays the sweep's file limit (50 by
+default). `bridge.repositories_at_once.<host>` limits concurrent repository
+checks (4). `bridge.max_in_flight.<host>` limits accepted concurrent note relay
+exchanges (8), and `bridge.ready_attempts.<host>` sets the Ready comparison
+retry limit (8). These limits apply to new work. `bridge status` uses
+`bridge.document_reads.<host>` for document reads (32) when its local bridge
+configuration identifies the host.
+
 A worker that is served here states what it does now at once when that changes, and
 again after `state_beats` beats without a change (hgl-ai#4679). No reader takes the
 repeat for a lease: a binding is in force by `doc.bridge.seat.<seat>`. A control seat
@@ -418,7 +438,12 @@ the key there to preserve a custom interval. Remove it from `[bridge.tuning]`
 before starting any release whose kit predates the nested key. If the rollback
 release also predates the `[bridge]` key, remove it from both tables.
 Topics do not publish their own state.
-Legacy tier rows use `models.<family>.<tier>` pins.
+Legacy tier rows use `models.<family>.<tier>` pins. Rules at
+`bridge.models.<host>.<family>.<tier>` can replace a configured pin with a
+model catalogued under that family in the rules. Removing the override restores
+the local pin. Explicit seat model pins take precedence. Login grants, adaptor
+paths, monitor addresses and the names and paths of sampled volumes come from
+local configuration.
 
 The host loop watches `doc.rules.rules` in order. A control seat consumes
 its own inbox, keeping each delivery until the command ends and the
