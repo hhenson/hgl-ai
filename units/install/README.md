@@ -2225,7 +2225,7 @@ sha256 = "..."                      # see below
 path = "/reviewed/hgl-ai-lander"      # the program that is staged now
 sha256 = "..."
 release = "COMMIT.BUILD"            # the commit, and the builder's ID of its build
-hands_over = false                  # the default: true for bridge, builder and tester
+hands_over = false                  # the default: true for bridge, builder, tester and state
 ```
 
 `helper.sha256` is that of `sha256sum common.sh hgl-ai-deploy pair.sh systemd-user-pair` in
@@ -2267,7 +2267,7 @@ on them: the single service ends its work with systemd's own limit.
 
    | The slot | How long its end may take |
    | --- | --- |
-   | of bridge, builder, tester, or one with `hands_over` | `stop_seconds`, by default without a limit |
+   | of bridge, builder, tester, state, or one with `hands_over` | `stop_seconds`, by default without a limit |
    | of the lander, without `hands_over` | `[kit] stop_for` and 20 s. One that hangs is killed after 3660 s |
    | of another unit | 90 s, systemd's default |
    | deploy's agent | `agent_back_seconds` |
@@ -2321,6 +2321,26 @@ deploy calls `broken` is another case. Its order is still under way, and an agen
 unit stops at it. Leave the unit in, repair it and end the order first, as units/deploy says
 at `hgl-ai deploy override end`.
 
+**State on a host from before #8528.** Its service has systemd's 90 seconds, and its profile has no
+`hands_over`, so a roll kills the old state before its standby is ready. Both have to change:
+
+1. As the login, with the new installer: take `state` out of the agent's units, restart the agent,
+   then `install pair state --back`.
+2. As root: remove `/opt/hgl-v3/units/state`, and run `install pairs FILE` with a `[unit.state]` of
+   the program and release that run now, without `hands_over`.
+3. As the login: `install pair state`, then give it to the agent again.
+
+State is down for a moment in 1 and in 3. `install pair state` alone is not enough: it writes the
+new limit, but the helper still waits for the old state within `manager_seconds`, so a longer
+handoff fails the roll. A Mac runs no state, so its `ExitTimeOut` stays.
+
+systemd sends the stop signal once. If the handoff fails, the old state serves on and its service
+stays `deactivating`. Once a standby runs, ask again: `systemctl --user kill --signal=SIGTERM
+--kill-whom=main hgl-v3-state-SLOT.service`.
+The same holds for any stop after a failed roll, as state still waits for the standby that is gone (#8552).
+With nothing to hand over to, end it with the SIGKILL above: the next state starts once the lease
+of two minutes has run out.
+
 **Deploy itself** has a helper and no pair: `serve` and the agent end with status 75 once
 their program is replaced, and systemd starts the new one. If the agent does not get ready
 within `agent_start_seconds`, or fails, its own service (`ExecStopPost`) puts the version before
@@ -2338,7 +2358,7 @@ pair`, which also takes its own two, the last ones, from there. Doctor shows the
 | Figure | Default | Of |
 | --- | --- | --- |
 | `start_seconds` | 0, none | How long systemd gives a slot to get ready. The helper has `manager_seconds`. |
-| `stop_seconds` | 0, none | How long bridge, builder or tester may take to end its work. |
+| `stop_seconds` | 0, none | How long bridge, builder, tester or state may take to end its work. For state keep it above `[state] handoff_seconds`. |
 | `agent_start_seconds` | 300 | How long deploy's agent, or its `serve`, may take to get ready. No helper starts them. |
 | `agent_back_seconds` | 300 | How long putting the agent's version before back may take, and the agent's own end when it is stopped. |
 | `wait_seconds` | 120 | How long `install pair` waits for the slot that it starts. |
