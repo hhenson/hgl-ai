@@ -9,7 +9,7 @@ use hgl_ai_kit::{
     hub::nats::NatsHub,
 };
 use hgl_ai_lander::{
-    service::{Lander, Site},
+    service::{Lander, RISK_RETRY, Site},
     settings::{Live, Settings, seconds},
 };
 use std::sync::Mutex;
@@ -473,6 +473,9 @@ pub(super) async fn until(lander: &Lander, hub: &MemoryHub, done: impl Fn(&Memor
     }
 }
 
+/// More waits than any of these tests has. None of them ends without this bound.
+const WAITS: usize = 50;
+
 /// [until], where each wait after an error is over at once.
 async fn retried(
     fleet: &Fleet,
@@ -482,13 +485,16 @@ async fn retried(
     done: impl Fn(&MemoryHub) -> bool,
 ) {
     let act = async {
-        loop {
+        for _ in 0..WAITS {
             tokio::select! {
                 biased;
                 () = hub.until(&done) => return,
                 () = idle.notified() => fleet.clock.advance(seconds(RETRY)),
             }
         }
+        let last = stated(hub, STATUS).pop().map(|m| m.body);
+        let health = health(fleet).await;
+        panic!("not done: {health:?}, the last status is {last:?}")
     };
     tokio::select! {
         biased;
@@ -1111,7 +1117,8 @@ async fn a_push_whose_answer_or_outcome_was_lost_is_settled_from_git() -> Result
     Ok(())
 }
 
-/// Tells when somebody waits for a time this far ahead.
+/// Tells when a loop waits for a time this far ahead, and takes that back once the wait ends:
+/// whoever hears of it finds the loop at rest. The timer of the risk rechecks does not count.
 #[derive(Clone)]
 struct Watched(ScriptedClock, chrono::Duration, Arc<tokio::sync::Notify>);
 
@@ -1122,11 +1129,29 @@ impl Clock for Watched {
     }
     async fn until(&self, time: Time) {
         let wait = time - self.now();
+        // It runs while a round is at work.
+        let beside = RISK_RETRY.try_with(|()| ()).is_ok();
         // Service fixtures that advance on errors also cover refused pushes.
-        if wait == self.1 || (self.1 == seconds(RETRY) && wait == seconds(3)) {
-            self.2.notify_one();
-        }
+        let paused = wait == self.1 || (self.1 == seconds(RETRY) && wait == seconds(3));
+        let _rest = (paused && !beside).then(|| Rest::begin(&self.2));
         self.0.until(time).await;
+    }
+}
+
+/// A wait that [Watched] has told of.
+struct Rest<'a>(&'a tokio::sync::Notify);
+
+impl<'a> Rest<'a> {
+    fn begin(idle: &'a tokio::sync::Notify) -> Self {
+        idle.notify_one();
+        Self(idle)
+    }
+}
+
+impl Drop for Rest<'_> {
+    fn drop(&mut self) {
+        // What nobody has heard yet is no longer so.
+        let _ = futures::FutureExt::now_or_never(self.0.notified());
     }
 }
 

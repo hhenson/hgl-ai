@@ -60,6 +60,10 @@ on top of others: over a restart, a failure, a conflict, one that leaves, one th
 landing past them, a change of the checks below and on top, the figure `stack_ahead`, a base that the forge
 lost or does not let go, a fence that another holder moved, and a drop in the middle of a look.
 
+A scripted clock (`Watched` in `service.rs`) tells when a landing loop rests, and a test then
+moves the time. The timer of the risk rechecks runs beside the rounds and does not count as rest
+(`RISK_RETRY`). Where a test asserts a status or a gate, it waits for that first.
+
 The integration tier runs isolated NATS servers and bare Git repositories.
 Played peers publish the request, gate events, work documents and rules.
 After a push, the test moves the source branch, replaces the lease holder

@@ -25,9 +25,6 @@ pub(super) struct Run {
     pub running: Running,
 }
 
-/// More waits than any of these tests has. None of them ends without this bound.
-const WAITS: usize = 50;
-
 impl Run {
     /// Run the landing loops until `done`, then drop them as a crash would.
     pub async fn until(&self, done: impl Fn(&MemoryHub) -> bool) -> Result<()> {
