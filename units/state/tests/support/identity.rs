@@ -109,6 +109,51 @@ async fn question_answer_still_matches_after_close() {
 }
 
 #[tokio::test]
+async fn an_edit_that_leaves_out_the_pull_request_follows_its_comment() {
+    let mut created = example("evt.forge.comment.v1", "created-with-text");
+    created["env"]["about"] = json!({"repo":"demo","pr":18});
+    created["body"]["number"] = json!(18);
+    let link = ready_for(17, &"a".repeat(40));
+    // The forge adaptor names the number as the issue where it has no pull request.
+    for about in [
+        json!({"repo":"demo"}),
+        json!({"repo":"demo","issue":18}),
+        json!({"repo":"demo","pr":18}),
+    ] {
+        let mut edit = example("evt.forge.comment.v1", "edited-reply");
+        edit["env"]["about"] = about.clone();
+        edit["body"]["comment"] = json!(501);
+        let mut delete = example("evt.forge.comment.v1", "deleted");
+        delete["env"]["about"] = about.clone();
+        delete["body"]["number"] = json!(18);
+        delete["body"]["comment"] = json!(501);
+        for (name, events) in [
+            ("edit last", [&link, &created, &edit]),
+            ("edit first", [&link, &edit, &created]),
+            ("link between", [&edit, &link, &created]),
+            ("link last", [&created, &edit, &link]),
+            ("edit first, link last", [&edit, &created, &link]),
+        ] {
+            let mut events: Vec<_> = events.into_iter().cloned().collect();
+            events.push(delete.clone());
+            let states = replay_steps(&events).await;
+            let comments = &states[2]["doc.state.thread.demo.17"]["comments"];
+            assert_eq!(comments.as_array().unwrap().len(), 1, "{name} {about}");
+            assert_eq!(comments[0]["body"], edit["body"]["body"], "{name} {about}");
+            assert_eq!(comments[0]["author"], "sam", "{name} {about}");
+            assert_eq!(comments[0]["pr"], 18, "{name} {about}");
+            for state in &states[2..] {
+                if let Some(other) = state.get("doc.state.thread.demo.18") {
+                    assert!(other.get("comments").is_none(), "{name} {about}");
+                }
+            }
+            let thread = &states[3]["doc.state.thread.demo.17"];
+            assert!(thread.get("comments").is_none(), "{name} {about}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_reply_and_its_edits_follow_the_review_even_when_it_arrives_last() {
     let (a, b) = ("a".repeat(40), "b".repeat(40));
     let review = example("evt.forge.review.v1", "changes-with-text");
