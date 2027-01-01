@@ -640,7 +640,29 @@ impl Recipe {
         Ok(r)
     }
 
+    /// Read a recipe that defines no step, as of a build without tests. All else in it has
+    /// to be right.
+    pub(crate) fn parse_empty(text: &str) -> Result<Recipe, RecipeError> {
+        let parse = |e: toml::de::Error| RecipeError::Parse(e.to_string());
+        let mut table: toml::Table = toml::from_str(text).map_err(parse)?;
+        let none = toml::Value::Array(Vec::new());
+        table.entry("step").or_insert(none);
+        let r: Recipe = table.try_into().map_err(parse)?;
+        if !r.steps.is_empty() {
+            return Err(RecipeError::Invalid("it has steps".into()));
+        }
+        r.validate_all()?;
+        Ok(r)
+    }
+
     pub fn validate(&self) -> Result<(), RecipeError> {
+        if self.steps.is_empty() {
+            return Err(RecipeError::Invalid("no steps".into()));
+        }
+        self.validate_all()
+    }
+
+    fn validate_all(&self) -> Result<(), RecipeError> {
         let bad = |m: String| Err(RecipeError::Invalid(m));
         if self.unit.as_deref().is_some_and(|s| !unit_ok(s)) {
             return bad("invalid unit".into());
@@ -682,9 +704,6 @@ impl Recipe {
             || self.repo.starts_with('.')
         {
             return bad(format!("repo {:?}", self.repo));
-        }
-        if self.steps.is_empty() {
-            return bad("no steps".into());
         }
         if self
             .hgraph_repo()

@@ -770,17 +770,26 @@ fn local_service<'a>(unit: &'a str, role: &'a str) -> &'a str {
     if role == "deploy-agent" { role } else { unit }
 }
 
+/// The command group of a unit that a seat has without its service.
+fn seat_group(unit: &str) -> Option<&'static str> {
+    match unit {
+        "builder" => Some("build"),
+        "tester" => Some("test"),
+        "forge" => Some("issues"),
+        _ => None,
+    }
+}
+
 impl Program {
-    // A seat runs the build and test commands through the turn relay.
-    // Only the build home admits their services and credentials.
-    fn seat_command(&self, home: Role, role: &str, unit: &str) -> Result<bool> {
-        let command =
-            home == Role::Seat && role == unit && crate::requests::WORKERS.contains(&unit);
+    // A seat runs the build and test commands through the turn relay, and has
+    // the issues client. The services and their credentials are in other homes.
+    fn seat_command(&self, home: Role, role: &str, unit: &str) -> Result<Option<&'static str>> {
+        let group = seat_group(unit).filter(|_| home == Role::Seat && role == unit);
         ensure!(
-            !command || self.settings.is_empty() && self.includes.is_empty(),
+            group.is_none() || self.settings.is_empty() && self.includes.is_empty(),
             "stage takes the seat's {unit} command without service settings or changes"
         );
-        Ok(command)
+        Ok(group)
     }
 }
 
@@ -1103,8 +1112,9 @@ impl Host {
             self.managed.write(&journal, &intent, before.as_deref())?;
             self.managed
                 .write(&self.file, &text, self.previous.as_deref())?;
-            self.managed.write(&journal, &next, Some(&intent))?;
+            // Before the journal, as the caller can save again after an error.
             self.previous = Some(text);
+            self.managed.write(&journal, &next, Some(&intent))?;
         } else if before.as_ref().is_some_and(|v| v.contains('\n')) {
             self.managed
                 .write(&journal, &host_digest(Some(&text)), before.as_deref())?;
@@ -1549,11 +1559,10 @@ impl Host {
                 !unit.job.is_empty() && unit.platforms.iter().any(|p| p == platform()),
                 "unsupported program"
             );
-            if self.role == Role::Hub {
+            if matches!(self.role, Role::Hub | Role::Seat) {
                 program::keeps_place(self, &settings, name, &input.sha256)?;
             }
-            if input.seat_command(self.role, role, name)? {
-                let group = if name == "builder" { "build" } else { "test" };
+            if let Some(group) = input.seat_command(self.role, role, name)? {
                 ensure!(
                     unit.commands.iter().any(|c| c == group),
                     "missing command group"
@@ -1804,8 +1813,12 @@ impl Host {
         // program than its journal has: the unit is `broken` then, and holds every roll.
         for (unit, binary) in &rolled {
             // A Mac's agent is staged with its units before root makes their places. Until then
-            // it can roll none of them.
-            if self.role == Role::Seat && !mac::handed_over(self, unit)? {
+            // it can roll none of them. A command is the login's own until its launchers are
+            // there, and `keeps_place` has looked at those.
+            if self.role == Role::Seat
+                && (!mac::handed_over(self, unit)?
+                    || crate::pair::COMMANDS.contains(&unit.as_str()))
+            {
                 continue;
             }
             ensure!(
@@ -2117,6 +2130,33 @@ mod tests {
             assert_eq!(saved["hub_store"], wanted.into());
             assert!(saved["bridge"].get("hub_store").is_none());
         }
+    }
+
+    #[test]
+    fn a_seat_takes_three_commands_without_their_services() {
+        let program = |more: &str| -> Program {
+            toml::from_str(&format!("manifest='/m'\npath='/p'\nsha256='0'\n{more}")).unwrap()
+        };
+        let plain = program("");
+        for (unit, group) in [
+            ("builder", "build"),
+            ("tester", "test"),
+            ("forge", "issues"),
+        ] {
+            let ask = |home, role: &str| plain.seat_command(home, role, unit).unwrap();
+            assert_eq!(ask(Role::Seat, unit), Some(group));
+            assert_eq!(ask(Role::Seat, &format!("{unit}.one")), None);
+            for home in [Role::Hub, Role::Build, Role::Single] {
+                assert_eq!(ask(home, unit), None, "{unit} {home:?}");
+            }
+            for more in ["includes=['a#1']", "[settings]\na=1"] {
+                let why = program(more).seat_command(Role::Seat, unit, unit);
+                let why = why.unwrap_err().to_string();
+                assert!(why.contains("without service settings"), "{why}");
+            }
+        }
+        let other = plain.seat_command(Role::Seat, "lander", "lander");
+        assert_eq!(other.unwrap(), None);
     }
 
     #[test]

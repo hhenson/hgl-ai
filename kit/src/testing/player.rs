@@ -256,7 +256,7 @@ impl Contracts {
 
     /// The `doc.` contract under `contracts/`, of any unit, whose name `name` falls under.
     pub fn doc_contract(&self, name: &str) -> Option<String> {
-        longest_stem(self.ids(), name)
+        longest_stem(self.ids(), name).pop()
     }
 }
 
@@ -344,7 +344,7 @@ pub fn message_of(id: &str) -> Option<(KindOf, u32)> {
 }
 
 /// A whole message: an object of exactly the two keys `env` and `body`.
-fn is_whole(v: &Value) -> Option<(&Value, &Value)> {
+pub(crate) fn is_whole(v: &Value) -> Option<(&Value, &Value)> {
     let o = v.as_object().filter(|o| o.len() == 2)?;
     Some((o.get("env")?, o.get("body")?))
 }
@@ -361,14 +361,21 @@ fn alive_key(value: &Value) -> String {
     format!("{}.{host}", text("unit"))
 }
 
-/// Of the `doc.` ids, the one with the longest stem that `name` is or falls under:
-/// `doc.rules.v1` names every key of the unit, `doc.tester.run.v1` those of a run.
-fn longest_stem<'a>(ids: impl Iterator<Item = &'a str>, name: &str) -> Option<String> {
-    ids.filter(|id| id.starts_with("doc."))
+/// Of the `doc.` ids, each major of the longest stem that `name` is or falls under, in
+/// their order: `doc.rules.v1` names every key of the unit, `doc.tester.run.v1` those of
+/// a run.
+fn longest_stem<'a>(ids: impl Iterator<Item = &'a str>, name: &str) -> Vec<String> {
+    let under: Vec<(&str, &str)> = ids
+        .filter(|id| id.starts_with("doc."))
         .filter_map(|id| Some((id, split_version(id)?.0)))
         .filter(|(_, stem)| name == *stem || name.starts_with(&format!("{stem}.")))
-        .max_by_key(|(_, stem)| stem.len())
+        .collect();
+    let longest = under.iter().map(|(_, stem)| stem.len()).max();
+    under
+        .into_iter()
+        .filter(|(_, stem)| Some(stem.len()) == longest)
         .map(|(id, _)| id.to_owned())
+        .collect()
 }
 
 /// The contract of a message that `unit` published, by its kind and version. The kit's
@@ -383,13 +390,24 @@ pub fn contract_of(unit: &str, kind: &str, v: u32) -> String {
 
 /// The contract of a document that `unit` wrote, from those it provides. The kit's
 /// own: `aside.v1`, and `override-record.v1` and `override-part.v1` for the record of an
-/// override and a part of it.
+/// override and a part of it. Of several majors it is the last in the list;
+/// [`doc_contracts_of`] has them all.
 pub fn doc_contract_of(unit: &UnitToml, name: &str) -> Option<String> {
+    doc_contracts_of(unit, name).pop()
+}
+
+/// The contracts of a document that `unit` wrote, as [`doc_contract_of`]: each major that
+/// the unit provides of the longest stem that `name` is or falls under, in the order of its
+/// list. The document is to fit one of them; a contract of a shorter stem is none of them.
+pub fn doc_contracts_of(unit: &UnitToml, name: &str) -> Vec<String> {
     let own = format!("doc.{}.", unit.name);
-    match name.strip_prefix(&own)?.split('.').next()? {
-        "aside" => return Some("aside.v1".into()),
-        "override" => return Some("override-record.v1".into()),
-        "override-part" => return Some("override-part.v1".into()),
+    let Some(key) = name.strip_prefix(&own) else {
+        return Vec::new();
+    };
+    match key.split('.').next() {
+        Some("aside") => return vec!["aside.v1".into()],
+        Some("override") => return vec!["override-record.v1".into()],
+        Some("override-part") => return vec!["override-part.v1".into()],
         _ => {}
     }
     longest_stem(unit.provides.iter().map(String::as_str), name)
@@ -1280,23 +1298,28 @@ impl Player {
             // Under this name a unit may have a document of its own, which the kit leaves.
             let beat =
                 key.is_some_and(|k| k.starts_with("alive.")) && w.value.get("every_s").is_some();
-            let contract = match beat {
-                true => Some(ALIVE.to_owned()),
-                false => doc_contract_of(unit, &w.name),
+            let contracts = match beat {
+                true => vec![ALIVE.to_owned()],
+                false => doc_contracts_of(unit, &w.name),
             };
-            match contract {
-                Some(id) => {
-                    for e in self.contracts.check_value(&id, &w.value) {
+            match contracts.as_slice() {
+                [id] => {
+                    for e in self.contracts.check_value(id, &w.value) {
                         findings.push(format!("{} at {}: {id}: {e}", w.name, w.revision));
                     }
                 }
-                None if !own => findings.push(format!(
+                [_, ..] => {
+                    if let Some(misfit) = self.misfit(&contracts, &w.value) {
+                        findings.push(format!("{} at {}: {misfit}", w.name, w.revision));
+                    }
+                }
+                [] if !own => findings.push(format!(
                     "{} writes {}, which is not under doc.{}.",
                     unit.name, w.name, unit.name
                 )),
                 // A record that another unit reads is named in `provides`; one that no
                 // contract names the unit keeps for itself (units/README.md, rule 8).
-                None => {
+                [] => {
                     if let Some(id) = self.contracts.doc_contract(&w.name) {
                         findings.push(format!(
                             "{} writes {}, of {id}, which unit.toml does not provide",
@@ -1307,6 +1330,19 @@ impl Player {
             }
         }
         findings
+    }
+
+    /// Why `value` fits none of `ids`, the last one first; `None` where it fits one.
+    fn misfit(&mut self, ids: &[String], value: &Value) -> Option<String> {
+        let mut why = Vec::new();
+        for id in ids.iter().rev() {
+            let errors = self.contracts.check_value(id, value);
+            if errors.is_empty() {
+                return None;
+            }
+            why.push(format!("{id}: {}", errors.join("; ")));
+        }
+        Some(why.join(" | "))
     }
 
     fn check_into(&mut self, id: &str, m: &Message, findings: &mut Vec<String>) {
@@ -1428,6 +1464,83 @@ mod tests {
         ] {
             assert_eq!(doc_contract_of(&unit, name).as_deref(), id, "{name}");
         }
+    }
+
+    /// What the player finds of `writes` by the unit `sample`, which provides `provides`.
+    /// `doc.sample.run` has two majors, and `doc.sample` takes any value.
+    async fn found_of(provides: &[&str], writes: &[(&str, Value)]) -> Vec<String> {
+        let root = std::env::temp_dir().join(format!("kit-player-{}", crate::hub::new_id()));
+        std::fs::create_dir(&root).unwrap();
+        for (id, schema) in [
+            ("doc.sample.v1", json!({})),
+            (
+                "doc.sample.run.v1",
+                json!({"type":"object","required":["old"]}),
+            ),
+            (
+                "doc.sample.run.v2",
+                json!({"type":"object","required":["new"]}),
+            ),
+        ] {
+            let file = root.join(format!("{id}.schema.json"));
+            std::fs::write(file, schema.to_string()).unwrap();
+        }
+        let unit = UnitToml {
+            name: "sample".into(),
+            provides: provides.iter().map(|id| (*id).to_owned()).collect(),
+            ..UnitToml::default()
+        };
+        let mut player = Player::new(std::slice::from_ref(&root)).unwrap();
+        let hub = player.connect("sample");
+        for (name, value) in writes {
+            hub.doc_create(name, value.clone()).await.unwrap();
+        }
+        let findings = player.check_published(&unit);
+        std::fs::remove_dir_all(&root).unwrap();
+        findings
+    }
+
+    /// A unit may write each major that it provides, whatever their order in its list, and
+    /// a document of none of them is one finding that names them all.
+    #[tokio::test]
+    async fn a_document_is_of_any_major_that_its_unit_provides() {
+        const V1: &str = "doc.sample.run.v1";
+        const V2: &str = "doc.sample.run.v2";
+        for provides in [[V1, V2], [V2, V1]] {
+            let writes = [
+                ("doc.sample.run.a", json!({"old":1})),
+                ("doc.sample.run.b", json!({"new":1})),
+                ("doc.sample.run.c", json!({"other":1})),
+            ];
+            let found = found_of(&provides, &writes).await;
+            let [one] = found.as_slice() else {
+                panic!("{provides:?}: {found:#?}")
+            };
+            assert!(one.starts_with("doc.sample.run.c at "), "{one}");
+            assert!(one.contains(V1) && one.contains(V2), "{one}");
+        }
+        // A major that the unit does not provide is none of its own.
+        let found = found_of(&[V1], &[("doc.sample.run.b", json!({"new":1}))]).await;
+        assert!(
+            matches!(found.as_slice(), [one] if one.contains(V1) && !one.contains(V2)),
+            "{found:#?}"
+        );
+    }
+
+    /// A document of a longer stem is not one of a shorter stem that would take it.
+    #[tokio::test]
+    async fn a_document_does_not_fall_back_to_a_shorter_stem() {
+        let provides = ["doc.sample.run.v1", "doc.sample.run.v2", "doc.sample.v1"];
+        let writes = [
+            ("doc.sample.run.a", json!({"other":1})),
+            ("doc.sample.else", json!({"other":1})),
+        ];
+        let found = found_of(&provides, &writes).await;
+        assert!(
+            matches!(found.as_slice(), [one] if one.starts_with("doc.sample.run.a at ")
+                && !one.contains("doc.sample.v1")),
+            "{found:#?}"
+        );
     }
 
     /// A path leads to a file of the program or to none, and never to this host's.

@@ -438,6 +438,11 @@
           "minLength": 1,
           "maxLength": 200,
           "description": "For `turn`, the note kind without the `note.` prefix, such as `assign`, `sendback` or `test`. Otherwise, a detail for a person, such as the change it waits on."
+        },
+        "origin": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+          "description": "Only where `for` is `owner`: where that wait comes from, since the same `detail` can stand for either. Open list: `report`, `decision`; a reader takes any other as \"other\". `report`: a block that was reported, also once an escalation has passed it to a control seat, and where only the label `blocked` and the note are left. `decision`: the coordinator's own block, park or escalation, also its escalation of a report with `to` null, which leaves it to the owner. Absent: not stated, as in each row from before the field. It can change while `for`, `detail`, `since` and `place` stay; the timeline then has no `change`."
         }
       },
       "required": [

@@ -12,7 +12,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 #[cfg(target_os = "linux")]
-use hgl_ai_cap::admission::{Nested, Settings};
+use hgl_ai_cap::host::{Nested, Settings};
 use hgl_ai_cap::{CapCommand, CapSpec, Method, STATUS_KILL, STATUS_TERM};
 
 mod support;
@@ -837,7 +837,7 @@ fn a_cap_that_cannot_be_inspected_starts_a_recorded_command() {
 /// Whether shares can be tested here: a build step's own sandbox refuses their names.
 #[cfg(target_os = "linux")]
 fn shares() -> bool {
-    let confined = hgl_ai_cap::admission::confined();
+    let confined = hgl_ai_cap::host::confined();
     if confined {
         eprintln!("skipped: this test is in a cap's sandbox, which can take no share");
     }
@@ -967,7 +967,7 @@ fn wait_for_caps_left(
 
 /// 70 GiB for all caps: two of 40 do not fit together.
 #[cfg(target_os = "linux")]
-fn shared_host(space: &str) -> hgl_ai_cap::admission::Host {
+fn shared_host(space: &str) -> hgl_ai_cap::host::Host {
     let settings = Settings {
         total: 70 << 30,
         reserve: 0,
@@ -978,7 +978,7 @@ fn shared_host(space: &str) -> hgl_ai_cap::admission::Host {
         report_every: Duration::from_secs(60),
         slice_wait: Duration::from_secs(1),
     };
-    hgl_ai_cap::admission::Host::scripted(space, settings)
+    hgl_ai_cap::host::Host::scripted(space, settings)
 }
 
 /// A cap in another process holds its share of the host until that process

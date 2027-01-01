@@ -97,3 +97,10 @@ run = "tests/contracts"
 parser = "cargo"
 needs = ["step:outcome"]
 time = "10m"
+
+[[step]]
+name = "hosted"
+run = "tests/hosted"
+parser = "cargo"
+needs = ["step:contracts"]
+time = "10m"

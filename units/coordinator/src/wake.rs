@@ -261,6 +261,7 @@ pub(crate) async fn once(
 pub async fn wakes(hub: &dyn Hub) -> Result<()> {
     crate::allowance::wakes(hub).await?;
     crate::question::wakes(hub).await?;
+    crate::waits_for::wakes(hub).await?;
     let Some(doc) = hub.doc_get(WAITS).await? else {
         return Ok(());
     };
@@ -303,7 +304,7 @@ async fn behind(hub: &dyn Hub) -> Result<Vec<String>> {
 /// Wake each parked row, each ask, bind and operator's step that is due again,
 /// and the tasks that wait for an allowance or for the owner.
 pub async fn watch(hub: Arc<dyn Hub>, tuning: Live, kept: Kept) -> Infallible {
-    use crate::{again, allowance, question, watcher::supervise};
+    use crate::{again, allowance, question, waits_for, watcher::supervise};
     let shared = hub.as_ref();
     let retry = |list: &'static again::List| {
         supervise(shared, &tuning, list.doc, move || {
@@ -318,6 +319,7 @@ pub async fn watch(hub: Arc<dyn Hub>, tuning: Live, kept: Kept) -> Infallible {
         never = retry(&again::RUN) => match never {},
         never = supervise(shared, &tuning, question::HELD, || question::watch(hub.clone(), &tuning, kept.clone())) => match never {},
         never = supervise(shared, &tuning, allowance::WAITS, || allowance::watch(hub.clone(), kept.clone())) => match never {},
+        never = supervise(shared, &tuning, waits_for::PREFIX, || waits_for::watch(hub.clone())) => match never {},
     }
 }
 

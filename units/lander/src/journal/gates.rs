@@ -37,13 +37,6 @@ impl Journal {
         &self.kept.ahead
     }
 
-    pub(crate) fn restacking(&self, request: &str) -> bool {
-        self.kept
-            .train_red
-            .as_ref()
-            .is_some_and(|red| red.restack.contains(request))
-    }
-
     /// Charge once, in the same revision as the first durable send intent.
     pub(crate) async fn pin_ahead(
         &mut self,
@@ -74,21 +67,8 @@ impl Journal {
         self.queue().refusable(ask)?;
         let mut kept = self.kept.clone();
         if let Some(gate) = self.train_gate() {
-            let red = kept.red(gate);
-            if gate.members.iter().any(|m| m.request == ask.request) {
-                red.back = Some(ask.request.clone());
-            }
-            let above = self
-                .ahead()
-                .rows
-                .iter()
-                .skip_while(|p| p.member.request != ask.request)
-                .skip(1);
-            red.restack.extend(
-                above
-                    .filter(|p| !p.jobs.is_empty())
-                    .map(|p| p.member.request.clone()),
-            );
+            // No probe found this one. It counts as one, so that a red main ends too.
+            kept.red(gate).builds += 1;
         }
         kept.refusal = Some(Refusal {
             ask: ask.clone(),
