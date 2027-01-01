@@ -196,47 +196,56 @@ pub(super) async fn resume(
     if is_covered(delivering) || is_covered(before) {
         return no("the event comes before the end of the saved picture");
     }
-    let mut later = places(hub).await?;
-    let covered = later.partition_point(|&seq| seq <= head.through);
+    let past = past::History::list(hub, reading).await?;
     // Another writer can have added an earlier entry since.
-    if covered as u64 != head.entries {
-        return no("the index has another event before the end of the saved picture");
+    let another = "the index has another event before the end of the saved picture";
+    let fits = past.fits(head.through, head.entries, None).await?;
+    if fits == Some(false) {
+        return no(another);
     }
-    later.retain(|&seq| before.is_none_or(|limit| seq < limit));
     // After a late event some written parts can be obsolete, which only the
     // whole read finds.
-    if delivering.is_some() && later.last().copied() != delivering {
+    if delivering.is_some() && past.last() != delivering {
         return no("the event comes before others that are folded");
     }
     let Some(mut picture) = load(hub, &head, reading).await? else {
         return no("the saved picture cannot be read");
     };
+    if fits.is_none()
+        && past
+            .fits(head.through, head.entries, Some(&picture))
+            .await?
+            != Some(true)
+    {
+        return no(another);
+    }
     if given_again(hub, &picture, reading).await?.is_some() {
         return no("an unskip gave an event again that the saved picture leaves out");
     }
     picture.compare = head.compare;
+    let end = before.unwrap_or(u64::MAX);
     reading.began(format!(
         " from the picture saved at place {} and {} later events",
         head.through,
-        later.len() - covered
+        past.len(head.through + 1..end).await?
     ));
-    follow(hub, picture, &later, delivering, defer_tail, reading).await
+    follow(hub, picture, &past, end, delivering, defer_tail, reading).await
 }
 
-/// `picture` with those entries of `later`, the index in order, that come after it, or
-/// why the whole index must be read.
+/// `picture` with those entries of `past` that come after it and before `end`, or why the
+/// whole history must be read.
 pub(super) async fn follow(
     hub: &dyn Hub,
     mut picture: Picture,
-    later: &[u64],
+    past: &past::History<'_>,
+    end: u64,
     delivering: Option<u64>,
     defer_tail: bool,
     reading: &Reading,
 ) -> Result<Result<Picture, String>> {
     picture.trim_points(reading.policy.points);
-    let covered = later.partition_point(|&seq| seq <= picture.through);
-    let tail = &later[covered..];
-    let mut entries = read_entries(hub, tail, "later events read", reading).await?;
+    let next = picture.through + 1;
+    let mut entries = past.read(next..end, "later events read").await?;
     let pending_tail = if defer_tail && entries.last().is_some_and(Entry::can_defer) {
         entries
             .pop()
@@ -248,9 +257,7 @@ pub(super) async fn follow(
         let count = picture.entries + entries.len() as u64;
         let compare = picture.compare;
         let from = picture.points[at].place;
-        let start = later.partition_point(|&seq| seq < from);
-        let mut suffix =
-            read_entries(hub, &later[start..covered], "later events read", reading).await?;
+        let mut suffix = past.read(from..next, "later events read").await?;
         suffix.append(&mut entries);
         if let Some(mut relinked) =
             late::refold(hub, picture, at, &suffix, delivering, count, reading).await?

@@ -7,6 +7,7 @@ mod days;
 mod delivery;
 mod fleet;
 mod late;
+pub mod past;
 mod pipeline;
 mod policy;
 pub mod program;
@@ -979,12 +980,18 @@ impl Picture {
                 .filter(|s| hgl_ai_kit::hub::is_id(s))
         {
             if let Some(&seq) = self.ids.get(id)
-                && let Some(doc) = {
+                && let Some(message) = {
                     reading.turn(hub.clock().as_ref()).await;
-                    hub.doc_get(&entry_key(seq)).await?
+                    match hub.doc_get(&entry_key(seq)).await? {
+                        Some(doc) => Some(wire(&doc.value).clone()),
+                        None => {
+                            let moved = past::Archive::new(hub, reading).find(seq).await?;
+                            moved.map(|entry| entry.msg.to_json())
+                        }
+                    }
                 }
             {
-                self.fleet.skip(e, seq, wire(&doc.value).clone());
+                self.fleet.skip(e, seq, message);
             } else if let Some(doc) = hub.doc_get(&format!("doc.state.aside.{id}")).await? {
                 // Even when the first index write failed, the kit keeps
                 // state's original wire and place for every unit's skip.
@@ -1338,8 +1345,9 @@ async fn retry_applied(hub: &dyn Hub, id: &str, matches_skip: bool) -> Result<bo
 // given again since. Its retry begins an epoch before it commits, and the next one
 // comes with the record of the unskip. A picture read in between holds in the first.
 async fn given_again(hub: &dyn Hub, picture: &Picture, reading: &Reading) -> Result<Option<u64>> {
+    let archive = past::Archive::new(hub, reading);
     for (&seq, (id, skip)) in &picture.skipped {
-        let retried = Entry::read(hub, seq, reading).await?.retried;
+        let retried = archive.retried(seq).await?;
         if retried.is_some() && retry_applied(hub, id, retried == Some(*skip)).await? {
             return Ok(Some(seq));
         }
@@ -1410,6 +1418,7 @@ async fn restore(
     Ok(picture)
 }
 
+#[derive(Clone)]
 struct Entry {
     at: String,
     msg: Message,
@@ -1424,28 +1433,37 @@ impl Entry {
             && Event::new(&self.msg, self.at.clone()).valid()
     }
 
-    async fn read(hub: &dyn Hub, seq: u64, reading: &Reading) -> Result<Self> {
-        reading.turn(hub.clock().as_ref()).await;
-        Self::admitted(hub, seq).await
+    fn new(
+        seq: u64,
+        message: &Value,
+        at: String,
+        pending: bool,
+        retried: Option<u64>,
+    ) -> Result<Self> {
+        let msg = Message::decode(&serde_json::to_vec(message)?, Place::new(EVENTS, seq))
+            .map_err(|cause| anyhow::anyhow!("{} at EVT {seq}: {cause}", entry_key(seq)))?;
+        Ok(Self {
+            at,
+            msg,
+            pending,
+            retried,
+        })
     }
 
-    // One whose turn has come.
-    async fn admitted(hub: &dyn Hub, seq: u64) -> Result<Self> {
-        let key = entry_key(seq);
-        let doc = hub.doc_get(&key).await?;
-        let doc = doc.with_context(|| format!("{key} at EVT {seq}: missing event"))?;
-        let msg = Message::decode(
-            &serde_json::to_vec(wire(&doc.value))?,
-            Place::new(EVENTS, seq),
-        )
-        .map_err(|cause| anyhow::anyhow!("{key} at EVT {seq}: {cause}"))?;
+    // As the index has it. `past::entry` also gives one that has moved.
+    async fn indexed(hub: &dyn Hub, seq: u64) -> Result<Option<Self>> {
+        let Some(doc) = hub.doc_get(&entry_key(seq)).await? else {
+            return Ok(None);
+        };
         let at = doc.value["at"].as_str().map(str::to_owned);
-        Ok(Self {
-            at: at.unwrap_or_else(|| utc_stamp(doc.created)),
-            msg,
-            pending: doc.value["pending"] == true,
-            retried: doc.value["retried_after"].as_u64(),
-        })
+        Self::new(
+            seq,
+            wire(&doc.value),
+            at.unwrap_or_else(|| utc_stamp(doc.created)),
+            doc.value["pending"] == true,
+            doc.value["retried_after"].as_u64(),
+        )
+        .map(Some)
     }
 }
 
@@ -1460,61 +1478,9 @@ fn read_named_doc<'a, T: Send + 'a>(
     })
 }
 
-// Pipeline a bounded number of reads while yielding entries in index order.
-fn index_reads<'a>(
-    hub: &'a dyn Hub,
-    places: &'a [u64],
-    reading: &'a Reading,
-) -> futures::stream::BoxStream<'a, Result<Entry>> {
-    use futures::{StreamExt, stream};
-
-    // One turn after the other: only a read whose turn has come joins the others.
-    stream::iter(places)
-        .then(move |&seq| async move {
-            reading.turn(hub.clock().as_ref()).await;
-            seq
-        })
-        .map(move |seq| Entry::admitted(hub, seq))
-        .buffered(reading.policy.index_reads)
-        .boxed()
-}
-
-async fn read_entries(
-    hub: &dyn Hub,
-    places: &[u64],
-    what: &str,
-    reading: &Reading,
-) -> Result<Vec<Entry>> {
-    use futures::StreamExt;
-
-    let mut reads = index_reads(hub, places, reading);
-    let mut entries = Vec::with_capacity(places.len());
-    reading.step(what, 0, places.len()).await;
-    while let Some(entry) = reads.next().await {
-        entries.push(entry?);
-        reading.step(what, entries.len(), places.len()).await;
-    }
-    Ok(entries)
-}
 fn entry_key(seq: u64) -> String {
     format!("doc.state.event.{seq:020}")
 }
-// The places of the index in order. The hub lists names without values.
-async fn places(hub: &dyn Hub) -> Result<Vec<u64>> {
-    let keys = match hub.doc_keys("doc.state.event.").await {
-        Err(HubError::Unreachable { .. }) => hub.doc_keys("doc.state.event.").await?,
-        result => result?,
-    };
-    let mut places = Vec::new();
-    for key in keys {
-        if key != WRITER {
-            places.push(key.rsplit('.').next().unwrap().parse()?);
-        }
-    }
-    places.sort_unstable();
-    Ok(places)
-}
-
 // Cold NOTE validation uses only the earlier fold. It must not claim
 // the writer, index the event or repair any documents.
 async fn replay(
@@ -1525,27 +1491,21 @@ async fn replay(
     defer_tail: bool,
     reading: &Reading,
 ) -> Result<()> {
-    use futures::StreamExt;
-
-    let mut places = places(hub).await?;
-    if let Some(limit) = before {
-        places.retain(|&seq| seq < limit);
-    }
-    let total = places.len();
+    let past = past::History::list(hub, reading).await?;
+    let mut reads = past.entries(0..before.unwrap_or(u64::MAX)).await?;
+    let total = reads.total;
     let mut provisional = None;
     let mut history = Vec::with_capacity(total);
     let mut decisions = BTreeMap::new();
     let mut excluded = BTreeMap::new();
     let mut skipped = BTreeMap::new();
     let mut pending_tail = None;
-    let mut reads = index_reads(hub, &places, reading);
     reading.step("events read", 0, total).await;
-    while let Some(entry) = reads.next().await {
-        let entry = entry?;
+    while let Some(entry) = reads.next().await? {
         // Rebuilds must keep the place of a pending entry in their coverage:
         // it can commit while they prepare and must fence their decision.
         if defer_tail
-            && places.last() == Some(&entry.msg.place.seq)
+            && past.last() == Some(entry.msg.place.seq)
             && entry.can_defer()
             && !decisions.contains_key(&entry.msg.env.id)
         {
@@ -1951,7 +1911,11 @@ async fn newer_fold(hub: &dyn Hub, old: &Value, through: u64) -> Result<bool> {
     let Some(place) = old["folded"]["place"].as_u64().filter(|&p| p > through) else {
         return Ok(false);
     };
-    let known = hub.doc_get(&entry_key(place)).await?.is_some();
+    let known = hub.doc_get(&entry_key(place)).await?.is_some()
+        || past::Archive::new(hub, &Reading::default())
+            .find(place)
+            .await?
+            .is_some();
     if !known {
         tracing::warn!(place, "a document names an event that state does not have");
     }
@@ -2302,37 +2266,51 @@ impl Projector {
         {
             return Ok(Handled::Done);
         }
+        // One that comes again can have moved to a part, and then has no key to conflict
+        // with. All that came after this picture is still in the index.
+        let moved = if slot.as_ref().is_none_or(|p| msg.place.seq <= p.through) {
+            let archive = past::Archive::new(hub, reading);
+            archive.moved(msg.place.seq).await?
+        } else {
+            None
+        };
         // Keep the time at which the hub took the event from the first write
         // on. State can handle a backlog long after that.
         let mut entry = json!({"message":msg.to_json(),"pending":true});
         if let Some(taken) = msg.accepted_at() {
             entry["at"] = json!(utc_stamp(taken));
         }
-        let created = match hub.doc_create(&key, entry).await {
-            Ok(_) => true,
-            Err(HubError::Conflict { .. }) => false,
-            Err(err) => return Err(err.into()),
+        let (created, known, at, pending, revision) = if let Some(moved) = moved {
+            (false, moved.msg.to_json(), moved.at, false, None)
+        } else {
+            let created = match hub.doc_create(&key, entry).await {
+                Ok(_) => true,
+                Err(HubError::Conflict { .. }) => false,
+                Err(err) => return Err(err.into()),
+            };
+            let saved = hub.doc_get(&key).await?.context("missing event")?;
+            // An entry without it has the time of its index write, as on a replay.
+            let at = saved.value["at"].as_str().map(str::to_owned);
+            (
+                created,
+                wire(&saved.value).clone(),
+                at.unwrap_or_else(|| utc_stamp(saved.created)),
+                saved.value["pending"] == true,
+                Some(saved.revision),
+            )
         };
-        let saved = hub.doc_get(&key).await?.context("missing event")?;
         ensure!(
-            *wire(&saved.value) == msg.to_json(),
+            known == msg.to_json(),
             "EVT place reused by a different event"
         );
-        // An entry without it has the time of its index write, as on a replay.
-        let mut e = Event::new(
-            msg,
-            saved.value["at"]
-                .as_str()
-                .map(str::to_owned)
-                .unwrap_or_else(|| utc_stamp(saved.created)),
-        );
+        let mut e = Event::new(msg, at);
         if let Some(previous) = slot.as_ref()
             && !owns(hub, previous.writer).await?
         {
             *slot = None;
         }
         let appends = |p: &Picture| match &p.pending_tail {
-            Some((seq, _)) => *seq == msg.place.seq && saved.value["pending"] == true,
+            Some((seq, _)) => *seq == msg.place.seq && pending,
             None => created,
         };
         let next = match slot.take() {
@@ -2363,14 +2341,14 @@ impl Projector {
         if unfit {
             rebuild::begin_epoch(hub, &reading.fold, &mut picture).await?;
         }
-        if saved.value["pending"] == true || retry.is_some() {
+        if pending || retry.is_some() {
             check_writer(hub, picture.writer).await?;
-            hub.doc_update(
-                &key,
-                json!({"message":msg.to_json(),"at":e.at,"retried_after":retry}),
-                saved.revision,
-            )
-            .await?;
+            let entry = json!({"message":msg.to_json(),"at":e.at,"retried_after":retry});
+            match revision {
+                Some(revision) => hub.doc_update(&key, entry, revision).await?,
+                // It has moved. From now on the index counts for it again.
+                None => hub.doc_create(&key, entry).await?,
+            };
         }
         // A successor can have scanned our pending entry while its
         // commit was in flight and restored the pre-delivery picture.

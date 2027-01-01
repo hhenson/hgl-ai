@@ -57,8 +57,9 @@ async fn picture(c: &Ctx) -> BTreeMap<String, Value> {
     let mut map = BTreeMap::new();
     for key in c.hub.doc_keys("doc.state.").await.unwrap() {
         // The second is the kit's, which every service writes: no fold makes it.
-        // The last is the saved picture, which is no projection.
-        if ["event.", "alive.", "picture."]
+        // The last are the saved picture and the parts of old events, which are no
+        // projection.
+        if ["event.", "alive.", "picture.", "past.", "past-list."]
             .iter()
             .any(|own| key.starts_with(&format!("doc.state.{own}")))
         {
@@ -5023,6 +5024,8 @@ async fn rebuild_decision_survives_repeated_target_failures() {
 mod beside;
 #[path = "support/late.rs"]
 mod late;
+#[path = "support/past.rs"]
+mod past;
 #[path = "support/rejection.rs"]
 mod rejection;
 #[path = "support/saved.rs"]

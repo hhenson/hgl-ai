@@ -305,7 +305,7 @@ refused. v2 and v4 have none and stay readable for replay.
 State saves its picture after each 1,000 events, and after a full read
 (hgl-ai#4400). A start takes the saved picture and folds the index entries after
 it. It lists the names of all entries, without their values, to see that none
-before was added. `doc.state.picture.head.<fold>` names the parts, which are under
+before was added. Old events that are in parts count by what the mark says of them. `doc.state.picture.head.<fold>` names the parts, which are under
 `doc.state.picture.<digest>`. They are private, and a copy: without them only
 time is lost. The saved picture is far smaller than the index, but it grows with
 the history too: it keeps the ID and place of every event, and what is known of
@@ -470,7 +470,7 @@ the pair of hgl-ai#7284.
 
 - It reads at most `beside_reads_per_second` entries of the index a second, from 1 to
   10,000, with a default of 250. The limit holds across rounds.
-  Pacing applies to the beside reader's index entries.
+  Pacing applies to the beside reader's index entries. A part of old events counts as one.
 - It saves after the first round, and then as often as the writer. A start of that fold
   then reads only the later events. It compares every document with the picture first,
   since another build wrote them. One that differs or is
@@ -591,8 +591,10 @@ loss of both records lets the same ID start afresh.
 | An index entry that cannot be read | no way yet: every full read and start fails (hgl-ai#4777) |
 
 Preserve the index, the rebuild journals and their copies with the durable consumer.
-The index grows with history: [where old events live](docs/old-events.md) proposes
-how to end that. Each entry
+The index grows with history. State can also read old events from compressed parts, which
+`doc.state.event.moved` names, and gives the same documents from them. Nothing moves events
+there yet: see [old history](docs/DESIGN.md). A part that is missing or changed fails each read
+that needs it, and the error names it. Each entry
 keeps the time at which the hub took the event. An entry that an earlier
 version wrote keeps the time of its index write.
 The closing row ends the timeline until the task reopens. The CLI hides
