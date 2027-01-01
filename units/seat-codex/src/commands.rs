@@ -550,24 +550,25 @@ fn where_(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
 }
 
 fn forget(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
-    forget_at(cfg, req, chrono::Utc::now())
+    forget_at(cfg, req, chrono::Utc::now)
 }
 
 fn forget_at(
     cfg: &Config,
     req: &Value,
-    now: chrono::DateTime<chrono::Utc>,
+    clock: impl Fn() -> chrono::DateTime<chrono::Utc>,
 ) -> anyhow::Result<Value> {
     let b = binding_of(req)?;
     let login = login_of(cfg, str_of(req, "account"), Some("no-login"))?;
     let keep = &cfg.keep_transcripts;
     let kept = keep.unsure.is_some() || keep.time != Some(std::time::Duration::ZERO);
-    let forgotten = session::forget(&login, &b, kept, now)
+    let forgotten = session::forget(&login, &b, kept, clock())
         .map_err(|e| refuse(None, format!("forgetting: {e}")))?;
     if let Err(e) = auth::retry_pending(&login) {
         tracing::warn!("retrying pending binding credentials: {e}");
     }
-    expire(cfg, &login, now);
+    // The copy and the wait for the login's lock can have taken long.
+    expire(cfg, &login, clock());
     Ok(json!({ "forgotten": forgotten }))
 }
 
@@ -1168,7 +1169,7 @@ mod tests {
         session::import(&login, &b, rollout, Level::Full, "m", "1", "m").unwrap();
         let req = json!({"account": "codex-a", "binding": worker()});
         let now = chrono::DateTime::parse_from_rfc3339("2026-12-02T00:00:00Z").unwrap();
-        let done = forget_at(&unkept, &req, now.into()).unwrap();
+        let done = forget_at(&unkept, &req, || now.into()).unwrap();
         assert_eq!(done, json!({"forgotten": true}));
         let ended = login.join("sessions/.ended");
         let kept = ended.read_dir().unwrap().next().unwrap().unwrap().path();
@@ -1183,6 +1184,49 @@ mod tests {
         std::fs::remove_dir(&last).unwrap();
         expire(&load(), &login, now.into());
         assert!(!old.exists());
+    }
+
+    /// hgl-ai#8182: what comes of age while a `forget` works goes with it.
+    #[test]
+    fn a_forget_expires_by_the_time_at_its_end() {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = cfg(d.path());
+        let login = cfg.logins.create("codex-a").unwrap();
+        let old = login.join("sessions/.ended/worker.impl.demo.12.1.20261201T000000000Z");
+        std::fs::create_dir_all(&old).unwrap();
+        let end = chrono::DateTime::parse_from_rfc3339("2026-12-15T00:00:00Z").unwrap();
+        // The default of 14 days is up at the second reading.
+        let left = std::cell::Cell::new(1);
+        let clock = || (end - chrono::Duration::seconds(left.replace(0))).into();
+        let req = json!({"account": "codex-a", "binding": worker()});
+        forget_at(&cfg, &req, clock).unwrap();
+        assert!(!old.exists());
+    }
+
+    /// hgl-ai#8182: `health` says so when a missing root cannot be made either.
+    #[test]
+    fn health_warns_of_a_logins_root_that_cannot_be_made() {
+        use hgl_ai_kit::way::Level as CheckLevel;
+        use std::os::unix::fs::PermissionsExt as _;
+        let d = tempfile::tempdir().unwrap();
+        let parent = d.path().join("parent");
+        std::fs::create_dir(&parent).unwrap();
+        let root = parent.join("a/logins");
+        let host = d.path().join("host.toml");
+        let text = format!(
+            "[seat-codex]\nlogins = \"{}\"\nkeep_transcripts = \"0d\"\n",
+            root.display()
+        );
+        std::fs::write(&host, text).unwrap();
+        for (mode, level) in [(0o500, CheckLevel::Warn), (0o700, CheckLevel::Ok)] {
+            std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(mode)).unwrap();
+            let got = checks(Config::look(&host, &Ctx::default()));
+            assert_eq!(level_of(&got, "transcripts"), level, "{mode:o}");
+            assert!(!parent.join("a").exists());
+            let loaded = Config::load(&host, &Ctx::default()).unwrap();
+            let unsure = loaded.keep_transcripts.unsure.is_some();
+            assert_eq!(unsure, level == CheckLevel::Warn, "{mode:o}");
+        }
     }
 
     /// hgl-ai#8182: `health` says so when a good time cannot be kept, as the commands then

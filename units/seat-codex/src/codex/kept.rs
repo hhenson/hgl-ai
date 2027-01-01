@@ -203,19 +203,31 @@ pub fn lock(logins: &Logins) -> Option<(PathBuf, Lock)> {
 }
 
 /// Why [`lock`], or a write of `file` under it, would fail in `logins`; it makes and locks
-/// nothing. A root that is not there yet is no obstacle: a command makes it.
+/// nothing. A root that is not there yet is no obstacle where a command can make it.
 pub(super) fn obstacle(logins: &Logins, file: &str) -> Option<String> {
     use rustix::fs::{Access, access};
     let Some(dir) = safe_root(logins) else {
         return Some("the logins' directory is not safe".into());
     };
-    match dir.symlink_metadata() {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
-        Err(e) => return Some(format!("the logins' directory: {e}")),
-        Ok(_) => {}
-    }
-    if let Err(e) = access(&dir, Access::WRITE_OK | Access::EXEC_OK) {
-        return Some(format!("the logins' directory: {e}"));
+    // The root, or what is there of the path to it: the rest is made in that.
+    for at in dir.ancestors() {
+        match at.symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Some(format!("the logins' directory: {e}")),
+            Ok(_) => {}
+        }
+        let usable = at.metadata().and_then(|meta| {
+            if !meta.is_dir() {
+                return Err(io::ErrorKind::NotADirectory.into());
+            }
+            Ok(access(at, Access::WRITE_OK | Access::EXEC_OK)?)
+        });
+        match usable {
+            Err(e) if at == dir => return Some(format!("the logins' directory: {e}")),
+            Err(e) => return Some(format!("the logins' directory cannot be made: {e}")),
+            Ok(()) if at == dir => break,
+            Ok(()) => return None,
+        }
     }
     let lock = dir.join(LOCK);
     match lock.symlink_metadata() {

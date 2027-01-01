@@ -1023,32 +1023,46 @@ fn keep(
     kept.and(cleared)
 }
 
+/// Call `f` with each of `all`. One that fails holds up no other; the last failure is returned.
+fn each<T>(all: Vec<T>, mut f: impl FnMut(T) -> io::Result<()>) -> io::Result<()> {
+    let mut failed = Ok(());
+    for one in all {
+        if let Err(e) = f(one) {
+            failed = Err(e);
+        }
+    }
+    failed
+}
+
 /// Remove from the other ended directories of `b` each rollout that the new one, `to` with
 /// the name `new`, holds whole: a `forget` that failed after its copy had kept it before.
 fn drop_repeated(ended: &OwnedFd, new: &str, to: &OwnedFd, b: &Binding) -> io::Result<()> {
     let key = b.key();
-    for entry in names(ended)? {
-        let Ok(name) = entry.to_str() else { continue };
+    each(names(ended)?, |entry| {
+        let Ok(name) = entry.to_str() else {
+            return Ok(());
+        };
         if name == new || name.rsplit_once('.').is_none_or(|(of, _)| of != key) {
-            continue;
+            return Ok(());
         }
         let Some(dir) = turns_dir(ended, name)? else {
-            continue;
+            return Ok(());
         };
-        for file in names(to)? {
-            let Ok(file) = file.to_str() else { continue };
-            if let Some(old) = turns_file(&dir, file)?
+        let dropped = each(names(to)?, |file| {
+            if let Ok(file) = file.to_str()
+                && let Some(old) = turns_file(&dir, file)?
                 && let Some(copy) = turns_file(to, file)?
                 && begins_with(copy, old)?
             {
                 remove(&dir, file)?;
             }
-        }
+            Ok(())
+        });
         if names(&dir)?.is_empty() {
             remove(ended, name)?;
         }
-    }
-    Ok(())
+        dropped
+    })
 }
 
 /// Whether `file` is `start`, or that and more: a turn can have written on in between.
@@ -1174,21 +1188,18 @@ pub fn expire(login: &Path, keep: Duration, now: DateTime<Utc>) -> io::Result<()
         Err(Errno::NOENT) => return Ok(()),
         ended => ended?,
     };
-    let mut failed = Ok(());
-    for entry in names(&ended)? {
+    each(names(&ended)?, |entry| {
         let at = entry
             .to_str()
             .ok()
             .and_then(|n| NaiveDateTime::parse_from_str(n.rsplit('.').next()?, ENDED).ok());
         // An end in the future has no age.
         let age = at.and_then(|at| (now - at.and_utc()).to_std().ok());
-        if age.is_some_and(|age| age >= keep)
-            && let Err(e) = remove(&ended, entry.as_c_str())
-        {
-            failed = Err(e);
+        if age.is_some_and(|age| age >= keep) {
+            remove(&ended, entry.as_c_str())?;
         }
-    }
-    failed
+        Ok(())
+    })
 }
 
 /// Remove `name` in the open directory `at`, and what is in it, never through a link and
@@ -1579,6 +1590,22 @@ mod tests {
         fails("locking the login");
         fs::remove_dir(&lock).unwrap();
         assert!(forget(login, &b, true, at(1)).unwrap());
+    }
+
+    /// hgl-ai#8182: an ended directory of another owner, which no test can make, holds up
+    /// neither the expiry nor the removal of repeated copies.
+    #[test]
+    fn one_failure_holds_up_no_other_entry() {
+        let mut seen = Vec::new();
+        let done = each(vec![1, 2, 3], |n| {
+            seen.push(n);
+            if n == 1 {
+                return Err(Errno::PERM.into());
+            }
+            Ok(())
+        });
+        assert_eq!(done.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(seen, [1, 2, 3]);
     }
 
     /// hgl-ai#8182: a `forget` repeated after its copy was made keeps each transcript once,
