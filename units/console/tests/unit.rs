@@ -816,6 +816,38 @@ async fn the_page_has_usual_step_durations() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_host_of_either_version_gives_the_page_the_same() {
+    let page = Page::new();
+    let state = page.hub.connect("state");
+    let shown = json!({
+        "host": "host-a",
+        "units": [{ "unit": "bridge", "version": "3.0.1" }],
+    });
+    // Each is good as its own version alone.
+    for version in ["v1", "v2"] {
+        let mut host = example(&format!(
+            "state/doc.state.host.{version}.examples/ok/from-bridge-host.json"
+        ));
+        for field in ["host", "units"] {
+            host[field] = shown[field].clone();
+        }
+        let name = format!("doc.state.host.{version}");
+        state.doc_create(&name, host).await.unwrap();
+    }
+    let bad = example("state/doc.state.host.v2.examples/bad/tree-without-size.json");
+    state.doc_create("doc.state.host.bad", bad).await.unwrap();
+    page.beside(async {
+        let update = page.reader().until(followed).await;
+        assert_eq!(
+            update["docs"],
+            json!({ "doc.state.host.v1": shown, "doc.state.host.v2": shown })
+        );
+        assert_eq!(update["status"]["refused"], json!(["doc.state.host.bad"]));
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn usual_step_durations_enforce_reader_checks() {
     let page = Page::new();
     let state = page.hub.connect("state");

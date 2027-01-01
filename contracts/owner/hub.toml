@@ -23,3 +23,11 @@ note = "Old threads and decisions, brought in once. It sends no note and no even
 [[access]]
 target = { kind = "subjects", subject = "note.>" }
 access = "w"
+
+# Exception: it consumes no note, but looks up by its id the note.wake that a message of the
+# deputy answers. The thread, the title and the task come from the notifier's note, and not
+# from the role (hgl-ai#5138). The row gives it every note: the hub has no right for some of
+# them (kit/README.md, "Read rights").
+[[access]]
+target = { kind = "stream", stream = "NOTE" }
+access = "r"

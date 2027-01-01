@@ -501,6 +501,9 @@ impl Trees {
                 freed += self.discard(&now.join(name), &p.root)?;
             }
         }
+        for name in p.reader_names(&now)? {
+            freed += self.discard(&now.join(name), &p.root)?;
+        }
         Ok(freed + self.move_kept(clone, &p.root, &now, kept, &p.kept_trees(self)?)?)
     }
 
