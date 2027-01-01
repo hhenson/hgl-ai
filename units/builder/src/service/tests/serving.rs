@@ -1506,6 +1506,35 @@ async fn a_successor_sees_a_parked_filesystem_writer_after_the_worker_is_gone() 
     slots.writer_done(FIRST).await;
 }
 
+/// `work` of the build FIRST calls `hook` beside its supervisor, and the hook hangs. The end
+/// of the build reaches it, and it counts as the build's writer until it has returned.
+async fn stops_as_a_writer<T>(
+    site: &Site,
+    hook: &Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    work: impl Future<Output = T>,
+) {
+    let (entered, started) = oneshot::channel();
+    let (go, wait) = mpsc::channel::<()>();
+    let supervisor = std::thread::current().id();
+    *hook.lock().unwrap() = Some(Box::new(move || {
+        assert_ne!(supervisor, std::thread::current().id());
+        let _ = entered.send(crate::exec::build_stop());
+        let _ = wait.recv();
+    }));
+    let stop = crate::exec::BuildStop::default();
+    let signals = tokio::select! {
+        _ = crate::exec::BUILD_STOP.scope(stop.clone(), work) => panic!("returned early"),
+        signals = started => signals.unwrap(),
+    };
+    stop.stop.cancel();
+    stop.kill.cancel();
+    assert!(signals.stop.is_cancelled() && signals.kill.is_cancelled());
+    let slots = &site.worker.slots;
+    assert!(slots.releasing(FIRST).await.is_none());
+    drop(go);
+    slots.writer_done(FIRST).await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn release_git_runs_as_a_writer_after_the_hub_reads() {
     let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
@@ -1516,25 +1545,8 @@ async fn release_git_runs_as_a_writer_after_the_hub_reads() {
         .prepare(&input, &[], &Default::default())
         .unwrap();
     input["unit"] = "release".into();
-    let (entered, started) = oneshot::channel();
-    let (go, wait) = mpsc::channel::<()>();
-    let supervisor = std::thread::current().id();
-    *site.script.release.lock().unwrap() = Some(Box::new(move || {
-        assert_ne!(supervisor, std::thread::current().id());
-        let _ = entered.send(crate::exec::build_stop());
-        let _ = wait.recv();
-    }));
-    let stop = crate::exec::BuildStop::default();
     let resolve = worker.prepare_packages(site.h.as_ref(), &input, job);
-    let signals = tokio::select! {
-        result = crate::exec::BUILD_STOP.scope(stop.clone(), resolve) => panic!("release returned early: {:?}", result.err()),
-        signals = started => signals.unwrap(),
-    };
-    stop.stop.cancel();
-    assert!(signals.stop.is_cancelled());
-    assert!(worker.slots.releasing(FIRST).await.is_none());
-    drop(go);
-    worker.slots.writer_done(FIRST).await;
+    stops_as_a_writer(&site, &site.script.release, resolve).await;
 }
 
 #[tokio::test(start_paused = true)]

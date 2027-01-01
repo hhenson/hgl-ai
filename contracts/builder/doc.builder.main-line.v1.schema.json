@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Level: the task's. Value of doc.builder.main-line.<repo>: the first-parent line of main on which the builders of all hosts count places. New in v3. Encode the repo key part with key-token.v1. Create only if absent, and change only by revision. An example is the document's value. See The place of a tested commit on main.",
+  "type": "object",
+  "properties": {
+    "repo": {
+      "$ref": "main-scope.v1.schema.json#/properties/repo"
+    },
+    "line": {
+      "description": "The line's ID, made new for the write that starts the line and never used for another.",
+      "$ref": "main-build.v1.schema.json#/properties/main_place/properties/line"
+    },
+    "tip": {
+      "description": "The furthest tip of main seen on this line. It only goes forward: where main is found behind it, a new line starts.",
+      "$ref": "main-build.v1.schema.json#/properties/main_head"
+    },
+    "place": {
+      "description": "The place of tip on this line.",
+      "$ref": "main-build.v1.schema.json#/properties/main_place/properties/main_head"
+    }
+  },
+  "required": [
+    "repo",
+    "line",
+    "tip",
+    "place"
+  ]
+}
