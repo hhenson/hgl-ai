@@ -1,0 +1,19 @@
+{
+  "env": {
+    "id": "check-off",
+    "kind": "req.lander.check-rules",
+    "v": 1,
+    "time": "20261231T202000Z",
+    "sender": "rules",
+    "until": "20261231T202100Z",
+    "reply": "_INBOX.rules.check-off"
+  },
+  "body": {
+    "current": {},
+    "proposed": {
+      "lander": {
+        "compile_ahead": {"demo": "off"}
+      }
+    }
+  }
+}

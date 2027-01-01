@@ -1,0 +1,21 @@
+{
+  "env": {
+    "id": "check-inherit",
+    "kind": "req.lander.check-rules",
+    "v": 1,
+    "time": "20261231T202000Z",
+    "sender": "rules",
+    "until": "20261231T202100Z",
+    "reply": "_INBOX.rules.check-inherit"
+  },
+  "body": {
+    "current": {
+      "lander": {
+        "compile_ahead": {
+          "demo": "off"
+        }
+      }
+    },
+    "proposed": {}
+  }
+}

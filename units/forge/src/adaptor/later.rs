@@ -497,6 +497,10 @@ impl Hub for ServiceHub<'_> {
         self.hub.doc_delete(name, revision).await
     }
 
+    async fn doc_purge_before(&self, name: &str, keep: Revision, created: Time) -> Result<()> {
+        self.hub.doc_purge_before(name, keep, created).await
+    }
+
     async fn doc_watch(&self, name: &str) -> Result<Revisions> {
         self.hub.doc_watch(name).await
     }

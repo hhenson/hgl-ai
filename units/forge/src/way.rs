@@ -233,6 +233,20 @@ impl Command for Forge {
             .block_on(async {
                 let hub =
                     NatsHub::connect(&cfg.url, &cfg.credential_path()?, Arc::new(UtcClock)).await?;
+                use crate::adaptor::rules::{RECORD, command_wait};
+                let live = match hub.doc_get(RECORD).await {
+                    Ok(Some(doc)) => command_wait(&doc.value, wait.0),
+                    Ok(None) => Ok(None),
+                    Err(_) => Err(crate::invalid("cannot read the rules record")),
+                };
+                let wait = match live {
+                    Ok(Some(figures)) => (figures, None),
+                    Ok(None) => wait,
+                    Err(error) => {
+                        tracing::warn!(%error, "using the local forge override wait");
+                        wait
+                    }
+                };
                 order.send(&hub, &wait).await
             })
     }
