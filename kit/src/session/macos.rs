@@ -159,6 +159,8 @@ impl Handle {
     }
 }
 
+pub(super) const PASSES: usize = 2;
+
 // Observe identity before checking the SID. Matching it after the next
 // proc_listallpids brackets that enumeration. A zombie may no longer have
 // a task, so use its BSD birth record in a separate namespace.

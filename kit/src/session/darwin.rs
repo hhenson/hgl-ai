@@ -118,6 +118,7 @@ mod tests {
             let held = reserve(read).unwrap();
             for live in [true, false] {
                 let result = census(
+                    2,
                     7,
                     &mut HashSet::new(),
                     || {
@@ -159,6 +160,7 @@ mod tests {
             let before = [record(6, 1, 2), record(7, 2, 2), record(9, 3, 2)].concat();
             let births = table_births(&before, (6, birth(1, 123).unwrap())).unwrap();
             let result = census(
+                2,
                 7,
                 &mut HashSet::new(),
                 || {
@@ -194,6 +196,7 @@ mod tests {
             let mut times = [100, second].into_iter();
             let held = reserve(|| Ok(birth(2, 123).unwrap())).unwrap();
             let result = census(
+                2,
                 7,
                 &mut HashSet::new(),
                 || {
