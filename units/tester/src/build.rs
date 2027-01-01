@@ -76,6 +76,8 @@ pub enum BuildStatus {
     NotRun,
     /// Stopped before the end (a signal, a builder shutting down).
     Stopped,
+    /// No test of a fixed main applies here (`evt.tester.verdict.v3`): nothing was judged.
+    Skipped,
 }
 
 /// The bounded, non-judging reasons a running build may be asked to stop for.
@@ -100,6 +102,7 @@ impl BuildStatus {
             BuildStatus::Fail => "fail",
             BuildStatus::NotRun => "not-run",
             BuildStatus::Stopped => "stopped",
+            BuildStatus::Skipped => "skipped",
         }
     }
     pub fn is_final(self) -> bool {
@@ -109,11 +112,11 @@ impl BuildStatus {
         )
     }
     /// Exit status of `hgl-ai build run|wait` (docs/build.md BUILD-4): 0 pass, 1 fail,
-    /// 3 not run.
+    /// 3 not run, or no test that applies.
     pub fn exit_code(self) -> i32 {
         match self {
             BuildStatus::Pass => 0,
-            BuildStatus::NotRun => 3,
+            BuildStatus::NotRun | BuildStatus::Skipped => 3,
             _ => 1,
         }
     }

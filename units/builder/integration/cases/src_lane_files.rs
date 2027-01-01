@@ -63,4 +63,43 @@ mod tests {
         let link = files("demo", &commit()).unwrap_err();
         assert!(link.to_string().contains("one/hub.toml is no file"));
     }
+
+    /// hgl-ai#7851
+    #[test]
+    fn the_kit_is_that_of_the_commit_and_not_a_later_one() {
+        let place = tempfile::tempdir().unwrap();
+        let src = place.path().canonicalize().unwrap();
+        // Each has a committer time of its own, and none has its author's.
+        let commit = |path: &str, text: &str, time: &str| {
+            fs::create_dir_all(src.join(path).parent().unwrap()).unwrap();
+            fs::write(src.join(path), text).unwrap();
+            git(&src, &["add", "."]);
+            let made = std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=Example",
+                    "-c",
+                    "user.email=example@example.invalid",
+                ])
+                .args(["-c", "commit.gpgsign=false", "commit", "-q", "-m", text])
+                .env("GIT_COMMITTER_DATE", time)
+                .current_dir(&src)
+                .status();
+            assert!(made.unwrap().success());
+            git(&src, &["rev-parse", "HEAD"])
+        };
+        git(&src, &["init", "-b", "main"]);
+        let bare = commit("README.md", "no kit", "2026-12-15T08:00:00+00:00");
+        let kit = commit("kit/src/lib.rs", "kit", "2026-12-16T10:30:12+01:00");
+        let head = commit("units/demo/unit.toml", "unit", "2026-12-17T11:00:00+00:00");
+        commit("kit/src/lib.rs", "later", "2026-12-18T12:00:00+00:00");
+        let at = |rev: &str| {
+            crate::history::kit_at(rev, |args| Ok(git(&src, args).trim().to_owned())).unwrap()
+        };
+        assert_eq!(at(&bare), None);
+        assert_eq!(
+            at(&head),
+            Some(json!({"commit":kit,"time":"20261216T093012Z"}))
+        );
+    }
 }

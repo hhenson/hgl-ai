@@ -391,9 +391,7 @@ impl Worker {
         }
         // The cleanup of the task can have looked for its builds here just before this one
         // moved here. A later cleanup finds it.
-        if (!r["moved"].is_null() || r["ready_placement"].is_string())
-            && self.task_over(h, r).await?
-        {
+        if (!r["moved"].is_null() || accepted::is_placed(r)) && self.task_over(h, r).await? {
             r["not_run_cause"] = "ended".into();
             return Ok(Some(absent::TASK_OVER.into()));
         }
@@ -579,6 +577,9 @@ impl Worker {
         }
         if let Some(files) = &job.files {
             r["files"] = json!(files);
+        }
+        if let Some(kit) = &job.kit {
+            r["kit"] = kit.clone();
         }
         r["recipe_rev"] = job.meta.recipe_rev.into();
         deadline::progress(h.as_ref(), r, "admission");

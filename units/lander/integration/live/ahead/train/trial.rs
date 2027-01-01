@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 
 /// The lander with the first `count` of six changes asked for, and the asks for the rest.
 /// Builds end by [pass] alone.
-async fn trial(count: usize) -> Result<(Run, Vec<Draft>)> {
+pub(super) async fn trial(count: usize) -> Result<(Run, Vec<Draft>)> {
     let rig = rig_with(&CHECKS, &[(FILES[0], "2\n")]).await?;
     let set = set_up(rig, Work::Queued, 6).await?;
     let (run, later) = split_asks(set, &FILES, "", count, None).await?;
@@ -51,7 +51,7 @@ async fn on_trains(count: usize) -> Result<(Run, Vec<Draft>)> {
 }
 
 /// Build and test each request as it stands: the merge of its two commits.
-async fn pass(run: &Run, jobs: &[Message]) -> Result<()> {
+pub(super) async fn pass(run: &Run, jobs: &[Message]) -> Result<()> {
     for job in jobs {
         let [base, head] = ["base", "head"].map(|key| job.body[key].as_str().unwrap());
         let tree = run.fleet.rig.primary.merge_tree(base, head).await?.unwrap();
@@ -184,13 +184,13 @@ async fn a_stack_grows_under_its_gate_and_the_next_gate_is_of_the_last_stack_alo
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Upset {
+pub(super) enum Upset {
     Main,
     Head,
     Closed,
 }
 
-async fn upset(run: &Run, by: Upset) -> Result<()> {
+pub(super) async fn upset(run: &Run, by: Upset) -> Result<()> {
     let ws = &run.fleet.rig.primary;
     let main = run.fleet.on(MAIN).await?;
     let (body, head) = match by {
@@ -414,15 +414,15 @@ async fn a_saved_train_checks_every_intervening_turn() -> Result<()> {
                 .unwrap();
             assert_eq!(turn["stream"], "EVT");
             assert!(turn["after"].as_u64().unwrap() >= last);
-            // Only turns go on to the last read. Whether a label after its
-            // bound passes is for the receiver, which no script here plays.
+            // The strict receiver checks every subject. The scoped receiver
+            // judges a later label against the members' risk records.
             let issues = bounds
                 .iter()
                 .find(|b| b["subject"] == "evt.forge.issue")
                 .unwrap();
-            assert!(issues["after"].as_u64().unwrap() < label);
             let land = &marks[0]["land"];
             if scoped {
+                assert!(issues["after"].as_u64().unwrap() < label);
                 assert_eq!(
                     (&marks[0]["v"], &land["mode"]),
                     (&json!(7), &json!("units"))
@@ -432,6 +432,8 @@ async fn a_saved_train_checks_every_intervening_turn() -> Result<()> {
                 let tasks: Vec<_> = members.map(|m| m["issue"].as_u64().unwrap()).collect();
                 assert_eq!(tasks, [12, 13, 14]);
             } else {
+                assert_eq!(issues["after"], turn["after"]);
+                assert!(issues["after"].as_u64().unwrap() >= label);
                 assert_eq!(marks[0]["v"], 4);
                 assert!(land.get("repo").is_none() && land.get("mode").is_none());
             }

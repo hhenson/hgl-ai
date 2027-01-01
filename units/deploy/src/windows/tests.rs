@@ -30,6 +30,8 @@ enum Way {
     /// The same, and its last answer is a good one.
     AnswersAndRestarts,
     AnswersAndEnds,
+    /// It ends by itself after one more look at it.
+    AnswersAndEndsLater,
     /// Its good answer comes after the time for it.
     AnswersLate,
 }
@@ -67,6 +69,10 @@ struct Inner {
     held_up: bool,
     /// After this many looks at it an old process has done its work.
     drains: Option<usize>,
+    /// So many looks later the slot has ended.
+    ends: Option<(Slot, usize)>,
+    /// The service manager does not say how a service is.
+    mute: bool,
     /// Who takes the next request.
     turn: usize,
     log: Vec<String>,
@@ -103,6 +109,8 @@ impl World {
                 stalls: false,
                 held_up: false,
                 drains: None,
+                ends: None,
+                mute: false,
                 turn: 0,
                 log: vec![],
             }),
@@ -255,7 +263,18 @@ impl Manager for World {
     fn status(&self, service: &str, program: &Path) -> Result<Status> {
         let mut inner = self.inner.lock().unwrap();
         let inner = &mut *inner;
+        ensure!(!inner.mute, "the service manager does not answer");
         let svc = &mut inner.slots[index(service)];
+        if let Some((slot, looks)) = &mut inner.ends
+            && at(*slot) == index(service)
+        {
+            if *looks == 0 {
+                (svc.state, svc.process, svc.failed) = (State::Stopped, None, true);
+                inner.ends = None;
+            } else {
+                *looks -= 1;
+            }
+        }
         if let Some(looks) = &mut inner.drains
             && svc.state == State::Stopping
         {
@@ -415,6 +434,9 @@ impl Evidence for World {
         if way == Some(Way::AnswersLate) {
             tokio::time::advance(Duration::from_secs(31)).await;
         }
+        if way == Some(Way::AnswersAndEndsLater) {
+            self.inner.lock().unwrap().ends = Some((slot, 1));
+        }
         let restarts = [Some(Way::Restarts), Some(Way::AnswersAndRestarts)].contains(&way);
         if restarts || way == Some(Way::AnswersAndEnds) {
             let svc = &mut self.inner.lock().unwrap().slots[at(slot)];
@@ -425,6 +447,30 @@ impl Evidence for World {
         // The first ends before it answers.
         Ok((way != Some(Way::Restarts)).then_some(answer))
     }
+}
+
+/// As `mend` asks in a switch to slot b.
+fn in_the_switch() -> Ask {
+    let failed = vec![Step::Journal(Selection::Failed(B))];
+    Ask { slot: B, failed }
+}
+
+/// Do a command up to its cut: that many steps, and the word on health counts as one. What it
+/// did last, or None if the command is over by then.
+async fn cut_off(pair: &mut Pair<'_>, plan: &Plan, cut: usize) -> Option<String> {
+    let first = plan.steps.len();
+    pair.steps(&plan.steps[..cut.min(first)]).await.unwrap();
+    if cut <= first {
+        return Some(format!("{:?}", plan.steps[cut - 1]));
+    }
+    let rest = pair.ask(plan.asks.as_ref()?).await.unwrap();
+    let cut = cut - first - 1;
+    if cut >= rest.len() {
+        return None;
+    }
+    pair.steps(&rest[..cut]).await.unwrap();
+    let last = cut.checked_sub(1).map(|last| format!("{:?}", rest[last]));
+    Some(last.unwrap_or("good health".into()))
 }
 
 fn gone(inner: &Inner) -> Result<()> {
@@ -528,6 +574,8 @@ async fn a_version_that_does_not_get_healthy_goes_by_itself() {
         (Way::Restarts, "Windows started it again"),
         (Way::AnswersAndRestarts, "Windows started it again"),
         (Way::AnswersAndEnds, "it ended"),
+        // The look at the pair still finds it, and the switch does not come.
+        (Way::AnswersAndEndsLater, "it ended"),
         (Way::AnswersLate, "too late"),
     ] {
         let world = World::with(way, V3);
@@ -613,26 +661,25 @@ async fn each_cut_of_a_command_is_mended_by_one_command() {
                 }
                 let mut pair = world.pair();
                 let seen = pair.seen().await.unwrap();
-                let steps = match what {
+                let plan = match what {
                     What::Roll => pair::roll(&seen, V3).unwrap(),
                     _ => pair::back(&seen).unwrap(),
                 };
-                if cut == steps.len() {
-                    break;
-                }
                 if let What::Roll = what {
                     let file = world.package(V3);
                     pair.files.stage(B, &file, &sum(V3)).unwrap();
                     pair.digest = Some(sum(V3));
                 }
-                pair.run(&steps[..cut]).await.unwrap();
+                let Some(last) = cut_off(&mut pair, &plan, cut).await else {
+                    break;
+                };
                 drop(pair);
                 if reboot {
                     world.reboot();
                     let runs = [A, B].map(|slot| world.pid(slot).is_some());
                     assert!(runs.contains(&true), "nothing serves after {cut}");
                 }
-                let case = format!("cut after {:?}, reboot {reboot}", steps[cut - 1]);
+                let case = format!("cut after {last}, reboot {reboot}");
                 let done = world.call(Verb::Mend).await;
                 let done = done.unwrap_or_else(|e| panic!("{case}: {e:#}"));
                 assert_eq!(done.value["needs"], "nothing", "{case}");
@@ -664,7 +711,7 @@ async fn no_restart_by_windows_gets_between_the_end_of_a_slot_and_its_new_progra
             (svc.failed, svc.recovers) = (true, true);
         }
         let mut pair = world.pair();
-        let steps = pair::back(&pair.seen().await.unwrap()).unwrap();
+        let Plan { steps, asks } = pair::back(&pair.seen().await.unwrap()).unwrap();
         let place = |step| steps.iter().position(|s| *s == step).unwrap();
         let (end, start) = (place(Step::End(B)), place(Step::Start(B)));
         assert!(end < place(Step::Copy(B)) && place(Step::Copy(B)) < start);
@@ -674,6 +721,10 @@ async fn no_restart_by_windows_gets_between_the_end_of_a_slot_and_its_new_progra
             if (end..start).contains(&i) {
                 assert_eq!(world.pid(B), None, "{step:?}, crashed {crashed}");
             }
+        }
+        for step in pair.ask(&asks.unwrap()).await.unwrap() {
+            pair.step(&step).await.unwrap();
+            world.recover(B);
         }
         // From then on Windows starts it again after a crash, and at boot.
         assert_eq!(world.startup(B), Startup::Boot);
@@ -691,9 +742,9 @@ async fn no_restart_by_windows_gets_between_the_end_of_a_slot_and_its_new_progra
 async fn a_cut_right_after_the_word_that_a_slot_failed_does_not_let_windows_start_it() {
     let world = World::with(Way::Crashes, V1);
     let mut pair = world.pair();
-    let steps = pair::back(&pair.seen().await.unwrap()).unwrap();
-    let start = steps.iter().position(|s| *s == Step::Start(B)).unwrap();
-    pair.run(&steps[..=start]).await.unwrap();
+    let plan = pair::back(&pair.seen().await.unwrap()).unwrap();
+    assert_eq!(plan.steps.last(), Some(&Step::Start(B)));
+    pair.steps(&plan.steps).await.unwrap();
     pair.files.write_journal(Selection::Failed(B)).unwrap();
     drop(pair);
     assert_eq!(world.startup(B), Startup::Demand);
@@ -760,15 +811,14 @@ async fn a_silent_hub_is_no_failure_of_a_version() {
         let file = world.package(V3);
         pair.files.stage(B, &file, &sum(V3)).unwrap();
         pair.digest = Some(sum(V3));
-        let steps = pair::roll(&pair.seen().await.unwrap(), V3).unwrap();
-        let healthy = steps.iter().position(|s| *s == Step::Healthy(B)).unwrap();
-        pair.run(&steps[..healthy]).await.unwrap();
+        let plan = pair::roll(&pair.seen().await.unwrap(), V3).unwrap();
+        pair.steps(&plan.steps).await.unwrap();
         pair.files.write_journal(Selection::Switching(B)).unwrap();
         {
             let inner = &mut world.inner.lock().unwrap();
             (inner.stalls, inner.away) = (stalls, !stalls);
         }
-        let e = pair.step(&Step::Confirm(B)).await.unwrap_err();
+        let e = pair.ask(&in_the_switch()).await.unwrap_err();
         assert!(hub_away(&e), "{e:#}");
         assert_eq!(cli::exit_code_for(&e), cli::EXIT_UNREACHABLE);
         assert_eq!(pair.files.journal().unwrap(), Some(Selection::Switching(B)));
@@ -791,9 +841,9 @@ async fn a_replacement_that_fails_leaves_the_slot_that_serves() {
             let world = World::new();
             world.roll(V3).await.unwrap();
             let mut pair = world.pair();
-            let steps = pair::back(&pair.seen().await.unwrap()).unwrap();
+            let steps = pair::back(&pair.seen().await.unwrap()).unwrap().steps;
             let cut = steps.iter().position(|s| *s == cut).unwrap();
-            pair.run(&steps[..=cut]).await.unwrap();
+            pair.steps(&steps[..=cut]).await.unwrap();
             drop(pair);
             world.reboot();
             let serves = world.pid(A).unwrap();
@@ -826,9 +876,9 @@ async fn a_replacement_that_windows_does_not_start_leaves_a_way_out() {
         }
         if let Some(cut) = &cut {
             let mut pair = world.pair();
-            let steps = pair::back(&pair.seen().await.unwrap()).unwrap();
+            let steps = pair::back(&pair.seen().await.unwrap()).unwrap().steps;
             let cut = steps.iter().position(|s| s == cut).unwrap();
-            pair.run(&steps[..=cut]).await.unwrap();
+            pair.steps(&steps[..=cut]).await.unwrap();
             drop(pair);
             world.call(Verb::Mend).await.unwrap();
         } else {
@@ -852,15 +902,36 @@ async fn a_switch_to_a_version_that_windows_does_not_start_goes_back() {
     let file = world.package(V3);
     pair.files.stage(B, &file, &sum(V3)).unwrap();
     pair.digest = Some(sum(V3));
-    let steps = pair::roll(&pair.seen().await.unwrap(), V3).unwrap();
+    let plan = pair::roll(&pair.seen().await.unwrap(), V3).unwrap();
+    pair.steps(&plan.steps).await.unwrap();
+    let rest = pair.ask(&plan.asks.unwrap()).await.unwrap();
     let switch = Step::Journal(Selection::Switching(B));
-    let cut = steps.iter().position(|s| *s == switch).unwrap();
-    pair.run(&steps[..=cut]).await.unwrap();
+    let cut = rest.iter().position(|s| *s == switch).unwrap();
+    pair.steps(&rest[..=cut]).await.unwrap();
     drop(pair);
     world.inner.lock().unwrap().ways.push((V3, Way::Refused));
     world.reboot();
     let done = world.call(Verb::Mend).await.unwrap();
     assert_eq!(done.value["in_charge"], "a");
+    assert_eq!(world.startup(B), Startup::Never);
+}
+
+/// Nothing that can fail comes between the word on health and the journal.
+#[tokio::test(start_paused = true)]
+async fn a_failure_is_written_down_also_while_the_service_manager_does_not_answer() {
+    let world = World::new();
+    world.roll(V3).await.unwrap();
+    {
+        let inner = &mut world.inner.lock().unwrap();
+        (inner.only, inner.ways) = (Some(B), vec![(V2, Way::Refused)]);
+    }
+    let mut pair = world.pair();
+    let plan = pair::back(&pair.seen().await.unwrap()).unwrap();
+    pair.steps(&plan.steps).await.unwrap();
+    world.inner.lock().unwrap().mute = true;
+    let e = pair.ask(&plan.asks.unwrap()).await.unwrap_err();
+    assert!(e.is::<Unhealthy>(), "{e:#}");
+    assert_eq!(pair.files.journal().unwrap(), Some(Selection::Failed(B)));
     assert_eq!(world.startup(B), Startup::Never);
 }
 
@@ -910,10 +981,13 @@ async fn a_start_by_windows_after_the_look_is_found_too() {
     }
     let mut pair = world.pair();
     pair.before = Some(world.tail().await.unwrap());
-    let steps = pair::mend(&pair.seen().await.unwrap()).unwrap();
-    assert_eq!(steps, [Step::Start(A), Step::Healthy(A)]);
+    let plan = pair::mend(&pair.seen().await.unwrap()).unwrap();
+    assert_eq!(
+        (&plan.steps[..], plan.asks.as_ref().map(|ask| ask.slot)),
+        (&[Step::Start(A)][..], Some(A))
+    );
     world.recover(A);
-    pair.run(&steps).await.unwrap();
+    pair.run(&plan).await.unwrap();
 }
 
 /// Nobody can tell then whether a version is healthy, so none is judged.
@@ -924,17 +998,16 @@ async fn no_version_goes_because_the_hub_is_away() {
     let file = world.package(V3);
     pair.files.stage(B, &file, &sum(V3)).unwrap();
     pair.digest = Some(sum(V3));
-    let steps = pair::roll(&pair.seen().await.unwrap(), V3).unwrap();
-    let healthy = steps.iter().position(|s| *s == Step::Healthy(B)).unwrap();
-    pair.run(&steps[..healthy]).await.unwrap();
+    let mut plan = pair::roll(&pair.seen().await.unwrap(), V3).unwrap();
+    pair.steps(&std::mem::take(&mut plan.steps)).await.unwrap();
     world.inner.lock().unwrap().away = true;
-    let e = pair.go(&steps[healthy..]).await.unwrap_err();
+    let e = pair.go(&plan).await.unwrap_err();
     assert!(e.to_string().contains("the hub is away"), "{e:#}");
     assert_eq!(cli::exit_code_for(&e), cli::EXIT_UNREACHABLE);
     assert_eq!(pair.files.journal().unwrap(), Some(Selection::Starting(B)));
-    // Also in the check that `mend` makes.
+    // Also where `mend` asks.
     pair.files.write_journal(Selection::Switching(B)).unwrap();
-    let e = pair.step(&Step::Confirm(B)).await.unwrap_err();
+    let e = pair.ask(&in_the_switch()).await.unwrap_err();
     assert!(hub_away(&e), "{e:#}");
     assert_eq!(pair.files.journal().unwrap(), Some(Selection::Switching(B)));
     world.inner.lock().unwrap().away = false;
@@ -950,15 +1023,12 @@ async fn a_version_that_fails_in_the_switch_gives_way_to_the_one_before() {
     let file = world.package(V3);
     pair.files.stage(B, &file, &sum(V3)).unwrap();
     pair.digest = Some(sum(V3));
-    let steps = pair::roll(&pair.seen().await.unwrap(), V3).unwrap();
-    for step in &steps {
-        if *step != Step::Healthy(B) {
-            pair.step(step).await.unwrap();
-        }
-        if *step == Step::Stop(A) {
-            break;
-        }
-    }
+    let plan = pair::roll(&pair.seen().await.unwrap(), V3).unwrap();
+    pair.steps(&plan.steps).await.unwrap();
+    // It was healthy then.
+    let rest = pair::good(&pair.found().unwrap().0, B).unwrap();
+    let stop = rest.iter().position(|s| *s == Step::Stop(A)).unwrap();
+    pair.steps(&rest[..=stop]).await.unwrap();
     world.drained(A);
     drop(pair);
     let done = world.call(Verb::Mend).await.unwrap();

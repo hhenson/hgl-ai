@@ -500,6 +500,13 @@ impl History {
         }
     }
 
+    /// Whether this PR of the task has merged, and whether it is closed without.
+    pub fn pull_now(&self, pr: u64) -> Option<(bool, bool)> {
+        let mut all = self.pulls().chain(self.former.values());
+        let pull = all.find(|p| p.number == pr)?;
+        Some((pull.merged.is_some(), pull.gone()))
+    }
+
     pub fn knows(&self, pr: u64) -> bool {
         self.numbers().any(|n| n == pr)
     }

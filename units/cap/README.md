@@ -156,15 +156,15 @@ compared, even if a parent is replaced meanwhile.
 
 `unit_places` in `[cap]` of the host file is the absolute path, with no link in it, of the
 directory with the units' protected places, where root and deploy's helper alone write
-(hgl-ai#7333). On
-Linux a run of every profile but `fetch` and `source` can then read and start what is in
-`PLACES/UNIT/bin`. It gets nothing else there, neither `stage` nor `private` nor a list of
-the units. Cap reads the setting and the places at each start. It leaves out names that
-begin with a dot, links, and a directory that is not root's or the account's own or that
-group or others can write. Without the setting, or where the places cannot be listed, the
-run starts without these grants. So does a cap with a profile inside a sandboxed run:
-such a run starts no program from a place. A bad value fails `cap health`. macOS does not
-use the setting yet.
+(hgl-ai#7333). A run of every profile but `fetch` and `source` can then read and start
+what is in `PLACES/UNIT/bin`. It gets nothing else there, neither `stage` nor `private`
+nor a list of the units. Cap reads the setting and the places at each start. It leaves
+out names that begin with a dot, links, and a directory that is not root's or the
+account's own or that group or others can write, on macOS also one with an ACL. Without
+the setting, or where the places cannot be listed, the run starts without these grants.
+So does a cap with a profile inside a sandboxed run: such a run starts no program from a
+place. A bad value fails `cap health`. On macOS the grant is by path, and the run can
+also read the metadata of the directories above each `bin` (hgl-ai#7986).
 
 `source` is for the listing and extraction of a recipe source (hgl-ai#3097). The
 caller names the run directory with `--writable`. The run writes there and in its

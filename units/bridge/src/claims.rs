@@ -909,11 +909,11 @@ mod tests {
         // Each registry stands for a bridge.
         let theirs = lock::SeatLocks::default();
         let data = t.dir.path().to_owned();
-        let running = theirs.share(&data, KEY).unwrap().expect("free");
+        let running = theirs.tree(&data, KEY).unwrap().expect("free");
         let role = File::create(data.join(format!("{KEY}.lock"))).unwrap();
         let asked = data.clone();
         t.claims.tree = Some(ways::played(Arc::new(move |_| {
-            let admits = lock::SeatLocks::default().share(&asked, KEY).unwrap();
+            let admits = lock::SeatLocks::default().tree(&asked, KEY).unwrap();
             assert!(admits.is_none(), "a turn is admitted meanwhile");
             freed(false)
         })));
@@ -926,7 +926,7 @@ mod tests {
         t.claims.again(&t.bus);
         t.step().await;
         assert_eq!(t.claims.held().count(), 0);
-        assert!(theirs.share(&data, KEY).unwrap().is_some());
+        assert!(theirs.tree(&data, KEY).unwrap().is_some());
     }
 
     #[cfg(target_os = "linux")]
