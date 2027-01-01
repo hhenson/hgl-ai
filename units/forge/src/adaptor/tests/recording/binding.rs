@@ -1160,6 +1160,63 @@ async fn ours_requires_a_served_row_and_configured_repository() {
     assert!(ready::ours(&ingress, "demo").is_none());
 }
 
+/// Who writes a comment on PR 40, for the cases that all of them share.
+trait Producer: Sized {
+    /// Its health check without trouble.
+    const QUIET: &'static str;
+    /// What it writes once the comment is there.
+    const AFTER: &'static [&'static str];
+
+    /// Its event came, and the forge holds the comment back and does not answer.
+    async fn begin() -> Self;
+    fn state(&self) -> &StdMutex<Forge>;
+    /// The time passes, and what is due by then is tried.
+    async fn pass(&self, seconds: i64);
+    async fn restart(&mut self);
+    fn trouble(&self) -> String;
+
+    /// The writes so far: so many comments, and then `after`.
+    #[track_caller]
+    fn wrote(&self, comments: usize, after: &[&str]) {
+        let expected = [vec!["POST issues/40/comments"; comments], after.to_vec()].concat();
+        assert_eq!(self.state().lock().unwrap().written, expected);
+    }
+
+    #[track_caller]
+    fn done(&self, comments: usize) {
+        self.wrote(comments, Self::AFTER);
+        let f = self.state().lock().unwrap();
+        assert_eq!(f.comments.as_array().unwrap().len(), 1);
+        drop(f);
+        assert_eq!(self.trouble(), Self::QUIET);
+    }
+}
+
+/// The default `retry_s` of each of them.
+const RETRY: i64 = 30;
+
+async fn arrives_late<P: Producer>() {
+    let mut rig = P::begin().await;
+    rig.pass(RETRY).await;
+    rig.restart().await;
+    rig.wrote(1, &[]);
+    let trouble = rig.trouble();
+    assert!(trouble.contains("does not say yet"), "{trouble}");
+    rig.state().lock().unwrap().arrive();
+    rig.pass(RETRY).await;
+    rig.done(1);
+}
+
+async fn never_arrives<P: Producer>() {
+    let mut rig = P::begin().await;
+    let settle = i64::from(WriteFigures::default().settle_s);
+    rig.pass(settle - 1).await;
+    rig.restart().await;
+    rig.wrote(1, &[]);
+    rig.pass(RETRY).await;
+    rig.done(2);
+}
+
 mod claim;
 mod closing;
 mod feed;

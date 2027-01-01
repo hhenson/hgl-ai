@@ -908,10 +908,10 @@ pub(super) async fn comment_once(
     // review that the adaptor shows can quote one.
     let ends = |body: &str| body.trim_end().ends_with(marker);
     let told = |row: &Value| row["user"]["id"] == writer && row["body"].as_str().is_some_and(ends);
-    if rows.iter().any(told) {
-        return Ok(());
-    }
     let on = (repo.repo.as_str(), number);
+    if rows.iter().any(told) {
+        return comments::Record::confirm(hub, on, marker).await;
+    }
     let record = comments::Record::missing(hub, on, marker, read_at, settle_s).await?;
     let Some(record) = record else {
         return Ok(());

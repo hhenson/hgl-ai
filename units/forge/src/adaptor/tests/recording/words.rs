@@ -747,6 +747,23 @@ async fn a_comment_that_never_arrived_is_sent_again_after_settlement() {
     }
 }
 
+/// The answer of its own issue is lost, and the other one refuses it until later.
+#[tokio::test(start_paused = true)]
+async fn a_comment_that_was_seen_once_is_not_sent_again_without_its_marker() {
+    let mut rig = Rig::new();
+    rig.forge(|f| f.answers = [None, Some(403), Some(403)].into());
+    let moved = json!({"what":"corrected","issue":"demo#13","was_issue":"demo#12"});
+    rig.decide("e-1", with(decision("dec-1"), moved)).await;
+    rig.later().await;
+    assert_eq!((rig.at(12).len(), rig.at(13).len()), (0, 1));
+    rig.forge(|f| f.comments[0].2 = "Edited.".into());
+    let settle = WriteFigures::default().settle_s.into();
+    rig.clock.advance(chrono::Duration::seconds(settle));
+    rig.idle().await;
+    assert_eq!((rig.at(12).len(), rig.owed()), (1, None));
+    assert_eq!(rig.at(13), ["Edited."]);
+}
+
 /// The stop comes while the request is out, so when it went is not saved.
 #[tokio::test(start_paused = true)]
 async fn a_stop_before_the_time_of_a_send_is_saved_counts_from_the_next_start() {

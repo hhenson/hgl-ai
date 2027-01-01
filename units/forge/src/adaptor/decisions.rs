@@ -331,7 +331,7 @@ impl<'a> Words<'a> {
         // One with no answer can still arrive for so long, also after the forge has read
         // its answer to this question. So the time before the question counts.
         let read_at = self.hub.clock().now();
-        match lacking(ingress, on, &marker(&begun.event)).await {
+        match lacking(ingress, self.hub, on, &marker(&begun.event)).await {
             Ok(None) => {
                 // The copy can have read the issue before the forge showed the comment.
                 ingress.changed(&on.repo, on.issue);
@@ -1248,8 +1248,10 @@ struct Lacks<'a> {
     path: String,
 }
 
+/// One that is found is confirmed, so it is not sent again if it is removed later.
 async fn lacking<'a>(
     ingress: &'a Ingress,
+    hub: &dyn Hub,
     issue: &'a Issue,
     marker: &str,
 ) -> Result<Option<Lacks<'a>>, String> {
@@ -1263,8 +1265,12 @@ async fn lacking<'a>(
     // marker of their own.
     let last = |body: &str| body.trim_end().lines().next_back() == Some(marker);
     let told = |row: &Value| row["user"]["id"] == writer && row["body"].as_str().is_some_and(last);
-    let lacks = Lacks { issue, repo, path };
-    Ok((!rows.iter().any(told)).then_some(lacks))
+    if rows.iter().any(told) {
+        let on = (issue.repo.as_str(), issue.issue);
+        comments::Record::confirm(hub, on, marker).await?;
+        return Ok(None);
+    }
+    Ok(Some(Lacks { issue, repo, path }))
 }
 
 /// [`lacking`], and the record by which the comment may be sent now. An error also while an
@@ -1276,7 +1282,7 @@ async fn sendable<'a>(
     marker: &str,
 ) -> Result<Option<(Lacks<'a>, comments::Record<'a>)>, String> {
     let read_at = hub.clock().now();
-    let Some(lacks) = lacking(ingress, issue, marker).await? else {
+    let Some(lacks) = lacking(ingress, hub, issue, marker).await? else {
         return Ok(None);
     };
     let on = (issue.repo.as_str(), issue.issue);
