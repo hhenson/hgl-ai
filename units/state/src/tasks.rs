@@ -880,7 +880,10 @@ impl Work {
         let worker = b.get("worker").unwrap_or(&b["binding"]["worker"]);
         let to = b.get("to").filter(|v| v.is_string()).unwrap_or(worker);
         let inbox = note_address(to);
-        if current && e.pr().is_some() && matches!(action, "review" | "park" | "escalate") {
+        // A park or an escalation can be ignored. One that starts a wait
+        // replaces this one where it does so.
+        let current_pr = current && e.pr().is_some();
+        if current_pr && action == "review" {
             self.waiting
                 .retain(|key, _| !matches!(key, Wait::ReviewAllowance(_)));
         }
@@ -916,8 +919,11 @@ impl Work {
                 // Only record admission for the current time in the queue.
                 if self.row["queue"].is_object() && trigger >= self.admit_from {
                     self.admit_from = trigger;
-                    self.waiting
-                        .retain(|key, _| !matches!(key, Wait::Admission { .. }));
+                    self.waiting.retain(|key, _| match key {
+                        Wait::Admission { .. } => false,
+                        Wait::ReviewAllowance(_) => !current_pr,
+                        _ => true,
+                    });
                     let paused = b["paused"] == true;
                     let on = self.cause(b);
                     self.wait(
