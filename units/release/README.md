@@ -400,9 +400,11 @@ The scheduler reads the `release-prepare` and `github-sync` schedules from the r
 document. Release receives their ticks. The release credential has no read grant for
 `doc.rules.rules`, so the `release.prepare`, `release.sync`, `release.intake` and
 `release.public` sections of `doc.rules.v2` do not affect this service. The tables
-below and the installed release list supply the effective values. Publication targets
-and release code come from the installed list and build, and app keys stay in local
-configuration.
+below and the installed release list supply the configurable values. For release
+asset downloads, the HTTP reader follows at most five redirects. The outcome
+reader retains outcome text from asset bodies up to 4,096 bytes of valid UTF-8. Publication
+targets and release code come from the installed list and build, and app keys
+stay in local configuration.
 
 `[release.prepare]` is read again at each use, so a change needs no restart. A table that
 cannot be taken changes nothing: the last good one stays, and the check `prepare` of `health`
