@@ -606,7 +606,7 @@ without its group is one of these.
 | The seat's bridge is away, or no bridge serves the seat | the host's last `evt.bridge.host`; `bridge status`, for the notes that it had taken | `drop` or `move`, by any bridge. A closure whose close has begun: serve the seat again |
 | A worker with no binding that can run | `notes` | The coordinator binds it again, or `move` |
 | The task's text or the handoff is missing or wrong | `notes` | `hgl-ai state override rebuild` |
-| A wait for a build or a test run | `evt.bridge.seat` `waiting` | Its reply; an `assign` once no try can give a result; else `bridge end wait` |
+| A wait for a build or a test run | `evt.bridge.seat` `waiting` | Its reply; an `assign` once no try can give a result and no note is owed; else `bridge end wait` |
 | A wait for a helper's report | `waiting` | It ends by itself after `helper_report_s` |
 | A turn that does not end | `busy` | Its limits in roles, or `bridge end turn` |
 | The tree is busy, or a round end is owed | `waiting`, the turn's `forge_has` | None is needed: it is tried again, the debt each `debt_retry_s` |
@@ -899,6 +899,8 @@ reports a send failure after eight unsuccessful attempts.
 A control seat's note that names no issue opens no topic, as `note.triage`, which names
 a repository alone (#4554). Its turn is the seat's own: the request has no `topic` and
 no `binding.number`, it claims no tree, and `evt.bridge.turn` names the note and no task.
+So is the turn of a `note.main-failure`, which names a repository and a head (#8024). One
+that comes again is acknowledged by its document's `end`, also once NOTE has dropped the first.
 
 ### The workers' lines
 
@@ -1416,6 +1418,19 @@ and none is under way, an `assign` to the worker ends the wait and starts its tu
 (hgl-ai#4213), whether it came before that end or after. Until then the note waits
 as any other. That none is under way is concluded only from records that are known to be
 all, as above. The records are read again just before the note is claimed.
+Not so where the record of the last try has `note_owed` (hgl-ai#7373): the `assign` then
+waits for that note, so that the author gets the reason.
+
+`note.build.v2` and `note.test.v2` say that an implementor's own `iterate` build, or the
+tests planned with it, did not run. Such a note ends that wait and starts the turn, with a
+match that has no `result`. The record has to have ended as `not-run` with the same reason,
+and to be the last try: none is under way, and every other one is known to be earlier. A
+run's `retry_of` names the run before it. Of two builds the later one has the higher
+`admitted`, the place in the hub's events at which the builder accepted it. No revision is
+asked, as a record is written again after its end, and no host's clock. Where the order is
+not known, as between two retries of one run, no note is taken and an `assign` waits if any
+that can be the last has `note_owed`. `bridge end wait` is the way out.
+
 A result that a `fresh` replaced, or whose reused source it replaced, counts as no
 result (hgl-ai#4635). The note then waits until the attempt that takes over for this
 ask is written: the `fresh` itself, or after another asker's `fresh` the attempt that

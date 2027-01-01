@@ -3,8 +3,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use hgl_ai_kit::hub::relay::RELAY_ENV;
 use hgl_ai_kit::{Check, UtcClock, command, hub::nats::NatsHub, settings};
-use hgl_ai_watcher::readers::Placements;
-use hgl_ai_watcher::{command as cmd, service, way};
+use hgl_ai_watcher::{Placements, command as cmd, service, way};
 
 #[derive(serde::Deserialize)]
 struct Settings {

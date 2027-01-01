@@ -1117,9 +1117,9 @@ impl Picture {
         if let Some(t) = e.task() {
             tasks.insert(t);
         }
-        // The record of a close names the question alone. Its tasks are those
-        // that wait on it.
-        if let Some(ask) = tasks::closed_ask(e) {
+        // A close names the question alone, and an answer the task that asked it.
+        // Each task that waits on the question is changed by its end.
+        if let Some(ask) = tasks::ended_ask(e) {
             tasks.extend(
                 self.work
                     .iter()
