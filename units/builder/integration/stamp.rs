@@ -7,6 +7,7 @@
 use futures::StreamExt;
 use hgl_ai_builder::{
     lane::Lane,
+    render,
     service::{Builder, Worker},
 };
 use hgl_ai_kit::{
@@ -54,30 +55,6 @@ fn with_cap(test: &str) -> bool {
         .unwrap();
     assert!(child.success(), "{test}: {child}");
     false
-}
-
-/// What failed in a build's record: each step that did not pass, its errors by their
-/// place and the failed tests by name.
-fn failed(row: &Value) -> String {
-    let list = |of: &Value| of.as_array().cloned().unwrap_or_default();
-    let text = |of: &Value| of.as_str().unwrap_or_default().to_owned();
-    let mut lines = vec![format!("the build ended {}", row["status"])];
-    for step in list(&row["steps"]) {
-        if step["status"] != "pass" {
-            let (name, status) = (text(&step["name"]), text(&step["status"]));
-            lines.push(format!("step {name}: {status} {}", text(&step["reason"])));
-        }
-    }
-    for e in list(&row["errors"]) {
-        let (step, file) = (text(&e["step"]), text(&e["file"]));
-        let message = text(&e["message"]);
-        lines.push(format!("{step}: {file}:{}: {message}", e["line"]));
-    }
-    for t in list(&row["tests"]["failures"]) {
-        let (step, name) = (text(&t["step"]), text(&t["name"]));
-        lines.push(format!("{step}: test {name}: {}", text(&t["message"])));
-    }
-    lines.join("\n")
 }
 
 /// A builder on one repository, whose checkout is always the one that tree gives.
@@ -196,7 +173,7 @@ impl Rig {
         self.worker.drained().await;
         let name = format!("doc.builder.build.{}", id.as_str().unwrap());
         let row = self.hub.doc_get(&name).await.unwrap().unwrap().value;
-        assert_eq!(row["status"], "pass", "{}", failed(&row));
+        assert_eq!(row["status"], "pass", "{}", render::status(&row));
         row
     }
 
