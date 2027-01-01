@@ -367,13 +367,15 @@ impl Remotes {
         let (assessment, _, questions) = self
             .landing_tier_snapshot(t, Some(mark), &labels, settings, scope, Stage::Single)
             .await?;
+        let assessment = assessment?;
         questions?;
         require_current(events, &[], current_evt().await?)?;
         Ok(assessment)
     }
 
     // Dispatch must compare the actual settings used for tier and bar
-    // with those used for disjointness and platform selection.
+    // with those used for disjointness and platform selection. A refusal of the
+    // tier comes with them too.
     pub(crate) async fn landing_tier_snapshot(
         &self,
         t: Target<'_>,
@@ -382,7 +384,7 @@ impl Remotes {
         settings: &Path,
         scope: &[&str],
         stage: Stage<'_>,
-    ) -> Result<(Assessment, String, Result<()>)> {
+    ) -> Result<(Result<Assessment>, String, Result<()>)> {
         ensure!(
             hub::is_repo(t.repo)
                 && t.issue > 0
@@ -404,7 +406,7 @@ impl Remotes {
             self.verify_target(t, mark, stage).await? == merge,
             "staged merge moved"
         );
-        Ok((result?, text, gate.check_questions(labels)))
+        Ok((result, text, gate.check_questions(labels)))
     }
 }
 

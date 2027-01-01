@@ -333,6 +333,8 @@ const WIDE_HELD: &str = "no build yet: kit/ and contracts/ landings are held (wi
 struct Judged {
     batch: Option<Batch>,
     standing: Standing,
+    /// What came after this judgement, for a minimum tier that it found.
+    onward: Option<View>,
     /// EVT boundary of this member's gate, including the current visit.
     after: u64,
     moved: Option<(Time, u64)>,

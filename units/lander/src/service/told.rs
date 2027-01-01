@@ -11,6 +11,33 @@ impl Lander {
         Ok(())
     }
 
+    /// Leave out a minimum tier that no longer rests on what was judged, or for which that
+    /// cannot be read. What came since has the change judged again.
+    pub(super) async fn confirm_minimum(&self, judged: &mut Judged) {
+        let Some(minimum) = &judged.standing.minimum else {
+            return;
+        };
+        let stands = async {
+            let view = judged.onward.as_mut().context("no view of the change")?;
+            let tail = self.newest().await?;
+            minimum.stands(self.hub.as_ref(), view, tail).await
+        };
+        if !matches!(stands.await, Ok(true)) {
+            judged.standing.minimum = None;
+        }
+    }
+
+    /// The status, with a minimum tier only where it still stands.
+    pub(super) async fn status_now(
+        &self,
+        ask: &LandAsk,
+        judged: &mut Judged,
+        place: (usize, usize),
+    ) -> Result<Value> {
+        self.confirm_minimum(judged).await;
+        judged.status(ask, place)
+    }
+
     /// Each ask waits for the same reason, before any of it is judged. Line 1 has
     /// the command past that, so line 8 names no other.
     pub(super) async fn tell_all(
@@ -91,6 +118,7 @@ impl Lander {
             judged.standing.replace(7, unmet.clone().into());
         }
         judged.standing.gone |= lane.stuck.is_some();
+        Box::pin(self.confirm_minimum(judged)).await;
         let body = judged.unproven(ask, place, &why)?;
         if lane.told.get(&ask.request) != Some(&body) {
             self.tell(ask, &body).await?;

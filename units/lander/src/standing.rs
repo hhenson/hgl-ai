@@ -1,10 +1,10 @@
 //! Where an ask stands: v2's nine prerequisites (`crates/gh/src/land/check.rs`
 //! `NAMES`, `Line`, `Report`), filled by the same judge that dispatches.
 use crate::{
-    evidence::WriterConflict, git::full_head, journal::GateUnit, overrides::is_plain,
-    queue::LandAsk, redact::redact,
+    evidence::WriterConflict, git::full_head, history::View, journal::GateUnit,
+    overrides::is_plain, queue::LandAsk, redact::redact, risk::At, tier::BelowMinimum,
 };
-use hgl_ai_kit::clock::utc_stamp;
+use hgl_ai_kit::{Hub, clock::utc_stamp};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -226,12 +226,37 @@ struct Row {
     lacked: Option<String>,
 }
 
+/// The least tier of a change whose label is missing or below it, with what it rests on.
+#[derive(Debug, Clone)]
+pub(crate) struct Minimum {
+    pub below: BelowMinimum,
+    /// What the change was compared with: for a later train member no published `main`.
+    pub main: String,
+    pub risk: At,
+}
+
+impl Minimum {
+    /// Nothing about the change came up to `tail`, and the risk document is still the one
+    /// judged. That can change without an event. `view` ends where the judgement did.
+    pub(crate) async fn stands(
+        &self,
+        hub: &dyn Hub,
+        view: &mut View,
+        tail: u64,
+    ) -> anyhow::Result<bool> {
+        if view.extend(hub, tail).await? {
+            return Ok(false);
+        }
+        self.risk.verify(hub).await?;
+        Ok(true)
+    }
+}
+
 #[derive(Default)]
 pub struct Standing {
     pub(crate) risk_complete: bool,
     pub(crate) flow: Option<crate::flow::Flow>,
-    /// The least tier, where the pull request's label is missing or below it.
-    pub(crate) minimum_tier: Option<u8>,
+    pub(crate) minimum: Option<Minimum>,
     join_failed: bool,
     rows: BTreeMap<usize, Row>,
     /// In the order judged, for a caller that needs every item to hold.
@@ -428,6 +453,12 @@ impl Standing {
         (row.status != Status::Holds).then_some(&row.record)
     }
 
+    /// What only a judgement on published `main` may ask for: a review or a higher tier.
+    pub(crate) fn main_wait(&self) -> Option<String> {
+        let tier = || self.minimum.as_ref().map(|m| m.below.to_string());
+        self.review_wait().map(str::to_owned).or_else(tier)
+    }
+
     pub fn end(&self) -> Option<(End, String)> {
         (1..=7).find_map(|n| {
             let row = self.row(n);
@@ -549,8 +580,11 @@ impl Standing {
         if let Some(review) = &self.review {
             body["review"] = review.clone();
         }
-        if let Some(minimum) = self.minimum_tier {
-            body["minimum_tier"] = json!(minimum);
+        // The contract gives it for this head on the `main` that the status names.
+        if let Some(minimum) = &self.minimum
+            && main == Some(minimum.main.as_str())
+        {
+            body["minimum_tier"] = json!(minimum.below.minimum);
         }
         body
     }
@@ -594,24 +628,33 @@ mod tests {
     }
 
     #[test]
-    fn a_minimum_tier_is_told_only_where_the_label_is_below_it() {
-        let ask = LandAsk {
-            repo: "demo".into(),
-            pr: 40,
-            issue: Some(12),
-            head: "a".repeat(40),
-            asked_at: hgl_ai_kit::Time::UNIX_EPOCH,
-            request: "land-40".into(),
-            revision: 1,
-            under_way: false,
-        };
+    fn a_minimum_tier_is_told_only_on_the_main_that_it_was_judged_on() -> anyhow::Result<()> {
+        let (ask, staged) = crate::plan::tests::staged_ask()?;
         let mut standing = Standing::default();
-        let body = standing.status(&ask, None, &[], (1, 1));
-        assert!(body.get("minimum_tier").is_none());
-        standing.minimum_tier = Some(3);
-        let body = standing.status(&ask, None, &[], (1, 1));
-        assert_eq!(body["minimum_tier"], 3);
-        assert!(crate::schema::accepts("evt.lander.status.v1", &body));
+        let on = |standing: &Standing, main: Option<&str>| {
+            let body = standing.status(&ask, main, &[], (1, 1));
+            assert!(crate::schema::accepts("evt.lander.status.v1", &body));
+            body.get("minimum_tier").cloned()
+        };
+        assert_eq!(on(&standing, Some(&staged.main)), None);
+        standing.minimum = Some(Minimum {
+            below: BelowMinimum {
+                tier: Some(2),
+                minimum: 3,
+            },
+            main: staged.main.clone(),
+            risk: At::with_closing_issue(),
+        });
+        assert_eq!(on(&standing, Some(&staged.main)), Some(json!(3)));
+        // Of a later train member, or of a `main` that has moved.
+        assert_eq!(on(&standing, Some(&staged.merge)), None);
+        assert_eq!(on(&standing, None), None);
+        // With a review that holds, it alone asks for the judgement on published `main`.
+        standing.take(2, Ok(()));
+        assert_eq!(standing.review_wait(), None);
+        let wait = standing.main_wait();
+        assert_eq!(wait.as_deref(), Some("PR tier 2 below minimum 3"));
+        Ok(())
     }
 
     /// Each name of the greatest length.

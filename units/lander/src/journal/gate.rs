@@ -21,7 +21,7 @@ use crate::{
     review_judge::{Judgement, Limits, Outcome, judge_early, judge_with},
     review_policy::PolicyDoc,
     risk,
-    standing::{Broken, Standing, Status, ends, fails, on},
+    standing::{Broken, Minimum, Standing, Status, ends, fails, on},
 };
 use anyhow::{Context, Result, ensure};
 use futures::future::LocalBoxFuture;
@@ -708,9 +708,16 @@ impl Gate<'_> {
             ),
             _ => None,
         };
-        let below = tier.as_ref().and_then(|t| t.as_ref().err());
-        let below = below.and_then(|e| e.downcast_ref::<crate::tier::BelowMinimum>());
-        let minimum_tier = below.map(|b| b.minimum);
+        let mut below = None;
+        let tier = tier.map(|read| {
+            let (assessed, text, questions) = read?;
+            if let Err(e) = &assessed
+                && text == settings
+            {
+                below = e.downcast_ref::<crate::tier::BelowMinimum>().copied();
+            }
+            anyhow::Ok((assessed?, text, questions))
+        });
         // Where the tier is unknown, the review is required.
         let waived = match &tier {
             Some(Ok((tier, read, _))) if !tier.review_receipt && *read == settings => {
@@ -834,7 +841,7 @@ impl Gate<'_> {
         };
         let current =
             async { crate::tier::require_current(self.events, self.passed, current_evt().await?) };
-        let current = st.take(1, current.await).is_some();
+        st.take(1, current.await);
         if let Some((tier, tier_settings)) = &tier {
             if *tier_settings != settings {
                 st.take::<()>(1, Err(anyhow::anyhow!("landing settings changed")));
@@ -888,7 +895,13 @@ impl Gate<'_> {
         if !same {
             st.take::<()>(1, Err(anyhow::anyhow!("landing settings changed")));
         }
-        st.minimum_tier = minimum_tier.filter(|_| current && unmoved && same);
+        if let (Some(below), Some((at, _)), true) = (below, &risk, unmoved && same) {
+            st.minimum = Some(Minimum {
+                below,
+                main: staged.main.clone(),
+                risk: at.clone(),
+            });
+        }
         let asked = self.asked.map_err(|why| anyhow::anyhow!("{why}"));
         if let (Some(asked), Some((risk, _))) = (st.take(6, asked), &risk) {
             st.receiver_coverage(risk, &asked.issues);

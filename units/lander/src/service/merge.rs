@@ -460,7 +460,10 @@ impl Lander {
             () = clock.until(until) => None,
         };
         let judged = match looked {
-            Some(Ok((_, _, judged))) => Ok(judged.standing),
+            Some(Ok((_, _, mut judged))) => {
+                Box::pin(self.confirm_minimum(&mut judged)).await;
+                Ok(judged.standing)
+            }
             Some(Err(e)) => Err(format!("not judged: {e:#}")),
             None => {
                 // Cut short, it can have left a lock in the workspace.

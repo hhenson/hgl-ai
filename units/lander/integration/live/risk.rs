@@ -503,16 +503,12 @@ async fn a_status_has_the_minimum_tier_until_the_label_meets_it() -> Result<()> 
         assert_eq!(m.body["outcome"], "not_ready");
     }
     assert!(!landed(&hub));
+    // It lands, so the tier of the new label was judged and holds.
     let raised = pull_labelled(&facts, "label-raised", &["tier-3"]);
-    fleet
-        .hub("forge")
-        .publish(jetstream::draft(&raised))
-        .await?;
-    until(&lander, &hub, |hub| {
-        let last = stated(hub, STATUS).pop().unwrap();
-        last.body.get("minimum_tier").is_none() && !low(&last)
-    })
-    .await;
+    fleet.publish(&[raised]).await?;
+    until(&lander, &hub, landed).await;
+    let last = stated(&hub, STATUS).pop().unwrap();
+    assert!(last.body.get("minimum_tier").is_none());
     running.stop().await?;
     Ok(())
 }

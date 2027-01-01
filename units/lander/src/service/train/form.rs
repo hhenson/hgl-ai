@@ -228,7 +228,8 @@ impl Lander {
             }
             if let Some((end, why)) = judged.standing.end() {
                 ensure!(!lane.unread, "incomplete train history");
-                self.tell(ask, &judged.status(ask, *place)?).await?;
+                let body = Box::pin(self.status_now(ask, &mut judged, *place)).await?;
+                self.tell(ask, &body).await?;
                 if finish(lane, ask, &mut view, &judged, end, &why, &mut reviews).await? {
                     queued.retain(|a| a.request != ask.request);
                     continue;
@@ -510,9 +511,9 @@ impl Lander {
                 }
             } else if let Some(member) = &judged.staged
                 && Some(&member.main) != judged.main.as_ref()
-                && let Some(reason) = judged.standing.review_wait()
+                && let Some(reason) = judged.standing.main_wait()
             {
-                // Only a real gap on published main should solicit a review.
+                // Only a real gap on published main should solicit a review or a tier.
                 // Line 9 explains why it could not join this prefix.
                 let wait = format!("waiting to join the train on {}: {reason}", member.main);
                 let prefix = lane.train.replace(Train::default());
@@ -1117,7 +1118,7 @@ impl Lander {
                     .standing
                     .replace(5, on(5, solo::reason(*waited, limits)));
             }
-            let body = judged.status(ask, place)?;
+            let body = Box::pin(self.status_now(ask, &mut judged, place)).await?;
             if lane.told.get(&ask.request) != Some(&body) {
                 if let Some(note) = train.notes.get(&ask.pr) {
                     tracing::info!(repo=%ask.repo,pr=ask.pr,position=?train.members.iter().position(|m|m.staged.pr==ask.pr).map(|i|i+1),work=%note,"stack progress");
