@@ -345,7 +345,8 @@ impl Write for CommandOutput<'_> {
 
 /// Run the result of [parse] or [parse_process] with the caller's streams.
 /// The caller can map a parse error to [Usage] or [WithValue] before dispatch.
-/// Use the parsed output mode, falling back to `--json` in `args` on a parse error.
+/// A caller can add `--json` to `args` after parsing to require a JSON result.
+/// On a parse error, look for `--json` in the raw arguments.
 /// The command gets `stdin` as supplied here, without reading the request again.
 pub fn run_parsed(
     cmd: &dyn Command,
@@ -355,9 +356,10 @@ pub fn run_parsed(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
-    let json = parsed
-        .as_ref()
-        .map_or_else(|_| args.iter().any(|a| a == "--json"), |ctx| ctx.json);
+    let json = match &parsed {
+        Ok(ctx) => ctx.json || arguments(args, false).any(|arg| matches!(arg, Ok(Arg::Json))),
+        Err(_) => args.iter().any(|a| a == "--json"),
+    };
     let result = parsed.and_then(|ctx| match ctx.args.first().map(String::as_str) {
         Some("health") => health(cmd, &ctx),
         _ => cmd.run_with_io(
@@ -574,6 +576,21 @@ mod tests {
             String::from_utf8(out).unwrap(),
             String::from_utf8(err).unwrap(),
         )
+    }
+
+    #[test]
+    fn a_caller_can_require_a_json_result_after_parsing() {
+        let mut args = vec!["gate".to_owned()];
+        let mut stdin = io::empty();
+        let parsed = parse(&args, &mut stdin);
+        args.push("--json".into());
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run_parsed(&Echo, &args, parsed, &mut stdin, &mut out, &mut err);
+        assert_eq!(code, EXIT_NOT_READY);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&out).unwrap(),
+            json!({ "missing": ["linux"], "error": "not ready: not met" })
+        );
     }
 
     #[test]
