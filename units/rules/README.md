@@ -210,6 +210,30 @@ Earlier versions stored the section unchecked. Such a one can be corrected or
 removed, and its faults block no other edit, hold expiry or recovery. A change
 of the section must leave no fault, and no other change may add one.
 
+## The places of a standing role
+
+A row of `seat` may have `then`, the places after its own, and `standing` has the two
+margins (`contracts/README.md`, "The places of a standing role"). `src/standing.rs` checks
+each edit and revert:
+
+- Each account of `then` has a row in `accounts` and each model one in `models`. An
+  effort on a kimi account is one that kimi has.
+- An account with a model stands once in the list, the row's own place included.
+- `return_pct` is more than `leave_pct`. Where one is absent its default counts, 20 and 5.
+
+Only a v3 control seat has a row here, so no other row can have a `then`. A row's `family`
+is that of its own `model` and says nothing of the later places: a list may go on to
+another provider, and the family of each place is its model's.
+
+`standing` has no row in `SETTERS`, so the controller may set it too. It is a share of the
+stops in `usage_dispatch`, which the controller sets already. The places are the owner's and
+the operator's, with the rest of `seat`. `standing` is set as a whole.
+
+A stored fault blocks no edit outside its section, no hold expiry and no recovery. Such an
+edit can clear it, as where it adds the account or the model that a `then` names. It may
+add none, so an account or a model that a `then` names cannot be removed. A change of the
+section itself must leave no fault in it.
+
 ## Ways of working and wakes
 
 `ways` and `wakes` are optional. `rules show ways` prints the ways as lines. To take one
