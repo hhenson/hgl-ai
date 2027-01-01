@@ -480,19 +480,13 @@ impl Worker {
         }
         let request = &old["asked"]["request"];
         let choice = self
-            .choose_ready(hub, request, &Value::Null, For::Recovery, budget.as_ref())
+            .choose_ready(hub, old, &Value::Null, For::Recovery, budget.as_ref())
             .await?;
         if choice["host"] != self.lane.cfg.host {
             return Ok(false);
         }
-        self.verify_ready(
-            hub,
-            &request["body"],
-            &Value::Null,
-            For::Recovery,
-            budget.as_ref(),
-        )
-        .await?;
+        self.verify_ready(hub, request, &Value::Null, For::Recovery, budget.as_ref())
+            .await?;
         // All of it again: the choice took its time.
         let current = get(hub, id).await?.value;
         if current["replaced"] != old["replaced"]
@@ -562,7 +556,7 @@ impl Worker {
                                 let due=match fences {
                                     true=>r["ready_rebuild"]==true,
                                     false=>r["placing"].is_object()
-                                        || r["ready_placement"].is_string() && r["status"]=="queued",
+                                        || super::accepted::is_placed(r) && r["status"]=="queued",
                                 };
                                 if !due {continue}
                                 BTreeSet::from([doc.name])

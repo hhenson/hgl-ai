@@ -424,8 +424,15 @@ async fn an_ask_that_the_reader_checks_refuse_opens_no_thread() {
     let unread = "no known_bugs";
     let no_override = "something missing and no override";
     let nothing_missing = "an override and nothing missing";
+    // Each is of something else, also where it quotes a title with the same words.
+    let others = json!([
+        "Proofs were set aside by override.",
+        "The open release-blockers could not be read.",
+        "Open release-blocker: demo#7 (The known open P1 bugs could not be read.)",
+    ]);
     let cases = [
         ("bugs-not-read", "missing", Some(json!([])), unread),
+        ("bugs-not-read", "missing", Some(others), unread),
         ("bugs-not-read", "override", None, no_override),
         ("ask-with-something-missing", "override", None, no_override),
         (
