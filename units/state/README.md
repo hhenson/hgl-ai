@@ -222,6 +222,10 @@ large for one message (hgl-ai#3080). The thread then has a fixed sentence as its
 `body` and the mark `wire_cut`, and nothing of the text, also not from before the
 edit. The next whole body removes both.
 
+A comment made on a pull request has its number as `pr` in the thread
+(hgl-ai#7217), from `about.pr` of its event. One without `pr` is not proved to be
+on the issue: an older fold did not keep it. A full read fills it in.
+
 The task's `headline` is from its newest Ready that states one (hgl-ai#3881).
 
 The queue follows `doc.rules.v2.queue_priority` within each priority class.
