@@ -2199,11 +2199,9 @@ impl Pull for Reader {
     }
 
     fn continuity(&self) -> Result<()> {
-        check_watch(
-            &self.watched,
-            connects(&self.conn),
-            *self.caught_up.lock().unwrap(),
-        )
+        check_watch(&self.watched, connects(&self.conn), || {
+            Moment::now().since(*self.caught_up.lock().unwrap())
+        })
     }
 
     async fn reopen(&mut self) -> Result<()> {
@@ -2317,7 +2315,7 @@ fn pulled<P: Pull>(p: P) -> BoxStream<'static, Result<P::Item>> {
 fn check_watch(
     watched: &Option<(String, time::OffsetDateTime, u64)>,
     current: u64,
-    caught_up: Moment,
+    unread_for: impl FnOnce() -> Duration,
 ) -> Result<()> {
     if let Some((name, _, line)) = watched
         && *line != current
@@ -2327,7 +2325,7 @@ fn check_watch(
         )));
     }
     if let Some((name, ..)) = watched
-        && Moment::now().since(caught_up) > UNREAD
+        && unread_for() > UNREAD
     {
         return Err(HubError::Invalid(format!(
             "the watch of {name} ended: it was not read to its end for {UNREAD:?}, and a deletion may be gone"
@@ -2355,7 +2353,9 @@ fn revisions(reader: Reader, unit: &str, bucket: &str) -> Revisions {
     let watched = reader.watched.clone();
     let caught_up = reader.caught_up.clone();
     watch_on(pulled(reader), move || {
-        check_watch(&watched, connects(&conn), *caught_up.lock().unwrap())
+        check_watch(&watched, connects(&conn), || {
+            Moment::now().since(*caught_up.lock().unwrap())
+        })
     })
     // doc_delete publishes PURGE. Keep skipping raw DEL and server
     // markers so a watch waiting for a lost row sees its restoration.
@@ -5197,9 +5197,8 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_watch_discards_a_parked_reply_after_reconnect_or_expiry() {
-        for reconnect in [true, false] {
-            let caught_up = Arc::new(Mutex::new(Moment::now()));
-            let last = caught_up.clone();
+        for (reconnect, age) in [(true, Duration::ZERO), (false, UNREAD), (false, UNREAD * 2)] {
+            let caught_up = tokio::time::Instant::now();
             let line = Arc::new(AtomicU64::new(1));
             let current = line.clone();
             let watched = Some(("doc.watch.back".into(), time::OffsetDateTime::UNIX_EPOCH, 1));
@@ -5212,11 +5211,9 @@ mod tests {
             })
             .boxed();
             let mut watch = watch_on(messages, move || {
-                check_watch(
-                    &watched,
-                    current.load(Ordering::SeqCst),
-                    *last.lock().unwrap(),
-                )
+                check_watch(&watched, current.load(Ordering::SeqCst), || {
+                    caught_up.elapsed()
+                })
             });
             assert!(futures::poll!(watch.next()).is_pending());
             send.send(Revision(7)).unwrap();
@@ -5224,12 +5221,16 @@ mod tests {
             if reconnect {
                 line.store(2, Ordering::SeqCst);
             } else {
-                caught_up.lock().unwrap().wall -= UNREAD * 2;
+                tokio::time::advance(age).await;
             }
-            assert!(matches!(
-                watch.next().await,
-                Some(Err(HubError::Invalid(_)))
-            ));
+            if age == UNREAD {
+                assert_eq!(watch.next().await, Some(Ok(Revision(7))));
+            } else {
+                assert!(matches!(
+                    watch.next().await,
+                    Some(Err(HubError::Invalid(_)))
+                ));
+            }
             assert_eq!(watch.next().await, None);
         }
     }

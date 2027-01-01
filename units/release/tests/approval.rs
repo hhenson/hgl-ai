@@ -10,7 +10,7 @@ use std::{
 
 use async_trait::async_trait;
 use chrono::Duration;
-use futures::StreamExt as _;
+use futures::{FutureExt as _, StreamExt as _};
 use hgl_ai_kit::{
     Draft, Hub, Message, Running, Time,
     hub::{About, memory::Gate, new_id},
@@ -406,6 +406,49 @@ async fn row_2_every_proof_there_with_owner_asks_and_acts_on_yes_or_not_now() {
     assert_eq!(run["answer"]["choice"], "not_now");
     assert!(run["ended_at"].is_string());
     assert!(run.get("approval").is_none());
+}
+
+/// The recheck is held at a fetch. An answer to another question leaves it alone, and the
+/// owner's yes to this one is taken at once. The recheck is then made anew.
+#[tokio::test]
+async fn an_answer_does_not_wait_for_a_long_recheck() {
+    let case = Case::new(Some("owner")).await;
+    case.prepare().await;
+    let run = case.all_pass().await;
+    let qid = run["question"]["id"].as_str().unwrap().to_owned();
+    let unit = case.bench.preparer();
+    let yes = |seq, id: &str| {
+        let body = json!({
+            "id": id, "type": "answer", "user": "github:owner-login", "handle": "owner-a",
+            "choice": "option", "option": "yes", "session": "ses-passkey-1",
+        });
+        answer(&case.bench, seq, "owner", Some("hgraph"), body)
+    };
+    let fetches = case.bench.world.hold_fetches("hgraph");
+    let mut look = Box::pin(unit.advance_all());
+    assert!(look.as_mut().now_or_never().is_none());
+    fetches.came().await;
+    let other = yes(900, "q-00000000");
+    let went = unit.answer(&other).now_or_never();
+    went.expect("it waits for the look").unwrap();
+    // One that began anew would fetch again.
+    assert!(look.as_mut().now_or_never().is_none());
+    assert!(fetches.came().now_or_never().is_none());
+
+    let own = yes(901, &qid);
+    let (_, went) = tokio::join!(look, async {
+        let went = unit.answer(&own).await;
+        let run = case.bench.run("hgraph").await;
+        assert_eq!(
+            (&run["state"], &run["answer"]["choice"]),
+            (&json!("asked"), &json!("yes"))
+        );
+        fetches.came().await;
+        fetches.stay_open();
+        went
+    });
+    went.unwrap();
+    assert_eq!(case.bench.run("hgraph").await["state"], "publishing");
 }
 
 /// Row 3: something is missing -> nothing goes out and nobody is asked; the run waits.
@@ -969,6 +1012,52 @@ async fn issues_that_are_edited_without_an_end_do_not_hold_the_look() {
     last.borrow().open();
     unit.advance_all().await;
     assert!(case.calls()[0].starts_with("tag "), "{:?}", case.calls());
+}
+
+/// The same where each edit comes right before what was taken is written off. The look gives up
+/// with nothing lost, and the next one takes it all.
+#[tokio::test]
+async fn issues_that_are_edited_while_they_are_taken_off_do_not_hold_the_look() {
+    let case = before_the_tag().await;
+    let unit = case.bench.publisher();
+    let edited = RefCell::new(Vec::new());
+    let edit = async || {
+        case.issue_event("issue-labelled", 701, None, &["chore"])
+            .await;
+        edited.borrow_mut().push(case.seq.get());
+    };
+    let queued = async || {
+        let heard = case.bench.unit().doc_get(HEARD).await.unwrap().unwrap();
+        let said = heard.value["said"].as_array().unwrap().clone();
+        let seqs = said.iter().map(|said| said["seq"].as_u64().unwrap());
+        seqs.collect::<Vec<_>>()
+    };
+    edit().await;
+    let point = format!("put:{HEARD}");
+    // The one that nothing has reached yet.
+    let last = RefCell::new(case.bench.bus.gate(&point));
+    let edits = async {
+        for _ in 0..20 {
+            let gate = last.borrow().clone();
+            gate.reached().await;
+            edit().await;
+            last.replace(case.bench.bus.gate(&point));
+            gate.open();
+        }
+    };
+    let next = tokio::select! {
+        next = unit.advance_all() => next,
+        () = edits => panic!("the look is held as long as the edits come"),
+    };
+    assert_eq!(next, case.bench.now() + Duration::minutes(1));
+    assert!(case.calls().is_empty(), "{:?}", case.calls());
+    // The first, and the one before each try.
+    assert_eq!(edited.borrow().len(), 4);
+    assert_eq!(queued().await, *edited.borrow());
+    last.borrow().open();
+    unit.advance_all().await;
+    assert!(case.calls()[0].starts_with("tag "), "{:?}", case.calls());
+    assert!(queued().await.is_empty());
 }
 
 /// Architect #157826 / #4524 point A: a `release-blocker` appears while `asked` (or while

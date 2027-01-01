@@ -9,6 +9,8 @@ pub use crate::build::Trigger;
 pub struct StepPlan {
     pub carried: bool,
     pub omitted: bool,
+    /// Not for this platform or processor. Only the plan of a fixed main has such a row.
+    pub elsewhere: bool,
     pub selection: Option<Selection>,
     pub trigger_skip: Option<TriggerSkip>,
     pub left_for: Option<LeftFor>,
@@ -16,7 +18,10 @@ pub struct StepPlan {
 
 impl StepPlan {
     pub fn is_skipped(self) -> bool {
-        self.omitted || self.trigger_skip.is_some() || self.selection == Some(Selection::Unrelated)
+        self.omitted
+            || self.elsewhere
+            || self.trigger_skip.is_some()
+            || self.selection == Some(Selection::Unrelated)
     }
 }
 
