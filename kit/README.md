@@ -628,12 +628,16 @@ hold: that one is recovered by hand, as above. Of a sweep that was interrupted:
 | --- | --- | --- |
 | before its purges | takes the lock over after `recover_after`, a minute at least, and releases it | can follow |
 | in its purges, or one had no answer | takes the lock over after that time, and each later one goes on at once. None releases it (`Swept::lock_kept`) | needs the lock recovered by hand |
-| as it released the lock | gives `Busy` with `Holder::Releasing` | needs the lock recovered by hand |
+| as it released the lock | the same, and it makes a second stream `MAINT_doc_<unit>=guard` first | needs the lock and the guard recovered by hand |
 
 The hub carries out a purge or the deletion of a stream whenever it comes, so nobody else
-can tell that one which was sent is over. By hand it is as above: stop the sweeps, exclude
-the holder, drain what is outstanding, then delete the lock. Until that time, and where
-another holder has the lock, the call gives `Busy`.
+can tell that one which was sent is over. A deletion that comes late can take the lock of a
+later sweep. The guard is for that: `acquire` refuses while it is there. Older versions do
+not know it, so stop their tools before sweeps are turned on.
+
+By hand it is as above: stop the sweeps, exclude the holder, drain what is outstanding, then
+delete the lock and last the guard. Before `recover_after`, and where another holder has the
+lock, a call gives `Busy`.
 
 The one-call harness holds the unit to what its `unit.toml` consumes: it reads the events
 and documents named there, a note, and its own unit's names, and a read beyond that is

@@ -318,17 +318,68 @@ async fn a_purge_that_comes_after_a_takeover_meets_no_new_bucket() {
     assert!(!site.replaceable().await);
 }
 
-/// A holder stops between its last claim and the deletion of the lock.
+/// A holder stops between its last claim and the deletion of the lock. Sweeps go on after
+/// its time, whether it ever sends that or not, and no replacement comes either way.
 #[tokio::test]
-async fn a_release_that_comes_late_meets_no_other_lock() {
+async fn a_release_that_never_comes_or_comes_late_lets_sweeps_go_on() {
     let site = Site::start().await;
+    site.delete("old").await;
     let mut stopped = site.hold().await.unwrap();
     stopped.say(Phase::Releasing).await.unwrap();
-    site.at(LOCK, 365 * DAY).await;
+    site.at(LOCK, RECOVER - Duration::from_nanos(1)).await;
     assert_eq!(busy(site.sweep(100, None).await).holder, Holder::Releasing);
     assert!(!site.replaceable().await);
+
+    site.at(LOCK, DAY).await;
+    let swept = site.sweep(100, None).await.unwrap();
+    assert_eq!((swept.keys, swept.lock_kept), (1, true));
+    assert!(!site.replaceable().await);
+
+    // It comes as another sweep is at work, whose purges are on their way.
+    let mut at_work = site.hold().await.unwrap();
+    purge(&mut at_work, &site.stream, &[]).await.unwrap();
     stopped.delete().await.unwrap();
+    assert!(!site.locked().await);
+    assert!(!site.replaceable().await);
+    assert!(!site.locked().await);
+    assert!(at_work.release().await.is_err());
+    // The next ones have a lock of their own, and do not release it either.
+    for _ in 0..2 {
+        let swept = site.sweep(100, None).await.unwrap();
+        assert!(swept.lock_kept && site.locked().await);
+        assert!(!site.replaceable().await);
+    }
+
+    // By hand, once nothing is on its way.
+    for stream in [LOCK.to_owned(), guard(LOCK)] {
+        assert!(!site.replaceable().await);
+        site.admin().delete_stream(stream).await.unwrap();
+    }
     assert!(site.replaceable().await);
+    let swept = site.sweep(100, None).await.unwrap();
+    assert!(!swept.lock_kept && !site.locked().await);
+}
+
+/// The deletion comes between the guard and the claim on the lock that it takes away.
+#[tokio::test]
+async fn a_release_during_its_takeover_leaves_replacement_out() {
+    let site = Site::start().await;
+    for _ in 0..30 {
+        let mut stopped = site.hold().await.unwrap();
+        stopped.say(Phase::Releasing).await.unwrap();
+        site.at(LOCK, RECOVER).await;
+        let (next, gone, replaced) = tokio::join!(
+            site.hold(),
+            stopped.delete(),
+            BucketMaintenance::acquire(site.admin(), UNIT)
+        );
+        gone.unwrap();
+        // Never both: the sweep may purge only where no replacement got in.
+        assert!(next.is_err() || replaced.is_err());
+        for stream in [LOCK.to_owned(), guard(LOCK)] {
+            let _ = site.admin().delete_stream(stream).await;
+        }
+    }
 }
 
 #[tokio::test]
@@ -354,6 +405,12 @@ async fn a_watch_left_unread_ends_before_a_sweep_can_take_what_it_missed() {
             filter_subject: format!("{STEM}seen"),
             ..Default::default()
         };
+        // The same where the making of the watch itself was held up.
+        let mut began = crate::hub::nats::Moment::now();
+        began.wall -= unread;
+        let one = site.hub.watch_since("doc.state.seen", began).await;
+        let all = site.hub.watch_all_since("doc.state.", began).await;
+        assert_eq!((one.is_err(), all.is_err()), (ends, ends), "{unread:?}");
         let mut reader = site.hub.reader(STREAM, config).await.unwrap();
         let line = crate::hub::nats::connects(&reader.conn);
         let created = site.stream.cached_info().created;

@@ -963,6 +963,7 @@ impl NatsHub {
 
     /// A reader of the consumer `config` on `stream`, made again where the hub loses it.
     async fn reader(&self, stream: &str, config: pull::Config) -> Result<Reader> {
+        let began = Moment::now();
         let consumer = self.conn.open(stream, config.clone()).await?;
         let durable = config.durable_name.is_some();
         Ok(Reader {
@@ -974,7 +975,7 @@ impl NatsHub {
             last: None,
             given: Arc::default(),
             watched: None,
-            caught_up: Moment::now(),
+            caught_up: began,
         })
     }
 
@@ -3127,56 +3128,12 @@ impl Hub for NatsHub {
         ))
     }
 
-    /// On a reader from the current revision: a watch's push consumer cannot deliver to
-    /// another account.
     async fn doc_watch(&self, name: &str) -> Result<Revisions> {
-        let (unit, key) = check_doc(name)?;
-        let bucket = bucket(unit);
-        // From a sequence, not the last revision: a reader made again before its first pull
-        // starts where this one did, so no revision written meanwhile is passed over.
-        // The bucket is asked first, and not its kept handle, which says what it was once.
-        let stream = format!("KV_{bucket}");
-        let line = connects(&self.conn);
-        let info = self.conn.stream_info(&stream).await?;
-        let current = self.entry(&bucket, key, name).await?;
-        let start_sequence = match current {
-            Some(e) if e.operation == kv::Operation::Put => e.revision,
-            Some(e) => e.revision + 1,
-            None => info.state.last_sequence + 1,
-        };
-        let config = pull::Config {
-            deliver_policy: DeliverPolicy::ByStartSequence { start_sequence },
-            filter_subject: format!("$KV.{bucket}.{key}"),
-            ..Default::default()
-        };
-        let mut reader = self.reader(&stream, config).await?;
-        reader.watched = Some((name.to_owned(), info.created, line));
-        reader.last = Some(start_sequence - 1);
-        reader.check_bucket().await?;
-        Ok(revisions(reader, unit, &bucket))
+        self.watch_since(name, Moment::now()).await
     }
 
     async fn doc_watch_all(&self, prefix: &str) -> Result<Revisions> {
-        let (unit, under) = check_under(prefix)?;
-        let bucket = bucket(unit);
-        let stream = format!("KV_{bucket}");
-        let line = connects(&self.conn);
-        let info = self.conn.stream_info(&stream).await?;
-        let config = pull::Config {
-            deliver_policy: DeliverPolicy::LastPerSubject,
-            filter_subject: format!("$KV.{bucket}.{under}>"),
-            ..Default::default()
-        };
-        // The hub gives the last of each key in the order of the bucket, so a reader made
-        // again goes on after the last that it gave, as with one document. Before the first,
-        // that is where the hub put the new consumer: before the first value that it is to
-        // give, or at the end of the bucket. The last of each key asked for once more would
-        // pass over a revision written since (hgl-ai#4669).
-        let mut reader = self.reader(&stream, config).await?;
-        reader.watched = Some((prefix.to_owned(), info.created, line));
-        reader.last = Some(reader.consumer.cached_info().delivered.stream_sequence);
-        reader.check_bucket().await?;
-        Ok(revisions(reader, unit, &bucket))
+        self.watch_all_since(prefix, Moment::now()).await
     }
 
     async fn doc_hold(&self, prefix: &str) -> Result<Held> {
@@ -3222,6 +3179,64 @@ impl Hub for NatsHub {
 }
 
 impl NatsHub {
+    /// On a reader from the current revision: a watch's push consumer cannot deliver to
+    /// another account.
+    ///
+    /// `began` is from before the hub is first asked. A deletion since then can be one that the
+    /// watch is to give, however long its making takes.
+    async fn watch_since(&self, name: &str, began: Moment) -> Result<Revisions> {
+        let (unit, key) = check_doc(name)?;
+        let bucket = bucket(unit);
+        // From a sequence, not the last revision: a reader made again before its first pull
+        // starts where this one did, so no revision written meanwhile is passed over.
+        // The bucket is asked first, and not its kept handle, which says what it was once.
+        let stream = format!("KV_{bucket}");
+        let line = connects(&self.conn);
+        let info = self.conn.stream_info(&stream).await?;
+        let current = self.entry(&bucket, key, name).await?;
+        let start_sequence = match current {
+            Some(e) if e.operation == kv::Operation::Put => e.revision,
+            Some(e) => e.revision + 1,
+            None => info.state.last_sequence + 1,
+        };
+        let config = pull::Config {
+            deliver_policy: DeliverPolicy::ByStartSequence { start_sequence },
+            filter_subject: format!("$KV.{bucket}.{key}"),
+            ..Default::default()
+        };
+        let mut reader = self.reader(&stream, config).await?;
+        reader.watched = Some((name.to_owned(), info.created, line));
+        reader.caught_up = began;
+        reader.last = Some(start_sequence - 1);
+        reader.check_bucket().await?;
+        Ok(revisions(reader, unit, &bucket))
+    }
+
+    /// As [`Self::watch_since`].
+    async fn watch_all_since(&self, prefix: &str, began: Moment) -> Result<Revisions> {
+        let (unit, under) = check_under(prefix)?;
+        let bucket = bucket(unit);
+        let stream = format!("KV_{bucket}");
+        let line = connects(&self.conn);
+        let info = self.conn.stream_info(&stream).await?;
+        let config = pull::Config {
+            deliver_policy: DeliverPolicy::LastPerSubject,
+            filter_subject: format!("$KV.{bucket}.{under}>"),
+            ..Default::default()
+        };
+        // The hub gives the last of each key in the order of the bucket, so a reader made
+        // again goes on after the last that it gave, as with one document. Before the first,
+        // that is where the hub put the new consumer: before the first value that it is to
+        // give, or at the end of the bucket. The last of each key asked for once more would
+        // pass over a revision written since (hgl-ai#4669).
+        let mut reader = self.reader(&stream, config).await?;
+        reader.watched = Some((prefix.to_owned(), info.created, line));
+        reader.caught_up = began;
+        reader.last = Some(reader.consumer.cached_info().delivered.stream_sequence);
+        reader.check_bucket().await?;
+        Ok(revisions(reader, unit, &bucket))
+    }
+
     async fn consumer_keys(&self, prefix: &str, query: &direct::Prefix<'_>) -> Result<Vec<String>> {
         let (unit, keys) = (query.unit, query.keys);
         let config = pull::Config {

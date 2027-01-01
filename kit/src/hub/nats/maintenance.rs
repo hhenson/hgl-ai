@@ -3,10 +3,10 @@
 
 use std::num::NonZeroUsize;
 
-use anyhow::{Result, ensure};
+use anyhow::{Result, bail, ensure};
 use async_nats::jetstream::{
-    Context,
-    context::ConsumerInfoErrorKind,
+    Context, ErrorCode,
+    context::{ConsumerInfoErrorKind, GetStreamErrorKind},
     message::StreamMessage,
     stream::{Config, RawMessageErrorKind, Stream},
 };
@@ -52,6 +52,8 @@ impl<'a> BucketMaintenance<'a> {
     pub async fn acquire(admin: &'a Context, unit: &'a str) -> Result<Self> {
         ensure!(is_token(unit), "invalid unit");
         let lock = format!("MAINT_{}", bucket(unit));
+        let guard = guard(&lock);
+        ensure!(!exists(admin, &guard).await?, "maintenance busy: {guard}");
         // CREATE is idempotent for identical configurations. Give each
         // contender a distinct subject and verify which one won.
         let subject = format!("_maintenance.{}", new_id());
@@ -66,12 +68,19 @@ impl<'a> BucketMaintenance<'a> {
             stream.cached_info().config.subjects == [subject],
             "maintenance busy"
         );
-        Ok(Self {
+        let held = Self {
             admin,
             unit,
             lock,
             purging: false,
-        })
+        };
+        // A sweep makes it while the lock that it takes over is still there. So where that
+        // lock went, and made room for this one, the guard is seen here at the latest.
+        if exists(admin, &guard).await? {
+            held.finish().await?;
+            bail!("maintenance busy: {guard}");
+        }
+        Ok(held)
     }
 
     /// Release only after the server confirmed replacement. Cancellation or
@@ -193,6 +202,26 @@ impl<'a> BucketMaintenance<'a> {
         self.purging = false;
         ensure!(response.success, "purge refused");
         Ok(response.purged)
+    }
+}
+
+/// A second stream that keeps replacement out. A sweep makes it where the deletion of the
+/// lock itself can still be on its way, and nothing but an administrator takes it away. No
+/// unit's lock has such a name, and an offline restore refuses it as it does a lock.
+fn guard(lock: &str) -> String {
+    format!("{lock}=guard")
+}
+
+async fn exists(admin: &Context, stream: &str) -> Result<bool> {
+    match admin.get_stream(stream).await {
+        Ok(_) => Ok(true),
+        Err(e)
+            if matches!(e.kind(), GetStreamErrorKind::JetStream(e)
+                if e.error_code() == ErrorCode::STREAM_NOT_FOUND) =>
+        {
+            Ok(false)
+        }
+        Err(e) => Err(e.into()),
     }
 }
 

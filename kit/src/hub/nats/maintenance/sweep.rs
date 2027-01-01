@@ -9,8 +9,9 @@
 //! The hub carries out a purge, or the deletion of a stream, whenever it comes, and no
 //! condition can be put on either. A holder can stop for any time before it sends one. So
 //! none is sent before a claim says that it can be on its way, and what a claim says so
-//! outlives its holder: a lock with a purge on its way is never released by another sweep,
-//! and one that is being released is never taken over.
+//! outlives its holder. A lock with a purge on its way is never released by another sweep.
+//! Nor is one that was being released, and since it can go at any time, the sweep that takes
+//! it over first makes the [`guard`], which keeps replacement out in its place.
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -32,7 +33,7 @@ use futures::{StreamExt, future::join_all};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
-use super::{BucketMaintenance, bucket};
+use super::{BucketMaintenance, bucket, exists, guard};
 use crate::{
     Clock, Time,
     hub::{
@@ -43,6 +44,8 @@ use crate::{
 };
 
 const SWEEPER: &str = "_maintenance.sweep.";
+/// The subjects of the guards, each with its bucket.
+const GUARD: &str = "_maintenance.guard.";
 /// Records of one fetch.
 const FETCH: usize = 1000;
 /// Purges that the hub has at once. Few, as the services wait in the same line.
@@ -92,7 +95,7 @@ pub struct Swept {
     /// Keys purged up to a marker, and the records that went with that.
     pub keys: u64,
     pub purged: u64,
-    /// A purge of an earlier sweep may still be on its way. The lock stays and keeps
+    /// A request of an earlier sweep may still be on its way. The lock stays and keeps
     /// replacement out until an administrator recovers it. Sweeps go on meanwhile.
     pub lock_kept: bool,
 }
@@ -101,8 +104,8 @@ pub struct Swept {
 pub enum Holder {
     /// A later sweep takes the lock over.
     Sweep,
-    /// A sweep that stopped as it released the lock, or does so now. The release can still
-    /// be carried out, so the lock is recovered by hand if it stays.
+    /// A sweep that is about to delete the lock. If it stopped there, a later one takes the
+    /// lock over as well.
     Releasing,
     /// No sweep.
     Other,
@@ -195,8 +198,8 @@ struct Claim {
     phase: Phase,
     /// A purge can be on its way, of this holder or of one before it.
     purging: bool,
-    /// The holder's `recover_after`, in milliseconds.
-    recover_ms: u64,
+    /// The holder's.
+    recover_after: Duration,
 }
 
 impl Claim {
@@ -204,18 +207,19 @@ impl Claim {
         Self {
             phase,
             purging,
-            recover_ms: recover_after.as_millis().try_into().unwrap_or(u64::MAX),
+            recover_after,
         }
     }
 
     /// Who has the lock for a sweep that finds this claim at `age` and would wait for
     /// `recover_after`. `None`: it takes the lock over.
     fn holder(self, age: i128, recover_after: Duration) -> Option<Holder> {
-        let wait = recover_after.max(Duration::from_millis(self.recover_ms));
+        let wait = recover_after.max(self.recover_after);
         match self.phase {
+            Phase::Idle => None,
+            _ if age >= span(wait) => None,
+            Phase::Held => Some(Holder::Sweep),
             Phase::Releasing => Some(Holder::Releasing),
-            Phase::Held if age < span(wait) => Some(Holder::Sweep),
-            Phase::Held | Phase::Idle => None,
         }
     }
 }
@@ -231,7 +235,7 @@ struct Hold<'a> {
     claim: u64,
     claimed: i128,
     recover_after: Duration,
-    /// A purge of an earlier holder can be on its way, for good.
+    /// A request of an earlier holder can be on its way, for good.
     inherited: bool,
     /// The claim says that a purge can be on its way.
     purging: bool,
@@ -259,7 +263,8 @@ impl<'a> Hold<'a> {
             max_messages_per_subject: 1,
             ..Default::default()
         });
-        let (mut claim, mut inherited) = (0, false);
+        let guard = guard(&lock);
+        let (mut claim, mut inherited, mut going) = (0, false, false);
         match tokio::time::timeout(ANSWER, made).await {
             Ok(Ok(_)) => {}
             Ok(Err(e))
@@ -289,6 +294,7 @@ impl<'a> Hold<'a> {
                             }
                         };
                         inherited = said.purging;
+                        going = said.phase == Phase::Releasing;
                         let age = nanos(clock.now()) - since.unix_timestamp_nanos();
                         (said.holder(age, recover_after), since)
                     }
@@ -305,6 +311,17 @@ impl<'a> Hold<'a> {
             Ok(Err(e)) => return Err(anyhow::Error::new(e).context(format!("taking {lock}"))),
             Err(_) => bail!("taking {lock}: no answer in {ANSWER:?}"),
         }
+        if going {
+            // Before the claim: that one succeeds only while the lock is there.
+            let made = admin.create_stream(Config {
+                name: guard.clone(),
+                subjects: vec![format!("{GUARD}{}", bucket(unit))],
+                ..Default::default()
+            });
+            answered("making the guard", made).await?;
+        }
+        // The lock can also be a new one, in place of one that went under its guard.
+        inherited |= going || answered("looking for the guard", exists(admin, &guard)).await?;
         let mut hold = Self {
             admin,
             clock,
@@ -361,7 +378,7 @@ impl<'a> Hold<'a> {
             self.say(Phase::Idle).await?;
             return Ok(true);
         }
-        // From here on no other sweep takes the lock, so what is deleted is this one.
+        // From here on no other sweep releases the lock, so what is deleted is this one.
         self.say(Phase::Releasing).await?;
         self.delete().await?;
         Ok(false)
@@ -619,7 +636,15 @@ mod tests {
             }
             assert_eq!(claim(Phase::Idle, long).holder(0, long), None);
             let releasing = claim(Phase::Releasing, long);
-            assert_eq!(releasing.holder(i128::MAX, short), Some(Holder::Releasing));
+            let age = span(long);
+            assert_eq!(releasing.holder(age - 1, short), Some(Holder::Releasing));
+            assert_eq!(releasing.holder(age, short), None);
+            // To the nanosecond, and as it is read back.
+            let longer = short + Duration::from_nanos(1);
+            let said = serde_json::to_vec(&claim(Phase::Held, longer)).unwrap();
+            let said: Claim = serde_json::from_slice(&said).unwrap();
+            assert_eq!(said.holder(span(short), short), Some(Holder::Sweep));
+            assert_eq!(said.holder(span(longer), short), None);
         }
     }
 
