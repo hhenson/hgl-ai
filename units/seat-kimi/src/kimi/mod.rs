@@ -10,6 +10,8 @@ pub mod parser;
 pub mod renewal;
 pub mod run;
 pub mod session;
+#[cfg(test)]
+pub(crate) mod testing;
 pub mod usage;
 
 use std::ffi::{OsStr, OsString};
@@ -146,6 +148,8 @@ pub struct Config {
     pub limits: Limits,
     pub kept: kept::Kept,
     pub usage: Option<usage::KimiUsage>,
+    /// The time now. The unit tests have one that stands still.
+    pub clock: fn() -> chrono::DateTime<chrono::Utc>,
 }
 
 const USAGE: &str = "usage_timeout";
@@ -228,11 +232,7 @@ impl Config {
                 h
             }
             None => {
-                let h = ctx
-                    .env
-                    .get(OsStr::new("HOME"))
-                    .filter(|h| !h.is_empty())
-                    .map(PathBuf::from)
+                let h = service_home(ctx, seatbelt, account_home)
                     .ok_or_else(|| anyhow::anyhow!("HOME is not set"))?;
                 anyhow::ensure!(
                     hgl_ai_kit::adaptor::login::plain_absolute(&h) && h.parent().is_some(),
@@ -302,6 +302,7 @@ impl Config {
             limits,
             kept: Self::resolve_kept(s),
             usage: s.usage.clone(),
+            clock: chrono::Utc::now,
         })
     }
 
@@ -365,6 +366,72 @@ impl Config {
             return Ok(now);
         }
     }
+}
+
+/// The home of the OS user. `cap` gives a run on macOS a private one, `<TMPDIR>/home` in a
+/// directory `seatbelt-*` (units/cap/src/seatbelt/mod.rs), and keeps the real one for
+/// seat-agy alone. The native login and the bindings are in the real one, by the system's
+/// list of users. `[seat-kimi] home` comes before both.
+fn service_home(
+    ctx: &Ctx,
+    confined: impl FnOnce() -> bool,
+    account: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    let var = |key: &str| {
+        let value = ctx.env.get(OsStr::new(key)).filter(|v| !v.is_empty());
+        value.map(PathBuf::from)
+    };
+    let home = var("HOME")?;
+    let scratch = var("TMPDIR").is_some_and(|tmp| {
+        home == tmp.join("home")
+            && tmp
+                .file_name()
+                .is_some_and(|name| name.as_encoded_bytes().starts_with(b"seatbelt-"))
+    });
+    if scratch && confined() {
+        return account();
+    }
+    Some(home)
+}
+
+/// Whether this process is in a Seatbelt sandbox, as seat-agy and cap ask it.
+#[cfg(target_os = "macos")]
+fn seatbelt() -> bool {
+    #[link(name = "sandbox")]
+    unsafe extern "C" {
+        fn sandbox_check(
+            pid: libc::pid_t,
+            op: *const libc::c_char,
+            kind: libc::c_int,
+            ...
+        ) -> libc::c_int;
+    }
+    // SAFETY: null operation, no filter, our own PID.
+    unsafe { sandbox_check(libc::getpid(), std::ptr::null(), 0) == 1 }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn seatbelt() -> bool {
+    false
+}
+
+/// The home of this user in the system's list, which a Seatbelt profile lets a run read.
+fn account_home() -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt as _;
+    let mut buffer = vec![0; 16 * 1024];
+    let mut found = std::ptr::null_mut();
+    // SAFETY: the row is plain data, and every pointer is valid for its length. A row that
+    // was found points into the buffer, which outlives the copy of its directory.
+    let dir = unsafe {
+        let mut row: libc::passwd = std::mem::zeroed();
+        let uid = libc::geteuid();
+        let failed = libc::getpwuid_r(uid, &mut row, buffer.as_mut_ptr(), buffer.len(), &mut found);
+        if failed != 0 || found.is_null() || row.pw_dir.is_null() {
+            return None;
+        }
+        std::ffi::CStr::from_ptr(row.pw_dir).to_bytes().to_vec()
+    };
+    Some(PathBuf::from(OsString::from_vec(dir))).filter(|dir| dir.is_absolute())
 }
 
 /// v2's `runtime_program` (`crates/seats/src/lib.rs`): prefer `<home>/.kimi-code/bin/kimi`
@@ -571,5 +638,23 @@ mod tests {
         ] {
             assert!(!LOGIN_ENV.allows(key.as_ref()), "{key}");
         }
+    }
+
+    /// `cap` on macOS: the run's home is a scratch directory, the login's is not.
+    #[test]
+    fn a_seatbelt_scratch_home_gives_way_to_the_users_own() {
+        let ctx = |home: &str, tmp: &str| Ctx {
+            env: [("HOME".into(), home.into()), ("TMPDIR".into(), tmp.into())].into(),
+            ..Default::default()
+        };
+        let users = || Some(PathBuf::from("/u/worker"));
+        let found = |home, tmp, confined| service_home(&ctx(home, tmp), || confined, users);
+        let (home, tmp) = ("/s/seatbelt-Ab1/home", "/s/seatbelt-Ab1");
+        assert_eq!(found(home, tmp, true), users());
+        // No sandbox, or a home that somebody chose: that one is used.
+        assert_eq!(found(home, tmp, false), Some(home.into()));
+        assert_eq!(found("/other", tmp, true), Some("/other".into()));
+        assert_eq!(found("/s/t/home", "/s/t", true), Some("/s/t/home".into()));
+        assert!(account_home().is_some_and(|home| home.is_absolute()));
     }
 }

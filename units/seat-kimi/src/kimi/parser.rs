@@ -8,7 +8,6 @@ use serde_json::{Map, Value};
 #[derive(Debug, Default)]
 pub struct Parser {
     p: Parsed,
-    quota_retry: bool,
     stream_version: Option<String>,
 }
 
@@ -38,12 +37,7 @@ impl Parser {
             self.p.activity = true;
             return;
         };
-        event(
-            &v,
-            &mut self.p,
-            &mut self.quota_retry,
-            &mut self.stream_version,
-        );
+        event(&v, &mut self.p, &mut self.stream_version);
     }
 
     pub fn finish(mut self, exited_ok: bool, stderr_tail: &str) -> Parsed {
@@ -52,7 +46,7 @@ impl Parser {
             self.p.network =
                 is_network(self.p.error.as_deref().unwrap_or("")) || is_network(stderr_tail);
         }
-        finish(&mut self.p, exited_ok, stderr_tail, self.quota_retry);
+        finish(&mut self.p, exited_ok, stderr_tail);
         self.p.rate_limit &= !success;
         self.p.refused &= !success && !self.p.quota && !self.p.network;
         self.p
@@ -99,21 +93,15 @@ fn code_of(error: &str) -> Option<&str> {
     (code.contains('.') && !code.contains(char::is_whitespace)).then_some(code)
 }
 
-pub(crate) fn event(
-    v: &Value,
-    p: &mut Parsed,
-    quota_retry: &mut bool,
-    stream_version: &mut Option<String>,
-) {
+pub(crate) fn event(v: &Value, p: &mut Parsed, stream_version: &mut Option<String>) {
     match (str_at(v, "role"), str_at(v, "type")) {
         (Some("meta"), Some("system.version")) => {
             if let Some(ver) = str_at(v, "version").filter(|s| !s.trim().is_empty()) {
                 *stream_version = Some(ver.to_owned());
             }
         }
-        (Some("meta"), Some("turn.step.retrying")) => {
-            *quota_retry = v["status_code"].as_u64() == Some(429);
-        }
+        // The CLI goes on. How the turn ended is what it says last.
+        (Some("meta"), Some("turn.step.retrying")) => {}
         (Some("meta"), Some("session.resume_hint")) => {
             if let Some(id) = str_at(v, "session_id").filter(|id| super::session::id_ok(id)) {
                 p.session_id = Some(id.to_owned());
@@ -159,12 +147,11 @@ pub(crate) fn event(
                 }
             }
             p.activity = true;
-            *quota_retry = false;
         }
     }
 }
 
-pub(crate) fn finish(p: &mut Parsed, exited_ok: bool, stderr: &str, quota_retry: bool) {
+pub(crate) fn finish(p: &mut Parsed, exited_ok: bool, stderr: &str) {
     if p.success(exited_ok) {
         p.quota = false;
         p.refused = false;
@@ -172,7 +159,9 @@ pub(crate) fn finish(p: &mut Parsed, exited_ok: bool, stderr: &str, quota_retry:
     }
     // Kimi prints terminal provider errors on stderr. Match the CLI's diagnostic
     // and its log trailer, never text from a retry, tool, or ordinary log line. The
-    // message itself can have several lines, and comes last.
+    // message itself can have several lines, and comes last. What the turn did before does
+    // not change why it ended, so unlike v2 this looks at no activity: a later request of a
+    // turn with tools can be the one that is refused. `activity` says that on its own.
     let mut tail = stderr.lines().rev().filter(|line| !line.is_empty());
     let has_log = tail.next().is_some_and(|l| l.starts_with("See log: "));
     let diag = tail
@@ -184,7 +173,7 @@ pub(crate) fn finish(p: &mut Parsed, exited_ok: bool, stderr: &str, quota_retry:
         && let Some(error) = diag
     {
         let code = code_of(error);
-        if code == Some("provider.rate_limit") && (!p.activity || quota_retry) {
+        if code == Some("provider.rate_limit") {
             p.quota = true;
             p.rate_limit = true;
             p.refused = false;
@@ -194,9 +183,8 @@ pub(crate) fn finish(p: &mut Parsed, exited_ok: bool, stderr: &str, quota_retry:
             Some("provider.connection_error" | "provider.overloaded")
         ) {
             p.network = true;
-        } else if !p.activity
-            && (is_refusal_code(code)
-                || code.is_none() && REFUSALS.iter().any(|known| error.contains(known)))
+        } else if is_refusal_code(code)
+            || code.is_none() && REFUSALS.iter().any(|known| error.contains(known))
         {
             p.refused = true;
             p.error = Some("Kimi turn refused".into());
@@ -260,7 +248,11 @@ mod tests {
         assert!(!parse(QUOTA, false, "panic at main.rs:429").quota);
         assert!(!parse(QUOTA, false, "tool says rate limit").quota);
         assert!(parse(&format!("{QUOTA}{OK}"), true, "").success(true));
-        assert!(!parse(r#"{"role":"tool","content":"429"}"#, false, TERMINAL).quota);
+        // v2 took this for no quota: the tool's output is not what says it, the CLI is.
+        let tool = r#"{"role":"tool","content":"429"}"#;
+        assert!(!parse(tool, false, "").quota);
+        let p = parse(&format!("{QUOTA}{tool}"), false, TERMINAL);
+        assert!(p.quota && p.rate_limit && p.activity);
         assert!(!parse(OK, true, TERMINAL).quota);
         let failed = parse(
             r#"{"type":"error","code":"session.occupied","message":"rate limit secret"}"#,
@@ -310,6 +302,12 @@ mod tests {
             let p = parse("", false, &text);
             assert!(p.refused && !p.quota && !p.network, "{refusal}");
             assert_eq!(p.error.as_deref(), Some("Kimi turn refused"));
+        }
+        // A later request of a turn that had done work.
+        for code in ["provider.auth_error", "provider.filtered"] {
+            let text = format!("error: failed to run prompt: {code}: x\nSee log: hidden\n");
+            let p = parse(r#"{"role":"assistant","content":"so far"}"#, false, &text);
+            assert!(p.refused && p.activity && !p.quota, "{code}");
         }
         for passing in ["provider.connection_error: x", "provider.overloaded: x"] {
             let text = format!("error: failed to run prompt: {passing}\nSee log: hidden\n");

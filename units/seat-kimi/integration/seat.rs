@@ -58,6 +58,8 @@ struct Host {
     root: PathBuf,
     host_file: PathBuf,
     cwd: PathBuf,
+    /// Call the program with a home as `cap` makes it on macOS.
+    scratch: std::cell::Cell<bool>,
 }
 
 struct Out {
@@ -95,6 +97,7 @@ impl Host {
             root,
             host_file,
             cwd,
+            scratch: false.into(),
         }
     }
 
@@ -167,6 +170,16 @@ base = "https://api.kimi.example.test/coding/v1"
             .env("GIT_CONFIG_GLOBAL", self.root.join(".gitconfig"))
             .env("GH_CONFIG_DIR", self.root.join(".config/gh"))
             .envs(ENV)
+            .envs(
+                self.scratch
+                    .get()
+                    .then(|| {
+                        let tmp = self.root.join("seatbelt-Ab1");
+                        [("HOME", tmp.join("home")), ("TMPDIR", tmp)]
+                    })
+                    .into_iter()
+                    .flatten(),
+            )
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -440,8 +453,13 @@ fn device_login_signs_in_and_survives_first_turn_and_resumes() {
     let again = h.device_login();
     assert_eq!(again.code, 0, "{}{}", again.stdout, again.stderr);
     assert!(!waiting.exists());
-    for home in [&native, &dir.join(NATIVE), &other.join(NATIVE)] {
-        assert_eq!(h.refresh(home), "disposable-refresh");
+    assert_eq!(h.refresh(&native), "disposable-refresh");
+    // The vendor's address does not answer here, so the login has no account yet: a binding
+    // gets a copy that it cannot renew.
+    for home in [&dir.join(NATIVE), &other.join(NATIVE)] {
+        let copy = fs::read_to_string(home.join("credentials/kimi-code.json")).unwrap();
+        assert!(copy.contains("\"access_token\":\"disposable-token\""));
+        assert_eq!(h.refresh(home), "");
     }
     let left = fs::read_dir(h.root.join("logins/kimi-a")).unwrap();
     for entry in left {
@@ -455,6 +473,7 @@ fn device_login_signs_in_and_survives_first_turn_and_resumes() {
 fn a_login_near_its_end_is_renewed_for_every_binding() {
     let h = Host::new();
     let native = h.signed_in_native();
+    h.bind_account("disposable-refresh");
     let dir = h.where_("kimi-a", 1);
     fs::write(
         native.join("credentials/kimi-code.json"),
@@ -485,7 +504,7 @@ fn a_run_that_cannot_read_the_login_uses_its_bindings_copy() {
             fs::set_permissions(file, fs::Permissions::from_mode(mode)).unwrap();
         }
     };
-    mode(0);
+    mode(0o000);
     if fs::File::open(&closed[0]).is_ok() {
         return; // The superuser can read all.
     }
@@ -499,6 +518,56 @@ fn a_run_that_cannot_read_the_login_uses_its_bindings_copy() {
     h.where_("kimi-a", 1);
     let waiting = h.root.join("logins/kimi-a/renewal.offer");
     assert_eq!(h.refresh(&waiting), "disposable-renewed");
+}
+
+/// As `cap` runs it on macOS: after `where` in the service's home the run has a scratch one.
+/// `home` names the real one here. Without it the adaptor asks the system for it, which a
+/// unit test covers: a test cannot give its user another home there.
+#[test]
+fn a_run_with_a_scratch_home_finds_the_prepared_binding() {
+    let h = Host::new();
+    let native = h.signed_in_native();
+    let text = fs::read_to_string(&h.host_file).unwrap();
+    let logins = h.root.join("logins");
+    let text = text
+        .replace(&format!("logins = \"{}\"\n", logins.display()), "")
+        .replacen(
+            "[seat-kimi]\n",
+            &format!("[seat-kimi]\nhome = \"{}\"\n", h.root.display()),
+            1,
+        );
+    assert!(!text.contains("logins"));
+    fs::write(&h.host_file, text).unwrap();
+    let dir = h.where_("kimi-a", 1);
+    assert!(dir.starts_with(h.root.join(".config/hgl-ai/seat-kimi/logins")));
+
+    let scratch = h.root.join("seatbelt-Ab1");
+    fs::create_dir_all(scratch.join("home")).unwrap();
+    let closed = native.join(CONFIG_FILE);
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::File::open(&closed).is_ok() {
+        return; // The superuser can read all.
+    }
+    h.scratch.set(true);
+    let out = h.run("kimi-a", 1, PRO, None, None, "first");
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(dir.join(NATIVE).join("sessions").is_dir());
+    assert_eq!(fs::read_dir(scratch.join("home")).unwrap().count(), 0);
+}
+
+/// A sign-out in the native place reaches the bindings by the next `usage`.
+#[test]
+fn a_sign_out_takes_every_bindings_copy_away() {
+    let h = Host::new();
+    let native = h.signed_in_native();
+    let dirs = [h.where_("kimi-a", 1), h.where_("kimi-a", 2)];
+    fs::remove_file(native.join("credentials/kimi-code.json")).unwrap();
+    let out = h.call(&["usage", "--account", "kimi-a", "--json"], b"");
+    assert_eq!(out.result()["code"], "not-signed-in");
+    for dir in dirs {
+        assert!(!dir.join(NATIVE).join("credentials/kimi-code.json").exists());
+        assert!(!dir.join(NATIVE).join(CONFIG_FILE).exists());
+    }
 }
 
 /// A failed sign-in leaves the login as it was.

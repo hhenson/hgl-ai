@@ -36,7 +36,8 @@ the CLI would renew that and show no code. The next login removes what a stopped
 Optional settings in `[seat-kimi]`:
 
 - `account`: the single rules account on this OS user.
-- `home`: absolute canonical user home (default `$HOME`); refuses `/`, `.`, `..`,
+- `home`: absolute canonical user home (default `$HOME`; in the scratch home that `cap`
+  gives a run on macOS, the user's home by the system's list); refuses `/`, `.`, `..`,
   repeated or trailing `/`, and symlinked path components (#2846).
 - `logins`: binding root (default `<home>/.config/hgl-ai/seat-kimi/logins`).
 - `program`: bare command name or plain absolute path (#2816); default
@@ -79,8 +80,10 @@ not otherwise. It goes on with one only in the directory that `state.json` names
 report that no command reads. `replay` keeps what the user and the assistant said, in the
 form in which the CLI writes sessions that it imports. `accepts` returns `["task-only"]`
 alone until #2450 proves handover levels on the real CLI.
-`forget` moves `sessions/` in one step to `sessions/.ended/<binding>.<utc>/` until
-`keep_transcripts` expires it, marks the session forgotten, and removes the binding.
+`forget` moves `sessions/` in one step to `sessions/.ending/`, takes links out, and publishes
+it as `sessions/.ended/<binding>.<utc>/` until `keep_transcripts` expires it. What a stopped
+one left there the next `forget`, `where` or `usage` finishes. It marks the session
+forgotten, and removes the binding.
 
 ## One sign-in for all bindings
 
@@ -91,13 +94,20 @@ binding that would replace a link, and the login's own refresh token can be used
 
 - A binding holds copies of `config.toml` and the credential. The copy says that its sign-in
   has no life, so that a worker's CLI renews it only in the last 5 minutes.
+- Until the login is bound to an account, a copy has no refresh token: nobody could say
+  whose a renewed one is.
+- A running CLI writes its new sign-in with no lock. A copy is therefore exchanged, not
+  written over, and what it took the place of is looked at.
+- Signed out in the native place, each binding loses its copy at the next `where`, `usage`
+  or `forget`. A new sign-in goes to each at once, with its configuration.
 - `where`, `usage` and `forget`, and `run` where it has no sandbox, renew a login once half of
   its life is over, at the latest 20 minutes before its end, and give it to every binding. A
   running CLI reads its file again before each request.
 - A newer sign-in in a binding is only an offer, since a worker can write there. The vendor
   renews it outside the sandbox (`kimi login`, which asks nobody while it has one) and names
   its account (`/me` of `[seat-kimi.usage]`). That of another account is refused. Without an
-  answer it stays, also when its binding is forgotten.
+  answer it stays, also when its binding is forgotten: `forget` holds the binding while it
+  saves that, and where it cannot, the binding stays.
 - `.renewal.account` binds the login to its account. A person may also sign in by hand with
   `kimi login` in the native place: the login is then bound anew.
 
@@ -146,21 +156,30 @@ The v2 role tests are covered here at the adaptor boundary:
   diagnostic redaction cases. Selecting the next binding and sending the notice
   belong to the role.
 
-The command frame changes from `seat-claude` are:
+The frame is copied from `seat-claude`. What differs, and why:
 
-- `src/cli.rs` removes the pasted-code reader and lets the kit read a device-login
-  request from stdin. The dispatch parser can be supplied by tests to keep their
-  home directory disposable.
-- `src/commands.rs` uses the configured native account for login, run, usage,
-  and binding operations. The device flow emits a code without accepting pasted
-  input. Describe reports that separate login directories are unavailable.
-  Health checks the native login and binding storage in place of Claude's
-  per-account login and renewal staging. Session commands use Kimi's transcript
-  and model tags, with levels above task-only gated on real CLI proof.
-- The test layout retains the embedded contract examples and substitutes the
-  Kimi stand-in and fixtures. Tests for Claude's pasted sign-in, renewal staging,
-  and login-directory capabilities give way to device sign-in, native account
-  validation, and Kimi's run and session behavior.
+| `src/cli.rs` | Why |
+| --- | --- |
+| `Paste`, `MAX_CODE` and the thread that reads a code: gone; `login` reads its request like the rest | a device code asks nothing back |
+| `main` calls `dispatch`, which takes the parser; the tests' `call` gives one with a home of its own | the native login is in the home, which no test may read |
+| The names of the unit, the program and the account; `by` is `pasted` where a refusal is tested | the vendor; `device` is the way that works here |
+
+| `src/commands.rs` | Why |
+| --- | --- |
+| `SeatKimi`, `stand_in`, `config_by`: no reader of a code, the account as a setting, the fixture's home | one native login for an OS user, in the home |
+| `turn`: `check_prompt` in place of the one bound; `cannot_start` by `run_error` | the prompt is an argument: 100 KiB and no NUL |
+| `sign_in`: no code is read | a device code |
+| `describe_value`, `describe`: `login_dir` is never available; the version is asked with an empty home | decision 15; #2847 |
+| `login_of`, `store_of`, `login_error`: new | the login and its bindings are in two places; sessions outlive the login |
+| `usage_of`: `expire` first, `settle`, the vendor's address, the account noted | no CLI runs here; an idle login is renewed |
+| `settle`, `expire`, `in_words` | the held lock goes to the caller; the shared settings of `kept.rs`; the injected clock |
+| `export`, `import`, `read_bundle` | `store_of`; the time of a replay; the unit has no `read_regular` |
+| `where_`, `forget` | the binding is held while its copy is placed or saved |
+| `checks`, `unsafe_root`, `left_behind` | one native login, its regions and the bindings, in place of a directory for each login, its renewal and its staging |
+| The tests | the same cases on Kimi's login and session; those of pasted codes, the keychain and login directories are gone |
+
+`build.rs` embeds the contracts' examples and not the kit's process suite, which seat-claude
+runs. `integration/` has the same two parts, with Kimi's stand-in and fixtures.
 
 The Kimi-specific device login, binding setup, transcript transfer and retention
 are new because the v2 adaptor has no implementation of those v3 commands. The

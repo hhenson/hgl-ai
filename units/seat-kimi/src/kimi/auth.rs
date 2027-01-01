@@ -127,6 +127,11 @@ pub fn credential_file_name(provider: &Provider) -> Option<String> {
     Some(format!("{key}.json"))
 }
 
+/// Whether `config` reads as a `config.toml` at all, with or without a login.
+pub fn is_config(config: &[u8]) -> bool {
+    std::str::from_utf8(config).is_ok_and(|text| text.parse::<toml::Table>().is_ok())
+}
+
 /// The managed provider of a `config.toml`.
 pub fn provider(config: &[u8], managed: &str) -> Option<Provider> {
     let mut config: Config = toml::from_str(std::str::from_utf8(config).ok()?).ok()?;

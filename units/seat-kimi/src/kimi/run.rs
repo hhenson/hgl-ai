@@ -188,7 +188,16 @@ fn is_confined(cfg: &Config) -> bool {
 
 /// The binding of `--binding FILE`, as `where` and `forget` take it.
 pub fn read_binding(file: &Path) -> Result<Binding, String> {
-    let text = std::fs::File::open(file)
+    use std::os::unix::fs::OpenOptionsExt as _;
+    // What is no regular file is refused at once: a FIFO would hold the command.
+    let text = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(file)
+        .and_then(|f| match f.metadata()?.is_file() {
+            true => Ok(f),
+            false => Err(std::io::Error::other("not a regular file")),
+        })
         .map_err(|e| e.to_string())
         .and_then(|f| {
             hgl_ai_kit::command::read_bounded(f, "the binding", 1 << 16).map_err(|e| e.to_string())
@@ -405,23 +414,10 @@ fn settle(parsed: &mut Parsed, reaped: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt as _;
 
     fn setup(root: &Path) -> (Config, PathBuf, PathBuf) {
         let root = root.canonicalize().unwrap();
-        let kimi = root.join(auth::NATIVE);
-        let creds = kimi.join(auth::CREDENTIALS_DIR);
-        hgl_ai_kit::adaptor::login::private_dir(&creds).unwrap();
-        let cfg_file = kimi.join(auth::CONFIG_FILE);
-        std::fs::write(
-            &cfg_file,
-            "[providers.\"managed:kimi-code\".oauth]\nstorage = \"file\"\nkey = \"oauth/kimi-code\"\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&cfg_file, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let cred = creds.join("kimi-code.json");
-        std::fs::write(&cred, r#"{"access_token":"fixture"}"#).unwrap();
-        std::fs::set_permissions(&cred, std::fs::Permissions::from_mode(0o600)).unwrap();
+        crate::kimi::testing::sign_in_native(&root);
 
         let cwd = root.join("src");
         std::fs::create_dir(&cwd).unwrap();
@@ -481,5 +477,16 @@ mod tests {
         let mut bad_effort = base;
         bad_effort.effort = Some("extreme".into());
         assert!(check(&cfg, &bad_effort).unwrap_err().contains("--effort"));
+    }
+
+    #[test]
+    fn a_fifo_as_the_binding_is_refused_at_once() {
+        let d = tempfile::tempdir().unwrap();
+        let fifo = d.path().join("binding.json");
+        let name = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: the name is a valid C string.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let why = read_binding(&fifo).unwrap_err();
+        assert!(why.contains("not a regular file"), "{why}");
     }
 }

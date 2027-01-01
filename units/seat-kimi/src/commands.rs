@@ -394,8 +394,17 @@ fn runtime<T>(f: impl std::future::Future<Output = T>) -> anyhow::Result<T> {
 }
 
 fn login_of(cfg: &Config, account: &str, missing: Option<&str>) -> anyhow::Result<PathBuf> {
-    cfg.checked(account)
-        .map_err(|e| login_error(e, account, missing))
+    cfg.checked(account).map_err(|e| {
+        // The native directory is gone, which signs the login out like any other way.
+        if matches!(e, LoginError::Missing(_))
+            && cfg.account.as_deref() == Some(account)
+            && let Ok(login) = cfg.logins.checked(account)
+            && let Err(e) = settle(cfg, &login)
+        {
+            tracing::warn!("taking the bindings' logins away: {e}");
+        }
+        login_error(e, account, missing)
+    })
 }
 
 fn store_of(cfg: &Config, account: &str, missing: &str) -> anyhow::Result<Option<PathBuf>> {
@@ -469,7 +478,7 @@ fn expire(cfg: &Config, account: &str) {
         (_, Err(LoginError::Missing(_))) => return,
         (Some(why), _) => Err(io::Error::other(why.clone())),
         (None, Err(e)) => Err(io::Error::other(e.to_string())),
-        (None, Ok(login)) => session::expire(&login, cfg.keep_transcripts(), chrono::Utc::now()),
+        (None, Ok(login)) => session::expire(&login, cfg.keep_transcripts(), (cfg.clock)()),
     };
     if let Err(e) = gone {
         tracing::warn!("deleting the old transcripts: {e}");
@@ -574,8 +583,19 @@ fn import(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
     let bytes =
         read_bundle(Path::new(str_of(req, "in"))).map_err(|e| refuse(Some("bad-bundle"), e))?;
     let version = tags["runtime_version"].as_str().unwrap_or("unknown");
-    let tag = session::import(&login, &b, &bytes, level, from, version, model)
-        .map_err(|r| refuse(r.code, r.error))?;
+    let tag = session::import(
+        &login,
+        &b,
+        &bytes,
+        level,
+        session::Origin {
+            model: from,
+            version,
+        },
+        model,
+        (cfg.clock)(),
+    )
+    .map_err(|r| refuse(r.code, r.error))?;
     Ok(json!({ "session": tag.name, "level": str_of(req, "level") }))
 }
 
@@ -639,18 +659,13 @@ fn forget(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
     let account = str_of(req, "account");
     let forgotten = match store_of(cfg, account, "no-login")? {
         Some(login) => {
-            // The binding can hold the only sign-in that still works. That of a login which
-            // is gone is no use.
-            let held = match cfg.check_login(account) {
-                Ok(()) => settle(cfg, &login)?,
-                Err(_) => None,
-            };
-            if let Some(held) = &held {
-                held.save_offer(&hgl_ai_kit::adaptor::login::binding_dir(&login, &b))
-                    .map_err(|e| refuse(None, format!("keeping the login's sign-in: {e}")))?;
-            }
-            let forgotten = session::forget(&login, &b, chrono::Utc::now())
+            // The binding can hold the only sign-in that still works. Without it, and while a
+            // run can still write one, nothing goes.
+            let failed = |e| refuse(None, format!("keeping the login's sign-in: {e}"));
+            let held = runtime(renewal::settle(cfg, &login))?.map_err(failed)?;
+            let forgotten = session::forget(&login, &b, (cfg.clock)(), |dir| held.save_offers(dir))
                 .map_err(|e| refuse(None, format!("forgetting: {e}")))?;
+            drop(held);
             expire(cfg, account);
             forgotten
         }
@@ -834,7 +849,7 @@ fn left_behind(cfg: &Config) -> Vec<Check> {
                 login.join(session::ENDING).display(),
                 found.ending
             ),
-            "if no forget is running, save what you need from it and remove it",
+            "the next forget, where or usage finishes it",
         ));
     }
     out
@@ -843,7 +858,7 @@ fn left_behind(cfg: &Config) -> Vec<Check> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt as _;
+    use crate::kimi::testing::sign_in_native;
 
     fn ctx(args: &[&str], request: Option<Value>) -> Ctx {
         Ctx {
@@ -864,7 +879,7 @@ mod tests {
 
     fn cfg(root: &Path) -> Config {
         let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-        Config::resolve(
+        let mut cfg = Config::resolve(
             &crate::kimi::Settings {
                 account: Some("kimi-a".into()),
                 logins: Some(root.join("logins").to_string_lossy().into_owned()),
@@ -877,23 +892,9 @@ mod tests {
                 ..Default::default()
             },
         )
-        .unwrap()
-    }
-
-    fn sign_in_native(home: &Path) {
-        let kimi = home.join(auth::NATIVE);
-        let creds = kimi.join(auth::CREDENTIALS_DIR);
-        hgl_ai_kit::adaptor::login::private_dir(&creds).unwrap();
-        let cfg_file = kimi.join(auth::CONFIG_FILE);
-        std::fs::write(
-            &cfg_file,
-            "[providers.\"managed:kimi-code\".oauth]\nstorage = \"file\"\nkey = \"oauth/kimi-code\"\n",
-        )
         .unwrap();
-        std::fs::set_permissions(&cfg_file, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let cred = creds.join("kimi-code.json");
-        std::fs::write(&cred, r#"{"access_token":"fixture"}"#).unwrap();
-        std::fs::set_permissions(&cred, std::fs::Permissions::from_mode(0o600)).unwrap();
+        cfg.clock = || chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        cfg
     }
 
     fn code(e: &anyhow::Error) -> Value {

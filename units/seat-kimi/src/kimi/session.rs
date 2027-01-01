@@ -468,21 +468,53 @@ fn put_at(at: &OwnedFd, name: &str, bytes: &[u8]) -> io::Result<()> {
     }
 }
 
-/// Give a binding, which a CLI may be using, a new copy of the credential `file`.
-pub(super) fn place_credential(dir: &Path, file: &str, bytes: &[u8]) -> io::Result<()> {
+/// The name that a credential `file` has after an exchange took it out.
+pub(super) fn exchanged(file: &str) -> String {
+    format!(".{file}.hgl")
+}
+
+/// Give a binding, which a CLI may be using, a new copy of its credential `file`. What that
+/// was at this very moment is then under the name [`exchanged`].
+pub(super) fn exchange_credential(dir: &Path, file: &str, bytes: &[u8]) -> io::Result<()> {
+    use rustix::{
+        fs::{RenameFlags, renameat_with},
+        io::Errno,
+    };
     if read_credential(dir, file).is_some_and(|now| now == bytes) {
         return Ok(());
     }
-    match credentials(dir)? {
-        Some(at) => put_at(&at, file, bytes),
-        None => Ok(()),
+    let missing = || io::Error::from(io::ErrorKind::NotFound);
+    let at = credentials(dir)?.ok_or_else(missing)?;
+    let part = exchanged(file);
+    put_at(&at, &part, bytes)?;
+    match renameat_with(&at, &part, &at, file, RenameFlags::EXCHANGE) {
+        Ok(()) => Ok(()),
+        // A file system that cannot: only while no run can write there.
+        Err(Errno::INVAL | Errno::NOSYS | Errno::NOTSUP) => {
+            let _held = hold_dir(dir, &mut None, || {})?.ok_or_else(missing)?;
+            put_at(&at, file, bytes)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Remove what an exchange took out.
+pub(super) fn drop_exchanged(dir: &Path, file: &str) -> io::Result<()> {
+    use rustix::{
+        fs::{AtFlags, unlinkat},
+        io::Errno,
+    };
+    match credentials(dir).map(|at| at.map(|at| unlinkat(&at, exchanged(file), AtFlags::empty()))) {
+        Ok(Some(Err(e))) if e != Errno::NOENT => Err(e.into()),
+        // One that a turn redirected gets no copy either.
+        _ => Ok(()),
     }
 }
 
 /// Give a binding its copy of the login: the configuration, the credential's name and the
 /// credential. No other credential stays there, and with `None` no configuration either
 /// (#2806). A file that the CLI wrote in their place goes (#2794), a link is not followed.
-pub(super) fn place_login(dir: &Held, login: Option<(&[u8], &str, &[u8])>) -> io::Result<()> {
+pub(super) fn place_login(dir: &Path, login: Option<(&[u8], &str, &[u8])>) -> io::Result<()> {
     use rustix::{
         fs::{AtFlags, Dir, unlinkat},
         io::Errno,
@@ -496,7 +528,8 @@ pub(super) fn place_login(dir: &Held, login: Option<(&[u8], &str, &[u8])>) -> io
             let Ok(name) = entry.file_name().to_str() else {
                 continue;
             };
-            if name.ends_with(".json") && login.is_none_or(|(_, file, _)| name != file) {
+            let credential = name.ends_with(".json") || name.ends_with(".json.hgl");
+            if credential && login.is_none_or(|(_, file, _)| name != file) {
                 stale.push(name.to_owned());
             }
         }
@@ -812,21 +845,27 @@ pub enum Level {
     Replay,
 }
 
-/// Import the bundle `bytes`, exported under `tags_model` and `version`, into
+/// What the tags of a bundle say of its session.
+pub struct Origin<'a> {
+    pub model: &'a str,
+    pub version: &'a str,
+}
+
+/// Import the bundle `bytes`, exported under `tags`, into
 /// the binding's directory under `login`, at `level`, for `model`.
 pub fn import(
     login: &Path,
     b: &Binding,
     bytes: &[u8],
     level: Level,
-    tags_model: &str,
-    version: &str,
+    tags: Origin,
     model: &str,
+    now: DateTime<Utc>,
 ) -> Result<Tag, Refusal> {
     let bad = |why: String| Refusal::new("bad-bundle", why);
     let old = bundle::unpack(bytes).map_err(bad)?;
     let (id, new) = match level {
-        Level::Full if model != tags_model => {
+        Level::Full if model != tags.model => {
             return Err(Refusal::new(
                 "not-accepted",
                 "full keeps the session's model; another model is a replay",
@@ -835,7 +874,7 @@ pub fn import(
         Level::Full => (old.id().to_owned(), old),
         Level::Replay => {
             let id = format!("session_{}", uuid::Uuid::new_v4());
-            let new = old.replay(&id, Utc::now()).map_err(bad)?;
+            let new = old.replay(&id, now).map_err(bad)?;
             (id, new)
         }
     };
@@ -843,7 +882,7 @@ pub fn import(
         name: b.session_name(model),
         id,
         model: model.into(),
-        runtime_version: Some(version.into()),
+        runtime_version: Some(tags.version.into()),
     };
     // Check the encoded size before modifying the binding (#2735).
     let encoded = encode_tag(&tag).map_err(|e| Refusal::new("not-accepted", e.to_string()))?;
@@ -950,22 +989,55 @@ fn lock_ended(login: &Path) -> io::Result<Lock> {
     Lock::wait(open_lock(&file)?)
 }
 
-fn new_ended(login: &Path, binding: &str, now: DateTime<Utc>) -> io::Result<PathBuf> {
-    use std::os::unix::fs::DirBuilderExt as _;
-    let ended = ended_dir(login)?;
-    private_dir(&ended)?;
-    let end = now.format(ENDED);
-    let mut to = ended.join(format!("{binding}.{end}"));
+/// Do `make` with `<parent>/<binding>.<end>`, or with a free name like that.
+fn with_free_name(
+    parent: &Path,
+    binding: &str,
+    end: &str,
+    make: impl Fn(&Path) -> io::Result<()>,
+) -> io::Result<PathBuf> {
+    let mut to = parent.join(format!("{binding}.{end}"));
     let mut n = 1;
     loop {
-        match fs::DirBuilder::new().mode(0o700).create(&to) {
+        match make(&to) {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 n += 1;
-                to = ended.join(format!("{binding}.again-{n}.{end}"));
+                to = parent.join(format!("{binding}.again-{n}.{end}"));
             }
             made => return made.map(|()| to),
         }
     }
+}
+
+/// Clean what was moved to [`ENDING`] and publish it in `.ended`, also what a stopped
+/// command left there. No turn can write in either. The caller holds [`lock_ended`].
+fn publish_ending(login: &Path) -> io::Result<()> {
+    let ending = match fs::read_dir(local(login, Path::new(ENDING))?) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        ending => ending?,
+    };
+    let ended = ended_dir(login)?;
+    for entry in ending {
+        let path = entry?.path();
+        let name = path.file_name().and_then(|name| name.to_str());
+        let Some((binding, end)) = name.and_then(|name| name.rsplit_once('.')) else {
+            continue;
+        };
+        // A link could lead a reader to what it must not see.
+        if !path.symlink_metadata()?.is_dir() || !only_files(&path)? {
+            transaction::remove(&path)?;
+            continue;
+        }
+        private_dir(&ended)?;
+        with_free_name(&ended, binding, end, |to| {
+            // Under the lock nobody else makes it.
+            match to.symlink_metadata() {
+                Ok(_) => Err(io::ErrorKind::AlreadyExists.into()),
+                Err(_) => fs::rename(&path, to),
+            }
+        })?;
+    }
+    Ok(())
 }
 
 fn open_up_at(at: &OwnedFd, name: &std::ffi::OsStr) -> io::Result<()> {
@@ -1013,37 +1085,36 @@ fn open_native(dir: &Held) -> io::Result<Option<OwnedFd>> {
 }
 
 /// Move the CLI's sessions out of the binding, all in one step, so that a stopped command
-/// leaves none of them in two places.
+/// leaves none of them in two places. They are read in `.ended` only once they are clean.
 fn keep(login: &Path, dir: &Held, now: DateTime<Utc>) -> io::Result<()> {
     use rustix::{
         fs::{CWD, renameat},
         io::Errno,
     };
+    use std::os::unix::fs::DirBuilderExt as _;
     const KEPT: &str = "sessions";
+    let _lock = lock_ended(login)?;
+    private_dir(&ended_dir(login)?)?;
+    publish_ending(login)?;
     let Some(from) = open_native(dir)? else {
         return Ok(());
     };
     let name = dir.file_name().unwrap().to_string_lossy();
-    let _lock = lock_ended(login)?;
-    let to = new_ended(login, &name, now)?;
-    let kept = to.join(KEPT);
+    let ending = local(login, Path::new(ENDING))?;
+    private_dir(&ending)?;
+    let end = now.format(ENDED).to_string();
+    let to = with_free_name(&ending, &name, &end, |to| {
+        fs::DirBuilder::new().mode(0o700).create(to)
+    })?;
     // A directory without its owner's permissions cannot be moved.
     let _ = open_up_at(&from, KEPT.as_ref());
-    match renameat(&from, KEPT, CWD, &kept) {
-        Ok(()) => {
-            // No turn can write there. A link could lead a reader to what it must not see.
-            if !kept.symlink_metadata()?.is_dir() || !only_files(&kept)? {
-                transaction::remove(&kept)?;
-            }
-        }
-        Err(Errno::NOENT) => {}
+    match renameat(&from, KEPT, CWD, to.join(KEPT)) {
+        Ok(()) | Err(Errno::NOENT) => publish_ending(login),
         Err(e) => {
             let _ = fs::remove_dir(&to);
-            return Err(e.into());
+            Err(e.into())
         }
     }
-    let _ = fs::remove_dir(&to);
-    Ok(())
 }
 
 /// Remove what is neither a directory nor a file with this one name. Whether any is left.
@@ -1066,12 +1137,18 @@ fn only_files(dir: &Path) -> io::Result<bool> {
 }
 
 pub fn expire(login: &Path, keep: Duration, now: DateTime<Utc>) -> io::Result<()> {
+    let is_there = |relative: &str| {
+        local(login, Path::new(relative)).is_ok_and(|dir| dir.symlink_metadata().is_ok())
+    };
+    if !is_there(ENDING) && !is_there("sessions/.ended") {
+        return Ok(());
+    }
+    let _lock = lock_ended(login)?;
+    let mut failed = publish_ending(login);
     let entries = match fs::read_dir(ended_dir(login)?) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return failed,
         entries => entries?,
     };
-    let _lock = lock_ended(login)?;
-    let mut failed = Ok(());
     for entry in entries {
         let entry = entry?;
         let name = entry.file_name();
@@ -1089,6 +1166,7 @@ pub fn expire(login: &Path, keep: Duration, now: DateTime<Utc>) -> io::Result<()
     failed
 }
 
+/// What `forget` moved out of a binding and has not yet cleaned.
 pub const ENDING: &str = "sessions/.ending";
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -1125,10 +1203,17 @@ pub fn leftovers(login: &Path) -> io::Result<Leftovers> {
     Ok(found)
 }
 
-pub fn forget(login: &Path, b: &Binding, now: DateTime<Utc>) -> io::Result<bool> {
+/// Forget the binding. `first` is done while no run can use it: an error leaves it there.
+pub fn forget(
+    login: &Path,
+    b: &Binding,
+    now: DateTime<Utc>,
+    first: impl FnOnce(&Held) -> io::Result<()>,
+) -> io::Result<bool> {
     let Some(dir) = hold(login, b)? else {
         return Ok(false);
     };
+    first(&dir)?;
     if let Err(e) = transaction::recover(&dir) {
         tracing::warn!("forgetting with an unrecovered import: {e}");
     }
@@ -1249,9 +1334,12 @@ mod tests {
                 &b2,
                 &bytes,
                 Level::Full,
-                "kimi-code/k3.1-pro",
-                "2.8.1",
-                "kimi-code/k3"
+                Origin {
+                    model: "kimi-code/k3.1-pro",
+                    version: "2.8.1"
+                },
+                "kimi-code/k3",
+                at_(0)
             )
             .unwrap_err()
             .code,
@@ -1262,9 +1350,12 @@ mod tests {
             &b2,
             &bytes,
             Level::Full,
+            Origin {
+                model: "kimi-code/k3.1-pro",
+                version: "2.8.1",
+            },
             "kimi-code/k3.1-pro",
-            "2.8.1",
-            "kimi-code/k3.1-pro",
+            at_(0),
         )
         .unwrap();
         assert_eq!(full.id, "sess_1");
@@ -1304,9 +1395,12 @@ mod tests {
             &b3,
             &bytes,
             Level::Replay,
-            "kimi-code/k3.1-pro",
-            "2.8.1",
+            Origin {
+                model: "kimi-code/k3.1-pro",
+                version: "2.8.1",
+            },
             "kimi-code/k3",
+            at_(0),
         )
         .unwrap();
         assert_ne!(rep.id, "sess_1");
@@ -1330,8 +1424,8 @@ mod tests {
         );
 
         // Forget keeps the transcript under .ended and blocks resume/export.
-        assert!(forget(login, &b1, at_(0)).unwrap());
-        assert!(!forget(login, &b1, at_(1)).unwrap());
+        assert!(forget(login, &b1, at_(0), |_| Ok(())).unwrap());
+        assert!(!forget(login, &b1, at_(1), |_| Ok(())).unwrap());
         assert_eq!(
             resume(
                 login,
@@ -1409,7 +1503,7 @@ mod tests {
         let bundle = bundle::pack(&at, "wd_src_0123456789ab/sess_1").unwrap();
         assert!(!String::from_utf8_lossy(&bundle).contains("not for a reader"));
         drop(dir);
-        assert!(forget(login, &b, at_(0)).unwrap());
+        assert!(forget(login, &b, at_(0), |_| Ok(())).unwrap());
         let kept = ended_dir(login)
             .unwrap()
             .read_dir()
@@ -1456,7 +1550,18 @@ mod tests {
         let model = "kimi-code/k3";
         let import = |id| {
             let bytes = sample_bundle(id);
-            import(login, &b, &bytes, Level::Full, model, "2.8.1", model)
+            import(
+                login,
+                &b,
+                &bytes,
+                Level::Full,
+                Origin {
+                    model,
+                    version: "2.8.1",
+                },
+                model,
+                at_(0),
+            )
         };
         import("sess_1").unwrap();
         let dir = prepare(login, &b).unwrap();
@@ -1495,12 +1600,12 @@ mod tests {
         // A file where the directory of the ended tasks would be.
         fs::write(login.join("sessions/.ended"), "").unwrap();
         for _ in 0..3 {
-            assert!(forget(login, &b, at_(0)).is_err());
+            assert!(forget(login, &b, at_(0), |_| Ok(())).is_err());
         }
         let record = fs::read_to_string(login::forgotten_mark(login, &b)).unwrap();
         assert_eq!(record, format!("{}\nsess_1\n", tag.name));
         fs::remove_file(login.join("sessions/.ended")).unwrap();
-        assert!(forget(login, &b, at_(0)).unwrap());
+        assert!(forget(login, &b, at_(0), |_| Ok(())).unwrap());
     }
 
     /// #7900: what is no regular file in a lock's or the record's place is refused at once.
@@ -1538,9 +1643,12 @@ mod tests {
             &b,
             &bytes,
             Level::Full,
+            Origin {
+                model: "kimi-code/k3.1-pro",
+                version: &huge_version,
+            },
             "kimi-code/k3.1-pro",
-            &huge_version,
-            "kimi-code/k3.1-pro",
+            at_(0),
         )
         .unwrap_err();
         assert_eq!(err.code, Some("not-accepted"));
@@ -1556,5 +1664,56 @@ mod tests {
         let meta = file.symlink_metadata().unwrap();
         assert!(meta.is_file());
         assert_eq!(meta.mode() & 0o777, 0o600);
+    }
+
+    /// A command stopped between the move and the cleaning: no reader sees the archive until
+    /// the next one has taken the links out.
+    #[test]
+    fn an_interrupted_forget_is_finished_by_the_next_command() {
+        for by_forget in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let login = root.path();
+            let secret = login.join("secret");
+            fs::write(&secret, "not for a reader").unwrap();
+            let end = at_(0).format(ENDED).to_string();
+            let moved = login
+                .join(ENDING)
+                .join(format!("worker.impl.demo.12.1.{end}"));
+            let at = session(&moved, "sess_1");
+            std::os::unix::fs::symlink(&secret, at.join("link")).unwrap();
+            let b = worker(1);
+            drop(prepare(login, &b).unwrap());
+            if by_forget {
+                assert!(forget(login, &b, at_(1), |_| Ok(())).unwrap());
+            } else {
+                expire(login, Duration::from_secs(10), at_(1)).unwrap();
+            }
+            let kept = ended_dir(login)
+                .unwrap()
+                .join(format!("worker.impl.demo.12.1.{end}"));
+            let at = kept.join(at.strip_prefix(&moved).unwrap());
+            assert!(at.join(STATE).is_file());
+            assert!(at.join("link").symlink_metadata().is_err());
+            assert_eq!(leftovers(login).unwrap(), Leftovers::default());
+        }
+    }
+
+    /// What has to be saved first and cannot be keeps the binding.
+    #[test]
+    fn a_binding_stays_where_its_sign_in_cannot_be_saved() {
+        let root = tempfile::tempdir().unwrap();
+        let login = root.path();
+        let b = worker(1);
+        let dir = prepare(login, &b).unwrap().to_path_buf();
+        let failed = forget(login, &b, at_(0), |held| {
+            assert!(claim(login, &b).is_err(), "no run can begin now");
+            assert_eq!(**held, *dir);
+            Err(io::Error::other("no space"))
+        });
+        assert!(failed.is_err() && dir.is_dir());
+        // Nor does it go while a run uses it.
+        let running = claim(login, &b).unwrap();
+        assert!(forget(login, &b, at_(0), |_| panic!("not held")).is_err());
+        drop(running);
     }
 }

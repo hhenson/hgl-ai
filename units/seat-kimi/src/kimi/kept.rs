@@ -8,7 +8,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     io::{self, Write as _},
     path::Path,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 /// No account's name begins with a dot.
@@ -31,9 +31,12 @@ pub struct Kept {
     pub unsure: Option<String>,
 }
 
+/// The longest time that is one: 100 years. Each clock can add that to its time.
+const LONGEST: Duration = Duration::from_secs(100 * 365 * 86_400);
+
 /// Whether a wait of this length has an end.
 fn usable(d: &Duration) -> bool {
-    Instant::now().checked_add(*d).is_some()
+    *d <= LONGEST
 }
 
 impl Kept {

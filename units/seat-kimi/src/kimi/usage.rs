@@ -294,7 +294,7 @@ pub async fn collect(
         Box::pin(async move { tls_get_json(&base, route, &token, timeout).await })
             as Pin<Box<dyn Future<Output = Result<Value, String>> + Send>>
     };
-    collect_with(&cfg.host, login, Utc::now(), get)
+    collect_with(&cfg.host, login, (cfg.clock)(), get)
         .await
         .map_err(|why| match why.as_str() {
             UNAUTHORIZED if refused => Skipped::new("not signed in"),
@@ -451,7 +451,7 @@ async fn http_get_json<S: AsyncRead + AsyncWrite + Unpin>(
         }
         raw.extend_from_slice(&chunk[..n]);
         header_end = find_header_end(&raw);
-        if header_end.is_none() && raw.len() > MAX_HEADER_BYTES {
+        if header_end.unwrap_or(raw.len()) > MAX_HEADER_BYTES {
             return Err("Kimi usage response exceeded 256 KiB".into());
         }
     }
@@ -493,17 +493,24 @@ async fn http_get_json<S: AsyncRead + AsyncWrite + Unpin>(
 
     let mut body = raw.split_off(end + 4);
     if chunked {
-        while body.len() <= MAX_BODY_BYTES * 2 {
+        // To the last chunk and no further: the connection can stay open after it, or end
+        // without the close that TLS asks for.
+        body = loop {
+            if let Some(whole) = decode_chunked(&body)? {
+                break whole;
+            }
+            if body.len() > MAX_BODY_BYTES * 2 {
+                return Err("Kimi usage response exceeded 256 KiB".into());
+            }
             let n = stream
                 .read(&mut chunk)
                 .await
                 .map_err(|_| "Kimi usage response failed")?;
             if n == 0 {
-                break;
+                return Err("malformed Kimi usage response".into());
             }
             body.extend_from_slice(&chunk[..n]);
-        }
-        body = decode_chunked(&body)?;
+        };
     } else if let Some(len) = content_length {
         if len > MAX_BODY_BYTES {
             return Err("Kimi usage response exceeded 256 KiB".into());
@@ -542,26 +549,29 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
-fn decode_chunked(raw: &[u8]) -> Result<Vec<u8>, String> {
+/// The content of a chunked body, or `None` while its last chunk is not there.
+fn decode_chunked(raw: &[u8]) -> Result<Option<Vec<u8>>, String> {
     let mut out = Vec::new();
     let mut rest = raw;
     loop {
-        let pos = rest
-            .windows(2)
-            .position(|w| w == b"\r\n")
-            .ok_or("malformed Kimi usage response")?;
+        let Some(pos) = rest.windows(2).position(|w| w == b"\r\n") else {
+            return Ok(None);
+        };
         let size_line =
             std::str::from_utf8(&rest[..pos]).map_err(|_| "malformed Kimi usage response")?;
         let hex = size_line.split(';').next().unwrap_or("").trim();
         let size = usize::from_str_radix(hex, 16).map_err(|_| "malformed Kimi usage response")?;
         rest = &rest[pos + 2..];
         if size == 0 {
-            return Ok(out);
+            return Ok(Some(out));
         }
         if out.len().saturating_add(size) > MAX_BODY_BYTES {
             return Err("Kimi usage response exceeded 256 KiB".into());
         }
-        if rest.len() < size + 2 || &rest[size..size + 2] != b"\r\n" {
+        if rest.len() < size + 2 {
+            return Ok(None);
+        }
+        if &rest[size..size + 2] != b"\r\n" {
             return Err("malformed Kimi usage response".into());
         }
         out.extend_from_slice(&rest[..size]);
@@ -839,6 +849,35 @@ key = "oauth/kimi-code-env-test"
             srv.await.unwrap();
             assert!(err.contains(want), "{err}");
         }
+    }
+
+    /// The server keeps the connection open after the last chunk, which comes in two parts.
+    #[tokio::test]
+    async fn a_chunked_response_ends_with_its_last_chunk() {
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        let answer = async {
+            let mut req = [0u8; 512];
+            let _ = server.read(&mut req).await.unwrap();
+            for part in [
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{",
+                "}\r\n0\r\n\r\n",
+            ] {
+                server.write_all(part.as_bytes()).await.unwrap();
+            }
+        };
+        let (got, ()) = tokio::join!(http_get_json(&mut client, "h", "/me", "tok"), answer);
+        assert_eq!(got.unwrap(), json!({}));
+        drop(server);
+    }
+
+    #[tokio::test]
+    async fn a_head_over_its_limit_is_refused_also_when_it_is_whole() {
+        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+        let long = "x".repeat(MAX_HEADER_BYTES);
+        let answer = format!("HTTP/1.1 200 OK\r\nX: {long}\r\nContent-Length: 2\r\n\r\n{{}}");
+        server.write_all(answer.as_bytes()).await.unwrap();
+        let got = http_get_json(&mut client, "h", "/me", "tok").await;
+        assert!(got.unwrap_err().contains("exceeded"));
     }
 
     #[tokio::test]

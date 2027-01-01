@@ -7,7 +7,9 @@ use super::{MAX_BUNDLE, STATE, id_ok, read, workspace_ok};
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeSet,
     fs, io,
+    ops::Bound,
     os::unix::fs::MetadataExt as _,
     path::{Component, Path, PathBuf},
 };
@@ -16,6 +18,8 @@ use std::{
 const FORM: u64 = 1;
 /// The record of the session's main agent, from which the CLI goes on.
 const WIRE: &str = "agents/main/wire.jsonl";
+/// The most files of a session.
+const MAX_FILES: usize = 1 << 16;
 /// The session's diagnostics: no part of its history.
 const LOGS: &str = "logs";
 
@@ -30,11 +34,11 @@ pub(super) fn pack(dir: &Path, place: &str) -> io::Result<Vec<u8>> {
     let (workspace, id) = place.split_once('/').unwrap_or_default();
     let head = json!({"kimi_session": FORM, "session_id": id, "workspace": workspace});
     let mut out = format!("{head}\n").into_bytes();
-    add(dir, Path::new(""), &mut out)?;
+    add(dir, Path::new(""), &mut out, &mut 0)?;
     Ok(out)
 }
 
-fn add(root: &Path, relative: &Path, out: &mut Vec<u8>) -> io::Result<()> {
+fn add(root: &Path, relative: &Path, out: &mut Vec<u8>, files: &mut usize) -> io::Result<()> {
     let mut entries = fs::read_dir(root.join(relative))?.collect::<Result<Vec<_>, _>>()?;
     entries.sort_by_key(|entry| entry.file_name());
     for entry in entries {
@@ -42,7 +46,7 @@ fn add(root: &Path, relative: &Path, out: &mut Vec<u8>) -> io::Result<()> {
         let meta = entry.path().symlink_metadata()?;
         if meta.is_dir() {
             if path != Path::new(LOGS) {
-                add(root, &path, out)?;
+                add(root, &path, out, files)?;
             }
         } else if meta.is_file() && meta.nlink() == 1 {
             let Some(name) = path.to_str() else {
@@ -54,7 +58,8 @@ fn add(root: &Path, relative: &Path, out: &mut Vec<u8>) -> io::Result<()> {
                 Err(e) => json!({"path": name, "hex": hex(e.as_bytes())}),
             };
             out.extend(format!("{line}\n").bytes());
-            if out.len() as u64 > MAX_BUNDLE {
+            *files += 1;
+            if out.len() as u64 > MAX_BUNDLE || *files > MAX_FILES {
                 return Err(io::Error::other("session too large"));
             }
         }
@@ -80,6 +85,16 @@ fn path_ok(path: &Path) -> bool {
     path.components().all(|c| matches!(c, Component::Normal(_))) && !path.as_os_str().is_empty()
 }
 
+/// Whether `path` is in `paths`, or one of the two needs a directory where the other is a
+/// file. Paths are in the order of their parts, so what is below `path` comes right after.
+fn clashes(paths: &BTreeSet<PathBuf>, path: &Path) -> bool {
+    path.ancestors().any(|above| paths.contains(above))
+        || paths
+            .range::<Path, _>((Bound::Excluded(path), Bound::Unbounded))
+            .next()
+            .is_some_and(|next| next.starts_with(path))
+}
+
 pub(super) fn unpack(bytes: &[u8]) -> Result<Bundle, String> {
     let text = std::str::from_utf8(bytes).map_err(|_| "the bundle is not UTF-8")?;
     let mut lines = text.lines().filter(|l| !l.trim().is_empty()).map(|line| {
@@ -94,6 +109,7 @@ pub(super) fn unpack(bytes: &[u8]) -> Result<Bundle, String> {
     let workspace = head["workspace"].as_str().filter(|w| workspace_ok(w));
     let workspace = workspace.ok_or("the bundle's workspace is not one")?;
     let mut files: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+    let mut paths: BTreeSet<PathBuf> = BTreeSet::new();
     for line in lines {
         let line = line?;
         let path = line["path"].as_str().map(PathBuf::from);
@@ -106,13 +122,13 @@ pub(super) fn unpack(bytes: &[u8]) -> Result<Bundle, String> {
             _ => None,
         };
         let data = data.ok_or("a file of the bundle has no content")?;
-        // Neither the same file twice nor a file where another needs a directory.
-        if files
-            .iter()
-            .any(|(had, _)| had.starts_with(&path) || path.starts_with(had))
-        {
+        if clashes(&paths, &path) {
             return Err("two files of the bundle have one path".into());
         }
+        if files.len() == MAX_FILES {
+            return Err("the bundle has too many files".into());
+        }
+        paths.insert(path.clone());
         files.push((path, data));
     }
     let bundle = Bundle {
@@ -286,5 +302,32 @@ fn text_of(content: &Value) -> String {
         }
         part if part["type"] == "text" => part["text"].as_str().unwrap_or_default().into(),
         _ => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_path_clashes_with_its_own_and_what_is_above_or_below() {
+        let paths: BTreeSet<PathBuf> = ["a-b", "a/b/c", "a.b", "d"].map(PathBuf::from).into();
+        for path in ["a", "a/b", "a/b/c", "a/b/c/d", "d/e", "a-b/x"] {
+            assert!(clashes(&paths, Path::new(path)), "{path}");
+        }
+        for path in ["a/b/cc", "a/c", "b", "dd", "a-", "a-b.x"] {
+            assert!(!clashes(&paths, Path::new(path)), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_bundle_of_too_many_files_is_refused() {
+        let mut text =
+            json!({"kimi_session": FORM, "session_id": "s", "workspace": "w"}).to_string();
+        for i in 0..=MAX_FILES {
+            text.push_str(&format!("\n{{\"path\":\"f{i}\",\"text\":\"\"}}"));
+        }
+        let why = unpack(text.as_bytes()).err().unwrap();
+        assert_eq!(why, "the bundle has too many files");
     }
 }
