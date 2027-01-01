@@ -229,3 +229,90 @@ async fn a_newer_landing_stops_a_running_build_that_nothing_else_waits_for() {
         a.worker.active.lock().unwrap().clear();
     }
 }
+
+/// The newer build ends between the stop of the older one and its end.
+#[tokio::test(start_paused = true)]
+async fn a_replaced_build_names_the_newer_one_also_where_that_did_not_run() {
+    let (memory, _) = fleet();
+    let site = Site::new(&memory, LINUX).await;
+    site.control("draining").await;
+    let h = site.h.as_ref();
+    let ((first, old), (second, new)) = (landing_at(1), landing_at(2));
+    site.worker.handle(site.h.clone(), &first).await.unwrap();
+    let mut updates = h.doc_watch(&key(&old)).await.unwrap();
+    while updates.next().await.unwrap().unwrap().value["queue_position"].is_null() {}
+    let settles = memory.gate(&format!("get:{}", key(&old)));
+    site.worker.handle(site.h.clone(), &second).await.unwrap();
+    settles.reached().await;
+    let ended = site.worker.end(h, &new).await.unwrap().value;
+    assert_eq!(ended["status"], "not-run", "{ended}");
+    settles.open();
+    let row = loop {
+        let row = updates.next().await.unwrap().unwrap().value;
+        if row["published"] == true {
+            break row;
+        }
+    };
+    assert_eq!(row["status"], "not-run", "{row}");
+    assert_eq!(row["reason"], landing::replaced_reason(&new), "{row}");
+    assert_eq!(row["superseded_by"], new, "{row}");
+    stop(&site.worker).await;
+}
+
+/// Another process of the host runs the older build, and only it writes the end.
+#[tokio::test(start_paused = true)]
+async fn the_wish_of_the_next_builder_names_the_newer_build() {
+    let (memory, _) = fleet();
+    let site = Site::new(&memory, LINUX).await;
+    let h = site.h.as_ref();
+    let row = packaging(FIRST, "demo", "running", 1);
+    h.doc_create(&key(FIRST), row).await.unwrap();
+    site.worker.ask_end(h, FIRST, Some(NEW)).await.unwrap();
+    let d = get(h, FIRST).await.unwrap();
+    site.worker.finish(h, d, Some("ended")).await.unwrap();
+    let row = get(h, FIRST).await.unwrap().value;
+    assert_eq!(row["reason"], landing::replaced_reason(NEW), "{row}");
+    assert_eq!(row["superseded_by"], NEW, "{row}");
+}
+
+/// The peer has none of the packages, so it could not run the release.
+#[tokio::test(start_paused = true)]
+async fn a_peer_ends_the_replaced_release_of_an_absent_host() {
+    for (status, newer) in [("queued", true), ("running", true), ("queued", false)] {
+        let (memory, clock) = fleet();
+        let a = Site::new(&memory, LINUX).await;
+        let b = Site::new(&memory, MAC).await;
+        let (peer, _busy) = rescuer(&b).await;
+        let h = b.h.as_ref();
+        let mut old = packaging(FIRST, "release", status, 1);
+        old["asked"] = json!({"event":{"kind":"evt.lander.landed","id":"landing-1","body":{
+            "id":FIRST,"repo":"demo","unit":"release","head":"a".repeat(40),
+            "purpose":"artifact","platform":"linux","arch":"x86_64"}}});
+        if status == "running" {
+            old["packed"] = json!([]);
+        }
+        a.h.doc_create(&key(FIRST), old).await.unwrap();
+        if newer {
+            let mut new = packaging(NEW, "release", "queued", 2);
+            new["host"] = MAC.into();
+            h.doc_create(&key(NEW), new).await.unwrap();
+        }
+        let second = chrono::Duration::seconds(1);
+        later(&clock, &b, patience() - second).await;
+        look(&peer, &b.h).await;
+        assert_eq!(get(h, FIRST).await.unwrap().value["status"], status);
+        later(&clock, &b, second).await;
+        look(&peer, &b.h).await;
+        let row = get(h, FIRST).await.unwrap().value;
+        if newer {
+            assert_eq!(row["status"], "not-run", "{row}");
+            assert_eq!(row["reason"], landing::replaced_reason(NEW), "{row}");
+            assert_eq!(row["superseded_by"], NEW, "{row}");
+            assert_eq!(row["published"], true, "{row}");
+        } else {
+            assert_eq!(row["status"], status, "{row}");
+            assert_eq!(row["host"], LINUX, "{row}");
+        }
+        stop(&peer).await;
+    }
+}

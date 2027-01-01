@@ -58,7 +58,8 @@ result and gets none goes back to the queue for the new one.
 
 The new builder answers for the old one's builds. It reads their logs and artifacts from the
 `root`. For an `end` it writes `doc.builder.end.<build>` and waits: the old builder watches
-that document, ends the build and writes its result. If the build went back to the queue
+that document, ends the build and writes its result. Its `by` names the build of a newer
+landing, where that is why. If the build went back to the queue
 meanwhile, the new one ends it. Whoever ends the build deletes the document after that. A
 queued build with such a document ends in place of its start, and a start deletes those of
 builds that have ended.

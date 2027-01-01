@@ -509,6 +509,7 @@ impl Drop for Active<'_> {
         let Self(worker, id) = *self;
         let mut active = worker.active.lock().unwrap();
         active.remove(id);
+        worker.replaced.lock().unwrap().remove(id);
         if !worker.kept.has(id) && !worker.lane.holds(id) {
             worker.slots.without_writer(id, || {
                 worker.live.release(id);

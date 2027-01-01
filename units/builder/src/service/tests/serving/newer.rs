@@ -424,3 +424,54 @@ async fn a_stranded_reservation_does_not_hide_the_newer_build() {
         site.worker.drained().await;
     }
 }
+
+/// hgl-ai#8362. Its steps have passed, and it still frees its checkout.
+#[tokio::test(start_paused = true)]
+async fn a_package_that_is_whole_outlasts_the_stop_for_a_newer_landing() {
+    for replaced in [true, false] {
+        let mut site = Site::new(LINT).await;
+        site.memory.unit("builder", "builder", true);
+        site.h = Arc::new(site.memory.connect("builder.host-a"));
+        {
+            let mut tree = site.script.tree.lock().unwrap();
+            tree.busy = 1;
+            let place = crate::lane::FIRST_POOL_TREE + 1;
+            tree.checkout["key"] = format!("host-a=hgl-ai={place}").into();
+        }
+        let h = site.h.as_ref();
+        let packaging = |id: &str, seq: u64| {
+            let mut r = site.ask(id);
+            r["asked"]["request"]["body"]["purpose"] = "artifact".into();
+            r["purpose"] = "artifact".into();
+            r["landing"] = 12.into();
+            r["landing_seq"] = seq.into();
+            r
+        };
+        let old = packaging(FIRST, 1);
+        let start = async {
+            site.worker.submit(site.h.clone(), old).await.unwrap();
+        };
+        let go = site.hold_phase(&site.script.free, FIRST, start).await;
+        assert_eq!(site.saved(FIRST).await["phase"], "cleanup");
+        if replaced {
+            let new = packaging(SECOND, 2);
+            h.doc_create(&key(SECOND), new).await.unwrap();
+            site.worker.stop_superseded(h).await.unwrap();
+        } else {
+            site.worker.active.lock().unwrap()[FIRST].cancel();
+        }
+        assert!(site.worker.active.lock().unwrap()[FIRST].is_cancelled());
+        go.send(()).unwrap();
+        let row = site.ended(FIRST).await;
+        if replaced {
+            assert_eq!(row["status"], "pass", "{row}");
+            assert!(row["package_present"].is_boolean(), "{row}");
+            assert!(row["superseded_by"].is_null(), "{row}");
+        } else {
+            assert_eq!(row["status"], "not-run", "{row}");
+        }
+        site.worker.quiesce();
+        site.worker.drained().await;
+        assert!(site.worker.replaced.lock().unwrap().is_empty());
+    }
+}

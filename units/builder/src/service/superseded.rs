@@ -127,6 +127,21 @@ impl Worker {
         }
     }
 
+    /// The newer landing's build for which the build `r` was stopped, here or by the next
+    /// builder of this host. That build can have ended since, so this is not looked up again.
+    pub(super) async fn stopped_for(&self, h: &dyn Hub, r: &Value) -> Result<Option<String>> {
+        if !landing::only_landed(r) {
+            return Ok(None);
+        }
+        let id = field(r, "id")?;
+        let by = self.replaced.lock().unwrap().get(id).cloned();
+        if by.is_some() {
+            return Ok(by);
+        }
+        let wish = h.doc_get(&handover::end_doc(id)).await?;
+        Ok(wish.and_then(|d| d.value["by"].as_str().map(str::to_owned)))
+    }
+
     /// Stop the builds of this host that a newer one replaces. Each job writes its own end. A
     /// queued build without a job ends as that begins.
     pub(super) async fn stop_superseded(&self, h: &dyn Hub) -> Result<()> {
@@ -137,12 +152,21 @@ impl Worker {
                 continue;
             };
             let id = field(r, "id")?;
-            let cancel = self.active.lock().unwrap().get(id).cloned();
+            let landed = landing::only_landed(r);
+            let cancel = {
+                let active = self.active.lock().unwrap();
+                let cancel = active.get(id).cloned();
+                // Before the stop. One that somebody else stopped first ends for that.
+                if landed && cancel.as_ref().is_some_and(|c| !c.is_cancelled()) {
+                    self.replaced.lock().unwrap().insert(id.into(), by.clone());
+                }
+                cancel
+            };
             if let Some(cancel) = cancel {
                 tracing::info!(%id, %by, "a newer build replaces this one");
                 cancel.cancel();
             } else if self.held_beside(id) && !self.end_asked(h, id).await? {
-                self.ask_end(h, id).await?;
+                self.ask_end(h, id, landed.then_some(by.as_str())).await?;
             }
         }
         Ok(())

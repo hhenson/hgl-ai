@@ -811,6 +811,7 @@ impl Worker {
         summary: Summary,
         cancel: &Cancel,
     ) -> Result<()> {
+        let id = field(&d.value, "id")?.to_owned();
         let r = &mut d.value;
         // While it ran this was the count of the steps to run.
         r.as_object_mut().unwrap().remove("total_steps");
@@ -824,7 +825,15 @@ impl Worker {
             .extend(portable.as_object().unwrap().clone());
         r.as_object_mut().unwrap().remove("admission");
         if cancel.is_cancelled() {
-            return self.conclude(h, d, Some("ended")).await;
+            // A landing's package that was whole before a newer one stopped the build is kept.
+            let whole = r["status"] == "pass"
+                && self
+                    .insist(h, &id, || self.stopped_for(h, r))
+                    .await?
+                    .is_some();
+            if !whole {
+                return self.conclude(h, d, Some("ended")).await;
+            }
         }
         if h.host().is_some() && r["status"] == "pass" && r["purpose"] == "artifact" {
             r["package_present"] = self.has_package(work(r)).into();

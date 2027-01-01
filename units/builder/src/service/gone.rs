@@ -138,7 +138,7 @@ impl Worker {
         let beside = self.held_beside(id);
         if beside {
             tokio::select! {
-                asked = self.insist(h, id, || self.ask_end(h, id)) => asked?,
+                asked = self.insist(h, id, || self.ask_end(h, id, None)) => asked?,
                 () = self.ended_running() => bail!(STOPS),
             }
         }

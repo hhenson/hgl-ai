@@ -114,8 +114,9 @@ architecture end at once, on whichever host. So does a running one, unless anoth
 build follows it for the same work or a release still to choose its packages may
 need it. A queued artifact is checked again before it starts. A queued submission in
 the ownership record counts even before its build record exists. The older build ends
-as `not-run` and names the newer build. Explicit retries stay, as those that deploy
-asks for.
+as `not-run` and names the newer build. If its host is away for `waits.absent_for`, any
+peer that takes work ends it. One that had passed before its stop keeps the pass.
+Explicit retries stay, as those that deploy asks for.
 Recipe activation uses the dedicated main checkout. Builds arriving during
 the refresh wait without a slot until the recipe has been checked.
 

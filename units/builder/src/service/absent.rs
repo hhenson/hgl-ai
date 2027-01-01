@@ -333,18 +333,27 @@ impl Worker {
             }
             return Ok(());
         }
-        // A release that has chosen its packages is of those very builds, which are only there.
-        if !row["packed"].is_null() {
-            return Ok(());
-        }
         // An earlier attempt here, before the build moved away, must be over.
         if self.active.lock().unwrap().contains_key(id) || self.held_beside(id) || self.kept.has(id)
         {
             return Ok(());
         }
         // Neither needs a builder that could run it.
-        let by = self.superseded(hub, &row).await?;
-        let over = by.is_some() || self.task_over(hub, &row).await?;
+        let ended = match self.superseded(hub, &row).await? {
+            Some(by) => Some((superseded::reason(&by), Some(by), Some("ended"))),
+            None => match self.replaced_landing(hub, &row).await? {
+                Some(by) => Some((landing::replaced_reason(&by), Some(by), None)),
+                None if self.task_over(hub, &row).await? => {
+                    Some((TASK_OVER.into(), None, Some("ended")))
+                }
+                None => None,
+            },
+        };
+        let over = ended.is_some();
+        // A release that has chosen its packages is of those very builds, which are only there.
+        if !over && !row["packed"].is_null() {
+            return Ok(());
+        }
         if !over && sdk_mismatch(&row, here) {
             return Ok(());
         }
@@ -385,19 +394,14 @@ impl Worker {
             }
         }
         carry_attempt(hub, &row, &mut r, resolved, false);
-        if over {
+        if let Some((why, by, cause)) = ended {
             if row["ready_placement"].is_string() {
                 r["ready_placement"] = row["ready_placement"].clone();
             }
-            let why = match by {
-                Some(by) => {
-                    let why = superseded::reason(&by);
-                    r["superseded_by"] = by.into();
-                    why
-                }
-                None => TASK_OVER.into(),
-            };
-            not_run(hub, &mut r, &why, Some("ended"));
+            if let Some(by) = by {
+                r["superseded_by"] = by.into();
+            }
+            not_run(hub, &mut r, &why, cause);
         }
         // On a first visit there is no old attempt here. Any files may
         // already belong to a direct transfer that won during placement.

@@ -174,9 +174,14 @@ impl Worker {
         }
     }
 
-    /// Ask the builder of this host that runs the build `id` to end it.
-    pub(super) async fn ask_end(&self, h: &dyn Hub, id: &str) -> Result<()> {
-        owner::replace(h, &end_doc(id), json!({"id":id})).await?;
+    /// Ask the builder of this host that runs the build `id` to end it. `by`: the build of a
+    /// newer landing that replaces it.
+    pub(super) async fn ask_end(&self, h: &dyn Hub, id: &str, by: Option<&str>) -> Result<()> {
+        let mut wish = json!({"id":id});
+        if let Some(by) = by {
+            wish["by"] = by.into();
+        }
+        owner::replace(h, &end_doc(id), wish).await?;
         Ok(())
     }
 
