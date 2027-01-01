@@ -201,13 +201,20 @@ result or cancellation. For a budget report require `ready_rebuild: true`,
 or a row in `steps` for any step that ran. Only skipped rows may appear.
 Reject a replacement, reused result or note owed on the run. Require
 the refusing tester to match the run host, builder and placed host.
-The recorded limit must exceed the pool. Before linking a successor,
-read the placed build's packed `tests.toml` and verify its digest
-against the run's `recipe_rev`. Apply the frozen plan and the same
-selection and tie rule as Tester. Require both `ready_budget.step`
-and `required_bytes` to match the recomputed step and limit. Reject
-mismatches. If the exact recipe is unavailable, wait for verification
-before linking or starting work. The report stays fixed across
+The recorded limit must exceed the pool. Before writing `replaced.by`
+and `ready_run`, read the placed build's `artifacts/pack/tests.toml`.
+For a remote pack, send `req.builder.artifact` to the placed host
+with the build id and that path. Hash the exact file bytes with SHA-256.
+Read the first eight digest bytes as an unsigned big-endian integer
+and shift right one bit. Compare with the run's `recipe_rev`. The
+build's revision covers its own recipe serialized as JSON.
+
+Apply the frozen plan and the same selection and tie rule as Tester.
+Require `ready_budget.step` and `required_bytes` to match the recomputed
+step and limit. Reject mismatches. Only an unlinked fence waits for
+the exact recipe. The durable link proves this check to every Builder,
+including after restart. Recheck the fence, source, task and candidate
+pair without reading the recipe again. The report stays fixed across
 restarts and later pool changes.
 
 Use `replaced.ready_run` and the single winning `replaced.by` under the
@@ -230,8 +237,12 @@ for a qualifying pair. In `ok/ready-budget-repository.json` the plan
 selects `unit` at 32 GiB and `integration` at 48 GiB. Report 48 GiB
 so the rebuild can serve both. Reject the 32 GiB report in
 `reader-bad/ready-budget-smaller-step.json` against that same recipe.
+In both examples `recipe_rev` 7 stands for the test recipe digest.
+Reader tests substitute the digest of their own packed recipe.
 
-Deploy all readers before enabling Tester to write `ready_budget`.
+Grant Builder the `req.builder.artifact` right before deploying the
+Builder reader. Deploy all readers before enabling Tester to write
+`ready_budget`.
 Every Builder that can select, accept or recover the work must enforce
 the filter and preserve the fence. Readers following the ask must
 recognize both causes. Keep the writer disabled while any older Builder
