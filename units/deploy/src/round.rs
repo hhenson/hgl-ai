@@ -377,7 +377,7 @@ pub async fn serve(h: Arc<dyn Hub>, options: &Options, boot: &restart::Boot) -> 
             cfg.units.get(unit).map(|local| local as &dyn Helper)
         });
         if let Some(path) = turn.await? {
-            local::reboot(&path, &store.host.limits).await?;
+            local::reboot(&local::host(), &path, &store.host.limits).await?;
         }
     }
 }

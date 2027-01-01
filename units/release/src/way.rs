@@ -27,12 +27,12 @@ pub const READS: [u32; 3] = [2, 3, VERSION];
 pub const BASE: &str = "base";
 /// A new row for a landing whose own cannot be read (hgl-ai#5029).
 pub const RENEW: &str = "review-renew";
-const WAYS: [&str; 4] = [BASE, RENEW, SKIP, UNSKIP];
-/// Those that need the question to the owner, or a check after publication.
-const LATER: [&str; 2] = ["publish", "settle"];
+pub const PUBLISH: &str = "publish";
+pub const SETTLE: &str = "settle";
+const WAYS: [&str; 6] = [BASE, RENEW, PUBLISH, SETTLE, SKIP, UNSKIP];
 
 const TEXT: &str = "usage: hgl-ai release override <base REPO COMMIT TAG\
-|review-renew REPO ROW --at REVISION|skip MESSAGE|unskip MESSAGE> --reason REASON [--thread ID] [--id ID] [--wait 5m]\n\
+|publish REPO COMMIT|settle REPO STEP [--run ID]|review-renew REPO ROW --at REVISION|skip MESSAGE|unskip MESSAGE> --reason REASON [--thread ID] [--id ID] [--wait 5m]\n\
 Without --wait, base waits 15m for its answer, and the others 5m.\n\
 ROW is the last part of the document's name: the pull request's number, or the commit.\n\
 A message whose id begins with -- is written --message=ID.";
@@ -47,7 +47,7 @@ pub fn accepts(body: &Value) -> bool {
 pub fn serves(way: &str, version: u32) -> bool {
     match way {
         BASE => (3..=VERSION).contains(&version),
-        RENEW => version == VERSION,
+        RENEW | PUBLISH | SETTLE => version == VERSION,
         _ => false,
     }
 }
@@ -96,15 +96,29 @@ pub fn parse(words: &[&str]) -> Result<Order> {
     let [way, rest @ ..] = words else {
         return Err(usage("override needs a way"));
     };
-    if LATER.contains(way) {
-        return Err(usage(format!(
-            "this version does not serve `{way}` yet (hgl-ai#4357)"
-        )));
-    }
     if !WAYS.contains(way) {
         return Err(usage(format!("{way:?} is not a way of release")));
     }
     let (mut item, options) = match (*way, rest) {
+        (PUBLISH | SETTLE, [repo, target, options @ ..]) if !target.starts_with("--") => {
+            if !is_repo(repo) {
+                return Err(usage(format!("{repo:?} is not a repository name")));
+            }
+            let item = if *way == PUBLISH {
+                if !is_head(target) {
+                    return Err(usage(format!("{target:?} is not a full commit")));
+                }
+                json!({ "repo": repo, "head": target })
+            } else {
+                json!({ "repo": repo, "step": target })
+            };
+            if !accepts(&json!({ "way": way, "item": item, "reason": "any" })) {
+                return Err(usage("settle needs a check- step"));
+            }
+            (item, options)
+        }
+        (PUBLISH, _) => return Err(usage("publish needs a repository and a commit")),
+        (SETTLE, _) => return Err(usage("settle needs a repository and a check- step")),
         (BASE, [repo, commit, tag, options @ ..])
             if ![commit, tag].iter().any(|word| word.starts_with("--")) =>
         {
@@ -143,7 +157,7 @@ pub fn parse(words: &[&str]) -> Result<Order> {
         (_, []) => return Err(usage(format!("{way} needs a message"))),
     };
     let (mut reason, mut thread, mut id, mut wait) = (None, None, None, None);
-    let mut at = None;
+    let (mut at, mut run) = (None, None);
     let mut options = options.iter();
     while let Some(flag) = options.next() {
         let slot = match *flag {
@@ -151,6 +165,7 @@ pub fn parse(words: &[&str]) -> Result<Order> {
             "--thread" => &mut thread,
             "--id" => &mut id,
             "--wait" => &mut wait,
+            "--run" if *way == SETTLE => &mut run,
             "--at" if *way == RENEW => &mut at,
             _ => return Err(usage(format!("unexpected argument {flag:?}"))),
         };
@@ -164,6 +179,12 @@ pub fn parse(words: &[&str]) -> Result<Order> {
     let reason = reason.ok_or_else(|| usage("an override needs --reason"))?;
     if let Some(id) = id.filter(|id| !is_id(id)) {
         return Err(usage(format!("--id {id:?} is not a request id")));
+    }
+    if let Some(run) = run {
+        if !is_id(run) {
+            return Err(usage("--run needs a run id"));
+        }
+        item["id"] = json!(run);
     }
     if *way == RENEW {
         let at = at.ok_or_else(|| usage("review-renew needs --at, the revision of the row"))?;
@@ -207,7 +228,7 @@ pub async fn send(hub: &dyn Hub, order: &Order) -> Result<Done> {
         }
     };
     let (way, item) = (&order.body["way"], &order.body["item"]);
-    let words = ["id", "repo", "row", "head", "tag"].map(|key| &item[key]);
+    let words = ["id", "repo", "row", "head", "tag", "step"].map(|key| &item[key]);
     let words: Vec<&str> = [way]
         .into_iter()
         .chain(words)
@@ -225,6 +246,13 @@ pub async fn send(hub: &dyn Hub, order: &Order) -> Result<Done> {
         State::Accepted => "accepted, its record follows",
     };
     let mut text = format!("{what}: {state} ({id})\n");
+    if way == PUBLISH {
+        writeln!(
+            text,
+            "The release still needs the owner's yes after recheck."
+        )
+        .unwrap();
+    }
     if way == BASE
         && let Some(repo) = item["repo"].as_str()
     {

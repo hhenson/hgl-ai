@@ -1,0 +1,52 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "file.seat.vendors: the seats and their vendors, `contracts/seat/vendors.toml`, read as JSON. New (hgl-ai#8208): v2 has no such file. One `[[vendor]]` for each runtime that has a seat adaptor. Reader check: no two rows have the same `runtime` or the same `program`. The file holds no path of a host and no account.",
+  "type": "object",
+  "properties": {
+    "vendor": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "runtime": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9-]{0,22}$",
+            "description": "The runtime's name, as a binding, an account of the rules and `cmd.seat.describe` give it."
+          },
+          "program": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9-]{0,31}$",
+            "description": "The seat adaptor's program, which is also its unit's name and its table in the host file. Not the vendor's own CLI."
+          },
+          "family": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9-]{0,22}$",
+            "description": "The family of the vendor's own models, as `provider` of `evt.roles.run` has it. The family of a model that a seat runs is the rules' (`models`), not this."
+          },
+          "login_dir": {
+            "type": "string",
+            "pattern": "^[A-Z][A-Z0-9_]{0,63}$",
+            "description": "The environment variable that points the vendor's CLI at a login's directory, as `login_dir.name` of `cmd.seat.describe`. Absent: the adaptor keeps no login outside the CLI's default place (`login_dir.available` of `cmd.seat.describe` is false), and the OS user has one login, in the adaptor's home: `home` of the adaptor's table in the host file, by default the OS user's."
+          },
+          "login_files": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^\\.?[A-Za-z0-9_-][A-Za-z0-9._-]*(/\\.?[A-Za-z0-9_-][A-Za-z0-9._-]*)*$"
+            },
+            "description": "The files in which the CLI keeps a sign-in, each that it may use: relative to the login's directory, or to the adaptor's home, as `login_dir` says, where that is absent. Not each has to be there, and a CLI can name one otherwise for another region. It grants nothing: what a run may read is `login_files` of `cmd.seat.where`. Absent: none is known."
+          }
+        },
+        "required": [
+          "runtime",
+          "program",
+          "family"
+        ]
+      },
+      "description": "The rows. Their order says nothing."
+    }
+  },
+  "required": [
+    "vendor"
+  ]
+}

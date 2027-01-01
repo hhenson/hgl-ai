@@ -37,6 +37,7 @@ use crate::way::{
 
 pub(crate) mod alive;
 mod bucket;
+mod open_files;
 mod ready;
 #[cfg(any(windows, test))]
 pub mod scm;
@@ -389,7 +390,9 @@ impl Service {
     }
 
     /// Take the requests, publish `up` and run until stopped or the hub's streams end.
+    /// First it raises this process's soft limit on open files (kit/README.md, "Open files").
     pub async fn start<U: Unit>(self, unit: U) -> Result<Running> {
+        let open_files = open_files::OpenFiles::raise();
         let ctx = Ctx {
             unit: self.unit.clone(),
             hub: self.hub.clone(),
@@ -473,6 +476,7 @@ impl Service {
             not_ready,
             former: former.clone(),
             stop_for: stop_for.clone(),
+            open_files,
             bucket: Arc::new(std::sync::Mutex::new(bucket)),
         };
         let task = tokio::spawn(async move {
@@ -824,6 +828,7 @@ struct Runner<U> {
     /// What a former process of the unit still holds.
     former: Former,
     stop_for: stopping::StopFor,
+    open_files: open_files::OpenFiles,
     /// A reader has it too and asks for none.
     bucket: Arc<std::sync::Mutex<bucket::Bucket>>,
 }
@@ -1087,6 +1092,7 @@ impl<U: Unit> Runner<U> {
                 not_ready: self.not_ready.clone(),
                 former: self.former.clone(),
                 stop_for: self.stop_for.clone(),
+                open_files: self.open_files.clone(),
                 bucket: self.bucket.clone(),
             };
             if let Some(hub) = d.instance.take() {
@@ -1872,6 +1878,7 @@ impl<U: Unit> Runner<U> {
         checks.extend(self.alive.check());
         checks.extend(self.not_ready.as_ref().and_then(ready::Trouble::check));
         checks.extend(self.stop_for.check());
+        checks.extend(self.open_files.check());
         let mut bucket = (self.bucket.lock()).unwrap_or_else(std::sync::PoisonError::into_inner);
         checks.push(bucket.check());
         drop(bucket);
