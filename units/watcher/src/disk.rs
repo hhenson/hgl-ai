@@ -127,7 +127,7 @@ pub struct HostTree {
     pub build_bytes: Option<u64>,
 }
 
-/// Extract tree sizes from a `doc.state.host.v1` document.
+/// Extract tree sizes from a `doc.state.host` document, v1 or v2: both have these fields.
 pub fn trees_from_host(doc: &Value) -> Vec<HostTree> {
     let Some(host) = doc["host"].as_str() else {
         return Vec::new();

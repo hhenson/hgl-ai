@@ -2619,6 +2619,57 @@ async fn placement_entries_override_and_fall_back_individually() {
 }
 
 #[tokio::test]
+async fn each_host_example_of_v1_and_v2_is_taken_and_a_document_of_neither_is_refused() {
+    const IDS: [&str; 2] = ["doc.state.host.v1", "doc.state.host.v2"];
+    let (mem, _) = MemoryHub::scripted();
+    let hub: Arc<dyn Hub> = Arc::new(mem.connect("watcher"));
+    mem.connect("rules")
+        .doc_create("doc.rules.rules", json!({}))
+        .await
+        .unwrap();
+    let state = mem.connect("state");
+    let (mut good, mut bad) = (Vec::new(), Vec::new());
+    for (v, id) in IDS.iter().enumerate() {
+        let dir = format!("state/{id}.examples/");
+        let before = (good.len(), bad.len());
+        for (path, text) in inputs::CONTRACTS.iter() {
+            let Some(file) = path.strip_prefix(&dir) else {
+                continue;
+            };
+            let value: Value = serde_json::from_str(text).unwrap();
+            let name = file.trim_end_matches(".json").replace('/', "-");
+            let key = format!("doc.state.host.v{}-{name}", v + 1);
+            if file.starts_with("ok/") {
+                good.push(key.clone());
+            } else if schema::first(&IDS, &value).is_none() {
+                bad.push(key.clone());
+            } else {
+                // Bad as one version and good as the other.
+                continue;
+            }
+            state.doc_create(&key, value).await.unwrap();
+        }
+        assert!(good.len() > before.0 && bad.len() > before.1, "{id}");
+    }
+    for key in &good {
+        assert_eq!(service::read_doc(hub.clone(), key.clone()).await, Ok(()));
+    }
+    for key in &bad {
+        let refused = service::read_doc(hub.clone(), key.clone()).await;
+        assert!(refused.is_err(), "{key}");
+    }
+    let (_, picture) = service::check_once(hub.as_ref()).await.unwrap();
+    assert_eq!(picture.hosts.len(), good.len());
+    let err = cmd::run_check(hub.as_ref()).await.unwrap_err().to_string();
+    for key in &bad {
+        assert!(err.contains(&format!("{key}: expected")), "{key}: {err}");
+    }
+    for key in &good {
+        assert!(!err.contains(&format!("{key}:")), "{key}: {err}");
+    }
+}
+
+#[tokio::test]
 async fn disk_output_uses_the_current_rules_count() {
     let (mem, clock) = MemoryHub::scripted();
     let watcher = mem.connect("watcher");
@@ -2638,11 +2689,19 @@ async fn disk_output_uses_the_current_rules_count() {
                 "host": "host-a", "updated_at": utc_stamp(clock.now()),
                 "folded": {"place": 1, "id": "h1"},
                 "trees": [
+                    {"kind": "task", "key": "host-a=demo=1", "task": {"repo": "demo", "issue": 1}, "review": false, "size_bytes": 500_000_000, "build_bytes": null},
                     {"kind": "main", "key": "host-a=large", "repo": "large", "size_bytes": 4_000_000_000_u64, "build_bytes": 3_000_000_000_u64},
                     {"kind": "main", "key": "host-a=small", "repo": "small", "size_bytes": 3_000_000_000_u64, "build_bytes": 2_000_000_000_u64}
                 ]
             }),
         )
+        .await
+        .unwrap();
+
+    // v1 leaves out idle task trees, so its trees are in no list.
+    let old = state_example("state/doc.state.host.v1.examples/ok/with-trees.json");
+    mem.connect("state")
+        .doc_create("doc.state.host.build-1", old)
         .await
         .unwrap();
 
@@ -2658,6 +2717,7 @@ async fn disk_output_uses_the_current_rules_count() {
     let with_default = cmd::run_check(&watcher).await.unwrap().text;
     assert!(with_default.contains("host-a=large"));
     assert!(with_default.contains("host-a=small"));
+    assert!(!with_default.contains("hgl-ai#173"), "{with_default}");
 }
 
 #[tokio::test]

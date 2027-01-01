@@ -89,8 +89,11 @@ async fn the_service() {
     report.assert_clean();
 }
 
+/// Bad as `doc.state.host.v2`, and good as v1, which has the same key and names no version.
+const BAD_V2_GOOD_V1: [&str; 2] = ["main-with-string-user", "task-with-forged-seat"];
+
 /// Every consumed document contract (`doc.*` in `unit.toml`): all `ok` examples accepted
-/// (with unknown fields) and all `bad` examples refused.
+/// (with unknown fields) and all `bad` examples refused, but for [`BAD_V2_GOOD_V1`].
 #[tokio::test]
 async fn the_consumed_documents() {
     let dir = staged();
@@ -100,8 +103,19 @@ async fn the_consumed_documents() {
             .key("doc.rules.v2", "rules")
             .key("doc.scheduler.heartbeat.v1", "");
     };
-    let report =
+    let mut report =
         contract::documents_with(&roots(dir.path()), &unit, prepare, service::read_doc).await;
+    for name in BAD_V2_GOOD_V1 {
+        let path = format!("state/doc.state.host.v2.examples/bad/{name}.json");
+        assert!(
+            schema::accepts("doc.state.host.v1", &example(&path)),
+            "{name}"
+        );
+        let read = format!("the unit reads doc.state.host.bad-{name}, which is bad");
+        let before = report.findings.len();
+        report.findings.retain(|f| !f.ends_with(&read));
+        assert_eq!(report.findings.len() + 1, before, "{name}");
+    }
     report.assert_clean();
 }
 
