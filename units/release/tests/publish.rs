@@ -1110,6 +1110,66 @@ async fn a_branch_waiver_cannot_skip_the_dry_run_on_a_tag_after_restart() {
     assert!(!has(&run, "workflow"));
 }
 
+/// The branch's rehearsal passed, and the list asks for one on the tag before the owner's yes.
+#[tokio::test]
+async fn a_rehearsal_on_the_branch_is_none_on_the_tag_after_restart() {
+    use hgl_ai_release::list::Rehearsal;
+    let mut case = Case::new("owner").await;
+    let asked = case.look().await;
+    assert_eq!(asked["state"], "asked", "{asked}");
+    assert_eq!(step(&asked, "rehearsal")["state"], "done");
+    let list = std::sync::Arc::get_mut(&mut case.bench.list).unwrap();
+    let entry = list.releases.iter_mut().find(|r| r.repo == "hgraph");
+    entry.unwrap().rehearsal = Rehearsal::Tag;
+    // The question names the rehearsal no more, so it is asked anew.
+    let anew = case.look().await;
+    assert_eq!(anew["state"], "asked", "{anew}");
+    assert_ne!(anew["question"]["id"], asked["question"]["id"]);
+    case.answers(json!({"session":"ses-1"})).await;
+    let run = case.look().await;
+    assert_eq!(step(&run, "tag")["state"], "done", "{run}");
+    assert_eq!(step(&run, "rehearsal")["state"], "open", "{run}");
+    assert!(!has(&run, "workflow"), "{run}");
+    let made = [case.tagged(), format!("start {FLOW}")];
+    assert_eq!(case.calls(), made);
+
+    // The tag's own pass counts, also after a restart, and is asked for once.
+    case.out(|out| {
+        let dry = out.runs.iter_mut().find(|r| r.event == "workflow_dispatch");
+        dry.unwrap().ends = Some("success");
+    });
+    for _ in 0..2 {
+        let run = case.after(1).await;
+        assert_eq!(step(&run, "rehearsal")["state"], "done", "{run}");
+        assert_eq!(step(&run, "workflow")["state"], "open", "{run}");
+        assert_eq!(case.calls(), made);
+    }
+}
+
+/// The list asks for the dry run on the tag while the run is stopped at a check.
+#[tokio::test]
+async fn a_check_is_not_settled_while_the_tag_has_no_rehearsal_of_its_own() {
+    use hgl_ai_release::{list::Rehearsal, prepare::Waiver};
+    let mut case = Case::new("none").await;
+    case.out(|out| out.ends = vec!["success"]);
+    case.look().await;
+    let run = case.after(60).await;
+    assert_eq!(run["stop"]["step"], "check-pypi", "{run}");
+    assert!(shown(&case.bench).await.contains("override settle"));
+    let list = std::sync::Arc::get_mut(&mut case.bench.list).unwrap();
+    let entry = list.releases.iter_mut().find(|r| r.repo == "hgraph");
+    entry.unwrap().rehearsal = Rehearsal::Tag;
+    assert!(!shown(&case.bench).await.contains("override settle"));
+    let request = Waiver::Settle {
+        step: "check-pypi",
+        run: Some("ask-1"),
+    };
+    let preparer = case.bench.preparer();
+    let settled = preparer.waive("skip", "hgraph", request).await.unwrap();
+    assert!(settled.is_err());
+    assert_eq!(case.bench.run("hgraph").await, run);
+}
+
 #[tokio::test]
 async fn a_cleared_blocker_still_names_the_waiver_on_the_question_and_event() {
     cleared_blocker(true).await;

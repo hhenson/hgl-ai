@@ -740,6 +740,36 @@ async fn each_archive_has_its_own_checksum_and_bundle() {
     assert!(w.told().is_empty());
 }
 
+/// The digest is right each time. The step for the formula refuses the same files.
+#[tokio::test]
+async fn verify_wants_a_checksum_file_to_name_its_own_archive() {
+    let w = World::new();
+    let side = format!("{}.sha256", archive(ARM));
+    let held = String::from_utf8(w.read(&side)).unwrap();
+    let more = format!("{} {}\n", held.trim_end(), archive(INTEL));
+    let unnamed = held.split(' ').next().unwrap();
+    for bad in [&held.replace(ARM, INTEL), &more, unnamed] {
+        w.write(&side, bad);
+        let why = w.bad(&Step::Verify).await;
+        assert!(why.contains(&archive(ARM)) && w.told().is_empty(), "{why}");
+    }
+    w.write(&side, &held.replace("  ", " *"));
+    w.good(&Step::Verify).await;
+}
+
+#[tokio::test]
+async fn a_release_whose_checksum_file_names_another_archive_is_not_all_out() {
+    let w = World::new();
+    w.whole(false, "present");
+    assert_eq!(w.plan().await, (true, false, String::new()));
+    let side = format!("{}.sha256", archive(ARM));
+    let held = String::from_utf8(w.read(&side)).unwrap();
+    w.write(&side, &held.replace(ARM, INTEL));
+    w.whole(false, "present");
+    let why = w.bad(&Step::Plan).await;
+    assert!(why.contains("the owner decides"), "{why}");
+}
+
 #[tokio::test]
 async fn files_that_were_not_verified_reach_no_release() {
     let w = World::verified().await;
