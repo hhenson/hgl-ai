@@ -604,7 +604,7 @@ async fn a_stored_bad_builder_host_can_be_removed_and_blocks_no_other_edit() {
 
 /// hgl-ai#8511: the figures come from the schema, so that the next one is covered too.
 #[tokio::test]
-async fn a_figure_by_host_and_name_takes_no_name_that_cannot_exist() {
+async fn a_figure_by_host_and_repository_takes_no_repository_that_cannot_exist() {
     let (_, ctx) = fixture();
     let mut seen = Vec::new();
     for section in ["builder", "roles"] {
@@ -612,6 +612,14 @@ async fn a_figure_by_host_and_name_takes_no_name_that_cannot_exist() {
             let Some(of_name) = shape["additionalProperties"].get("additionalProperties") else {
                 continue;
             };
+            let below = validate::below_host(shape);
+            assert!(
+                below.is_some(),
+                "{section}.{figure}: its description must say what is below the host"
+            );
+            if below != Some(validate::Below::Repository) {
+                continue;
+            }
             let value = match of_name["type"].as_str() {
                 Some("boolean") => json!(true),
                 Some("integer") => json!(1),
@@ -624,7 +632,7 @@ async fn a_figure_by_host_and_name_takes_no_name_that_cannot_exist() {
             let edit = set(&format!("bad-{figure}"), section, bad);
             let refused = Rules.request(&ctx, &edit).await;
             assert_eq!(refused.state, State::Refused, "{section}.{figure}");
-            let why = format!("invalid name below a host in {section}.{figure}");
+            let why = format!("invalid repository name in {section}.{figure}");
             assert!(format!("{refused:?}").contains(&why), "{refused:?}");
             assert_eq!(current(&ctx).await[section], good);
             seen.push(figure.as_str());
@@ -659,6 +667,21 @@ async fn a_stored_bad_repository_can_be_removed_and_blocks_no_other_edit() {
         current(&ctx).await["builder"],
         json!({"cargo_incremental":{"host-1":{"demo":true}}})
     );
+}
+
+/// By its contract the key of an edit cannot name such a repository, so a write of the
+/// section removes it.
+#[tokio::test]
+async fn a_stored_bad_test_slots_repository_goes_with_a_write_of_the_section() {
+    let (_, ctx) = fixture();
+    let stored = json!({"builder":{"test_slots":{"host-1":{"bad/repo":1,"demo":2}}}});
+    ctx.hub.doc_create(RULES, stored).await.unwrap();
+    let pair = |repo: &str| format!("builder.test_slots.host-1.{repo}");
+    ok(&ctx, &set("beside", &pair("demo"), json!(3))).await;
+    refuse(&ctx, &set("pair", &pair("bad/repo"), Value::Null)).await;
+    let good = json!({"test_slots":{"host-1":{"demo":3}}});
+    ok(&ctx, &set("section", "builder", good.clone())).await;
+    assert_eq!(current(&ctx).await["builder"], good);
 }
 
 #[tokio::test]

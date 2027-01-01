@@ -306,26 +306,46 @@ pub fn warnings(doc: &Value, keys: &Value) -> Vec<String> {
     lines
 }
 
-/// Per-host figures are read by host name. Where the schema has a map below the host, its
-/// keys are repositories, steps or peers, and each of these is a valid repository name.
-/// A stored invalid key can be left in place or removed. Figures this version does not
-/// know are left alone.
+/// What the keys below the host are in a figure that the schema has as a map of maps. The
+/// contracts' schemas have no word for the keys of a map, so the description says it.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Below {
+    Repository,
+    Step,
+    Peer,
+}
+
+/// `None` is a figure without such a map, or one whose description does not say. A test
+/// refuses the second.
+pub(crate) fn below_host(shape: &Value) -> Option<Below> {
+    shape["additionalProperties"].get("additionalProperties")?;
+    let says = text(&shape["description"]).to_ascii_lowercase();
+    [
+        ("by host then repository", Below::Repository),
+        ("by host, then step name", Below::Step),
+        ("by host then configured peer", Below::Peer),
+    ]
+    .into_iter()
+    .find_map(|(words, below)| says.contains(words).then_some(below))
+}
+
+/// Per-host figures are read by host name, and those by host and repository by both. A
+/// stored invalid key can be left in place or removed. Figures this version does not know
+/// are left alone.
 fn figure_hosts(section: &str, doc: &Value, old: &Value) -> Result<()> {
     for (figure, shape) in map(&schema::sections()[section]["properties"]) {
-        let by_name = shape["additionalProperties"]
-            .get("additionalProperties")
-            .is_some();
+        let by_repo = below_host(shape) == Some(Below::Repository);
         for (host, v) in map(&doc[section][figure]) {
             let stored = &old[section][figure][host];
             ensure!(
                 hub::is_host(host) || old[section][figure].get(host) == Some(v),
                 "{section}.{figure} needs a host name: 1 to 32 of a-z, 0-9 and -, not - first"
             );
-            if by_name {
-                for (name, v) in map(v) {
+            if by_repo {
+                for (repo, v) in map(v) {
                     ensure!(
-                        hub::is_repo(name) || stored.get(name) == Some(v),
-                        "invalid name below a host in {section}.{figure}"
+                        hub::is_repo(repo) || stored.get(repo) == Some(v),
+                        "invalid repository name in {section}.{figure}"
                     );
                 }
             }

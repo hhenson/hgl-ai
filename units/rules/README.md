@@ -119,10 +119,12 @@ Set `lander.figures.FIELD` to an integer within the limits of `doc.rules.v2`, su
 train. It applies to the whole service. The owner and the operator may set it, and null
 removes that figure alone. An unknown field is refused by name.
 
-The key of a `builder` figure is a host name (`build-1`, not `build_1`). In a map below
-a host, as in `builder.cargo_incremental`, each key must be a valid repository name.
+The key of a `builder` figure is a host name (`build-1`, not `build_1`). Where a
+figure is by host then repository, such as `builder.cargo_incremental`, the second key
+is a repository name.
 Edits and reverts may not add or change another key. A stored one can be
-removed and blocks no other edit.
+removed and blocks no other edit. A write of the whole section removes an invalid
+repository of `builder.test_slots`.
 
 Set `roles.cargo_build_jobs.HOST` for Cargo jobs or
 `roles.rust_test_threads.HOST` for Rust test threads in an implementor's turn.
