@@ -29,7 +29,7 @@
       "description": "Added (hgl-ai#6509). For a placed Ready pass, testers ensure one durable automatic release run for the build, even when its host disappeared before claiming it. Only that host executes it. Without ready_budget, after peer_grace_seconds of absence by the tester takeover rule, a peer rechecks absence and atomically ends the pending run as not-run with this flag at its current revision. With ready_budget (hgl-ai#7812), the placed tester makes that write on refusal without waiting for absence. A completed result or newer claim wins against either write. Never set it for a cancelled, ended or replaced task or work. Keep the build, asked.event and original ask id. The flag and its cause are permanent. No later claim, result, test note or retry against those artifacts may count. The coordinator leaves this not-run to the builders, which reconcile the document even if its event is lost (doc.builder.build.v2 replaced.ready_run)."
     },
     "ready_budget": {
-      "description": "Added (hgl-ai#7812). The placed tester refused a selected runnable step whose explicit memcap_gb exceeded its step pool. Write this object with ready_rebuild and the not-run end in one revision. Give the step, both figures and the recipe line in reason. Readers reject the report without ready_rebuild true, status not-run, ended_at and reason, or with a result, replacement or note owed. See contracts/README.md, Placed Ready recovery.",
+      "description": "Added (hgl-ai#7812). Before any step starts, the placed tester checks the frozen release plan. If the largest explicit memcap_gb among selected runnable steps exceeds the pool, report that step. Write this object with ready_rebuild and the not-run end in one revision. Give the step, both figures and the recipe line in reason. Readers reject the report without ready_rebuild true, status not-run, ended_at and reason, or with tests, any steps row other than skipped, a result, replacement or note owed. See contracts/README.md, Placed Ready recovery.",
       "type": "object",
       "properties": {
         "tester": {
@@ -38,7 +38,7 @@
         },
         "step": {"$ref": "../builder/summary.v1.schema.json#/properties/steps/items/properties/name"},
         "required_bytes": {
-          "description": "The refused step's explicit memcap_gb times 1073741824. Must exceed pool_bytes.",
+          "description": "The largest explicit memcap_gb among selected runnable steps times 1073741824. Must exceed pool_bytes. Report the first step in plan order at that limit.",
           "type": "integer", "minimum": 1, "maximum": 18446744073709551615
         },
         "pool_bytes": {
