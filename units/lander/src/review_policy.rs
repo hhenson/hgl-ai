@@ -1025,42 +1025,12 @@ impl PolicyDoc {
 #[cfg(test)]
 mod retained_tests {
     use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn a_group_keeps_its_full_gate_unless_the_rules_say_otherwise() {
-        let mut doc = PolicyDoc::fixture(DEC14, 1);
-        for (lander, full) in [
-            (Value::Null, true),
-            (json!({}), true),
-            (json!({"write_scoped":true}), true),
-            (
-                json!({"group_proof":{"Demo":"full"},"train_repositories":{"demo":true}}),
-                true,
-            ),
-            (
-                json!({"group_proof":{"other":"compile"},"train_repositories":{"other":false}}),
-                true,
-            ),
-            (json!({"group_proof":{"Demo":"compile"}}), false),
-            (json!({"group_proof":{"demo":"unknown"}}), false),
-            (json!({"group_proof":{"demo":"full","Demo":"full"}}), false),
-            (json!({"group_proof":"full"}), false),
-            (json!({"train_repositories":{"demo":false}}), false),
-        ] {
-            doc.flow = json!({"lander":lander});
-            assert_eq!(doc.full_train("demo"), full, "{}", doc.flow);
-        }
-        doc.flow = Value::Null;
-        assert!(doc.full_train("demo"));
-        doc.rows = Err("no rules".into());
-        assert!(!doc.full_train("demo"));
-    }
     use crate::{
         review_facts::{Change, Fact},
         review_judge::{Outcome, judge},
     };
     use hgl_ai_kit::{Revision, hub::memory::MemoryHub};
+    use serde_json::json;
 
     fn document() -> Doc {
         Doc {
@@ -1092,6 +1062,25 @@ mod retained_tests {
             j.to_string()
                 .contains(&format!("policy r{}", doc.revision()))
         );
+    }
+
+    /// The receiver's own test has every form of the rows (units/forge).
+    #[test]
+    fn the_retained_rules_say_whether_a_group_keeps_its_full_gate() {
+        let mut d = document();
+        assert!(retained(&d, Some(&d)).full_train("demo"));
+        let live: Value = serde_json::from_str(include_str!(
+            "../../../contracts/rules/doc.rules.v2.examples/ok/lander-live.json"
+        ))
+        .unwrap();
+        d.value["lander"] = live["lander"].clone();
+        let rules = retained(&d, Some(&d));
+        assert!(rules.full_train("Demo"));
+        assert!(!rules.full_train("other"));
+        // Rules that were not retained allow nothing.
+        assert!(!retained(&d, None).full_train("demo"));
+        d.value["lander"]["train_repositories"] = json!({"demo":false});
+        assert!(!retained(&d, Some(&d)).full_train("demo"));
     }
 
     #[test]
