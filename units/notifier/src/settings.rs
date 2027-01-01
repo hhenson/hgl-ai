@@ -530,7 +530,10 @@ impl Operating {
             // Reads already in flight may still carry revisions from the old bucket.
             self.generation_floor = self.issued;
         }
-        self.revision = revision;
+        // Errors have no revision and leave the previous document's ordering intact.
+        if rules.is_ok() {
+            self.revision = revision;
+        }
         let rules = rules.map(|doc| doc.map(|doc| Arc::new(doc.value)));
         let settings = self.effective(
             local,
@@ -752,7 +755,7 @@ mod tests {
     #[test]
     fn rules_snapshot_survives_stale_reads_and_restarts_after_absence() {
         let mut operating = Operating {
-            issued: 4,
+            issued: 5,
             ..Operating::default()
         };
         let doc = |revision, title_chars| {
@@ -772,21 +775,28 @@ mod tests {
         };
         snapshot(&mut operating, 2, doc(10, 100), 100);
         snapshot(&mut operating, 1, doc(11, 110), 110);
-        snapshot(&mut operating, 3, doc(10, 100), 110);
-        snapshot(&mut operating, 4, Ok(None), Tuning::default().title_chars);
         snapshot(
             &mut operating,
             3,
+            Err(hgl_ai_kit::HubError::Invalid("rules read failed".into())),
+            110,
+        );
+        snapshot(&mut operating, 4, doc(10, 100), 110);
+        assert!(operating.rules.is_err());
+        snapshot(&mut operating, 5, Ok(None), Tuning::default().title_chars);
+        snapshot(
+            &mut operating,
+            4,
             doc(12, 120),
             Tuning::default().title_chars,
         );
         assert!(matches!(operating.rules, Ok(None)));
-        operating.issued = 5;
-        snapshot(&mut operating, 5, doc(1, 50), 50);
         operating.issued = 6;
-        snapshot(&mut operating, 6, doc(30, 130), 130);
+        snapshot(&mut operating, 6, doc(1, 50), 50);
         operating.issued = 7;
-        snapshot(&mut operating, 7, doc(1, 51), 51);
+        snapshot(&mut operating, 7, doc(30, 130), 130);
+        operating.issued = 8;
+        snapshot(&mut operating, 8, doc(1, 51), 51);
     }
 
     fn table(text: &str) -> Table {
