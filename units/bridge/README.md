@@ -839,6 +839,9 @@ reports a send failure after eight unsuccessful attempts.
   `hgl-ai tree free` for each turn that a document names as its recovery reads it: the
   turn itself, and those whose round end is owed or that a restart ended. The first good
   listing of the trees names the claims that no document does.
+  It names a reader with a tree of its own too, under the task's key (#8167).
+  `evt.bridge.host` has neither these readers nor their paths.
+  Each claim is freed by itself: one that is kept holds back no other of the task.
   A run can outlive its role, so a claim is freed only once nobody holds the locks that
   roles keeps for the task, no process group that roles recorded of a run is there (macOS),
   and on Linux the run’s slice is empty or its launch never started a command. For runs
@@ -846,6 +849,14 @@ reports a send failure after eight unsuccessful attempts.
   unreadable environment keeps the claim unless the process ended, predates the run
   (by its matching boot and start snapshot), or access was denied for another account.
   The claim lock of roles is held while tree is asked.
+  A reader's turn has locks of its own, in the directory of roles' locks and with the same endings:
+  `HOST=REPO=ISSUE=read-ROLE` for a reviewer, and `HOST=REPO=ISSUE=read-topic-NAME` for a topic.
+  These are the ends that tree gives the readers' trees.
+  A reader has them also where it gets the task's tree.
+  Before it asks for the tree, roles writes the turn's ID alone into the reader's claim lock (`.lock`), in place of what is there.
+  Where that lock names the turn, the task's locks say nothing of it, so a writer that goes on does not keep the reader's claim.
+  Where it does not, the turn can be of a roles from before these locks, and the claim waits for the task's locks too.
+  A writer's claim goes by the task's locks alone.
   Nothing starts in the tree until then. Each beat tries again, also after a failure of
   tree, and health (`claims`) names the tree and why. Where tree names another user the
   turn owes no free, and nothing is held for it.
