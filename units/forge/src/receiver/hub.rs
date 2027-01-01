@@ -352,7 +352,17 @@ impl Reader {
         if let Some(land) = tasks.and_then(|t| t.flow.as_ref()) {
             flow::final_rules(land, &rules, rev)
         } else {
-            flow::legacy(&rules, repo)
+            flow::legacy(&rules, repo)?;
+            if tasks.is_some_and(|t| t.group_of_one) {
+                ensure!(
+                    bounds
+                        .iter()
+                        .any(|b| b.subject == flow::RULES && b.after == rev),
+                    "the landing rules changed"
+                );
+                flow::full_train(&rules, repo)?;
+            }
+            Ok(())
         }
     }
 }

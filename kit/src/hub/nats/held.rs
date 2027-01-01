@@ -13,15 +13,18 @@
 //!
 //! The copy goes on from the last message that it was given only where all of this holds,
 //! and is else filled anew:
-//! - the bucket is in the life of which the copy was read, before the read and after it;
+//! - a read stays in one life. Across connections a completed read must first
+//!   prove continuity by finding its exact anchor in the same bucket;
 //! - that message is still at its place, with its time, or a later message of its key came;
 //!   retention only drops a revision after a later one of the same key;
 //! - the hub counts as many keys under the prefix as the copy knows, so none was taken out
-//!   with no marker.
+//!   with no marker; or it names each that the copy knows but for some whose last message was
+//!   a marker, which a sweep takes out (`maintenance/sweep.rs`).
 //!
 //! A read is whole where the bucket stood still meanwhile and as many messages came as the
 //! hub counted. Only then is the state kept, as the copy's own. Where the bucket is written
-//! to, a later message has to show that none was lost, and no state is kept.
+//! to, a later message has to show that none was lost. Such a read can resume
+//! but cannot skip the next read on the strength of the bucket state alone.
 
 use std::collections::HashSet;
 
@@ -76,6 +79,9 @@ trait Bucket: Send {
     async fn state(&mut self) -> Result<State>;
     /// Distinct subjects under the filter, including deletion markers.
     async fn count(&mut self) -> Result<u64>;
+    /// A restore can exchange keys without changing the count.
+    /// None if the pages could not be read at one sequence.
+    async fn directory(&mut self) -> Result<Option<HashSet<String>>>;
     /// Make a new reader, of each message from a sequence on, or of the last of each key.
     /// How many it is to give, as the hub counted them in its store.
     async fn open(&mut self, from: Option<u64>) -> Result<u64>;
@@ -87,23 +93,33 @@ trait Bucket: Send {
     fn unended(&self, why: &str) -> HubError;
 }
 
+/// A read proved by the tail can resume, but only a stable state can skip a read.
+struct Completed {
+    state: State,
+    stable: bool,
+}
+
 /// A copy that follows its bucket.
 struct Following<B> {
     bucket: B,
     /// The life of the bucket of which all in the copy was read.
     life: Option<Life>,
-    /// The bucket's state where the copy is of that state and no other.
-    seen: Option<State>,
+    completed: Option<Completed>,
     /// The last message given: all under the prefix before it was given too, or replaced.
     given: Option<At>,
     /// An initial fill found no subject. There is no anchor to follow yet.
     empty: bool,
+    /// Files could have been restored. A replacement cannot prove continuity.
+    verify_anchor: bool,
     /// The key of the last message given.
     last_key: String,
-    /// Keys whose missing anchor still needs a later message, across interrupted reads.
+    /// Missing anchors and directory entries still owed a delivery, even
+    /// when a pull fails and the next call resumes partway through replay.
     owed: HashSet<String>,
     /// Each key that was given and has a message still, a deletion's marker too.
     keys: HashSet<String>,
+    /// Those of them whose last message was a marker.
+    dead: HashSet<String>,
 }
 
 /// A held set of the documents of `unit` whose keys begin with `under`.
@@ -130,12 +146,14 @@ impl<B: Bucket> Following<B> {
         Self {
             bucket,
             life: None,
-            seen: None,
+            completed: None,
             given: None,
             empty: false,
+            verify_anchor: false,
             last_key: String::new(),
             owed: HashSet::new(),
             keys: HashSet::new(),
+            dead: HashSet::new(),
         }
     }
 
@@ -144,14 +162,22 @@ impl<B: Bucket> Following<B> {
         *copy = HeldCopy::default();
         self.given = None;
         self.empty = false;
+        self.verify_anchor = false;
         self.last_key.clear();
         self.owed.clear();
         self.keys.clear();
+        self.dead.clear();
     }
 
     /// Into the copy as it comes: a read that ends early, or is dropped, is gone on with.
     fn take(&mut self, given: impl IntoIterator<Item = Given>, copy: &mut HeldCopy) {
         for g in given {
+            match &g.change {
+                Change::Key(false) | Change::Document(Ok(None)) => {
+                    self.dead.insert(g.name.clone());
+                }
+                _ => drop(self.dead.remove(&g.name)),
+            }
             match g.change {
                 Change::Key(live) => copy.set_key(&g.name, live),
                 Change::Document(doc) => copy.set(&g.name, doc),
@@ -205,24 +231,89 @@ impl<B: Bucket> Following<B> {
         if !still && !(self.tail(copy).await? && self.still(state, copy).await?.is_some()) {
             return Ok(None);
         }
-        // Only a complete read can show that no later message replaced a missing anchor.
+        // Only a complete read can show that a missing key never arrived.
         if !self.owed.is_empty() {
             self.forget(copy);
             return Ok(None);
         }
-        let known = self.keys.len() as u64;
+        if counted == self.keys.len() as u64 {
+            return Ok(Some(still));
+        }
+        if self.only_markers_went(copy).await? {
+            return Ok(Some(false));
+        }
         // Fewer than it knew: one was taken out. One that is new may have come since the count.
         if counted < knew {
             self.forget(copy);
         }
-        Ok((counted == known).then_some(still))
+        Ok(None)
     }
 
-    /// The bucket's state. A copy read of another life of it is forgotten.
+    /// Whether the hub has each key that the copy knows but for markers, and no other. A
+    /// sweep takes old markers out all through a read, and no document goes with them.
+    ///
+    /// A name can be of a document made since the copy was read, and the copy have an older
+    /// one of that name. So nothing may be written from before the last look for messages
+    /// that the copy lacks until the names are there.
+    async fn only_markers_went(&mut self, copy: &mut HeldCopy) -> Result<bool> {
+        let before = self.bucket.state().await?;
+        if self.life != Some(before.life) || !self.tail(copy).await? {
+            return Ok(false);
+        }
+        let Some(names) = self.bucket.directory().await? else {
+            return Ok(false);
+        };
+        let after = self.bucket.state().await?;
+        if (after.life, after.last) != (before.life, before.last) {
+            return Ok(false);
+        }
+        if !names.is_subset(&self.keys)
+            || self.keys.difference(&names).any(|k| !self.dead.contains(k))
+        {
+            return Ok(false);
+        }
+        self.dead.retain(|k| names.contains(k));
+        self.keys = names;
+        Ok(true)
+    }
+
+    /// A file restore can bring a purged key back before an intact anchor.
+    /// Require every additional name to arrive in replay or refill the copy.
+    async fn can_resume(&mut self, state: &State) -> Result<bool> {
+        let Some(done) = &self.completed else {
+            return Ok(false);
+        };
+        let seen = &done.state;
+        if self.given.is_none()
+            || seen.life.0 != state.life.0
+            || seen.last.0 > state.last.0
+            || seen.first > state.first
+        {
+            return Ok(false);
+        }
+        if done.stable && seen.messages == seen.last.0.saturating_sub(seen.first) + 1 {
+            return Ok(true);
+        }
+        // A moving directory cannot prove continuity. A fresh fill can
+        // still finish under concurrent writes using the tail check.
+        let Some(names) = self.bucket.directory().await? else {
+            return Ok(false);
+        };
+        if !self.keys.is_subset(&names) {
+            return Ok(false);
+        }
+        self.owed.extend(names.difference(&self.keys).cloned());
+        Ok(true)
+    }
+
     async fn ask(&mut self, copy: &mut HeldCopy) -> Result<State> {
         let state = self.bucket.state().await?;
         if self.life != Some(state.life) {
-            self.forget(copy);
+            if self.can_resume(&state).await? {
+                self.verify_anchor = true;
+            } else {
+                self.forget(copy);
+            }
             self.life = Some(state.life);
         }
         Ok(state)
@@ -245,9 +336,12 @@ impl<B: Bucket> Following<B> {
             let mut given = given.into_iter();
             if read == 0 {
                 match given.next() {
-                    Some(first) if first.at == anchor => read = 1,
+                    Some(first) if first.at == anchor => {
+                        self.verify_anchor = false;
+                        read = 1;
+                    }
                     None if due > 0 => return Ok(None),
-                    Some(first) if first.at.0 > anchor.0 => {
+                    Some(first) if !self.verify_anchor && first.at.0 > anchor.0 => {
                         self.owed.insert(self.last_key.clone());
                         self.take([first], copy);
                         read = 1;
@@ -304,19 +398,30 @@ impl<B: Bucket> Source for Following<B> {
     async fn catch_up(&mut self, copy: &mut HeldCopy) -> Result<()> {
         let mut state = self.ask(copy).await?;
         // Taken: a read that does not end leaves a copy of no state that was seen.
-        match self.seen.take() {
-            Some(seen) if seen == state => {
-                self.seen = Some(seen);
+        match self.completed.take() {
+            Some(done) if done.stable && done.state == state => {
+                self.completed = Some(done);
                 return Ok(());
             }
             // Nothing was written, and yet it is another: something was taken out.
-            Some(seen) if seen.last == state.last => self.forget(copy),
+            Some(Completed {
+                state: mut seen,
+                stable: true,
+            }) if seen.last == state.last => {
+                seen.life.1 = state.life.1;
+                if seen != state {
+                    self.forget(copy);
+                }
+            }
             _ => {}
         }
         for _ in 0..=REOPENS {
             if let Some(still) = self.read(&mut state, copy).await? {
                 // Only the state that the copy was shown to be of is a short cut.
-                self.seen = still.then_some(state);
+                self.completed = Some(Completed {
+                    state,
+                    stable: still,
+                });
                 return Ok(());
             }
         }
@@ -388,6 +493,19 @@ impl Bucket for Kept {
                 }
             })
             .await
+    }
+
+    async fn directory(&mut self) -> Result<Option<HashSet<String>>> {
+        let Some(names) = self.conn.subject_names(&self.stream, &self.filter).await? else {
+            return Ok(None);
+        };
+        Ok(names
+            .into_iter()
+            .map(|name| {
+                name.strip_prefix(&self.stem)
+                    .map(|key| format!("{}{key}", self.of))
+            })
+            .collect())
     }
 
     async fn open(&mut self, from: Option<u64>) -> Result<u64> {
@@ -499,11 +617,15 @@ mod tests {
         hooks: VecDeque<Hook>,
         /// Written at each pull.
         flood: bool,
+        moving_directory: bool,
+        /// Done as the names are asked for.
+        at_directory: Option<Hook>,
         /// The delivery of this place does not come, and the reader has missed one.
         lost: Option<u64>,
         missed: bool,
         calls: usize,
         deliveries: usize,
+        opens: Vec<Option<u64>>,
     }
 
     type Older = (BTreeMap<u64, (i64, String, Option<Value>)>, (u64, i64));
@@ -622,9 +744,23 @@ mod tests {
             }))
         }
 
+        async fn directory(&mut self) -> Result<Option<HashSet<String>>> {
+            Ok(self.on(|s| {
+                if let Some(hook) = s.at_directory.take() {
+                    hook(s);
+                }
+                if s.moving_directory {
+                    s.put("z", Some(json!(2)));
+                    return None;
+                }
+                Some(s.messages.values().map(|m| m.1.clone()).collect())
+            }))
+        }
+
         async fn open(&mut self, from: Option<u64>) -> Result<u64> {
             Ok(self.on(|s| {
                 s.call();
+                s.opens.push(from);
                 let mut last = BTreeMap::new();
                 for (at, m) in &s.messages {
                     last.insert(m.1.clone(), *at);
@@ -723,6 +859,35 @@ mod tests {
         let names = ["a", "b", "c", "d", "z"];
         let held = names.iter().filter_map(|n| Some((*n, docs.get(*n)?)));
         held.map(row).collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reconnect_checks_the_anchor_and_refills_on_removal() {
+        let fake = Fake::default();
+        let held = fake.held();
+        fake.put("a", 1);
+        let anchor = fake.put("b", 2);
+        let was = held.newest().await.unwrap();
+        for next in [None, Some(3)] {
+            fake.on(|s| {
+                s.opens.clear();
+                s.life.1 += 1;
+            });
+            if let Some(n) = next {
+                fake.put("c", n);
+            }
+            let now = held.newest().await.unwrap();
+            assert!(Arc::ptr_eq(&was["a"], &now["a"]));
+            assert_eq!(now.contains_key("c"), next.is_some());
+            assert_eq!(fake.on(|s| s.opens.clone()), [Some(anchor)]);
+        }
+        fake.on(|s| {
+            s.opens.clear();
+            s.life.1 += 1;
+            s.purge("a");
+        });
+        assert_eq!(values(&held.newest().await.unwrap()), [("b", 2), ("c", 3)]);
+        assert_eq!(fake.on(|s| s.opens[0]), None);
     }
 
     /// Nothing new is one question, something new five, and each reads only what is new.
@@ -845,6 +1010,76 @@ mod tests {
         }
     }
 
+    /// A sweep takes old markers out between the fill and each count after it: the read ends
+    /// all the same, and is not begun anew. A document that goes so is still missed.
+    #[tokio::test]
+    async fn markers_swept_during_a_read_do_not_hold_it_up() {
+        let fake = Fake::default();
+        let held = fake.held();
+        let keys = ["a", "b", "c", "e", "f", "g"];
+        for key in keys {
+            fake.put(key, 1);
+            fake.on(|s| s.put(key, None));
+        }
+        fake.put("d", 1);
+        fake.put("z", 1);
+        // The fill is calls 0 to 4. Then one goes before each call.
+        for (n, key) in keys.into_iter().enumerate() {
+            fake.at(if n == 0 { 5 } else { 0 }, move |s| s.purge(key));
+        }
+        assert_eq!(values(&held.newest().await.unwrap()), [("d", 1), ("z", 1)]);
+        let opens = fake.on(|s| std::mem::take(&mut s.opens));
+        assert_eq!(opens.iter().filter(|o| o.is_none()).count(), 1, "{opens:?}");
+
+        fake.on(|s| s.hooks.clear());
+        fake.on(|s| s.put("m", None));
+        held.newest().await.unwrap();
+        fake.on(|s| {
+            s.purge("m");
+            s.purge("d");
+        });
+        fake.put("z", 2);
+        assert_eq!(values(&held.newest().await.unwrap()), [("z", 2)]);
+    }
+
+    /// A document is deleted and its marker swept, and it is made again in the read, at
+    /// each point of it: the copy does not give the one that was gone as the read began.
+    #[tokio::test]
+    async fn a_name_made_again_is_not_the_document_that_was_swept() {
+        for n in 0..16 {
+            let fake = Fake::default();
+            let held = fake.held();
+            fake.put("a", 1);
+            fake.put("z", 1);
+            held.newest().await.unwrap();
+            fake.on(|s| {
+                s.put("a", None);
+                s.purge("a");
+            });
+            fake.put("z", 2);
+            let again = |s: &mut Stream| {
+                s.put("a", Some(json!(2)));
+            };
+            match n {
+                0 => fake.on(|s| s.at_directory = Some(Box::new(again))),
+                n => fake.at(n - 1, again),
+            }
+            let docs = held.newest().await.unwrap();
+            let is = values(&docs);
+            assert!(
+                is == [("a", 2), ("z", 2)] || is == [("z", 2)],
+                "{n}: {is:?}"
+            );
+            fake.on(|s| s.hooks.clear());
+            let want = if fake.on(|s| s.messages.values().any(|m| m.1 == "a")) {
+                vec![("a", 2), ("z", 2)]
+            } else {
+                vec![("z", 2)]
+            };
+            assert_eq!(values(&held.newest().await.unwrap()), want, "{n}");
+        }
+    }
+
     /// One revision taken out by hand, with nothing written since: the one before it counts.
     #[tokio::test]
     async fn a_revision_taken_out_gives_the_one_before() {
@@ -889,18 +1124,79 @@ mod tests {
         for by in [By::Hub, By::Files] {
             let fake = Fake::default();
             let held = fake.held();
-            for key in ["a", "b", "z"] {
+            for key in ["c", "a", "b", "z"] {
                 fake.put(key, 1);
             }
             let older = fake.on(|s| s.older());
             fake.on(|s| s.purge("a"));
-            assert_eq!(values(&held.newest().await.unwrap()), [("b", 1), ("z", 1)]);
+            assert_eq!(
+                values(&held.newest().await.unwrap()),
+                [("b", 1), ("c", 1), ("z", 1)]
+            );
             fake.on(|s| s.put_back(older, by));
             fake.on(|s| s.purge("b"));
             fake.put("z", 2);
             let docs = held.newest().await.unwrap();
-            assert_eq!(values(&docs), [("a", 1), ("z", 2)], "{by:?}");
+            assert_eq!(values(&docs), [("a", 1), ("c", 1), ("z", 2)], "{by:?}");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_restored_key_before_the_anchor_is_due_even_after_an_interruption() {
+        for interrupt in [false, true] {
+            let fake = Fake::default();
+            let held = fake.held();
+            for key in ["c", "a", "b", "z"] {
+                fake.put(key, 1);
+            }
+            let older = fake.on(|s| s.older());
+            fake.on(|s| s.purge("a"));
+            held.newest().await.unwrap();
+            fake.on(|s| s.put_back(older, By::Files));
+            fake.put("z", 2);
+            if interrupt {
+                // Accept a batch, then lose a delivery on the next pull.
+                fake.put("c", 2);
+                let lost = fake.put("c", 3);
+                fake.put("d", 1);
+                fake.on(|s| s.lost = Some(lost));
+                assert!(matches!(
+                    held.newest().await,
+                    Err(HubError::Unreachable { .. })
+                ));
+                fake.on(|s| {
+                    s.lost = None;
+                    s.purge("b");
+                });
+                assert_eq!(
+                    values(&held.newest().await.unwrap()),
+                    [("a", 1), ("c", 3), ("d", 1), ("z", 2)]
+                );
+            } else {
+                assert_eq!(
+                    values(&held.newest().await.unwrap()),
+                    [("a", 1), ("b", 1), ("c", 1), ("z", 2)]
+                );
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_moving_directory_falls_back_to_a_fresh_fill() {
+        let fake = Fake::default();
+        let held = fake.held();
+        for key in ["c", "a", "z"] {
+            fake.put(key, 1);
+        }
+        fake.on(|s| s.purge("a"));
+        held.newest().await.unwrap();
+        fake.on(|s| {
+            s.opens.clear();
+            s.life.1 += 1;
+            s.moving_directory = true;
+        });
+        assert_eq!(values(&held.newest().await.unwrap()), [("c", 1), ("z", 2)]);
+        assert_eq!(fake.on(|s| s.opens[0]), None);
     }
 
     /// The marker of a deletion is written as the read begins and is lost on its way, with
@@ -1089,7 +1385,7 @@ mod tests {
 
     /// A writer that is never still holds nothing up: one more delivery shows that none
     /// before it was lost.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn writes_after_a_read_do_not_hold_it_up() {
         let fake = Fake::default();
         let held = fake.held();
@@ -1104,6 +1400,13 @@ mod tests {
         }
         let (calls, docs) = fake.newest(&held).await;
         assert_eq!((calls, values(&docs)), (8, vec![("a", 2), ("b", 3)]));
+        let anchor = fake.on(|s| {
+            s.opens.clear();
+            s.life.1 += 1;
+            s.last.0
+        });
+        assert_eq!(values(&held.newest().await.unwrap()), values(&docs));
+        assert_eq!(fake.on(|s| s.opens.clone()), [Some(anchor)]);
     }
 
     /// Written without an end, each pull is full: an error in a bounded number of calls,

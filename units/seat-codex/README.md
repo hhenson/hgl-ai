@@ -21,7 +21,8 @@ sign-in), `cleanup_timeout` (`5s`, for the CLI's killed process group to go), `d
 zero `usage_timeout`, `login_timeout`, `cleanup_timeout` or `drain_timeout` stops no command:
 the last good value stays in force, kept in `.hgl-settings.json` in the logins root, and
 `health` warns. A command that updates that file reads the host file again under a lock, so an
-older value never replaces a newer one.
+older value never replaces a newer one. `keep_transcripts` is kept under the same lock, in
+`.keep_transcripts`.
 
 Each invocation reads the host file for its effective settings. The bridge reads
 `doc.rules.v2` for its own decisions, but its adaptor calls supply no rules
@@ -29,7 +30,9 @@ record. The `seat_codex` and `usage` entries in that document therefore have no
 effect on seat-codex. The login directories, program identity and account
 credentials are controlled by the local account and host configuration.
 
-Device sign-in uses a fresh private `CODEX_HOME` under the selected account.
+Device sign-in uses a fresh private `CODEX_HOME` under the selected account, `.device-*`,
+and holds a lock on it. The next sign-in removes those that a killed one left, and `health`
+warns of them.
 Only a successful challenge with a new valid file replaces the account's
 `auth.json`, under a per-login lock (`.auth.lock`), and updates every existing
 binding's copy. Each explicit sign-in records its generation in `.auth.gen` and
@@ -91,10 +94,12 @@ still reads the limits in the kept ones.
 - A new time holds for what is there already; `0d` keeps nothing.
 - With a bad value the last good one stays in force (`<logins>/.keep_transcripts`), and
   `health` shows both. Where that file is there and cannot be read, nothing is deleted until
-  the setting is corrected.
+  the setting is corrected. Nor is anything deleted by a good value that cannot be kept there: `forget` then keeps
+  the transcript also with `0d`.
 - What is kept is a checked copy, made in `sessions/.ending/` where no turn can write, and
   moved to `.ended/` when it is whole. So `forget` needs the room for it, and fails and can
-  be repeated without. The next `forget` of a binding clears what one that was cut off left.
+  be repeated without: its error names the step, and a repeat notes the session in
+  `.forgotten/` once. The next `forget` of a binding clears what one that was cut off left.
   One `forget` of a login runs at a time, and `usage` does not read `sessions/.ending/`.
 - An earlier version refuses the key and deletes none of these: before a roll back, take the
   key out of the host file and remove `sessions/.ended/` and
@@ -122,7 +127,7 @@ waits for the lock. A lock that cannot be inspected is a warning too.
 and so has one whose limit was reset (#3019). The CLI runs under the login's own
 directory and leaves its state files there. Where it gives no answer, `usage` takes the
 newest applicable rate limits across this login's rollouts, at their own time, and the
-log says why.
+log says why. It reads the 200 newest at most, those of ended tasks among them.
 
 It too gets `--disable apps` and `--disable plugins` (#3687). `app-server` does not take
 `--ignore-user-config` (codex-cli 0.177.4), so it still reads a `config.toml` in the

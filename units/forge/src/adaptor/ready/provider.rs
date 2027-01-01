@@ -454,7 +454,7 @@ impl Ready<'_> {
         }
         let body = json!({
             "title": format!("Task #{}",intent.issue),
-            "body":intent.body(closing),
+            "body":intent.body(closing, self.work.said.as_deref()),
             "head":intent.branch,
             "base":intent.base
         });
