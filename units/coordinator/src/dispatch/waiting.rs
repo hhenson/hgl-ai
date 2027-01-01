@@ -126,8 +126,8 @@ async fn stands(hub: &dyn Hub, entry: &Entry) -> Result<Stands> {
 /// Tasks that wait for each other.
 struct Ring {
     shown: String,
-    /// Each of its tasks with the time of its wait. A wait that ended and came again
-    /// makes another ring.
+    /// Each of its tasks with the first event of its wait. Another wait makes another
+    /// ring.
     links: Vec<String>,
     /// The controller knows of these, or of these and more.
     told: bool,
@@ -221,7 +221,7 @@ async fn ring(hub: &dyn Hub, row: &Row) -> Result<Option<Ring>> {
         .filter_map(|t| Some((*t, &nodes.get(*t)?.wait)));
     let links: Vec<_> = members
         .clone()
-        .map(|(t, w)| format!("{} {}", shown(t), w.since))
+        .map(|(t, w)| format!("{} {}", shown(t), w.first))
         .collect();
     let told = members
         .map(|(_, w)| &w.ring)

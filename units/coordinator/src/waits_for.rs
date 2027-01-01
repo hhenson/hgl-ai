@@ -95,6 +95,9 @@ pub(crate) struct Wait {
     said: Value,
     /// The blocked event.
     pub event: String,
+    /// The first event of this wait. It stays while the same entries are named, and
+    /// tells this wait from any other, also of the same second.
+    pub first: String,
     /// The role of the worker that waits.
     pub role: String,
     /// The last note that gave it work by then. Another one ends the wait.
@@ -155,6 +158,7 @@ impl Wait {
             waits_for: list,
             said,
             event: m.env.id.clone(),
+            first: same.map_or_else(|| m.env.id.clone(), |old| old.first.clone()),
             prior_note: note,
         }
     }

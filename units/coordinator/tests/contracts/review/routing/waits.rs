@@ -678,6 +678,27 @@ async fn rings_that_share_their_tasks_are_told_as_one() {
     }
 }
 
+/// The clock stands still, so `since` does not tell the two waits apart.
+#[tokio::test]
+async fn another_wait_in_the_same_second_makes_another_ring() {
+    let (p, _, ctx) = coding().await;
+    bound_too(&p, &ctx, 41).await;
+    play(&ctx, &waits(&p, "waits-12", json!([on(41)]))).await;
+    play(&ctx, &waits_of(&p, 41, "waits-41", json!([on(12)]))).await;
+    play(&ctx, &follow_up_tick(&p, "known")).await;
+    assert_eq!(told(&p).len(), 1);
+    // The same entries again are the same wait.
+    play(&ctx, &waits_of(&p, 41, "waits-41-again", json!([on(12)]))).await;
+    play(&ctx, &follow_up_tick(&p, "same")).await;
+    assert_eq!(told(&p).len(), 1);
+
+    let list = json!([on(12), on(43)]);
+    play(&ctx, &waits_of(&p, 41, "waits-41-other", list)).await;
+    assert_eq!(told(&p).len(), 2);
+    play(&ctx, &follow_up_tick(&p, "other")).await;
+    assert_eq!(told(&p).len(), 2);
+}
+
 #[tokio::test]
 async fn a_task_that_waits_for_itself_is_told_once() {
     let (p, _, ctx) = coding().await;
