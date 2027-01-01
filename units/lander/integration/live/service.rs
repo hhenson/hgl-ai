@@ -1017,45 +1017,40 @@ fn emptied(hub: &MemoryHub) -> bool {
     last.is_some_and(|w| w.value["asks"] == json!([]))
 }
 
-/// The documents or events of this name that were written.
-fn written(hub: &MemoryHub, name: &str) -> usize {
-    match name.starts_with("doc.") {
-        true => hub.writes().iter().filter(|w| w.name == name).count(),
-        false => stated(hub, name).len(),
-    }
-}
-
-/// The lander stops at each write of a landing in turn: the write fails and
-/// nothing follows it. At its gate request it stops with the answer unread.
-/// The next lander lands the change once.
+/// The lander stops at each write of a landing in turn: the hub holds the write before it is
+/// stored, and the lander ends there, its lease in force. At its gate request it stops with
+/// the answer unread. The next lander lands the change once.
 ///
-/// News can wake the lander before its stop is heard. It then gets over the failed write by
-/// itself, so a landing alone does not say that each write had its turn. One with fewer writes
-/// than the cut lets pass does. The answer is the writes that it made after the ask was taken.
+/// Each try of a write takes one gate of the hub, whatever becomes of it. So a landing that
+/// does not reach the last gate had no write left to stop at. The answer is the writes that
+/// the lander was stopped at.
 async fn stopped_at(point: &str) -> Result<usize> {
+    let write = match point.starts_with("doc.") {
+        true => format!("put:{point}"),
+        false => format!("publish:{point}"),
+    };
     for after in 0.. {
-        let (fleet, hub, idle) = Fleet::watched(Work::Pass).await?;
+        let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
         fleet.publish(&fleet.facts().await?).await?;
         let (lander, running) = fleet.start(fleet.site()).await?;
         let reply = fleet.ask("coordinator", fleet.landing()).await?;
         assert_eq!(reply.state, Said::Accepted);
-        let before = written(&hub, point);
-        if point != GATE {
-            hub.cut(point, after);
+        for _ in 0..after {
+            hub.gate(&write).open();
         }
+        let last = hub.gate(&write);
+        let stopped = async {
+            match point {
+                GATE => hub.until(|h| !stated(h, GATE).is_empty()).await,
+                _ => last.reached().await,
+            }
+        };
         let done = tokio::select! {
             biased;
-            () = hub.until(|h| point == GATE && !stated(h, GATE).is_empty()) => false,
-            () = idle.notified() => false,
+            () = stopped => false,
             () = hub.until(landed) => true,
             ended = lander.work() => panic!("{ended:?}"),
         };
-        let made = written(&hub, point) - before;
-        if !done && point != GATE {
-            let said = health(&fleet).await?;
-            let cut = format!("cut at {point}");
-            assert!(said.contains(&cut), "{point} {after}: {said}");
-        }
         running.stop().await?;
         drop(lander);
         if !done {
@@ -1075,8 +1070,8 @@ async fn stopped_at(point: &str) -> Result<usize> {
         assert_eq!(counted.last(), Some(&json!("landed")), "{point} {after}");
         assert!(counted.len() >= attempts(&fleet.rig.primary).len());
         assert_eq!(counted.iter().filter(|c| **c == "landed").count(), 1);
-        if point == GATE || (done && made < after) {
-            return Ok(made);
+        if done || point == GATE {
+            return Ok(after);
         }
     }
     unreachable!()
@@ -1084,7 +1079,7 @@ async fn stopped_at(point: &str) -> Result<usize> {
 
 #[tokio::test]
 async fn a_lander_stopped_at_a_journal_write_still_lands_once() -> Result<()> {
-    // Attempt, settlement and end, with the refreshes between them: 16 on 2 January 2027.
+    // Attempt, settlement and end, with the refreshes between them.
     let cuts = stopped_at(KEY).await?;
     assert!(cuts >= 8, "{cuts}");
     Ok(())
