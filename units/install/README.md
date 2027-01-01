@@ -100,6 +100,21 @@ the command line.
    before this has the table from its next stage on: `[limits]` with one
    figure is enough.
 
+   On the hub host, `install start` and `doctor` read
+   `install.client.<host>` from `doc.rules.rules` on each invocation using the
+   existing operator connection. `start_health_seconds` overrides the staged wait
+   when no explicit wait is given. Doctor uses `adaptor_seconds`,
+   `command_seconds`, `usage_age_seconds`, `health_seconds`,
+   `store_warn_percent` and `store_fail_percent` and reports the effective
+   figures. Removing a field restores its staged value or the default above.
+   Both store thresholds must be ordered after applying the overrides. Doctor
+   reports a failed rules read or invalid value and uses the staged limits.
+
+   Stage, pair transitions, offline bootstrap and root-owned deployment plans
+   use local settings. Reload checks and the shared command budgets for those
+   plans are set in the plan. The bridge reads store thresholds from
+   `[hub_store]`.
+
    `[load]` names the volumes that this host's bridge reports (units/bridge,
    `now.volumes`), on the hub's host and in a seat home:
 

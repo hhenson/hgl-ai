@@ -241,6 +241,43 @@ impl Default for Limits {
     }
 }
 impl Limits {
+    /// Refresh the figures used by connected installer commands. The host file
+    /// remains the fallback for omitted fields and for offline commands.
+    pub async fn connected(self, hub: &dyn hgl_ai_kit::Hub, host: &str) -> Result<Self> {
+        let Some(doc) = hub.doc_get("doc.rules.rules").await? else {
+            return Ok(self);
+        };
+        let mut row = &doc.value;
+        for key in ["install", "client", host] {
+            let Some(value) = row.as_object().context("expected a rules object")?.get(key) else {
+                return Ok(self);
+            };
+            row = value;
+        }
+        let row = row
+            .as_object()
+            .context("expected an install.client host object")?;
+        let figure = |key, fallback| -> Result<u32> {
+            match row.get(key) {
+                Some(value) => serde_json::from_value(value.clone())
+                    .with_context(|| format!("invalid install.client.{host}.{key}")),
+                None => Ok(fallback),
+            }
+        };
+        let limits = Self {
+            adaptor_seconds: figure("adaptor_seconds", self.adaptor_seconds)?,
+            command_seconds: figure("command_seconds", self.command_seconds)?,
+            health_seconds: figure("health_seconds", self.health_seconds)?,
+            start_health_seconds: figure("start_health_seconds", self.start_health_seconds)?,
+            usage_age_seconds: figure("usage_age_seconds", self.usage_age_seconds)?,
+            store_warn_percent: figure("store_warn_percent", self.store_warn_percent)?,
+            store_fail_percent: figure("store_fail_percent", self.store_fail_percent)?,
+            ..self
+        };
+        limits.validate()?;
+        Ok(limits)
+    }
+
     fn is_default(&self) -> bool {
         *self == Self::default()
     }
@@ -830,9 +867,13 @@ impl Host {
 
     /// Runs the commands of this host, each within the limit in force.
     pub fn system(&self) -> Within<'_> {
+        self.system_with(self.limits())
+    }
+
+    pub fn system_with(&self, limits: Limits) -> Within<'_> {
         Within {
             system: RealSystem,
-            limit: Duration::from_secs(self.limits().command_seconds.into()),
+            limit: Duration::from_secs(limits.command_seconds.into()),
             setting: "limits.command_seconds",
             expired: Some(&self.expired),
         }
@@ -1776,6 +1817,73 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn connected_limits_follow_the_current_host_row() {
+        use hgl_ai_kit::{Hub, hub::memory::MemoryHub};
+        use serde_json::json;
+
+        let (memory, _) = MemoryHub::scripted();
+        memory.unit("rules", "rules", false);
+        let writer = memory.connect("rules");
+        let operator = memory.connect("operator");
+        let key = "doc.rules.rules";
+        let staged = Limits {
+            health_seconds: 25,
+            store_fail_percent: 90,
+            ..Limits::default()
+        };
+        assert_eq!(staged.connected(&operator, "here").await.unwrap(), staged);
+
+        let rule =
+            |row| json!({"install": {"client": {"here": row, "elsewhere": {"health_seconds": 1}}}});
+        let mut rev = writer
+            .doc_create(
+                key,
+                rule(json!({
+                    "adaptor_seconds": 400, "command_seconds": 80, "usage_age_seconds": 600,
+                    "health_seconds": 40, "start_health_seconds": 120, "store_warn_percent": 70
+                })),
+            )
+            .await
+            .unwrap();
+        let effective = staged.connected(&operator, "here").await.unwrap();
+        assert_eq!(effective.adaptor_seconds, 400);
+        assert_eq!(effective.command_seconds, 80);
+        assert_eq!(effective.usage_age_seconds, 600);
+        assert_eq!(effective.health_seconds, 40);
+        assert_eq!(effective.start_health_seconds, 120);
+        assert_eq!(effective.store_warn_percent, 70);
+        assert_eq!(effective.store_fail_percent, 90);
+        assert_eq!(staged.connected(&operator, "other").await.unwrap(), staged);
+
+        rev = writer
+            .doc_update(key, rule(json!({"store_fail_percent": 95})), rev)
+            .await
+            .unwrap();
+        let effective = staged.connected(&operator, "here").await.unwrap();
+        assert_eq!(
+            effective,
+            Limits {
+                store_fail_percent: 95,
+                ..staged
+            }
+        );
+        for bad in [
+            json!({"adaptor_seconds": 253}),
+            json!({"command_seconds": 9}),
+            json!({"usage_age_seconds": -1}),
+            json!({"health_seconds": 0}),
+            json!({"start_health_seconds": 3601}),
+            json!({"store_fail_percent": null}),
+            json!({"store_warn_percent": 90}),
+        ] {
+            rev = writer.doc_update(key, rule(bad), rev).await.unwrap();
+            assert!(staged.connected(&operator, "here").await.is_err());
+        }
+        writer.doc_update(key, json!({}), rev).await.unwrap();
+        assert_eq!(staged.connected(&operator, "here").await.unwrap(), staged);
+    }
 
     #[test]
     fn a_stage_changes_the_limits_that_it_names_and_no_others() {

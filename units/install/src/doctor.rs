@@ -456,14 +456,19 @@ pub(crate) async fn operator(host: &Host, s: &Settings) -> Result<NatsHub> {
     Ok(connected(host, s).await?.operator)
 }
 
-async fn hub_checks(host: &Host, s: &Settings, before: &Units) -> Result<Vec<Check>> {
+async fn hub_checks(
+    host: &Host,
+    s: &Settings,
+    before: &Units,
+    connection: Connected,
+) -> Result<Vec<Check>> {
     let Connected {
         layout,
         hosts,
         keys,
         js,
         operator: client,
-    } = connected(host, s).await?;
+    } = connection;
     let req = js.get_stream("REQ").await?;
     // A disconnected process can leave a pull behind until its expiry.
     let local = components::watch(before, |unit| components::read(host, &[unit]));
@@ -826,9 +831,25 @@ pub(crate) fn unavailable(unit: &str) -> Check {
 
 pub async fn run(host: &Host) -> Result<(Vec<Check>, bool)> {
     let mut unreachable = false;
-    let system = host.system();
-    let s = host.checked()?;
+    let mut s = host.checked()?;
     let mut checks = vec![];
+    let connection = if host.role == Role::Hub {
+        let connection = connected(host, &s).await;
+        if let Ok(connection) = &connection {
+            match s.limits.connected(&connection.operator, &s.host).await {
+                Ok(limits) => s.limits = limits,
+                Err(error) => checks.push(Check::fail(
+                    "install rules",
+                    format!("{error}. Using staged limits"),
+                    "verify access and the install.client figures for this host",
+                )),
+            }
+        }
+        Some(connection)
+    } else {
+        None
+    };
+    let system = host.system_with(s.limits);
     let disk = system.run(
         &Cmd::new("df")
             .args(["-Pk", &host.home.display().to_string()])
@@ -838,20 +859,8 @@ pub async fn run(host: &Host) -> Result<(Vec<Check>, bool)> {
         Some(n) if disk.ok() && n > 0 => Check::ok("disk", format!("{n} GB available")),
         _ => Check::fail("disk", "missing or exhausted", "check free space"),
     });
-    if host.role == Role::Hub {
+    if let Some(connection) = connection {
         checks.extend(crate::store::checks(&system, host, &s.limits));
-    }
-    if let Ok(limits) = fs::read_to_string("/proc/self/limits")
-        && let Some((soft, hard)) = parse_nofile_limits(&limits)
-        && soft < hard
-    {
-        checks.push(Check::warn(
-            "file descriptors",
-            format!("soft {soft}, hard {hard}"),
-            "check service limits",
-        ));
-    }
-    if host.role == Role::Hub {
         let apart = components::apart(host);
         let units = components::read(host, &components::known(&apart));
         checks.extend(components::rows(&s, &units, &apart));
@@ -863,7 +872,11 @@ pub async fn run(host: &Host) -> Result<(Vec<Check>, bool)> {
         if let Some(command) = s.staged_command(host, crate::release::NAME) {
             checks.push(crate::release::command(&system, &apart, &command));
         }
-        match hub_checks(host, &s, &units).await {
+        let result = match connection {
+            Ok(connection) => hub_checks(host, &s, &units, connection).await,
+            Err(error) => Err(error),
+        };
+        match result {
             Ok(mut c) => checks.append(&mut c),
             Err(e) => {
                 unreachable = crate::offline(&e);
@@ -895,6 +908,16 @@ pub async fn run(host: &Host) -> Result<(Vec<Check>, bool)> {
             "services",
             "operator key stays on the hub",
             "run service health there",
+        ));
+    }
+    if let Ok(limits) = fs::read_to_string("/proc/self/limits")
+        && let Some((soft, hard)) = parse_nofile_limits(&limits)
+        && soft < hard
+    {
+        checks.push(Check::warn(
+            "file descriptors",
+            format!("soft {soft}, hard {hard}"),
+            "check service limits",
         ));
     }
     checks.extend(policy_row(host, &s));
