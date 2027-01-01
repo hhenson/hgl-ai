@@ -1131,9 +1131,9 @@ install	client.landing	none	service	no	rights: trusted code or destination	insta
 install	client.landing.path	required	service	no	rights: local account or filesystem access	install/client:Policy
 install	client.landing.sha256	required	service	no	rights: administrator provisioning	install/client:Policy
 install	client.limits	type default	service	no	rights: administrator provisioning	install/client:Settings
-install	client.limits.adaptor_seconds	300	service	no	rules: fallback for install.client.*.adaptor_seconds	install/client:Limits
-install	client.limits.command_seconds	60	service	no	rules: fallback for install.client.*.command_seconds	install/client:Limits
-install	client.limits.health_seconds	20	service	no	rules: fallback for install.client.*.health_seconds	install/client:Limits
+install	client.limits.adaptor_seconds	300	service	no	move: installation limits #7620	install/client:Limits
+install	client.limits.command_seconds	60	service	no	move: installation limits #7620	install/client:Limits
+install	client.limits.health_seconds	20	service	no	move: installation limits #7620	install/client:Limits
 install	client.limits.pair	type default	service	no	move: installation limits #7620	install/client:Limits
 install	client.limits.pair.agent_back_seconds	300	service	no	move: installation limits #7620	install/pair:Limits
 install	client.limits.pair.agent_start_seconds	300	service	no	move: installation limits #7620	install/pair:Limits
@@ -1142,10 +1142,10 @@ install	client.limits.pair.stop_seconds	0	service	no	move: installation limits #
 install	client.limits.pair.unready_seconds	3600	service	no	move: installation limits #7620	install/pair:Limits
 install	client.limits.pair.wait_seconds	120	service	no	move: installation limits #7620	install/pair:Limits
 install	client.limits.program_mib	512	service	no	move: installation limits #7620	install/client:Limits
-install	client.limits.start_health_seconds	90	service	no	rules: fallback for install.client.*.start_health_seconds	install/client:Limits
-install	client.limits.store_fail_percent	85	service	no	rules: fallback for install.client.*.store_fail_percent	install/client:Limits
-install	client.limits.store_warn_percent	60	service	no	rules: fallback for install.client.*.store_warn_percent	install/client:Limits
-install	client.limits.usage_age_seconds	300	service	no	rules: fallback for install.client.*.usage_age_seconds	install/client:Limits
+install	client.limits.start_health_seconds	90	service	no	move: installation limits #7620	install/client:Limits
+install	client.limits.store_fail_percent	85	service	no	move: installation limits #7620	install/client:Limits
+install	client.limits.store_warn_percent	60	service	no	move: installation limits #7620	install/client:Limits
+install	client.limits.usage_age_seconds	300	service	no	move: installation limits #7620	install/client:Limits
 install	client.logins	empty	service	no	keys: login or signing material	install/client:Settings
 install	client.logins.*.login_dir	required	service	no	keys: login or signing material	install/client:Login
 install	client.logins.*.runtime	required	service	no	rights: administrator provisioning	install/client:Login
@@ -1292,9 +1292,9 @@ install	stage.landing	none	service	no	rights: administrator provisioning	install
 install	stage.landing.path	required	service	no	rights: local account or filesystem access	install/client:Policy
 install	stage.landing.sha256	required	service	no	rights: administrator provisioning	install/client:Policy
 install	stage.limits	none	service	no	rights: administrator provisioning	install/client:Stage
-install	stage.limits.adaptor_seconds	retain current value	service	no	rules: fallback for install.client.*.adaptor_seconds	install/client:Figures
-install	stage.limits.command_seconds	retain current value	service	no	rules: fallback for install.client.*.command_seconds	install/client:Figures
-install	stage.limits.health_seconds	retain current value	service	no	rules: fallback for install.client.*.health_seconds	install/client:Figures
+install	stage.limits.adaptor_seconds	retain current value	service	no	move: installation limits #7620	install/client:Figures
+install	stage.limits.command_seconds	retain current value	service	no	move: installation limits #7620	install/client:Figures
+install	stage.limits.health_seconds	retain current value	service	no	move: installation limits #7620	install/client:Figures
 install	stage.limits.pair	retain current value	service	no	move: installation limits #7620	install/client:Figures
 install	stage.limits.pair.agent_back_seconds	retain current value	service	no	move: installation limits #7620	install/pair:Figures
 install	stage.limits.pair.agent_start_seconds	retain current value	service	no	move: installation limits #7620	install/pair:Figures
@@ -1303,10 +1303,10 @@ install	stage.limits.pair.stop_seconds	retain current value	service	no	move: ins
 install	stage.limits.pair.unready_seconds	retain current value	service	no	move: installation limits #7620	install/pair:Figures
 install	stage.limits.pair.wait_seconds	retain current value	service	no	move: installation limits #7620	install/pair:Figures
 install	stage.limits.program_mib	retain current value	service	no	move: installation limits #7620	install/client:Figures
-install	stage.limits.start_health_seconds	retain current value	service	no	rules: fallback for install.client.*.start_health_seconds	install/client:Figures
-install	stage.limits.store_fail_percent	retain current value	service	no	rules: fallback for install.client.*.store_fail_percent	install/client:Figures
-install	stage.limits.store_warn_percent	retain current value	service	no	rules: fallback for install.client.*.store_warn_percent	install/client:Figures
-install	stage.limits.usage_age_seconds	retain current value	service	no	rules: fallback for install.client.*.usage_age_seconds	install/client:Figures
+install	stage.limits.start_health_seconds	retain current value	service	no	move: installation limits #7620	install/client:Figures
+install	stage.limits.store_fail_percent	retain current value	service	no	move: installation limits #7620	install/client:Figures
+install	stage.limits.store_warn_percent	retain current value	service	no	move: installation limits #7620	install/client:Figures
+install	stage.limits.usage_age_seconds	retain current value	service	no	move: installation limits #7620	install/client:Figures
 install	stage.load	none	service	no	rights: administrator provisioning	install/client:Stage
 install	stage.load.volumes	required	service	no	rights: administrator provisioning	install/client/load:Load
 install	stage.load.volumes.*.name	required	service	no	rights: administrator provisioning	install/client/load:Volume
