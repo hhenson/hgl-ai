@@ -52,6 +52,9 @@ mod publish;
 mod question;
 mod rehearse;
 mod renew;
+mod waive;
+
+pub use waive::Waiver;
 
 pub use base::{Stands, Word};
 pub use past::{Act, Asked};
@@ -331,6 +334,7 @@ impl Preparer {
         let key = run::key(repo)?;
         if let Some(earlier) = &earlier {
             if let Ok(run) = &earlier.run {
+                waive::remember(self.hub.as_ref(), run).await?;
                 self.flush_withdraw(run).await?;
             }
             past::settle(self.hub.as_ref(), repo, earlier).await?;

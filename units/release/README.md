@@ -33,9 +33,8 @@ starts or has run their failed jobs again, and the merge of the tap's pull reque
   `prepare REPO [VERSION]`, `sync REPO`, `again REPO`, `withdraw REPO`,
   `abandon REPO VERSION`, `override`, `github-proof SCRATCH_REPO`.
 
-**Requests.** `req.release.run.v1` is served whole. `override.release.v4` is served in part:
-`publish` and `settle` come with hgl-ai#4357. Neither is in `provides` yet: a unit's contract
-test plays every example of what stands there, on a hub with no run and with no forge.
+**Requests.** The unit serves `req.release.run.v1` and `override.release.v4`. The contract
+player has no run and no forge for the request examples, so these stay outside `provides`.
 `skip` and `unskip` are read by `override.release.v2` and `v3` too, and `base` by `v3`: one that
 an earlier version left half done is finished under its own number.
 
@@ -120,7 +119,7 @@ cut that names no release, stops it at once with `hgl-ai release withdraw REPO`.
 - **A row of a landing that cannot be read** (`doc.release.landing.REPO.ROW`) is refused whole:
   the landing does not pass, in this run or a later one. That does not mend by waiting, so the run
   stops at `reviews` at once. Its reason names each such row and the commands past it, below.
-- **No way yet:** a landing that no receipt can name waits for `override publish` (hgl-ai#4357).
+- A landing that no receipt can name waits for `override publish` (hgl-ai#4357).
 
 #### Which landing a tag stands for
 
@@ -684,7 +683,17 @@ has a run.
 | The sync | `hgl-ai release sync REPO`, of the repository that has to go first |
 | The intake | `hgl-ai release sync REPO` |
 
-`override publish` comes with a later piece (hgl-ai#4357), and `status` says so. A run that
+`hgl-ai release override publish REPO COMMIT --reason REASON` sets aside unfinished proof,
+review, blocker and branch rehearsal steps at that cut. Sync and the final recheck still run.
+The question names what is missing. Only the owner's yes from the page lets it out, even
+with `approval` set to `none`.
+
+`hgl-ai release override settle REPO STEP [--run ID] --reason REASON` sets aside only the
+current stopped `check-` step after the tag and required approval. Status supplies the run id.
+The override record and published event name the check. Both commands take `--id ID` for
+retries. The unit keeps the original revision and steps in `doc.release.waiver.ID`.
+
+A run that
 cannot be read is named, the others are shown, and the command exits 1. With `--json`, `stops` of each row has `step`,
 `reason` and `command`, `run` is the document, and `sync` has `level` and `detail`.
 

@@ -1,5 +1,5 @@
 //! The `release` service: the kit's `health`, `up` and `override` with `skip` and
-//! `unskip`, and with the unit's own `base` and `review-renew`; `req.release.run`; and the events that start a run or
+//! `unskip`, and with the unit's own ways; `req.release.run`; and the events that start a run or
 //! move one on, or start the sync and the intake. An event of a landing or a review is kept, and one of a
 //! build, a test run or an issue makes the runs be looked at. The runs themselves are
 //! [`Preparer`]'s, the sync is [`Syncer`]'s and what comes in from GitHub is [`Intake`]'s, and all
@@ -21,7 +21,7 @@ use crate::{
     installed::Installed,
     intake::Intake,
     list::{self, List},
-    prepare::{Act, Asked, Preparer, Started, Word},
+    prepare::{Act, Asked, Preparer, Started, Waiver, Word},
     proof,
     redact::line,
     reviews::Renew,
@@ -242,6 +242,21 @@ impl Unit for Release {
             tracing::warn!(id = %req.env.id, why = %line(&format!("{e:#}")), "tried again");
             None
         };
+        let waiver = match ov.way.as_str() {
+            way::PUBLISH => Some(Waiver::Publish(word("head"))),
+            way::SETTLE => Some(Waiver::Settle {
+                step: word("step"),
+                run: item["id"].as_str(),
+            }),
+            _ => None,
+        };
+        if let Some(waiver) = waiver {
+            return match self.preparer.waive(&req.env.id, word("repo"), waiver).await {
+                Ok(Ok(changed)) => Some(WayOutcome::Done(changed)),
+                Ok(Err(why)) => refused(&why),
+                Err(e) => later(e),
+            };
+        }
         if ov.way == way::RENEW {
             let asked = Renew {
                 id: &req.env.id,
@@ -313,7 +328,7 @@ pub async fn start(
             "evt.tester.verdict",
             "evt.tester.not_run",
         ])
-        .ways(&[way::BASE, way::RENEW])
+        .ways(&[way::BASE, way::RENEW, way::PUBLISH, way::SETTLE])
         .override_versions(&way::READS)
         .start(unit)
         .await

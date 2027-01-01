@@ -20,7 +20,7 @@ use crate::{
     figures::Approval,
     intake,
     list::{List, Names},
-    prepare::{IDLE, START, waits_of},
+    prepare::{IDLE, START, Waiver, waits_of},
     redact::line,
     run::{self, Doc, Need, ProofState, Run, State, StepState},
     sync::CHECK,
@@ -80,9 +80,7 @@ impl Stall {
     }
 }
 
-/// Of `override publish`, which every version names and this one cannot carry out.
-const ASKS: &str = "The command asks the owner without it, once a version of the unit serves it \
-                    (hgl-ai#4357)";
+const ASKS: &str = "The command asks the owner to approve the release without it";
 
 /// The stop of a run whose document cannot be read.
 pub fn unread_run(repo: &str, value: &Value, why: &anyhow::Error) -> Stall {
@@ -109,6 +107,24 @@ pub fn stalls(run: &Run, waits: &Result<Waits>, list: &List) -> Vec<Stall> {
         let (id, at) = (stop.id.clone(), stop.at.clone());
         let stall = Stall::new(&stop.step, &stop.reason, stop.command.clone());
         out.push(stall.alert(Some(Alert::Stopped { id, at })));
+        let settle = Waiver::Settle {
+            step: &stop.step,
+            run: Some(&run.id),
+        };
+        if list
+            .release(&run.repo)
+            .is_some_and(|r| settle.steps(r, run).is_ok())
+        {
+            let command = format!(
+                "hgl-ai release override settle {} {} --run {} --reason REASON",
+                run.repo, stop.step, run.id
+            );
+            out.push(Stall::new(
+                &stop.step,
+                "If this check cannot be made, set it aside for this run.",
+                Some(command),
+            ));
+        }
     }
     if let Some(issue) = run.issue
         && !run.done("version")
@@ -283,6 +299,12 @@ pub fn stalls(run: &Run, waits: &Result<Waits>, list: &List) -> Vec<Stall> {
         }));
     }
     for step in ["reviews", "blockers", "rehearsal"] {
+        if run
+            .step(step)
+            .is_some_and(|s| s.state == StepState::SetAside)
+        {
+            continue;
+        }
         let causes = waits.causes.iter().filter(|cause| cause.step == step);
         let (named, unnamed): (Vec<_>, Vec<_>) = causes.partition(|cause| cause.issue.is_some());
         for cause in named {

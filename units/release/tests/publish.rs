@@ -985,3 +985,56 @@ async fn a_release_page_for_another_commit_stops_the_run() {
     );
     assert!(bench.world.out(PLUGIN, |out| out.calls.is_empty()));
 }
+
+#[tokio::test]
+async fn settle_names_only_the_stopped_check_and_survives_redelivery() {
+    use hgl_ai_release::way;
+
+    let case = Case::new("owner").await;
+    case.out(|out| out.ends = vec!["success"]);
+    assert_eq!(case.look().await["state"], "asked");
+    let operator = case.bench.bus.connect("operator");
+    let service = case.bench.start().await;
+    let order = |step, run, id| {
+        way::parse(&[
+            "settle",
+            "hgraph",
+            step,
+            "--run",
+            run,
+            "--reason",
+            "unavailable",
+            "--id",
+            id,
+        ])
+        .unwrap()
+    };
+    let early = order("check-pypi", "ask-1", "early");
+    assert!(way::send(&operator, &early).await.is_err());
+    service.stop().await.unwrap();
+    case.answers(json!({"session":"ses-1"})).await;
+    case.look().await;
+    let stopped = case.after(60).await;
+    assert_eq!(stopped["stop"]["step"], "check-pypi", "{stopped}");
+    let service = case.bench.start().await;
+    for bad in [
+        order("check-pypi", "old", "stale"),
+        order("check-other", "ask-1", "wrong"),
+    ] {
+        assert!(way::send(&operator, &bad).await.is_err());
+    }
+    let settle = order("check-pypi", "ask-1", "settle-1");
+    way::send(&operator, &settle).await.unwrap();
+    service.stop().await.unwrap();
+    let run = case.look().await;
+    assert_eq!(run["state"], "published", "{run}");
+    assert_eq!(run["answer"], stopped["answer"]);
+    assert_eq!(step(&run, "tag"), step(&stopped, "tag"));
+    let service = case.bench.start().await;
+    way::send(&operator, &settle).await.unwrap();
+    service.stop().await.unwrap();
+    assert_eq!(
+        released(&case.bench)["set_aside"],
+        json!([{"step":"check-pypi","override":"settle-1"}])
+    );
+}

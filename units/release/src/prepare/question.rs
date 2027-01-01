@@ -48,6 +48,8 @@ pub(super) const QUESTION: &str = "question";
 pub(super) const RECHECK: &str = "recheck";
 const QUESTION_KIND: &str = "evt.release.question";
 const QUESTION_CONTRACT: &str = "evt.release.question.v1";
+const ASIDE: &str = "Checks were set aside by override.";
+const REHEARSAL_PREFIX: &str = "Rehearsal set aside: ";
 const UNREAD_BUGS: &str = "The known open P1 bugs could not be read.";
 const UNREAD_BLOCKERS: &str = "The open release-blockers could not be read.";
 const OPEN_BLOCKER_PREFIX: &str = "Open release-blocker: ";
@@ -95,19 +97,9 @@ enum Recheck {
     Wrong(String),
 }
 
-/// Steps that `override publish` may set aside (`contracts/release/override.release.v4`).
-fn is_waiverable(name: &str) -> bool {
-    matches!(name, "proof" | "reviews" | "blockers" | "rehearsal")
-}
-
-/// Whether the run was sent here under `override publish` with something missing or waived.
+/// Run::read requires the missing list and the override together.
 pub(super) fn is_overridden(run: &Run) -> bool {
     run.override_id.is_some()
-        && (!run.missing.is_empty()
-            || run
-                .steps
-                .iter()
-                .any(|s| s.state == StepState::SetAside && is_waiverable(&s.name)))
 }
 
 /// Whether the run has a `yes` that counts for its current version and commit.
@@ -171,13 +163,7 @@ fn apply_rechecked(
         changed = true;
     }
     if overridden && held.run.missing != missing {
-        if missing.is_empty() {
-            if let Some(obj) = held.value.as_object_mut() {
-                obj.remove("missing");
-            }
-        } else {
-            held.value["missing"] = json!(missing);
-        }
+        held.value["missing"] = json!(missing);
         changed = true;
     }
     changed
@@ -920,7 +906,7 @@ impl Preparer {
             };
             let mut checked = Vec::with_capacity(wanted.len());
             for row in wanted {
-                let same = |p: &&Proof| p.platform == row.platform && p.status == row.status;
+                let same = |p: &&Proof| p.same_source(&row);
                 let Some(existing) = run.proofs.iter().find(same) else {
                     return Ok(Recheck::Reopen {
                         step: "proof",
@@ -976,8 +962,7 @@ impl Preparer {
                     let wanted = proof::wanted(r, gate);
                     let mut required = Vec::with_capacity(wanted.len());
                     for mut row in wanted {
-                        let same =
-                            |p: &&Proof| p.platform == row.platform && p.status == row.status;
+                        let same = |p: &&Proof| p.same_source(&row);
                         if let Some(existing) = run.proofs.iter().find(same) {
                             row = existing.clone();
                         } else {
@@ -1054,9 +1039,13 @@ impl Preparer {
             .missing
             .iter()
             .filter(|m| {
-                m.as_str() != UNREAD_BUGS
+                !matches!(
+                    m.as_str(),
+                    "proof" | "reviews" | "blockers" | "rehearsal" | ASIDE
+                ) && m.as_str() != UNREAD_BUGS
                     && m.as_str() != UNREAD_BLOCKERS
                     && m.as_str() != UNSET_STATUS_BY
+                    && !m.starts_with(REHEARSAL_PREFIX)
                     && !m.starts_with(OPEN_BLOCKER_PREFIX)
                     && !m.starts_with(UNREVIEWED_PREFIX)
                     && !m.starts_with(UNREAD_STATUSES_PREFIX)
@@ -1098,13 +1087,19 @@ impl Preparer {
                     add_missing(&mut missing, "Reviews were set aside by override.".into());
                 }
             }
-            if r.rehearsal == Rehearsal::Branch
-                && !check_step("rehearsal")
-                && !missing
-                    .iter()
-                    .any(|m| m.to_lowercase().contains("rehearsal"))
-            {
-                add_missing(&mut missing, "Rehearsal was set aside by override.".into());
+            if r.rehearsal == Rehearsal::Branch && !check_step("rehearsal") {
+                let w = waits::of(hub, run).await?;
+                let rehearsal = w.waits.rehearsal.filter(|of| of.cut == cut);
+                for name in r.how.workflows() {
+                    let passed = rehearsal.as_ref().is_some_and(|of| {
+                        of.flows
+                            .iter()
+                            .any(|f| f.workflow == name && f.state == waits::Stage::Passed)
+                    });
+                    if !passed {
+                        add_missing(&mut missing, format!("{REHEARSAL_PREFIX}{}", line(name)));
+                    }
+                }
             }
         }
 
@@ -1315,6 +1310,10 @@ impl Preparer {
             known_bugs
         };
 
+        // Even when the evidence recovered, the override still requires the owner's yes.
+        if overridden && missing.is_empty() {
+            missing.push(ASIDE.into());
+        }
         Ok(Recheck::Ready {
             proofs,
             known_bugs,
