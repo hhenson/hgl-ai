@@ -49,12 +49,13 @@ pub fn stage_unit(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::player::{Contracts, UnitToml};
 
     #[test]
     fn packed_fixtures_stage_only_selected_contracts() {
         let schema = "rules/doc.rules.v2.schema.json";
         let example = "rules/doc.rules.v2.examples/ok/empty.json";
-        let manifest = "unit = \"rules\"\n";
+        let manifest = "name = \"rules\"\nprovides = [\"doc.rules.v2\"]\n";
         let (dir, roots, unit) = stage_unit("kit-contract-fixtures", manifest, |name| {
             matches!(name, "rules/hub.toml") || name == schema || name == example
         })
@@ -62,7 +63,18 @@ mod tests {
 
         let root = dir.path().join("contracts");
         assert_eq!(roots, [root.join("rules")]);
-        assert_eq!(fs::read_to_string(unit).unwrap(), manifest);
+        assert_eq!(fs::read_to_string(&unit).unwrap(), manifest);
+        let unit = UnitToml::load(&unit).unwrap();
+        assert_eq!(unit.name, "rules");
+        let contracts = Contracts::open(&roots).unwrap();
+        let (ok, bad) = contracts.examples(&unit.provides[0]).unwrap();
+        assert_eq!(ok.len(), 1);
+        assert!(bad.is_empty());
+        assert_eq!(ok[0].file, root.join(example));
+        assert_eq!(
+            ok[0].value,
+            serde_json::from_str::<serde_json::Value>(&CONTRACTS[example]).unwrap()
+        );
         for name in [schema, example, "rules/hub.toml"] {
             assert_eq!(
                 fs::read_to_string(root.join(name)).unwrap(),
