@@ -2,6 +2,21 @@ repo = "hgl-ai"
 unit = "console"
 
 [[step]]
+name = "web-syntax"
+run = """
+find web -type f \\( -name '*.js' -o -name '*.mjs' \\) -exec sh -c '
+    for file do
+        node --input-type=module --check < "$file" || {
+            printf "Syntax check failed for %s\\n" "$file" >&2
+            exit 1
+        }
+    done
+' sh {} +
+"""
+needs = ["tool:node"]
+time = "5m"
+
+[[step]]
 name = "fmt"
 run = "cargo fmt --check"
 needs = ["tool:cargo"]
@@ -18,6 +33,6 @@ time = "30m"
 name = "compile"
 run = "sh pack.sh"
 parser = "cargo"
-needs = ["tool:cargo", "tool:jq", "step:clippy"]
+needs = ["tool:cargo", "tool:jq", "step:clippy", "step:web-syntax"]
 memcap_gb = 8
 time = "30m"
