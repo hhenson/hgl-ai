@@ -2837,6 +2837,9 @@ impl Hub for NatsHub {
             subject,
             created,
             last: info.state.last_sequence,
+            keys: info.state.subjects_count,
+            messages: info.state.messages,
+            bytes: info.state.bytes,
         })
     }
 

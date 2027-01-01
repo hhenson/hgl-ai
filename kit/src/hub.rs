@@ -1679,6 +1679,13 @@ pub struct StreamState {
     /// The last sequence that the stream gave, of any subject and also of a record that
     /// it no longer holds; zero before the first.
     pub last: u64,
+    /// The keys of a bucket, or the subjects of [`EVENTS`], that the stream holds a record of.
+    /// A deleted document counts for as long as its deletion marker is there.
+    pub keys: u64,
+    /// The records that it holds: each revision kept, and each marker.
+    pub messages: u64,
+    /// What they take on the hub. The hub in memory counts names and values alone.
+    pub bytes: u64,
 }
 
 async fn individual_steps<H: Hub + ?Sized>(

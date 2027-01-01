@@ -80,7 +80,8 @@ copy while the tail advances, fetch checks the new suffix before reporting a mis
 Reconnecting invalidates the in-memory index.
 
 `Hub::stream_state(of)` gives a stream as the hub has it at that call, in one answer:
-its name, `of` as that stream stores it, when the hub made it and its last sequence. `of`
+its name, `of` as that stream stores it, when the hub made it, its last sequence, and the
+keys, messages and bytes that the whole stream holds. A deletion marker counts as a key. `of`
 is an event filter, a document or a filter over one unit's documents, so no unit builds a
 NATS name: `doc.owner.thread.>` gives `KV_doc_owner` and `$KV.doc_owner.thread.>`. A
 stream that was deleted and made again has another `created`, whatever its sequence. In a
@@ -399,6 +400,26 @@ silent_after = 3      # the default; from 2 to 100 beats
   identity per host has one, and so no sign of the kit's.
 - A unit that consumes `alive.v1` reads `doc.*.alive.>`: these keys of each unit's bucket and
   no other. The harness gives it the examples under the names that their values have.
+
+## How much a unit's bucket holds
+
+The health of each service has the row `bucket`: the keys with the deletion markers, the
+messages and the GB (10^9 bytes) of `KV_doc_<unit>`. It warns above a limit and never fails.
+
+```toml
+[kit]
+bucket_keys = 150000   # the default; from 1 to 1000000000
+bucket_gb = 10         # the default; from 1 to 100000
+```
+
+- The hub is asked when health is, at most once in ten minutes, and not while an earlier
+  question waits. The row says when the figures were read.
+- No health waits for the answer. It gives the figures of the last one, and the new ones once
+  the hub has answered. A question that waits for 2 s or fails gives a warning that the hub
+  does not say, with the last figures where there are any.
+- In a test `Status::bucket_reads` counts the answers, and `MemoryHub::weigh` sets the bytes.
+- The limits are read again at each health, so a change needs no restart. A bad value keeps
+  the last good one, and the row warns of it.
 
 ## Windows services
 

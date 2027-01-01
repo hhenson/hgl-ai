@@ -2779,6 +2779,35 @@ async fn steps(hub: &dyn Hub, filter: &str, after: &Place, through: &Place) -> V
     }
 }
 
+/// Each key counts, also one of which only the marker is left; each revision kept is a record.
+/// `name` is the one key of its bucket, at its second revision `at`.
+async fn counts_what_a_bucket_holds(hub: &dyn Hub, name: &str, mut at: Revision) {
+    let held = async || {
+        let state = hub.stream_state(name).await.unwrap();
+        ((state.keys, state.messages), state.bytes)
+    };
+    let (figures, two) = held().await;
+    assert_eq!(figures, (1, 2));
+    // Five revisions of a key are kept.
+    for n in 3..=7 {
+        at = hub.doc_update(name, json!(n), at).await.unwrap();
+    }
+    let (figures, five) = held().await;
+    assert_eq!(figures, (1, 5));
+    assert!(two > 0 && five > two, "{two} {five}");
+    let other = "doc.streams.thread.b";
+    let made = hub.doc_create(other, json!(1)).await.unwrap();
+    assert_eq!(held().await.0, (2, 6));
+    hub.doc_delete(name, at).await.unwrap();
+    let (figures, marked) = held().await;
+    assert_eq!(figures, (2, 2), "a live key and a marker");
+    assert!(marked < five, "{marked} {five}");
+    hub.doc_create(name, json!(2)).await.unwrap();
+    assert_eq!(held().await.0, (2, 3), "after the marker");
+    hub.doc_delete(other, made).await.unwrap();
+    assert_eq!(held().await.0, (2, 3));
+}
+
 /// Each call says what the hub has then: the last sequence moves with each write, and
 /// the time only with a stream made again.
 pub async fn states_a_stream(f: &dyn Fixture) {
@@ -2801,10 +2830,12 @@ pub async fn states_a_stream(f: &dyn Fixture) {
     assert_eq!((two.last, two.created), (second.0, empty.created));
     assert_eq!(two.subject, "$KV.doc_streams.thread.>");
     assert_eq!(other.stream_state(set).await.unwrap(), two);
+    counts_what_a_bucket_holds(&*hub, name, second).await;
 
     f.remake("KV_doc_streams").await;
     let new = hub.stream_state(set).await.unwrap();
     assert_eq!(new.last, 0);
+    assert_eq!((new.keys, new.messages, new.bytes), (0, 0, 0));
     assert_ne!(new.created, two.created);
     let mut at = hub.doc_create(name, json!(1)).await.unwrap();
     while at <= second {
@@ -2820,6 +2851,8 @@ pub async fn states_a_stream(f: &dyn Fixture) {
     let sent = hub.publish(event(filter, 1)).await.unwrap().place;
     let after = hub.stream_state(filter).await.unwrap();
     assert_eq!((after.last, after.created), (sent.seq, before.created));
+    assert_eq!(after.messages, before.messages + 1);
+    assert!(after.bytes > before.bytes && after.keys >= before.keys.max(1));
 
     f.remake("EVT").await;
     let new = hub.stream_state(filter).await.unwrap();
