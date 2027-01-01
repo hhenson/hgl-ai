@@ -506,7 +506,7 @@ async fn a_follower_shows_the_second_preparation_after_a_failed_leader() {
         .hold_phase(&site.script.make, SECOND, async { drop(busy) })
         .await;
     let preparing = site.saved(SECOND).await;
-    assert_eq!(preparing["phase"], "prepare");
+    assert_eq!(preparing["phase"], "prepare: checkout");
     assert!(preparing["reason"].is_null() && preparing["queue_position"].is_null());
     drop(go);
     assert_eq!(site.ended(SECOND).await["status"], "pass");
@@ -1290,7 +1290,7 @@ async fn an_end_frees_the_checkout_only_after_the_step_of_a_job_that_has_just_st
 async fn overall_limit_ends_prepare_and_pack_even_with_live_host_beats() {
     use hgl_ai_kit::Clock as _;
     for (phase, step) in [
-        ("prepare", "lint"),
+        ("prepare: checkout", "lint"),
         ("pack", "lint"),
         ("pack", "pack"),
         ("cleanup", "lint"),
@@ -1299,7 +1299,7 @@ async fn overall_limit_ends_prepare_and_pack_even_with_live_host_beats() {
         let (entered, up) = oneshot::channel();
         let (go, resume) = mpsc::channel::<()>();
         let wait = match phase {
-            "prepare" => &site.script.make,
+            "prepare: checkout" => &site.script.make,
             "pack" => &site.script.pack,
             _ => &site.script.free,
         };
@@ -2027,7 +2027,7 @@ async fn a_lost_job_is_ended_once_and_releases_its_active_entry() {
     let ended = site.ended(FIRST).await;
     assert_eq!(
         ended["reason"],
-        "builder host fault: build job panicked during prepare"
+        "builder host fault: build job panicked during prepare: checkout"
     );
     site.worker.drained().await;
     assert_eq!(site.worker.slots.available_permits(), 1);
