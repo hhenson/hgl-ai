@@ -13,6 +13,7 @@ mod rules;
 pub mod schema;
 pub mod service;
 mod stall;
+mod test_queue;
 #[cfg(test)]
 mod tests;
 mod turns;

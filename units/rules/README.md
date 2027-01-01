@@ -148,7 +148,7 @@ that breaks one of these blocks no other edit, hold expiry or recovery.
 without a row is open to the owner, the operator and the controller. The rows
 for the owner and the operator alone are `runbook`, `seat`, `context`,
 `screen_rules`, `review`, `lander`, `deputy`, `powers`, `ways`, `wakes`, `builder`,
-`tester` and `roles` (their figures), an account's host, user or runtime,
+`tester` and `roles` (their figures), `turn_programs`, an account's host, user or runtime,
 `fleet.bridge_hosts` and `fleet.owner_only`. To widen one, add the asker to its row. The controller
 may not name those keys. Its field edits, replacements and reverts must
 leave their effective values unchanged. Review rows compare in full because
@@ -244,6 +244,14 @@ A stored fault blocks no edit outside its section, no hold expiry and no recover
 edit can clear it, as where it adds the account or the model that a `then` names. It may
 add none, so an account or a model that a `then` names cannot be removed. A change of the
 section itself must leave no fault in it.
+
+## Programs of landed main
+
+`turn_programs` is set whole, or for one repository as `turn_programs.REPO`. Each edit and
+revert checks in `src/turn_programs.rs` what the schema cannot say: the key is a
+repository's name, and a repository has at most 8 rows, each `name` once and equal to the
+last part of its `file`. A stored fault blocks no edit outside the section, and a change of
+the section must leave none.
 
 ## Ways of working and wakes
 

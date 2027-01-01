@@ -1,5 +1,5 @@
 // The contract harness and its process cases share the player fixtures.
-use hgl_ai_bridge::{Bridge, Login, Options, Played, Tuning};
+use hgl_ai_bridge::{Bridge, Login, Options, Played, PlayedCommand, Tuning};
 use hgl_ai_kit::{
     self as kit, Clock, Draft, Message, Place, Running,
     hub::memory::{Ev, MemoryHub},
@@ -29,6 +29,9 @@ mod place;
 mod replies;
 #[cfg_attr(not(feature = "integration"), allow(dead_code, unused_imports))]
 mod scope;
+#[cfg(feature = "integration")]
+#[path = "../integration/stand_ins.rs"]
+mod stand_ins;
 #[path = "contracts/standby.rs"]
 #[cfg_attr(not(feature = "integration"), allow(dead_code, unused_imports))]
 mod standby;
@@ -60,7 +63,12 @@ fn rules(holds: Value) -> Value {
 
 /// The user of every login here: a turn runs under the bridge's own only.
 fn own() -> String {
-    hgl_ai_bridge::own_user().unwrap()
+    played_user().unwrap_or_else(|| hgl_ai_bridge::own_user().unwrap())
+}
+
+/// The user that the bridge of a gate test runs as. The integration tier looks it up.
+fn played_user() -> Option<String> {
+    (!cfg!(feature = "integration")).then(|| "played-user".into())
 }
 
 /// The text of a task, as state folds it: a new session starts from it.
@@ -74,28 +82,11 @@ fn hold() -> Value {
     json!({"id":7,"by":"operator","reason":"maintenance","at":"20261219T120000Z","host":PLAYED_HOST,"seats":["desk"]})
 }
 
-/// The played command, as a topic's session runs it: it prepares first
-/// (cmd.bridge.prepared.v1). A control seat's own turn does not.
-fn preparing(dir: &Path, roles: &Path) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
-    let text = r#"#!/usr/bin/env bash
-exec 2>> "${0%/*}/stderr"
-request=$(cat "$3")
-if [ "$5" = --prepared-v1 ]; then
-  [[ $request =~ '"turn_id":"'([^'"']*) ]] && turn=${BASH_REMATCH[1]}
-  [[ $request =~ '"binding":{'[^}]*'"number":'([0-9]+) ]] && number=${BASH_REMATCH[1]}
-  exec 3<> "/dev/tcp/${HGL_AI_NOTE_ENDPOINT/://}"
-  echo "{\"token\":\"$HGL_AI_NOTE_TOKEN\",\"prepared\":{\"turn_id\":\"$turn\",\"binding\":$number,\"writes\":false,\"start_head\":null,\"session\":\"new\"}}" >&3
-  IFS= read -r reply <&3
-  exec 3>&-
-  [[ $reply == '{"accepted":'* ]] || exit 1
-fi
-exec "ROLES" "$@"
-"#;
-    let program = dir.join("preparing");
-    std::fs::write(&program, text.replace("ROLES", roles.to_str().unwrap())).unwrap();
-    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-    program
+/// What a gate test plays for each command that the bridge would start: none is there.
+/// The integration tier has the real ones.
+fn no_command() -> Option<PlayedCommand> {
+    let none = |_: &str, _: &Value| Err(std::io::ErrorKind::NotFound.into());
+    (!cfg!(feature = "integration")).then(|| std::sync::Arc::new(none) as PlayedCommand)
 }
 
 /// What the adaptor of each login says: signed in, with figures that stay young
@@ -177,6 +168,8 @@ fn options(dir: &Path, roles: PathBuf) -> Options {
         file: None,
         played: Some(reads(dir.into())),
         played_tree: Some(std::sync::Arc::new(no_claims)),
+        played_command: no_command(),
+        played_user: played_user(),
     }
 }
 
@@ -539,7 +532,11 @@ impl H {
         )
         .unwrap();
         roles.answer(CLEAN).unwrap();
-        let mut opts = options(dir.path(), preparing(dir.path(), roles.program()));
+        #[cfg(not(feature = "integration"))]
+        let program = roles.program().into();
+        #[cfg(feature = "integration")]
+        let program = stand_ins::preparing(dir.path(), roles.program());
+        let mut opts = options(dir.path(), program);
         opts.tree = Some(single);
         let reasons = Reasons {
             hub: p.hub.clone(),
