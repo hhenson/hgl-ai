@@ -393,7 +393,9 @@ repository that `serves` does not name. One that cannot be read stays, and is lo
 - **`doc.release.heard.REPO`** has what the forge said of an issue, until a look takes it. So the
   event waits for no look, and neither does what comes after it. One that cannot be read
   stays as it is and stops the run: a blocker that was closed since is in no list. The start of the
-  next run takes it away. `run-REPO` says it meanwhile, also without a run.
+  next run takes it away. `run-REPO` says it meanwhile, also without a run. What was
+  said is taken off once the run that is there has it. A tag is made only where nothing was said, and
+  nothing that the run waits for has changed, since the recheck began, whichever process took it.
 - **`doc.release.tests.REPO`** has the runs of tests that the tester said have ended, by their
   build, of the newest 64 builds. A pass among them is judged without the other records. Where there
   is none, all records of runs are looked through, since a retry that has not ended has no event.

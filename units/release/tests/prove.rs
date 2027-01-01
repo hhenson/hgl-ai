@@ -4122,6 +4122,50 @@ async fn an_old_closing_is_not_put_over_a_later_opening() {
     }
 }
 
+/// A slow process read that there is no run, and another has started one since. What was said of an
+/// issue after that is not taken for no run: the new one still hears of it.
+#[tokio::test]
+async fn what_was_said_to_a_later_run_is_not_taken_for_none() {
+    let case = Case::new().await;
+    case.issue("issue-labelled", 701, &["chore"]).await;
+    let slow = case.bench.preparer();
+    let gate = case.bench.bus.gate("get:doc.release.issues.hgraph");
+    let meanwhile = async {
+        gate.reached().await;
+        case.prepare().await;
+        let newer = case.fix(4, Some(5)).await;
+        case.issue("issue-labelled", 700, &["release-blocker"])
+            .await;
+        case.issue("issue-closed", 700, &[]).await;
+        gate.open();
+        newer
+    };
+    let (_, newer) = tokio::join!(slow.advance_all(), meanwhile);
+    let run = case.look().await;
+    assert_eq!(run["commit"], json!(newer));
+}
+
+/// The same with what was said before: it stays until the run that is there now has it.
+#[tokio::test]
+async fn what_was_said_is_taken_by_the_run_that_started_meanwhile() {
+    let case = Case::new().await;
+    case.issue("issue-labelled", 700, &["release-blocker"])
+        .await;
+    let slow = case.bench.preparer();
+    let gate = case.bench.bus.gate("get:doc.release.issues.hgraph");
+    let meanwhile = async {
+        gate.reached().await;
+        let started = case.bench.preparer().start("hgraph", "ask-1", None).await;
+        assert_eq!(started.unwrap(), Started::Yes);
+        gate.open();
+    };
+    tokio::join!(slow.advance_all(), meanwhile);
+    let waits = case.bench.unit().doc_get("doc.release.waits.hgraph").await;
+    let waits = waits.unwrap().unwrap().value;
+    let mut causes = waits["causes"].as_array().unwrap().iter();
+    assert!(causes.any(|cause| cause["issue"] == 700), "{waits}");
+}
+
 /// A repository that the settings do not name, and a hub that holds its looks up, are one check
 /// with both. Once it is named, only the other is left, though no look comes to its end.
 #[tokio::test]

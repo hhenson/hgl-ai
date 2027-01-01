@@ -57,7 +57,7 @@ mod renew;
 pub use base::{Stands, Word};
 pub use past::{Act, Asked};
 pub use prove::waits_of;
-use prove::{Looked, STEPS};
+use prove::{Looked, STEPS, Took};
 use publish::TAG;
 use question::{Decided, RECHECK, remove_step, withdraw_in_doc};
 pub use rehearse::steps as on_github;
@@ -219,7 +219,7 @@ impl Preparer {
         };
         // One check for each repository, with all that holds there.
         checks.extend(idle.iter().map(|(repo, (what, ends))| {
-            let also = late(repo).map(|late| format!(". Also, {late}"));
+            let also = late(repo).map(|late| format!("{}{late}", status::ALSO));
             let what = format!("{what}{}", also.unwrap_or_default());
             Check::warn(format!("{IDLE}{repo}"), what, ends.clone())
         }));
@@ -781,6 +781,7 @@ impl Preparer {
                 }
             } else {
                 let mut step = RECHECK;
+                let seen = waits::revision(self.hub.as_ref(), &r.repo).await?;
                 match self.decide(r, &mut held, &mut step).await {
                     Ok(Decided::Done) => {
                         if held.run.state != State::Publishing || !self.figures.taken() {
@@ -799,11 +800,11 @@ impl Preparer {
                             Err(e) => (RECHECK, Err(Late(format!("{e:#}")).into())),
                             Ok(()) => {
                                 // The recheck took its time, and a blocker that was closed by
-                                // hand since is in no list any more. So what came meanwhile is
-                                // taken, and decided on, before the tag.
-                                match self.take_issues(r, figures).await {
-                                    Ok(false) => {}
-                                    Ok(true) => continue,
+                                // hand since is in no list any more. So it is decided again
+                                // where anything came meanwhile, whoever took it.
+                                match self.is_quiet(r, figures, seen).await {
+                                    Ok(true) => {}
+                                    Ok(false) => continue,
                                     Err(e) if e.is::<HubError>() => return Err(e),
                                     Err(e) => {
                                         let step = "blockers";
@@ -837,6 +838,16 @@ impl Preparer {
                 Err(e) => return self.failed(&mut held, step, &e, figures).await,
             }
         }
+    }
+
+    /// Whether nothing was said of an issue, and nothing that the run waits for has changed, since
+    /// its waits were at `seen`.
+    async fn is_quiet(&self, r: &Entry, figures: &Figures, seen: Option<Revision>) -> Result<bool> {
+        // In this order: another process writes the waits before it takes what it read.
+        if self.take_issues(r, figures).await? != Took::Nothing {
+            return Ok(false);
+        }
+        Ok(waits::revision(self.hub.as_ref(), &r.repo).await? == seen)
     }
 
     /// Tell the operator of each stop of the run, once. `began`: when this look at it did.

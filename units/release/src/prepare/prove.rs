@@ -29,7 +29,7 @@ use crate::{
     redact::line,
     reviews::{self, Closed, Filing, Follow, Review, Rows, Unread},
     revoked::Revoked,
-    run::{Proof, ProofState, Run, State, StepState},
+    run::{self, Proof, ProofState, Run, State, StepState},
     sources::{Landing, wrong},
     waits::{self, Asked, Cause, Ended, How, IssueHistory, Note, Waits},
 };
@@ -69,6 +69,17 @@ pub(super) struct Landed {
     commit: String,
     /// The head that a receipt can name.
     head: Option<String>,
+}
+
+/// What became of what the forge said of issues.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Took {
+    /// Nothing was there.
+    Nothing,
+    /// It was taken, and no run is to be looked at for it.
+    Some,
+    /// What a run waits for has changed, or can have.
+    Told,
 }
 
 /// What the events of issues are folded into, as it was before they were read.
@@ -1128,8 +1139,8 @@ impl Preparer {
         let mut again = None;
         for r in &self.list.releases {
             match self.take_issues(r, &figures).await {
-                Ok(true) => self.wake(),
-                Ok(false) => {}
+                Ok(Took::Told) => self.wake(),
+                Ok(_) => {}
                 // The look says it.
                 Err(e) if !e.is::<HubError>() => self.wake(),
                 Err(e) => again = Some(self.held_up(&r.repo, &e, &figures)),
@@ -1138,48 +1149,63 @@ impl Preparer {
         again
     }
 
-    /// Take what [`Self::issue`] kept of the repository's issues, in its order. Whether that
-    /// changed what the run waits for. After an error of the hub it is all taken again. A run, its
-    /// waits or a history that cannot be read is not mended by that, so what was said is passed
-    /// by. Any other error is that what was said cannot be read.
-    pub(super) async fn take_issues(&self, r: &Entry, figures: &Figures) -> Result<bool> {
+    /// Take what [`Self::issue`] kept of the repository's issues, in its order. More can be there
+    /// again after it. After an error of the hub it is all taken again. A run, its waits or a
+    /// history that cannot be read is not mended by that, so what was said is passed by. Any other
+    /// error is that what was said cannot be read.
+    pub(super) async fn take_issues(&self, r: &Entry, figures: &Figures) -> Result<Took> {
         let (hub, repo) = (self.hub.as_ref(), r.repo.as_str());
-        if heard::all(hub, repo).await?.is_empty() {
-            return Ok(false);
-        }
-        // Two processes can be here at once while the unit is replaced, and the slower one must
-        // not put an old closing over a later opening. So what is written over is read before
-        // what was said: whatever the other one takes after this changes the revision, and the
-        // write is refused; what it took before this is not there any more.
-        let kept = self.before(repo).await;
-        if let Err(e) = &kept
-            && e.is::<HubError>()
-        {
-            return kept.map(|_| false);
-        }
-        let said = heard::all(hub, repo).await?;
-        let told = match kept {
-            Ok(kept) => self.fold(figures, &said, kept).await,
-            Err(e) => Err(e),
-        };
-        let told = match told {
-            Err(e) if !e.is::<HubError>() => {
-                let why = line(&format!("{e:#}"));
-                tracing::warn!(%repo, %why, "what the forge said of issues is passed by");
-                false
+        let mut told = false;
+        loop {
+            let first = heard::all(hub, repo).await?;
+            if first.is_empty() {
+                return Ok(if told { Took::Told } else { Took::Nothing });
             }
-            told => told?,
-        };
-        heard::taken(hub, repo, &said).await?;
-        Ok(told)
+            // Two processes can be here at once while the unit is replaced, and the slower one
+            // must not put an old closing over a later opening. So what is written over is read
+            // between two reads of what was said. What the other one takes after them changes the
+            // revision, and the write is refused; what it took before is not in the second. What
+            // came after the first can be for a later run than the one that is read here.
+            let doc = run::of(hub, repo).await?;
+            let revision = doc.as_ref().map(|doc| doc.revision);
+            let before = match self.before(repo, doc).await {
+                Err(e) if e.is::<HubError>() => return Err(e),
+                before => before,
+            };
+            let mut said = heard::all(hub, repo).await?;
+            said.retain(|said| first.contains(said));
+            if said.is_empty() {
+                // The other one has taken them, and what it wrote is to be looked at.
+                return Ok(Took::Told);
+            }
+            let folded = match before {
+                Ok(before) => self.fold(figures, &said, before).await,
+                Err(e) => Err(e),
+            };
+            told |= match folded {
+                Err(e) if !e.is::<HubError>() => {
+                    let why = line(&format!("{e:#}"));
+                    tracing::warn!(%repo, %why, "what the forge said of issues is passed by");
+                    false
+                }
+                told => told?,
+            };
+            // It is not off the list before the run that is there now has it.
+            let now = run::of(hub, repo).await?.map(|doc| doc.revision);
+            if now == revision {
+                heard::taken(hub, repo, &said).await?;
+                return Ok(if told { Took::Told } else { Took::Some });
+            }
+        }
     }
 
-    /// What [`Self::fold`] writes over.
-    async fn before(&self, repo: &str) -> Result<Before> {
+    /// What [`Self::fold`] writes over. `doc`: the run.
+    async fn before(&self, repo: &str, doc: Option<run::Doc>) -> Result<Before> {
         let hub = self.hub.as_ref();
         let history = waits::issues_of(hub, repo).await?;
         let waiting = async {
-            let run = self.run(repo).await?;
+            let run = doc.map(|doc| doc.run).transpose();
+            let run = run.with_context(|| format!("the run of {repo} cannot be read"))?;
             let Some(run) = run.filter(|run| !run.state.over() && !run.done("tag")) else {
                 return Ok(None);
             };

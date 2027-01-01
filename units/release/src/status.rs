@@ -93,6 +93,9 @@ pub fn unread_run(repo: &str, value: &Value, why: &anyhow::Error) -> Stall {
     Stall::new("run", reason, Some(run::way_past(repo, value)))
 }
 
+/// Before what the check of a repository says beside [`unnamed`].
+pub const ALSO: &str = ". Also, ";
+
 /// That the settings do not name the repository.
 pub fn unnamed(repo: &str) -> String {
     format!("`serves` of [release.prepare] does not name {repo}")
@@ -493,12 +496,18 @@ fn started(repo: &str, open: bool, synced: &Synced) -> Vec<Stall> {
     checks.filter_map(of).collect()
 }
 
-/// Whether the service says that the settings do not name a repository with a run.
-fn is_idle(repo: &str, synced: &Synced) -> bool {
+/// What the service says of a repository with a run that the settings do not name, after that:
+/// why no look comes to its end, where that is so too. `None`: it does not say that they do not.
+fn idle<'a>(repo: &str, synced: &'a Synced) -> Option<Option<&'a str>> {
     let mut checks = synced.iter().flatten();
-    // The same check also says that the hub holds the look up.
-    let says = |c: &Check| c.detail.contains(&unnamed(repo));
-    checks.any(|c| c.level != Level::Ok && c.name.strip_prefix(IDLE) == Some(repo) && says(c))
+    checks.find_map(|c| {
+        if c.level == Level::Ok || c.name.strip_prefix(IDLE) != Some(repo) {
+            return None;
+        }
+        // The same check can say the other alone.
+        let (_, rest) = c.detail.split_once(&unnamed(repo))?;
+        Some(rest.split_once(ALSO).map(|(_, also)| also))
+    })
 }
 
 /// A message that the service cannot get past, which holds every later one.
@@ -610,9 +619,12 @@ pub async fn narrowed(
                 writeln!(text, "the run cannot be read: {e:#}").unwrap();
                 let mut stall = unread_run(&repo, &value, &e);
                 // One stop, by the document as it is now.
-                unread_idle = is_idle(&repo, synced);
-                if unread_idle {
+                if let Some(also) = idle(&repo, synced) {
+                    unread_idle = true;
                     write!(stall.reason, " {} either.", unnamed(&repo)).unwrap();
+                    if let Some(also) = also {
+                        write!(stall.reason, " Also, {}.", line(also)).unwrap();
+                    }
                 }
                 let stops = [stall];
                 text.push_str(&render(&stops));

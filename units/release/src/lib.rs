@@ -12,6 +12,7 @@ pub mod ask;
 pub mod assets;
 pub mod command;
 pub mod cut;
+mod doc;
 pub mod figures;
 pub mod forge;
 pub mod formula;

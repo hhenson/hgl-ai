@@ -642,6 +642,39 @@ async fn an_unreadable_run_that_the_settings_do_not_name_is_one_stop() {
     }
 }
 
+/// What the forge said cannot be read either. The one stop has that too, with since when.
+#[tokio::test]
+async fn a_run_that_cannot_be_read_or_named_shows_what_else_holds_its_looks_up() {
+    let heard = "doc.release.heard.hgraph";
+    let bench = hgraph();
+    bench.prepare("hgraph", "ask-1").await;
+    std::fs::write(bench.file(), "[release.prepare]\nserves = []\n").unwrap();
+    spoil(&bench, RUN, json!({ "state": "no state", "id": "ask-1" })).await;
+    let bad = json!({ "said": 1 });
+    bench.unit().doc_create(heard, bad).await.unwrap();
+    let unit = bench.preparer();
+    let since = format!("Also, since {} ", utc_stamp(bench.now()));
+    unit.advance_all().await;
+    bench.clock.advance(Duration::minutes(1));
+    unit.advance_all().await;
+    let operator = bench.bus.connect("operator");
+    let shown = status::status(&operator, &bench.list, &Ok(unit.checks())).await;
+    let shown = shown.unwrap_err();
+    let shown = shown.downcast_ref::<WithValue>().unwrap();
+    let rows = shown.value["releases"].as_array().unwrap();
+    let row = rows.iter().find(|r| r["repo"] == "hgraph").unwrap();
+    let stops = row["stops"].as_array().unwrap().iter();
+    let stops: Vec<_> = stops.filter(|s| s["step"] == "run").collect();
+    assert_eq!(stops.len(), 1, "{stops:?}");
+    let reason = stops[0]["reason"].as_str().unwrap();
+    let unnamed = "`serves` of [release.prepare] does not name hgraph";
+    for part in ["The run cannot be read", unnamed, &since, heard] {
+        assert!(reason.contains(part), "{part}: {reason}");
+        assert!(shown.text.contains(part), "{part}: {}", shown.text);
+    }
+    assert_eq!(shown.text.matches("stop at run").count(), 1);
+}
+
 /// The hub goes away at each write around that alert: it still goes out once.
 #[tokio::test]
 async fn the_alert_of_a_run_that_is_not_named_goes_out_once_over_a_cut() {

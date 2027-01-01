@@ -8,7 +8,7 @@ use hgl_ai_kit::{Hub, HubError, Message, hub::Revision, key_token};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::sources::wrong;
+use crate::{doc, sources::wrong};
 
 const PREFIX: &str = "doc.release.heard.";
 
@@ -103,14 +103,7 @@ pub async fn all(hub: &dyn Hub, repo: &str) -> Result<Vec<Said>> {
 /// Take away a document that cannot be read, before a new run: that one begins with the forge's
 /// own list.
 pub async fn clear(hub: &dyn Hub, repo: &str) -> Result<()> {
-    let key = key(repo)?;
-    if let Some(doc) = hub.doc_get(&key).await?
-        && serde_json::from_value::<Heard>(doc.value).is_err()
-    {
-        tracing::warn!(%key, "it cannot be read, and is taken away");
-        hub.doc_delete(&key, doc.revision).await?;
-    }
-    Ok(())
+    doc::clear_unread::<Heard>(hub, &key(repo)?).await
 }
 
 /// Take away what a look has taken. What came meanwhile stays.

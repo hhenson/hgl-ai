@@ -786,6 +786,82 @@ async fn a_blocker_that_came_and_went_during_the_last_recheck_keeps_the_tag_back
     assert!(calls.is_empty(), "{calls:?}");
 }
 
+/// The same where another process, as while the unit is replaced, takes what the forge said during
+/// the recheck. Nothing of it is left for the one that is about to tag.
+#[tokio::test]
+async fn a_blocker_that_another_process_took_during_the_last_recheck_keeps_the_tag_back() {
+    let case = Case::new(Some("none")).await;
+    case.prepare().await;
+    assert_eq!(case.all_pass().await["state"], "publishing");
+    let unit = case.bench.publisher();
+    let gate = case.bench.bus.gate("get:doc.release.issues.hgraph");
+    let meanwhile = async {
+        gate.reached().await;
+        let newer = case.fix(4, Some(5)).await;
+        case.issue_event("issue-labelled", 700, None, &["release-blocker"])
+            .await;
+        case.issue_event("issue-closed", 700, None, &[]).await;
+        // It takes them, and goes no further with the run.
+        let before = case.bench.run("hgraph").await;
+        let named = fs::read_to_string(case.bench.file()).unwrap();
+        fs::write(case.bench.file(), "[release.prepare]\nserves = []\n").unwrap();
+        case.bench.preparer().advance_all().await;
+        fs::write(case.bench.file(), named).unwrap();
+        let heard = case.bench.unit().doc_get("doc.release.heard.hgraph").await;
+        assert!(heard.unwrap().is_none());
+        assert_eq!(case.bench.run("hgraph").await, before);
+        gate.open();
+        newer
+    };
+    let (_, newer) = tokio::join!(unit.advance_all(), meanwhile);
+    unit.advance_all().await;
+    let run = case.bench.run("hgraph").await;
+    assert_eq!(
+        (&run["state"], &run["commit"]),
+        (&json!("preparing"), &json!(newer))
+    );
+    let calls = case.bench.world.out("hgraph", |out| out.calls.clone());
+    assert!(calls.is_empty(), "{calls:?}");
+}
+
+/// What is taken before the tag takes its time too, also where it is of an issue that matters to
+/// no run. A blocker that comes and goes meanwhile is still there, and is not passed over.
+#[tokio::test]
+async fn a_blocker_that_came_while_another_issue_was_taken_keeps_the_tag_back() {
+    let case = Case::new(Some("none")).await;
+    case.prepare().await;
+    assert_eq!(case.all_pass().await["state"], "publishing");
+    let unit = case.bench.publisher();
+    let gate = case.bench.bus.gate("get:doc.release.issues.hgraph");
+    let meanwhile = async {
+        gate.reached().await;
+        case.open_issue(701, "A small thing", &["bug"]);
+        case.issue_event("issue-labelled", 701, None, &["bug"])
+            .await;
+        // It is read twice, and once more to take it off.
+        let reads = [(); 3].map(|()| case.bench.bus.gate("get:doc.release.heard.hgraph"));
+        reads[0].open();
+        reads[1].open();
+        gate.open();
+        reads[2].reached().await;
+        let newer = case.fix(4, Some(5)).await;
+        case.issue_event("issue-labelled", 700, None, &["release-blocker"])
+            .await;
+        case.issue_event("issue-closed", 700, None, &[]).await;
+        reads[2].open();
+        newer
+    };
+    let (_, newer) = tokio::join!(unit.advance_all(), meanwhile);
+    unit.advance_all().await;
+    let run = case.bench.run("hgraph").await;
+    assert_eq!(
+        (&run["state"], &run["commit"]),
+        (&json!("preparing"), &json!(newer))
+    );
+    let calls = case.bench.world.out("hgraph", |out| out.calls.clone());
+    assert!(calls.is_empty(), "{calls:?}");
+}
+
 /// Architect #157826 / #4524 point A: a `release-blocker` appears while `asked` (or while
 /// `publishing` before `tag`), something lands, and the blocker is closed by hand -> moves the
 /// cut to present `main`, proven from the start! Taking the label off instead leaves the cut.

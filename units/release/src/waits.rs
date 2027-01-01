@@ -10,7 +10,7 @@ use hgl_ai_kit::{Hub, hub::Revision, key_token};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::{heard::Said, published::Compared, run::Run, sources::wrong};
+use crate::{doc, heard::Said, published::Compared, run::Run, sources::wrong};
 
 const PREFIX: &str = "doc.release.waits.";
 const ISSUES_PREFIX: &str = "doc.release.issues.";
@@ -394,14 +394,13 @@ pub async fn of(hub: &dyn Hub, run: &Run) -> Result<Held> {
 
 /// Take away a document that cannot be read, before a new run. It is of one that is over.
 pub async fn clear(hub: &dyn Hub, repo: &str) -> Result<()> {
-    let key = key(repo)?;
-    if let Some(doc) = hub.doc_get(&key).await?
-        && serde_json::from_value::<Waits>(doc.value).is_err()
-    {
-        tracing::warn!(%key, "it cannot be read, and is taken away");
-        hub.doc_delete(&key, doc.revision).await?;
-    }
-    Ok(())
+    doc::clear_unread::<Waits>(hub, &key(repo)?).await
+}
+
+/// Where the document of the waits is now, whatever it says: another one after each write.
+pub async fn revision(hub: &dyn Hub, repo: &str) -> Result<Option<Revision>> {
+    let doc = hub.doc_get(&key(repo)?).await?;
+    Ok(doc.map(|doc| doc.revision))
 }
 
 impl Held {
