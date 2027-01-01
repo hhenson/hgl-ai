@@ -573,6 +573,14 @@ impl<'a> Schedule<'a> {
                 cancel.cancel();
             }
         }
+        if opts.main.is_some()
+            && matches!(
+                st.status,
+                StepStatus::Pass | StepStatus::Fail | StepStatus::Stopped
+            )
+        {
+            st.tests = done.parsed.counts();
+        }
         (st.errors, st.warnings) = self.findings[index].add(&st.name, done.parsed);
         self.slots[index].summary = Some(st);
         Collect::fill_ordered(&self.findings, &mut self.summary);

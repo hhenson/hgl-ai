@@ -76,6 +76,8 @@ pub enum BuildStatus {
     NotRun,
     /// Stopped before the end (a signal, a builder shutting down).
     Stopped,
+    /// No test of a fixed main applies here (`evt.tester.verdict.v3`): nothing was judged.
+    Skipped,
 }
 
 /// The bounded, non-judging reasons a running build may be asked to stop for.
@@ -100,6 +102,7 @@ impl BuildStatus {
             BuildStatus::Fail => "fail",
             BuildStatus::NotRun => "not-run",
             BuildStatus::Stopped => "stopped",
+            BuildStatus::Skipped => "skipped",
         }
     }
     pub fn is_final(self) -> bool {
@@ -109,11 +112,11 @@ impl BuildStatus {
         )
     }
     /// Exit status of `hgl-ai build run|wait` (docs/build.md BUILD-4): 0 pass, 1 fail,
-    /// 3 not run.
+    /// 3 not run, or no test that applies.
     pub fn exit_code(self) -> i32 {
         match self {
             BuildStatus::Pass => 0,
-            BuildStatus::NotRun => 3,
+            BuildStatus::NotRun | BuildStatus::Skipped => 3,
             _ => 1,
         }
     }
@@ -262,6 +265,14 @@ pub struct ResourceUse {
     pub reason: Option<String>,
 }
 
+/// The cases of one step, by outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepTests {
+    pub passed: u64,
+    pub failed: u64,
+    pub skipped: u64,
+}
+
 /// One step of a run. Status and diagnostics describe the final attempt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepSummary {
@@ -269,6 +280,9 @@ pub struct StepSummary {
     pub resources: Vec<ResourceUse>,
     pub name: String,
     pub status: StepStatus,
+    /// The cases that its final attempt counted. Only a run of a fixed main states them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tests: Option<StepTests>,
     /// Per-attempt timeout from the dispatched command, including file recipes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time_limit_secs: Option<u64>,
@@ -351,6 +365,7 @@ impl StepSummary {
             resources: Vec::new(),
             name: name.into(),
             status,
+            tests: None,
             time_limit_secs: None,
             first_attempt: None,
             flaky: false,

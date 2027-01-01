@@ -28,7 +28,16 @@ fn run(r: &Value, event: &str) -> Value {
     if let Some(t) = task(r) {
         v["task"] = t
     }
+    if plan::fixed::is(r) {
+        for k in plan::fixed::SCOPE.iter().chain(&["build", "ask"]) {
+            v[*k] = r[*k].clone();
+        }
+    }
     v
+}
+/// The major version of the lifecycle and of a run that did not run.
+fn version(r: &Value) -> u32 {
+    if plan::fixed::is(r) { 2 } else { 1 }
 }
 pub(super) async fn started(h: &dyn Hub, r: &Value) -> Result<()> {
     let id = field(r, "id")?;
@@ -59,6 +68,7 @@ pub(super) async fn started(h: &dyn Hub, r: &Value) -> Result<()> {
     }
     h.publish(
         Draft::new("evt.tester.run", v)
+            .v(version(r))
             .id(format!("run-{id}-s"))
             .about(change(r, asker.as_ref())),
     )
@@ -148,6 +158,15 @@ pub(super) async fn settle(worker: &Worker, h: &dyn Hub, r: &Value) -> Result<()
         };
     }
     let about = change(r, asker.as_ref());
+    // The end of a main run follows its verdict. No gate, Ready or replacement bears on it.
+    if plan::fixed::is(r) && judged(r) && r["sent_verdict"] != true {
+        let verdict = Draft::new("evt.tester.verdict", body.clone())
+            .v(3)
+            .id(format!("run-{id}-v"))
+            .about(about.clone());
+        h.publish(verdict).await?;
+        mark(h, id, "sent_verdict").await?;
+    }
     // A run that did not run ends in evt.tester.not_run alone.
     if judged(r) && r["sent_end"] != true {
         let mut ended = run(r, "ended");
@@ -159,6 +178,7 @@ pub(super) async fn settle(worker: &Worker, h: &dyn Hub, r: &Value) -> Result<()
         ended["passed"] = (r["status"] == "pass").into();
         h.publish(
             Draft::new("evt.tester.run", ended)
+                .v(version(r))
                 .id(format!("run-{id}-e"))
                 .about(about.clone()),
         )
@@ -168,6 +188,7 @@ pub(super) async fn settle(worker: &Worker, h: &dyn Hub, r: &Value) -> Result<()
     if !judged(r) {
         h.publish(
             Draft::new("evt.tester.not_run", body)
+                .v(version(r))
                 .id(format!("run-{id}-n"))
                 .about(about),
         )

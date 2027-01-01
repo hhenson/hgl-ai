@@ -198,6 +198,7 @@ impl WaitTime {
 struct Waiting {
     run: String,
     gate: bool,
+    last: bool,
     source: Option<(String, Box<Step>)>,
     key: (u64, usize),
     need: Need,
@@ -209,7 +210,20 @@ struct Waiting {
     starved: Option<u64>,
 }
 
+/// Gates are before all others, and the steps of a fixed main behind them.
+fn class(gate: bool, last: bool) -> u8 {
+    match (gate, last) {
+        (true, _) => 0,
+        (false, false) => 1,
+        (false, true) => 2,
+    }
+}
+
 impl Waiting {
+    fn class(&self) -> u8 {
+        class(self.gate, self.last)
+    }
+
     fn elapsed(&self, now: Duration) -> WaitTime {
         WaitTime {
             queued: self
@@ -821,7 +835,7 @@ impl Host {
             state
                 .queue
                 .make_contiguous()
-                .sort_by_key(|w| (!w.gate, w.since));
+                .sort_by_key(|w| (w.class(), w.since));
             state.notify();
         }
     }
@@ -834,6 +848,7 @@ impl Host {
         BuildAdmission {
             host: self.clone(),
             gate: false,
+            last: false,
         }
     }
 }
@@ -843,6 +858,7 @@ impl Host {
 #[derive(Clone)]
 pub struct BuildAdmission {
     gate: bool,
+    last: bool,
     pub(super) host: Arc<Host>,
 }
 
@@ -860,6 +876,11 @@ impl BuildAdmission {
         self
     }
 
+    pub(crate) fn last(mut self, last: bool) -> Self {
+        self.last = last;
+        self
+    }
+
     pub(super) fn client(&self, wake: impl Fn() + Send + Sync + 'static) -> Client {
         let mut state = self.host.state.lock().unwrap();
         let id = state.next_id;
@@ -867,6 +888,7 @@ impl BuildAdmission {
         Client {
             run: String::new(),
             gate: self.gate,
+            last: self.last,
             wait: Mutex::default(),
             host: self.host.clone(),
             id,
@@ -878,6 +900,7 @@ impl BuildAdmission {
 pub(super) struct Client {
     run: String,
     gate: bool,
+    last: bool,
     wait: Mutex<Option<crate::build::Admission>>,
     host: Arc<Host>,
     id: u64,
@@ -1094,12 +1117,14 @@ impl Client {
                 waiter.need = need;
             } else if queue {
                 let gate = self.gate || state.promoted.contains(&self.run);
-                let at = state.queue.partition_point(|w| w.gate || !gate);
+                let own = class(gate, self.last);
+                let at = state.queue.partition_point(|w| w.class() <= own);
                 state.queue.insert(
                     at,
                     Waiting {
                         run: self.run.clone(),
                         gate,
+                        last: self.last,
                         source: source.map(|(scope, s)| (scope.to_owned(), Box::new(s.clone()))),
                         key,
                         need,
@@ -1164,7 +1189,9 @@ impl Client {
             return Ok(None);
         }
         let request = |n: &Need| reach.map_or(n.minimum, |reach| n.alone(reach, total / 2));
-        // A gate need never wait for an ordinary request, even a protected one.
+        // A gate need never wait for an ordinary request, even a protected one, and neither
+        // of them for a fixed main.
+        let rank = class(gate, self.last);
         // A small measured step still records its full grant for subsequent checks.
         let ahead = state.queue.iter().take_while(|w| w.key != key).find(|w| {
             w.need.minimum <= total
@@ -1177,9 +1204,9 @@ impl Client {
                     } else {
                         w.need.minimum
                     };
-                    !gate && w.gate && (w.need.small || gate_request <= free.bytes)
-                } else if gate != w.gate {
-                    w.gate
+                    w.class() < rank && (w.need.small || gate_request <= free.bytes)
+                } else if rank != w.class() {
+                    w.class() < rank
                 } else {
                     request(&w.need) <= free.bytes || w.elapsed(now).queued >= rules.backfill
                 })
@@ -2441,6 +2468,26 @@ mod tests {
         assert!(leader.take(4 << 30, true).is_some());
         host.forget_gate("ready");
         assert!(leader.take(4 << 30, true).is_none());
+    }
+
+    #[test]
+    fn a_fixed_main_waits_for_ordinary_steps_and_never_holds_one_up() {
+        let (host, at, _) = sampled(12);
+        let ordinary = host.build().client(|| {});
+        let main = host.build().last(true).client(|| {});
+        let held = ordinary.take(8 << 30, false).unwrap();
+        assert!(main.take(9 << 30, true).is_none());
+        // Past the backfill bound an ordinary waiter would hold up those after it.
+        at(1000);
+        let second = ordinary.take(2 << 30, true).unwrap();
+        assert!(ordinary.take(10 << 30, true).is_none());
+        // What is free is enough for this one, but an ordinary step waits.
+        let other = host.build().last(true).client(|| {});
+        assert!(other.take(1 << 30, true).is_none());
+        drop((held, second));
+        assert!(main.take(9 << 30, true).is_none());
+        drop(ordinary.take(10 << 30, true).unwrap());
+        assert!(main.take(9 << 30, true).is_some());
     }
 
     #[test]

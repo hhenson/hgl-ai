@@ -117,12 +117,26 @@ pub struct Parsed {
     pub unnamed: (u64, u64, u64),
     /// The standalone XML suites of the log that gave cases: each is a report.
     pub inline_suites: u64,
+    /// One of the failures is no case: it stands for a step that named none.
+    pub made_up_failure: bool,
 }
 
 impl Parsed {
     /// Whether a test that failed is known by its name.
     pub fn has_failed(&self) -> bool {
         self.tests.iter().any(|t| t.outcome == Outcome::Fail)
+    }
+
+    /// The cases that the output gave, or `None` if it gave none.
+    pub(crate) fn counts(&self) -> Option<crate::build::StepTests> {
+        let of = |outcome| self.tests.iter().filter(|t| t.outcome == outcome).count() as u64;
+        let failed = of(Outcome::Fail) + self.unnamed.1;
+        let counts = crate::build::StepTests {
+            passed: of(Outcome::Pass) + self.unnamed.0,
+            failed: failed - u64::from(self.made_up_failure),
+            skipped: of(Outcome::Skip) + self.unnamed.2,
+        };
+        (counts.passed + counts.failed + counts.skipped > 0).then_some(counts)
     }
 
     fn push(&mut self, f: Found) {

@@ -22,6 +22,7 @@ pub(super) async fn handed(h: &dyn Hub, r: &Value) -> Result<bool> {
 }
 
 pub(super) async fn allow_repeat(h: &dyn Hub, r: &Value) -> Result<()> {
+    ensure!(!plan::fixed::is(r), plan::fixed::ONCE);
     ensure!(!handed(h, r).await?, ONCE);
     Ok(())
 }

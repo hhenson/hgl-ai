@@ -88,6 +88,7 @@ up no later event.
 A Ready merged onto main comes as `evt.builder.built.v4`. The run and
 `evt.tester.verdict.v2` keep its `head`, `base_sha` and `tree`. A Ready of the
 head alone, and every other purpose, keeps verdict v1.
+A passing build of a fixed main comes as `evt.builder.built.v5` and reserves its one run ([Fixed main](docs/main.md)).
 Keep the builder's `waits.ready_mode` at `head` until the readers that
 contracts/README.md names under "Ready on current main" are deployed: this
 tester, state (hgl-ai#7392), release and deploy (hgl-ai#7506).
