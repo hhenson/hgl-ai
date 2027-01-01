@@ -127,13 +127,6 @@ pub struct HostTree {
     pub build_bytes: Option<u64>,
 }
 
-/// Whether `trees` leaves no tree of the host out. State's v1 drops idle task trees, and
-/// keeps each row of the heartbeat in `tree_inventory` beside it (`units/state/README.md`).
-pub fn lists_every_tree(doc: &Value) -> bool {
-    let rows = |field: &str| doc[field].as_array().map(Vec::len);
-    rows("tree_inventory").is_none_or(|all| rows("trees") == Some(all))
-}
-
 /// A count or a number of a document, by its value: the schema's `integer` takes `12.0` too.
 /// A float without a fraction below 2^64 is that integer exactly.
 fn whole(value: &Value) -> Option<u64> {

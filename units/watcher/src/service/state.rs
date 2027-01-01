@@ -6,7 +6,9 @@ use hgl_ai_kit::hub::{Held, HeldDocs};
 use hgl_ai_kit::{Hub, HubError, Seat, Time, key_token};
 use serde_json::Value;
 
-use super::{HOST_CONTRACTS, HOST_PREFIX, PR_PREFIX, Picture, SEAT_PREFIX, TASK_PREFIX};
+use super::{
+    HOST_CONTRACTS, HOST_PREFIX, PR_PREFIX, Picture, SEAT_PREFIX, TASK_PREFIX, host_contract,
+};
 use crate::{checks, ledger, schema};
 
 #[derive(Default)]
@@ -27,7 +29,7 @@ impl Prefix {
 
     // The values are in key order, excluding rejected rows. Move unchanged values
     // into the new order without cloning or validating their JSON again.
-    fn update(&mut self, docs: HeldDocs, contracts: &[&str], values: &mut Vec<Value>) {
+    fn update(&mut self, docs: HeldDocs, reads: impl Fn(&Value) -> bool, values: &mut Vec<Value>) {
         if Arc::ptr_eq(&docs, &self.previous) {
             return;
         }
@@ -46,7 +48,7 @@ impl Prefix {
                     continue 'rows;
                 }
             }
-            if schema::first(contracts, &doc.value).is_some() {
+            if reads(&doc.value) {
                 values.push(doc.value.clone());
             } else {
                 rejected.insert(key.clone());
@@ -303,7 +305,11 @@ impl Cache {
             };
             match result {
                 Ok(docs) => {
-                    source.update(docs, contracts, values);
+                    let reads = |value: &Value| match contracts {
+                        [id] => schema::accepts(id, value),
+                        _ => host_contract(value).is_some(),
+                    };
+                    source.update(docs, reads, values);
                     for key in &source.rejected {
                         faults.insert(key.clone(), format!("expected {}", contracts.join(" or ")));
                     }

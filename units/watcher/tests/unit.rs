@@ -2635,7 +2635,7 @@ async fn disk_output_uses_the_current_rules_count() {
         .doc_create(
             "doc.state.host.host-a",
             json!({
-                "host": "host-a", "updated_at": utc_stamp(clock.now()),
+                "contract": "doc.state.host.v2", "host": "host-a", "updated_at": utc_stamp(clock.now()),
                 "folded": {"place": 1, "id": "h1"},
                 "trees": [
                     {"kind": "main", "key": "host-a=large", "repo": "large", "size_bytes": 4_000_000_000_u64, "build_bytes": 3_000_000_000_u64},
@@ -2660,8 +2660,8 @@ async fn disk_output_uses_the_current_rules_count() {
     assert!(with_default.contains("host-a=small"));
 }
 
-/// `watcher check` of one host with `trees`, `free` GB and State's `inventory` beside it.
-async fn disk_check(trees: Value, free: u64, inventory: Option<Value>) -> command::WithValue {
+/// `watcher check` of one host with `trees` and `free` GB, which names its `contract` or none.
+async fn disk_check(trees: Value, free: u64, contract: Option<&str>) -> command::WithValue {
     let (mem, clock) = MemoryHub::scripted();
     mem.connect("rules")
         .doc_create(
@@ -2675,8 +2675,8 @@ async fn disk_check(trees: Value, free: u64, inventory: Option<Value>) -> comman
         "work_root_free_gb": free, "min_free_gb": 10,
         "folded": {"place": 1, "id": "h1"}, "trees": trees
     });
-    if let Some(rows) = inventory {
-        host["tree_inventory"] = rows;
+    if let Some(id) = contract {
+        host["contract"] = json!(id);
     }
     mem.connect("state")
         .doc_create("doc.state.host.host-a", host)
@@ -2690,14 +2690,14 @@ async fn disk_check(trees: Value, free: u64, inventory: Option<Value>) -> comman
 }
 
 /// The text of that check on a full disk.
-async fn disk_lists(trees: Value, inventory: Option<Value>) -> String {
-    let text = disk_check(trees, 1, inventory).await.text;
+async fn disk_lists(trees: Value, contract: Option<&str>) -> String {
+    let text = disk_check(trees, 1, contract).await.text;
     assert!(text.contains("disk critical on host-a"), "{text}");
     text
 }
 
 #[tokio::test]
-async fn disk_lists_are_of_a_host_whose_document_leaves_no_tree_out() {
+async fn disk_lists_are_of_a_host_known_to_be_v2() {
     let main = json!({"kind": "main", "key": "host-a=demo", "repo": "demo",
         "size_bytes": 4_000_000_000_u64, "build_bytes": 3_000_000_000_u64});
     let idle = json!({"kind": "task", "key": "host-a=demo=1",
@@ -2707,19 +2707,22 @@ async fn disk_lists_are_of_a_host_whose_document_leaves_no_tree_out() {
         let lists = ["build output over 1 GB: ", "largest trees: "];
         lists.map(|list| text.contains(&format!("{list}host-a=demo")))
     };
-    // Idle main trees alone pass v1 and v2.
-    let text = disk_lists(json!([main]), None).await;
-    assert_eq!(listed(&text), [true; 2], "{text}");
+    // The same idle main row passes both. Only State's word says which it is.
+    for id in ["doc.state.host.v1", "doc.state.host.v2"] {
+        let doc = json!({"host": "host-a", "folded": {"place": 1, "id": "h1"}, "trees": [main]});
+        assert!(schema::accepts(id, &doc), "{id}");
+    }
+    for (contract, lists) in [
+        (None, false),
+        (Some("doc.state.host.v1"), false),
+        (Some("doc.state.host.v2"), true),
+    ] {
+        let text = disk_lists(json!([main]), contract).await;
+        assert_eq!(listed(&text), [lists; 2], "{contract:?}: {text}");
+    }
+    // v1 refuses an idle task tree, so this is v2 without a name too.
     let text = disk_lists(json!([idle, main]), None).await;
     assert_eq!(listed(&text), [true; 2], "{text}");
-    // v1 drops the idle task tree, and State keeps it beside.
-    let text = disk_lists(json!([main]), Some(json!([idle, main]))).await;
-    assert_eq!(listed(&text), [false; 2], "{text}");
-    // A v1 row that v2 refuses.
-    let mut built = main.clone();
-    built["user"] = json!("builder");
-    let text = disk_lists(json!([built]), None).await;
-    assert_eq!(listed(&text), [false; 2], "{text}");
 }
 
 #[tokio::test]

@@ -1,6 +1,7 @@
 //! Contract tests for `units/watcher/` against `contracts/`.
 
 use std::{
+    collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
 };
@@ -8,7 +9,7 @@ use std::{
 use hgl_ai_kit::testing::{
     contract,
     hub_process::OwnedDir,
-    player::{Fixtures, Player, UnitToml},
+    player::{DocCase, Fixtures, Player, UnitToml},
     schema::Schemas,
 };
 use hgl_ai_watcher::{command, schema, service, way};
@@ -94,67 +95,88 @@ async fn the_service() {
     report.assert_clean();
 }
 
-/// Bad as `doc.state.host.v2`, and good as v1, which has the same key and names no version:
-/// v1's `ok/from-bridge-host.json`, which every reader accepts, has a row of each form.
-const BAD_V2_GOOD_V1: [&str; 2] = ["main-with-string-user", "task-with-forged-seat"];
+/// The player, and each example of the documents that the unit consumes.
+fn documents(dir: &Path) -> (Player, UnitToml, Vec<DocCase>) {
+    let unit = UnitToml::load(&dir.join("unit.toml")).unwrap();
+    let mut player = Player::new(&roots(dir)).unwrap();
+    player.limit_reads(&unit);
+    player.fixtures = Fixtures::new()
+        .key("doc.rules.v2", "rules")
+        .key("doc.scheduler.heartbeat.v1", "");
+    let mut findings = player.check_fixtures(&unit);
+    let (cases, more) = player.doc_cases(&unit);
+    findings.extend(more);
+    assert!(findings.is_empty(), "{findings:?}");
+    (player, unit, cases)
+}
 
-/// Every consumed document contract (`doc.*` in `unit.toml`): all `ok` examples accepted
-/// (with unknown fields) and all `bad` examples refused, but for [`BAD_V2_GOOD_V1`].
+/// Every consumed document contract (`doc.*` in `unit.toml`), each read as its own version:
+/// all `ok` examples accepted (with unknown fields) and all `bad` examples refused.
 #[tokio::test]
 async fn the_consumed_documents() {
     let dir = staged();
-    let unit = dir.path().join("unit.toml");
-    let prepare = |player: &mut hgl_ai_kit::testing::player::Player| {
-        player.fixtures = Fixtures::new()
-            .key("doc.rules.v2", "rules")
-            .key("doc.scheduler.heartbeat.v1", "");
-    };
-    let mut report =
-        contract::documents_with(&roots(dir.path()), &unit, prepare, service::read_doc).await;
-    for name in BAD_V2_GOOD_V1 {
-        let path = format!("state/doc.state.host.v2.examples/bad/{name}.json");
-        assert!(
-            schema::accepts("doc.state.host.v1", &example(&path)),
-            "{name}"
-        );
-        let read = format!("the unit reads doc.state.host.bad-{name}, which is bad");
-        let before = report.findings.len();
-        report.findings.retain(|f| !f.ends_with(&read));
-        assert_eq!(report.findings.len() + 1, before, "{name}");
-    }
-    report.assert_clean();
-}
-
-/// A check takes each host example into its picture, or names it as unread.
-#[tokio::test]
-async fn a_check_takes_the_host_examples_of_v1_and_v2() {
-    let dir = staged();
-    let unit = UnitToml::load(&dir.path().join("unit.toml")).unwrap();
-    let mut player = Player::new(&roots(dir.path())).unwrap();
-    let (mut cases, findings) = player.doc_cases(&unit);
-    assert!(findings.is_empty(), "{findings:?}");
-    cases.retain(|case| case.id.starts_with("doc.state.host."));
+    let (player, unit, cases) = documents(dir.path());
     let hub = player.connect(&player.identity("watcher"));
-    let rules = player.connect(&player.identity("rules"));
-    let mut seen = std::collections::BTreeSet::new();
+    let (mut wrong, mut seen) = (Vec::new(), BTreeSet::new());
     for case in cases {
         player.give_doc(&case).await.unwrap();
-        rules
-            .doc_create("doc.rules.rules", json!({}))
-            .await
-            .unwrap();
-        let good = case.good
-            || BAD_V2_GOOD_V1
-                .iter()
-                .any(|name| case.name.ends_with(&format!(".bad-{name}")));
-        let (_, picture) = service::check_once(hub.as_ref()).await.unwrap();
-        assert_eq!(picture.hosts.len(), usize::from(good), "{}", case.from);
-        let refused = command::run_check(hub.as_ref()).await.err();
-        let named = refused.is_some_and(|e| e.to_string().contains(&case.name));
-        assert_eq!(named, !good, "{}", case.from);
+        let read = service::read_doc(hub.as_ref(), &case.id, &case.name).await;
+        if read.is_ok() != case.good {
+            wrong.push(format!("{}: {read:?}", case.from));
+        }
         seen.insert((case.id, case.good));
     }
-    assert_eq!(seen.len(), 4, "{seen:?}");
+    wrong.extend(player.refused_reads(&unit));
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    for id in unit.consumes.iter().filter(|id| id.starts_with("doc.")) {
+        for good in [true, false] {
+            assert!(seen.contains(&(id.clone(), good)), "{id}: {good}");
+        }
+    }
+}
+
+/// A check reads both versions under one key. A document that names its contract is held to
+/// that one. Without a name each version's `ok` examples are taken, and what neither takes
+/// is refused.
+#[tokio::test]
+async fn a_check_reads_the_host_examples_of_v1_and_v2_under_one_key() {
+    const IDS: [&str; 2] = ["doc.state.host.v1", "doc.state.host.v2"];
+    let dir = staged();
+    let (player, _, mut cases) = documents(dir.path());
+    cases.retain(|case| IDS.contains(&case.id.as_str()));
+    let hub = player.connect(&player.identity("watcher"));
+    let rules = player.connect(&player.identity("rules"));
+    let (mut only_v1, mut neither) = (0, 0);
+    for mut case in cases {
+        let value = case.value.clone();
+        let passes = IDS.map(|id| schema::accepts(id, &value));
+        only_v1 += usize::from(case.id == IDS[1] && !case.good && passes[0]);
+        neither += usize::from(passes == [false; 2]);
+        let named = [
+            (None, case.good || passes.contains(&true)),
+            (Some(case.id.clone()), case.good),
+            (Some("doc.state.host.v9".to_owned()), false),
+        ];
+        for (contract, taken) in named {
+            case.value = value.clone();
+            if let Some(id) = &contract {
+                case.value["contract"] = json!(id);
+            }
+            player.give_doc(&case).await.unwrap();
+            rules
+                .doc_create("doc.rules.rules", json!({}))
+                .await
+                .unwrap();
+            let at = format!("{} as {contract:?}", case.from);
+            let (_, picture) = service::check_once(hub.as_ref()).await.unwrap();
+            assert_eq!(picture.hosts.len(), usize::from(taken), "{at}");
+            let err = command::run_check(hub.as_ref()).await.err();
+            let refused = err.is_some_and(|e| e.to_string().contains(&case.name));
+            assert_eq!(refused, !taken, "{at}");
+        }
+    }
+    // Bad v2 examples that are good v1: taken without a name, refused as v2.
+    assert!(only_v1 > 0 && neither > 0, "{only_v1} {neither}");
 }
 
 /// Every `evt.watcher.stall.v2` example passes or fails the embedded schema checker as marked.
