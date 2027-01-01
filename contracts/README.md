@@ -901,7 +901,8 @@ object with one key, its kind. One of each:
 ## One record for each wait
 
 **The rule.** Each unit that holds an open item keeps exactly one record for it, with a
-debtor and an `until` in the future. Anything else is an alarm (hgl-ai#8270).
+debtor and an `until` in the future. Anything else, past a grace, is an alarm
+(hgl-ai#8270).
 
 The record is `wait.v1`, the value of `doc.<unit>.wait.<item>`. An item is open until it has
 ended. The unit that holds its next step writes the record. `<item>` is the kind and its
@@ -920,17 +921,20 @@ parts, each a token in the form of `key-token.v1`:
   `until` as any other.
 - `since` is when the wait began. A retry keeps it, moves `until` and adds one to `tries`.
   A wait for something else, or owed by another, is a new one with its own `since`.
-- An `until` that has passed is an alarm, whatever `then` says. So is a wait that is too old
-  by its `since`, however often `until` has moved, and an open item without a record.
+- An `until` that has passed by more than the reader's grace is an alarm, whatever `then`
+  says. So is an open item that has had no record for longer than the grace, and a wait that
+  is too old by its `since`, however often `until` has moved.
 - The record goes when the item no longer waits or has ended. That a record is missing never
   says that the item can go on.
 - `says` and `way` are for a person. A reader shows them as they are, takes neither apart and
   never runs `way`.
 
 `waits` and `open_waits` of `doc.state.task.v1` and `.v3` may have `says`, `owed_by`, `until`
-and `way` in the same form. Each is optional: a row without them means what it meant before.
+and `way` in the same form. State folds each from an event that states it, never from a
+`wait.v1`. Each is optional: a row without them means what it meant before.
 
 **Rollout.** No unit writes or reads `wait.v1` yet. The kit's part comes with hgl-ai#8271.
+No event states the four fields of `doc.state.task` yet, and state writes none of them.
 
 ## Version drift, idle test queues, disk use and turns at the limit
 

@@ -59,6 +59,7 @@ fn tell_with(opts: &Options, log: &Path, done: &mut Completion, read: impl Fn(&P
         let output = 0..text().len() as u64;
         parsed.tests.push(of_step(&row.name, message, output));
         // One of those that a tool only counted is this one.
+        parsed.made_up_failure = parsed.unnamed.1 == 0;
         parsed.unnamed.1 = parsed.unnamed.1.saturating_sub(1);
     }
     let mut by_file: BTreeMap<Option<String>, Vec<&mut TestCase>> = BTreeMap::new();

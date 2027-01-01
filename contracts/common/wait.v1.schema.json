@@ -222,7 +222,7 @@
     "until": {
       "type": "string",
       "pattern": "^[0-9]{8}T[0-9]{6}Z$",
-      "description": "When the writer looks again (`then` is `retry`) or the alarm is due (`then` is `alarm`), UTC. In the future when it is written. One that has passed is an alarm, whatever `then` says."
+      "description": "When the writer looks again (`then` is `retry`) or the alarm is due (`then` is `alarm`), UTC. In the future when it is written. One that has passed by more than the reader's grace is an alarm, whatever `then` says."
     },
     "then": {
       "enum": [

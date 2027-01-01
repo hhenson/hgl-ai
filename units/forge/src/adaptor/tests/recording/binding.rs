@@ -147,6 +147,9 @@ struct Forge {
     extra_comments: std::collections::BTreeMap<u64, Value>,
     extra_timeline: std::collections::BTreeMap<u64, Value>,
     write_answers: Vec<Option<u16>>,
+    /// The next comment on PR 40 gets no answer and arrives only with [`Forge::arrive`].
+    delay_comment: bool,
+    late_comment: Option<Value>,
     /// So many of them are done first, each with its answer.
     plain: usize,
     /// Before the n-th read from now of a path that starts so, this happens.
@@ -214,6 +217,8 @@ impl Default for Forge {
             extra_comments: Default::default(),
             extra_timeline: Default::default(),
             write_answers: vec![],
+            delay_comment: false,
+            late_comment: None,
             plain: 0,
             change: None,
         }
@@ -267,6 +272,11 @@ impl Forge {
                 .unwrap()
                 .parse()
                 .unwrap();
+            if number == 40 && std::mem::take(&mut self.delay_comment) {
+                self.late_comment =
+                    Some(json!({"id":90,"user":{"id":self.actor},"body":input["body"]}));
+                return Err(crate::resp("write", "lost reply"));
+            }
             let comments = match number {
                 40 => &mut self.comments,
                 41 | 43 => self
@@ -335,6 +345,11 @@ impl Forge {
             Some(_) => Err(crate::resp("write", "lost reply")),
             None => Ok(Reply::new(201, "{}")),
         }
+    }
+
+    fn arrive(&mut self) {
+        let rows = self.comments.as_array_mut().unwrap();
+        rows.extend(self.late_comment.take());
     }
 
     fn first_push(&mut self) {
@@ -1143,6 +1158,108 @@ async fn ours_requires_a_served_row_and_configured_repository() {
     // A followed-only repository is not ours, even with a row and a repository.
     Arc::get_mut(&mut ingress).unwrap().rows = following(&["demo"]);
     assert!(ready::ours(&ingress, "demo").is_none());
+}
+
+/// Who writes a comment on PR 40, for the cases that all of them share.
+trait Producer: Sized {
+    /// Its health check without trouble.
+    const QUIET: &'static str;
+    /// What it writes once the comment is there.
+    const AFTER: &'static [&'static str];
+
+    /// Its event came, and the forge holds the comment back and does not answer.
+    async fn begin() -> Self;
+    fn state(&self) -> &StdMutex<Forge>;
+    /// The time passes, and what is due by then is tried.
+    async fn pass(&self, seconds: i64);
+    async fn restart(&mut self);
+    fn trouble(&self) -> String;
+
+    /// The writes so far: so many comments, and then `after`.
+    #[track_caller]
+    fn wrote(&self, comments: usize, after: &[&str]) {
+        let expected = [vec!["POST issues/40/comments"; comments], after.to_vec()].concat();
+        assert_eq!(self.state().lock().unwrap().written, expected);
+    }
+
+    #[track_caller]
+    fn done(&self, comments: usize) {
+        self.wrote(comments, Self::AFTER);
+        let f = self.state().lock().unwrap();
+        assert_eq!(f.comments.as_array().unwrap().len(), 1);
+        drop(f);
+        assert_eq!(self.trouble(), Self::QUIET);
+    }
+}
+
+/// The default `retry_s` of each of them.
+const RETRY: i64 = 30;
+
+async fn arrives_late<P: Producer>() {
+    let mut rig = P::begin().await;
+    rig.pass(RETRY).await;
+    rig.restart().await;
+    rig.wrote(1, &[]);
+    let trouble = rig.trouble();
+    assert!(trouble.contains("does not say yet"), "{trouble}");
+    rig.state().lock().unwrap().arrive();
+    rig.pass(RETRY).await;
+    rig.done(1);
+}
+
+async fn never_arrives<P: Producer>() {
+    let mut rig = P::begin().await;
+    let settle = i64::from(WriteFigures::default().settle_s);
+    rig.pass(settle - 1).await;
+    rig.restart().await;
+    rig.wrote(1, &[]);
+    rig.pass(RETRY).await;
+    rig.done(2);
+}
+
+/// The shared cases for the `Rig` of a module: how it is made, the event that makes it
+/// comment, and what it writes after the comment.
+macro_rules! settles_comments {
+    ($rig:expr, $event:expr, $after:expr) => {
+        impl Producer for Rig {
+            const QUIET: &'static str = QUIET;
+            const AFTER: &'static [&'static str] = &$after;
+
+            async fn begin() -> Self {
+                let rig = $rig.await;
+                rig.forge(|f| f.delay_comment = true);
+                rig.hear($event).await;
+                rig
+            }
+
+            fn state(&self) -> &StdMutex<Forge> {
+                &self.state
+            }
+
+            async fn pass(&self, seconds: i64) {
+                self.clock.advance(chrono::Duration::seconds(seconds));
+                self.idle().await;
+            }
+
+            async fn restart(&mut self) {
+                Rig::restart(self).await;
+            }
+
+            fn trouble(&self) -> String {
+                Rig::trouble(self)
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_delayed_comment_commit_survives_retry_and_restart_without_a_second_post() {
+            arrives_late::<Rig>().await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_comment_that_never_arrived_is_sent_again_after_settlement() {
+            never_arrives::<Rig>().await;
+        }
+    };
 }
 
 mod claim;
