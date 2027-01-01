@@ -17,11 +17,31 @@ pub fn check(testers: &[Value], now: DateTime<Utc>) -> Vec<Stall> {
     testers.iter().filter_map(|row| idle(row, now)).collect()
 }
 
+/// Whether the wait of the incident `key` goes on: its tester gives the same `idle_since`,
+/// and the check is on. A higher limit or other counts make no new wait of it, so they may
+/// not clear the incident: the same wait would be reported again.
+pub(crate) fn goes_on(testers: &[Value], key: &str) -> bool {
+    testers
+        .iter()
+        .any(|row| limit(row).is_some() && incident(row).is_some_and(|k| k == key))
+}
+
+/// A step start gives another `idle_since`, and so another incident.
+fn incident(row: &Value) -> Option<String> {
+    let (host, since) = (row["host"].as_str()?, row["idle_since"].as_str()?);
+    Some(format!("test-queue-idle:{host}:{since}"))
+}
+
+fn limit(row: &Value) -> Option<TimeDelta> {
+    let seconds = size(&row["queue_stall_seconds"]).filter(|&seconds| seconds > 0)?;
+    TimeDelta::try_seconds(i64::try_from(seconds).ok()?)
+}
+
 fn idle(row: &Value, now: DateTime<Utc>) -> Option<Stall> {
+    let key = incident(row)?;
     let host = row["host"].as_str()?;
     let since = row["idle_since"].as_str()?;
-    let limit = size(&row["queue_stall_seconds"]).filter(|&seconds| seconds > 0)?;
-    let limit = TimeDelta::try_seconds(i64::try_from(limit).ok()?)?;
+    let limit = limit(row)?;
     let waiting = size(&row["waiting"]).filter(|&runs| runs > 0)?;
     // Without either figure nothing says that a place is free.
     let slots = size(&row["in_force"]["figures"]["slots"])?;
@@ -42,7 +62,5 @@ fn idle(row: &Value, now: DateTime<Utc>) -> Option<Stall> {
     let summary = format!(
         "{waiting} test run(s) wait on {host} beside {free} free place(s), no step started since {since}"
     );
-    // A step start gives another `since`, and so another incident.
-    let key = format!("test-queue-idle:{host}:{since}");
     Some(Stall::simple(key, None, body, summary))
 }

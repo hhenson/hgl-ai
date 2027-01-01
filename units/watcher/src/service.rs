@@ -343,6 +343,7 @@ impl Watcher {
             force_save,
             |key| {
                 !key.starts_with(turns::PREFIX)
+                    && !test_queue::goes_on(&picture.testers, key)
                     && picture.unknown.reconciles(key)
                     && picture.readers.reconciles(key)
             },

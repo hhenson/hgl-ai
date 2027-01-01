@@ -141,8 +141,10 @@ fewer places are used than the `slots` in force. At 180 seconds, the tester's de
 
 The tester keeps the time and the limit. Zero turns the check off, and so does a row
 without the limit, `used` or `slots`. The incident is its host and `idle_since`, so
-later ticks add nothing. A step start, an empty queue or a full host ends it. A wait
-beside a free extra place for short runs alone is not reported.
+later ticks add nothing. It lasts until the row has another `idle_since` or none, as after
+a step start, with an empty queue or on a full host, or until the check is off. A higher
+limit does not end it, so one wait gives one report. A wait beside a free extra place for
+short runs alone is not reported.
 
 A tester that drains is reported as any other. A hand-over that hangs is what the check is
 for (hgl-ai#6265). One that goes well starts a step within the limit.

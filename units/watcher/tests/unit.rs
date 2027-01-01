@@ -4090,6 +4090,41 @@ async fn an_idle_test_queue_is_reported_once_at_the_limit_and_again_after_a_step
 }
 
 #[tokio::test]
+async fn a_raised_limit_or_full_places_give_no_second_report_of_one_idle_wait() {
+    let pair = Pair::new().await;
+    let mut running = pair.start().await;
+    let key = "test-queue-idle:host-b:20261220T120000Z";
+    pair.tester_writes(idle_tester()).await;
+    pair.clock.advance(TimeDelta::seconds(180));
+    pair.checked_tick(&mut running, "at-180").await;
+    assert_eq!(pair.idle_queues().len(), 1);
+
+    let mut raised = idle_tester();
+    raised["queue_stall_seconds"] = json!(300);
+    // The ordinary places are full and an extra one is free: the tester keeps the time.
+    let mut full = raised.clone();
+    full["used"] = json!(4);
+    for (id, row) in [
+        ("at-240", &raised),
+        ("at-300", &raised),
+        ("at-360", &full),
+        ("at-420", &raised),
+    ] {
+        pair.tester_writes(row.clone()).await;
+        pair.clock.advance(TimeDelta::seconds(60));
+        let ledger = pair.checked_tick(&mut running, id).await;
+        assert!(ledger.active.contains_key(key), "{id}");
+        assert_eq!(pair.idle_queues().len(), 1, "{id}");
+    }
+
+    raised["queue_stall_seconds"] = json!(0);
+    pair.tester_writes(raised).await;
+    let ledger = pair.checked_tick(&mut running, "off").await;
+    assert!(!ledger.active.contains_key(key));
+    running.stop().await.unwrap();
+}
+
+#[tokio::test]
 async fn an_unreadable_tester_row_keeps_its_incident_and_an_empty_queue_ends_it() {
     let pair = Pair::new().await;
     let mut running = pair.start().await;
