@@ -415,8 +415,9 @@ async fn a_version_that_does_not_know_the_mark_cannot_take_it_for_a_place() {
     }
 }
 
-/// The reads and the writes of a start up to its `up`, whose picture ends inside the last but
-/// one of `parts` parts. The last entry of the index is pending, as after a stop.
+/// The documents that a start reads and lists before its `up`, and those that it writes,
+/// without the kit's `alive`. What it fetches from EVT is not among them. Its picture ends
+/// inside the last but one of `parts` parts. The last entry of the index is pending, as after a stop.
 async fn requests_of_a_start(parts: u64) -> (Vec<String>, Vec<String>) {
     let side = side();
     let tick = |seq: u64| msg(example("evt.scheduler.tick.v1", "slot"), seq);
@@ -460,15 +461,18 @@ async fn requests_of_a_start(parts: u64) -> (Vec<String>, Vec<String>) {
 
     side.hub.take_reads();
     let before = side.bus.writes().len();
-    let service = hgl_ai_state::start(side.c.hub.clone()).await.unwrap();
-    let mut reads = side.hub.take_reads();
-    let up = reads.iter().position(|r| r == "publish:evt.state.up");
-    reads.truncate(up.unwrap());
-    let writes = side.bus.writes().split_off(before);
-    // That one is the kit's.
-    let writes = writes.into_iter().map(|w| w.name);
-    let writes = writes.filter(|name| !name.starts_with("doc.state.alive."));
-    let writes = writes.collect();
+    let up = side.bus.gate("publish:evt.state.up");
+    let (service, (reads, writes)) = tokio::join!(hgl_ai_state::start(side.c.hub.clone()), async {
+        up.reached().await;
+        let mut reads = side.hub.take_reads();
+        reads.retain(|r| r.starts_with("doc.") || r.starts_with("list:"));
+        let writes = side.bus.writes().split_off(before).into_iter();
+        let mut writes: Vec<_> = writes.map(|w| w.name).collect();
+        writes.retain(|w| w.starts_with("doc.") && !w.starts_with("doc.state.alive."));
+        up.open();
+        (reads, writes)
+    });
+    let service = service.unwrap();
     service.stop().await.unwrap();
     // It saved what it read, and left the last entry.
     assert_eq!(get(&side.c, HEAD).await["through"], first + 6);
@@ -604,6 +608,102 @@ async fn a_late_event_that_moved_is_missed_by_no_picture_from_before() {
     let index = unmoved(&issues(1..=8)).await;
     let keys = |all: BTreeMap<String, Value>| all.into_keys().collect::<Vec<_>>();
     assert_eq!(keys(picture(&side.c).await), keys(picture(&index.c).await));
+}
+
+/// Another fold writes while the picture of the first stays as it is, and the third event is
+/// late. A move is under way: it has read the mark and the index without that event.
+#[tokio::test]
+async fn a_late_event_during_a_move_is_missed_by_no_picture_from_before() {
+    // Whether the move reads the mark after the event is in `alone`, and lists before its
+    // key is there. And whether an event has moved before.
+    for (named_first, moved_before) in [(false, false), (false, true), (true, false), (true, true)]
+    {
+        let case = format!("{named_first} {moved_before}");
+        let side = side();
+        let first = Projector::saving_every(1);
+        for (v, seq) in issues(1..=2).into_iter().chain(issues(4..=6)) {
+            side.give(&first, &msg(v, seq)).await;
+        }
+        let named = if moved_before {
+            move_events(&side, &[], std::slice::from_ref(&(1..=1)), &[]).await
+        } else {
+            name(&side, &[], Vec::new()).await;
+            Vec::new()
+        };
+        let next = if moved_before { 2..=4 } else { 1..=4 };
+        let late = msg(issue(13), 3);
+        let other = Projector::saving_as("another", 1);
+        if named_first {
+            let making = side.bus.gate(&format!("create:{}", index_key(3)));
+            let (handled, ()) = tokio::join!(side.give(&other, &late), async {
+                making.reached().await;
+                move_events(&side, &named, std::slice::from_ref(&next), &[]).await;
+                making.open();
+            });
+            assert_eq!(handled, Handled::Done, "{case}");
+        } else {
+            let read = side.doc(past::MARK).await.unwrap();
+            assert_eq!(side.give(&other, &late).await, Handled::Done, "{case}");
+            // The one that it would write names no third event.
+            let hub = &side.c.hub;
+            let stale = hub.doc_update(past::MARK, read.value, read.revision).await;
+            assert!(stale.is_err(), "{case}");
+            // So it begins again, and the event moves too.
+            move_events(&side, &named, std::slice::from_ref(&next), &[]).await;
+        }
+        let in_index: &[u64] = if named_first { &[3, 5, 6] } else { &[5, 6] };
+        assert_eq!(side.index().await, in_index, "{case}");
+        // No further move has put anything right.
+        assert_eq!(get(&side.c, HEAD).await["entries"], 5);
+        let p = Projector::saving_every(1);
+        assert_eq!(side.give(&p, &msg(issue(17), 7)).await, Handled::Done);
+        assert_eq!(get(&side.c, HEAD).await["entries"], 7, "{case}");
+        let index = unmoved(&issues(1..=7)).await;
+        let keys = |all: BTreeMap<String, Value>| all.into_keys().collect::<Vec<_>>();
+        assert_eq!(keys(picture(&side.c).await), keys(picture(&index.c).await));
+    }
+}
+
+#[tokio::test]
+async fn an_event_that_moves_between_the_conflict_and_the_read_is_known() {
+    let side = side();
+    let p = Projector::saving_every(1);
+    for (v, seq) in issues(1..=6) {
+        side.give(&p, &msg(v, seq)).await;
+    }
+    let good = picture(&side.c).await;
+    // With no mark yet, the key is read only after the conflict.
+    let reading = side.bus.gate(&format!("get:{}", index_key(2)));
+    let fresh = Projector::saving_every(1);
+    let again = msg(issue(12), 2);
+    let (handled, ()) = tokio::join!(side.give(&fresh, &again), async {
+        reading.reached().await;
+        move_events(&side, &[], &[1..=2, 3..=4], &[]).await;
+        reading.open();
+    });
+    assert_eq!(handled, Handled::Done);
+    assert_eq!(side.index().await, [5, 6]);
+    assert_eq!(picture(&side.c).await, good);
+}
+
+#[tokio::test]
+async fn a_skip_takes_the_moved_event_and_not_a_pending_one_in_its_place() {
+    let side = side();
+    for (v, seq) in issues(1..=4) {
+        let p = Projector::saving_every(1);
+        assert_eq!(side.give(&p, &msg(v, seq)).await, Handled::Done);
+    }
+    move_events(&side, &[], &[1..=1, 2..=3], &[]).await;
+    // An instance that was not the writer stopped before it saw that the place is taken.
+    let value = json!({"message":msg(issue(99), 2).to_json(),"pending":true});
+    side.c.hub.doc_create(&index_key(2), value).await.unwrap();
+    let p = Projector::saving_every(1);
+    let skip = msg(skip_of(2, "skip"), 5);
+    assert_eq!(side.give(&p, &skip).await, Handled::Done);
+    let unit = get(&side.c, "unit.state").await.to_string();
+    let wire = |v: Value| msg(v, 2).to_json().to_string();
+    assert!(unit.contains(&wire(issue(12))), "{unit}");
+    assert!(!unit.contains(&wire(issue(99))), "{unit}");
 }
 
 #[tokio::test]

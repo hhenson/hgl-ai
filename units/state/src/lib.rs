@@ -983,10 +983,13 @@ impl Picture {
                 && let Some(message) = {
                     reading.turn(hub.clock().as_ref()).await;
                     match hub.doc_get(&entry_key(seq)).await? {
-                        Some(doc) => Some(wire(&doc.value).clone()),
-                        None => {
+                        Some(doc) if doc.value["pending"] != true => Some(wire(&doc.value).clone()),
+                        // As the replay has it: a part counts over a pending entry.
+                        index => {
                             let moved = past::Archive::new(hub, reading).find(seq).await?;
-                            moved.map(|entry| entry.msg.to_json())
+                            moved
+                                .map(|entry| entry.msg.to_json())
+                                .or_else(|| index.map(|doc| wire(&doc.value).clone()))
                         }
                     }
                 }
@@ -2287,7 +2290,11 @@ impl Projector {
                 Err(HubError::Conflict { .. }) => false,
                 Err(err) => return Err(err.into()),
             };
-            saved = Some(hub.doc_get(&key).await?.context("missing event")?);
+            saved = hub.doc_get(&key).await?;
+            if saved.is_none() {
+                // Another writer moved it after the conflict.
+                moved = archive.known(msg.place.seq).await?;
+            }
         }
         let writes = match slot.as_ref() {
             Some(previous) => owns(hub, previous.writer).await?,

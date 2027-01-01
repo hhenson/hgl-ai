@@ -176,10 +176,11 @@ pub fn list(name: &str, rows: &[Row]) -> Result<(Value, Row)> {
     let row = Row::of_list(name, digest(&text), rows).context("no parts in order")?;
     Ok((json!({"v":VERSION,"rows":text}), row))
 }
-/// The mark that names `rows`. `alone` has the places up to the last of them that only the
-/// index has.
+/// The mark that names `rows`. `alone` has the places among theirs that only the index has,
+/// and each other one that the mark before had and that no part has now. The first mark has
+/// no rows: from then on a late event is in `alone` before it is in the index.
 pub fn mark(rows: Vec<Row>, alone: Vec<u64>) -> Result<Value> {
-    let through = rows.last().context("no parts")?.last;
+    let through = rows.last().map_or(0, |row| row.last);
     let mark = Mark {
         v: VERSION,
         through,
@@ -193,7 +194,7 @@ pub fn mark(rows: Vec<Row>, alone: Vec<u64>) -> Result<Value> {
 #[derive(Serialize, Deserialize)]
 struct Mark {
     v: u64,
-    /// The last place that moved.
+    /// The last place that moved, or 0.
     through: u64,
     rows: Vec<Row>,
     /// Such a place is here before its key is written, so a key that is not is of an event
@@ -204,9 +205,8 @@ struct Mark {
 impl Mark {
     fn is_sound(&self) -> bool {
         are_sound(&self.rows)
-            && self.rows.last().is_some_and(|row| row.last == self.through)
+            && self.rows.last().map_or(0, |row| row.last) == self.through
             && self.alone.is_sorted_by(|a, b| a < b)
-            && self.alone.last().is_none_or(|&place| place <= self.through)
     }
     fn read(doc: Doc) -> Result<Self> {
         ensure!(
@@ -320,18 +320,21 @@ impl<'a> Archive<'a> {
         let Some(mark) = self.mark().await? else {
             return Ok(None);
         };
+        self.find_in(&mut held, &mark, place).await
+    }
+    async fn find_in(&self, held: &mut Held, mark: &Mark, place: u64) -> Result<Option<Entry>> {
         let Some(mut row) = row_at(&mark.rows, place) else {
             return Ok(None);
         };
         let list;
         if row.parts.is_some() {
-            list = self.list(&mut held, row).await?;
+            list = self.list(held, row).await?;
             let Some(named) = row_at(&list, place) else {
                 return Ok(None);
             };
             row = named;
         }
-        let part = self.part(&mut held, row).await?;
+        let part = self.part(held, row).await?;
         Ok(entry_in(&part, place).cloned())
     }
     /// What a part has of an event that is delivered again. None: the index has it, or is to
@@ -341,7 +344,7 @@ impl<'a> Archive<'a> {
     /// that is not, or does not know, asks again once its key is there. A pending key of an
     /// event that has moved goes here.
     pub async fn known(&self, place: u64) -> Result<Option<Entry>> {
-        if self.mark().await?.is_none_or(|mark| place > mark.through) {
+        if self.mark().await?.is_none() {
             return Ok(None);
         }
         let index = self.hub.doc_get(&entry_key(place)).await?;
@@ -351,8 +354,7 @@ impl<'a> Archive<'a> {
         {
             return Ok(None);
         }
-        let Some(entry) = self.find(place).await? else {
-            self.stays(place).await?;
+        let Some(entry) = self.claim(place).await? else {
             return Ok(None);
         };
         if let Some(doc) = index {
@@ -360,25 +362,28 @@ impl<'a> Archive<'a> {
         }
         Ok(Some(entry))
     }
-    /// Have the mark say that only the index has `place`, if it is among those that moved.
-    pub async fn stays(&self, place: u64) -> Result<()> {
+    /// What a part has at `place`. None: no part has it, and the mark, if there is one, now
+    /// says that the index alone is to. It says so also of a place after the last that moved:
+    /// a move that is under way read an older mark, and so cannot write its own.
+    pub async fn claim(&self, place: u64) -> Result<Option<Entry>> {
         loop {
             let Some(doc) = self.hub.doc_get(MARK).await? else {
-                return Ok(());
+                return Ok(None);
             };
             let revision = doc.revision;
             let mut mark = Mark::read(doc)?;
             let Err(at) = mark.alone.binary_search(&place) else {
-                return Ok(());
+                return Ok(None);
             };
-            if place > mark.through {
-                return Ok(());
+            let mut held = self.held.lock().await;
+            if let Some(entry) = self.find_in(&mut held, &mark, place).await? {
+                return Ok(Some(entry));
             }
             mark.alone.insert(at, place);
             let value = serde_json::to_value(mark)?;
             match self.hub.doc_update(MARK, value, revision).await {
                 Err(HubError::Conflict { .. }) => {}
-                written => return Ok(written.map(drop)?),
+                written => return Ok(written.map(|_| None)?),
             }
         }
     }
@@ -397,12 +402,13 @@ impl<'a> Archive<'a> {
         Ok(retried.map(|(_, skip)| *skip))
     }
     async fn entry(&self, place: u64) -> Result<Entry> {
-        let index = Entry::indexed(self.hub, place).await?;
-        if let Some(entry) = index.as_ref().filter(|entry| !entry.pending) {
-            return Ok(entry.clone());
+        match Entry::indexed(self.hub, place).await? {
+            Some(entry) if !entry.pending => Ok(entry),
+            index => {
+                let moved = self.find(place).await?;
+                moved.or(index).with_context(|| missing(place))
+            }
         }
-        let moved = self.find(place).await?;
-        moved.or(index).with_context(|| missing(place))
     }
 }
 fn missing(place: u64) -> String {
@@ -776,7 +782,7 @@ mod tests {
         let reading = Reading::default();
         let archive = Archive::new(&hub, &reading);
         // With no mark nothing is written.
-        archive.stays(2).await.unwrap();
+        assert!(archive.claim(2).await.unwrap().is_none());
         assert!(archive.known(2).await.unwrap().is_none() && bus.writes().is_empty());
         let (doc, row) = part("0.1", &[event(1), event(5)]).unwrap();
         hub.doc_create(&row.key(), doc).await.unwrap();
@@ -786,7 +792,12 @@ mod tests {
             assert!(archive.known(place).await.unwrap().is_none());
         }
         let mark = hub.doc_get(MARK).await.unwrap().unwrap();
-        assert_eq!(mark.value["alone"], json!([2, 3]));
+        // The last is for a move that is under way.
+        assert_eq!(mark.value["alone"], json!([2, 3, 6]));
+        // What a part has is not alone.
+        assert!(archive.claim(5).await.unwrap().is_some());
+        let same = hub.doc_get(MARK).await.unwrap().unwrap();
+        assert_eq!(same.revision, mark.revision);
         // Until the key is there the place does not count.
         let past = History::list(&hub, &reading).await.unwrap();
         assert_eq!(past.count(5).await.unwrap(), 2);
@@ -842,7 +853,7 @@ mod tests {
         let mark = |rows: &[Row]| mark(rows.to_vec(), Vec::new());
         assert!(part("1.1", &[event(2), event(1)]).is_err());
         assert!(part("1.1", &[]).is_err());
-        assert!(mark(&[row(2), row(2)]).is_err() && mark(&[]).is_err());
+        assert!(mark(&[row(2), row(2)]).is_err());
         let directory = list("1.1", &[row(1)]).unwrap().1;
         assert!(list("2.1", &[directory]).is_err());
         let mut doc = Doc {

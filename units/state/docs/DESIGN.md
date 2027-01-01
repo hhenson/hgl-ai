@@ -25,7 +25,7 @@ of `old-events.md`. Its measurements of the hub stay valid, and Git has them.
 | Full read | 200 to 360 events a second before hgl-ai#8087, over an hour (M); with it up to ten times that, about 10 minutes (E) |
 | Archive | about 5.5 GB a year in 27,000 parts of 1,500 events (E: 110,000 events a day, each as large and compressed as well as those measured below) |
 | Event keys after the move | 50,000, and about 1,000 parts for the history of today (E) |
-| A start from its first request to its `up`, with a picture that ends inside the last but one part and a pending last event, memory hub | 35 reads and 6 writes, with 1,000 parts as with 10,000. 2 of the reads open a part, none a directory (M) |
+| A start until it publishes its `up`, with a picture that ends inside the last but one part and a pending last event, memory hub | 34 documents read or listed and 6 written, with 1,000 parts as with 10,000. 2 of them are parts, none a directory (M). Not counted: the kit's `alive`, and what is asked of EVT and its consumer |
 
 ### Compression
 
@@ -98,13 +98,14 @@ part: `name`, `first` and `last` place, number of `entries`, `digest` of the dat
 its `retried_after` (`retried`). With the last, a start whose picture leaves out a skipped event that
 has moved need not open its part. At 1,000 rows they go into a directory,
 `doc.state.past-list.<mark>.<writer>`, and the mark keeps one row for that, with the sums of its rows
-and their number as `parts`. The mark also has `alone`: the places up to `through` that only the index
-has, such as a pending entry, or an event that came late. It is beside the events on purpose: a
+and their number as `parts`. The mark also has `alone`: the places among those of the parts that only the
+index has, such as a pending entry, or an event that came late. It can name others too, which changes
+no count: one after `through`, and one that has no key yet. It is beside the events on purpose: a
 version that does not know the mark fails at its start and folds nothing wrong.
 
 **Move,** by the writer, between events, whenever the index has more than 50,000 and one part:
-create the part, read it back, write the mark at the revision read before, then delete each
-entry at the revision that the part was made from. A delete that is refused leaves the key, and
+read the mark, list the index, create the part, read it back, write the mark at the revision that was
+read, then delete each entry at the revision that the part was made from. A delete that is refused leaves the key, and
 the index is right over the part. A break at any step loses nothing: what the mark does not name
 does not count, and what it names is complete. A start goes on with open deletes.
 Pending entries and the newest 50,000 never move. An event of a moved place that comes again is known.
@@ -112,12 +113,19 @@ A run whose part would be above 500 KB is refused by `past::part` before anythin
 move then takes the first half of it, and so on, and the rest goes into the next part. So the number
 of events in a part is a wish and no promise, and no reader counts on it. A run of one that is
 refused stays in the index, and in `alone`.
-For `alone` the move has two duties. The mark that names a part has each key among its places that
-does not move. And before the next part, a key there that neither the part nor `alone` has is added:
-it was written between the listing and the mark.
+For `alone` the move has three duties:
+- the first mark has no rows, and is there before the first listing. It comes at least a minute
+  before, so that no write is open that began without it;
+- a mark keeps each place of the `alone` that it replaces, but for those that its part has;
+- it adds each listed key among the part's places that does not move.
 
-**A late event,** at a place up to `through` that no part has: `alone` gets the place first, and then
-the index its key. So a listed key that is not in `alone` is a second copy.
+**A late event,** or one of which an instance does not know whether it is late: `alone` gets the place
+first, and then the index its key. That changes the mark also where the place is after `through`. So a
+move that has read the mark before cannot write its own and begins again, and one that reads it after
+keeps the place. There is no time at which a picture from before the event fits. With no mark nothing
+is written. So a listed key among a part's places that is not in `alone` is a second copy.
+One case rests on the newest 50,000 that never move: an instance that has lost the writer without
+knowing it writes the key of an event after its picture, and looks at the mark only then.
 
 **A delivery again** looks for the event in the parts where it is not after the picture in memory, or
 there is none. Only the writer moves events. So an instance that finds, once it has made a key, that

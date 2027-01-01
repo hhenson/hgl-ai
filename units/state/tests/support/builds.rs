@@ -628,6 +628,64 @@ async fn a_start_from_the_saved_picture_takes_a_refused_result() {
     service.stop().await.unwrap();
 }
 
+/// A start finds the refused result and is held up. Another one takes the result, and its
+/// entry moves into a part. The first makes no second entry, and the mark no lone one.
+#[tokio::test]
+async fn a_result_that_moved_while_a_start_was_held_up_is_not_taken_again() {
+    use hgl_ai_state::past;
+    let index_key = |n: u64| format!("doc.state.event.{n:020}");
+    for point in [
+        "get:doc.builder.build".to_owned(),
+        format!("create:{}", index_key(2)),
+    ] {
+        let b = Begun::new().await;
+        let hub = &b.c.hub;
+        b.give(&b.end);
+        acknowledge_all(&b.bus, 2).await;
+        b.record("pass").await;
+        let empty = past::mark(Vec::new(), Vec::new()).unwrap();
+        hub.doc_create(past::MARK, empty).await.unwrap();
+        let gate = b.bus.gate(&if point.starts_with("get") {
+            format!("{point}.{}", b.id)
+        } else {
+            point.clone()
+        });
+        let start = |fold| hgl_ai_state::start_with(hub.clone(), Projector::saving_as(fold, 1));
+        let (held, ()) = tokio::join!(start("held"), async {
+            gate.reached().await;
+            start("other").await.unwrap().stop().await.unwrap();
+            let mut docs = Vec::new();
+            for n in [1, 2] {
+                docs.push(hub.doc_get(&index_key(n)).await.unwrap().unwrap());
+            }
+            let moved = docs
+                .iter()
+                .map(|doc| past::Moved::of(doc).unwrap().unwrap());
+            let (doc, row) = past::part("1.1", &moved.collect::<Vec<_>>()).unwrap();
+            hub.doc_create(&row.key(), doc).await.unwrap();
+            let old = hub.doc_get(past::MARK).await.unwrap().unwrap();
+            assert_eq!(old.value["alone"], json!([2]), "{point}");
+            let mark = past::mark(vec![row], Vec::new()).unwrap();
+            hub.doc_update(past::MARK, mark, old.revision)
+                .await
+                .unwrap();
+            for doc in docs {
+                hub.doc_delete(&doc.name, doc.revision).await.unwrap();
+            }
+            gate.open();
+        });
+        if let Ok(service) = held {
+            service.stop().await.unwrap();
+        }
+        let index = hub.doc_keys("doc.state.event.0").await.unwrap();
+        assert!(!index.contains(&index_key(2)), "{point}: {index:?}");
+        let mark = hub.doc_get(past::MARK).await.unwrap().unwrap().value;
+        assert!(mark["alone"].is_null(), "{point}: {mark}");
+        start("held").await.unwrap().stop().await.unwrap();
+        assert_eq!(b.state().await, "QUEUED", "{point}");
+    }
+}
+
 /// The contract lets a record leave `ended_at` out. The hub's time of the record stands
 /// for it.
 #[tokio::test]
